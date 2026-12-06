@@ -4,6 +4,8 @@ param(
     [string]$To,
     [switch]$Snapshot,
     [switch]$Park,
+    [switch]$DeferLaunch,
+    [switch]$LaunchOnly,
     [switch]$List,
     [switch]$DryRun,
     [switch]$RestoreProjects,
@@ -506,6 +508,12 @@ function Resolve-Target([string]$Name) {
     $path
 }
 
+if ($DeferLaunch -and -not $Park) { throw 'DeferLaunch requires Park' }
+if ($LaunchOnly) {
+    if ($To -or $Snapshot -or $Park -or $RestoreProjects -or $List) { throw 'LaunchOnly requires a separate operation' }
+    if (-not $DryRun) { Start-App }
+    exit 0
+}
 if ($RestoreProjects -and ($To -or $Snapshot -or $Park -or $List)) { throw 'RestoreProjects cannot be combined with an account operation' }
 if ($List -or (-not $To -and -not $Snapshot -and -not $Park -and -not $RestoreProjects)) {
     if (Test-Path -LiteralPath $AuthFile) { (Read-Identity $AuthFile).Email }
@@ -578,8 +586,10 @@ try {
     if (-not $Park) {
         $workspaceTransaction = Preserve-LocalWorkspace $target (Join-Path $DataDir 'desktop-workspace-recovery.json')
     }
-    $launchAttempted = $true
-    Start-App
+    if (-not $DeferLaunch) {
+        $launchAttempted = $true
+        Start-App
+    }
 } catch {
     $failure = $_
     try {

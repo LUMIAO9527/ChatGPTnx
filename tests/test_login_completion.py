@@ -41,6 +41,25 @@ class LoginCompletionTests(unittest.TestCase):
         self.assertEqual(len(self.fixture.query.calls), 1)
         self.assertTrue(self.s.login_result['quota_ok'])
 
+    def test_browser_callback_and_desktop_identity_must_agree_before_cleanup(self):
+        t = self.ready('adding', 'new@example.com')
+        pending = self.s.state.get('adding')
+        self.s.state.update(adding={**pending, 'browser': True, 'target': 'new@example.com'})
+        session = test_core.Mock(error='', email=None)
+        self.s.browser_login = session
+        for email in (None, 'other@example.com'):
+            session.email = email
+            self.assertFalse(self.s.tick_login(t))
+            self.assertFalse(self.s.tick_login(t + 3))
+            session.close.assert_not_called()
+            self.assertFalse(self.paths.snapshot('new@example.com').exists())
+        session.email = 'new@example.com'
+        self.s.tick_login(t + 4)
+        self.assertTrue(self.s.tick_login(t + 7))
+        self.wait()
+        self.assertEqual(read_credential_bytes(self.paths.snapshot('new@example.com')), self.paths.auth.read_bytes())
+        session.close.assert_called_once()
+
     def test_new_account_is_verified_before_it_enters_roster(self):
         t = self.ready('adding', 'new@example.com')
         self.s.tick_login(t)
