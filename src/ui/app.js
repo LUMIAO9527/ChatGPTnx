@@ -314,7 +314,8 @@
     if(binding?.pending)api('mfa_cancel',{email:binding.email,token:binding.pending.token}).catch(()=>{});
   }
   function syncCredentialsExpanded() {
-    const expanded=panelVisible&&ui.page==='detail'&&ui.vaultExpanded.has(ui.email);
+    const details=sheet.querySelector('#vault-details');
+    const expanded=panelVisible&&!sheet.hidden&&!!details&&!details.closest('[hidden]');
     if(expanded===credentialsExpanded)return;
     credentialsExpanded=expanded;
     if(!config.demo)api('set_credentials_expanded',expanded,++credentialsRevision).catch(()=>{});
@@ -476,7 +477,6 @@
   }
   let composingField=null, deferredSheet=false;
   function renderSheet(preserve=true,usageTransition=false) {
-    syncCredentialsExpanded();
     if(preserve&&composingField?.isConnected&&sheet.contains(composingField)){deferredSheet=true;return;}
     const rangePose=preserve&&ui.page==='usage'?window.NXUsageMotion?.beforePatch(sheet,true):null;
     const position=preserve?captureScroll(sheet):null;
@@ -574,6 +574,7 @@
     // Keep shared identity nodes alive across routes. New routes reset input
     // nodes and scroll; passive state refreshes preserve both.
     patchHTML(sheet,markup,{preserveFields:preserve});
+    syncCredentialsExpanded();
     if(window.NXDataTransfer?.busy(ui.page))sheet.querySelector('.sheet-head [data-action="back"]').disabled=true;
     if(!preserve){const body=sheet.querySelector('.sheet-body');if(body)body.scrollTop=0;}
     if(preserve)for(const saved of oldFields){const node=document.getElementById(saved.id);if(node&&sheet.contains(node)){if(node!==saved.node)node.replaceWith(saved.node);const live=saved.node;live.value=saved.value;if(saved.invalid)live.setAttribute('aria-invalid',saved.invalid);if(saved.focused){live.focus({preventScroll:true});try{live.setSelectionRange(saved.start,saved.end);}catch{}}}}
@@ -1233,7 +1234,7 @@
     if(e.key==='Escape'){e.preventDefault();if(ui.page)back();else api('hide').catch(()=>{});}
     if(e.key==='Tab'&&ui.page&&sheet.getAttribute('aria-modal')==='true'){const items=[...sheet.querySelectorAll('button:not(:disabled),input,textarea,summary,[tabindex="0"]')].filter(n=>n.offsetParent!==null);if(!items.length)return;const first=items[0],last=items.at(-1);if(e.shiftKey&&(document.activeElement===first||document.activeElement.id==='sheet-title')){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}
   });
-  window.addEventListener('blur',()=>{if(!config.demo&&!nativeDialog&&!data.adding&&!data.reauth&&!data.operation&&!document.hasFocus())api('hide','blur').catch(()=>{});});
+  window.addEventListener('blur',()=>{if(!config.demo&&!credentialsExpanded&&!nativeDialog&&!data.adding&&!data.reauth&&!data.operation&&!document.hasFocus())api('hide','blur').catch(()=>{});});
   function refreshVerifierCountdown() {
     if(panelVisible&&!window.NXVault.updateCountdown(sheet))poll(true);
   }
