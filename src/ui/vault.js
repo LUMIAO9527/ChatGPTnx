@@ -155,7 +155,7 @@ window.NXVault = (() => {
       if (parts.length <= 3) {
         fields.password = parts[1] ?? '';
         fields.material = (parts[2] ?? '').trim();
-      } else problem = '分隔符有歧义，请核对密码和密钥。';
+      } else problem = '密码与密钥的分隔符不明确';
     } else {
       const labels = {邮箱:'email',账号:'email',email:'email',密码:'password',password:'password',
         '2fa':'material','2fa密钥':'material',密钥:'material',totp:'material'};
@@ -163,16 +163,16 @@ window.NXVault = (() => {
       for (const line of lines) {
         const match = line.match(/^\s*([^:：]+?)\s*[:：][ \t]?(.*)$/);
         const key = match && labels[match[1].replace(/\s/g,'').toLowerCase()];
-        if (!key || seen.has(key)) { problem = '部分内容无法识别，请核对以下字段。'; continue; }
+        if (!key || seen.has(key)) { problem = '资料格式无法识别'; continue; }
         fields[key] = key === 'password' ? match[2] : match[2].trim();
         seen.add(key);
       }
     }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fields.email)) {
       fields.email = '';
-      problem = '请填写账号邮箱。';
+      problem = '邮箱无效';
     }
-    if (!fields.password) problem ||= '请填写账号密码。';
+    if (!fields.password) problem ||= '缺少密码';
     return {fields, problem, original:text};
   }
 

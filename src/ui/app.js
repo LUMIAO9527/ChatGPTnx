@@ -195,7 +195,7 @@
   }
   function notice() {
     if(bridgeError)return statusBar({text:'本地连接中断 · 点击重新连接',tone:'warning',action:'refresh-state'});
-    if(data.reauth)return statusBar({text:data.login_progress?.message||'等待完成重新登录 · 自动验证并保存',action:'reauth',symbol:'user',attrs:`data-email="${esc(data.reauth.email)}"`});
+    if(data.reauth)return statusBar({text:data.login_progress?.message||'等待重新登录',action:'reauth',symbol:'user',attrs:`data-email="${esc(data.reauth.email)}"`});
     if(data.adding)return statusBar({text:'正在添加账号，返回完成',action:'add',symbol:'user'});
     if(data.operation&&data.operation.kind!=='refresh')return statusBar({text:data.operation.phase,tone:'progress'});
     if(data.monitor_health?.state==='degraded')return statusBar({text:'任务监控暂不可用 · 正在延迟重试',tone:'warning'});
@@ -531,7 +531,7 @@
         }
         const locked=!!(data.adding||ui.email||addPending||busy());
         const ready=data.add_login_status==='ready';
-        const messages={existing:'这个账号已经在清单里',unchanged:'请在桌面端登录新账号'};
+        const messages={existing:'这个账号已经在清单里',unchanged:'仍是原账号'};
         const progress=data.operation?.phase||data.login_progress?.message||messages[data.add_login_status]||(ready?'正在验证账号':'等待桌面端登录');
         const message=data.adding?progress:draft.problem||draft.message||'等待打开登录窗口';
         const email=ui.email||data.add_state?.target||'';
@@ -547,7 +547,7 @@
                 <span class="confirm-account-copy"><span class="identity-title"><strong>${esc(email||'从剪贴板导入')}</strong></span>
                   <span class="confirm-account-quota"><span class="unavailable">${email?esc(draft.savedNotice||'已存登录资料'):'邮箱、密码和 2FA 密钥'}</span></span></span>
               </button>
-              <button class="confirm-account-more add-toggle control--embedded" data-action="toggle-add-fields" aria-expanded="${expanded}" aria-controls="add-fields">${expanded?'收起':locked?'查看':'手动填写'} ${icon('chevron')}</button>
+              <button class="confirm-account-more add-toggle control--embedded" data-action="toggle-add-fields" aria-expanded="${expanded}" aria-controls="add-fields">${expanded?'收起':locked?'查看':'填写'} ${icon('chevron')}</button>
             </div>
             <div id="add-fields" ${expanded?'':'hidden'}>${entry?window.NXVault.credentialDetails(viewContext(),entry,false):window.NXVault.addForm(draft,esc,locked)}</div></section>
           ${data.adding||draft.problem||draft.message?statusRegion(statusBar({text:message,className:'flow-status',
@@ -555,14 +555,14 @@
             symbol:draft.problem?'info':ready||ui.email&&!data.adding?'check':'clock'})):''}`;
         foot=data.adding?button('cancel-add','取消并恢复')+button('finish-add','重试验证','primary',!ready)
           :savingForm?button('back','返回')+button('add-save','保存资料','primary')
-          :button('back','返回')+button('start-add','开始登录 '+icon('arrow'),'primary');
+          :button('back','返回')+button('start-add','打开登录窗口 '+icon('arrow'),'primary');
         break;
       }
       case 'reauth': {
         if(!a){closeSheet();return;}
         title='重新登录';const pending=data.reauth?.email===a.email,started=pending&&data.reauth.phase!=='ready';
-        body=`<div class="confirm-mark">${icon('user')}</div><h3 class="confirm-title">重新登录<br>${esc(name(a))}。</h3><p class="note">${started?'请在 ChatGPT 中完成“继续登录”或网页登录，完成后自动验证并保存。':'会重启桌面端，暂时退出当前账号。'}</p>${statusRegion(statusBar({text:data.operation?data.operation.phase:data.login_progress?.message|| (started?'等待完成登录 · 此面板保持在台前':'取消可恢复原账号。'),tone:data.operation?'progress':'neutral',className:'flow-status'}))}`;
-        foot=started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:`<button class="control control--large secondary" data-action="${pending?'cancel-reauth':'back'}">返回</button><button class="control control--large primary control--confirmation" data-action="start-reauth" ${attr} ${disabled()}>开始登录</button>`;break;}
+        body=`<div class="confirm-mark">${icon('user')}</div><h3 class="confirm-title">重新登录<br>${esc(name(a))}。</h3>${started?'':'<p class="note">将重启 ChatGPT 桌面端。</p>'}${statusRegion(started||data.operation?statusBar({text:data.operation?.phase||data.login_progress?.message||'等待登录',tone:data.operation?'progress':'neutral',className:'flow-status'}):'')}`;
+        foot=started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:`<button class="control control--large secondary" data-action="${pending?'cancel-reauth':'back'}">返回</button><button class="control control--large primary control--confirmation" data-action="start-reauth" ${attr} ${disabled()}>打开登录窗口</button>`;break;}
       case 'scenarios':
         title='演示场景';body=`<div class="menu-list">${[['default','正常 · 含 1 个失败账号'],['detail-dense','详情含双额度与 Credits'],['banked-partial','重置次数有部分详情'],['banked-unknown','重置次数未提供'],['resume-progress','任务接续中'],['resume-waiting','等待可用接力账号'],['resume-failed','任务接续失败'],['reauth','账号需要重新登录'],['chatgpt-off','ChatGPT 桌面端未运行'],['complete','所有账号用量可读'],['usage-empty','所有用量均未提供'],['stale','额度缓存过期'],['expired','窗口到点待核验'],['fail-switch','下一次接力失败'],['many','14 个账号'],['empty','空账号清单'],['member-none','会员日期未提供']].map(([key,label])=>`<button class="control control--large secondary" data-action="scenario" data-value="${key}">${label}</button>`).join('')}</div>`;break;
       case 'error':
@@ -1036,7 +1036,7 @@
             let text='';
             try{text=config.demo?await navigator.clipboard.readText():await api('read_account_clipboard');}catch{}
             if(addPending!==request||!navigation.current(ticket))break;
-            if(!text){addDraft.expanded=true;addDraft.problem='未读到剪贴板文字，可以直接填写。';break;}
+            if(!text){addDraft.expanded=true;addDraft.problem='剪贴板为空';break;}
             ui.email=null;
             addDraft=window.NXVault.readDelivery(text);
             if(addDraft.problem){addDraft.expanded=true;break;}
@@ -1044,7 +1044,7 @@
           const fields=addDraft.fields;
           if(!ui.email && (action!=='start-add'||Object.values(fields).some(Boolean))){
             if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fields.email.trim())||!fields.password){
-              addDraft.problem='请填写有效邮箱和密码。';break;
+              addDraft.problem='邮箱或密码无效';break;
             }
             const result=await api('vault_save',{...fields,email:fields.email.trim(),create_only:true});
             if(addPending!==request||!navigation.current(ticket))break;

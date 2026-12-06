@@ -341,13 +341,13 @@ window.NXDemo = (() => {
       const updates={
         'update-checking':{status:'checking',message:'正在检查更新…'},
         'update-current':{status:'current',version:window.NX_CONFIG.version,message:'当前已是最新版本'},
-        'update-available':{status:'available',available:true,version:nextVersion(),message:'发现新版本',notes:'改善自动登录与版本更新体验。'},
+        'update-available':{status:'available',available:true,version:nextVersion(),message:'发现新版本',notes:'改善账号保存与版本更新体验。'},
         'update-downloading':{status:'downloading',available:true,version:nextVersion(),progress:63,message:'正在下载更新…'},
         'update-ready':{status:'ready',available:true,version:nextVersion(),progress:100,message:'下载已校验，点击重启并更新'},
         'update-error':{status:'error',message:'连接 GitHub 失败或下载中断，请检查网络后重试。'},
         'update-blocked':{status:'ready',available:true,version:nextVersion(),progress:100,message:'下载已校验，点击重启并更新'},
         'update-source':{status:'available',available:true,version:nextVersion(),installable:false,message:'发现新版本'},
-        'update-notes':{status:'available',available:true,version:nextVersion(),notes:'改善自动登录验证。\n统一联系与支持排版。\n支持内置版本更新。\n'.repeat(8),message:'发现新版本'}
+        'update-notes':{status:'available',available:true,version:nextVersion(),notes:'改善登录完成提示。\n统一联系与支持排版。\n支持内置版本更新。\n'.repeat(8),message:'发现新版本'}
       };
       if(updates[which])Object.assign(state.update,updates[which]);
       if(which==='update-blocked')state.reauth={email:state.accounts[4].email,previous:state.current,phase:'login'};

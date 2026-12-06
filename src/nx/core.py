@@ -199,7 +199,6 @@ class Service:
         self._login_observation = None
         self._login_cancel = threading.Event()
         self._login_commit = threading.RLock()
-        self.browser_login = None
         self._mfa_pending = {}
         self._authenticator_pending = {}
         self.query = query or Query(paths, lambda: self.state.get('settings'))
@@ -810,41 +809,11 @@ class Service:
         with self.desktop_gate:
             work()
 
-    def _close_browser_login(self):
-        with self._login_commit:
-            if self.browser_login:
-                self.browser_login.close()
-                self.browser_login = None
-
-    def _open_browser_login(self, session):
-        if session:
-            with self._login_commit:
-                self.browser_login = session
-                try:
-                    session.start()
-                except Exception:
-                    self._close_browser_login()
-                    raise RuntimeError('独立浏览器登录启动失败，请取消并恢复') from None
-
-    def _browser_status(self, pending):
-        if not pending or not pending.get('browser'):
-            return None
-        session = self.browser_login
-        if not session or session.error:
-            return 'interrupted'
-        if not session.email:
-            return 'browser'
-        actual = identity(self.paths.auth)[0] or ''
-        return None if actual.casefold() == session.email.casefold() else 'wrong'
-
     def _add_login_status(self, pending=None, emails=None):
         """Describe the external desktop login without persisting its identity."""
         pending = self.state.get('adding') if pending is None else pending
         if not pending or pending.get('phase') != 'login':
             return 'inactive'
-        browser_status = self._browser_status(pending)
-        if browser_status:
-            return browser_status
         email, account_id = identity(self.paths.auth)
         if not email or not account_id:
             return 'waiting'
@@ -868,9 +837,6 @@ class Service:
     def _login_status(self, kind, pending):
         if not pending or pending.get('phase') != 'login':
             return 'inactive'
-        browser_status = self._browser_status(pending)
-        if browser_status:
-            return browser_status
         actual = identity(self.paths.auth)
         if not all(actual):
             return 'waiting'
@@ -879,13 +845,11 @@ class Service:
         return self._add_login_status(pending)
 
     def _login_message(self, status):
-        return {'browser': '请在独立浏览器完成登录和所需验证',
-                'interrupted': '授权已中断，请取消后重新开始',
-                'waiting': '等待在 ChatGPT 中完成登录，完成后自动验证并保存',
-                'ready': '已检测到登录，正在准备自动验证',
-                'wrong': '登录的不是待恢复账号，请重新选择正确账号',
-                'existing': '这个账号已经在清单里，请登录新账号',
-                'unchanged': '当前仍是原账号，请登录新账号',
+        return {'waiting': '等待登录',
+                'ready': '正在核对账号',
+                'wrong': '登录账号与目标账号不一致',
+                'existing': '账号已存在',
+                'unchanged': '仍是原账号',
                 'inactive': '正在准备登录窗口'}.get(status, '等待完成登录')
 
     def tick_login(self, now=None):
@@ -900,9 +864,6 @@ class Service:
             self._login_observation = None
             self.login_progress = None
             return False
-        with self._login_commit:
-            if self.browser_login and pending.get('browser'):
-                self.browser_login.poll()
         status = self._login_status(kind, pending)
         key = (kind, pending.get('id'), pending.get('email'), pending.get('previous'),
                status, fingerprint(self.paths.auth))
@@ -930,8 +891,6 @@ class Service:
                     or fingerprint(self.paths.auth) != digest):
                 raise RuntimeError('登录操作已取消或账号发生变化；尚未保存')
         unchanged()
-        if self._browser_status(pending):
-            raise RuntimeError('等待浏览器回调并核对账号')
         target = pending.get('target') if kind == 'adding' else pending.get('email')
         if target and target.lower() != str(expected[0] or '').lower():
             raise RuntimeError('登录的账号与所选账号不一致，请确认后重试')
@@ -972,11 +931,6 @@ class Service:
                 write_credential_bytes(self.paths.snapshot(expected[0]), verified_bytes)
                 if identity(self.paths.snapshot(expected[0])) != expected:
                     raise RuntimeError('保存后的账号身份不一致，请保留登录流程并重试')
-            if pending.get('browser'):
-                self.phase('打开已验证账号的桌面端')
-                self.runner('-LaunchOnly')
-                if identity(self.paths.auth) != expected:
-                    raise RuntimeError('桌面端账号与已验证账号不一致，请保留会话并重试')
             if kind == 'adding':
                 self.accounts.activate(expected[0])
                 # Participation is selected on first verified addition; the
@@ -993,7 +947,6 @@ class Service:
                     return settings
                 self.state.change('settings', participate)
             self.state.update(**{key: None})
-        self._close_browser_login()
         if checked.get('ok'):
             checked.update(email=expected[0], **credential_metadata(self.paths.auth))
             self._store_quota(checked)
@@ -1405,7 +1358,7 @@ class Service:
                 resets.append(now)
         return min(resets) if resets else None
 
-    def reauth_start(self, email, *, browser=False):
+    def reauth_start(self, email):
         if email not in self.accounts.all():
             return {'ok': False, 'error': '账号不在清单中'}
         pending = self.state.get('reauth')
@@ -1414,8 +1367,6 @@ class Service:
         previous = pending.get('previous') if pending else self.accounts.current()
         self._login_cancel.clear()
         workflow_id = uuid.uuid4().hex
-        from .browser_login import BrowserLogin
-        session = BrowserLogin(self.paths) if browser else None
         expected_email, expected_id = identity(self.paths.snapshot(email))
         if not expected_email or not expected_id:
             return {'ok': False, 'error': '账号快照不完整，无法安全重新登录'}
@@ -1425,12 +1376,8 @@ class Service:
             try:
                 # Reuse the add-account transaction: preserve the current
                 # snapshot, remove only live auth, then open a clean login.
-                if browser:
-                    self.runner('-Park', '-DeferLaunch')
-                else:
-                    self.runner('-Park')
-                self._open_browser_login(session)
-                self.state.update(reauth={'id': workflow_id, 'email': email, 'previous': previous, 'phase': 'login', **({'browser': True} if browser else {})})
+                self.runner('-Park')
+                self.state.update(reauth={'id': workflow_id, 'email': email, 'previous': previous, 'phase': 'login'})
                 self._record_current()
             except Exception:
                 self.state.update(reauth={'email': email, 'previous': previous,
@@ -1450,7 +1397,6 @@ class Service:
             self.notify()
             return {'ok': True, 'accepted': False}
         def work():
-            self._close_browser_login()
             self.phase('恢复重新登录前的账号')
             previous = pending.get('previous')
             if previous:
@@ -1483,29 +1429,23 @@ class Service:
                           lambda: self._serialize_desktop(work), allow_reauth=True,
                           interruptible=True, cancel_event=cancel, source='login-auto' if automatic else 'manual')
 
-    def add_start(self, email=None, *, browser=False):
+    def add_start(self, email=None):
         target = str(email or '').strip()
         if target and (self.vault is None or self.vault.get(target) is None):
             return {'ok': False, 'error': '请先保存这个账号的登录资料'}
         if target and any(target.lower() == value.lower() for value in self.accounts.all()):
-            return self.reauth_start(next(value for value in self.accounts.all() if value.lower() == target.lower()), browser=browser)
+            return self.reauth_start(next(value for value in self.accounts.all() if value.lower() == target.lower()))
         if self.state.get('adding'):
             return {'ok': False, 'error': '已在添加流程中'}
         previous = identity(self.paths.auth)[0]
         self._login_cancel.clear()
         workflow_id = uuid.uuid4().hex
-        from .browser_login import BrowserLogin
-        session = BrowserLogin(self.paths) if browser else None
         def work():
             self.state.update(adding={'id': workflow_id, 'target': target, 'previous': previous, 'phase': 'parking'})
             self.phase('保存当前账号 · 打开登录窗口')
             try:
-                if browser:
-                    self.runner('-Park', '-DeferLaunch')
-                else:
-                    self.runner('-Park')
-                self._open_browser_login(session)
-                self.state.update(adding={'id': workflow_id, 'target': target, 'previous': previous, 'phase': 'login', **({'browser': True} if browser else {})})
+                self.runner('-Park')
+                self.state.update(adding={'id': workflow_id, 'target': target, 'previous': previous, 'phase': 'login'})
                 self._record_current()
             except Exception:
                 self.state.update(adding={'previous': previous, 'phase': 'needs_recovery'})
@@ -1847,7 +1787,6 @@ class Service:
         if not pending:
             return {'ok': True, 'accepted': False}
         def work():
-            self._close_browser_login()
             self.phase('恢复添加前的账号')
             if pending.get('previous'):
                 self.runner('-To', pending['previous'])
@@ -1871,8 +1810,6 @@ class Service:
             return {'ok': False, 'error': '当前仍是添加前的账号，请先登录新账号'}
         if status == 'existing':
             return {'ok': False, 'error': '这个账号已经在清单里，无需重复添加'}
-        if status != 'ready':
-            return {'ok': False, 'error': self._login_message(status)}
         expected, digest = identity(self.paths.auth), fingerprint(self.paths.auth)
         cancel = threading.Event()
         def work():
