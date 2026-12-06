@@ -420,7 +420,6 @@
     const saved=ui.history.pop();if(!saved){closeSheet();return;}
     ui.scope=saved.scope;show(saved.page,saved.email,false,saved);
   }
-  const loginButtonLabel=entry=>entry?.has_password?'开始自动登录':'打开登录窗口';
   const link=(i,label,action,attrs='',description='')=>`<button class="link-row" data-action="${action}" ${attrs}>${i?icon(i):''}<span${description?' class="settings-link-copy"':''}>${esc(label)}${description?`<small>${esc(description)}</small>`:''}</span>${icon('chevron')}</button>`;
   const settingsGroup=(label,...groups)=>`<section class="settings-section"><h3 class="settings-heading">${esc(label)}</h3>${groups.map(content=>`<div class="settings-list${ui.page==='data-transfer'?' panel-list':''}">${content}</div>`).join('')}</section>`;
   const detail=(label,value,hint='')=>`<div class="detail-line detail-item detail-value-row"><span>${esc(label)}</span><span class="right"><strong>${esc(value)}</strong>${hint?`<small>${esc(hint)}</small>`:''}</span></div>`;
@@ -556,14 +555,14 @@
             symbol:draft.problem?'info':ready||ui.email&&!data.adding?'check':'clock'})):''}`;
         foot=data.adding?button('cancel-add','取消并恢复')+button('finish-add','重试验证','primary',!ready)
           :savingForm?button('back','返回')+button('add-save','保存资料','primary')
-          :button('back','返回')+button('start-add',loginButtonLabel(entry)+' '+icon('arrow'),'primary');
+          :button('back','返回')+button('start-add','打开登录窗口 '+icon('arrow'),'primary');
         break;
       }
       case 'reauth': {
         if(!a){closeSheet();return;}
         title='重新登录';const pending=data.reauth?.email===a.email,started=pending&&data.reauth.phase!=='ready';
         body=`<div class="confirm-mark">${icon('user')}</div><h3 class="confirm-title">重新登录<br>${esc(name(a))}。</h3><p class="note">${started?'请在 ChatGPT 中完成“继续登录”或网页登录，完成后自动验证并保存。':'会重启桌面端，暂时退出当前账号。'}</p>${statusRegion(statusBar({text:data.operation?data.operation.phase:data.login_progress?.message|| (started?'等待完成登录 · 此面板保持在台前':'取消可恢复原账号。'),tone:data.operation?'progress':'neutral',className:'flow-status'}))}`;
-        foot=started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:`<button class="control control--large secondary" data-action="${pending?'cancel-reauth':'back'}">返回</button><button class="control control--large primary control--confirmation" data-action="start-reauth" ${attr} ${disabled()}>${loginButtonLabel(window.NXVault.find(data,a.email))}</button>`;break;}
+        foot=started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:`<button class="control control--large secondary" data-action="${pending?'cancel-reauth':'back'}">返回</button><button class="control control--large primary control--confirmation" data-action="start-reauth" ${attr} ${disabled()}>打开登录窗口</button>`;break;}
       case 'scenarios':
         title='演示场景';body=`<div class="menu-list">${[['default','正常 · 含 1 个失败账号'],['detail-dense','详情含双额度与 Credits'],['banked-partial','重置次数有部分详情'],['banked-unknown','重置次数未提供'],['resume-progress','任务接续中'],['resume-waiting','等待可用接力账号'],['resume-failed','任务接续失败'],['reauth','账号需要重新登录'],['chatgpt-off','ChatGPT 桌面端未运行'],['complete','所有账号用量可读'],['usage-empty','所有用量均未提供'],['stale','额度缓存过期'],['expired','窗口到点待核验'],['fail-switch','下一次接力失败'],['many','14 个账号'],['empty','空账号清单'],['member-none','会员日期未提供']].map(([key,label])=>`<button class="control control--large secondary" data-action="scenario" data-value="${key}">${label}</button>`).join('')}</div>`;break;
       case 'error':

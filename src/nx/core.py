@@ -199,9 +199,6 @@ class Service:
         self._login_observation = None
         self._login_cancel = threading.Event()
         self._login_commit = threading.RLock()
-        self._fill_gate = threading.Lock()
-        self._fill_state = {}
-        self._fill_workflow = None
         self._mfa_pending = {}
         self._authenticator_pending = {}
         self.query = query or Query(paths, lambda: self.state.get('settings'))
@@ -875,9 +872,8 @@ class Service:
             if not observed or observed['key'] != key:
                 self._login_observation = observed = {
                     'key': key, 'since': now, 'attempts': 0, 'next': now, 'blocked': False}
-                if status != 'waiting' or self._fill_workflow != pending.get('id'):
-                    self.login_progress = {'kind': kind, 'status': status,
-                                           'message': self._login_message(status)}
+                self.login_progress = {'kind': kind, 'status': status,
+                                       'message': self._login_message(status)}
                 self.notify()
             if (status != 'ready' or self.operation or observed['blocked'] or self.stop.is_set() or self._login_cancel.is_set()
                     or now - observed['since'] < 2 or now < observed['next'] or observed['attempts'] >= 3):
@@ -886,52 +882,6 @@ class Service:
             observed['next'] = now + 60
         result = self.reauth_finish(automatic=True) if kind == 'reauth' else self.add_finish(automatic=True)
         return bool(result.get('accepted'))
-
-    def tick_login_fill(self):
-        """Advance only the selected account in an explicit login workflow."""
-        from . import login_driver
-        kind, pending = self._login_pending()
-        if (not pending or pending.get('phase') != 'login' or self.operation
-                or self._login_cancel.is_set() or self.stop.is_set()
-                or self._login_status(kind, pending) != 'waiting' or self.vault is None):
-            return None
-        target = pending.get('email') if kind == 'reauth' else pending.get('target')
-        entry = self.vault.get(target)
-        if entry is None or not self._fill_gate.acquire(blocking=False):
-            return None
-        try:
-            if not self.desktop_gate.acquire(blocking=False):
-                return None
-            try:
-                if self._login_pending() != (kind, pending) or self.operation or self._login_cancel.is_set():
-                    return None
-                workflow = pending.get('id')
-                if self._fill_workflow != workflow:
-                    self._fill_workflow, self._fill_state = workflow, {}
-                if self._fill_state.get('stop'):
-                    return None
-                result = login_driver.advance(self.paths.resources / 'login_fill.ps1', entry, self._fill_state)
-                if self._login_pending() != (kind, pending) or self._login_cancel.is_set():
-                    return None
-                if result['action'] == 'stop':
-                    self.vault.record_login(entry.email, result.get('result', 'stopped'))
-                    message = result['message']
-                elif result.get('reason') == 'code_expiring':
-                    message = '等待下一组 2FA 验证码'
-                elif result['action'] == 'wait' and result.get('reason') != 'already_filled':
-                    message = '等待桌面端登录'
-                else:
-                    message = {'email': '已填入邮箱，等待下一步', 'password': '已填入密码，等待下一步',
-                               'otp': '已填入 2FA 验证码，等待登录完成'}.get(result.get('step'), '等待桌面端登录')
-                with self.lock:
-                    self.login_progress = {'kind': kind, 'status': 'manual' if result['action'] == 'stop' else 'filling',
-                                           'message': message}
-                self.notify()
-                return result
-            finally:
-                self.desktop_gate.release()
-        finally:
-            self._fill_gate.release()
 
     def _complete_login(self, kind, pending, expected, digest, cancel):
         key = 'reauth' if kind == 'reauth' else 'adding'
@@ -2209,16 +2159,6 @@ class Service:
                     self.log.warning('login_watch_failed')
                     self.stop.wait(2)
         threading.Thread(target=watch_login, name='nx-login-watch', daemon=True).start()
-
-        def watch_login_fill():
-            while not self.stop.wait(2):
-                try:
-                    self.tick_login_fill()
-                except Exception:
-                    self._fill_state['stop'] = 'stopped'
-                    self.login_progress = {'status': 'manual', 'message': '自动填入已停止，请继续手动登录'}
-                    self.notify()
-        threading.Thread(target=watch_login_fill, name='nx-login-fill', daemon=True).start()
 
         def watch_usage_limit():
             from .limit_watch import UsageLimitWatcher
