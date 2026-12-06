@@ -202,8 +202,12 @@ class LoginWindowTests(test_core.unittest.TestCase):
             log=test_core.Mock())
         panel = Desktop(service)
         panel.window, panel.visible = object(), True
-        panel.hide(reason='focus')
-        self.assertTrue(panel.visible)
+        for phase in ('add_start', 'reauth_start', None):
+            service.operation = {'kind': phase, 'id': 'starting'} if phase else None
+            self.assertEqual(panel._login_workflow(), 'starting' if phase else 'fixture')
+            for reason in ('blur', 'focus', 'outside'):
+                panel.hide(reason=reason)
+                self.assertTrue(panel.visible)
         form = test_core.Mock()
         with patch.object(panel, '_form', return_value=form), patch.object(panel, '_set_panel_topmost'), \
              patch.object(panel, '_post_script'), patch.object(panel, '_dispatch_ui', side_effect=lambda f:f()):

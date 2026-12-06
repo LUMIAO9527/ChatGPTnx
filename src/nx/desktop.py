@@ -1032,6 +1032,9 @@ class Desktop:
         return bool(operation and operation.get('kind') == 'switch')
 
     def _login_workflow(self):
+        operation = getattr(self.service, 'operation', None)
+        if operation and operation.get('kind') in ('add_start', 'reauth_start'):
+            return operation['id']
         state = getattr(self.service, 'state', None)
         if not state:
             return None
@@ -1146,7 +1149,8 @@ class Desktop:
 
     def hide(self, *args, reason='user'):
         if (reason in ('blur', 'focus', 'outside')
-                and (getattr(self, 'native_dialog', False) or getattr(self, '_credentials_expanded', False))):
+                and (getattr(self, 'native_dialog', False) or getattr(self, '_credentials_expanded', False)
+                     or self._login_workflow())):
             return
         # The first-run bootstrap panel must outlive every automatic foreground
         # or style change: the native folder dialog takes the foreground while
@@ -1158,8 +1162,6 @@ class Desktop:
                 self._close_setup()
             return
         if reason in ('blur', 'focus'):
-            if self._login_workflow():
-                return
             if self._account_switch_active():
                 return
             if self._relay_restore and chatgpt_foreground():
