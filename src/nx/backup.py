@@ -26,6 +26,7 @@ MAX_SIZE=32*1024*1024
 PORTABLE_SETTINGS={'appearance','window_material','notify_low','notify_reset_expiry','notify_credential',
                    'auto_relay','auto_relay_excluded','early_anchor','early_anchor_accounts',
                    'task_continuation','resume_message','poll_minutes','query_timeout','query_workers'}
+ACCOUNT_SETTINGS = ('auto_relay_excluded', 'early_anchor_accounts')
 JOURNAL='transfer-transaction.json'
 
 def dump(value):
@@ -237,7 +238,7 @@ def validate(document):
         if (not isinstance(settings, dict) or any(k not in PORTABLE_SETTINGS or not valid_setting(k, v)
                                                 for k, v in settings.items())):
             raise ValueError('备份设置不合法')
-        for field in ('auto_relay_excluded', 'early_anchor_accounts'):
+        for field in ACCOUNT_SETTINGS:
             if field in settings and (len(settings[field]) > 100 or any(safe_email(e) != e for e in settings[field])):
                 raise ValueError('备份接力账号设置不合法')
         result['settings'] = copy.deepcopy(settings)
@@ -348,7 +349,12 @@ class Backups:
                     item.update(quota=cache.get(email),usage=s.state.get('usage').get(email))
                 rows.append(item)
             document={'schema':1,'created_at':int(time.time()),'accounts':rows}
-            if options.get('preferences'):document['settings']={k:v for k,v in s.state.get('settings').items() if k in PORTABLE_SETTINGS}
+            if options.get('preferences'):
+                settings = {k:v for k,v in s.state.get('settings').items() if k in PORTABLE_SETTINGS}
+                for key in ACCOUNT_SETTINGS:
+                    if key in settings:
+                        settings[key] = [email for email in settings[key] if email.casefold() in seen]
+                document['settings'] = settings
             document=validate(document);encrypted=seal(document,password)
             path=assert_safe_path(Path(path))
             if path.suffix.lower()!='.nxbackup':raise ValueError('请选择 .nxbackup 文件')
@@ -389,7 +395,8 @@ class Backups:
         with self.exclusive():
             s=self.service;paths=s.paths;candidate=copy.deepcopy(s.state.value);emails=s.accounts.all()
             active={e.casefold():e for e in emails};archived={r['email'].casefold():r for r in s.accounts.archived()}
-            writes={};added=merged=needs=0
+            writes={};added=merged=needs=usage_count=0
+            imported_active = {}
             quotas={r['email']:r for r in candidate['cache'].get('accounts',[])}
             for row in self.document['accounts']:
                 if row['email'] not in selected:continue
@@ -403,6 +410,8 @@ class Backups:
                 else:
                     target=paths.snapshot(email)
                     if folded not in active:emails.append(email);active[folded]=email
+                if folded in active:
+                    imported_active[folded] = email
                 raw=credential(row.get('credential'),row['email'])
                 bound=not target.exists() or row.get('identity_key')==account_identity_key(target,email)
                 if raw is not None and not target.exists():writes[target]=encode_credential_bytes(raw)
@@ -413,17 +422,32 @@ class Backups:
                                                  if old.get(k) or incoming_meta.get(k)}
                 if bound and options.get('usage'):
                     incoming=row.get('quota')
-                    if incoming and stamp(incoming)>stamp(quotas.get(email)):quotas[email]={**incoming,'email':email}
-                    candidate['usage'][email]=merge_usage(candidate['usage'].get(email),row.get('usage')) or {}
+                    updated_quota = bool(incoming and stamp(incoming)>stamp(quotas.get(email)))
+                    if updated_quota:
+                        quotas[email] = {**incoming,'email':email}
+                    old_usage = candidate['usage'].get(email)
+                    merged_usage = merge_usage(old_usage,row.get('usage'))
+                    if merged_usage != old_usage:
+                        candidate['usage'][email] = merged_usage
+                    if updated_quota or merged_usage != old_usage:
+                        usage_count += 1
                 if bound and stamp(row.get('subscription'))>stamp(candidate['subscriptions'].get(email)):
                     candidate['subscriptions'][email]=copy.deepcopy(row['subscription'])
             if not added and not merged:raise ValueError('没有需要导入的账号')
             candidate['cache']['accounts']=list(quotas.values())
             candidate['usage_revision']=candidate.get('usage_revision',0)+1
-            if options.get('preferences') and self.document.get('settings') is not None:
+            applied_settings = bool(options.get('preferences') and self.document.get('settings'))
+            if applied_settings:
                 portable=copy.deepcopy(self.document['settings'])
-                for key in ('auto_relay_excluded','early_anchor_accounts'):
-                    if key in portable:portable[key]=[e for e in portable[key] if e in emails]
+                for key in ACCOUNT_SETTINGS:
+                    if key not in portable:
+                        continue
+                    kept = [e for e in candidate['settings'][key] if e.casefold() not in imported_active]
+                    incoming = dict.fromkeys(imported_active[e.casefold()] for e in portable[key]
+                                             if e.casefold() in imported_active)
+                    portable[key] = kept + list(incoming)
+                    if len(portable[key]) > 100:
+                        raise ValueError('合并后的接力或预热名单超过 100 个账号')
                 candidate['settings'].update(portable)
             comments=[]
             if paths.order.exists():comments=[l for l in paths.order.read_text(encoding='utf-8-sig').splitlines() if l.strip().startswith('#')]
@@ -439,4 +463,4 @@ class Backups:
                     else:s.resumer.cancel_active()
                 except Exception:s.log.warning('import_resume_settings_sync_failed')
         s.notify()
-        return {'ok':True,'added':added,'merged':merged,'needs_login':needs}
+        return {'ok':True,'added':added,'merged':merged,'needs_login':needs,'usage_count':usage_count,'preferences_applied':applied_settings}

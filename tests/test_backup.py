@@ -90,6 +90,36 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(result['merged'],1);self.assertEqual(self.second.paths.snapshot(self.email).read_bytes(),before)
         self.assertEqual(self.second.state.get('account_meta')[self.email]['alias'],'本机昵称')
         self.assertEqual(self.second.state.get('usage')[self.email]['dailyUsageBuckets'][0]['tokens'],200)
+    def test_partial_transfer_scopes_account_settings_on_both_computers(self):
+        local = 'local@example.com'
+        skipped = 'skip@example.com'
+        self.first.accounts.write([self.email, skipped, local])
+        self.first.state.setting(auto_relay_excluded=[self.email.upper(), local],
+                                 early_anchor_accounts=[self.email])
+        self.second.accounts.write([local, skipped])
+        self.second.state.setting(auto_relay_excluded=[skipped], early_anchor_accounts=[local])
+        self.export(accounts=[self.email, skipped])
+        saved = unseal(self.file.read_bytes(), self.password)
+        self.assertNotIn(local, saved['settings']['auto_relay_excluded'])
+        # Earlier backups included settings for every source account.
+        saved['settings']['auto_relay_excluded'].append(local)
+        self.file.write_bytes(seal(saved,self.password))
+        self.unlock()
+        result = self.apply(accounts=[self.email, skipped], merge='skip')
+        settings = self.second.state.get('settings')
+        self.assertEqual(settings['auto_relay_excluded'], [skipped, self.email])
+        self.assertEqual(settings['early_anchor_accounts'], [local, self.email])
+        self.assertEqual(result['usage_count'], 1)
+        self.assertTrue(result['preferences_applied'])
+
+    def test_absent_attachments_do_not_create_empty_usage_rows(self):
+        self.export(usage=False, preferences=False)
+        preview = self.unlock()
+        self.assertFalse(preview['usage'] or preview['preferences'])
+        result = self.apply()
+        self.assertFalse(result['usage_count'] or result['preferences_applied'])
+        self.assertEqual(self.second.state.get('usage'), {})
+
     def test_duplicate_skip_does_not_write(self):
         self.second.accounts.write([self.email]);write_credential_bytes(self.second.paths.snapshot(self.email),auth(self.email))
         self.export();self.unlock();before=self.second.state.path.read_bytes()

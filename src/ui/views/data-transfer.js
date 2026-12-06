@@ -12,7 +12,7 @@ window.NXDataTransfer = (() => {
     state={selected:new Set(c.data.accounts.map(a=>a.email)),usage:true,preferences:true,archived:false,
       password:'',confirm:'',exportStage:'edit',importStage:'choose',file:'',unlock:'',error:'',
       merge:'merge',importSelected:new Set(),keep:true,uninstallStage:'confirm',blocked:false,
-      imported:false,openAccounts:false,loadedAccounts:null,archivedCount:0,exportFilename:'',result:null,pending:false};
+      imported:false,openAccounts:false,loadedAccounts:null,attachments:{usage:true,preferences:true},archivedCount:0,exportFilename:'',result:null,pending:false};
   }
   function init(params,c){reset(c);window.NXDataDemo?.init(params,c,state);}
   function button(c,text,action,options={}){
@@ -169,7 +169,7 @@ window.NXDataTransfer = (() => {
       const chooser=window.NXComponents.pagedList(c,'import-accounts',f,a=>`<div class="transfer-account collection-row"><span class="transfer-copy"><strong title="${c.esc(c.name(a))}">${c.esc(c.name(a))}</strong><small title="${c.esc(a.email)}">${c.esc(a.email)}</small></span><span class="transfer-state">${a.duplicate?'已存在':'新增'}</span>${c.selectionButton({label:'导入 '+c.name(a),checked:state.importSelected.has(a.email),action:'import-account',email:a.email})}</div>`,{label:'导入账号'});
       body=`<p class="transfer-intro">备份包含 ${f.length} 个账号，${f.filter(a=>a.duplicate).length} 个已在此设备。</p>${window.NXSettingsContent.disclosure(c,'import-accounts','选择账号',chooser,`${state.importSelected.size} 个`)}
         <section class="transfer-merge"><h3>重复账号</h3>${c.segmented({label:'重复账号处理',action:'import-merge',options:[['merge','合并资料'],['skip','跳过']],value:state.merge,className:'compact'})}<p class="transfer-help">${state.merge==='merge'?'保留现有昵称，补充缺失资料；用量按日期合并，重复记录保留较新的一份。':'仅导入此设备尚未保存的账号。'}</p></section>
-        <div class="transfer-card">${option(c,'用量与额度','恢复历史统计与最近一次额度记录','usage',state.usage)}${option(c,'通用设置','应用备份中的外观、通知与接续消息','preferences',state.preferences)}</div><p class="transfer-help">额度保留原采集时间，导入后刷新。</p>${error()}`;
+        ${state.attachments.usage||state.attachments.preferences?`<div class="transfer-card">${state.attachments.usage?option(c,'用量与额度','历史统计与最近一次额度记录','usage',state.usage):''}${state.attachments.preferences?option(c,'通用设置','外观、通知与接续消息','preferences',state.preferences):''}</div>`:''}${error()}`;
       const n=totals.added+(state.merge==='merge'?totals.merged:0);
       foot=button(c,`确认导入 ${n} 个账号`,'import-start',{confirm:true,disabled:!n});
     }else if(state.importStage==='working'){
@@ -178,7 +178,7 @@ window.NXDataTransfer = (() => {
     }else{
       const n=state.result||importCounts(c),needs=state.result?.needs_login??n.rows.filter(a=>a.needsLogin).length;
       body=outcome(c,'导入完成',`新增 ${n.added} 个账号${state.merge==='merge'&&n.merged?`，合并 ${n.merged} 个账号资料`:''}。`,
-        `<div class="transfer-facts"><div><span>用量与额度</span><strong>${state.usage?'已恢复':'未导入'}</strong></div><div><span>通用设置</span><strong>${state.preferences?'已恢复':'未导入'}</strong></div></div>${needs?`<p class="transfer-help">${needs} 个账号需要重新登录，可在账号详情中继续。</p>`:''}`);
+        `<div class="transfer-facts"><div><span>用量与额度</span><strong>${state.result?.usage_count!=null?(state.result.usage_count?`${state.result.usage_count} 个账号`:'未变更'):(state.usage?'已恢复':'未导入')}</strong></div><div><span>通用设置</span><strong>${(state.result?.preferences_applied??state.preferences)?'已恢复':'未导入'}</strong></div></div>${needs?`<p class="transfer-help">${needs} 个账号需要重新登录，可在账号详情中继续。</p>`:''}`);
       foot=button(c,'查看账号','import-finish');
     }
     return {title:'导入备份',body,foot,cls:'transfer-body',footClass:'transfer-footer'};
@@ -259,7 +259,7 @@ window.NXDataTransfer = (() => {
       if(current!==ticket)return;
       if(!result?.ok)throw new Error(result?.error||'无法解锁备份');
       state.loadedAccounts=result.accounts;state.importSelected=new Set(result.accounts.map(a=>a.email));
-      state.usage=result.usage;state.preferences=result.preferences;state.importStage='review';state.unlock='';
+      state.attachments={usage:!!result.usage,preferences:!!result.preferences};state.usage=result.usage;state.preferences=result.preferences;state.importStage='review';state.unlock='';
     }catch(error){if(current===ticket)state.error=error.message;}
     finally{if(current===ticket){state.pending=false;c.render();}}
   }
