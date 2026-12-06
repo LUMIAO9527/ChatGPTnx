@@ -438,6 +438,21 @@ class Bridge:
 
     def mfa_commit(self, payload): return self._service.mfa_commit(payload)
     def mfa_cancel(self, payload): return self._service.mfa_cancel(payload)
+    def read_account_clipboard(self):
+        import win32clipboard
+        from win32con import CF_UNICODETEXT
+        try:
+            win32clipboard.OpenClipboard()
+            try:
+                text = win32clipboard.GetClipboardData(CF_UNICODETEXT)
+                if isinstance(text, str) and len(text) <= 8192:
+                    return text
+            finally:
+                win32clipboard.CloseClipboard()
+        except OSError:
+            pass
+        return ''
+
     def copy_text(self, text):
         if not isinstance(text, str) or not text or '\x00' in text:
             return {'ok': False, 'error': '没有可复制的内容'}

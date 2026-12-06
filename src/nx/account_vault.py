@@ -128,7 +128,11 @@ def material_fields(material='', exchange_url=''):
 
 
 def parse_line(line):
-    parts = [part.strip() for part in re.split(r'-{4,}|\||\t+', line.strip())]
+    match = re.search(r'-{4,}|\||\t+', line.strip())
+    if not match:
+        raise VaultError('未识别账号资料的分隔符')
+    separator = match.group()
+    parts = [part.strip() for part in line.strip().split(separator)]
     if not 2 <= len(parts) <= 4:
         raise VaultError('请使用邮箱、密码、2FA 资料和可选兑换链接')
     fields = {'email': _clean_email(parts[0]), 'password': _clean_password(parts[1])}
@@ -233,12 +237,14 @@ class Vault:
     # ---- writes --------------------------------------------------------
     def put(self, email: object, *, password: object = None, secret: object = None,
             label: object = None, exchange_code=None, exchange_url=None,
-            recovery_codes=None, secret_source=None, migrated_at=None) -> Entry:
+            recovery_codes=None, secret_source=None, migrated_at=None, create_only=False) -> Entry:
         """Create or update one entry. Omitted fields keep their stored value."""
         clean_email = _clean_email(email)
         key = clean_email.lower()
         with self._lock:
             current = self._entries.get(key)
+            if create_only and current is not None:
+                raise VaultError("这个邮箱已有登录资料")
             # Omitted fields keep their stored value; a new entry starts from an empty base.
             base = current if current is not None else Entry(email=clean_email)
             new_password = base.password if password is None else _clean_password(password)

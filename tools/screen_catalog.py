@@ -89,7 +89,7 @@ add(G,'resume-collapsed','接续记录 · 折叠进行中',route='resume',scenar
 add(G,'resume-clear','清理已结束记录 · 确认',route='resume',scenario='resume-history',steps=[click('resume-clear')])
 
 G='08 · 账号操作与确认'
-for key,label,sc in [('add-confirm','添加账号 · 重启确认',None),('add-opening','添加账号 · 正在打开','adding-opening'),('add-waiting','添加账号 · 等待登录','adding-home'),('add-ready','添加账号 · 登录就绪','adding-ready'),('add-unchanged','添加账号 · 仍是原账号','adding-unchanged'),('add-existing','添加账号 · 已在清单','adding-existing'),('add-saving','添加账号 · 保存中','adding-saving'),('add-cancelling','添加账号 · 恢复原账号','adding-cancelling')]:add(G,key,label,route='add',scenario=sc)
+for key,label,sc in [('add-confirm','添加账号 · 导入登录资料',None),('add-opening','添加账号 · 正在打开','adding-opening'),('add-waiting','添加账号 · 等待登录','adding-home'),('add-ready','添加账号 · 登录就绪','adding-ready'),('add-unchanged','添加账号 · 仍是原账号','adding-unchanged'),('add-existing','添加账号 · 已在清单','adding-existing'),('add-saving','添加账号 · 保存中','adding-saving'),('add-cancelling','添加账号 · 恢复原账号','adding-cancelling')]:add(G,key,label,route='add',scenario=sc)
 for key,label,sc in [('reauth','重新登录 · 重启确认','reauth'),('reauth-login','重新登录 · 等待验证','reauth-login'),('reauth-saving','重新登录 · 验证中','reauth-saving'),('reauth-cancelling','重新登录 · 恢复原账号','reauth-cancelling')]:add(G,key,label,route='reauth',scenario=sc,email='remote@example.com')
 add(G,'switch-confirm','切换账号 · 确认',route='confirm')
 add(G,'relay-confirm','账号接力 · 确认',route='confirm',kind='relay')

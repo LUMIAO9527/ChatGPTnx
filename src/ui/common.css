@@ -1021,3 +1021,23 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 :root[data-motion="on"] #app :is(.sheet-head,.detail-compact,.vault-form) button {
   --nx-press-scale:1;
 }
+
+.add-body:has(#add-fields:not([hidden]) > .vault-details) { padding-bottom:0; }
+.add-material .vault-details { padding-bottom:0; }
+.add-card { border-radius:var(--radius-card); }
+.add-import, .add-toggle { background:transparent; border:0; padding:0; cursor:pointer; }
+.add-import { display:flex; align-items:center; gap:inherit; flex:1; min-width:0; color:inherit; text-align:left; }
+.add-import .avatar { flex:none; }
+.add-import .identity-title strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.add-toggle { align-self:stretch; white-space:nowrap; }
+.add-toggle:hover, .add-toggle:focus-visible { color:var(--ink); }
+.add-toggle[aria-expanded="true"] .icon { transform:rotate(90deg); }
+.add-material #add-fields { padding-inline:12px; }
+.add-fields { padding:0; margin:0; min-width:0; border:0; }
+.add-fields label { display:flex; align-items:center; min-height:30px; border-top:1px solid var(--line); gap:8px; font-size:var(--font-body); }
+.add-fields label > span { flex:0 0 55px; }
+.add-fields input.field { min-width:0; flex:1; height:27px; min-height:27px; padding:3px 6px; background:transparent; border:1px solid transparent; border-radius:6px; font-size:var(--font-body); }
+.add-fields input.field:focus-visible { background:var(--surface); border-color:var(--muted); outline:none; }
+.add-fields input::placeholder { color:var(--muted); }
+.add-fields details { font-size:var(--font-caption); }
+.add-fields pre { white-space:pre-wrap; overflow-wrap:anywhere; }

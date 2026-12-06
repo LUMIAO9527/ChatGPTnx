@@ -59,13 +59,12 @@ window.NXVault = (() => {
     </label>`;
   }
 
-  function row(c, account) {
+  function credentialDetails(c, account, manage=true) {
     const {data, ui, esc, icon, actionButton} = c;
     const entry = find(data, account.email);
     const bindingActive = ui.binding?.email === account.email;
     const pending = bindingActive ? window.NXBinding.preview(ui.binding, data) : null;
     const verifier = pending ? {...pending, has_secret: true} : entry;
-    const expanded = ui.vaultExpanded.has(account.email);
     const editorState = ui.vaultEditor?.email === account.email ? ui.vaultEditor : null;
     const editing = !!editorState;
     const revealing = ui.vaultReveal?.email === account.email;
@@ -80,7 +79,7 @@ window.NXVault = (() => {
     if (editing) {
       password = editor(c);
     } else {
-      const edit = entry?.has_password
+      const edit = !manage ? '' : entry?.has_password
         ? tool('vault-edit', 'edit', '更新本机密码记录')
         : actionButton({
             action: 'vault-edit', content: '录入', label: '保存账号密码到 NX',
@@ -103,13 +102,13 @@ window.NXVault = (() => {
     const bindingAction = bindingActive ? 'binding-cancel' : 'vault-import-authenticator';
     const bindingAttrs = `aria-expanded="${bindingActive}" aria-controls="account-binding-form"
         ${bindingActive && ui.binding.busy ? 'disabled' : ''}`;
-    const replacement = entry?.has_secret
+    const replacement = manage && entry?.has_secret
       ? tool(bindingAction, bindingActive ? 'close' : 'edit',
           bindingActive ? '收起验证器绑定' : '重新绑定 2FA', bindingAttrs)
       : '';
     const authenticator = verifier?.has_secret
       ? remaining + replacement + (pending ? tool('binding-copy', 'copy', '复制验证码', codeAttrs) : copy('code', codeAttrs))
-      : actionButton({
+      : !manage ? '' : actionButton({
           action: bindingAction,
           content: bindingActive ? '收起' : '绑定', size: 'small', className: 'secondary',
           attrs: `data-email="${esc(account.email)}" ${bindingAttrs}`
@@ -122,14 +121,21 @@ window.NXVault = (() => {
         attrs: editorState.saving || !editorState.password ? 'disabled' : ''
       })}</div><span id="credential-error" class="field-feedback" role="alert"></span>` : '';
     const binding = bindingActive ? `<div id="account-binding-form" class="binding-inline">${window.NXBinding.content(c)}</div>` : '';
-    const body = expanded ? `<div id="vault-details" class="vault-details${editing ? ' credential-editor' : ''}"
+    return `<div id="vault-details" class="vault-details${editing ? ' credential-editor' : ''}"
         role="region" aria-label="密码与 2FA">
       <div class="vault-line"><span class="vault-label">邮箱</span>
         <strong class="mono" title="${esc(account.email)}">${esc(account.email)}</strong>${copy('email')}</div>
       ${password}
       <div class="vault-line vault-verifier" ${live ? `data-code-expires-at="${esc(verifier.code_expires_at)}"` : ''}><span class="vault-label">2FA</span>
         <strong class="mono vault-code${expiring ? ' danger' : ''}">${esc(codeText(verifier, live?.code || ''))}</strong>${authenticator}</div>
-      ${actions}${binding}</div>` : '';
+      ${actions}${binding}</div>`;
+  }
+
+  function row(c, account) {
+    const {ui, data, esc, icon} = c;
+    const expanded = ui.vaultExpanded.has(account.email);
+    const entry = find(data, account.email);
+    const body = expanded ? credentialDetails(c, account) : '';
     return `<div class="detail-vault detail-item control-container${expanded ? ' is-open' : ''}"
         data-disclosure="vault:${esc(account.email)}">
       <button class="detail-line detail-action vault-summary control-header" data-action="toggle-vault"
@@ -138,19 +144,44 @@ window.NXVault = (() => {
       </button>${body}</div>`;
   }
 
-  function savedAccounts(c) {
-    const entries = (c.data.vault || []).filter(entry =>
-      !c.data.accounts.some(account => account.email.toLowerCase() === entry.email.toLowerCase()));
-    if (!entries.length) return '';
-    const rows = window.NXComponents.pagedList(c, 'saved-login', entries, entry =>
-      `<div class="saved-login-row collection-row"><span class="collection-name"
-        title="${c.esc(entry.email)}">${c.esc(entry.label || entry.email)}</span>${c.actionButton({
-          action: 'vault-login', content: '登录', size: 'small', className: 'secondary',
-          attrs: `data-email="${c.esc(entry.email)}" ${c.disabled()}`
-        })}</div>`, {label: '已存登录资料'});
-    return window.NXSettingsContent.disclosure(c, 'saved-login', '使用已存资料', rows, String(entries.length));
+  function readDelivery(text) {
+    const fields = {email:'', password:'', material:''};
+    const lines = text.trim().split(/\r?\n/).filter(line => line.trim());
+    let problem = '';
+    if (lines.length === 1 && !/^(邮箱|账号|email)\s*[:：]/i.test(lines[0])) {
+      const separator = lines[0].match(/-{4,}|\||\t+/)?.[0];
+      const parts = separator ? lines[0].split(separator) : [lines[0]];
+      fields.email = parts[0].trim();
+      if (parts.length <= 3) {
+        fields.password = parts[1] ?? '';
+        fields.material = (parts[2] ?? '').trim();
+      } else problem = '分隔符有歧义，请核对密码和密钥。';
+    } else {
+      const labels = {邮箱:'email',账号:'email',email:'email',密码:'password',password:'password',
+        '2fa':'material','2fa密钥':'material',密钥:'material',totp:'material'};
+      const seen = new Set();
+      for (const line of lines) {
+        const match = line.match(/^\s*([^:：]+?)\s*[:：][ \t]?(.*)$/);
+        const key = match && labels[match[1].replace(/\s/g,'').toLowerCase()];
+        if (!key || seen.has(key)) { problem = '部分内容无法识别，请核对以下字段。'; continue; }
+        fields[key] = key === 'password' ? match[2] : match[2].trim();
+        seen.add(key);
+      }
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fields.email)) {
+      fields.email = '';
+      problem = '请填写账号邮箱。';
+    }
+    if (!fields.password) problem ||= '请填写账号密码。';
+    return {fields, problem, original:text};
   }
 
+  function addForm(draft, esc, locked) {
+    const inputs = [['email','邮箱','text','输入邮箱地址'],['password','密码','password','输入密码'],['material','2FA 密钥','password','选填']];
+    return '<fieldset class="add-fields" aria-label="登录资料" '+(locked?'disabled':'')+'>'+inputs.map(([key,label,type,placeholder]) =>
+      '<label><span>'+label+'</span><input placeholder="'+placeholder+'" class="field" id="add-'+key+'" type="'+type+'" autocomplete="off" spellcheck="false"></label>').join('') +
+      (draft.problem && draft.original ? '<details><summary>查看粘贴原文</summary><pre>'+esc(draft.original)+'</pre></details>' : '')+'</fieldset>';
+  }
   function imports(c) {
     const batch = `<div class="vault-import"><textarea class="field" id="vault-import" rows="3"
         spellcheck="false" aria-label="账号密码" placeholder="邮箱----密码">${c.esc(c.ui.vaultDraft || '')}</textarea>
@@ -161,5 +192,5 @@ window.NXVault = (() => {
     return window.NXSettingsContent.disclosure(c, 'credential-import', '导入账号密码', batch);
   }
 
-  return {find, stateText, codeText, codeWindow, updateCountdown, summary, row, editor, imports, savedAccounts};
+  return {find, stateText, codeText, codeWindow, updateCountdown, summary, row, credentialDetails, editor, imports, readDelivery, addForm};
 })();

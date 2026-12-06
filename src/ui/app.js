@@ -300,7 +300,10 @@
     event.preventDefault();
     viewport.scrollLeft+=delta*unit;
   },{passive:false});
+  let addDraft=null, addPending=null;
   function clearCredentialForms() {
+    addDraft=null;addPending=null;
+    sheet.querySelector('.add-fields')?.replaceChildren();
     const error=$('#credential-error');if(error)error.textContent='';
     ui.vaultEditor=null;
     clearBinding();
@@ -515,16 +518,40 @@
         title='任务接续';body=resumeContent();cls='resume-body';headActions=`<span class="resume-inline-clear-slot">${window.NXSettingsContent.resumeClearControl(viewContext())}</span>`;break;
       case 'remove':
         title='归档账号';body=`<div class="confirm-mark">${icon('archive')}</div><h3 class="confirm-title">收起 ${esc(name(a))}？</h3><p class="note">凭据归档保留，可以恢复；该账号的快捷键分配也会保留。</p>`;foot=`<button class="control control--large secondary" data-action="back">保留</button><button class="control control--large primary control--confirmation" data-action="execute-remove" ${attr} ${disabled()}>确认归档</button>`;break;
-      case 'add':
-        title='添加账号';{
-          const status=data.add_login_status,ready=status==='ready';
-          const heading=!data.adding?'添加新的账号':ready?'新账号已就绪':'等待新账号登录';
-          const copy=!data.adding?'将重启桌面端，打开登录窗口。':'完成登录后自动验证并保存；取消会恢复原账号。';
-          const state=data.operation?data.operation.phase:data.login_progress?.message|| (ready?'已检测到登录，准备自动验证':status==='unchanged'?'仍是添加前的账号，请登录新账号':status==='existing'?'这个账号已经在清单里':status==='waiting'?'等待登录新账号':'等待打开登录窗口');
-          const steps=`<ol class="add-progress"><li class="${ready?'done':'current'}">在 ChatGPT 桌面端登录新账号</li><li class="${ready?'current':''}">自动验证并保存</li></ol>`;
-          body=`<div class="confirm-mark">${icon(ready?'check':'plus')}</div><h3 class="confirm-title">${heading}</h3><p class="note">${copy}</p>${!data.adding?window.NXVault.savedAccounts(viewContext()):''}${steps}${statusRegion(statusBar({text:state,tone:data.operation?'progress':ready?'success':'neutral',symbol:ready?'check':'clock',className:'flow-status'}))}`;
-          foot=data.adding?`<button class="control control--large secondary" data-action="cancel-add">取消并恢复</button><button class="control control--large primary" data-action="finish-add" ${disabled()||!ready?'disabled':''}>重试验证</button>`:`<button class="control control--large secondary" data-action="back">返回</button><button class="control control--large primary control--confirmation" data-action="start-add" ${disabled()}>打开登录窗口</button>`;break;
-        }
+      case 'add': {
+        title='添加账号'; cls='add-body';
+        const button=(action,label,tone='secondary',off=false)=>actionButton({
+          action,content:label,tone,confirmation:action==='start-add',className:tone==='secondary'?'secondary':'',size:'large',attrs:busy()||addPending||off?'disabled':''});
+        const draft=addDraft??={fields:{email:data.add_state?.target||ui.email||'',password:'',material:''},problem:''};
+        const locked=!!(data.adding||ui.email||addPending||busy());
+        const ready=data.add_login_status==='ready';
+        const messages={existing:'这个账号已经在清单里',unchanged:'请在桌面端登录新账号'};
+        const progress=data.operation?.phase||data.login_progress?.message||messages[data.add_login_status]||(ready?'正在验证账号':'等待桌面端登录');
+        const message=data.adding?progress:draft.problem||draft.message||'等待打开登录窗口';
+        const email=ui.email||data.add_state?.target||'';
+        const entry=window.NXVault.find(data,email);
+        const expanded=draft.expanded??!!entry;
+        const savingForm=expanded&&!entry&&!data.adding;
+        body=`<div class="confirm-mark">${icon('plus')}</div>
+          <h3 class="confirm-title">添加新账号</h3><p class="note">将重启 ChatGPT 桌面端。</p>
+          <section class="add-material" aria-label="账号资料">
+            <div class="confirm-account add-card interaction-row">
+              <button class="add-import control--embedded" data-action="add-paste" aria-label="从剪贴板导入账号资料" ${data.adding||busy()||addPending?'disabled':''}>
+                <span class="avatar">${icon('copy')}</span>
+                <span class="confirm-account-copy"><span class="identity-title"><strong>${esc(email||'从剪贴板导入')}</strong></span>
+                  <span class="confirm-account-quota"><span class="unavailable">${email?esc(draft.savedNotice||'已存登录资料'):'邮箱、密码和 2FA 密钥'}</span></span></span>
+              </button>
+              <button class="confirm-account-more add-toggle control--embedded" data-action="toggle-add-fields" aria-expanded="${expanded}" aria-controls="add-fields">${expanded?'收起':locked?'查看':'手动填写'} ${icon('chevron')}</button>
+            </div>
+            <div id="add-fields" ${expanded?'':'hidden'}>${entry?window.NXVault.credentialDetails(viewContext(),entry,false):window.NXVault.addForm(draft,esc,locked)}</div></section>
+          ${data.adding||draft.problem||draft.message?statusRegion(statusBar({text:message,className:'flow-status',
+            tone:draft.problem?'error':data.operation?'progress':ready||ui.email&&!data.adding?'success':'neutral',
+            symbol:draft.problem?'info':ready||ui.email&&!data.adding?'check':'clock'})):''}`;
+        foot=data.adding?button('cancel-add','取消并恢复')+button('finish-add','重试验证','primary',!ready)
+          :savingForm?button('back','返回')+button('add-save','保存资料','primary')
+          :button('back','返回')+button('start-add','打开登录窗口 '+icon('arrow'),'primary');
+        break;
+      }
       case 'reauth': {
         if(!a){closeSheet();return;}
         title='重新登录';const pending=data.reauth?.email===a.email,started=pending&&data.reauth.phase!=='ready';
@@ -550,6 +577,10 @@
     if(window.NXDataTransfer?.busy(ui.page))sheet.querySelector('.sheet-head [data-action="back"]').disabled=true;
     if(!preserve){const body=sheet.querySelector('.sheet-body');if(body)body.scrollTop=0;}
     if(preserve)for(const saved of oldFields){const node=document.getElementById(saved.id);if(node&&sheet.contains(node)){if(node!==saved.node)node.replaceWith(saved.node);const live=saved.node;live.value=saved.value;if(saved.invalid)live.setAttribute('aria-invalid',saved.invalid);if(saved.focused){live.focus({preventScroll:true});try{live.setSelectionRange(saved.start,saved.end);}catch{}}}}
+    if(ui.page==='add'&&addDraft)for(const [field,value] of Object.entries(addDraft.fields)){
+      const input=sheet.querySelector('#add-'+field);
+      if(input&&input.value!==value)input.value=value;
+    }
     for(const [id,text] of oldErrors){const node=sheet.querySelector('#'+id);if(node)node.textContent=text;}
     paintNotifications();restoreScroll(sheet,position);restoreFocus(sheet,key);feedback.paint();
     if(preserve)window.NXMotion?.paint(sheet);
@@ -661,7 +692,8 @@
       if(revealAdd&&data.reauth&&ui.page!=='reauth')show('reauth',data.reauth.email);
       if(data.login_result?.id&&data.login_result.id!==lastLoginResult){
         lastLoginResult=data.login_result.id;
-        if(['add','reauth'].includes(ui.page))closeSheet();
+        if(ui.page==='add'&&addDraft){addDraft.message=data.login_result.message;addDraft.problem='';renderSheet();}
+        else if(ui.page==='reauth')closeSheet();
         notify(data.login_result.message,{tone:data.login_result.quota_ok?'success':'warning'});
       }
       const terminal=ui.submitted&&((data.recent_results||[]).find(r=>r.id===ui.submitted)||(data.last_result?.id===ui.submitted?data.last_result:null));
@@ -968,7 +1000,7 @@
         const who=target;
         if(ui.vaultReveal?.email===who){ui.vaultReveal=null;renderSheet();break;}
         const secret=await api('vault_secret',{email:who,field:'password'});
-        if(!navigation.current(ticket)||ui.vaultEditor||!ui.vaultExpanded.has(who))break;
+        if(!navigation.current(ticket)||ui.vaultEditor||!(ui.page==='add'?sheet.querySelector('#add-fields:not([hidden]) [data-action="vault-reveal"]')?.dataset.email===who:ui.vaultExpanded.has(who)))break;
         if(!secret||secret.ok===false||!secret.value){notify(secret?.error||'没有保存这个账号的密码',{tone:'error'});break;}
         ui.vaultReveal={email:who,value:secret.value};
         renderSheet();
@@ -985,9 +1017,43 @@
         const result=await api('vault_import',{text:ui.vaultDraft||''});
         if(result?.ok===false){notify(result.error||'导入未完成',{tone:'error'});break;}
         ui.vaultDraft='';const input=$('#vault-import');if(input)input.value='';await poll(true);renderSheet();notify(`已导入 ${result?.added??0} 个账号${result?.skipped?`，第 ${result.lines.join('、')} 行格式需修改`:''}`);break;}
-      case 'vault-login':{
-        const known=(data.accounts||[]).some(account=>account.email===target);
-        show(known?'reauth':'add',target);await run(known?'reauth_start':'add_start',target);break;}
+      case 'toggle-add-fields':addDraft.expanded=b.getAttribute('aria-expanded')!=='true';ui.vaultReveal=null;renderSheet();break;
+      case 'add-save':
+      case 'start-add':
+      case 'add-paste':{
+        if(addPending||!addDraft)break;
+        const action=b.dataset.action, request={};
+        addPending=request;renderSheet();
+        try {
+          if(action==='add-paste'){
+            let text='';
+            try{text=config.demo?await navigator.clipboard.readText():await api('read_account_clipboard');}catch{}
+            if(addPending!==request||!navigation.current(ticket))break;
+            if(!text){addDraft.expanded=true;addDraft.problem='未读到剪贴板文字，可以直接填写。';break;}
+            ui.email=null;
+            addDraft=window.NXVault.readDelivery(text);
+            if(addDraft.problem){addDraft.expanded=true;break;}
+          }
+          const fields=addDraft.fields;
+          if(!ui.email && (action!=='start-add'||Object.values(fields).some(Boolean))){
+            if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fields.email.trim())||!fields.password){
+              addDraft.problem='请填写有效邮箱和密码。';break;
+            }
+            const result=await api('vault_save',{...fields,email:fields.email.trim(),create_only:true});
+            if(addPending!==request||!navigation.current(ticket))break;
+            if(!result?.ok&&!result?.existing){addDraft.expanded=true;addDraft.problem=result?.error||'导入未完成，请重试。';break;}
+            ui.email=fields.email.trim();
+            fields.password='';fields.material='';addDraft.expanded=true;ui.vaultReveal=null;
+            addDraft.original='';addDraft.problem='';
+            await poll(true);
+            if(addPending!==request||!navigation.current(ticket))break;
+            addDraft.savedNotice=result.existing?'使用已存资料':'登录资料已保存';
+          }
+          if(action==='start-add')await run('add_start',ui.email||null);
+        }finally{
+          if(addPending===request){addPending=null;if(navigation.current(ticket))renderSheet();}
+        }
+        break;}
       case 'use-reset':{
         const account=data.accounts.find(a=>a.email===target),creditId=b.dataset.credit;
         if(!account||busy()||acting)break;
@@ -1077,9 +1143,8 @@
         }catch(error){notify(error.message||'安装未完成',{tone:'error'});}
         finally{feedback.finish(token);}
         break;}
-      case 'start-add':await run('add_start',ui.email||null);break;
       case 'cancel-add':if(await run('add_cancel')&&navigation.current(ticket))closeSheet();break;
-      case 'finish-add':if(await run('add_finish')&&navigation.current(ticket))closeSheet();break;
+      case 'finish-add':await run('add_finish');break;
       case 'start-reauth':await run('reauth_start',target);break;
       case 'cancel-reauth':if(await run('reauth_cancel')&&navigation.current(ticket))closeSheet();break;
       case 'finish-reauth':if(await run('reauth_finish')&&navigation.current(ticket))closeSheet();break;
@@ -1102,6 +1167,7 @@
   app.addEventListener('input',event=>{
     if(!event.target.matches('.field'))return;
     const id=event.target.id;
+    if(addDraft && id.startsWith('add-')){addDraft.fields[id.slice(4)]=event.target.value;return;}
     if(id==='vault-password'&&ui.vaultEditor){
       ui.vaultEditor.password=event.target.value;
       const save=sheet.querySelector('[data-action="vault-save"]');

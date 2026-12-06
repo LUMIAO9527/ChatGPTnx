@@ -404,9 +404,10 @@ window.addEventListener('unhandledrejection',event=>nxReportHarnessError(event.r
 
   await scenario('adding-home');
   document.querySelector('[data-action="add"]').click();await wait(120);
-  const hint=document.querySelector('.status-bar.flow-status')?.textContent||'';
-  check('add/repeat-hint-inside-compact-box',hint.trim().length>0&&document.querySelector('.status-bar.flow-status').offsetHeight===38,
-        [hint,document.querySelector('.status-bar.flow-status')?.offsetHeight]);
+  const form=document.querySelector('.add-fields');
+  check('add/login-progress-in-same-form',form?.disabled&&form.querySelectorAll('input').length===3&&
+        !!document.querySelector('#sheet .status-dock .flow-status')?.textContent.trim()&&
+        !!document.querySelector('#sheet .status-dock [data-action="dismiss-status"]'));
   check('add/no-snapshot-preservation-copy',!document.querySelector('#sheet').textContent.includes('现有账号与快照会保留'));
 
   // Shared controls retain their persisted choices across navigation.

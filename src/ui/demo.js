@@ -146,6 +146,11 @@ window.NXDemo = (() => {
       case 'vault_save':{
         const p=email||{};if(!p.email?.includes('@'))return {ok:false,error:'邮箱格式不正确'};
         let entry=state.vault.find(v=>v.email.toLowerCase()===p.email.toLowerCase());
+        if(p.create_only){
+          if(state.accounts.some(a=>a.email.toLowerCase()===p.email.trim().toLowerCase()))return {ok:false,error:'这个账号已在列表中'};
+          if(entry)return {ok:false,existing:true};
+          if(p.material && !/^[A-Z2-7]{16,128}=*$/i.test(p.material.replace(/[\s-]/g,'')) && !p.material.startsWith('otpauth://'))return {ok:false,error:'请填写验证器密钥，或将此项留空'};
+        }
         if(!entry){entry={email:p.email,has_password:false,has_secret:false,last_result:''};state.vault.push(entry);}
         if(p.password){
           recordedPasswords.set(p.email.toLowerCase(),p.password);

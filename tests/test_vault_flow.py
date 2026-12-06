@@ -34,6 +34,17 @@ class VaultFlowTests(unittest.TestCase):
         combined = parse_line('a@example.com----Password----https://example.com/get?code=123')
         self.assertIn('code=123', combined['exchange_url'])
 
+    def test_single_import_preserves_password_and_rejects_existing_roster(self):
+        fields = parse_line('new@example.com----a|b----' + SECRET)
+        self.assertEqual(fields['password'], 'a|b')
+        payload = dict(email=fields['email'], password=fields['password'], material=SECRET, create_only=True)
+        self.assertTrue(self.service.vault_save(payload)['ok'])
+        self.assertTrue(self.service.vault_save(dict(payload, password='other'))['existing'])
+        self.assertEqual(self.service.vault.get(fields['email']).password, 'a|b')
+        self.assertFalse(self.service.vault_save(dict(payload, email='a@example.com'))['ok'])
+        self.assertFalse(self.service.vault_save(dict(payload, email='bad@example.com', material='123456'))['ok'])
+        self.assertIsNone(self.service.vault.get('bad@example.com'))
+
     def test_url_seed_is_parsed_locally(self):
         fields = material_fields('https://example.com/totp?seed=' + SECRET)
         self.assertEqual(fields['secret'], SECRET)

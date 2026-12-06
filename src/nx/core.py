@@ -513,7 +513,16 @@ class Service:
                 fields['password'] = payload['password']
             if payload.get('recovery_codes'):
                 fields['recovery_codes'] = payload['recovery_codes']
-            self.vault.put(payload.get('email'), **fields)
+            if payload.get('create_only'):
+                if not fields.get('password'):
+                    raise VaultError('请输入密码')
+                if payload.get('material') and 'secret' not in fields:
+                    raise VaultError('请填写验证器密钥，或将此项留空')
+                if any(email.lower() == str(payload.get('email')).strip().lower() for email in self.accounts.all()):
+                    raise VaultError('这个账号已在列表中')
+                if self.vault.get(payload.get('email')):
+                    return {'ok': False, 'existing': True, 'error': '这个邮箱已有登录资料'}
+            self.vault.put(payload.get('email'), create_only=bool(payload.get('create_only')), **fields)
         except (VaultError, TotpError) as error:
             return {'ok': False, 'error': str(error)}
         except (OSError, ValueError):
@@ -907,6 +916,10 @@ class Service:
                 if result['action'] == 'stop':
                     self.vault.record_login(entry.email, result.get('result', 'stopped'))
                     message = result['message']
+                elif result.get('reason') == 'code_expiring':
+                    message = '等待下一组 2FA 验证码'
+                elif result['action'] == 'wait' and result.get('reason') != 'already_filled':
+                    message = '正在识别登录页面'
                 else:
                     message = {'email': '已填入邮箱，等待下一步', 'password': '已填入密码，等待下一步',
                                'otp': '已填入 2FA 验证码，等待登录完成'}.get(result.get('step'), '正在识别登录页面')
