@@ -8,7 +8,7 @@ window.NXFeedback = (() => {
     tone=tones.has(tone)?tone:'neutral';
     const tag=action?'button':'div';
     const glyph=symbol||({progress:'refresh',success:'check',warning:'info',error:'info'}[tone]||'info');
-    return `<${tag} class="notice status-bar ${tone} ${className}" ${action?`data-action="${esc(action)}"`:''} ${attrs} title="${esc(text)}">${icon(glyph,tone==='progress'?'spinner':'')}<span class="status-text">${esc(text)}</span>${action?icon('chevron'):''}</${tag}>`;
+    return `<${tag} class="notice status-bar ${tone} ${className}" ${action?`data-action="${esc(action)}"`:''} ${attrs} title="${esc(text)}">${icon(glyph,tone==='progress'?'spinner':'')}<span class="status-text">${esc(text)}</span></${tag}>`;
   }
   function controlKey(node) {
     if(!node?.dataset?.action)return null;
