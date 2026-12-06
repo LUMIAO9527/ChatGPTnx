@@ -919,10 +919,10 @@ class Service:
                 elif result.get('reason') == 'code_expiring':
                     message = '等待下一组 2FA 验证码'
                 elif result['action'] == 'wait' and result.get('reason') != 'already_filled':
-                    message = '正在识别登录页面'
+                    message = '等待桌面端登录'
                 else:
                     message = {'email': '已填入邮箱，等待下一步', 'password': '已填入密码，等待下一步',
-                               'otp': '已填入 2FA 验证码，等待登录完成'}.get(result.get('step'), '正在识别登录页面')
+                               'otp': '已填入 2FA 验证码，等待登录完成'}.get(result.get('step'), '等待桌面端登录')
                 with self.lock:
                     self.login_progress = {'kind': kind, 'status': 'manual' if result['action'] == 'stop' else 'filling',
                                            'message': message}
@@ -1008,7 +1008,7 @@ class Service:
                 self.log.warning('vault_login_result_save_failed')
         with self.lock:
             self.login_progress = None
-            self.login_result = {'id': uuid.uuid4().hex, 'kind': kind,
+            self.login_result = {'id': uuid.uuid4().hex, 'kind': kind, 'email': expected[0],
                 'message': '登录已验证并保存' if checked.get('ok') else '登录已保存，额度暂未更新',
                 'quota_ok': bool(checked.get('ok'))}
 

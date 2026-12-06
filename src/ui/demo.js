@@ -10,7 +10,7 @@ window.NXDemo = (() => {
     return {code:String(100000+(Math.floor(moment/30)+offset)%900000),remain,code_expires_at:moment+remain};
   }
   const nextVersion=()=>{const parts=window.NX_CONFIG.version.split('.').map(Number);parts[2]=(parts[2]||0)+1;return parts.join('.');};
-  const loginSaved=()=>{state.login_result={id:'demo-login-'+(++serial),message:'登录已验证并保存',quota_ok:true};};
+  const loginSaved=(kind)=>{state.login_result={id:'demo-login-'+(++serial),kind,email:state.current,message:'登录已验证并保存',quota_ok:true};};
   function demoRelayOrder() {
     const usable=a=>Number.isFinite(a.fetched_at)&&a.fetched_at>=0&&a.fetched_at<=sec()+60&&window.NXComponents.displayWindows(a).length>0&&window.NXComponents.displayWindows(a).every(w=>w.used<100&&w.resets_at>sec());
     const rank=a=>{
@@ -255,10 +255,10 @@ window.NXDemo = (() => {
       case 'keep_current_location':state.location=null;return {ok:true};
       case 'install_location':if(!state.location)return {ok:false,error:'程序文件夹已确认'};state.location=null;state.last_error=null;return {ok:true,accepted:true};
       case 'add_cancel':return operation('add_cancel',null,()=>{state.current=previous;state.adding=false;state.add_state=null;state.add_login_status=null;});
-      case 'add_finish':if(state.add_login_status!=='ready')return {ok:false,error:'请先完成新账号登录'};return operation('add_finish',null,()=>{const id=state.accounts.length+1;const a={email:`new-${id}@example.com`,alias:`新账号 ${id}`,identity_key:`new-${id}`,plan:'plus',ok:true,bucket:'codex',windows:[{label:'5h',used:0,resets_at:sec()+18000,duration_mins:300},{label:'周',used:0,resets_at:sec()+604800,duration_mins:10080}],fetched_at:sec(),membership:{status:'not_provided',date:null,verified:false}};state.accounts.push(a);state.settings.early_anchor_accounts.push(a.email);state.current=a.email;state.adding=false;state.add_state=null;state.add_login_status=null;loginSaved();});
+      case 'add_finish':if(state.add_login_status!=='ready')return {ok:false,error:'请先完成新账号登录'};return operation('add_finish',null,()=>{const id=state.accounts.length+1;const a={email:`new-${id}@example.com`,alias:`新账号 ${id}`,identity_key:`new-${id}`,plan:'plus',ok:true,bucket:'codex',windows:[{label:'5h',used:0,resets_at:sec()+18000,duration_mins:300},{label:'周',used:0,resets_at:sec()+604800,duration_mins:10080}],fetched_at:sec(),membership:{status:'not_provided',date:null,verified:false}};state.accounts.push(a);state.settings.early_anchor_accounts.push(a.email);state.current=a.email;state.adding=false;state.add_state=null;state.add_login_status=null;loginSaved('adding');});
       case 'reauth_start':return operation('reauth_start',email,()=>{previous=state.current;state.current=null;state.reauth={email,previous,phase:'login'};});
       case 'reauth_cancel':return operation('reauth_cancel',null,()=>{state.current=state.reauth?.previous||previous;state.reauth=null;});
-      case 'reauth_finish':return operation('reauth_finish',state.reauth?.email,()=>{state.current=state.reauth.email;const a=state.accounts.find(a=>a.email===state.current);if(a){a.ok=true;a.err=null;a.error_code=null;a.fetched_at=sec();}state.reauth=null;loginSaved();});
+      case 'reauth_finish':return operation('reauth_finish',state.reauth?.email,()=>{state.current=state.reauth.email;const a=state.accounts.find(a=>a.email===state.current);if(a){a.ok=true;a.err=null;a.error_code=null;a.fetched_at=sec();}state.reauth=null;loginSaved('reauth');});
       case 'set_preferences':{
         const update={...args[0]};
         if(state.demo_preference_error)return {ok:false,error:'设置写入失败，请重试'};

@@ -523,6 +523,12 @@
         const button=(action,label,tone='secondary',off=false)=>actionButton({
           action,content:label,tone,confirmation:action==='start-add',className:tone==='secondary'?'secondary':'',size:'large',attrs:busy()||addPending||off?'disabled':''});
         const draft=addDraft??={fields:{email:data.add_state?.target||ui.email||'',password:'',material:''},problem:''};
+        if(draft.completed){
+          title='添加账号';
+          body=`<div class="confirm-mark">${icon('check')}</div><h3 class="confirm-title">账号已添加</h3><p class="note">${esc(draft.completed)}</p>`;
+          foot=button('finish-add-view','完成','primary');
+          break;
+        }
         const locked=!!(data.adding||ui.email||addPending||busy());
         const ready=data.add_login_status==='ready';
         const messages={existing:'这个账号已经在清单里',unchanged:'请在桌面端登录新账号'};
@@ -693,7 +699,7 @@
       if(revealAdd&&data.reauth&&ui.page!=='reauth')show('reauth',data.reauth.email);
       if(data.login_result?.id&&data.login_result.id!==lastLoginResult){
         lastLoginResult=data.login_result.id;
-        if(ui.page==='add'&&addDraft){addDraft.message=data.login_result.message;addDraft.problem='';renderSheet();}
+        if(ui.page==='add'&&addDraft&&data.login_result.kind==='adding'&&!data.adding){addDraft.completed=data.login_result.email||data.current||data.login_result.message;renderSheet();}
         else if(ui.page==='reauth')closeSheet();
         notify(data.login_result.message,{tone:data.login_result.quota_ok?'success':'warning'});
       }
@@ -1050,7 +1056,10 @@
             if(addPending!==request||!navigation.current(ticket))break;
             addDraft.savedNotice=result.existing?'使用已存资料':'登录资料已保存';
           }
-          if(action==='start-add')await run('add_start',ui.email||null);
+          if(action==='start-add'){
+            const result=await run('add_start',ui.email||null);
+            if(result&&ui.page==='add'&&data.reauth?.email)show('reauth',data.reauth.email);
+          }
         }finally{
           if(addPending===request){addPending=null;if(navigation.current(ticket))renderSheet();}
         }
@@ -1145,6 +1154,7 @@
         finally{feedback.finish(token);}
         break;}
       case 'cancel-add':if(await run('add_cancel')&&navigation.current(ticket))closeSheet();break;
+      case 'finish-add-view':closeSheet();break;
       case 'finish-add':await run('add_finish');break;
       case 'start-reauth':await run('reauth_start',target);break;
       case 'cancel-reauth':if(await run('reauth_cancel')&&navigation.current(ticket))closeSheet();break;

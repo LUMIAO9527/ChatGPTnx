@@ -36,14 +36,14 @@ RETRYABLE = frozenset({'no_input', 'no_focus', 'not_foreground', 'user_active',
                        'login_fill_unparsable'})
 
 STOP_REASONS = {
-    'phone': ('phone', '需要手机号验证，请手动完成后让程序自动保存'),
+    'phone': ('phone', '需要手机号验证，自动填写已暂停。请在登录窗口手动验证'),
     'email_code': ('email_code', '验证码发到了邮箱，请手动完成后让程序自动保存'),
     'human_check': ('human_check', '需要人机验证，请手动完成后让程序自动保存'),
     'no_password': ('wrong_password', '没有保存这个账号的密码，请手动登录'),
     'no_secret': ('otp_rejected', '没有保存这个账号的 2FA 密钥，请手动输入验证码'),
     'otp_unrecognized': ('otp_rejected', '无法判断是哪一种验证码，已停下等待手动输入'),
     'not_sign_in': ('stopped', '登录窗口未就绪，稍后继续'),
-    'timeout': ('timeout', '登录页结构无法识别，已停止自动填入'),
+    'timeout': ('timeout', '请在登录窗口继续操作，登录成功后会自动保存'),
     'not_foreground': ('stopped', '登录窗口不在前台，已停止自动填入'),
     'user_active': ('stopped', '检测到正在操作键盘或鼠标，已暂停自动填入'),
     'no_window': ('stopped', '没有找到登录窗口'),

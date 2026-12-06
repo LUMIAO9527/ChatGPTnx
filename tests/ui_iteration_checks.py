@@ -27,7 +27,7 @@ CASES = [
 ('demo/reset-invalidates-late-operations', '', r'''async()=>{await NXDemo.call('switch','work-02@example.com');NXDemo.scenario('first-run');await new Promise(r=>setTimeout(r,1650));return NXDemo.state().accounts.length===0&&NXDemo.state().current===null;}'''),
 ('demo/add-login-auto-save-roundtrip', 'open=add', r'''async()=>{
  document.querySelector('[data-action="start-add"]').click();await new Promise(r=>setTimeout(r,1100));NXDemo.simulate('login');await NXPreview.refresh();
- for(let attempt=0;attempt<10&&NXDemo.state().adding;attempt++){await new Promise(r=>setTimeout(r,150));await NXPreview.refresh();}return NXDemo.state().accounts.length===6&&!NXDemo.state().adding;}'''),
+ for(let attempt=0;attempt<10&&NXDemo.state().adding;attempt++){await new Promise(r=>setTimeout(r,150));await NXPreview.refresh();}const done=document.querySelector('[data-action="finish-add-view"]');if(!done||document.querySelector('[data-action="start-add"]')||NXDemo.state().accounts.length!==6)return false;done.click();return NXPreview.info().page==='home';}'''),
 ('update/version-entry-expands-without-moving-surrounding-content', 'open=update&scenario=update-notes', r'''async()=>{
  const positions=()=>['.update-identity','.update-primary','.update-state','.update-footer'].map(selector=>{const r=document.querySelector(selector).getBoundingClientRect();return [r.x,r.y,r.width,r.height];});
  const before=JSON.stringify(positions()),entry=document.querySelector('#update-notes-toggle');if(!entry||!entry.textContent.includes(NXDemo.state().update.version))return false;
