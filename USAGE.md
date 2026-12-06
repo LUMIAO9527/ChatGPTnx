@@ -79,4 +79,4 @@ python -B tools/credential_recovery.py --home "$runtimeDir" --decrypt-for-rollba
 
 ## 离线演示
 
-打开 `ChatGPTnx-v1.9.2.html` 或运行源码目录的 `preview.cmd`，可查看页面、切换浅深色并体验界面操作。 [下载离线演示](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest)
+打开 `ChatGPTnx-v1.9.3.html` 或运行源码目录的 `preview.cmd`，可查看页面、切换浅深色并体验界面操作。 [下载离线演示](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest)
