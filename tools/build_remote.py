@@ -13,7 +13,7 @@ from build import APP_VERSION, BUILD_ROOT, RESOURCES
 
 REMOTE_VERSION = '2.5.0'
 ASSET = f'ChatGPTnx-Remote-{APP_VERSION}-runtime.zip'
-SHA256 = '3395f38a93ffc8c88b189ccad0f1c60735ff6f0a67033f9756f19d78357dc662'
+SHA256 = 'f3dfc58303b4f9493619137c93021d5ed0fc333e75ab2343eeaec351cbc145ea'
 DOWNLOAD = f'https://github.com/LUMIAO9527/ChatGPTnx/releases/download/v{APP_VERSION}/{ASSET}'
 EXE = 'ChatGPTRemote.Native.exe'
 
