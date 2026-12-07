@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock
 ROOT=Path(__file__).resolve().parents[1];sys.path[:0]=[str(ROOT/'src'),str(ROOT/'tools'),str(ROOT/'tests')]
 from build import panel,ui_source_digest
+from nx.backup import unseal
 from nx.core import Service
 from nx.desktop import Bridge
 from nx.storage import Paths,account_identity_key
@@ -19,6 +20,7 @@ async def main(browser,output):
     checks=[];errors=[];services=[];calls=[]
     with tempfile.TemporaryDirectory() as temporary,ExitStack() as cleanup:
         task=Path(temporary);backup=task/'portable.nxbackup';email='portable@example.com'
+        archived='archived@example.com'
         def setup(name,seed):
             paths=Paths(task/name,task/(name+'-desktop'))
             service=Service(paths,query=FakeQuery(),runner=Mock());services.append(service)
@@ -29,6 +31,8 @@ async def main(browser,output):
             if seed:
                 service.accounts.write([email]);write_credential_bytes(paths.snapshot(email),auth(email))
                 write_credential_bytes(paths.auth,auth(email))
+                for address in (archived,'extra-archive@example.com'):
+                    write_credential_bytes(paths.snapshots/'removed'/f'{address}.json',auth(address))
                 key=account_identity_key(paths.snapshot(email),email)
                 service.state.update(account_meta={email:{'alias':'可移植账号','subscription_date':'2026-12-31'}},cache={'updated':int(time.time()),'current':email,'accounts':[normalize_limits(limits(),email)]},
                     usage={email:{'ok':True,'source':SOURCE,'identity_key':key,'fetched_at':int(time.time())-100,'summary':{'lifetimeTokens':123},'dailyUsageBuckets':[{'startDate':'2026-11-01','tokens':123}]}})
@@ -93,6 +97,45 @@ async def main(browser,output):
             await page.locator('[data-action="import-finish"]').click()
             await page.locator('.quota-overview-row').wait_for()
             checks.append({'name':'imported-account-is-visible','ok':'可移植账号' in await page.locator('#sheet').text_content()})
+            await page.close()
+            page=await load(first_bridge)
+            await page.locator('[data-action="settings"]').click()
+            await page.locator('[data-action="transfer-open"]').click()
+            await page.locator('[data-action="transfer-export"]').click()
+            chooser=page.locator('[data-disclosure="transfer-accounts"]')
+            await chooser.locator('summary').click()
+            await chooser.locator(f'[data-action="export-account"][data-email="{email}"]').click()
+            await chooser.locator('[data-action="export-scope"][data-value="archived"]').click()
+            archive_choice=chooser.locator(f'[data-action="export-account"][data-email="{archived}"]')
+            await archive_choice.click()
+            checks.append({'name':'archive-can-be-found-and-selected-individually',
+                           'ok':await archive_choice.get_attribute('aria-checked')=='true'
+                           and '已归档' in await archive_choice.locator('..').inner_text()
+                           and await chooser.locator('.disclosure-meta').inner_text()=='1 个'})
+            options=page.locator('[data-disclosure="export-data"]')
+            await options.locator('summary').click()
+            bulk=options.get_by_role('checkbox',name='已归档账号')
+            checks.append({'name':'archive-bulk-checkbox-reflects-partial-selection',
+                           'ok':await bulk.get_attribute('aria-checked')=='mixed'})
+            row=options.locator('.transfer-option').filter(has_text='用量与额度')
+            await row.hover()
+            await page.wait_for_function(
+                "getComputedStyle(document.querySelector('[data-disclosure=export-data] .transfer-option:hover')).boxShadow !== 'none'")
+            checks.append({'name':'attachment-hover-uses-the-shared-row-radius',
+                           'ok':await row.evaluate('''row=>{
+                             const radius=getComputedStyle(row).borderTopLeftRadius;
+                             const header=row.closest('details').querySelector('summary');
+                             return parseFloat(radius)>0&&radius===getComputedStyle(header).borderTopLeftRadius;
+                           }''')})
+            save=page.locator('[data-action="export-save"]')
+            await page.locator('#backup-password').fill('synthetic-password-2026')
+            checks.append({'name':'archive-export-requires-matching-confirmation','ok':await save.is_disabled()})
+            await page.locator('#backup-confirm').fill('synthetic-password-2026')
+            await save.click()
+            await page.wait_for_function("document.querySelector('.transfer-outcome h3')?.textContent==='备份已导出'")
+            archived_rows=unseal(backup.read_bytes(),'synthetic-password-2026')['accounts']
+            checks.append({'name':'archive-only-export-writes-the-selected-account',
+                           'ok':[(entry['email'],entry['archived']) for entry in archived_rows]==[(archived,True)]})
             await engine.close()
         for service in services:
             service.stop.set()

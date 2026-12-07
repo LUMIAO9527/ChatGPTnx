@@ -9,7 +9,7 @@ window.NXComponents = (() => {
     trash:'M3 5h12M6 5V3h6v2M5 5l.8 10h6.4L13 5M8 8v4M10 8v4',
     close:'M4 4l10 10M14 4L4 14', arrow:'M4 9h10M10 4l5 5-5 5', back:'M14 9H4M8 4L3 9l5 5',
     more:'M4 9h.01M9 9h.01M14 9h.01', refresh:'M14.6 6A6 6 0 1 0 15 11M15 2v4h-4',
-    plus:'M9 3v12M3 9h12', chart:'M3 15V9M9 15V3M15 15V6', check:'M3 9l4 4 8-8', download:'M9 2v9M5 7l4 4 4-4M3 12v3h12v-3',
+    plus:'M9 3v12M3 9h12', minus:'M4 9h10', chart:'M3 15V9M9 15V3M15 15V6', check:'M3 9l4 4 8-8', download:'M9 2v9M5 7l4 4 4-4M3 12v3h12v-3',
     copy:'M6 6h9v9H6zM3 12V3h9',
     chevron:'M7 4l5 5-5 5', baton:'M6 11l5-6a2 2 0 0 1 3 3l-5 6a2 2 0 0 1-3-3Z',
     archive:'M3 6h12v9H3zM2 3h14v3H2zM7 9h4', folder:'M2.5 6a2 2 0 0 1 2-2h3.2l1.6 2h6.2a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2V6Z', user:'M12 5a3 3 0 1 1-6 0 3 3 0 0 1 6 0M3 16v-2a6 6 0 0 1 12 0v2',
@@ -60,9 +60,10 @@ window.NXComponents = (() => {
   }
   const tool=(i,action,label,attrs='',iconClass='')=>actionButton({content:icon(i,iconClass),action,label,attrs,iconOnly:true,size:['refresh-one','usage-refresh'].includes(action)?'small':'regular',className:'tool'});
 
-  function selectionButton({label,checked,action,email}) {
-    return actionButton({content:icon('check'),action,label,iconOnly:true,className:'control--check account-select',
-      attrs:`role="checkbox" aria-checked="${!!checked}" data-email="${esc(email)}"`});
+  function selectionButton({label,checked,action,email,disabled=false}) {
+    const mixed=checked==='mixed';
+    return actionButton({content:icon(mixed?'minus':'check'),action,label,iconOnly:true,className:'control--check account-select',
+      attrs:`role="checkbox" aria-checked="${mixed?"mixed":!!checked}" data-email="${esc(email)}" ${disabled?'disabled':''}`});
   }
   function switchButton({label,checked,key}) {
     return `<button type="button" class="switch" role="switch" aria-label="${esc(label)}" aria-checked="${!!checked}" data-action="toggle" data-key="${esc(key)}"><i aria-hidden="true"></i></button>`;

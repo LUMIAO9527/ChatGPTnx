@@ -318,8 +318,18 @@ class Backups:
             finally:service.desktop_gate.release()
         finally:service.gate.release()
 
+    def _archived_by_email(self):
+        by_email = {}
+        rows = sorted(self.service.accounts.archived(), key=lambda row: row['archived_at'], reverse=True)
+        for row in rows:
+            by_email.setdefault(row['email'].casefold(), row)
+        return by_email
+
     def info(self):
-        return {'ok':True,'archived_count':len(self.service.accounts.archived())}
+        meta = self.service.state.get('account_meta')
+        archived = [{'email': row['email'], 'alias': meta.get(row['email'], {}).get('alias', ''),
+                     'archived': True} for row in self._archived_by_email().values()]
+        return {'ok': True, 'archived_count': len(archived), 'archived_accounts': archived}
 
     def clear(self):
         self.encrypted=None;self.document=None;self.name=''
@@ -327,14 +337,24 @@ class Backups:
 
     def export(self,path,options,password):
         if not isinstance(options,dict):raise ValueError('导出选项不合法')
-        if any(type(options.get(key,False)) is not bool for key in ('archived','usage','preferences')):
+        archived_option = options.get('archived', False)
+        if (any(type(options.get(key, False)) is not bool for key in ('usage', 'preferences'))
+                or not (type(archived_option) is bool or
+                        isinstance(archived_option, list) and all(isinstance(email, str) for email in archived_option))):
             raise ValueError('导出选项不合法')
         with self.exclusive():
             s=self.service;emails=s.accounts.all();selected=options.get('accounts',[])
             if not isinstance(selected,list) or any(e not in emails for e in selected):raise ValueError('所选账号已变化，请重新选择')
             sources=[(e,s.paths.snapshot(e),False) for e in emails if e in selected]
-            if options.get('archived'):
-                sources.extend((e['email'],s.paths.snapshots/'removed'/e['key'],True) for e in s.accounts.archived())
+            if archived_option:
+                archived_by_email = self._archived_by_email()
+                selected_archived = (archived_by_email if archived_option is True else
+                                     dict.fromkeys(email.casefold() for email in archived_option))
+                if any(email not in archived_by_email for email in selected_archived):
+                    raise ValueError('所选归档账号已变化，请重新打开导出页')
+                for email in selected_archived:
+                    row = archived_by_email[email]
+                    sources.append((row['email'], s.paths.snapshots / 'removed' / row['key'], True))
             rows=[];seen=set();cache={e['email']:e for e in s.state.get('cache').get('accounts',[])}
             for email,source,archived in sources:
                 if email.casefold() in seen:continue
@@ -394,7 +414,7 @@ class Backups:
             raise ValueError('导入选项不合法')
         with self.exclusive():
             s=self.service;paths=s.paths;candidate=copy.deepcopy(s.state.value);emails=s.accounts.all()
-            active={e.casefold():e for e in emails};archived={r['email'].casefold():r for r in s.accounts.archived()}
+            active={e.casefold():e for e in emails};archived=self._archived_by_email()
             writes={};added=merged=needs=usage_count=0
             imported_active = {}
             quotas={r['email']:r for r in candidate['cache'].get('accounts',[])}

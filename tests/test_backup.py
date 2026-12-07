@@ -2,6 +2,7 @@
 import base64
 import copy
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -81,6 +82,34 @@ class BackupTests(unittest.TestCase):
         self.export(archived=True);self.unlock();self.apply(accounts=[self.other])
         self.assertEqual(self.second.accounts.all(),[])
         self.assertEqual([r['email'] for r in self.second.accounts.archived()],[self.other])
+    def test_choosing_one_archived_account_exports_only_latest_snapshot_for_that_account(self):
+        removed = self.first.paths.snapshots / 'removed'
+        old = removed / f'{self.other}.archive-z.json'
+        extra = 'other-archive@example.com'
+        write_credential_bytes(old, auth(self.other, 'old-workspace'))
+        os.utime(old, (self.observed, self.observed))
+        write_credential_bytes(removed / f'{extra}.json', auth(extra))
+        self.first.state.update(account_meta={self.other: {'alias': '归档工作'}})
+
+        info = self.backups.info()
+        self.assertEqual(info['archived_count'], 2)
+        self.assertIn({'email': self.other, 'alias': '归档工作', 'archived': True}, info['archived_accounts'])
+        self.assertEqual(set(info['archived_accounts'][0]), {'email', 'alias', 'archived'})
+
+        result = self.export(accounts=[], archived=[self.other.upper()])
+        self.assertEqual(result['count'], 1)
+        self.assertEqual([(item['email'], item['archived']) for item in self.unlock()['accounts']],
+                         [(self.other, True)])
+        self.apply(accounts=[self.other])
+        archive = self.second.accounts.archived()[0]
+        self.assertEqual(read_credential_bytes(self.second.paths.snapshots / 'removed' / archive['key']),
+                         auth(self.other))
+
+    def test_removed_export_selection_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, '所选归档账号已变化'):
+            self.export(accounts=[], archived=['missing@example.com'])
+        self.assertFalse(self.file.exists())
+
     def test_merge_preserves_credentials_alias_and_newest_day(self):
         self.second.accounts.write([self.email]);write_credential_bytes(self.second.paths.snapshot(self.email),auth(self.email))
         before=self.second.paths.snapshot(self.email).read_bytes();key=account_identity_key(self.second.paths.snapshot(self.email),self.email)

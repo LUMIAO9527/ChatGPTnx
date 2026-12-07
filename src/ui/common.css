@@ -103,7 +103,7 @@ button:disabled { cursor:not-allowed; opacity:.46; box-shadow:none; }
 .control--check { --control-size:var(--control-size-selection); --control-edge:var(--muted); }
 .control--check .icon { stroke-width:2; opacity:0; }
 .control--check[aria-checked="true"] { --control-edge:var(--action); --control-surface:var(--action); --control-ink:var(--action-ink); }
-.control--check[aria-checked="true"] .icon { opacity:1; }
+.control--check[aria-checked="true"] .icon, .control--check[aria-checked="mixed"] .icon { opacity:1; }
 /* All segmented choices share one moving surface. Its geometry is measured
    from the real buttons, including groups whose options or widths change. */
 .segmented {
@@ -891,7 +891,7 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .disclosure-list { min-width:0; }
 .disclosure-list.has-pagination > .disclosure-list-pages { min-height:calc(var(--height-row) * var(--list-page-size)); }
 .disclosure-list-pages[data-page-moving] { position:relative; overflow:hidden; }
-.disclosure-list .collection-row { position:relative; display:flex; align-items:center; width:100%; height:var(--height-row); min-height:var(--height-row); padding:0 12px; border:0; border-radius:0; }
+.disclosure-list .collection-row { position:relative; display:flex; align-items:center; width:100%; height:var(--height-row); min-height:var(--height-row); padding:0 12px; border:0; border-radius:var(--disclosure-radius); transition:background 160ms var(--ease),box-shadow 160ms var(--ease); }
 .disclosure-list .collection-row:hover { z-index:1; background:var(--control-hover-surface); box-shadow:var(--hover-shadow); }
 .disclosure-list .collection-row + .collection-row::before { content:""; position:absolute; inset:0 12px auto; border-top:1px solid var(--line); pointer-events:none; }
 .disclosure-list .inline-empty { min-height:var(--height-row); padding:8px 12px; display:flex; align-items:center; }

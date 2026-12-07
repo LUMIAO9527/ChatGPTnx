@@ -3,6 +3,7 @@
 window.NXDataDemo=(()=>{
   let state=null,context=null;
   const copy=value=>JSON.parse(JSON.stringify(value));
+  const archivedAccounts=[{email:'archived@example.com',alias:'归档账号',archived:true}];
   const filename=()=>`ChatGPTnx-${new Date().toLocaleDateString('sv-SE')}.nxbackup`;
   function fixture(c){
     if(state.loadedAccounts)return state.loadedAccounts;
@@ -13,12 +14,13 @@ window.NXDataDemo=(()=>{
       duplicate:false,needsLogin:i===2,archived:false}))];
   }
   function init(params,c,model){
-    state=model;context=c;state.archivedCount=1;
+    state=model;context=c;state.archivedAccounts=archivedAccounts;
     const flow=params.get('flow')||'';
     if(flow.startsWith('export-'))state.exportStage=flow.slice(7);
     if(flow==='export-ready'){state.exportStage='edit';state.password=state.confirm='nx-demo-2026';}
     if(flow==='export-mismatch'){state.exportStage='edit';state.password='nx-demo-2026';state.confirm='different';state.error='两次输入的密码不一致。';}
     if(flow==='export-long'){state.openAccounts=true;c.ui.disclosures.add('transfer-accounts');}
+    if(flow==='export-done')state.exportCount=state.selected.size;
     if(flow.startsWith('import-')){
       state.file=filename();state.importStage=flow.slice(7);
       if(flow==='import-long'){
@@ -40,11 +42,11 @@ window.NXDataDemo=(()=>{
   async function call(method,...args){
     const c=context;
     if(method==='backup_clear')return {ok:true};
-    if(method==='backup_info')return {ok:true,archived_count:1};
+    if(method==='backup_info')return {ok:true,archived_count:archivedAccounts.length,archived_accounts:archivedAccounts};
     if(method==='backup_choose')return {ok:true,filename:filename()};
     if(method==='backup_unlock')return args[0]==='nx-demo-2026'?{ok:true,accounts:fixture(c),usage:true,preferences:true}:{ok:false,error:'密码不正确，请重新输入。'};
     await new Promise(resolve=>setTimeout(resolve,1000));
-    if(method==='backup_export')return {ok:true,filename:filename()};
+    if(method==='backup_export')return {ok:true,filename:filename(),count:args[0].accounts.length+args[0].archived.length};
     if(method==='uninstall_app')return {ok:true};
     if(method==='backup_import'){
       const options=args[0],rows=fixture(c).filter(a=>options.accounts.includes(a.email));

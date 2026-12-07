@@ -9,10 +9,10 @@ window.NXDataTransfer = (() => {
   function reset(c){
     ticket++;
     resetAuthenticator(c);
-    state={selected:new Set(c.data.accounts.map(a=>a.email)),usage:true,preferences:true,archived:false,
+    state={selected:new Set(c.data.accounts.map(a=>a.email)),usage:true,preferences:true,archivedAccounts:null,exportScope:'all',
       password:'',confirm:'',exportStage:'edit',importStage:'choose',file:'',unlock:'',error:'',
       merge:'merge',importSelected:new Set(),keep:true,uninstallStage:'confirm',blocked:false,
-      imported:false,openAccounts:false,loadedAccounts:null,attachments:{usage:true,preferences:true},archivedCount:0,exportFilename:'',result:null,pending:false};
+      imported:false,openAccounts:false,loadedAccounts:null,attachments:{usage:true,preferences:true},exportFilename:'',exportCount:0,result:null,pending:false};
   }
   function init(params,c){reset(c);window.NXDataDemo?.init(params,c,state);}
   function button(c,text,action,options={}){
@@ -114,17 +114,24 @@ window.NXDataTransfer = (() => {
     }catch(error){if(flow===authenticator)flow.error=error.message;}
     finally{if(flow===authenticator){flow.working='';c.disclose(c.render);}}
   }
-  function option(c,title,note,key,checked,row=false){
-    return `<div class="transfer-option${row?' collection-row':''}"><span class="transfer-copy"><strong>${c.esc(title)}</strong><small>${c.esc(note)}</small></span>${c.selectionButton({label:title,checked,action:'transfer-toggle',email:key})}</div>`;
+  function option(c,title,note,key,checked,row=false,disabled=false){
+    return `<div class="transfer-option${row?' collection-row':''}"><span class="transfer-copy"><strong>${c.esc(title)}</strong><small>${c.esc(note)}</small></span>${c.selectionButton({label:title,checked,action:'transfer-toggle',email:key,disabled})}</div>`;
   }
   function field(c,id,label,value,autocomplete='new-password'){
     return `<label class="transfer-field" for="${id}"><span>${c.esc(label)}</span><input class="field" type="password" id="${id}" value="${c.esc(value)}" autocomplete="${autocomplete}" maxlength="256" aria-describedby="transfer-error transfer-password-help"></label>`;
   }
   function error(){return `<p id="transfer-error" class="transfer-error" role="alert" ${state.error?'':'hidden'}>${window.NXComponents.esc(state.error)}</p>`;}
-  function count(c){return c.data.accounts.filter(a=>state.selected.has(a.email)).length+(state.archived?state.archivedCount:0);}
+  function exportAccounts(c){
+    const active=new Set(c.data.accounts.map(a=>a.email.toLowerCase()));
+    return c.data.accounts.concat((state.archivedAccounts||[]).filter(a=>!active.has(a.email.toLowerCase())));
+  }
+  function visibleExportAccounts(rows){
+    return state.exportScope==='archived'?rows.filter(a=>a.archived):rows;
+  }
+  function selectedAccounts(c){return exportAccounts(c).filter(a=>state.selected.has(a.email));}
   function validPassword(){const size=[...state.password].length;return size>=8&&size<=128&&state.password===state.confirm;}
   function packageRows(c){
-    return `<div class="transfer-facts"><div><span>账号资料</span><strong>${count(c)} 个账号</strong></div><div><span>用量与额度</span><strong>${state.usage?'已包含':'未包含'}</strong></div><div><span>通用设置</span><strong>${state.preferences?'已包含':'未包含'}</strong></div></div>`;
+    return `<div class="transfer-facts"><div><span>账号资料</span><strong>${state.exportCount} 个账号</strong></div><div><span>用量与额度</span><strong>${state.usage?'已包含':'未包含'}</strong></div><div><span>通用设置</span><strong>${state.preferences?'已包含':'未包含'}</strong></div></div>`;
   }
   function outcome(c,heading,description,details='',working=false){
     return `<div class="transfer-outcome"><div class="confirm-mark">${c.icon(working?'refresh':'check',working?'spinner':'')}</div><h3>${c.esc(heading)}</h3><p>${c.esc(description)}</p></div>${details}`;
@@ -138,18 +145,28 @@ window.NXDataTransfer = (() => {
       body=outcome(c,'备份已导出','在另一台电脑的 NX 中选择“导入备份”。',`<div class="transfer-file-note">${c.icon('archive')}<span>${c.esc(state.exportFilename||filename())}</span></div>${packageRows(c)}`);
       foot=button(c,'完成','transfer-finish');
     }else{
-      const accounts=window.NXComponents.pagedList(c,'transfer-accounts',c.data.accounts,a=>`<div class="transfer-account collection-row"><span class="transfer-copy"><strong title="${c.esc(a.alias||a.email)}">${c.esc(c.name(a))}</strong><small title="${c.esc(a.email)}">${c.esc(a.email)}</small></span>${c.selectionButton({label:'导出 '+c.name(a),checked:state.selected.has(a.email),action:'export-account',email:a.email})}</div>`,{label:'导出账号',empty:'暂无账号'});
-      const chooser=`<div class="transfer-select-head"><span>昵称、会员信息与登录状态</span>${button(c,state.selected.size===c.data.accounts.length?'取消全选':'全选','export-all',{small:true,secondary:true})}</div>${accounts}`;
+      const rows=exportAccounts(c),chosen=rows.filter(a=>state.selected.has(a.email));
+      const archived=rows.filter(a=>a.archived),archivedSelected=chosen.filter(a=>a.archived).length;
+      const archiveCheck=archivedSelected===archived.length?!!archived.length:archivedSelected?'mixed':false;
+      const visible=visibleExportAccounts(rows);
+      const allVisibleSelected=visible.length&&visible.every(a=>state.selected.has(a.email));
+      const archiveNote=state.archivedAccounts===null?'正在读取…':archived.length?`${archived.length} 个账号`:'暂无归档账号';
+      const accounts=window.NXComponents.pagedList(c,'transfer-accounts',visible,a=>`<div class="transfer-account collection-row">
+        <span class="transfer-copy"><strong title="${c.esc(c.name(a))}">${c.esc(c.name(a))}</strong><small title="${c.esc(a.email)}">${c.esc(a.email)}</small></span>
+        ${a.archived?'<span class="transfer-state">已归档</span>':''}
+        ${c.selectionButton({label:'导出 '+c.name(a),checked:state.selected.has(a.email),action:'export-account',email:a.email})}</div>`,{label:'导出账号',empty:'暂无账号'});
+      const scope=archived.length?c.segmented({label:'账号范围',action:'export-scope',options:[['all','全部'],['archived','已归档']],value:state.exportScope,className:'compact'}):'<span>昵称、会员信息与登录状态</span>';
+      const chooser=`<div class="transfer-select-head">${scope}${button(c,allVisibleSelected?'取消全选':'全选','export-all',{small:true,secondary:true,disabled:!visible.length})}</div>${accounts}`;
       body=`<p class="transfer-intro">将账号与记录保存为加密备份。</p>
-        ${window.NXSettingsContent.disclosure(c,'transfer-accounts','选择账号',chooser,`${state.selected.size} 个`)}
+        ${window.NXSettingsContent.disclosure(c,'transfer-accounts','选择账号',chooser,`${chosen.length} 个`)}
         <div class="transfer-data-options">${window.NXSettingsContent.disclosure(c,'export-data','随附资料',window.NXComponents.pagedList(c,'export-data',[
-          ['已归档账号','一并备份归档的账号及资料','archived',state.archived],
+          ['已归档账号',archiveNote,'archived',archiveCheck,!archived.length],
           ['用量与额度','历史统计、最近额度及更新时间','usage',state.usage],
           ['通用设置','外观、通知与接续消息','preferences',state.preferences]
-        ],item=>option(c,...item,true),{label:'随附资料'}),[state.usage?'用量':'',state.preferences?'设置':'',state.archived?'归档':''].filter(Boolean).join('、')||'仅账号')}</div>
+        ],([title,note,key,checked,disabled])=>option(c,title,note,key,checked,true,disabled),{label:'随附资料'}),[state.usage?'用量':'',state.preferences?'设置':'',archivedSelected?'归档':''].filter(Boolean).join('、')||'仅账号')}</div>
         <div class="transfer-passwords">${field(c,'backup-password','备份密码',state.password)}${field(c,'backup-confirm','确认密码',state.confirm)}</div>
         <p id="transfer-password-help" class="transfer-help">8–128 位，导入时需要此密码。</p>${error()}`;
-      foot=button(c,'导出加密备份','export-save',{disabled:!count(c)||!validPassword()});
+      foot=button(c,'导出加密备份','export-save',{disabled:!chosen.length||!validPassword()});
     }
     return {title:'导出数据',body,foot,cls:'transfer-body',footClass:'transfer-footer'};
   }
@@ -263,6 +280,21 @@ window.NXDataTransfer = (() => {
     }catch(error){if(current===ticket)state.error=error.message;}
     finally{if(current===ticket){state.pending=false;c.render();}}
   }
+  async function loadExportArchives(c){
+    const current=++ticket;
+    try{
+      const result=await c.api('backup_info');
+      if(current!==ticket||c.ui.page!=='data-export')return;
+      if(!result?.ok)throw new Error(result?.error||'未能读取归档账号');
+      state.archivedAccounts=result.archived_accounts||[];
+      if(!state.archivedAccounts.length)state.exportScope='all';
+    }catch(error){
+      if(current!==ticket||c.ui.page!=='data-export')return;
+      state.archivedAccounts=[];state.exportScope='all';
+      state.error=error.message;
+    }
+    c.render();
+  }
   function handle(b,c){
     const action=b.dataset.action;
     if(!/^(transfer-|export-|import-|uninstall-|authenticator-)/.test(action))return false;
@@ -272,10 +304,9 @@ window.NXDataTransfer = (() => {
       (c.ui.page!=='data-transfer'||!c.ui.disclosures.has(authenticatorKey)||authenticator.working))return true;
     const key=b.dataset.email;
     switch(action){
-      case 'transfer-open':{
-        reset(c);c.show('data-transfer');const current=ticket;
-        c.api('backup_info').then(result=>{if(current===ticket&&result?.ok){state.archivedCount=result.archived_count;c.render();}}).catch(()=>{});break;}
-      case 'transfer-export':state.exportStage='edit';state.error='';c.show('data-export');break;
+      case 'transfer-open':reset(c);c.show('data-transfer');break;
+      case 'transfer-export':
+        state.exportStage='edit';state.error='';c.show('data-export');loadExportArchives(c);break;
       case 'transfer-import':reset(c);state.importStage='choose';c.show('data-import');break;
       case 'authenticator-choose':readAuthenticator(c);break;
       case 'authenticator-toggle':
@@ -288,10 +319,30 @@ window.NXDataTransfer = (() => {
         if(authenticator.review?.token&&authenticator.selected.size)saveAuthenticator(c);
         break;
       case 'transfer-finish':c.back();break;
-      case 'transfer-toggle':state[key]=!state[key];c.render();break;
+      case 'transfer-toggle':
+        if(key==='archived'){
+          const archived=exportAccounts(c).filter(a=>a.archived);
+          const clear=archived.every(a=>state.selected.has(a.email));
+          for(const a of archived)clear?state.selected.delete(a.email):state.selected.add(a.email);
+        }else state[key]=!state[key];
+        c.render();break;
       case 'export-account':state.selected.has(key)?state.selected.delete(key):state.selected.add(key);c.render();break;
-      case 'export-all':state.selected=state.selected.size===c.data.accounts.length?new Set():new Set(c.data.accounts.map(a=>a.email));c.render();break;
-      case 'export-save':if(validPassword()&&count(c))perform(c,'exportStage','data-export','backup_export',[{accounts:[...state.selected],usage:state.usage,preferences:state.preferences,archived:state.archived},state.password],result=>{state.exportFilename=result.filename;state.password=state.confirm='';});break;
+      case 'export-scope':
+        state.exportScope=b.dataset.value;c.ui.collectionPages['transfer-accounts']=1;c.disclose(c.render);break;
+      case 'export-all':{
+        const rows=visibleExportAccounts(exportAccounts(c));
+        const clear=rows.every(a=>state.selected.has(a.email));
+        for(const a of rows)clear?state.selected.delete(a.email):state.selected.add(a.email);
+        c.render();break;
+      }
+      case 'export-save':{
+        const rows=selectedAccounts(c);
+        if(validPassword()&&rows.length)perform(c,'exportStage','data-export','backup_export',[{
+          accounts:rows.filter(a=>!a.archived).map(a=>a.email),archived:rows.filter(a=>a.archived).map(a=>a.email),
+          usage:state.usage,preferences:state.preferences
+        },state.password],result=>{state.exportFilename=result.filename;state.exportCount=result.count;state.password=state.confirm='';});
+        break;
+      }
       case 'import-file':choose(c);break;
       case 'import-unlock':unlock(c);break;
       case 'import-account':state.importSelected.has(key)?state.importSelected.delete(key):state.importSelected.add(key);c.render();break;
@@ -313,7 +364,7 @@ window.NXDataTransfer = (() => {
     const errorNode=document.getElementById('transfer-error');
     if(errorNode){errorNode.hidden=!mismatch;errorNode.textContent=mismatch?'两次输入的密码不一致。':'';}
     const button=document.querySelector('[data-action="export-save"]');
-    if(button)button.disabled=!count(context)||!validPassword();
+    if(button)button.disabled=!selectedAccounts(context).length||!validPassword();
     const unlock=document.querySelector('[data-action="import-unlock"]');if(unlock)unlock.disabled=!state.unlock;
   });
   return {init,view,handle,busy,leave,hidden};
