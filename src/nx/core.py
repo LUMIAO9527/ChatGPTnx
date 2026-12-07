@@ -167,6 +167,8 @@ class Service:
         with credential_store_lock(paths.snapshots):
             recover(paths)
         self.paths, self.accounts, self.state = paths, Accounts(paths), State(paths)
+        from .remote import Remote
+        self.remote = Remote(paths)
         from .account_vault import Vault, VaultError
         try:
             self.vault = Vault(paths.data / 'vault.json')
@@ -239,12 +241,13 @@ class Service:
 
     def _powershell(self, *args):
         neutral_cwd = os.environ.get('WINDIR') or os.environ.get('SystemRoot')
-        result = subprocess.run(['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive',
-                                 '-ExecutionPolicy', 'Bypass', '-File', str(self.paths.ps1),
-                                 '-AuthFile', str(self.paths.auth),
-                                 '-SnapshotDir', str(self.paths.snapshots), *args],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                timeout=120, creationflags=NO_WINDOW, cwd=neutral_cwd)
+        with self.remote.account_change() as remote_args:
+            result = subprocess.run(['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive',
+                                     '-ExecutionPolicy', 'Bypass', '-File', str(self.paths.ps1),
+                                     '-AuthFile', str(self.paths.auth),
+                                     '-SnapshotDir', str(self.paths.snapshots), *remote_args, *args],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    timeout=120, creationflags=NO_WINDOW, cwd=neutral_cwd)
         if result.returncode:
             # Never put raw stdout/stderr or credential contents in diagnostics.
             raise RuntimeError(f'本地账号操作失败（退出码 {result.returncode}）；原凭据已保留，请检查桌面端路径或文件占用')

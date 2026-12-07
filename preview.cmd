@@ -1,3 +1,3 @@
 @echo off
 setlocal
-start "" "%~dp0ChatGPTnx-v1.9.3.html"
+start "" "%~dp0ChatGPTnx-v2.0.0.html"

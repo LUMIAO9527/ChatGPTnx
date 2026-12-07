@@ -86,7 +86,7 @@ internal static class ChatGPTnxLauncher
     {
         var manifest = UpdateFiles.Child(directory, "CORE-MANIFEST.json");
         if (UpdateFiles.Digest(manifest) != ManifestSha256) throw new InvalidDataException("core_manifest_changed");
-        var entries = (object[])UpdateFiles.Read(manifest)["files"];
+        var entries = (object[])UpdateFiles.Read(manifest, 512 * 1024)["files"];
         foreach (Dictionary<string, object> entry in entries)
         {
             var path = SafePayloadPath(directory, UpdateFiles.Str(entry, "path"));

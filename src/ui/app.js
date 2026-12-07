@@ -167,7 +167,7 @@
     return `<section class="card current-card${detail?' detail-overview':''}" data-motion-surface="account-context" data-motion-identity="${esc(a?.email||'')}">${top}${bars(a,detail&&!a.archived)}</section>`;
   }
   function header() {
-    return `<header class="header"><div class="brand pywebview-drag-region">${brandMark()}ChatGPTnx${config.demo?'<span class="demo-tag">演示</span>':''}</div>${tool('chart','usage-all','用量总览与分账号')}${tool('settings','settings','设置')}</header>`;
+    return `<header class="header"><div class="brand pywebview-drag-region">${brandMark()}ChatGPTnx${config.demo?'<span class="demo-tag">演示</span>':''}</div>${tool('phone','remote','远程连接')}${tool('chart','usage-all','用量总览与分账号')}${tool('settings','settings','设置')}</header>`;
   }
   function relayButton(a=relay()) {
     if (!data.accounts.length) return '';
@@ -372,6 +372,7 @@
     if(page==='edit')page='detail';
     if(page!=='detail'||target!==ui.email)ui.vaultReveal=null;
     window.NXDataTransfer?.leave(ui.page,page,{api});
+    if(ui.page==='remote'&&page!=='remote')window.NXRemote.leave(api);
     window.NXMotion?.begin(ui.page ? sheet : home, saved ? -1 : 1, page==='usage'?ui.scope:['detail','confirm','remove','reauth'].includes(page)?target:null,{from:ui.page||'home',to:page});
     if(page==='settings'||page==='data-transfer'){
       ui.disclosures=new Set(saved?.disclosures);
@@ -399,12 +400,14 @@
     if(saved){restoreScroll(sheet,saved.scroll);restoreFocus(sheet,saved.focus);}
     if(!saved?.focus) $('#sheet-title')?.focus({preventScroll:true});
     window.NXMotion?.paint(sheet);
+    if(ui.page==='remote')window.NXRemote.tick(remoteContext(),sheet);
   }
   function closeSheet(animate=true) {
     if(window.NXDataTransfer?.busy(ui.page))return;
     clearCredentialForms();
     ui.vaultReveal=null;
     window.NXDataTransfer?.leave(ui.page,null,{api});
+    if(ui.page==='remote')window.NXRemote.leave(api);
     if(ui.page&&animate)window.NXMotion?.begin(sheet, -1,null,{from:ui.page,to:'home'});
     else window.NXMotion?.stop();
     resetConfirmation=null;ui.resumeClearConfirm=false;
@@ -475,9 +478,11 @@
       notificationSettings,quotaSummary,accountChoice,statusBar,statusRegion,hotkeyLabel,dt,resumeContent,
       accountCard,accountRow,header,footer,notice,relayButton,current,relay,age,creditValue,brandMark,avatar,accountIdentity};
   }
+  function remoteContext(){return {api,active:()=>ui.page==='remote'&&panelVisible,render:()=>renderSheet(),copy:copyValue};}
   let composingField=null, deferredSheet=false;
   function renderSheet(preserve=true,usageTransition=false) {
     if(preserve&&composingField?.isConnected&&sheet.contains(composingField)){deferredSheet=true;return;}
+    const remotePose=preserve&&ui.page==='remote'?window.NXRemote.before(sheet):null;
     const rangePose=preserve&&ui.page==='usage'?window.NXUsageMotion?.beforePatch(sheet,true):null;
     const position=preserve?captureScroll(sheet):null;
     const key=preserve?focusKey(document.activeElement):null;
@@ -508,6 +513,8 @@
         title=ui.switchKind==='relay'?'账号接力':'切换账号';body=`<div class="confirm-mark">${icon('baton')}</div><h3 class="confirm-title">${ui.switchKind==='relay'?'下一棒，交给':'切换到'}<br>${esc(name(a))}</h3><p class="note">将重启 ChatGPT 桌面端。</p><button class="confirm-account" data-action="detail" ${attr} aria-label="查看 ${esc(name(a))} 的账号详情">${avatar(a)}<span class="confirm-account-copy"><span class="identity-title"><strong title="${esc(name(a))}">${esc(name(a))}</strong><span class="badge">${esc(plan(a?.plan))}</span></span><span class="confirm-account-quota">${quota}</span></span><span class="confirm-account-more">详情 ${icon('chevron')}</span></button>${data.operation?statusRegion(statusBar({text:data.operation.phase,tone:'progress',className:'operation-notice'})):''}`;
         foot=`<button class="control control--large secondary" data-action="back" ${data.switching?'disabled':''}>返回</button><button class="control control--large primary control--confirmation" data-action="execute-switch" ${attr} ${disabled()}>${ui.switchKind==='relay'?'开始接力':'确认切换'} ${icon('arrow')}</button>`;break;
       }
+      case 'remote':
+        ({title,body,cls,headActions}=window.NXRemote.view({account:current()?name(current()):'', desktopRunning:data.chatgpt_running}));break;
       case 'settings':
         ({title,body,cls}=window.NXViews.settings(viewContext()));break;
       case 'purchase':
@@ -580,6 +587,7 @@
     // Keep shared identity nodes alive across routes. New routes reset input
     // nodes and scroll; passive state refreshes preserve both.
     patchHTML(sheet,markup,{preserveFields:preserve});
+    if(ui.page==='remote')window.NXRemote.after(sheet,remotePose);
     syncCredentialsExpanded();
     if(window.NXDataTransfer?.busy(ui.page))sheet.querySelector('.sheet-head [data-action="back"]').disabled=true;
     if(!preserve){const body=sheet.querySelector('.sheet-body');if(body)body.scrollTop=0;}
@@ -851,6 +859,7 @@
     const target=b.dataset.email,val=b.dataset.value;
     const ticket=navigation.ticket(),run=(method,...args)=>actionFrom(b,method,...args);
     if(window.NXDataTransfer?.handle(b,{...viewContext(),show,back,disclose,render:()=>renderSheet()}))return;
+    if(ui.page==='remote'&&b.dataset.action.startsWith('remote-')){await window.NXRemote.handle(b,remoteContext(),sheet);return;}
     try { switch(b.dataset.action){
       case 'refresh-state':{const token=feedback.begin(b,'正在检测…');await poll(true);feedback.finish(token,{text:bridgeError?'':'已重新检测'});break;}
       case 'refresh':if(data.accounts.length)await run('refresh');else show('add');break;
@@ -867,6 +876,7 @@
         break;
       case 'dismiss-feedback':clearNotification();break;
       case 'feedback-details':{clearNotification();break;}
+      case 'remote':show('remote');break;
       case 'settings':show('settings');break;
       case 'purchase-account':show('purchase');break;
       case 'support-qr':show('support-qr');break;
@@ -1240,6 +1250,9 @@
         return;
       }
     }
+    if(ui.page==='remote'&&e.key==='Enter'&&!e.isComposing&&e.keyCode!==229&&e.target.id==='remote-name'){
+      e.preventDefault();sheet.querySelector('[data-action="remote-save"]')?.click();return;
+    }
     if(e.key==='Enter'&&!e.isComposing&&e.keyCode!==229&&e.target.matches('.inline-field input')){e.preventDefault();e.target.closest('.inline-field').querySelector('.save-check:not(:disabled)')?.click();return;}
     if(e.key==='Escape'){e.preventDefault();if(ui.page)back();else api('hide').catch(()=>{});}
     if(e.key==='Tab'&&ui.page&&sheet.getAttribute('aria-modal')==='true'){const items=[...sheet.querySelectorAll('button:not(:disabled),input,textarea,summary,[tabindex="0"]')].filter(n=>n.offsetParent!==null);if(!items.length)return;const first=items[0],last=items.at(-1);if(e.shiftKey&&(document.activeElement===first||document.activeElement.id==='sheet-title')){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}
@@ -1270,12 +1283,13 @@
   window.nxOpenUninstall=()=>{panelVisible=true;window.NXDataTransfer.handle({dataset:{action:"uninstall-open"}},{...viewContext(),show,back,render:()=>renderSheet()});poll();};
   window.nxOpenUpdate=()=>{panelVisible=true;show('update');poll();};
   window.nxShown=()=>{panelVisible=true;workflowResume=true;closeSheet(false);setSize('home');poll();};
-  window.nxHidden=()=>{clearCredentialForms();ui.vaultReveal=null;ui.vaultDraft='';window.NXDataTransfer?.hidden(ui.page,{api});window.NXMotion?.stop();panelVisible=false;syncCredentialsExpanded();resetConfirmation=null;ui.resumeClearConfirm=false;clearTimeout(pollTimer);pollTimer=null;};
+  window.nxHidden=()=>{clearCredentialForms();ui.vaultReveal=null;ui.vaultDraft='';window.NXDataTransfer?.hidden(ui.page,{api});if(ui.page==='remote')window.NXRemote.leave(api);window.NXMotion?.stop();panelVisible=false;syncCredentialsExpanded();resetConfirmation=null;ui.resumeClearConfirm=false;clearTimeout(pollTimer);pollTimer=null;};
   window.addEventListener('pywebviewready',poll);
   window.addEventListener('resize',()=>{window.NXMotion?.stop();if(config.demo)setSize(ui.page?'workspace':'home');});
   setInterval(()=>{
     if(!panelVisible && !config.demo) return;
     refreshVerifierCountdown();
+    if(ui.page==='remote')window.NXRemote.tick(remoteContext(),sheet);
     for(const el of app.querySelectorAll('[data-reset]')){
       const ts=Number(el.dataset.reset);el.textContent=el.hasAttribute('data-reset-compact')?compactReset(ts):reset(ts);
       if(el.hasAttribute('data-reset-compact'))el.title=reset(ts)+'后重置';

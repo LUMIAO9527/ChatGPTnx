@@ -3,6 +3,7 @@
 window.NXDemo = (() => {
   const clone=v=>JSON.parse(JSON.stringify(v));
   const recordedPasswords=new Map();
+  let remote = {enabled:true,reason:'ready',devices:[{id:'pad',name:'平板'},{id:'phone',name:'手机'}],pair:null};
   let state, usages, archives=[], resumeDetails=[], serial=0, failNext=false, previous=null, generation=0;
   const sec=()=>Math.floor(Date.now()/1000);
   function demoCode(moment,offset=0) {
@@ -91,6 +92,14 @@ window.NXDemo = (() => {
     if(window.NXDataDemo?.handles(method))return window.NXDataDemo.call(method,...args);
     const [email,force]=args;
     switch(method){
+      case 'remote_connection':{
+        if (email==='toggle') {remote.enabled=!remote.enabled;remote.reason=remote.enabled?'ready':'paused';remote.pair=null;}
+        if (email==='pair') remote.pair={url:'https://remote.example.invalid/',qr:window.NX_DEMO_IMAGES['batch:phone'],expiresAt:sec()+120};
+        if (email==='close' || remote.pair?.expiresAt<=sec()) remote.pair=null;
+        if (email==='rename') remote.devices=remote.devices.map(device=>device.id===force.deviceId?{...device,name:force.name}:device);
+        if (email==='revoke') remote.devices=remote.devices.filter(device=>device.id!==force.deviceId);
+        return clone(remote);
+      }
       case 'check_update':state.update={...state.update,status:'checking',message:'正在检查更新…'};setTimeout(()=>{state.update={...state.update,status:'available',available:true,version:nextVersion(),message:'发现新版本',notes:'改善登录体验与版本更新。'};},500);return {ok:true,accepted:true};
       case 'download_update':state.update={...state.update,status:'downloading',progress:50,message:'正在下载更新…'};setTimeout(()=>{state.update={...state.update,status:'ready',progress:100,message:'下载已校验，点击重启并更新'};},600);return {ok:true,accepted:true};
       case 'cancel_update_download':state.update={...state.update,status:'error',message:'下载已取消，可重新下载'};return {ok:true};

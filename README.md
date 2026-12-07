@@ -29,6 +29,10 @@
 | :---: | :---: | :---: |
 | <img src="docs/images/personal-usage.png" width="205" alt="用量的时间范围、统计和趋势"> | <img src="docs/images/account-security.png" width="205" alt="账号详情内的密码、验证器和动态码"> | <img src="docs/images/version-update.png" width="205" alt="当前版本、检查更新按钮和检查结果"> |
 
+## 远程连接
+
+在首页点击手机图标，进入「远程连接」。启用后，从 NX 启动官方 ChatGPT，平板或手机可通过同一 Tailscale 网络扫码连接，并在浏览器里继续独立会话。[配对说明](USAGE.md#远程连接)
+
 ## 数据与源码
 
 「设置 → 账号与数据 → 导入与导出」可生成带密码的备份，供迁移到另一台电脑。

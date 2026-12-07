@@ -143,10 +143,10 @@ internal static class UpdateFiles
         return output.ToString();
     }
 
-    internal static Dictionary<string, object> Read(string path)
+    internal static Dictionary<string, object> Read(string path, int maxBytes = 65536)
     {
         Plain(path);
-        if (new FileInfo(Extended(path)).Length > 65536) throw new InvalidDataException("oversized_journal");
+        if (new FileInfo(Extended(path)).Length > maxBytes) throw new InvalidDataException("oversized_journal");
         var value = new JavaScriptSerializer().DeserializeObject(File.ReadAllText(Extended(path), Encoding.UTF8)) as Dictionary<string, object>;
         if (value == null) throw new InvalidDataException("invalid_journal");
         return value;

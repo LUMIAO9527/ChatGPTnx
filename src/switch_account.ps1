@@ -10,7 +10,10 @@ param(
     [string]$AuthFile = (Join-Path $env:USERPROFILE '.codex\auth.json'),
     [Parameter(Mandatory=$true)]
     [string]$SnapshotDir,
-    [string]$AppAumid = 'OpenAI.Codex_2p2nqsd0c76g0!App'
+    [string]$AppAumid = 'OpenAI.Codex_2p2nqsd0c76g0!App',
+    [string]$RemoteHostConfig,
+    [string]$RemoteAdapter,
+    [int]$RemotePort
 )
 $ErrorActionPreference = 'Stop'
 $DataDir = Join-Path $SnapshotDir 'recovery'
@@ -483,6 +486,17 @@ function Wait-AppWindow([int]$TimeoutSeconds = 25) {
     throw 'ChatGPT window did not appear after launch'
 }
 function Start-App {
+    if ($RemoteHostConfig) {
+        $launcher = Join-Path $PSScriptRoot 'start_remote_desktop.ps1'
+        try {
+            & $launcher -CodexHome (Split-Path -Parent $AuthFile) -RemoteHostConfig $RemoteHostConfig `
+                -RemoteAdapter $RemoteAdapter -RemotePort $RemotePort
+            Wait-AppWindow
+            return
+        } catch {
+            # Keep account recovery available when the adapter or package changed.
+        }
+    }
     # Resolve the real AUMID from Start Apps so other install channels work;
     # the packaged default stays as a fallback for locked-down machines.
     $aumid = $AppAumid

@@ -538,8 +538,22 @@ class Bridge:
                 self._service.state.setting(autostart=bool(autostart))
                 self._service.notify()
         return result
+    def remote_connection(self, action='status', payload=None):
+        return self._service.remote.request(action, payload)
+
     def launch_chatgpt(self):
-        return launch_chatgpt()
+        if not self._service.remote.enabled or chatgpt_running():
+            return launch_chatgpt()
+        if not self._service.desktop_gate.acquire(blocking=False):
+            return {'ok': False, 'error': '账号操作尚未完成'}
+        try:
+            self._service.remote.launch()
+            return {'ok': True}
+        except (OSError, subprocess.SubprocessError):
+            self._service.log.warning('remote_desktop_launch_failed')
+            return {'ok': False, 'error': '无法启动远程连接，请检查 ChatGPT 桌面端'}
+        finally:
+            self._service.desktop_gate.release()
     def chatgpt_status(self):
         return {'running': chatgpt_running()}
     def update_account_meta(self, email, changes):

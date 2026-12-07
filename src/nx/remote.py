@@ -1,0 +1,389 @@
+"""Own the packaged Remote bridge and its private Tailscale route."""
+from __future__ import annotations
+
+from contextlib import closing, contextmanager
+import ctypes
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import urlencode, urlsplit
+
+from .credentials import assert_safe_path, secure_path
+from .storage import atomic_bytes
+
+NO_WINDOW = 0x08000000
+SERVE_PORT = 8444
+HOST_ENV = 'CHATGPT_REMOTE_DESKTOP_HOST_CONFIG'
+
+
+def private_json(path, value):
+    atomic_bytes(assert_safe_path(path), json.dumps(value).encode(), private=True)
+
+
+@contextmanager
+def system_dll_search():
+    if not getattr(sys, 'frozen', False):
+        yield
+        return
+    dll_directory = ctypes.windll.kernel32.SetDllDirectoryW
+    dll_directory(None)
+    try:
+        yield
+    finally:
+        dll_directory(sys._MEIPASS)
+
+
+def start_child(args, **kwargs):
+    import win32job
+
+    job = win32job.CreateJobObject(None, '')
+    limits = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
+    limits['BasicLimitInformation']['LimitFlags'] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, limits)
+    with system_dll_search():
+        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, creationflags=NO_WINDOW, **kwargs)
+    try:
+        win32job.AssignProcessToJobObject(job, int(process._handle))
+    except BaseException:
+        process.kill()
+        process.wait()
+        job.Close()
+        raise
+    return process, job
+
+
+def stop_child(child):
+    if child:
+        process, job = child
+        job.Close()
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=3)
+
+
+def query_json(connection, path, payload=None, headers=None):
+    try:
+        request_headers = {'Accept': 'application/json', **(headers or {})}
+        data = None
+        if payload is not None:
+            request_headers['Content-Type'] = 'application/json'
+            data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        connection.request('POST' if data is not None else 'GET', path, data, request_headers)
+        response = connection.getresponse()
+        value = json.loads(response.read(512 * 1024 + 1))
+        if response.status != 200 or not isinstance(value, dict) or value.get('ok') is not True:
+            raise OSError('remote_request_failed')
+        return value
+    finally:
+        connection.close()
+
+
+def qr_image(value):
+    import base64
+    from PIL import Image
+    import zxingcpp
+
+    bitmap = zxingcpp.create_barcode(value, zxingcpp.BarcodeFormat.QRCode).to_image(scale=4)
+    pixels = memoryview(bitmap)
+    data = io.BytesIO()
+    with Image.frombytes('L', (pixels.shape[1], pixels.shape[0]), bytes(pixels)) as image:
+        image.save(data, format='PNG')
+    return 'data:image/png;base64,' + base64.b64encode(data.getvalue()).decode('ascii')
+
+
+class Remote:
+    def __init__(self, paths):
+        self.paths = paths
+        self.root = paths.data / 'remote'
+        self.profile = self.root / 'desktop'
+        self.data = self.root / 'bridge'
+        self.settings = self.root / 'preferences.json'
+        self.host = self.profile / 'host.json'
+        self.token = self.profile / 'runtime-capability'
+        self.adapter = paths.resources / 'remote' / 'ChatGPTRemote.Native.exe'
+        self.launcher = paths.resources / 'start_remote_desktop.ps1'
+        self.tailscale = Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'Tailscale' / 'tailscale.exe'
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._worker = None
+        self._bridge = self._route = None
+        self._switching = False
+        self._origin = ''
+        self._ready = False
+        self._ticket = None
+        self._retry_at = 0.
+        self._route_reason = 'network'
+        self._devices = []
+        try:
+            saved = json.loads(assert_safe_path(self.settings).read_text(encoding='utf-8'))
+            self.enabled = saved.get('enabled') is True
+            self.host_id = saved.get('hostId', '')
+            self.port = saved.get('port', 0)
+            if not re.fullmatch(r'nx-[0-9a-f]{32}', self.host_id) or type(self.port) is not int or not 1024 <= self.port <= 65535:
+                raise ValueError('invalid_remote_settings')
+            self._devices = self._saved_devices()
+        except (OSError, ValueError, AttributeError, TypeError):
+            self.enabled = False
+            self.host_id, self.port = '', 0
+
+    def _saved_devices(self):
+        import sqlite3
+
+        database = assert_safe_path(self.data / 'native.sqlite3')
+        if not database.is_file():
+            return []
+        try:
+            with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=.3)) as conn:
+                return [{'id': ident, 'name': name}
+                        for ident, name in conn.execute('SELECT id,name FROM devices ORDER BY rowid')]
+        except sqlite3.Error:
+            return []
+
+    def _prepare(self):
+        for folder in (self.root, self.profile, self.data):
+            assert_safe_path(folder).mkdir(parents=True, exist_ok=True)
+            secure_path(folder)
+        if not self.port:
+            with socket.socket() as reservation:
+                reservation.bind(('127.0.0.1', 0))
+                self.port = reservation.getsockname()[1]
+        if not self.host_id:
+            self.host_id = 'nx-' + secrets.token_hex(16)
+        if not self.token.is_file():
+            atomic_bytes(assert_safe_path(self.token), secrets.token_urlsafe(48).encode('ascii'), private=True)
+
+    def _save(self):
+        self._prepare()
+        private_json(self.settings, {'enabled': self.enabled, 'hostId': self.host_id, 'port': self.port})
+
+    def start(self):
+        with self._lock:
+            if self._worker is None:
+                self._worker = threading.Thread(target=self._run, name='nx-remote', daemon=True)
+                self._worker.start()
+
+    def close(self):
+        self._stop.set()
+        with self._lock:
+            self._close_children()
+
+    def _close_children(self):
+        stop_child(self._route)
+        self._route = None
+        stop_child(self._bridge)
+        self._bridge = None
+        self._ready = False
+        self._ticket = None
+
+    def switch_args(self):
+        if not self.enabled:
+            return []
+        if not self.adapter.is_file() or not self.launcher.is_file():
+            raise OSError('remote_package_missing')
+        self._prepare()
+        return ['-RemoteHostConfig', str(self.host), '-RemoteAdapter', str(self.adapter),
+                '-RemotePort', str(self.port)]
+
+    @contextmanager
+    def account_change(self):
+        with self._lock:
+            args = self.switch_args()
+            if self.enabled:
+                self._close_children()
+            self._switching = True
+        try:
+            yield args
+        finally:
+            with self._lock:
+                self._switching = False
+
+    def launch(self):
+        with self._lock:
+            args = self.switch_args()
+        if not args:
+            raise OSError('remote_disabled')
+        env = os.environ.copy()
+        env.pop(HOST_ENV, None)
+        with system_dll_search():
+            result = subprocess.run(
+                ['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                 '-File', str(self.launcher), '-CodexHome', str(self.paths.home), *args],
+                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=40, creationflags=NO_WINDOW)
+        if result.returncode:
+            raise OSError('remote_desktop_launch_failed')
+
+    def _tailscale_json(self, *args):
+        with system_dll_search():
+            result = subprocess.run([str(self.tailscale), *args], capture_output=True, check=True,
+                                    timeout=2, creationflags=NO_WINDOW)
+        return json.loads(result.stdout)
+
+    def _find_origin(self):
+        if not self.tailscale.is_file():
+            self._route_reason = 'tailscale_missing'
+            return ''
+        value = self._tailscale_json('status', '--json')
+        host = value.get('Self', {}).get('DNSName', '').rstrip('.').lower()
+        if value.get('BackendState') != 'Running' or not re.fullmatch(r'[a-z0-9.-]+\.ts\.net', host):
+            self._route_reason = 'tailscale_offline'
+            return ''
+        self._route_reason = 'network'
+        return f'https://{host}:{SERVE_PORT}'
+
+    def _bridge_port(self):
+        if not self._bridge or self._bridge[0].poll() is not None:
+            raise OSError('bridge_stopped')
+        path = assert_safe_path(self.data / 'server.json')
+        state = json.loads(path.read_text(encoding='utf-8'))
+        url = urlsplit(state.get('url', ''))
+        if (state.get('pid') != self._bridge[0].pid or state.get('hostId') != self.host_id or
+                url.scheme != 'http' or url.netloc != f'127.0.0.1:{url.port}' or not url.port):
+            raise OSError('bridge_state_mismatch')
+        return url.port
+
+    def _admin(self, path='/v1/manage', payload=None):
+        port = self._bridge_port()
+        key = assert_safe_path(self.data / 'management-token').read_text(encoding='ascii').strip()
+        return query_json(http.client.HTTPConnection('127.0.0.1', port, timeout=1.2), path, payload,
+                          {'X-Management-Token': key})
+
+    def _set_devices(self, result):
+        self._devices = result['devices']
+        if self._ticket and not result['ticketPending']:
+            self._ticket = None
+
+    def _poll_route(self):
+        if not self._origin:
+            return
+        port = self._bridge_port()
+        if self._route and self._route[0].poll() is not None:
+            stop_child(self._route)
+            self._route = None
+            self._retry_at = time.monotonic() + 8
+        if not self._route:
+            self._ready = False
+        if not self._route and time.monotonic() >= self._retry_at:
+            existing = self._tailscale_json('serve', 'status', '--json') or {}
+            if str(SERVE_PORT) in (existing.get('TCP') or {}):
+                self._route_reason = 'route_busy'
+                self._retry_at = time.monotonic() + 8
+                return
+            self._route_reason = 'network'
+            self._route = start_child([str(self.tailscale), 'serve', f'--https={SERVE_PORT}',
+                                       f'http://127.0.0.1:{port}'])
+        if self._route:
+            target = urlsplit(self._origin)
+            value = query_json(http.client.HTTPSConnection(target.hostname, target.port, timeout=1.5), '/v1/health')
+            self._ready = value.get('hostId') == self.host_id
+
+    def _tick(self):
+        if self._switching or not self.enabled or not self.adapter.is_file():
+            return
+        if not self._bridge or self._bridge[0].poll() is not None:
+            self._close_children()
+            self._prepare()
+            try:
+                self._origin = self._find_origin()
+            except (OSError, ValueError, subprocess.SubprocessError):
+                self._origin = ''
+                self._route_reason = 'tailscale_offline'
+            env = os.environ.copy()
+            env.pop(HOST_ENV, None)
+            args = [str(self.adapter), '--server', 'serve', '--data-dir', str(self.data), '--port', '0',
+                    '--host-id', self.host_id, '--endpoint', f'ws://127.0.0.1:{self.port}',
+                    '--native-token-file', str(self.token), '--desktop-host-status',
+                    str(self.profile / 'desktop-listener.json')]
+            if self._origin:
+                args += ['--public-url', self._origin]
+            self._bridge = start_child(args, env=env)
+        elif not self._origin and time.monotonic() >= self._retry_at:
+            self._retry_at = time.monotonic() + 8
+            if self._find_origin():
+                self._close_children()
+                return
+        self._poll_route()
+
+    def _run(self):
+        while not self._stop.is_set():
+            with self._lock:
+                if self._stop.is_set():
+                    return
+                try:
+                    self._tick()
+                except (OSError, ValueError, KeyError, http.client.HTTPException, subprocess.SubprocessError):
+                    self._ready = False
+            self._stop.wait(1.5)
+
+    def _status(self):
+        reason = 'paused'
+        if self.enabled:
+            if self._switching:
+                reason = 'switching'
+            elif not self.adapter.is_file() or not self.launcher.is_file():
+                reason = 'package'
+            else:
+                try:
+                    value = self._admin()
+                    self._set_devices(value)
+                    reason = ('ready' if self._ready else self._route_reason) if value['accountReady'] else 'desktop'
+                except (OSError, ValueError, KeyError, http.client.HTTPException):
+                    reason = 'starting'
+        if not self._ticket or self._ticket['expiresAt'] <= time.time():
+            self._ticket = None
+        return {'enabled': self.enabled, 'reason': reason,
+                'devices': self._devices, 'pair': self._ticket}
+
+    def _issue(self):
+        if self._status()['reason'] != 'ready':
+            raise OSError('pairing_not_ready')
+        value = self._admin('/v1/pair', {'action': 'ticket', 'followAccount': True})
+        url = self._origin + '/?' + urlencode({'pair': value['ticket']})
+        self._ticket = {'url': url, 'qr': qr_image(url), 'expiresAt': int(time.time()) + value['expiresIn']}
+
+    def request(self, action='status', payload=None):
+        with self._lock:
+            try:
+                if self._switching and action != 'status':
+                    raise OSError('account_switch_in_progress')
+                if action == 'toggle':
+                    if not self.adapter.is_file() or not self.launcher.is_file():
+                        raise OSError('remote_package_missing')
+                    self.enabled = not self.enabled
+                    try:
+                        self._save()
+                    except Exception:
+                        self.enabled = not self.enabled
+                        raise
+                    if not self.enabled:
+                        self._close_children()
+                elif action == 'pair':
+                    self._issue()
+                elif action == 'close':
+                    self._cancel()
+                elif action in ('rename', 'revoke') and isinstance(payload, dict):
+                    body = dict(payload)
+                    body['action'] = action
+                    self._set_devices(self._admin(payload=body))
+                elif action != 'status':
+                    raise ValueError('invalid_remote_action')
+                return self._status()
+            except (OSError, ValueError, KeyError, http.client.HTTPException, subprocess.SubprocessError):
+                return {**self._status(), 'error': '操作未完成，请重试'}
+
+    def _cancel(self):
+        if self._ticket:
+            self._set_devices(self._admin(payload={'action': 'cancelTicket'}))
+            self._ticket = None

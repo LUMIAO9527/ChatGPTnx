@@ -9,6 +9,17 @@ ChatGPTnx 需要 64 位 Windows 10 或 11、已登录的 ChatGPT 桌面应用、
 - **更新**　打开「设置 → 关于 → 版本更新」，依次点击「检查更新」「下载更新」「重启并更新」。发现正式更新时，托盘提示也可打开更新页。更新会保留账号、用量和设置。
 - **卸载**　从「设置 → 关于 → 卸载 ChatGPTnx」或 Windows 已安装的应用列表进入。按需选择「保留账号与数据」，再确认卸载。
 
+## 远程连接
+
+1. 在 Windows 和平板或手机上登录同一 Tailscale 网络。电脑所在的 Tailscale 网络需启用 HTTPS 证书。
+2. 点 NX 首页的手机图标，选择「启用」。若 ChatGPT 已经打开，退出桌面应用后，从 NX 的「远程连接」打开 ChatGPT。
+3. 显示「可配对」后，点「配对」并用另一台设备扫码，也可复制链接到该设备的浏览器。桌面与浏览器可分别打开不同的 Work 或 Codex 会话。
+4. 配对设备随 NX 切换账号。在设备行可以改名或解除配对。
+
+浏览器输入框的「＋」可以拍照、选照片或上传文件。文件保存在运行 ChatGPT 的电脑上，当前会话按原有的工作区和审批权限读取附件。
+
+独立 Remote 设备需要重新配对。NX 暂停远程连接后，已配对设备会在恢复连接时继续使用。回退到旧 NX 前先退出 ChatGPT 和 NX，使用旧版程序启动。
+
 ## 账号与额度
 
 点击「添加账号」并在 ChatGPT 登录。打开账号详情可改昵称和会员期限、重新登录或归档账号。已归档账号的历史用量仍可查询。
@@ -79,4 +90,4 @@ python -B tools/credential_recovery.py --home "$runtimeDir" --decrypt-for-rollba
 
 ## 离线演示
 
-打开 `ChatGPTnx-v1.9.3.html` 或运行源码目录的 `preview.cmd`，可查看页面、切换浅深色并体验界面操作。 [下载离线演示](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest)
+打开版本随附的离线 HTML 或运行源码目录的 `preview.cmd`，可查看页面、切换浅深色并体验界面操作。 [下载离线演示](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest)

@@ -9,8 +9,9 @@ import json
 from zipfile import ZipFile, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parents[1]
-RESOURCES = ROOT / '_wip' / 'build' / 'resources'
-DIST = ROOT / '_wip' / 'build' / 'dist'
+from build import BUILD_ROOT, RESOURCES
+
+DIST = BUILD_ROOT / 'dist'
 sys.path.insert(0, str(ROOT / 'src'))
 from nx.version import APP_VERSION
 
@@ -34,6 +35,8 @@ def build(core=None, output=None, *, version=APP_VERSION) -> Path:
             archive.writestr(name, data)
             manifest.append({'path': name, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
         manifest_bytes = json.dumps({'files': manifest}, separators=(',', ':')).encode('utf-8')
+        if len(manifest_bytes) > 512 * 1024:
+            raise RuntimeError('Core manifest exceeds the launcher limit')
         archive.writestr('CORE-MANIFEST.json', manifest_bytes)
     with ZipFile(payload) as archive:
         if archive.testzip() is not None:

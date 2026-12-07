@@ -129,6 +129,17 @@ def main():
                         'continue_in_desktop.ps1', 'ChatGPTnx.Update.exe', 'uninstall.ps1')
             if not all((resources / name).is_file() for name in required):
                 raise RuntimeError('runtime resources missing')
+            from nx.remote import qr_image, system_dll_search
+            import subprocess
+            adapter = resources / 'remote' / 'ChatGPTRemote.Native.exe'
+            if not (resources / 'start_remote_desktop.ps1').is_file() or not adapter.is_file():
+                raise RuntimeError('remote resources missing')
+            with system_dll_search():
+                version = subprocess.check_output([str(adapter), '--version'], timeout=20,
+                                                  creationflags=0x08000000).decode().strip()
+            if not version or not qr_image('https://example.invalid/nx').startswith('data:image/png;base64,'):
+                raise RuntimeError('remote package selfcheck failed')
+            result['remote_version'] = version
             result['dependencies_ready'] = True
         except Exception as error:
             result.update(error_type=type(error).__name__, error=str(error))
@@ -201,7 +212,12 @@ def main():
         if args.update_ack:
             from nx.updater import startup_ack
             startup_ready = lambda: startup_ack(root, launcher_executable, args.update_ack, args.update_token)
-        Desktop(service, startup_ready=startup_ready,initial_page='uninstall' if args.uninstall else None).run()
+        if not args.location_setup and not args.uninstall:
+            service.remote.start()
+        try:
+            Desktop(service, startup_ready=startup_ready,initial_page='uninstall' if args.uninstall else None).run()
+        finally:
+            service.remote.close()
     if mutex:
         release_single_instance(mutex)
 

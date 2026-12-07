@@ -13,7 +13,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 UI = ROOT / 'src' / 'ui'
-RESOURCES = ROOT / '_wip' / 'build' / 'resources'
+BUILD_ROOT = Path(os.environ.get('NX_BUILD_ROOT', ROOT / '_wip' / 'build')).resolve()
+RESOURCES = BUILD_ROOT / 'resources'
 sys.path.insert(0, str(ROOT / 'src'))
 from nx.design import PANEL_CONFIG as CONFIG
 from nx.version import APP_VERSION
@@ -21,8 +22,8 @@ from nx.account_meta import ALIAS_LIMIT
 from nx.resume_policy import ATTENTION_REASONS, RETRYABLE_REASONS
 from screen_catalog import CASES
 
-STYLES = ('tokens.css', 'common.css', 'feedback.css', 'material.css')
-SCRIPTS = ('material.js', 'usage.js', 'components.js', 'runtime.js', 'preferences.js', 'feedback.js', 'views/accounts.js', 'views/resume.js', 'views/usage.js', 'views/settings.js', 'views/editors.js', 'views/onboarding.js', 'views/data-transfer.js', 'motion.js', 'range-motion.js', 'local-motion.js', 'disclosure.js', 'vault.js', 'binding.js', 'app.js')
+STYLES = ('tokens.css', 'common.css', 'feedback.css', 'material.css', 'remote.css')
+SCRIPTS = ('material.js', 'usage.js', 'components.js', 'runtime.js', 'preferences.js', 'feedback.js', 'views/accounts.js', 'views/resume.js', 'views/usage.js', 'views/settings.js', 'views/editors.js', 'views/onboarding.js', 'views/data-transfer.js', 'views/remote.js', 'motion.js', 'range-motion.js', 'local-motion.js', 'disclosure.js', 'vault.js', 'binding.js', 'app.js')
 
 
 def ui_source_digest():
@@ -106,6 +107,7 @@ def build():
     for theme in ('light', 'dark'):
         (RESOURCES / f'nx-{theme}.ico').write_bytes((ROOT/'src/assets'/f'nx-{theme}.ico').read_bytes())
     (RESOURCES / 'switch_account.ps1').write_bytes((ROOT / 'src' / 'switch_account.ps1').read_bytes())
+    (RESOURCES / 'start_remote_desktop.ps1').write_bytes((ROOT / 'src' / 'start_remote_desktop.ps1').read_bytes())
     (RESOURCES / 'continue_in_desktop.ps1').write_bytes((ROOT / 'src' / 'continue_in_desktop.ps1').read_bytes())
     (RESOURCES / 'uninstall.ps1').write_bytes((ROOT / 'src' / 'uninstall.ps1').read_bytes())
     helper = build_update_helper()
