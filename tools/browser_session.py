@@ -6,13 +6,15 @@ response is patched. The native pywebview bridge is not exercised by this tool.
 """
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def demo_html(query=''):
-    source = (ROOT/'_wip/build/resources/demo.html').read_text(encoding='utf-8')
+    build = Path(os.environ.get('NX_BUILD_ROOT', ROOT / '_wip/build'))
+    source = (build / 'resources/demo.html').read_text(encoding='utf-8')
     return source.replace('location.search', json.dumps('?' + query)) if query else source
 
 
