@@ -50,3 +50,7 @@
 .remote-device .field { width:100%; min-width:0; height:var(--height-small); padding-block:2px; }
 .remote-empty, .remote-error { margin:8px 2px; color:var(--muted); font-size:var(--font-caption); }
 .remote-error { color:var(--danger); }
+
+.remote-routes { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--space-2);padding:var(--space-4) var(--space-4) 0; }
+.remote-routes .remote-route { width:100%; min-width:0; white-space:nowrap; }
+.remote-routes .remote-route[aria-pressed="true"] { background:var(--surface);box-shadow:var(--shadow-selected); }

@@ -11,14 +11,17 @@ from pathlib import Path
 import re
 import secrets
 import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlsplit
 
 from .credentials import assert_safe_path, secure_path
 from .storage import atomic_bytes
+from .remote_routes import (DEFAULT_RELAY_ORIGIN, PairProxy, RelayTunnel, WIFI_PORT, enroll_relay,
+                            local_certificate, pair_parameters, pem_link, relay_configuration, wifi_interface)
 
 NO_WINDOW = 0x08000000
 SERVE_PORT = 8444
@@ -110,6 +113,7 @@ class Remote:
         self.profile = self.root / 'desktop'
         self.data = self.root / 'bridge'
         self.settings = self.root / 'preferences.json'
+        self.relay_settings = self.root / 'relay.json'
         self.host = self.profile / 'host.json'
         self.token = self.profile / 'runtime-capability'
         self.adapter = paths.resources / 'remote' / 'ChatGPTRemote.Native.exe'
@@ -126,9 +130,17 @@ class Remote:
         self._retry_at = 0.
         self._route_reason = 'network'
         self._devices = []
+        self._wifi = self._relay = self._relay_proxy = None
+        self._wifi_ca = ''
+        self._wifi_reason = 'wifi_unavailable'
+        self._relay_ready = False
+        self._relay_reason = 'relay_unconfigured'
+        self._next_aux = 0.
+        self.relay_enabled = False
         try:
             saved = json.loads(assert_safe_path(self.settings).read_text(encoding='utf-8'))
             self.enabled = saved.get('enabled') is True
+            self.relay_enabled = saved.get('relayEnabled') is True
             self.host_id = saved.get('hostId', '')
             self.port = saved.get('port', 0)
             if not re.fullmatch(r'nx-[0-9a-f]{32}', self.host_id) or type(self.port) is not int or not 1024 <= self.port <= 65535:
@@ -166,7 +178,8 @@ class Remote:
 
     def _save(self):
         self._prepare()
-        private_json(self.settings, {'enabled': self.enabled, 'hostId': self.host_id, 'port': self.port})
+        private_json(self.settings, {'enabled': self.enabled, 'hostId': self.host_id, 'port': self.port,
+                                     'relayEnabled': self.relay_enabled})
 
     def start(self):
         with self._lock:
@@ -180,6 +193,7 @@ class Remote:
             self._close_children()
 
     def _close_children(self):
+        self._stop_aux()
         stop_child(self._route)
         self._route = None
         stop_child(self._bridge)
@@ -289,6 +303,106 @@ class Remote:
             value = query_json(http.client.HTTPSConnection(target.hostname, target.port, timeout=1.5), '/v1/health')
             self._ready = value.get('hostId') == self.host_id
 
+    def _stop_aux(self):
+        self._stop_relay()
+        if self._wifi:
+            self._wifi.close()
+        self._wifi = None
+        self._wifi_ca = ''
+        self._wifi_reason = 'wifi_unavailable'
+        self._next_aux = 0.
+
+    def _stop_relay(self):
+        if self._relay:
+            self._relay.close()
+        if self._relay_proxy:
+            self._relay_proxy.close()
+        self._relay = self._relay_proxy = None
+        self._relay_ready = False
+
+    def _configure_relay(self, file):
+        file = assert_safe_path(Path(file))
+        if not file.is_file() or file.stat().st_size > 16384:
+            raise ValueError('invalid relay configuration')
+        contents = json.loads(file.read_text(encoding='utf-8-sig'))
+        relay_configuration(contents)
+        self._prepare()
+        private_json(self.relay_settings, contents)
+        self._stop_relay()
+        self._next_aux = 0.
+
+    def _get_relay_config(self):
+        if self.relay_settings.is_file():
+            contents = json.loads(assert_safe_path(self.relay_settings).read_text(encoding='utf-8'))
+            return relay_configuration(contents)
+        if not self.relay_enabled:
+            return None
+        identity_file = assert_safe_path(self.root / 'relay-identity')
+        if not identity_file.is_file():
+            atomic_bytes(identity_file,secrets.token_hex(32).encode('ascii'),private=True)
+        identity = identity_file.read_text(encoding='ascii').strip()
+        contents = enroll_relay(DEFAULT_RELAY_ORIGIN,identity)
+        private_json(self.relay_settings,contents)
+        return relay_configuration(contents)
+
+    def _poll_aux(self):
+        if time.monotonic() < self._next_aux:
+            return
+        port = self._bridge_port()
+        self._next_aux = time.monotonic() + 12
+        try:
+            link = wifi_interface()
+            if link and (not self._wifi or self._wifi.server_address[0] != str(link.ip)
+                         or self._wifi.subnet != link.network):
+                if self._wifi:
+                    self._wifi.close()
+                    self._wifi = None
+                cert, key = local_certificate(self.root, link.ip)
+                tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                tls.minimum_version = ssl.TLSVersion.TLSv1_2
+                tls.load_cert_chain(cert, key)
+                self._wifi_ca = pem_link(cert.read_text(encoding='ascii'))
+                self._wifi = PairProxy((str(link.ip), WIFI_PORT), f'https://{link.ip}:{WIFI_PORT}',
+                                       port, subnet=link.network, tls=tls)
+            elif not link and self._wifi:
+                self._wifi.close()
+                self._wifi = None
+            self._wifi_reason = 'ready' if self._wifi else 'wifi_unavailable'
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self._wifi_reason = 'wifi_error'
+        try:
+            if not self._relay:
+                config = self._get_relay_config()
+                if config is None:
+                    self._relay_reason = 'relay_unconfigured'
+                    return
+                self._relay_proxy = PairProxy(('127.0.0.1',0),config['bridgeOrigin'],port,routed=config['routed'])
+                try:
+                    self._relay = RelayTunnel(config,self._relay_proxy.server_port)
+                except Exception:
+                    self._stop_relay()
+                    raise
+            self._relay_ready = False
+            self._relay_reason = 'relay_connecting'
+            if self._relay.online.is_set():
+                config = self._relay.config
+                url = urlsplit(config['device'])
+                headers = {'X-Dsh-Target':config['route']} if config['routed'] else {}
+                tls = ssl.create_default_context(cadata=config['deviceCa'] or None)
+                connection = http.client.HTTPSConnection(url.hostname, url.port, timeout=2, context=tls)
+                self._relay_ready = query_json(connection,'/v1/health',headers=headers).get('hostId') == self.host_id
+                self._relay_reason = 'ready' if self._relay_ready else 'relay_connecting'
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, http.client.HTTPException):
+            self._relay_ready = False
+            self._relay_reason = 'relay_error'
+
+    def _routes(self):
+        return {
+            'relay': self._relay_reason,
+            'tailscale': 'ready' if self._ready else self._route_reason,
+            'wifi': self._wifi_reason,
+        }
+
     def _tick(self):
         if self._switching or not self.enabled or not self.adapter.is_file():
             return
@@ -314,6 +428,7 @@ class Remote:
             if self._find_origin():
                 self._close_children()
                 return
+        self._poll_aux()
         self._poll_route()
 
     def _run(self):
@@ -338,20 +453,34 @@ class Remote:
                 try:
                     value = self._admin()
                     self._set_devices(value)
-                    reason = ('ready' if self._ready else self._route_reason) if value['accountReady'] else 'desktop'
+                    route_state = self._routes()
+                    reason = ('ready' if 'ready' in route_state.values() else self._route_reason) if value['accountReady'] else 'desktop'
                 except (OSError, ValueError, KeyError, http.client.HTTPException):
                     reason = 'starting'
         if not self._ticket or self._ticket['expiresAt'] <= time.time():
             self._ticket = None
         return {'enabled': self.enabled, 'reason': reason,
-                'devices': self._devices, 'pair': self._ticket}
+                'devices': self._devices, 'pair': self._ticket, 'routes': self._routes()}
 
-    def _issue(self):
-        if self._status()['reason'] != 'ready':
+    def _issue(self, mode='tailscale'):
+        status = self._status()
+        if mode not in ('tailscale','wifi','relay') or status['reason'] != 'ready':
             raise OSError('pairing_not_ready')
+        if status.get('routes', {'tailscale':status['reason']}).get(mode) != 'ready':
+            raise OSError('pairing_route_not_ready')
+        if mode == 'wifi':
+            target, route, ca = self._wifi.origin, '', self._wifi_ca
+        elif mode == 'relay':
+            config = self._relay.config
+            target = config['device']
+            route = config['route'] if config['routed'] else ''
+            ca = pem_link(config['deviceCa'])
+        else:
+            target, route, ca = self._origin, '', ''
         value = self._admin('/v1/pair', {'action': 'ticket', 'followAccount': True})
-        url = self._origin + '/?' + urlencode({'pair': value['ticket']})
-        self._ticket = {'url': url, 'qr': qr_image(url), 'expiresAt': int(time.time()) + value['expiresIn']}
+        url = pair_parameters(mode,target,value['ticket'],route,ca)
+        self._ticket = {'url': url, 'qr': qr_image(url), 'mode': mode,
+                        'expiresAt': int(time.time()) + value['expiresIn']}
 
     def request(self, action='status', payload=None):
         with self._lock:
@@ -370,7 +499,19 @@ class Remote:
                     if not self.enabled:
                         self._close_children()
                 elif action == 'pair':
-                    self._issue()
+                    self._issue(payload.get('mode','tailscale') if isinstance(payload,dict) else 'tailscale')
+                elif action == 'enable-relay':
+                    previous = self.relay_enabled
+                    self.relay_enabled = True
+                    try:
+                        self._save()
+                    except Exception:
+                        self.relay_enabled = previous
+                        raise
+                    self._relay_reason = 'relay_connecting'
+                    self._next_aux = 0.
+                elif action == 'configure-relay' and isinstance(payload,dict):
+                    self._configure_relay(payload['path'])
                 elif action == 'close':
                     self._cancel()
                 elif action in ('rename', 'revoke') and isinstance(payload, dict):

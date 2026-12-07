@@ -539,7 +539,13 @@ class Bridge:
                 self._service.notify()
         return result
     def remote_connection(self, action='status', payload=None):
-        return self._service.remote.request(action, payload)
+        remote = self._service.remote
+        if action == 'configure-relay':
+            selected = self._host.choose_relay_file()
+            if not selected.get('path'):
+                return {**remote.request(), **({'error': selected['error']} if selected.get('error') else {})}
+            payload = selected
+        return remote.request(action, payload)
 
     def launch_chatgpt(self):
         if not self._service.remote.enabled or chatgpt_running():
@@ -706,6 +712,18 @@ class Desktop:
             return {'ok': True, 'paths': [result] if isinstance(result, str) else list(result)}
         except Exception:
             return {'ok': False, 'error': '无法打开二维码图片选择'}
+        finally:
+            self.native_dialog = False
+
+    def choose_relay_file(self):
+        self.native_dialog = True
+        try:
+            import webview
+            result = self.window.create_file_dialog(webview.OPEN_DIALOG, file_types=('中继配置 (*.json)',))
+            path = result if isinstance(result,str) else result[0] if result else None
+            return {'path':str(path)} if path else {}
+        except Exception:
+            return {'error':'无法打开中继配置选择'}
         finally:
             self.native_dialog = False
 

@@ -8,11 +8,17 @@ window.NXRemote = (() => {
     tailscale_offline:['Tailscale 未连接','电脑和平板需连接同一 Tailscale 网络'],
     route_busy:['远程端口被占用','检查 Tailscale 的 8444 端口'],
     network:['等待远程地址','检查 Tailscale 连接及 HTTPS'],
+    wifi_unavailable:['Wi-Fi 未就绪','电脑需接入同一局域网'],
+    wifi_error:['Wi-Fi 连接不可用','检查电脑的网络和本地监听端口'],
+    relay_unconfigured:['中继未启用',''],
+    relay_connecting:['正在连接中继',''],
+    relay_error:['中继暂不可用','检查中继配置和服务器'],
     ready:['可配对','']
   };
   let state = {enabled:false, reason:'starting', devices:[], pair:null};
   let editing = null, removing = null, running = null, polling = false, generation = 0, animation = null;
-  let error = '';
+  let error = '', mode = 'tailscale';
+  const methods = [['relay','公网中继'],['tailscale','Tailscale'],['wifi','Wi-Fi']];
 
   function command(label, action, attrs='', options={}) {
     return actionButton({content:label, action:'remote-'+action, attrs, size:'small', ...options});
@@ -31,12 +37,15 @@ window.NXRemote = (() => {
     return '<li class="remote-device" data-key="'+id+'"><div class="remote-device-copy">'+icon('phone')+copy+'</div><div class="remote-device-actions">'+buttons+'</div></li>';
   }
   function view({account, desktopRunning}) {
-    const {enabled, reason, devices, pair} = state;
+    const {enabled, devices, pair} = state;
+    const routes = state.routes || {tailscale:state.reason,relay:'relay_unconfigured',wifi:'wifi_unavailable'};
+    const desktop = ['desktop','starting','switching','package','paused'].includes(state.reason);
+    const reason = desktop ? state.reason : routes[mode];
     const [label, hint] = labels[reason] || labels.starting;
     const available = ['ready','desktop','network','tailscale_missing','tailscale_offline','route_busy'].includes(reason);
     const ready = reason === 'ready';
     const locked = !!running || reason === 'switching' ? 'disabled' : '';
-    const pairing = !!pair && ready;
+    const pairing = !!pair && (pair.mode||'tailscale')===mode && ready;
     const toggle = enabled ? tool('pause','remote-toggle','暂停远程连接',locked) : '';
     const cardAction = !enabled
       ? command('启用','toggle',locked,{tone:'primary'})
@@ -44,14 +53,15 @@ window.NXRemote = (() => {
         ? command(icon('qr')+(pairing?'收起':'配对'),pairing?'close':'pair',locked+' aria-expanded="'+pairing+'" aria-controls="remote-pair"',{tone:'primary', className:'remote-pair-action'})
         : reason==='desktop'&&!desktopRunning
           ? command('打开 ChatGPT','launch',locked,{tone:'primary'})
-          : '';
-    const caption = ready ? (account?'当前账号 · '+account:'当前桌面') : (
+          : mode==='relay' && reason==='relay_unconfigured' ? command('启用中继','enable-relay',locked) : mode==='relay' && reason==='relay_error' ? command('导入配置','configure-relay',locked) : '';
+    const caption = ready ? (mode==='wifi'?'用鸿蒙 App 扫码':(account?'当前账号 · '+account:'当前桌面')) : (
       reason==='desktop'&&!desktopRunning?'从 NX 打开 ChatGPT':hint);
     const image = pairing ? '<img class="remote-qr-image" src="'+esc(pair.qr)+'" alt="配对二维码">' : '';
     const pairTools = '<div class="remote-pair-tools"><div class="remote-duration">'
       +tool('refresh','remote-pair','刷新二维码',locked)+'<span data-remote-seconds>'+seconds()+'</span></div>'
       +command(icon('copy')+' 复制链接','copy',locked)+'</div>';
-    const card = '<section class="remote-card" aria-label="连接状态"><div class="remote-card-top">'
+    const tabbar = '<div class="remote-routes" role="group" aria-label="连接方式">'+methods.map(([key,name])=>actionButton({content:esc(name),action:'remote-mode',size:'small',className:'remote-route',attrs:'data-mode="'+key+'" aria-pressed="'+(key===mode)+'" title="'+esc((labels[routes[key]]||labels.starting)[0])+'" '+locked})).join('')+'</div>';
+    const card = '<section class="remote-card" aria-label="连接状态">'+tabbar+'<div class="remote-card-top">'
       +'<span class="remote-mark">'+icon('phone')+'</span><span class="remote-identity">'
       +'<strong><i class="remote-dot" data-ready="'+ready+'"></i>'+esc(label)+'</strong>'
       +(caption?'<small title="'+esc(caption)+'">'+esc(caption)+'</small>':'')
@@ -139,6 +149,14 @@ window.NXRemote = (() => {
     const action = button.dataset.action.slice(7), id = button.dataset.device;
     if (running) return;
     error = '';
+    if (action==='mode') {
+      if (button.dataset.mode===mode) return;
+      if (state.pair) {
+        running=ctx.api('remote_connection','close');
+        try { state=await running; } catch { state={...state,pair:null}; } finally {running=null;}
+      }
+      mode=button.dataset.mode;ctx.render();return;
+    }
     if (action==='copy') {
       if (state.pair?.expiresAt > Date.now()/1000) await ctx.copy(button,state.pair.url);
       return;
@@ -157,7 +175,7 @@ window.NXRemote = (() => {
     const name = root.querySelector('#remote-name')?.value.trim();
     if (action==='save' && !name) {error='请输入设备名称';ctx.render();return;}
     const operation = action==='save'?'rename':action==='confirm'?'revoke':action;
-    const payload = ({save:{deviceId:id,name},confirm:{deviceId:id}})[action] ?? null;
+    const payload = ({save:{deviceId:id,name},confirm:{deviceId:id},pair:{mode}})[action] ?? null;
     const epoch = ++generation;
     running = action==='launch' ? ctx.api('launch_chatgpt') : ctx.api('remote_connection',operation,payload);
     try {
