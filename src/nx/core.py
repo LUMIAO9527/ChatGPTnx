@@ -1091,13 +1091,25 @@ class Service:
     def switch(self, email):
         return self._switch(email, 'manual')
 
-    def _switch(self, email, source, exhaustion_key=None, failure_events=(), relay_wait_id=None):
+    def _verify_automatic_relay(self, previous, email):
+        settings = self.state.get('settings')
+        if not settings.get('auto_relay'):
+            raise RuntimeError('自动接力已关闭；当前账号没有切换')
+        excluded = set(settings.get('auto_relay_excluded') or [])
+        if previous in excluded or email in excluded:
+            raise RuntimeError('账号已退出自动接力；当前账号没有切换')
+
+    def _switch(self, email, source, exhaustion_key=None, failure_events=(), relay_wait_id=None,
+                expected_current=None):
         if email not in self.accounts.all():
             return {'ok': False, 'error': '账号不在清单中'}
-        if self.accounts.current() == email:
+        previous = self.accounts.current()
+        if expected_current is not None and previous != expected_current:
+            return {'ok': True, 'accepted': False, 'reason': 'current_changed'}
+        if previous == email:
             self._record_current()
             return {'ok': True, 'accepted': False, 'already_current': True}
-        previous = self.accounts.current()
+        automatic = source in ('auto', 'auto-limit')
         cancel = threading.Event()
         def work():
             if source == 'manual':
@@ -1120,6 +1132,8 @@ class Service:
                 # Relay still needs usable quota before replacing an account.
                 self.phase('验证目标账号登录状态')
                 results = self._refresh(email, cancel)
+                if automatic:
+                    self._verify_automatic_relay(previous, email)
                 target = results.get(email) or {}
                 if target.get('error_code') == 'reauth_required':
                     self.state.update(reauth={'email': email, 'previous': previous, 'phase': 'ready'})
@@ -1133,12 +1147,6 @@ class Service:
                     raise RuntimeError('目标账号查询已暂停；当前账号没有切换')
             if self.stop.is_set() or cancel.is_set():
                 raise RuntimeError('操作已取消；当前账号没有切换')
-            if source in ('auto', 'auto-limit'):
-                if not self.state.get('settings').get('auto_relay'):
-                    raise RuntimeError('自动接力已关闭；当前账号没有切换')
-                excluded = set(self.state.get('settings').get('auto_relay_excluded') or [])
-                if previous in excluded or email in excluded:
-                    raise RuntimeError('账号已退出自动接力；当前账号没有切换')
             if source in ('relay', 'recovery', 'auto', 'auto-limit') and not relay_candidates([target], None):
                 raise RuntimeError('目标账号额度已耗尽；当前账号没有切换')
             # One gate serializes desktop continuation and account replacement.
@@ -1165,6 +1173,8 @@ class Service:
                                     or waiting['email'] != email or waiting['origin'] != previous):
                                 raise RuntimeError('恢复后接力已取消；当前账号没有切换')
                     self.phase('保存当前账号 · 本地切换')
+                    if automatic:
+                        self._verify_automatic_relay(previous, email)
                     self.runner('-To', email)
                     self.phase('核验本地凭据')
                     if self.accounts.current() != email:
@@ -1253,11 +1263,12 @@ class Service:
             return {'ok': True, 'accepted': False, 'reason': 'disabled_or_busy'}
         if time.monotonic() < self.auto_relay_retry_after:
             return {'ok': True, 'accepted': False, 'reason': 'cooldown'}
+        current = data.get('current')
+        if current in set(settings.get('auto_relay_excluded') or []):
+            return {'ok': True, 'accepted': False, 'reason': 'excluded'}
         if self.refresh_stale_relay_accounts(data):
             return {'ok': True, 'accepted': False, 'reason': 'refreshing_candidates'}
-        account = next((a for a in data['accounts'] if a['email'] == data.get('current')), None)
-        if data.get('current') in set(settings.get('auto_relay_excluded') or []):
-            return {'ok': True, 'accepted': False, 'reason': 'excluded'}
+        account = next((a for a in data['accounts'] if a['email'] == current), None)
         if not account or not fresh_windows(account):
             return {'ok': True, 'accepted': False, 'reason': 'quota_unavailable'}
         now = time.time()
@@ -1272,7 +1283,8 @@ class Service:
             (str(w.get('label')), int(w.get('resets_at'))) for w in exhausted)))
         if exhaustion_key == self.auto_relay_attempt:
             return {'ok': True, 'accepted': False, 'reason': 'already_attempted'}
-        result = self._switch(target, 'auto', exhaustion_key=exhaustion_key)
+        result = self._switch(target, 'auto', exhaustion_key=exhaustion_key,
+                              expected_current=current)
         if result.get('accepted'):
             result['exhaustion_key'] = exhaustion_key
         return result
@@ -1282,10 +1294,13 @@ class Service:
         if self.operation or data.get('adding') or data.get('reauth'):
             return False
         excluded = set((data.get('settings') or {}).get('auto_relay_excluded') or [])
+        current = data.get('current')
+        if current in excluded:
+            return False
         now = time.time()
         targets = [a['email'] for a in data.get('accounts', [])
                    if a['email'] not in excluded and not fresh_windows(a, now)
-                   and self._query_ready(a['email'], data.get('current'))]
+                   and self._query_ready(a['email'], current)]
         if not targets:
             return False
         # Failed requests must not create a refresh storm on every UI update.
@@ -1314,7 +1329,8 @@ class Service:
         account = next((a for a in data['accounts'] if a['email'] == observed_current), None)
         target = data.get('auto_relay_email')
         if target:
-            result = self._switch(target, 'auto-limit', failure_events=events)
+            result = self._switch(target, 'auto-limit', failure_events=events,
+                                  expected_current=observed_current)
             if result.get('accepted'):
                 self.log.info('auto_relay_limit_event')
             return result

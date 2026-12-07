@@ -68,6 +68,76 @@ class SelectionTests(unittest.TestCase):
         data=self.service.get_data()
         self.assertEqual(data['relay_email'],'c@example.com');self.assertIsNone(data['auto_relay_email'])
 
+    def test_quota_and_limit_triggers_respect_both_account_exclusions(self):
+        origin, excluded, remaining = 'a@example.com', 'b@example.com', 'c@example.com'
+        self.service.state.setting(auto_relay=True)
+        self.exhaust(origin)
+        self.service.set_auto_relay_account(excluded, False)
+        with patch.object(self.service, '_switch', return_value={'ok': True, 'accepted': True}) as switch:
+            self.service.auto_relay_if_needed()
+            self.assertEqual(switch.call_args.args, (remaining, 'auto'))
+            self.service.auto_relay_on_usage_limit(origin)
+            self.assertEqual(switch.call_args.args, (remaining, 'auto-limit'))
+            self.service.set_auto_relay_account(origin, False)
+            switch.reset_mock()
+            self.assertEqual(self.service.auto_relay_if_needed()['reason'], 'excluded')
+            self.assertEqual(self.service.auto_relay_on_usage_limit(origin)['reason'], 'excluded')
+            switch.assert_not_called()
+
+    def test_quota_relay_stops_when_target_is_unchecked_during_switch_preflight(self):
+        self._cancel_during_preflight(self.service.auto_relay_if_needed, 'b@example.com')
+
+    def test_limit_relay_stops_when_origin_is_unchecked_during_switch_preflight(self):
+        self._cancel_during_preflight(
+            lambda: self.service.auto_relay_on_usage_limit('a@example.com'), 'a@example.com')
+
+    def _cancel_during_preflight(self, start, disabled):
+        self.service.state.setting(auto_relay=True, task_continuation=True)
+        self.exhaust('a@example.com')
+        self.service.set_relay_pick('b@example.com')
+        entered, release = threading.Event(), threading.Event()
+
+        def prepare(*args, **kwargs):
+            entered.set()
+            release.wait(3)
+
+        with patch.object(self.service.resumer, 'prepare', side_effect=prepare), \
+                patch.object(self.service, 'runner', wraps=self.runner) as runner:
+            self.assertTrue(start()['accepted'])
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(self.service.set_auto_relay_account(disabled, False)['ok'])
+            finally:
+                release.set()
+            self.wait()
+            runner.assert_not_called()
+        self.assertFalse(self.service.last_result['ok'])
+        self.assertEqual(self.accounts.current(), 'a@example.com')
+
+    def test_stale_automatic_decision_cannot_switch_a_new_current_account(self):
+        self.service.state.setting(auto_relay=True)
+        self.exhaust('a@example.com')
+        self.service.set_relay_pick('c@example.com')
+        stale_data = self.service.get_data()
+        self.runner('-To', 'b@example.com')
+        with patch.object(self.service, 'get_data', return_value=stale_data):
+            self.assertEqual(self.service.auto_relay_if_needed()['reason'], 'current_changed')
+            self.assertEqual(self.service.auto_relay_on_usage_limit('a@example.com')['reason'],
+                             'current_changed')
+        self.assertEqual(self.accounts.current(), 'b@example.com')
+
+    def test_manual_recovery_request_overrides_per_account_automation_preferences(self):
+        self.select_both()
+        self.service.set_auto_relay_account('a@example.com', False)
+        self.service.set_auto_relay_account('c@example.com', False)
+        self.refresh()
+        with patch('nx.desktop.chatgpt_running', return_value=True):
+            result = self.service.relay_when_recovered()
+        self.assertTrue(result['accepted'])
+        self.assertEqual(result['source'], 'recovery')
+        self.wait()
+        self.assertEqual(self.accounts.current(), 'c@example.com')
+
     def test_targeted_cancellation_leaves_the_other_choice(self):
         self.select_both()
         self.service.cancel_relay_pick('b@example.com')
