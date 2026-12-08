@@ -2,7 +2,8 @@
 'use strict';
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),assert=require('node:assert/strict');
 const root=path.resolve(__dirname,'..');
-const html=fs.readFileSync(path.join(root,'_wip/build/resources/panel.html'),'utf8');
+const buildRoot=process.env.NX_BUILD_ROOT||path.join(root,'_wip','build');
+const html=fs.readFileSync(path.join(buildRoot,'resources','panel.html'),'utf8');
 const scripts=[...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)].map(m=>m[1]);
 assert.equal(scripts.length,1);scripts.forEach(s=>new vm.Script(s));
 const source=fs.readFileSync(path.join(root,'src/ui/motion.js'),'utf8');
@@ -452,6 +453,25 @@ check('home usage reveals real sections alongside its context card on entry and 
   e.motion.begin(next.node,-1,null,{from:'usage',to:'home'});const back=e.surface('home','a');contextFixture(back,112);nav(back,true);e.mount(back.node);e.motion.paint(back.node);
   assert(e.test.models.has('context-surface'));assert(e.test.models.has('navigation-entry'));assert.equal(back.content.__nxMotionRole,'reveal');assert.equal(back.content.animateCalls.length,0);
   e.tick(100);assert.equal(Number(computed(back.content).opacity),1);assert(back.content.style.clipPath.startsWith('inset('));e.tick(300);clean(e);
+});
+check('remote phone and back share the live entry motion in both directions',()=>{
+  const e=setup(), addControl=(surface,home)=>{
+    const button=e.el('button','control tool',home?214:14,12,28,28);
+    button.setAttribute('data-action',home?'remote':'back');surface.head.append(button);return button;
+  };
+  const home=e.surface('home','a');addControl(home,true);e.mount(home.node);
+  e.motion.begin(home.node,1,null,{from:'home',to:'remote'});
+  const remote=e.surface('remote','a'),back=addControl(remote,false);
+  e.mount(remote.node);e.motion.paint(remote.node);
+  const model=e.test.models.get('navigation-entry');
+  assert.equal(model.live,back);assert.equal(remote.content.__nxMotionRole,'reveal');
+  e.tick(85);
+  const pose={...model.pose};e.motion.begin(remote.node,-1,null,{from:'remote',to:'home'});
+  const returning=e.surface('home','a'),phone=addControl(returning,true);
+  e.mount(returning.node);e.motion.paint(returning.node);
+  assert.equal(e.test.models.get('navigation-entry'),model);assert.equal(model.live,phone);
+  assert.deepEqual({...model.pose},pose);
+  e.tick(400);clean(e);
 });
 check('returning to a body entry never gives its moving control the content reveal role',()=>{
   const e=setup(),old=e.surface('quota-overview','a');old.profile.root.remove();const back=e.el('button','control tool',14,12,28,28);back.setAttribute('data-action','back');old.head.append(back);e.mount(old.node);

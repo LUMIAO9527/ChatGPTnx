@@ -204,7 +204,7 @@ const patch=(root,next,options)=>{dom.next=next;context.window.NXRuntime.patchHT
     const incoming=()=>node('section',{},[node('div',{class:'sheet-body usage-body'},[node('section',{'data-motion-identity':'a'},[node('span',{class:'avatar'},[text('A')])])])]);
     const env={sheet,ui:{page:'usage',scope:'a'},data:{accounts:[]},composingField:null,document:{activeElement:null},window:{NXMotion:{paint(){}}},
       esc:components.esc,captureScroll:context.window.NXRuntime.captureScroll,restoreScroll:context.window.NXRuntime.restoreScroll,focusKey:()=>null,restoreFocus(){},
-      usageContent:()=>'',pageHead:()=>'',statusRegion:()=>'',paintNotifications(){},syncCredentialsExpanded(){},feedback:{paint(){}},patchHTML:context.window.NXRuntime.patchHTML};
+      usageContent:()=>'',pageHead:()=>'',statusRegion:()=>'',paintNotifications(){},syncPanelFocusGuard(){},feedback:{paint(){}},patchHTML:context.window.NXRuntime.patchHTML};
     dom.next=incoming();vm.runInNewContext(renderer+'renderSheet(false);',env);
     assert.equal(sheet.firstChild,body);assert.equal(body.firstChild,card);assert.equal(card.firstChild,avatar);assert.equal(body.scrollTop,0);
     body.scrollTop=41;dom.next=incoming();vm.runInNewContext(renderer+'renderSheet(true);',env);

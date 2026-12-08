@@ -487,7 +487,6 @@
   let composingField=null, deferredSheet=false;
   function renderSheet(preserve=true,usageTransition=false) {
     if(preserve&&composingField?.isConnected&&sheet.contains(composingField)){deferredSheet=true;return;}
-    const remotePose=preserve&&ui.page==='remote'?window.NXRemote.before(sheet):null;
     const rangePose=preserve&&ui.page==='usage'?window.NXUsageMotion?.beforePatch(sheet,true):null;
     const position=preserve?captureScroll(sheet):null;
     const key=preserve?focusKey(document.activeElement):null;
@@ -592,7 +591,7 @@
     // Keep shared identity nodes alive across routes. New routes reset input
     // nodes and scroll; passive state refreshes preserve both.
     patchHTML(sheet,markup,{preserveFields:preserve});
-    if(ui.page==='remote')window.NXRemote.after(sheet,remotePose);
+    if(ui.page==='remote')window.NXRemote.after(sheet);
     syncPanelFocusGuard();
     if(window.NXDataTransfer?.busy(ui.page))sheet.querySelector('.sheet-head [data-action="back"]').disabled=true;
     if(!preserve){const body=sheet.querySelector('.sheet-body');if(body)body.scrollTop=0;}

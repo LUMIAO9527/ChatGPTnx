@@ -148,7 +148,7 @@
   };
   const entryControl = (surface,route={}) => {
     const homeRoute=route.from==='home'?route.to:route.from;
-    const action={settings:'settings',usage:'usage-all','quota-overview':'quota-overview',add:'add'}[homeRoute];
+    const action={settings:'settings',usage:'usage-all',remote:'remote','quota-overview':'quota-overview',add:'add'}[homeRoute];
     const node=surface?.querySelector(surface.id==='home'&&action?`[data-action="${action}"]`:'.sheet-head [data-action="back"]');
     const part=node&&capturePart(node,surface);
     return part?{node,...part,r:parseFloat(getComputedStyle(node).borderRadius)||0}:null;
@@ -356,7 +356,7 @@
     // account identity is also shared. Neither motion should suppress the other.
     const homeNavigation=page.route.from==='home'||page.route.to==='home';
     const homePage=page.route.from==='home'?page.route.to:page.route.from;
-    const commonEntry=homeNavigation&&['settings','usage'].includes(homePage);
+    const commonEntry=homeNavigation&&['settings','usage','remote'].includes(homePage);
     page.entryActive=!!(page.entry&&(homeNavigation||!anchored&&!report&&!media));
     if(page.entryActive){
       const target=entryControl(surface,page.route),prior=models.get('navigation-entry');
@@ -370,8 +370,7 @@
     if(page.entryActive&&!media&&(commonEntry||!anchored&&!report)){
       // Reveal real sections in place. One clock survives interrupted return
       // and passive rendering; there is no outgoing page copy or lateral slide.
-      // Settings and usage keep this same content motion even while the usage
-      // context card follows its own shared path.
+      // Keep this content motion even while a shared card follows its own path.
       const body=surface.id==='home'?surface:surface.querySelector('.sheet-body');
       const sections=[...(body?.querySelectorAll('.settings-section')||[])];
       const groups=surface.id==='home'?[...surface.children].filter(node=>!node.matches('.header, .status-region, .status-stack')):sections.length?sections:[...(body?.children||[])];

@@ -25,8 +25,9 @@ window.NXRemote = (() => {
     relay_error:['中继暂不可用','检查服务器连接或重新导入配置。']
   };
   let state = {enabled:false, reason:'starting', devices:[], pair:null};
-  let editing = null, removing = null, running = null, polling = false, generation = 0, animation = null;
+  let editing = null, removing = null, running = null, polling = false, generation = 0;
   let error = '', pickerOpen = false, mode = null, waitingForRoute = false;
+  let qrExit = null;
   const methods = [['relay','公网中继','globe'],['tailscale','Tailscale','network'],['wifi','Wi-Fi','wifi']];
   const routeActions = {
     relay_unconfigured:['启用中继','enable-relay'],
@@ -42,6 +43,9 @@ window.NXRemote = (() => {
   }
   function canPair() {
     return desktopStatus()==='connected' && state.routes?.[mode]==='ready';
+  }
+  function currentPair() {
+    return pickerOpen && canPair() && state.pair?.mode===mode ? state.pair : null;
   }
   function resetPicker() {
     pickerOpen = false;
@@ -65,9 +69,10 @@ window.NXRemote = (() => {
   function view() {
     const {enabled, devices} = state;
     const desktop = desktopStatus();
+    const paused = desktop==='paused';
     const [label, hint] = desktopLabels[desktop] || desktopLabels.connecting;
     const locked = running || desktop==='switching' ? 'disabled' : '';
-    const desktopAction = desktop==='paused' ? command('启用','toggle',locked,{tone:'primary'})
+    const desktopAction = paused ? command('启用','toggle',locked,{tone:'primary'})
       : desktop==='closed' ? command('打开 ChatGPT','launch',locked,{tone:'primary'}) : '';
     const hasPicker = enabled && !desktopAction && desktop!=='package';
     const pickerAction = hasPicker ? command(
@@ -90,9 +95,12 @@ window.NXRemote = (() => {
         ? devices.map(device=>deviceRow(device,desktop==='connected'&&!locked)).join('')
         : '<li class="remote-device remote-empty"><span class="remote-device-icon">'+icon('phone')+'</span>暂无设备</li>'}
       </ul></section>`;
+    const headActions = enabled || paused
+      ? tool(paused?'play':'pause','remote-toggle',paused?'恢复远程连接':'暂停远程连接',
+        `${locked} data-state="${esc(desktop)}"`)
+      : '';
     return {title:'远程连接', body:desktopCard
-      +(error?'<p class="remote-error" role="alert">'+esc(error)+'</p>':'')+list, cls:'remote-body',
-      headActions:enabled?tool('pause','remote-toggle','暂停远程连接',locked):''};
+      +(error?'<p class="remote-error" role="alert">'+esc(error)+'</p>':'')+list, cls:'remote-body', headActions};
   }
 
   function routeDetail(pair, locked) {
@@ -113,7 +121,7 @@ window.NXRemote = (() => {
   }
 
   function pairingPanel(locked) {
-    const pair = pickerOpen && canPair() && state.pair?.mode===mode ? state.pair : null;
+    const pair = currentPair();
     const localHint = mode==='wifi' && state.routes?.wifi==='ready'
       ? '<span>手机与电脑需在同一局域网。</span>' : '';
     const choicesLocked = pickerOpen ? locked : 'disabled';
@@ -126,11 +134,11 @@ window.NXRemote = (() => {
         <div class="remote-picker-content">
           <div class="remote-choice-head"><h3 id="remote-route-label">选择连接方式</h3>${localHint}</div>
           <div class="remote-routes" role="group" aria-labelledby="remote-route-label">${choices}</div>
-          ${routeDetail(pair,locked)}
+          <div class="remote-route-status">${routeDetail(pair,locked)}</div>
           <div id="remote-pair" class="remote-expand" data-expanded="${Boolean(pair)}">
             <div class="remote-clip"${pair?'':' inert aria-hidden="true"'}>
               <div class="remote-pair-content">
-                <div class="remote-qr-slot">${pair?'<img class="remote-qr-image" src="'+esc(pair.qr)+'" alt="配对二维码">':''}</div>
+                <div class="remote-qr-slot"></div>
                 <div class="remote-pair-tools">
                   <div class="remote-duration">${tool('refresh','remote-pair','刷新二维码',pairLocked)}
                     <span data-remote-seconds aria-label="配对码有效时间">${seconds()}</span></div>
@@ -154,47 +162,33 @@ window.NXRemote = (() => {
     return min+':'+sec;
   }
 
-  function before(root) {
-    const route = root.querySelector('#remote-picker[data-expanded="true"] .remote-route-choice[aria-pressed="true"] .icon');
-    const entry = root.querySelector('.remote-start');
-    const image = root.querySelector('.remote-qr-image');
-    return {
-      anchor:(route || entry)?.getBoundingClientRect(),
-      box:image?.parentElement.getBoundingClientRect(), image:image?.src
-    };
-  }
-
-  function after(root, previous) {
-    if (!previous || matchMedia('(prefers-reduced-motion: reduce)').matches ||
-        document.documentElement.dataset.motion==='off') return;
-    const current = before(root);
-    const appeared = Boolean(current.image);
-    if (appeared === Boolean(previous.image)) return;
-    const from = appeared ? current.anchor : previous.box;
-    const to = appeared ? current.box : current.anchor;
-    if (!from?.width || !from.height || !to?.width || !to.height) return;
-    if (animation) animation.close();
-    const ghost = document.createElement('img');
-    ghost.className = 'remote-ghost';
-    ghost.alt = '';
-    ghost.src = current.image || previous.image;
-    const shell = document.getElementById('app');
-    const box = shell.getBoundingClientRect();
-    const ratio = box.width / shell.offsetWidth || 1;
-    ghost.style.left = (from.left-box.left)/ratio+'px';
-    ghost.style.top = (from.top-box.top)/ratio+'px';
-    ghost.style.width = from.width/ratio+'px';
-    ghost.style.height = from.height/ratio+'px';
-    if (appeared) root.classList.add('remote-qr-in-flight');
-    shell.append(ghost);
-    const flight = ghost.animate([
-      {transform:'translate(0px,0px) scale(1,1)', opacity:1},
-      {transform:'translate('+((to.left-from.left)/ratio)+'px,'+((to.top-from.top)/ratio)+'px) scale('+(to.width/from.width)+','+(to.height/from.height)+')',
-       opacity:appeared?1:0}
-    ], {duration:320,easing:'cubic-bezier(.2,0,.2,1)',fill:'both'});
-    const token={close:()=>{flight.cancel();ghost.remove();root.classList.remove('remote-qr-in-flight');}};
-    animation=token;
-    flight.onfinish=()=>{if(animation===token){token.close();animation=null;}};
+  function after(root) {
+    const region = root.querySelector('#remote-pair');
+    const slot = region?.querySelector('.remote-qr-slot');
+    if (!slot) return;
+    const pair = currentPair();
+    const image = slot.firstElementChild;
+    if (pair) {
+      qrExit = null;
+      const qr = image || document.createElement('img');
+      if (qr.getAttribute('src')!==pair.qr) qr.src = pair.qr;
+      if (!image) {
+        qr.className = 'remote-qr-image';
+        qr.alt = '配对二维码';
+        qr.__nxMotionRetained = true;
+        slot.append(qr);
+      }
+    } else if (image && !qrExit) {
+      // Keep the same image throughout the close, including passive renders.
+      const transitions = region.getAnimations?.() || [];
+      const exit = Promise.allSettled(transitions.map(animation=>animation.finished));
+      qrExit = exit;
+      void exit.then(()=>{
+        if (qrExit!==exit) return;
+        image.remove();
+        qrExit = null;
+      });
+    }
   }
 
   function setState(next) {
@@ -228,7 +222,8 @@ window.NXRemote = (() => {
     resetPicker();
     editing=removing=null;
     error='';
-    if(animation){animation.close();animation=null;}
+    qrExit = null;
+    document.querySelector('#remote-pair .remote-qr-image')?.remove();
     if(close) Promise.resolve(running).then(()=>{
       if(generation===epoch) return api('remote_connection','close');
     }).catch(()=>{});
@@ -311,5 +306,5 @@ window.NXRemote = (() => {
     ctx.render();
   }
 
-  return {view, before, after, tick, leave, handle};
+  return {view, after, tick, leave, handle};
 })();

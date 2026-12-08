@@ -9,7 +9,7 @@ window.NXComponents = (() => {
     globe:'M16 9A7 7 0 1 1 2 9a7 7 0 0 1 14 0ZM2.5 9h13M9 2c2 2 3 4.3 3 7s-1 5-3 7c-2-2-3-4.3-3-7s1-5 3-7Z',
     network:'M9 6v4M4 12v-2h10v2M7.5 3h3v3h-3ZM2.5 12h3v3h-3Zm10 0h3v3h-3Z',
     wifi:'M2.5 6a10 10 0 0 1 13 0M5 9a6 6 0 0 1 8 0M7.5 12a2.3 2.3 0 0 1 3 0M9 15h.01',
-    pause:'M6 4v10M12 4v10',
+    pause:'M6 4v10M12 4v10', play:'M6 3.75 14 9 6 14.25Z',
     trash:'M3 5h12M6 5V3h6v2M5 5l.8 10h6.4L13 5M8 8v4M10 8v4',
     close:'M4 4l10 10M14 4L4 14', arrow:'M4 9h10M10 4l5 5-5 5', back:'M14 9H4M8 4L3 9l5 5',
     more:'M4 9h.01M9 9h.01M14 9h.01', refresh:'M14.6 6A6 6 0 1 0 15 11M15 2v4h-4',
