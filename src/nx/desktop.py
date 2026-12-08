@@ -540,16 +540,17 @@ class Bridge:
         return result
     def remote_connection(self, action='status', payload=None):
         remote = self._service.remote
-        if action == 'configure-relay':
-            selected = self._host.choose_relay_file()
+        if action in ('configure-relay','export-wifi-certificate'):
+            selected = (self._host.choose_relay_file() if action == 'configure-relay'
+                        else self._host.choose_wifi_certificate())
             if not selected.get('path'):
                 return {**remote.request(desktop_running=chatgpt_running()),
                         **({'error': selected['error']} if selected.get('error') else {})}
             payload = selected
         return remote.request(action, payload, desktop_running=chatgpt_running())
 
-    def launch_chatgpt(self):
-        if not self._service.remote.enabled or chatgpt_running():
+    def launch_chatgpt(self, remote=False):
+        if remote is not True or not self._service.remote.enabled or chatgpt_running():
             return launch_chatgpt()
         if not self._service.desktop_gate.acquire(blocking=False):
             return {'ok': False, 'error': '账号操作尚未完成'}
@@ -727,6 +728,19 @@ class Desktop:
             return {'path':str(path)} if path else {}
         except Exception:
             return {'error':'无法打开中继配置选择'}
+        finally:
+            self.native_dialog = False
+
+    def choose_wifi_certificate(self):
+        self.native_dialog = True
+        try:
+            import webview
+            result = self.window.create_file_dialog(webview.SAVE_DIALOG, save_filename='ChatGPTnx-WiFi.cer',
+                                                    file_types=('Wi-Fi 证书 (*.cer)',))
+            path = result if isinstance(result,str) else result[0] if result else None
+            return {'path':str(path)} if path else {}
+        except Exception:
+            return {'error':'无法保存 Wi-Fi 证书'}
         finally:
             self.native_dialog = False
 

@@ -135,6 +135,9 @@ class Remote:
         self._devices = []
         self._wifi = self._relay = self._relay_proxy = None
         self._wifi_ca = ''
+        self._wifi_authority = None
+        self._wifi_certificate_mtime = None
+        self._wifi_check_at = 0.
         self._wifi_reason = 'wifi_unavailable'
         self._relay_ready = False
         self._relay_reason = 'relay_unconfigured'
@@ -218,7 +221,7 @@ class Remote:
     @contextmanager
     def account_change(self):
         with self._lock:
-            args = self.switch_args()
+            args = self.switch_args() if self.enabled and self._managed_runtime_running() else []
             if self.enabled:
                 self._close_children()
             self._switching = True
@@ -227,7 +230,7 @@ class Remote:
         finally:
             with self._lock:
                 self._switching = False
-                if self.enabled:
+                if args:
                     self._desktop_start_deadline = time.monotonic() + 15
 
     def launch(self):
@@ -334,6 +337,9 @@ class Remote:
             self._wifi.close()
         self._wifi = None
         self._wifi_ca = ''
+        self._wifi_authority = None
+        self._wifi_certificate_mtime = None
+        self._wifi_check_at = 0.
         self._wifi_reason = 'wifi_unavailable'
         self._next_aux = 0.
 
@@ -377,17 +383,23 @@ class Remote:
         self._next_aux = time.monotonic() + 12
         try:
             link = wifi_interface()
-            if link and (not self._wifi or self._wifi.server_address[0] != str(link.ip)
-                         or self._wifi.subnet != link.network):
-                if self._wifi:
-                    self._close_wifi()
-                cert, key = local_certificate(self.root, link.ip)
-                tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                tls.minimum_version = ssl.TLSVersion.TLSv1_2
-                tls.load_cert_chain(cert, key)
-                self._wifi_ca = pem_link(cert.read_text(encoding='ascii'))
-                self._wifi = PairProxy((str(link.ip), WIFI_PORT), f'https://{link.ip}:{WIFI_PORT}',
-                                       port, subnet=link.network, tls=tls, routes=self._route_catalog)
+            changed = bool(link and (not self._wifi or self._wifi.server_address[0] != str(link.ip)
+                                     or self._wifi.subnet != link.network))
+            if link and (changed or time.monotonic() >= self._wifi_check_at):
+                cert, key, authority = local_certificate(self.root, link.ip)
+                certificate_mtime = cert.stat().st_mtime_ns
+                if changed or certificate_mtime != self._wifi_certificate_mtime:
+                    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                    tls.minimum_version = ssl.TLSVersion.TLSv1_2
+                    tls.load_cert_chain(cert, key)
+                    if self._wifi:
+                        self._close_wifi()
+                    self._wifi = PairProxy((str(link.ip), WIFI_PORT), f'https://{link.ip}:{WIFI_PORT}',
+                                           port, subnet=link.network, tls=tls, routes=self._route_catalog)
+                    self._wifi_authority = authority
+                    self._wifi_ca = pem_link(authority.read_text(encoding='ascii'))
+                    self._wifi_certificate_mtime = certificate_mtime
+                self._wifi_check_at = time.monotonic() + 86400
             elif not link and self._wifi:
                 self._close_wifi()
             self._wifi_reason = 'ready' if self._wifi else 'wifi_unavailable'
@@ -423,6 +435,8 @@ class Remote:
     def _close_wifi(self):
         self._wifi.close()
         self._wifi = None
+        self._wifi_ca = ''
+        self._wifi_authority = None
         if self._ticket and self._ticket['mode'] == 'wifi':
             try:
                 self._cancel()
@@ -616,6 +630,14 @@ class Remote:
                     self._next_aux = 0.
                 elif action == 'configure-relay' and isinstance(payload,dict):
                     self._configure_relay(payload['path'])
+                elif action == 'export-wifi-certificate' and isinstance(payload,dict):
+                    if not self._wifi_authority:
+                        raise OSError('wifi_unavailable')
+                    path = assert_safe_path(Path(payload['path']))
+                    if path.suffix.casefold() != '.cer':
+                        raise ValueError('wifi_certificate_extension')
+                    data = ssl.PEM_cert_to_DER_cert(self._wifi_authority.read_text(encoding='ascii'))
+                    atomic_bytes(path,data)
                 elif action == 'close':
                     self._cancel()
                 elif action in ('rename', 'revoke') and isinstance(payload, dict):

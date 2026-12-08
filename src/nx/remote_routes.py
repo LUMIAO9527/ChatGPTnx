@@ -17,7 +17,7 @@ from urllib.parse import urlencode, urlsplit
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import NameOID
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from .credentials import assert_safe_path
 from .storage import atomic_bytes
@@ -26,8 +26,9 @@ from .storage import atomic_bytes
 DEFAULT_RELAY_ORIGIN = 'https://relay.49-232-88-133.nip.io'
 WIFI_PORT = 8767
 GET_PATHS = {'/', '/native.html', '/native.js', '/mobile.css', '/icon.svg',
-             '/v1/health', '/v1/hosts', '/v1/threads', '/v1/models', '/v1/events'}
-POST_PATHS = {'/v1/pair', '/v1/commands', '/v1/uploads'}
+             '/v1/health', '/v1/hosts', '/v1/threads', '/v1/models', '/v1/events',
+             '/v1/projects', '/v1/permissions'}
+POST_PATHS = {'/v1/pair', '/v1/commands', '/v1/uploads', '/v1/routes/ticket', '/v1/routes/claim'}
 DETAIL = re.compile(r'/v1/(threads|commands)/[^/]+(?:/(turns|items))?')
 FORWARD = ('Authorization', 'Accept', 'Content-Type', 'Last-Event-ID')
 CHUNK = 65536
@@ -95,18 +96,6 @@ def enroll_relay(endpoint, identity):
         connection.close()
 
 
-def _hotspot_scope():
-    import winreg
-
-    try:
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
-                            r'SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters') as key:
-            value, _ = winreg.QueryValueEx(key, 'ScopeAddress')
-            return ipaddress.IPv4Address(value)
-    except (OSError, ValueError):
-        return None
-
-
 def wifi_interface():
     """Resolve the active on-link Windows IPv4 route without starting PowerShell."""
     import ctypes
@@ -126,10 +115,10 @@ def wifi_interface():
         return [struct.unpack_from(layout,buffer,4 + i * row_size) for i in range(count)]
 
     return _select_wifi_interface(table(helper.GetIpForwardTable, '<14I'),
-                                  table(helper.GetIpAddrTable, '<5I2H'), _hotspot_scope())
+                                  table(helper.GetIpAddrTable, '<5I2H'))
 
 
-def _select_wifi_interface(routes, addresses, hotspot_address=None):
+def _select_wifi_interface(routes, addresses):
     def decode(number):
         return ipaddress.IPv4Address(number.to_bytes(4,'little'))
 
@@ -138,17 +127,9 @@ def _select_wifi_interface(routes, addresses, hotspot_address=None):
         entry = ipaddress.IPv4Interface(f'{decode(address)}/{decode(netmask)}')
         if (8 <= entry.network.prefixlen <= 30 and not entry.ip.is_loopback
                 and not entry.ip.is_multicast and not entry.ip.is_link_local
-                and entry.ip not in ipaddress.IPv4Network('100.64.0.0/10')):
+                and not any(entry.ip in ipaddress.IPv4Network(network)
+                            for network in ('100.64.0.0/10', '198.18.0.0/15'))):
             entries.append((interface, entry))
-
-    # Mobile Hotspot has an on-link subnet but does not own the default gateway.
-    for interface, entry in entries:
-        if entry.ip == hotspot_address and any(
-            index == interface and (not hop or decode(hop) == entry.ip) and decode(dest) == entry.network.network_address
-            and decode(mask) == entry.netmask
-            for dest, mask, _, hop, index, *_ in routes
-        ):
-            return entry
 
     candidates = {}
     for dest, mask, _, hop, index, _, _, _, _, metric, *_ in routes:
@@ -165,26 +146,64 @@ def _select_wifi_interface(routes, addresses, hotspot_address=None):
     return preferred[0] if len(preferred) == 1 else None
 
 
+def _write_key(path, key):
+    atomic_bytes(path, key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                        serialization.NoEncryption()), private=True)
+
+
+def _wifi_authority(folder, now):
+    path = assert_safe_path(folder / 'authority.pem')
+    key_path = assert_safe_path(folder / 'authority.key')
+    if path.is_file() and key_path.is_file():
+        authority = x509.load_pem_x509_certificate(path.read_bytes())
+        key = serialization.load_pem_private_key(key_path.read_bytes(), None)
+        if (authority.public_key() == key.public_key()
+                and authority.not_valid_after_utc > now + timedelta(days=30)):
+            return authority, key, path
+    key = ec.generate_private_key(ec.SECP256R1())
+    serial = x509.random_serial_number()
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f'ChatGPTnx Wi-Fi {serial & 0xffffff:06X}')])
+    authority = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                 .public_key(key.public_key()).serial_number(serial)
+                 .not_valid_before(now - timedelta(minutes=5)).not_valid_after(now + timedelta(days=1825))
+                 .add_extension(x509.BasicConstraints(ca=True, path_length=0), True)
+                 .add_extension(x509.KeyUsage(digital_signature=False, content_commitment=False,
+                                             key_encipherment=False, data_encipherment=False,
+                                             key_agreement=False, key_cert_sign=True, crl_sign=True,
+                                             encipher_only=False, decipher_only=False), True)
+                 .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False)
+                 .sign(key, hashes.SHA256()))
+    _write_key(key_path, key)
+    atomic_bytes(path, authority.public_bytes(serialization.Encoding.PEM), private=True)
+    return authority, key, path
+
+
 def local_certificate(root, ip):
     folder = assert_safe_path(root / 'wifi-tls')
     folder.mkdir(parents=True, exist_ok=True)
-    key_file = assert_safe_path(folder / f'{ip}.key')
-    cert_file = assert_safe_path(folder / f'{ip}.pem')
+    now = datetime.now(timezone.utc)
+    authority, authority_key, authority_path = _wifi_authority(folder, now)
+    key_file = assert_safe_path(folder / f'server-{ip}.key')
+    cert_file = assert_safe_path(folder / f'server-{ip}.pem')
     if cert_file.is_file() and key_file.is_file():
         old = x509.load_pem_x509_certificate(cert_file.read_bytes())
-        if old.not_valid_after_utc > datetime.now(timezone.utc) + timedelta(days=1):
-            return cert_file, key_file
-    private = ec.generate_private_key(ec.SECP256R1())
+        old_key = serialization.load_pem_private_key(key_file.read_bytes(), None)
+        if (old.issuer == authority.subject and old.public_key() == old_key.public_key()
+                and old.not_valid_after_utc > now + timedelta(days=7)):
+            return cert_file, key_file, authority_path
+    key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'ChatGPTnx Wi-Fi')])
-    now = datetime.now(timezone.utc)
-    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(private.public_key())
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(authority.subject).public_key(key.public_key())
             .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(minutes=5))
-            .not_valid_after(now + timedelta(days=365)).add_extension(x509.BasicConstraints(ca=True,path_length=0),True)
-            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip)]),False).sign(private,hashes.SHA256()))
-    atomic_bytes(key_file,private.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,
-                                                serialization.NoEncryption()),private=True)
-    atomic_bytes(cert_file,cert.public_bytes(serialization.Encoding.PEM),private=True)
-    return cert_file,key_file
+            .not_valid_after(min(now + timedelta(days=80), authority.not_valid_after_utc))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), True)
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), False)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(authority_key.public_key()), False)
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip)]), False)
+            .sign(authority_key, hashes.SHA256()))
+    _write_key(key_file, key)
+    atomic_bytes(cert_file, cert.public_bytes(serialization.Encoding.PEM), private=True)
+    return cert_file, key_file, authority_path
 
 
 class PairProxy(ThreadingHTTPServer):

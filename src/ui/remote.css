@@ -43,6 +43,7 @@
 }
 .remote-route-status { display:flow-root; }
 .remote-route-detail { margin-top:var(--space-4); min-height:32px; }
+.remote-wifi-trust { gap:var(--space-3); }
 .remote-route-detail strong { font-size:var(--font-control); }
 .remote-route-note {
   margin:var(--space-3) 0 0; color:var(--muted); text-align:center;

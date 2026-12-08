@@ -4,7 +4,7 @@ window.NXRemote = (() => {
   const desktopLabels = {
     paused:['远程连接已暂停',''],
     closed:['ChatGPT 未打开',''],
-    restart:['需重开 ChatGPT','退出 ChatGPT 后，在这里重新打开。'],
+    restart:['桌面尚未接入','要用网页远控，请退出 ChatGPT 后从这里打开。'],
     connecting:['正在连接 ChatGPT',''],
     account:['等待桌面账号','请在 ChatGPT 中确认登录。'],
     connected:['ChatGPT 已连接',''],
@@ -73,7 +73,7 @@ window.NXRemote = (() => {
     const [label, hint] = desktopLabels[desktop] || desktopLabels.connecting;
     const locked = running || desktop==='switching' ? 'disabled' : '';
     const desktopAction = paused ? command('启用','toggle',locked,{tone:'primary'})
-      : desktop==='closed' ? command('打开 ChatGPT','launch',locked,{tone:'primary'}) : '';
+      : desktop==='closed' ? command('打开远控','launch',locked,{tone:'primary'}) : '';
     const hasPicker = enabled && !desktopAction && desktop!=='package';
     const pickerAction = hasPicker ? command(
       pickerOpen ? '收起' + icon('chevron','remote-up') : icon('qr') + '开始配对',
@@ -124,6 +124,10 @@ window.NXRemote = (() => {
     const pair = currentPair();
     const localHint = mode==='wifi' && state.routes?.wifi==='ready'
       ? '<span>手机与电脑需在同一局域网。</span>' : '';
+    const wifiTrust = localHint ? '<div class="remote-route-detail remote-wifi-trust">'
+      + '<div class="remote-copy"><small>首次使用时，将证书导入手机的「证书与凭据」。</small></div>'
+      + command('导出证书','export-wifi-certificate',locked,{className:'secondary'})
+      + '</div>' : '';
     const choicesLocked = pickerOpen ? locked : 'disabled';
     const pairLocked = pair ? locked : 'disabled';
     const choices = methods.map(([id,label,glyph])=>command(icon(glyph)+label,'mode',
@@ -147,6 +151,7 @@ window.NXRemote = (() => {
               </div>
             </div>
           </div>
+          ${wifiTrust}
         </div>
       </div>
     </div>`;
@@ -280,7 +285,7 @@ window.NXRemote = (() => {
   async function perform(ctx, action, payload=null) {
     const epoch = ++generation;
     const operation = action==='clear'?'close':action;
-    running = action==='launch' ? ctx.api('launch_chatgpt') : ctx.api('remote_connection',operation,payload);
+    running = action==='launch' ? ctx.api('launch_chatgpt',true) : ctx.api('remote_connection',operation,payload);
     if (action==='pair') {
       waitingForRoute=false;
       ctx.render();

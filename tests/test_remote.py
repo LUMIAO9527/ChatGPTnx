@@ -22,14 +22,17 @@ class RemoteTests(unittest.TestCase):
         self.remote.adapter.touch()
         self.remote.launcher.touch()
 
-    def test_switch_uses_managed_launch_after_enabling_and_keeps_port_after_restart(self):
+    def test_switch_keeps_the_running_desktop_launch_mode_and_remote_settings(self):
         self.assertEqual(self.remote.switch_args(), [])
         self.assertTrue(self.remote.request('toggle')['enabled'])
         with self.remote.account_change() as arguments:
-            self.assertIn(str(self.remote.adapter), arguments)
-            self.assertIn(str(self.remote.port), arguments)
-            self.assertEqual(self.remote.request()['reason'], 'switching')
-            self.assertIn('error', self.remote.request('pair'))
+            self.assertEqual(arguments, [])
+        with patch.object(self.remote, '_managed_runtime_running', return_value=True):
+            with self.remote.account_change() as arguments:
+                self.assertIn(str(self.remote.adapter), arguments)
+                self.assertIn(str(self.remote.port), arguments)
+                self.assertEqual(self.remote.request()['reason'], 'switching')
+                self.assertIn('error', self.remote.request('pair'))
         self.assertNotEqual(self.remote.request()['reason'], 'switching')
         restarted = Remote(self.paths)
         self.assertTrue(restarted.enabled)

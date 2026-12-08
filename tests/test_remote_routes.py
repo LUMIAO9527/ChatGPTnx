@@ -16,7 +16,7 @@ from nx.remote_routes import PairProxy, _select_wifi_interface, local_certificat
 
 
 class WifiInterfaceTests(unittest.TestCase):
-    def test_prefers_live_hotspot_and_falls_back_to_the_default_route(self):
+    def test_prefers_the_shared_lan_over_a_hotspot_or_virtual_tunnel(self):
         def wire(address):
             return int.from_bytes(ipaddress.IPv4Address(address).packed, 'little')
 
@@ -28,12 +28,12 @@ class WifiInterfaceTests(unittest.TestCase):
         local = (wire('192.168.137.0'), wire(mask), 0, 0, 15, 0, 0, 0, 0, 0)
         expected_lan = ipaddress.IPv4Interface('10.8.3.20/24')
 
-        self.assertEqual(_select_wifi_interface([default, local], [lan, access_point], hotspot),
-                         ipaddress.IPv4Interface('192.168.137.1/24'))
-        self.assertEqual(_select_wifi_interface([local], [access_point], hotspot),
-                         ipaddress.IPv4Interface('192.168.137.1/24'))
-        self.assertEqual(_select_wifi_interface([default], [lan, access_point], hotspot), expected_lan)
-        self.assertEqual(_select_wifi_interface([default, local], [lan], hotspot), expected_lan)
+        tunnel = (wire('198.18.0.1'), 22, wire(mask))
+        tunnel_route = (0, 0, 0, wire('198.18.0.2'), 22, 0, 0, 0, 0, 1)
+        self.assertEqual(_select_wifi_interface([default, local, tunnel_route], [lan, access_point, tunnel]), expected_lan)
+        self.assertIsNone(_select_wifi_interface([local], [access_point]))
+        self.assertEqual(_select_wifi_interface([default], [lan, access_point]), expected_lan)
+        self.assertEqual(_select_wifi_interface([default, local], [lan]), expected_lan)
 
 
 class TestBridge(BaseHTTPRequestHandler):
@@ -68,13 +68,13 @@ class PairingRoutesTests(unittest.TestCase):
 
     def test_wifi_tls_preserves_events_and_isolates_management(self):
         ip = ipaddress.IPv4Address('127.0.0.1')
-        cert,key = local_certificate(Path(self.root.name),ip)
+        cert,key,authority = local_certificate(Path(self.root.name),ip)
         server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         server_tls.load_cert_chain(cert,key)
         server = PairProxy(('127.0.0.1',0),'https://127.0.0.1',self.bridge.server_port,
                            subnet=ipaddress.IPv4Network('127.0.0.0/8'),tls=server_tls)
         self.addCleanup(server.close)
-        trust = ssl.create_default_context(cafile=str(cert))
+        trust = ssl.create_default_context(cafile=str(authority))
         with self.subTest('loopback proxy does not export management'):
             connection = http.client.HTTPSConnection('127.0.0.1',server.server_port,context=trust)
             connection.request('GET','/v1/manage',headers={'Host':'127.0.0.1'})
@@ -91,6 +91,13 @@ class PairingRoutesTests(unittest.TestCase):
             self.assertNotIn('X-Management-Token',TestBridge.bridge_headers)
             self.assertNotIn('Origin',TestBridge.bridge_headers)
             connection.close()
+
+    def test_certificate_trust_stays_the_same_across_lan_addresses(self):
+        root = Path(self.root.name)
+        _, _, authority = local_certificate(root, ipaddress.IPv4Address('192.168.0.5'))
+        original = authority.read_bytes()
+        _, _, new_authority = local_certificate(root, ipaddress.IPv4Address('10.0.0.6'))
+        self.assertEqual(new_authority.read_bytes(),original)
 
     def test_routed_relay_maps_one_device_credential_and_keeps_sse(self):
         server = PairProxy(('127.0.0.1',0),'https://device.example.test',self.bridge.server_port,routed=True)
