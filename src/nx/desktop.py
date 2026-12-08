@@ -543,9 +543,10 @@ class Bridge:
         if action == 'configure-relay':
             selected = self._host.choose_relay_file()
             if not selected.get('path'):
-                return {**remote.request(), **({'error': selected['error']} if selected.get('error') else {})}
+                return {**remote.request(desktop_running=chatgpt_running()),
+                        **({'error': selected['error']} if selected.get('error') else {})}
             payload = selected
-        return remote.request(action, payload)
+        return remote.request(action, payload, desktop_running=chatgpt_running())
 
     def launch_chatgpt(self):
         if not self._service.remote.enabled or chatgpt_running():

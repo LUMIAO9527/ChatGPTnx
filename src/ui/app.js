@@ -515,7 +515,7 @@
         foot=`<button class="control control--large secondary" data-action="back" ${data.switching?'disabled':''}>返回</button><button class="control control--large primary control--confirmation" data-action="execute-switch" ${attr} ${disabled()}>${ui.switchKind==='relay'?'开始接力':'确认切换'} ${icon('arrow')}</button>`;break;
       }
       case 'remote':
-        ({title,body,cls,headActions}=window.NXRemote.view({account:current()?name(current()):'', desktopRunning:data.chatgpt_running}));break;
+        ({title,body,cls,headActions}=window.NXRemote.view());break;
       case 'settings':
         ({title,body,cls}=window.NXViews.settings(viewContext()));break;
       case 'purchase':

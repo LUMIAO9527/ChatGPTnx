@@ -165,7 +165,7 @@
     return rgba.length===4?rgba:[255,255,255,1];
   };
   const primaryControl = surface => {
-    if (!surface) return null;
+    if (!surface || surface.dataset.page==='remote') return null;
     for (const node of surface.querySelectorAll('.primary, .relay')) {
       if(node.parentNode?.classList.contains('vault-form-footer'))continue;
       const value=capturePart(node,surface);

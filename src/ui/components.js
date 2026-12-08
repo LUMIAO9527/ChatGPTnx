@@ -4,7 +4,10 @@ window.NXComponents = (() => {
   const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const paths = {
     phone:'M6 2h6a1.5 1.5 0 0 1 1.5 1.5v11A1.5 1.5 0 0 1 12 16H6a1.5 1.5 0 0 1-1.5-1.5v-11A1.5 1.5 0 0 1 6 2ZM8.5 13.5h1',
+    desktop:'M3.5 3.5h11a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1ZM9 12v3m-3 0h6',
     qr:'M2.5 2.5h4v4h-4zM11.5 2.5h4v4h-4zM2.5 11.5h4v4h-4zM9 9h3v3H9v3.5M15.5 9v3M12 15.5h3.5V14',
+    globe:'M16 9A7 7 0 1 1 2 9a7 7 0 0 1 14 0ZM2.5 9h13M9 2c2 2 3 4.3 3 7s-1 5-3 7c-2-2-3-4.3-3-7s1-5 3-7Z',
+    network:'M9 6v4M4 12v-2h10v2M7.5 3h3v3h-3ZM2.5 12h3v3h-3Zm10 0h3v3h-3Z',
     wifi:'M2.5 6a10 10 0 0 1 13 0M5 9a6 6 0 0 1 8 0M7.5 12a2.3 2.3 0 0 1 3 0M9 15h.01',
     pause:'M6 4v10M12 4v10',
     trash:'M3 5h12M6 5V3h6v2M5 5l.8 10h6.4L13 5M8 8v4M10 8v4',

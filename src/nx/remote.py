@@ -126,6 +126,7 @@ class Remote:
         self._funnel_proxy = None
         self._published_routes = []
         self._switching = False
+        self._desktop_start_deadline = 0.
         self._origin = ''
         self._ready = False
         self._ticket = None
@@ -226,6 +227,8 @@ class Remote:
         finally:
             with self._lock:
                 self._switching = False
+                if self.enabled:
+                    self._desktop_start_deadline = time.monotonic() + 15
 
     def launch(self):
         with self._lock:
@@ -242,6 +245,8 @@ class Remote:
                 timeout=40, creationflags=NO_WINDOW)
         if result.returncode:
             raise OSError('remote_desktop_launch_failed')
+        with self._lock:
+            self._desktop_start_deadline = time.monotonic() + 15
 
     def _tailscale_json(self, *args):
         with system_dll_search():
@@ -485,24 +490,69 @@ class Remote:
                 self._discover_routes()
             self._stop.wait(1.5)
 
-    def _status(self):
+    def _desktop_connection(self, desktop_running):
+        if time.monotonic() < self._desktop_start_deadline:
+            return 'connecting'
+        if desktop_running is not True:
+            return 'closed' if desktop_running is False else 'connecting'
+        if not self._managed_runtime_running():
+            return 'restart'
+        try:
+            health = query_json(http.client.HTTPConnection('127.0.0.1', self._bridge_port(), timeout=1.2),
+                                '/v1/health')
+            if health.get('connectionError') in ('account_unavailable', 'account_identity_unavailable'):
+                return 'account'
+        except (OSError, ValueError, KeyError, http.client.HTTPException):
+            pass
+        return 'connecting'
+
+    def _managed_runtime_running(self):
+        import win32api
+        import win32con
+        import win32event
+        import win32process
+
+        path = assert_safe_path(self.profile / 'desktop-listener.json')
+        try:
+            proof = json.loads(path.read_text(encoding='utf-8'))
+            pid = proof['pid']
+            if proof['endpoint'] != f'ws://127.0.0.1:{self.port}' or type(pid) is not int or pid <= 0:
+                return False
+            access = win32con.PROCESS_QUERY_LIMITED_INFORMATION | win32con.SYNCHRONIZE
+            process = win32api.OpenProcess(access, False, pid)
+            try:
+                started = win32process.GetProcessTimes(process)['CreationTime'].timestamp()
+                return (started <= path.stat().st_mtime
+                        and win32event.WaitForSingleObject(process, 0) == win32event.WAIT_TIMEOUT)
+            finally:
+                process.Close()
+        except (OSError, ValueError, TypeError, KeyError, win32api.error):
+            return False
+
+    def _status(self, desktop_running=None):
         reason = 'paused'
+        desktop = 'paused'
         if self.enabled:
             if self._switching:
-                reason = 'switching'
+                reason = desktop = 'switching'
             elif not self.adapter.is_file() or not self.launcher.is_file():
-                reason = 'package'
+                reason = desktop = 'package'
             else:
+                desktop = 'closed' if desktop_running is False else 'connecting'
                 try:
                     value = self._admin()
                     self._set_devices(value)
-                    route_state = self._routes()
-                    reason = ('ready' if 'ready' in route_state.values() else self._route_reason) if value['accountReady'] else 'desktop'
+                    if value['accountReady']:
+                        desktop = 'connected'
+                        reason = 'ready' if 'ready' in self._routes().values() else self._route_reason
+                    else:
+                        reason = 'desktop'
+                        desktop = self._desktop_connection(desktop_running)
                 except (OSError, ValueError, KeyError, http.client.HTTPException):
                     reason = 'starting'
         if not self._ticket or self._ticket['expiresAt'] <= time.time():
             self._ticket = None
-        return {'enabled': self.enabled, 'reason': reason,
+        return {'enabled': self.enabled, 'reason': reason, 'desktop': desktop,
                 'devices': self._devices, 'pair': self._ticket, 'routes': self._routes()}
 
     def _issue(self, mode='tailscale'):
@@ -526,7 +576,7 @@ class Remote:
         self._ticket = {'url': url, 'qr': qr_image(url), 'mode': mode,
                         'expiresAt': int(time.time()) + value['expiresIn']}
 
-    def request(self, action='status', payload=None):
+    def request(self, action='status', payload=None, *, desktop_running=None):
         with self._lock:
             try:
                 if self._switching and action != 'status':
@@ -544,8 +594,6 @@ class Remote:
                         self._close_children()
                 elif action == 'pair':
                     self._issue(payload.get('mode','tailscale') if isinstance(payload,dict) else 'tailscale')
-                elif action == 'open-hotspot':
-                    os.startfile('ms-settings:network-mobilehotspot')
                 elif action == 'enable-tailscale':
                     previous = self.tailscale_enabled
                     self.tailscale_enabled = True
@@ -576,9 +624,9 @@ class Remote:
                     self._set_devices(self._admin(payload=body))
                 elif action != 'status':
                     raise ValueError('invalid_remote_action')
-                return self._status()
+                return self._status(desktop_running)
             except (OSError, ValueError, KeyError, http.client.HTTPException, subprocess.SubprocessError):
-                return {**self._status(), 'error': '操作未完成，请重试'}
+                return {**self._status(desktop_running), 'error': '操作未完成，请重试'}
 
     def _cancel(self):
         if self._ticket:
