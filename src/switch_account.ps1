@@ -77,6 +77,29 @@ function Read-CredentialBytes([string]$Path) {
     Assert-SafePath $Path
     return ,(Decode-CredentialBytes ([IO.File]::ReadAllBytes($Path)))
 }
+function Publish-AtomicFile([string]$Temporary, [string]$Destination, [scriptblock]$BeforePublish, [switch]$Existing) {
+    $delays = @(0, 10, 20, 40, 80, 160)
+    for ($attempt = 0; $attempt -lt $delays.Count; $attempt++) {
+        if ($delays[$attempt]) { Start-Sleep -Milliseconds $delays[$attempt] }
+        Assert-SafePath $Destination
+        try {
+            if ($Existing -or (Test-Path -LiteralPath $Destination)) {
+                & $BeforePublish $Destination
+                [IO.File]::Replace($Temporary, $Destination, [NullString]::Value)
+            } else {
+                [IO.File]::Move($Temporary, $Destination)
+            }
+            return
+        } catch [IO.IOException] {
+            $code = $_.Exception.GetBaseException().HResult -band 0xffff
+            # ERROR_UNABLE_TO_REMOVE_REPLACED leaves both files at their original names.
+            if ($attempt -eq $delays.Count - 1 -or $code -notin @(5, 32, 33, 1175)) { throw }
+        } catch [UnauthorizedAccessException] {
+            if ($attempt -eq $delays.Count - 1) { throw }
+        }
+    }
+}
+
 function Atomic-WriteBytes([byte[]]$Bytes, [string]$ToPath) {
     Assert-SafePath $ToPath
     $dir = Split-Path -Parent $ToPath
@@ -97,22 +120,9 @@ function Atomic-WriteBytes([byte[]]$Bytes, [string]$ToPath) {
         if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($tmp)) -cne [Convert]::ToBase64String($Bytes)) {
             throw 'Credential file verification failed'
         }
-        $delays = @(0, 10, 20, 40, 80, 160)
-        for ($attempt = 0; $attempt -lt $delays.Count; $attempt++) {
-            if ($delays[$attempt]) { Start-Sleep -Milliseconds $delays[$attempt] }
-            Assert-SafePath $ToPath
-            try {
-                if (Test-Path -LiteralPath $ToPath) {
-                    Protect-Path $ToPath
-                    [IO.File]::Replace($tmp, $ToPath, [NullString]::Value)
-                } else { [IO.File]::Move($tmp, $ToPath) }
-                break
-            } catch [IO.IOException] {
-                $code = $_.Exception.GetBaseException().HResult -band 0xffff
-                if ($attempt -eq $delays.Count - 1 -or $code -notin @(5, 32, 33)) { throw }
-            } catch [UnauthorizedAccessException] {
-                if ($attempt -eq $delays.Count - 1) { throw }
-            }
+        Publish-AtomicFile $tmp $ToPath {
+            param($destination)
+            Protect-Path $destination
         }
     } finally {
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
@@ -429,9 +439,12 @@ function Replace-WorkspaceBytes([byte[]]$Bytes, [string]$Path, [byte[]]$Expected
         [IO.File]::SetAccessControl($tmp, [IO.File]::GetAccessControl($Path))
         $stream = [IO.File]::Open($tmp, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::None)
         try { $stream.Write($Bytes, 0, $Bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
-        Assert-SafePath $Path
-        if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($Path)) -cne [Convert]::ToBase64String($Expected)) { throw 'Desktop state changed concurrently' }
-        [IO.File]::Replace($tmp, $Path, [NullString]::Value)
+        Publish-AtomicFile $tmp $Path -Existing -BeforePublish {
+            param($destination)
+            if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($destination)) -cne [Convert]::ToBase64String($Expected)) {
+                throw 'Desktop state changed concurrently'
+            }
+        }
     } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } }
 }
 function Preserve-LocalWorkspace([string]$Credential, [string]$RecoveryPath) {

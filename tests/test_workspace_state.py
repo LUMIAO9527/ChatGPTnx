@@ -340,6 +340,26 @@ exit 0
         backup = self.snapshots/'recovery/desktop-workspace-recovery.json'
         self.assertNotIn(b'old-private', backup.read_bytes())
 
+    def test_workspace_publish_rechecks_bytes_after_a_transient_file_lock(self):
+        self.state.write_bytes(b'expected')
+        self.invoke(r"""
+$path=Join-Path $env:NX_TEST_ROOT '.codex-global-state.json'
+$expected=[IO.File]::ReadAllBytes($path)
+$global:reader=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+function Start-Sleep {
+    param([int]$Milliseconds)
+    $global:reader.Dispose()
+    [IO.File]::WriteAllBytes($path,$Utf8.GetBytes('concurrent'))
+}
+try {
+    Replace-WorkspaceBytes ($Utf8.GetBytes('replacement')) $path $expected
+    throw 'Expected a concurrent workspace change'
+} catch {
+    if($_.Exception.Message -ne 'Desktop state changed concurrently'){throw}
+} finally { $global:reader.Dispose() }
+""")
+        self.assertEqual(self.state.read_bytes(),b'concurrent')
+
     def test_identical_inactive_layouts_are_unambiguous_and_signed_out_state_works(self):
         doc = document(False)
         doc['electron-account-renderer-state-v1']['owner'] = None
