@@ -1,7 +1,9 @@
+from ipaddress import ip_network
 from pathlib import Path
 import os
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -34,19 +36,28 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(restarted.port, self.remote.port)
         self.assertEqual(restarted.host_id, self.remote.host_id)
 
-    def test_ordinary_desktop_reports_unshared_and_cannot_issue_a_ticket(self):
+    def test_legacy_bridge_needs_a_desktop_account_to_issue_a_ticket(self):
         self.assertTrue(self.remote.request('toggle')['enabled'])
-        with patch.object(self.remote, '_admin', return_value={'accountReady':False,'devices':[]}) as admin:
+        with patch.object(self.remote, '_admin', return_value={
+                'accountReady': False, 'devices': [], 'ticketPending': False}) as admin:
             status = self.remote.request(desktop_running=True)
             self.assertEqual(status['desktop'],'unshared')
+            self.assertTrue(status['deviceManagementReady'])
+            self.assertFalse(status['pairingReady'])
             self.assertEqual(set(status['routes']),{'tailscale','wifi'})
             self.assertIn('error',self.remote.request('pair',{'mode':'wifi'},desktop_running=True))
             self.assertFalse(any(call.args and call.args[0]=='/v1/pair' for call in admin.call_args_list))
 
-    def test_new_pairing_always_follows_nx_account_switches(self):
-        self.remote._origin = 'https://remote.example.invalid'
-        with patch.object(self.remote, '_status', return_value={'reason': 'ready'}):
-            with patch.object(self.remote, '_admin', return_value={'ticket': 'pair-ticket', 'expiresIn': 120}) as admin:
-                self.remote._issue()
-        admin.assert_called_once_with('/v1/pair', {'action': 'ticket', 'followAccount': True})
-        self.assertEqual(self.remote._ticket['url'], 'https://remote.example.invalid/?pair=pair-ticket')
+    def test_wifi_can_issue_a_host_ticket_without_a_desktop_account(self):
+        self.assertTrue(self.remote.request('toggle')['enabled'])
+        self.remote._wifi_reason = 'ready'
+        self.remote._wifi = SimpleNamespace(origin='https://192.0.2.10:8767', subnet=ip_network('192.0.2.0/24'))
+        state = {'accountReady': False, 'pairingReady': True, 'devices': [], 'ticketPending': True}
+        ticket = {'ticket': 'pair-ticket', 'expiresIn': 120}
+        with patch.object(self.remote, '_admin', side_effect=[state, ticket, state]) as admin:
+            result = self.remote.request('pair', {'mode': 'wifi'}, desktop_running=True)
+        admin.assert_any_call('/v1/pair', {'action': 'ticket', 'followAccount': True})
+        self.assertEqual(result['desktop'], 'unshared')
+        self.assertTrue(result['pairingReady'])
+        self.assertEqual(result['pair']['url'], 'https://192.0.2.10:8767/?pair=pair-ticket&mode=wifi&prefix=24')
+        self.assertTrue(result['pair']['qr'].startswith('data:image/png;base64,'))

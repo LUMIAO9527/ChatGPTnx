@@ -440,6 +440,7 @@ class Remote:
     def _status(self, desktop_running=None):
         reason = 'paused'
         desktop = 'paused'
+        pairing_ready = device_management_ready = False
         if self.enabled:
             if self._switching:
                 reason = desktop = 'switching'
@@ -450,6 +451,8 @@ class Remote:
                 try:
                     value = self._admin()
                     self._set_devices(value)
+                    device_management_ready = True
+                    pairing_ready = value.get('pairingReady', value['accountReady'])
                     if value['accountReady']:
                         desktop = 'connected'
                         reason = 'ready' if 'ready' in self._routes().values() else self._route_reason
@@ -461,13 +464,14 @@ class Remote:
         if not self._ticket or self._ticket['expiresAt'] <= time.time():
             self._ticket = None
         return {'enabled': self.enabled, 'reason': reason, 'desktop': desktop,
-                'devices': self._devices, 'pair': self._ticket, 'routes': self._routes()}
+                'devices': self._devices, 'pair': self._ticket, 'routes': self._routes(),
+                'pairingReady': pairing_ready, 'deviceManagementReady': device_management_ready}
 
     def _issue(self, mode='tailscale'):
         status = self._status()
-        if mode not in ('tailscale','wifi') or status['reason'] != 'ready':
+        if mode not in ('tailscale','wifi') or not status['pairingReady']:
             raise OSError('pairing_not_ready')
-        if status.get('routes', {'tailscale':status['reason']}).get(mode) != 'ready':
+        if status['routes'].get(mode) != 'ready':
             raise OSError('pairing_route_not_ready')
         target, ca = (self._wifi.origin, self._wifi_ca) if mode == 'wifi' else (self._origin, '')
         value = self._admin('/v1/pair', {'action': 'ticket', 'followAccount': True})

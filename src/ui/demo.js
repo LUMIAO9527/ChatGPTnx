@@ -3,7 +3,7 @@
 window.NXDemo = (() => {
   const clone=v=>JSON.parse(JSON.stringify(v));
   const recordedPasswords=new Map();
-  let remote = {enabled:true,reason:'ready',desktop:'connected',devices:[{id:'pad',name:'平板'},{id:'phone',name:'手机'}],pair:null};
+  let remote = {enabled:true,reason:'ready',desktop:'connected',pairingReady:true,deviceManagementReady:true,devices:[{id:'pad',name:'平板'},{id:'phone',name:'手机'}],pair:null};
   let state, usages, archives=[], resumeDetails=[], serial=0, failNext=false, previous=null, generation=0;
   const sec=()=>Math.floor(Date.now()/1000);
   function demoCode(moment,offset=0) {
@@ -93,7 +93,7 @@ window.NXDemo = (() => {
     const [email,force]=args;
     switch(method){
       case 'remote_connection':{
-        if (email==='toggle') {remote.enabled=!remote.enabled;remote.reason=remote.enabled?'ready':'paused';remote.desktop=remote.enabled?'connected':'paused';remote.pair=null;}
+        if (email==='toggle') {remote.enabled=!remote.enabled;remote.pairingReady=remote.deviceManagementReady=remote.enabled;remote.reason=remote.enabled?'ready':'paused';remote.desktop=remote.enabled?'connected':'paused';remote.pair=null;}
         if (email==='enable-tailscale') remote.routes={...remote.routes,tailscale:'ready'};
         if (email==='pair') remote.pair={url:'https://remote.example.invalid/',qr:window.NX_DEMO_IMAGES['batch:phone'],expiresAt:sec()+120,mode:force?.mode||'tailscale'};
         remote.routes??={tailscale:'ready',wifi:'ready'};

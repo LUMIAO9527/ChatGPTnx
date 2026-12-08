@@ -3,8 +3,8 @@ window.NXRemote = (() => {
   const {esc, icon, tool, actionButton} = window.NXComponents;
   const desktopLabels = {
     paused:['远程连接已暂停',''],
-    closed:['ChatGPT 未打开','从 Windows 打开 ChatGPT。'],
-    unshared:['ChatGPT 已运行','当前桌面未提供共享会话接口。'],
+    closed:['ChatGPT 未打开',''],
+    unshared:['ChatGPT 会话未接入',''],
     connecting:['正在连接 ChatGPT',''],
     account:['等待桌面账号','请在 ChatGPT 中确认登录。'],
     connected:['ChatGPT 已连接',''],
@@ -37,7 +37,7 @@ window.NXRemote = (() => {
     return state.desktop || (state.reason==='ready'?'connected':'connecting');
   }
   function canPair() {
-    return desktopStatus()==='connected' && state.routes?.[mode]==='ready';
+    return state.pairingReady && state.routes?.[mode]==='ready';
   }
   function currentPair() {
     return pickerOpen && canPair() && state.pair?.mode===mode ? state.pair : null;
@@ -70,8 +70,7 @@ window.NXRemote = (() => {
     const desktopAction = paused ? command('启用','toggle',locked,{tone:'primary'}) : '';
     const hasPicker = enabled && !desktopAction && desktop!=='package';
     const pickerAction = hasPicker ? command(
-      pickerOpen ? '收起' + icon('chevron','remote-up')
-        : (desktop==='connected' ? icon('qr') + '开始配对' : '连接方式'),
+      pickerOpen ? '收起' + icon('chevron','remote-up') : icon('qr') + '开始配对',
       'picker', locked+' aria-expanded="'+pickerOpen+'" aria-controls="remote-picker"',
       {tone:pickerOpen?'neutral':'primary',className:pickerOpen?'remote-start secondary':'remote-start'}
     ) : '';
@@ -87,7 +86,7 @@ window.NXRemote = (() => {
     const list = `<section class="remote-devices" aria-labelledby="remote-devices-title">
       <div class="section-head"><h3 id="remote-devices-title">已配对设备</h3>${count}</div>
       <ul class="remote-card">${devices.length
-        ? devices.map(device=>deviceRow(device,desktop==='connected'&&!locked)).join('')
+        ? devices.map(device=>deviceRow(device,state.deviceManagementReady&&!locked)).join('')
         : '<li class="remote-device remote-empty"><span class="remote-device-icon">'+icon('phone')+'</span>暂无设备</li>'}
       </ul></section>`;
     const headActions = enabled || paused
@@ -103,7 +102,8 @@ window.NXRemote = (() => {
     const reason = state.routes?.[mode];
     if (reason==='ready') {
       if (pair) return '';
-      if (!canPair()) return '';
+      if (!canPair()) return '<p class="remote-route-note" role="status">'
+        +(state.deviceManagementReady?'配对服务暂不可用':'正在连接配对服务…')+'</p>';
       if (locked) return '<p class="remote-route-note" role="status">正在生成二维码…</p>';
       return '<div class="remote-route-detail remote-retry">'+command('生成二维码','pair','',{className:'secondary'})+'</div>';
     }
@@ -195,7 +195,7 @@ window.NXRemote = (() => {
     const paired = state.pair && !next.pair &&
       next.devices.some(device=>!state.devices.some(known=>known.id===device.id));
     state=next;
-    if (paired || !state.enabled || ['closed','package'].includes(desktopStatus())) resetPicker();
+    if (paired || !state.enabled || desktopStatus()==='package') resetPicker();
   }
 
   async function tick(ctx, root) {
