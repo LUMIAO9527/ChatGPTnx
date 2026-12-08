@@ -242,11 +242,13 @@ class Service:
     def _powershell(self, *args):
         neutral_cwd = os.environ.get('WINDIR') or os.environ.get('SystemRoot')
         with self.remote.account_change() as remote_args:
+            # The relaunched desktop can inherit output handles and outlive PowerShell.
             result = subprocess.run(['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive',
                                      '-ExecutionPolicy', 'Bypass', '-File', str(self.paths.ps1),
                                      '-AuthFile', str(self.paths.auth),
                                      '-SnapshotDir', str(self.paths.snapshots), *remote_args, *args],
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL,
                                     timeout=120, creationflags=NO_WINDOW, cwd=neutral_cwd)
         if result.returncode:
             # Never put raw stdout/stderr or credential contents in diagnostics.

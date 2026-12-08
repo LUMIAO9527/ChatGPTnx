@@ -1036,6 +1036,11 @@ class TransactionTests(Fixture):
         with patch('nx.core.subprocess.run',return_value=subprocess.CompletedProcess([],1,b'secret',b'secret')):
             with self.assertRaises(RuntimeError) as e:self.service._powershell('-To','b@example.com')
             self.assertNotIn('secret',str(e.exception))
+    def test_powershell_does_not_capture_output_from_relaunched_desktop(self):
+        with patch('nx.core.subprocess.run',return_value=subprocess.CompletedProcess([],0)) as run:
+            self.service._powershell('-To','b@example.com')
+        self.assertEqual(run.call_args.kwargs['stdout'],subprocess.DEVNULL)
+        self.assertEqual(run.call_args.kwargs['stderr'],subprocess.DEVNULL)
     def test_powershell_receives_live_snapshot_directory(self):
         resources=self.paths.root/'embedded';resources.mkdir()
         self.service.paths.resources=resources;self.service.paths.ps1=resources/'switch_account.ps1'
