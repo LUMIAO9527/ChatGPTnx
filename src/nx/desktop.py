@@ -586,10 +586,11 @@ class Bridge:
             return {'ok': False}
         self._host._dispatch_ui(lambda: self._host._set_native_appearance(appearance, material))
         return {'ok': True}
-    def set_credentials_expanded(self, expanded, revision):
-        if type(expanded) is not bool or type(revision) is not int:
+    def set_panel_focus_guard(self, add_account_open, credentials_expanded, revision):
+        if type(add_account_open) is not bool or type(credentials_expanded) is not bool or type(revision) is not int:
             return {'ok': False}
-        queued = self._host._dispatch_ui(lambda: self._host._set_credentials_expanded(expanded, revision))
+        queued = self._host._dispatch_ui(
+            lambda: self._host._set_panel_focus_guard(add_account_open, credentials_expanded, revision))
         return {'ok': queued}
     def hide(self, reason='user'):
         self._host.hide(reason=reason)
@@ -625,8 +626,9 @@ class Desktop:
         self._native_material = None
         self._window_material = None
         self._hide_token = 0  # show() invalidates pending blur-confirm timers
+        self._add_account_open = False
         self._credentials_expanded = False
-        self._credentials_revision = 0
+        self._focus_guard_revision = 0
         self._relay_restore = None
         self._relay_pinned = False
         self.tray_monitor = None  # HMONITOR remembered from the last tray click
@@ -1172,17 +1174,19 @@ class Desktop:
             close()
         return True
 
-    def _set_credentials_expanded(self, expanded, revision):
-        if revision <= self._credentials_revision:
+    def _set_panel_focus_guard(self, add_account_open, credentials_expanded, revision):
+        if revision <= self._focus_guard_revision:
             return
-        self._credentials_revision = revision
-        self._credentials_expanded = self.visible and expanded
+        self._focus_guard_revision = revision
+        self._add_account_open = self.visible and add_account_open
+        self._credentials_expanded = self.visible and credentials_expanded
         if self._credentials_expanded:
             self._set_panel_topmost(True)
 
     def hide(self, *args, reason='user'):
         if (reason in ('blur', 'focus', 'outside')
-                and (getattr(self, 'native_dialog', False) or getattr(self, '_credentials_expanded', False)
+                and (getattr(self, 'native_dialog', False) or getattr(self, '_add_account_open', False)
+                     or getattr(self, '_credentials_expanded', False)
                      or self._login_workflow())):
             return
         # The first-run bootstrap panel must outlive every automatic foreground
@@ -1200,8 +1204,9 @@ class Desktop:
             if self._relay_restore and chatgpt_foreground():
                 return
             token = self._hide_token
+            revision = self._focus_guard_revision
             def confirm():
-                if token != self._hide_token or not self.visible:
+                if token != self._hide_token or revision != self._focus_guard_revision or not self.visible:
                     return
                 rect = self.icon.rect() if self.icon else None
                 point = wt.POINT()
@@ -1227,6 +1232,7 @@ class Desktop:
         if not self.window or (not self.visible and reason != 'repair'):
             return
         self.visible = False
+        self._add_account_open = False
         self._credentials_expanded = False
         self._hide_token += 1
         token = self._hide_token

@@ -1073,10 +1073,9 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(user32.SetWindowPos.call_args.args[1].value,ctypes.c_void_p(-2).value)
 
     def test_relay_panel_stays_over_chatgpt_and_unpins_on_other_app(self):
-        panel=object.__new__(Desktop)
-        panel.service=SimpleNamespace(operation=None,log=Mock())
+        panel=Desktop(SimpleNamespace(operation=None,log=Mock(),listeners=[]))
         panel.window=object();panel.visible=True;panel._relay_restore={'id':'relay','pinned':True}
-        panel._relay_pinned=True;panel._shown_at=1;panel._hide_token=0;panel.icon=None
+        panel._relay_pinned=True;panel._shown_at=1
         with patch('nx.desktop.chatgpt_foreground',side_effect=[True,False,False]), \
              patch('nx.desktop.threading.Timer') as timer, \
              patch('nx.desktop._find_hwnd',return_value=123), \
@@ -1097,10 +1096,8 @@ class ProtocolTests(unittest.TestCase):
         form.return_value.Hide.assert_called_once()
 
     def test_hide_removes_window_before_changing_z_order(self):
-        panel=object.__new__(Desktop)
-        panel.service=SimpleNamespace(operation=None,log=Mock())
-        panel.window=object();panel.visible=True;panel._relay_restore=None
-        panel._relay_pinned=False;panel._shown_at=1;panel._hide_token=0;panel.icon=None
+        panel=Desktop(SimpleNamespace(operation=None,log=Mock(),listeners=[]))
+        panel.window=object();panel.visible=True;panel._shown_at=1
         events=[]
         form=Mock();form.Hide.side_effect=lambda:events.append('hide')
         with patch('nx.desktop.threading.Timer') as timer, \
