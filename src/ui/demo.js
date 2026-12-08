@@ -94,10 +94,9 @@ window.NXDemo = (() => {
     switch(method){
       case 'remote_connection':{
         if (email==='toggle') {remote.enabled=!remote.enabled;remote.reason=remote.enabled?'ready':'paused';remote.desktop=remote.enabled?'connected':'paused';remote.pair=null;}
-        if (email==='configure-relay' || email==='enable-relay') remote.routes={...remote.routes,relay:'ready',tailscale:'ready',wifi:'ready'};
         if (email==='enable-tailscale') remote.routes={...remote.routes,tailscale:'ready'};
         if (email==='pair') remote.pair={url:'https://remote.example.invalid/',qr:window.NX_DEMO_IMAGES['batch:phone'],expiresAt:sec()+120,mode:force?.mode||'tailscale'};
-        remote.routes??={relay:'relay_unconfigured',tailscale:'ready',wifi:'ready'};
+        remote.routes??={tailscale:'ready',wifi:'ready'};
         if (email==='close' || remote.pair?.expiresAt<=sec()) remote.pair=null;
         if (email==='rename') remote.devices=remote.devices.map(device=>device.id===force.deviceId?{...device,name:force.name}:device);
         if (email==='revoke') remote.devices=remote.devices.filter(device=>device.id!==force.deviceId);

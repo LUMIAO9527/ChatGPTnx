@@ -3,8 +3,8 @@ window.NXRemote = (() => {
   const {esc, icon, tool, actionButton} = window.NXComponents;
   const desktopLabels = {
     paused:['远程连接已暂停',''],
-    closed:['ChatGPT 未打开',''],
-    restart:['桌面尚未接入','要用网页远控，请退出 ChatGPT 后从这里打开。'],
+    closed:['ChatGPT 未打开','从 Windows 打开 ChatGPT。'],
+    unshared:['ChatGPT 已运行','当前桌面未提供共享会话接口。'],
     connecting:['正在连接 ChatGPT',''],
     account:['等待桌面账号','请在 ChatGPT 中确认登录。'],
     connected:['ChatGPT 已连接',''],
@@ -19,19 +19,14 @@ window.NXRemote = (() => {
     route_busy:['远程端口被占用','Tailscale 的 10000 端口正在使用。'],
     network:['正在连接 Tailscale',''],
     wifi_unavailable:['局域网未就绪','手机与电脑需在同一局域网。'],
-    wifi_error:['局域网连接失败','检查电脑的局域网连接。'],
-    relay_unconfigured:['中继未启用','可通过手机浏览器跨网连接。'],
-    relay_connecting:['正在连接中继',''],
-    relay_error:['中继暂不可用','检查服务器连接或重新导入配置。']
+    wifi_error:['局域网连接失败','检查电脑的局域网连接。']
   };
   let state = {enabled:false, reason:'starting', devices:[], pair:null};
   let editing = null, removing = null, running = null, polling = false, generation = 0;
   let error = '', pickerOpen = false, mode = null, waitingForRoute = false;
   let qrExit = null;
-  const methods = [['relay','公网中继','globe'],['tailscale','Tailscale','network'],['wifi','Wi-Fi','wifi']];
+  const methods = [['tailscale','Tailscale','network'],['wifi','Wi-Fi','wifi']];
   const routeActions = {
-    relay_unconfigured:['启用中继','enable-relay'],
-    relay_error:['导入配置','configure-relay'],
     tailscale_disabled:['启用','enable-tailscale']
   };
 
@@ -72,11 +67,11 @@ window.NXRemote = (() => {
     const paused = desktop==='paused';
     const [label, hint] = desktopLabels[desktop] || desktopLabels.connecting;
     const locked = running || desktop==='switching' ? 'disabled' : '';
-    const desktopAction = paused ? command('启用','toggle',locked,{tone:'primary'})
-      : desktop==='closed' ? command('打开远控','launch',locked,{tone:'primary'}) : '';
+    const desktopAction = paused ? command('启用','toggle',locked,{tone:'primary'}) : '';
     const hasPicker = enabled && !desktopAction && desktop!=='package';
     const pickerAction = hasPicker ? command(
-      pickerOpen ? '收起' + icon('chevron','remote-up') : icon('qr') + '开始配对',
+      pickerOpen ? '收起' + icon('chevron','remote-up')
+        : (desktop==='connected' ? icon('qr') + '开始配对' : '连接方式'),
       'picker', locked+' aria-expanded="'+pickerOpen+'" aria-controls="remote-picker"',
       {tone:pickerOpen?'neutral':'primary',className:pickerOpen?'remote-start secondary':'remote-start'}
     ) : '';
@@ -108,7 +103,7 @@ window.NXRemote = (() => {
     const reason = state.routes?.[mode];
     if (reason==='ready') {
       if (pair) return '';
-      if (!canPair()) return '<p class="remote-route-note" role="status">等待 ChatGPT 连接</p>';
+      if (!canPair()) return '';
       if (locked) return '<p class="remote-route-note" role="status">正在生成二维码…</p>';
       return '<div class="remote-route-detail remote-retry">'+command('生成二维码','pair','',{className:'secondary'})+'</div>';
     }
@@ -285,7 +280,7 @@ window.NXRemote = (() => {
   async function perform(ctx, action, payload=null) {
     const epoch = ++generation;
     const operation = action==='clear'?'close':action;
-    running = action==='launch' ? ctx.api('launch_chatgpt',true) : ctx.api('remote_connection',operation,payload);
+    running = ctx.api('remote_connection',operation,payload);
     if (action==='pair') {
       waitingForRoute=false;
       ctx.render();
@@ -293,13 +288,10 @@ window.NXRemote = (() => {
     try {
       const result = await running;
       if (epoch!==generation || !ctx.active()) return;
-      if (action!=='launch') {
-        const {error:message,...next} = result;
-        setState(next);
-        error=message||'';
-        if (action==='close' && !error) resetPicker();
-      } else if (!result.ok) error=result.error||'无法打开 ChatGPT';
-      else state={...state,desktop:'connecting'};
+      const {error:message,...next} = result;
+      setState(next);
+      error=message||'';
+      if (action==='close' && !error) resetPicker();
       if (!error) {editing=null;removing=null;}
     } catch {
       if (epoch===generation) error='操作未完成，请重试';

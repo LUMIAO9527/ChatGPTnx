@@ -20,8 +20,7 @@ from urllib.parse import urlsplit
 
 from .credentials import assert_safe_path, secure_path
 from .storage import atomic_bytes
-from .remote_routes import (DEFAULT_RELAY_ORIGIN, PairProxy, RelayTunnel, WIFI_PORT, enroll_relay,
-                            local_certificate, pair_parameters, pem_link, relay_configuration, wifi_interface)
+from .remote_routes import PairProxy, WIFI_PORT, local_certificate, pair_parameters, pem_link, wifi_interface
 
 NO_WINDOW = 0x08000000
 FUNNEL_PORT = 10000
@@ -113,11 +112,8 @@ class Remote:
         self.profile = self.root / 'desktop'
         self.data = self.root / 'bridge'
         self.settings = self.root / 'preferences.json'
-        self.relay_settings = self.root / 'relay.json'
-        self.host = self.profile / 'host.json'
         self.token = self.profile / 'runtime-capability'
         self.adapter = paths.resources / 'remote' / 'ChatGPTRemote.Native.exe'
-        self.launcher = paths.resources / 'start_remote_desktop.ps1'
         self.tailscale = Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'Tailscale' / 'tailscale.exe'
         self._lock = threading.RLock()
         self._stop = threading.Event()
@@ -126,28 +122,23 @@ class Remote:
         self._funnel_proxy = None
         self._published_routes = []
         self._switching = False
-        self._desktop_start_deadline = 0.
         self._origin = ''
         self._ready = False
         self._ticket = None
         self._retry_at = 0.
         self._route_reason = 'network'
         self._devices = []
-        self._wifi = self._relay = self._relay_proxy = None
+        self._wifi = None
         self._wifi_ca = ''
         self._wifi_authority = None
         self._wifi_certificate_mtime = None
         self._wifi_check_at = 0.
         self._wifi_reason = 'wifi_unavailable'
-        self._relay_ready = False
-        self._relay_reason = 'relay_unconfigured'
         self._next_aux = 0.
-        self.relay_enabled = False
         self.tailscale_enabled = False
         try:
             saved = json.loads(assert_safe_path(self.settings).read_text(encoding='utf-8'))
             self.enabled = saved.get('enabled') is True
-            self.relay_enabled = saved.get('relayEnabled') is True
             self.tailscale_enabled = saved.get('tailscaleEnabled') is True
             self.host_id = saved.get('hostId', '')
             self.port = saved.get('port', 0)
@@ -187,7 +178,7 @@ class Remote:
     def _save(self):
         self._prepare()
         private_json(self.settings, {'enabled': self.enabled, 'hostId': self.host_id, 'port': self.port,
-                                     'relayEnabled': self.relay_enabled, 'tailscaleEnabled': self.tailscale_enabled})
+                                     'tailscaleEnabled': self.tailscale_enabled})
 
     def start(self):
         with self._lock:
@@ -209,47 +200,17 @@ class Remote:
         self._ticket = None
         self._published_routes = []
 
-    def switch_args(self):
-        if not self.enabled:
-            return []
-        if not self.adapter.is_file() or not self.launcher.is_file():
-            raise OSError('remote_package_missing')
-        self._prepare()
-        return ['-RemoteHostConfig', str(self.host), '-RemoteAdapter', str(self.adapter),
-                '-RemotePort', str(self.port)]
-
     @contextmanager
     def account_change(self):
         with self._lock:
-            args = self.switch_args() if self.enabled and self._managed_runtime_running() else []
             if self.enabled:
                 self._close_children()
             self._switching = True
         try:
-            yield args
+            yield
         finally:
             with self._lock:
                 self._switching = False
-                if args:
-                    self._desktop_start_deadline = time.monotonic() + 15
-
-    def launch(self):
-        with self._lock:
-            args = self.switch_args()
-        if not args:
-            raise OSError('remote_disabled')
-        env = os.environ.copy()
-        env.pop(HOST_ENV, None)
-        with system_dll_search():
-            result = subprocess.run(
-                ['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-                 '-File', str(self.launcher), '-CodexHome', str(self.paths.home), *args],
-                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=40, creationflags=NO_WINDOW)
-        if result.returncode:
-            raise OSError('remote_desktop_launch_failed')
-        with self._lock:
-            self._desktop_start_deadline = time.monotonic() + 15
 
     def _tailscale_json(self, *args):
         with system_dll_search():
@@ -332,7 +293,6 @@ class Remote:
             self._funnel_proxy = None
 
     def _stop_aux(self):
-        self._stop_relay()
         if self._wifi:
             self._wifi.close()
         self._wifi = None
@@ -342,39 +302,6 @@ class Remote:
         self._wifi_check_at = 0.
         self._wifi_reason = 'wifi_unavailable'
         self._next_aux = 0.
-
-    def _stop_relay(self):
-        if self._relay:
-            self._relay.close()
-        if self._relay_proxy:
-            self._relay_proxy.close()
-        self._relay = self._relay_proxy = None
-        self._relay_ready = False
-
-    def _configure_relay(self, file):
-        file = assert_safe_path(Path(file))
-        if not file.is_file() or file.stat().st_size > 16384:
-            raise ValueError('invalid relay configuration')
-        contents = json.loads(file.read_text(encoding='utf-8-sig'))
-        relay_configuration(contents)
-        self._prepare()
-        private_json(self.relay_settings, contents)
-        self._stop_relay()
-        self._next_aux = 0.
-
-    def _get_relay_config(self):
-        if self.relay_settings.is_file():
-            contents = json.loads(assert_safe_path(self.relay_settings).read_text(encoding='utf-8'))
-            return relay_configuration(contents)
-        if not self.relay_enabled:
-            return None
-        identity_file = assert_safe_path(self.root / 'relay-identity')
-        if not identity_file.is_file():
-            atomic_bytes(identity_file,secrets.token_hex(32).encode('ascii'),private=True)
-        identity = identity_file.read_text(encoding='ascii').strip()
-        contents = enroll_relay(DEFAULT_RELAY_ORIGIN,identity)
-        private_json(self.relay_settings,contents)
-        return relay_configuration(contents)
 
     def _poll_aux(self):
         if time.monotonic() < self._next_aux:
@@ -405,32 +332,6 @@ class Remote:
             self._wifi_reason = 'ready' if self._wifi else 'wifi_unavailable'
         except (OSError, ValueError, subprocess.SubprocessError):
             self._wifi_reason = 'wifi_error'
-        try:
-            if not self._relay:
-                config = self._get_relay_config()
-                if config is None:
-                    self._relay_reason = 'relay_unconfigured'
-                    return
-                self._relay_proxy = PairProxy(('127.0.0.1',0),config['bridgeOrigin'],port,routed=config['routed'],
-                                             routes=self._route_catalog)
-                try:
-                    self._relay = RelayTunnel(config,self._relay_proxy.server_port)
-                except Exception:
-                    self._stop_relay()
-                    raise
-            self._relay_ready = False
-            self._relay_reason = 'relay_connecting'
-            if self._relay.online.is_set():
-                config = self._relay.config
-                url = urlsplit(config['device'])
-                headers = {'X-Dsh-Target':config['route']} if config['routed'] else {}
-                tls = ssl.create_default_context(cadata=config['deviceCa'] or None)
-                connection = http.client.HTTPSConnection(url.hostname, url.port, timeout=2, context=tls)
-                self._relay_ready = query_json(connection,'/v1/health',headers=headers).get('hostId') == self.host_id
-                self._relay_reason = 'ready' if self._relay_ready else 'relay_connecting'
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, http.client.HTTPException):
-            self._relay_ready = False
-            self._relay_reason = 'relay_error'
 
     def _close_wifi(self):
         self._wifi.close()
@@ -445,7 +346,6 @@ class Remote:
 
     def _routes(self):
         return {
-            'relay': self._relay_reason,
             'tailscale': 'ready' if self._ready else self._route_reason,
             'wifi': self._wifi_reason,
         }
@@ -455,10 +355,6 @@ class Remote:
 
     def _discover_routes(self):
         routes = []
-        if self._relay_ready and self._relay:
-            config = self._relay.config
-            routes.append({'mode': 'relay', 'origin': config['device'], 'ca': pem_link(config['deviceCa']),
-                           'route': config['route'] if config['routed'] else ''})
         if self._ready and self._origin:
             routes.append({'mode': 'tailscale', 'origin': self._origin})
         if self._wifi_reason == 'ready' and self._wifi:
@@ -505,12 +401,10 @@ class Remote:
             self._stop.wait(1.5)
 
     def _desktop_connection(self, desktop_running):
-        if time.monotonic() < self._desktop_start_deadline:
-            return 'connecting'
         if desktop_running is not True:
             return 'closed' if desktop_running is False else 'connecting'
         if not self._managed_runtime_running():
-            return 'restart'
+            return 'unshared'
         try:
             health = query_json(http.client.HTTPConnection('127.0.0.1', self._bridge_port(), timeout=1.2),
                                 '/v1/health')
@@ -549,7 +443,7 @@ class Remote:
         if self.enabled:
             if self._switching:
                 reason = desktop = 'switching'
-            elif not self.adapter.is_file() or not self.launcher.is_file():
+            elif not self.adapter.is_file():
                 reason = desktop = 'package'
             else:
                 desktop = 'closed' if desktop_running is False else 'connecting'
@@ -571,22 +465,14 @@ class Remote:
 
     def _issue(self, mode='tailscale'):
         status = self._status()
-        if mode not in ('tailscale','wifi','relay') or status['reason'] != 'ready':
+        if mode not in ('tailscale','wifi') or status['reason'] != 'ready':
             raise OSError('pairing_not_ready')
         if status.get('routes', {'tailscale':status['reason']}).get(mode) != 'ready':
             raise OSError('pairing_route_not_ready')
-        if mode == 'wifi':
-            target, route, ca = self._wifi.origin, '', self._wifi_ca
-        elif mode == 'relay':
-            config = self._relay.config
-            target = config['device']
-            route = config['route'] if config['routed'] else ''
-            ca = pem_link(config['deviceCa'])
-        else:
-            target, route, ca = self._origin, '', ''
+        target, ca = (self._wifi.origin, self._wifi_ca) if mode == 'wifi' else (self._origin, '')
         value = self._admin('/v1/pair', {'action': 'ticket', 'followAccount': True})
         prefix = self._wifi.subnet.prefixlen if mode == 'wifi' else None
-        url = pair_parameters(mode,target,value['ticket'],route,ca,prefix=prefix)
+        url = pair_parameters(mode,target,value['ticket'],ca=ca,prefix=prefix)
         self._ticket = {'url': url, 'qr': qr_image(url), 'mode': mode,
                         'expiresAt': int(time.time()) + value['expiresIn']}
 
@@ -596,7 +482,7 @@ class Remote:
                 if self._switching and action != 'status':
                     raise OSError('account_switch_in_progress')
                 if action == 'toggle':
-                    if not self.adapter.is_file() or not self.launcher.is_file():
+                    if not self.adapter.is_file():
                         raise OSError('remote_package_missing')
                     self.enabled = not self.enabled
                     try:
@@ -618,18 +504,6 @@ class Remote:
                         raise
                     self._route_reason = 'network'
                     self._retry_at = 0.
-                elif action == 'enable-relay':
-                    previous = self.relay_enabled
-                    self.relay_enabled = True
-                    try:
-                        self._save()
-                    except Exception:
-                        self.relay_enabled = previous
-                        raise
-                    self._relay_reason = 'relay_connecting'
-                    self._next_aux = 0.
-                elif action == 'configure-relay' and isinstance(payload,dict):
-                    self._configure_relay(payload['path'])
                 elif action == 'export-wifi-certificate' and isinstance(payload,dict):
                     if not self._wifi_authority:
                         raise OSError('wifi_unavailable')

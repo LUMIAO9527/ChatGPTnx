@@ -3,4 +3,3 @@ cryptography>=50.0.2,<51
 pywin32>=312; sys_platform == "win32"
 Pillow>=11,<13
 zxing-cpp>=3.1,<4
-websockets>=16,<17

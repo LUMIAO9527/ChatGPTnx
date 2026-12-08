@@ -1,15 +1,13 @@
-"""HTTPS Wi-Fi ingress and the outbound relay used by the NX Remote panel."""
+"""HTTPS Wi-Fi and Tailscale forwarding for the NX Remote panel."""
 from __future__ import annotations
 
 import base64
-import contextlib
 from datetime import datetime, timedelta, timezone
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
 import re
-import socket
 import ssl
 import threading
 from urllib.parse import urlencode, urlsplit
@@ -23,7 +21,6 @@ from .credentials import assert_safe_path
 from .storage import atomic_bytes
 
 
-DEFAULT_RELAY_ORIGIN = 'https://relay.49-232-88-133.nip.io'
 WIFI_PORT = 8767
 GET_PATHS = {'/', '/native.html', '/native.js', '/mobile.css', '/icon.svg',
              '/v1/health', '/v1/hosts', '/v1/threads', '/v1/models', '/v1/events',
@@ -34,66 +31,11 @@ FORWARD = ('Authorization', 'Accept', 'Content-Type', 'Last-Event-ID')
 CHUNK = 65536
 
 
-def origin(value):
-    parsed = urlsplit(value)
-    if (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password or
-            parsed.path not in ('', '/') or parsed.query or parsed.fragment or parsed.port == 0):
-        raise ValueError('invalid relay origin')
-    return 'https://' + parsed.netloc
-
-
 def pem_link(pem):
     if not pem:
         return ''
     der = ssl.PEM_cert_to_DER_cert(pem)
     return base64.urlsafe_b64encode(der).rstrip(b'=').decode('ascii')
-
-
-def relay_configuration(value):
-    route, key = value.get('route', ''), value.get('key', '')
-    if not re.fullmatch(r'[a-f0-9]{32}', route) or not re.fullmatch(r'[a-f0-9]{64}', key):
-        raise ValueError('invalid relay credentials')
-    endpoint = origin(value['endpoint'])
-    routed = value.get('routed') is True
-    device = value.get('deviceOrigin')
-    if not device:
-        if routed:
-            raise ValueError('routed relay needs a device origin')
-        host = urlsplit(endpoint)
-        if not host.hostname.startswith('relay.'):
-            raise ValueError('wildcard relay needs relay hostname')
-        device = endpoint.replace('relay.', route + '.', 1)
-    transport = origin(value.get('transportOrigin') or endpoint)
-    device = origin(device)
-    if device == endpoint:
-        raise ValueError('relay control and device origins must differ')
-    access = origin(value.get('deviceAccessOrigin') or device)
-    ca = value.get('ca', '')
-    device_ca = value.get('deviceCa', ca if access == transport else '')
-    for cert in (ca, device_ca):
-        if cert:
-            pem_link(cert)
-    return {'transport': transport, 'device': access, 'bridgeOrigin': device, 'route': route, 'key': key,
-            'routed': routed, 'ca': ca, 'deviceCa': device_ca}
-
-
-def enroll_relay(endpoint, identity):
-    if not re.fullmatch(r'[a-f0-9]{64}',identity):
-        raise ValueError('invalid installation identity')
-    target = urlsplit(origin(endpoint))
-    connection = http.client.HTTPSConnection(target.hostname,target.port,timeout=5)
-    try:
-        connection.request('POST','/v1/enroll',identity.encode('ascii'),
-                           {'Content-Type':'application/octet-stream'})
-        response = connection.getresponse()
-        if response.status != 200:
-            raise OSError('relay enrollment failed')
-        value = json.loads(response.read(4096))
-        settings = {'endpoint':endpoint,'route':value['route'],'key':value['key']}
-        relay_configuration(settings)
-        return settings
-    finally:
-        connection.close()
 
 
 def wifi_interface():
@@ -209,9 +151,9 @@ def local_certificate(root, ip):
 class PairProxy(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, host_origin, upstream, *, subnet=None, tls=None, routed=False, routes=None):
+    def __init__(self, address, host_origin, upstream, *, subnet=None, tls=None, routes=None):
         super().__init__(address, PairRequest)
-        self.origin, self.upstream, self.subnet, self.routed = host_origin, upstream, subnet, routed
+        self.origin, self.upstream, self.subnet = host_origin, upstream, subnet
         self.routes = routes
         if tls:
             self.socket = tls.wrap_socket(self.socket, server_side=True, do_handshake_on_connect=False)
@@ -267,10 +209,6 @@ class PairRequest(BaseHTTPRequestHandler):
             self.send_error(413)
             return
         headers = {name: self.headers[name] for name in FORWARD if name in self.headers}
-        if self.server.routed and 'Authorization' not in headers:
-            cookie = re.fullmatch(r'nx-device=([A-Za-z0-9_-]{20,256})',self.headers.get('Cookie',''))
-            if cookie:
-                headers['Authorization'] = 'Bearer ' + cookie.group(1)
         upstream = http.client.HTTPConnection('127.0.0.1',self.server.upstream,timeout=35)
         try:
             upstream.putrequest(self.command,self.path,skip_accept_encoding=True)
@@ -321,94 +259,10 @@ class PairRequest(BaseHTTPRequestHandler):
             upstream.close()
 
 
-class RelayTunnel:
-    """DSH relay control/stream protocol. Credentials belong to one NX route."""
-
-    def __init__(self, config, port):
-        self.config = config
-        self.port = port
-        self.stopped = threading.Event()
-        self.online = threading.Event()
-        self.streams = threading.BoundedSemaphore(32)
-        self.worker = threading.Thread(target=self.run,daemon=True,name='nx-relay')
-        self.worker.start()
-
-    def websocket(self, path):
-        from websockets.sync.client import connect
-
-        config = self.config
-        tls = ssl.create_default_context(cadata=config['ca'] or None)
-        headers = {'Authorization': 'Bearer ' + config['key'], 'X-Dsh-Relay-Route': config['route']}
-        return connect(config['transport'].replace('https:', 'wss:', 1) + path, ssl=tls,
-                       additional_headers=headers, compression=None, open_timeout=8,
-                       close_timeout=.5, max_size=256*1024, proxy=None)
-
-    def run(self):
-        from websockets.exceptions import WebSocketException
-
-        delay = 1
-        while not self.stopped.is_set():
-            try:
-                with self.websocket('/v1/connect') as control:
-                    self.online.set()
-                    delay = 1
-                    while not self.stopped.is_set():
-                        try:
-                            ticket = control.recv(timeout=.5)
-                        except TimeoutError:
-                            continue
-                        if isinstance(ticket,str) and re.fullmatch(r'[a-f0-9]{32}',ticket) and self.streams.acquire(False):
-                            threading.Thread(target=self.forward,args=(ticket,),daemon=True).start()
-            except (OSError,ValueError,WebSocketException):
-                pass
-            finally:
-                self.online.clear()
-            self.stopped.wait(delay)
-            delay = min(delay * 2,12)
-
-    def forward(self,ticket):
-        from websockets.exceptions import WebSocketException
-
-        try:
-            with self.websocket('/v1/stream/'+ticket) as peer, socket.create_connection(('127.0.0.1',self.port),3) as local:
-                local.settimeout(.5)
-                def uplink():
-                    with contextlib.suppress(OSError,WebSocketException):
-                        while not self.stopped.is_set():
-                            try:
-                                data = local.recv(CHUNK)
-                            except TimeoutError:
-                                continue
-                            if not data:
-                                break
-                            peer.send(data)
-                    peer.close()
-                worker = threading.Thread(target=uplink,daemon=True)
-                worker.start()
-                while not self.stopped.is_set():
-                    try:
-                        data = peer.recv(timeout=.5)
-                    except TimeoutError:
-                        continue
-                    if not isinstance(data,bytes):
-                        break
-                    local.sendall(data)
-        except (OSError,ValueError,WebSocketException):
-            pass
-        finally:
-            self.streams.release()
-
-    def close(self):
-        self.stopped.set()
-        self.online.clear()
-
-
-def pair_parameters(mode,url,ticket,route='',ca='', *, prefix=None):
+def pair_parameters(mode,url,ticket, *, ca='', prefix=None):
     value = {'pair':ticket}
     if mode != 'tailscale':
         value['mode'] = mode
-    if route:
-        value['route'] = route
     if ca:
         value['ca'] = ca
     if mode == 'wifi' and prefix is not None:

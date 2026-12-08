@@ -132,7 +132,7 @@ def main():
             from nx.remote import qr_image, system_dll_search
             import subprocess
             adapter = resources / 'remote' / 'ChatGPTRemote.Native.exe'
-            if not (resources / 'start_remote_desktop.ps1').is_file() or not adapter.is_file():
+            if not adapter.is_file():
                 raise RuntimeError('remote resources missing')
             with system_dll_search():
                 version = subprocess.check_output([str(adapter), '--version'], timeout=20,

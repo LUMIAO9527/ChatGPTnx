@@ -107,7 +107,6 @@ def build():
     for theme in ('light', 'dark'):
         (RESOURCES / f'nx-{theme}.ico').write_bytes((ROOT/'src/assets'/f'nx-{theme}.ico').read_bytes())
     (RESOURCES / 'switch_account.ps1').write_bytes((ROOT / 'src' / 'switch_account.ps1').read_bytes())
-    (RESOURCES / 'start_remote_desktop.ps1').write_bytes((ROOT / 'src' / 'start_remote_desktop.ps1').read_bytes())
     (RESOURCES / 'continue_in_desktop.ps1').write_bytes((ROOT / 'src' / 'continue_in_desktop.ps1').read_bytes())
     (RESOURCES / 'uninstall.ps1').write_bytes((ROOT / 'src' / 'uninstall.ps1').read_bytes())
     helper = build_update_helper()

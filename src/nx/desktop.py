@@ -540,28 +540,16 @@ class Bridge:
         return result
     def remote_connection(self, action='status', payload=None):
         remote = self._service.remote
-        if action in ('configure-relay','export-wifi-certificate'):
-            selected = (self._host.choose_relay_file() if action == 'configure-relay'
-                        else self._host.choose_wifi_certificate())
+        if action == 'export-wifi-certificate':
+            selected = self._host.choose_wifi_certificate()
             if not selected.get('path'):
                 return {**remote.request(desktop_running=chatgpt_running()),
                         **({'error': selected['error']} if selected.get('error') else {})}
             payload = selected
         return remote.request(action, payload, desktop_running=chatgpt_running())
 
-    def launch_chatgpt(self, remote=False):
-        if remote is not True or not self._service.remote.enabled or chatgpt_running():
-            return launch_chatgpt()
-        if not self._service.desktop_gate.acquire(blocking=False):
-            return {'ok': False, 'error': '账号操作尚未完成'}
-        try:
-            self._service.remote.launch()
-            return {'ok': True}
-        except (OSError, subprocess.SubprocessError):
-            self._service.log.warning('remote_desktop_launch_failed')
-            return {'ok': False, 'error': '无法启动远程连接，请检查 ChatGPT 桌面端'}
-        finally:
-            self._service.desktop_gate.release()
+    def launch_chatgpt(self):
+        return launch_chatgpt()
     def chatgpt_status(self):
         return {'running': chatgpt_running()}
     def update_account_meta(self, email, changes):
@@ -716,18 +704,6 @@ class Desktop:
             return {'ok': True, 'paths': [result] if isinstance(result, str) else list(result)}
         except Exception:
             return {'ok': False, 'error': '无法打开二维码图片选择'}
-        finally:
-            self.native_dialog = False
-
-    def choose_relay_file(self):
-        self.native_dialog = True
-        try:
-            import webview
-            result = self.window.create_file_dialog(webview.OPEN_DIALOG, file_types=('中继配置 (*.json)',))
-            path = result if isinstance(result,str) else result[0] if result else None
-            return {'path':str(path)} if path else {}
-        except Exception:
-            return {'error':'无法打开中继配置选择'}
         finally:
             self.native_dialog = False
 

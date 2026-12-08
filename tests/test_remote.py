@@ -20,17 +20,12 @@ class RemoteTests(unittest.TestCase):
         self.remote = Remote(self.paths)
         self.remote.adapter.parent.mkdir(parents=True)
         self.remote.adapter.touch()
-        self.remote.launcher.touch()
 
-    def test_switch_keeps_the_running_desktop_launch_mode_and_remote_settings(self):
-        self.assertEqual(self.remote.switch_args(), [])
+    def test_switch_quiesces_the_bridge_and_keeps_remote_settings(self):
         self.assertTrue(self.remote.request('toggle')['enabled'])
-        with self.remote.account_change() as arguments:
-            self.assertEqual(arguments, [])
-        with patch.object(self.remote, '_managed_runtime_running', return_value=True):
-            with self.remote.account_change() as arguments:
-                self.assertIn(str(self.remote.adapter), arguments)
-                self.assertIn(str(self.remote.port), arguments)
+        with patch.object(self.remote, '_close_children') as stop_bridge:
+            with self.remote.account_change():
+                stop_bridge.assert_called_once_with()
                 self.assertEqual(self.remote.request()['reason'], 'switching')
                 self.assertIn('error', self.remote.request('pair'))
         self.assertNotEqual(self.remote.request()['reason'], 'switching')
@@ -38,6 +33,15 @@ class RemoteTests(unittest.TestCase):
         self.assertTrue(restarted.enabled)
         self.assertEqual(restarted.port, self.remote.port)
         self.assertEqual(restarted.host_id, self.remote.host_id)
+
+    def test_ordinary_desktop_reports_unshared_and_cannot_issue_a_ticket(self):
+        self.assertTrue(self.remote.request('toggle')['enabled'])
+        with patch.object(self.remote, '_admin', return_value={'accountReady':False,'devices':[]}) as admin:
+            status = self.remote.request(desktop_running=True)
+            self.assertEqual(status['desktop'],'unshared')
+            self.assertEqual(set(status['routes']),{'tailscale','wifi'})
+            self.assertIn('error',self.remote.request('pair',{'mode':'wifi'},desktop_running=True))
+            self.assertFalse(any(call.args and call.args[0]=='/v1/pair' for call in admin.call_args_list))
 
     def test_new_pairing_always_follows_nx_account_switches(self):
         self.remote._origin = 'https://remote.example.invalid'
