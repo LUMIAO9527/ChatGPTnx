@@ -167,6 +167,23 @@ internal static class UpdateHelper
         };
         var caches = UpdateFiles.Child(UpdateFiles.Child(root, "_wip"), "runtime");
         if (!Directory.Exists(caches) || payloadId == "") return;
+        // ChatGPT can still be using an adapter from before the previous NX update.
+        var cachePrefix = caches + Path.DirectorySeparatorChar;
+        foreach (var adapter in Process.GetProcessesByName("ChatGPTRemote.Native"))
+        {
+            using (adapter)
+            {
+                try
+                {
+                    var executable = UpdateFiles.Full(adapter.MainModule.FileName);
+                    if (!executable.StartsWith(cachePrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                    var cacheEnd = executable.IndexOf(Path.DirectorySeparatorChar, cachePrefix.Length);
+                    if (cacheEnd > cachePrefix.Length)
+                        keep.Add(executable.Substring(cachePrefix.Length, cacheEnd - cachePrefix.Length));
+                }
+                catch (InvalidOperationException) { /* The adapter exited during enumeration. */ }
+            }
+        }
         foreach (var cache in Directory.GetDirectories(caches))
         {
             try
