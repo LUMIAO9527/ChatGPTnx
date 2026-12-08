@@ -1,4 +1,4 @@
-"""Own the packaged Remote bridge and its private Tailscale route."""
+"""Own the packaged Remote bridge and its network routes."""
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
@@ -24,7 +24,7 @@ from .remote_routes import (DEFAULT_RELAY_ORIGIN, PairProxy, RelayTunnel, WIFI_P
                             local_certificate, pair_parameters, pem_link, relay_configuration, wifi_interface)
 
 NO_WINDOW = 0x08000000
-SERVE_PORT = 8444
+FUNNEL_PORT = 10000
 HOST_ENV = 'CHATGPT_REMOTE_DESKTOP_HOST_CONFIG'
 
 
@@ -123,6 +123,8 @@ class Remote:
         self._stop = threading.Event()
         self._worker = None
         self._bridge = self._route = None
+        self._funnel_proxy = None
+        self._published_routes = []
         self._switching = False
         self._origin = ''
         self._ready = False
@@ -137,10 +139,12 @@ class Remote:
         self._relay_reason = 'relay_unconfigured'
         self._next_aux = 0.
         self.relay_enabled = False
+        self.tailscale_enabled = False
         try:
             saved = json.loads(assert_safe_path(self.settings).read_text(encoding='utf-8'))
             self.enabled = saved.get('enabled') is True
             self.relay_enabled = saved.get('relayEnabled') is True
+            self.tailscale_enabled = saved.get('tailscaleEnabled') is True
             self.host_id = saved.get('hostId', '')
             self.port = saved.get('port', 0)
             if not re.fullmatch(r'nx-[0-9a-f]{32}', self.host_id) or type(self.port) is not int or not 1024 <= self.port <= 65535:
@@ -179,7 +183,7 @@ class Remote:
     def _save(self):
         self._prepare()
         private_json(self.settings, {'enabled': self.enabled, 'hostId': self.host_id, 'port': self.port,
-                                     'relayEnabled': self.relay_enabled})
+                                     'relayEnabled': self.relay_enabled, 'tailscaleEnabled': self.tailscale_enabled})
 
     def start(self):
         with self._lock:
@@ -194,12 +198,12 @@ class Remote:
 
     def _close_children(self):
         self._stop_aux()
-        stop_child(self._route)
-        self._route = None
+        self._stop_funnel()
         stop_child(self._bridge)
         self._bridge = None
         self._ready = False
         self._ticket = None
+        self._published_routes = []
 
     def switch_args(self):
         if not self.enabled:
@@ -246,6 +250,9 @@ class Remote:
         return json.loads(result.stdout)
 
     def _find_origin(self):
+        if not self.tailscale_enabled:
+            self._route_reason = 'tailscale_disabled'
+            return ''
         if not self.tailscale.is_file():
             self._route_reason = 'tailscale_missing'
             return ''
@@ -255,7 +262,7 @@ class Remote:
             self._route_reason = 'tailscale_offline'
             return ''
         self._route_reason = 'network'
-        return f'https://{host}:{SERVE_PORT}'
+        return f'https://{host}:{FUNNEL_PORT}'
 
     def _bridge_port(self):
         if not self._bridge or self._bridge[0].poll() is not None:
@@ -284,24 +291,37 @@ class Remote:
             return
         port = self._bridge_port()
         if self._route and self._route[0].poll() is not None:
-            stop_child(self._route)
-            self._route = None
+            self._stop_funnel()
+            self._route_reason = 'funnel_unavailable'
             self._retry_at = time.monotonic() + 8
         if not self._route:
             self._ready = False
         if not self._route and time.monotonic() >= self._retry_at:
             existing = self._tailscale_json('serve', 'status', '--json') or {}
-            if str(SERVE_PORT) in (existing.get('TCP') or {}):
+            configs = [existing, *(existing.get('Foreground') or {}).values()]
+            if any(str(FUNNEL_PORT) in (config.get('TCP') or {}) for config in configs):
                 self._route_reason = 'route_busy'
                 self._retry_at = time.monotonic() + 8
                 return
             self._route_reason = 'network'
-            self._route = start_child([str(self.tailscale), 'serve', f'--https={SERVE_PORT}',
-                                       f'http://127.0.0.1:{port}'])
+            self._funnel_proxy = PairProxy(('127.0.0.1', 0), self._origin, port, routes=self._route_catalog)
+            try:
+                self._route = start_child([str(self.tailscale), 'funnel', '--yes', f'--https={FUNNEL_PORT}',
+                                           f'http://127.0.0.1:{self._funnel_proxy.server_port}'])
+            except Exception:
+                self._stop_funnel()
+                raise
         if self._route:
             target = urlsplit(self._origin)
             value = query_json(http.client.HTTPSConnection(target.hostname, target.port, timeout=1.5), '/v1/health')
             self._ready = value.get('hostId') == self.host_id
+
+    def _stop_funnel(self):
+        stop_child(self._route)
+        self._route = None
+        if self._funnel_proxy:
+            self._funnel_proxy.close()
+            self._funnel_proxy = None
 
     def _stop_aux(self):
         self._stop_relay()
@@ -355,18 +375,16 @@ class Remote:
             if link and (not self._wifi or self._wifi.server_address[0] != str(link.ip)
                          or self._wifi.subnet != link.network):
                 if self._wifi:
-                    self._wifi.close()
-                    self._wifi = None
+                    self._close_wifi()
                 cert, key = local_certificate(self.root, link.ip)
                 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                 tls.minimum_version = ssl.TLSVersion.TLSv1_2
                 tls.load_cert_chain(cert, key)
                 self._wifi_ca = pem_link(cert.read_text(encoding='ascii'))
                 self._wifi = PairProxy((str(link.ip), WIFI_PORT), f'https://{link.ip}:{WIFI_PORT}',
-                                       port, subnet=link.network, tls=tls)
+                                       port, subnet=link.network, tls=tls, routes=self._route_catalog)
             elif not link and self._wifi:
-                self._wifi.close()
-                self._wifi = None
+                self._close_wifi()
             self._wifi_reason = 'ready' if self._wifi else 'wifi_unavailable'
         except (OSError, ValueError, subprocess.SubprocessError):
             self._wifi_reason = 'wifi_error'
@@ -376,7 +394,8 @@ class Remote:
                 if config is None:
                     self._relay_reason = 'relay_unconfigured'
                     return
-                self._relay_proxy = PairProxy(('127.0.0.1',0),config['bridgeOrigin'],port,routed=config['routed'])
+                self._relay_proxy = PairProxy(('127.0.0.1',0),config['bridgeOrigin'],port,routed=config['routed'],
+                                             routes=self._route_catalog)
                 try:
                     self._relay = RelayTunnel(config,self._relay_proxy.server_port)
                 except Exception:
@@ -396,12 +415,37 @@ class Remote:
             self._relay_ready = False
             self._relay_reason = 'relay_error'
 
+    def _close_wifi(self):
+        self._wifi.close()
+        self._wifi = None
+        if self._ticket and self._ticket['mode'] == 'wifi':
+            try:
+                self._cancel()
+            except (OSError, ValueError, KeyError, http.client.HTTPException):
+                self._ticket = None
+
     def _routes(self):
         return {
             'relay': self._relay_reason,
             'tailscale': 'ready' if self._ready else self._route_reason,
             'wifi': self._wifi_reason,
         }
+
+    def _route_catalog(self):
+        return self._published_routes
+
+    def _discover_routes(self):
+        routes = []
+        if self._relay_ready and self._relay:
+            config = self._relay.config
+            routes.append({'mode': 'relay', 'origin': config['device'], 'ca': pem_link(config['deviceCa']),
+                           'route': config['route'] if config['routed'] else ''})
+        if self._ready and self._origin:
+            routes.append({'mode': 'tailscale', 'origin': self._origin})
+        if self._wifi_reason == 'ready' and self._wifi:
+            routes.append({'mode': 'wifi', 'origin': self._wifi.origin, 'ca': self._wifi_ca,
+                           'wifiPrefix': self._wifi.subnet.prefixlen})
+        self._published_routes = routes
 
     def _tick(self):
         if self._switching or not self.enabled or not self.adapter.is_file():
@@ -423,11 +467,9 @@ class Remote:
             if self._origin:
                 args += ['--public-url', self._origin]
             self._bridge = start_child(args, env=env)
-        elif not self._origin and time.monotonic() >= self._retry_at:
+        elif self.tailscale_enabled and not self._origin and time.monotonic() >= self._retry_at:
             self._retry_at = time.monotonic() + 8
-            if self._find_origin():
-                self._close_children()
-                return
+            self._origin = self._find_origin()
         self._poll_aux()
         self._poll_route()
 
@@ -440,6 +482,7 @@ class Remote:
                     self._tick()
                 except (OSError, ValueError, KeyError, http.client.HTTPException, subprocess.SubprocessError):
                     self._ready = False
+                self._discover_routes()
             self._stop.wait(1.5)
 
     def _status(self):
@@ -478,7 +521,8 @@ class Remote:
         else:
             target, route, ca = self._origin, '', ''
         value = self._admin('/v1/pair', {'action': 'ticket', 'followAccount': True})
-        url = pair_parameters(mode,target,value['ticket'],route,ca)
+        prefix = self._wifi.subnet.prefixlen if mode == 'wifi' else None
+        url = pair_parameters(mode,target,value['ticket'],route,ca,prefix=prefix)
         self._ticket = {'url': url, 'qr': qr_image(url), 'mode': mode,
                         'expiresAt': int(time.time()) + value['expiresIn']}
 
@@ -500,6 +544,18 @@ class Remote:
                         self._close_children()
                 elif action == 'pair':
                     self._issue(payload.get('mode','tailscale') if isinstance(payload,dict) else 'tailscale')
+                elif action == 'open-hotspot':
+                    os.startfile('ms-settings:network-mobilehotspot')
+                elif action == 'enable-tailscale':
+                    previous = self.tailscale_enabled
+                    self.tailscale_enabled = True
+                    try:
+                        self._save()
+                    except Exception:
+                        self.tailscale_enabled = previous
+                        raise
+                    self._route_reason = 'network'
+                    self._retry_at = 0.
                 elif action == 'enable-relay':
                     previous = self.relay_enabled
                     self.relay_enabled = True

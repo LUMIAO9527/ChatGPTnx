@@ -95,6 +95,18 @@ def enroll_relay(endpoint, identity):
         connection.close()
 
 
+def _hotspot_scope():
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r'SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters') as key:
+            value, _ = winreg.QueryValueEx(key, 'ScopeAddress')
+            return ipaddress.IPv4Address(value)
+    except (OSError, ValueError):
+        return None
+
+
 def wifi_interface():
     """Resolve the active on-link Windows IPv4 route without starting PowerShell."""
     import ctypes
@@ -113,22 +125,38 @@ def wifi_interface():
         row_size = struct.calcsize(layout)
         return [struct.unpack_from(layout,buffer,4 + i * row_size) for i in range(count)]
 
+    return _select_wifi_interface(table(helper.GetIpForwardTable, '<14I'),
+                                  table(helper.GetIpAddrTable, '<5I2H'), _hotspot_scope())
+
+
+def _select_wifi_interface(routes, addresses, hotspot_address=None):
     def decode(number):
         return ipaddress.IPv4Address(number.to_bytes(4,'little'))
 
+    entries = []
+    for address, interface, netmask, *_ in addresses:
+        entry = ipaddress.IPv4Interface(f'{decode(address)}/{decode(netmask)}')
+        if (8 <= entry.network.prefixlen <= 30 and not entry.ip.is_loopback
+                and not entry.ip.is_multicast and not entry.ip.is_link_local
+                and entry.ip not in ipaddress.IPv4Network('100.64.0.0/10')):
+            entries.append((interface, entry))
+
+    # Mobile Hotspot has an on-link subnet but does not own the default gateway.
+    for interface, entry in entries:
+        if entry.ip == hotspot_address and any(
+            index == interface and (not hop or decode(hop) == entry.ip) and decode(dest) == entry.network.network_address
+            and decode(mask) == entry.netmask
+            for dest, mask, _, hop, index, *_ in routes
+        ):
+            return entry
+
     candidates = {}
-    routes = table(helper.GetIpForwardTable,'<14I')
-    addresses = table(helper.GetIpAddrTable,'<5I2H')
     for dest, mask, _, hop, index, _, _, _, _, metric, *_ in routes:
         if dest or mask or not hop:
             continue
-        for address, interface, netmask, *_ in addresses:
-            if interface != index:
-                continue
-            entry = ipaddress.IPv4Interface(f'{decode(address)}/{decode(netmask)}')
-            if (8 <= entry.network.prefixlen <= 30 and decode(hop) in entry.network
-                    and not entry.ip.is_loopback and not entry.ip.is_multicast and not entry.ip.is_link_local
-                    and entry.ip not in ipaddress.IPv4Network('100.64.0.0/10')):
+        gateway = decode(hop)
+        for interface, entry in entries:
+            if interface == index and gateway in entry.network:
                 candidates[entry] = min(metric,candidates.get(entry,metric))
     if not candidates:
         return None
@@ -162,9 +190,10 @@ def local_certificate(root, ip):
 class PairProxy(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, host_origin, upstream, *, subnet=None, tls=None, routed=False):
+    def __init__(self, address, host_origin, upstream, *, subnet=None, tls=None, routed=False, routes=None):
         super().__init__(address, PairRequest)
         self.origin, self.upstream, self.subnet, self.routed = host_origin, upstream, subnet, routed
+        self.routes = routes
         if tls:
             self.socket = tls.wrap_socket(self.socket, server_side=True, do_handshake_on_connect=False)
         self.worker = threading.Thread(target=self.serve_forever, args=(.2,),daemon=True,name='nx-pair-proxy')
@@ -243,18 +272,31 @@ class PairRequest(BaseHTTPRequestHandler):
             upstream.close()
             return
         try:
+            catalog = None
+            if self.command == 'GET' and path.path == '/v1/hosts' and response.status == 200 and self.server.routes:
+                hosts = json.loads(response.read(CHUNK))
+                hosts['routes'] = self.server.routes()
+                catalog = json.dumps(hosts, separators=(',', ':')).encode('utf-8')
             self.send_response(response.status)
             for name,value in response.getheaders():
-                if name.lower() not in {'connection','transfer-encoding','server','date','keep-alive','te','trailer'}:
+                skip = {'connection','transfer-encoding','server','date','keep-alive','te','trailer'}
+                if catalog is not None:
+                    skip.update(('content-length', 'etag'))
+                if name.lower() not in skip:
                     self.send_header(name,value)
+            if catalog is not None:
+                self.send_header('Content-Length', str(len(catalog)))
             self.send_header('Connection','close')
             self.end_headers()
+            if catalog is not None:
+                self.wfile.write(catalog)
+                return
             while self.command != 'HEAD':
                 chunk = response.read1(CHUNK)
                 if not chunk:
                     break
                 self.wfile.write(chunk)
-        except (OSError,http.client.HTTPException):
+        except (OSError, ValueError, TypeError, http.client.HTTPException):
             pass
         finally:
             upstream.close()
@@ -342,7 +384,7 @@ class RelayTunnel:
         self.online.clear()
 
 
-def pair_parameters(mode,url,ticket,route='',ca=''):
+def pair_parameters(mode,url,ticket,route='',ca='', *, prefix=None):
     value = {'pair':ticket}
     if mode != 'tailscale':
         value['mode'] = mode
@@ -350,4 +392,6 @@ def pair_parameters(mode,url,ticket,route='',ca=''):
         value['route'] = route
     if ca:
         value['ca'] = ca
+    if mode == 'wifi' and prefix is not None:
+        value['prefix'] = prefix
     return url + '/?' + urlencode(value)

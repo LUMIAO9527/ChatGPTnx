@@ -4,11 +4,13 @@ window.NXRemote = (() => {
   const labels = {
     starting:['连接中',''], paused:['已暂停',''], switching:['正在切换账号',''],
     desktop:['等待桌面连接','退出 ChatGPT 后从 NX 重新打开'], package:['组件缺失','重新安装 ChatGPTnx'],
-    tailscale_missing:['未安装 Tailscale','电脑和平板需连接同一 Tailscale 网络'],
-    tailscale_offline:['Tailscale 未连接','电脑和平板需连接同一 Tailscale 网络'],
-    route_busy:['远程端口被占用','检查 Tailscale 的 8444 端口'],
-    network:['等待远程地址','检查 Tailscale 连接及 HTTPS'],
-    wifi_unavailable:['Wi-Fi 未就绪','电脑需接入同一局域网'],
+    tailscale_disabled:['Tailscale 未启用','通过电脑的 Tailscale 公网链接连接'],
+    tailscale_missing:['电脑未安装 Tailscale',''],
+    tailscale_offline:['电脑的 Tailscale 未连接',''],
+    funnel_unavailable:['Tailscale 公网入口不可用','检查电脑的 Tailscale Funnel 权限'],
+    route_busy:['远程端口被占用','检查 Tailscale 的 10000 端口'],
+    network:['等待远程地址','正在检查 Tailscale 公网入口'],
+    wifi_unavailable:['Wi-Fi 未就绪','加入同一局域网或开启电脑热点'],
     wifi_error:['Wi-Fi 连接不可用','检查电脑的网络和本地监听端口'],
     relay_unconfigured:['中继未启用',''],
     relay_connecting:['正在连接中继',''],
@@ -42,19 +44,22 @@ window.NXRemote = (() => {
     const desktop = ['desktop','starting','switching','package','paused'].includes(state.reason);
     const reason = desktop ? state.reason : routes[mode];
     const [label, hint] = labels[reason] || labels.starting;
-    const available = ['ready','desktop','network','tailscale_missing','tailscale_offline','route_busy'].includes(reason);
+    const available = !['starting','paused','switching','package'].includes(state.reason);
     const ready = reason === 'ready';
     const locked = !!running || reason === 'switching' ? 'disabled' : '';
     const pairing = !!pair && (pair.mode||'tailscale')===mode && ready;
     const toggle = enabled ? tool('pause','remote-toggle','暂停远程连接',locked) : '';
+    const hotspot = mode==='wifi' ? tool('wifi','remote-open-hotspot','电脑移动热点',locked) : '';
     const cardAction = !enabled
       ? command('启用','toggle',locked,{tone:'primary'})
       : ready
         ? command(icon('qr')+(pairing?'收起':'配对'),pairing?'close':'pair',locked+' aria-expanded="'+pairing+'" aria-controls="remote-pair"',{tone:'primary', className:'remote-pair-action'})
         : reason==='desktop'&&!desktopRunning
           ? command('打开 ChatGPT','launch',locked,{tone:'primary'})
-          : mode==='relay' && reason==='relay_unconfigured' ? command('启用中继','enable-relay',locked) : mode==='relay' && reason==='relay_error' ? command('导入配置','configure-relay',locked) : '';
-    const caption = ready ? (mode==='wifi'?'用鸿蒙 App 扫码':(account?'当前账号 · '+account:'当前桌面')) : (
+          : reason==='tailscale_disabled' ? command('启用 Tailscale','enable-tailscale',locked)
+            : mode==='relay' && reason==='relay_unconfigured' ? command('启用中继','enable-relay',locked)
+              : mode==='relay' && reason==='relay_error' ? command('导入配置','configure-relay',locked) : '';
+    const caption = ready ? (mode==='wifi'?'同一局域网 · 用鸿蒙 App 扫码':(account?'当前账号 · '+account:'当前桌面')) : (
       reason==='desktop'&&!desktopRunning?'从 NX 打开 ChatGPT':hint);
     const image = pairing ? '<img class="remote-qr-image" src="'+esc(pair.qr)+'" alt="配对二维码">' : '';
     const pairTools = '<div class="remote-pair-tools"><div class="remote-duration">'
@@ -70,7 +75,7 @@ window.NXRemote = (() => {
     const list = '<section class="remote-devices" aria-label="已配对设备"><div class="section-head"><span>已配对设备</span><span>'+devices.length+' 台</span></div>'
       +(devices.length?'<ul>'+devices.map(device=>deviceRow(device,available&&!locked)).join('')+'</ul>':'<p class="remote-empty">暂无设备</p>')+'</section>';
     return {title:'远程连接', body:card+list+(error?'<p class="remote-error" role="alert">'+esc(error)+'</p>':''), cls:'remote-body',
-      headActions:toggle};
+      headActions:hotspot+toggle};
   }
 
   function seconds() {

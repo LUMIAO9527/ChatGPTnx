@@ -5,6 +5,7 @@ window.NXComponents = (() => {
   const paths = {
     phone:'M6 2h6a1.5 1.5 0 0 1 1.5 1.5v11A1.5 1.5 0 0 1 12 16H6a1.5 1.5 0 0 1-1.5-1.5v-11A1.5 1.5 0 0 1 6 2ZM8.5 13.5h1',
     qr:'M2.5 2.5h4v4h-4zM11.5 2.5h4v4h-4zM2.5 11.5h4v4h-4zM9 9h3v3H9v3.5M15.5 9v3M12 15.5h3.5V14',
+    wifi:'M2.5 6a10 10 0 0 1 13 0M5 9a6 6 0 0 1 8 0M7.5 12a2.3 2.3 0 0 1 3 0M9 15h.01',
     pause:'M6 4v10M12 4v10',
     trash:'M3 5h12M6 5V3h6v2M5 5l.8 10h6.4L13 5M8 8v4M10 8v4',
     close:'M4 4l10 10M14 4L4 14', arrow:'M4 9h10M10 4l5 5-5 5', back:'M14 9H4M8 4L3 9l5 5',

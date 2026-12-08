@@ -12,7 +12,28 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1] / 'src'))
-from nx.remote_routes import PairProxy, local_certificate, pair_parameters, relay_configuration
+from nx.remote_routes import PairProxy, _select_wifi_interface, local_certificate, pair_parameters, relay_configuration
+
+
+class WifiInterfaceTests(unittest.TestCase):
+    def test_prefers_live_hotspot_and_falls_back_to_the_default_route(self):
+        def wire(address):
+            return int.from_bytes(ipaddress.IPv4Address(address).packed, 'little')
+
+        mask = '255.255.255.0'
+        hotspot = ipaddress.IPv4Address('192.168.137.1')
+        lan = (wire('10.8.3.20'), 8, wire(mask))
+        access_point = (wire(hotspot), 15, wire(mask))
+        default = (0, 0, 0, wire('10.8.3.1'), 8, 0, 0, 0, 0, 10)
+        local = (wire('192.168.137.0'), wire(mask), 0, 0, 15, 0, 0, 0, 0, 0)
+        expected_lan = ipaddress.IPv4Interface('10.8.3.20/24')
+
+        self.assertEqual(_select_wifi_interface([default, local], [lan, access_point], hotspot),
+                         ipaddress.IPv4Interface('192.168.137.1/24'))
+        self.assertEqual(_select_wifi_interface([local], [access_point], hotspot),
+                         ipaddress.IPv4Interface('192.168.137.1/24'))
+        self.assertEqual(_select_wifi_interface([default], [lan, access_point], hotspot), expected_lan)
+        self.assertEqual(_select_wifi_interface([default, local], [lan], hotspot), expected_lan)
 
 
 class TestBridge(BaseHTTPRequestHandler):
@@ -21,6 +42,15 @@ class TestBridge(BaseHTTPRequestHandler):
         pass
     def do_GET(self):
         type(self).bridge_headers = dict(self.headers)
+        if self.path == '/v1/hosts':
+            authenticated = self.headers.get('Authorization') == 'Bearer tablet'
+            body = json.dumps({'ok': authenticated, 'hosts': [{'hostId': 'test'}] if authenticated else []}).encode()
+            self.send_response(200 if authenticated else 401)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self.send_response(200)
         self.send_header('Content-Type','text/event-stream')
         self.end_headers()
@@ -72,6 +102,31 @@ class PairingRoutesTests(unittest.TestCase):
         self.assertNotIn('Cookie',TestBridge.bridge_headers)
         connection.close()
 
+    def test_authenticated_hosts_advertise_routes_without_another_pairing(self):
+        routes = [{'mode': 'relay', 'origin': 'https://relay.example.test'},
+                  {'mode': 'tailscale', 'origin': 'https://device.ts.net:10000'},
+                  {'mode': 'wifi', 'origin': 'https://192.168.137.1:8767', 'wifiPrefix': 24}]
+        private_cookie = 'nx-device=' + 't' * 32
+        for via_relay in (False, True):
+            server = PairProxy(('127.0.0.1', 0), 'https://device.example.test', self.bridge.server_port,
+                               routes=lambda: routes, routed=via_relay)
+            self.addCleanup(server.close)
+            connection = http.client.HTTPConnection('127.0.0.1', server.server_port)
+            connection.request('GET', '/v1/hosts', headers={'Host': 'device.example.test'})
+            response = connection.getresponse()
+            self.assertEqual(response.status, 401)
+            self.assertNotIn('routes', json.load(response))
+            connection.close()
+            connection = http.client.HTTPConnection('127.0.0.1', server.server_port)
+            headers = {'Host': 'device.example.test', 'Authorization': 'Bearer tablet'}
+            if via_relay:
+                headers['Cookie'] = private_cookie
+            connection.request('GET', '/v1/hosts', headers=headers)
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(json.load(response), {'ok': True, 'hosts': [{'hostId': 'test'}], 'routes': routes})
+            connection.close()
+
     def test_qr_has_selected_origin_and_keeps_secrets_out(self):
         config = relay_configuration({'endpoint':'https://relay.example.test','deviceOrigin':'https://device.example.test',
                                       'route':'a'*32,'key':'b'*64,'routed':True})
@@ -81,6 +136,8 @@ class PairingRoutesTests(unittest.TestCase):
         self.assertNotIn(config['key'],url)
         self.assertEqual(pair_parameters('tailscale','https://device.ts.net','single-use'),
                          'https://device.ts.net/?pair=single-use')
+        wifi = pair_parameters('wifi','https://192.168.137.1:8767','single-use',ca='certificate',prefix=24)
+        self.assertEqual(parse_qs(urlsplit(wifi).query)['prefix'], ['24'])
 
 
 if __name__ == '__main__':
