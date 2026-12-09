@@ -564,6 +564,14 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .saved-login-row { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .vault-import { display:grid; gap:8px; }
 .vault-import textarea { width:100%; resize:none; min-height:80px; }
+/* A saved account with half of its login material is marked, never blocked:
+   the same row keeps the existing edit or authenticator control behind it. */
+.control.secondary.vault-pending { --control-surface:var(--surface-2); --control-edge:transparent; --control-ink:var(--muted); --control-font-size:var(--font-small); }
+.vault-pending-text { color:var(--muted); font-weight:550; }
+.credential-prompt { margin:0 var(--space-6); color:var(--muted); font-size:var(--font-control); line-height:1.7; }
+.credential-fill-tools { display:flex; align-items:center; justify-content:space-between; gap:var(--space-4); }
+.credential-fill-tools .credential-hint { margin:0; min-width:0; }
+.credential-fill-form > textarea { min-height:132px; max-height:220px; }
 .detail-compact .account-editor .detail-line { padding-inline:12px; }
 .detail-compact .account-editor .disclosure-body { position:relative; padding:0 12px; }
 .detail-compact .account-editor .inline-field { height:var(--detail-row-size); }

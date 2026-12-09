@@ -251,6 +251,65 @@ async def main(browser,output,screenshots=None):
             checks.append({'name':'credential-import-refreshes-visible-accounts',
                            'ok':first.accounts.all()==[email,new_email,other_email]
                            and first.paths.auth.read_bytes()==desktop_auth_before})
+            await page.close()
+            filler='filler@example.com';filler_password='FillerPass2026';seed='JBSWY3DPEHPK3PXP'
+            filler_file=task/'filler.json';filler_file.write_bytes(auth(filler))
+            first.vault.put(filler,secret=seed)
+            first.vault.put(other_email,password='KeptPass')
+            first_bridge._host.choose_credential_files.side_effect=[{'ok':True,'paths':[str(filler_file)]}]
+            page=await load(first_bridge)
+            await page.locator('#home [data-action="add"]').click()
+            await page.locator('.sheet-foot [data-action="import-credential-open"]').click()
+            await page.get_by_role('heading',name='识别成功 1 个账号').wait_for()
+            await page.get_by_role('button',name='全部导入').click()
+            await page.locator('.transfer-card').get_by_role('heading',name='凭据导入完成').wait_for()
+            done=await page.locator('#sheet').inner_text()
+            checks.append({'name':'credential-done-shows-one-gentle-pending-hint',
+                           'ok':'新增 1 个账号' in done
+                           and '有 1 个账号尚未补全账密与 2FA，重登时需要用到' in done})
+            checks.append({'name':'credential-done-keeps-the-40px-equal-footer',
+                           'ok':await equal_footer(page,'.transfer-footer > .control')
+                           and await page.locator('.sheet-foot .control').nth(1).inner_text()=='批量补全账密与 2FA →'})
+            if screenshots:
+                await page.locator('#app').screenshot(path=screenshots/'credential-done-light.png')
+            await page.locator('[data-action="credential-fill-open"]').click()
+            fill_page=page.locator('#fill-text')
+            await fill_page.wait_for()
+            checks.append({'name':'credential-fill-input-starts-with-an-empty-draft',
+                           'ok':await fill_page.input_value()=='' and await page.locator('[data-action="credential-fill-preview"]').is_disabled()})
+            await fill_page.fill(f'{filler}----{filler_password}----{seed}\n'
+                                 f'{other_email}----OverwriteMe----{seed}\n'
+                                 'stranger@example.com----Whatever')
+            checks.append({'name':'credential-fill-input-enables-matching',
+                           'ok':not await page.locator('[data-action="credential-fill-preview"]').is_disabled()})
+            if screenshots:
+                await page.locator('#app').screenshot(path=screenshots/'credential-fill-input-light.png')
+            await page.locator('[data-action="credential-fill-preview"]').click()
+            summary=page.get_by_role('heading',name='匹配成功 2 个账号 · 未匹配 1 行')
+            await summary.wait_for()
+            review_text=await page.locator('#sheet').inner_text()
+            checks.append({'name':'credential-fill-review-protects-saved-material',
+                           'ok':f'{other_email}' in review_text and '保留已有密码' in review_text
+                           and 'stranger@example.com' in review_text})
+            checks.append({'name':'credential-fill-review-equal-footer',
+                           'ok':await equal_footer(page,'.transfer-footer > .control')})
+            if screenshots:
+                await page.locator('#app').screenshot(path=screenshots/'credential-fill-review-light.png')
+            await page.get_by_role('button',name='确认补全 2 个账号').click()
+            await page.wait_for_function("document.querySelector('.transfer-outcome h3')?.textContent==='补全完成'")
+            saved_filler=first.vault.get(filler);saved_other=first.vault.get(other_email)
+            checks.append({'name':'credential-fill-writes-only-the-missing-fields',
+                           'ok':(saved_filler.password,saved_filler.secret)==(filler_password,seed)
+                           and (saved_other.password,saved_other.secret)==('KeptPass',seed)})
+            checks.append({'name':'credential-fill-never-touches-an-unmatched-line',
+                           'ok':first.vault.get('stranger@example.com') is None})
+            checks.append({'name':'credential-fill-refreshes-the-visible-roster',
+                           'ok':'2FA 密钥' in await page.locator('#sheet').inner_text()})
+            await page.locator('.sheet-foot [data-action="transfer-finish"]').click()
+            await page.locator('.transfer-card').get_by_role('heading',name='凭据导入完成').wait_for()
+            checks.append({'name':'credential-done-drops-the-hint-once-nothing-is-missing',
+                           'ok':'尚未补全' not in await page.locator('#sheet').inner_text()
+                           and await page.locator('.sheet-foot .control').count()==1})
             await engine.close()
         for service in services:
             service.stop.set()

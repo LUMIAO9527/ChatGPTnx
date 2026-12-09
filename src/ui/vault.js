@@ -7,7 +7,10 @@ window.NXVault = (() => {
   }
 
   function stateText(entry) {
-    return entry && (entry.has_password || entry.has_secret) ? '已保存' : '未保存';
+    if (!entry) return '未保存';
+    const password = !!entry.has_password, secret = !!entry.has_secret;
+    if (password && secret) return '已保存';
+    return password || secret ? '待补全' : '未保存';
   }
 
   function secondsLeft(expiresAt, now) {
@@ -75,23 +78,23 @@ window.NXVault = (() => {
     const copy = (field, attrs = '') => tool('vault-copy', 'copy',
       '复制' + {email: '邮箱', password: '密码', code: '验证码'}[field],
       `data-value="${field}" ${attrs}`);
+    const pendingMark = (action, label, attrs = '') => actionButton({
+      action, content: '待补全', label, size: 'small', className: 'secondary vault-pending', attrs
+    });
     let password;
     if (editing) {
       password = editor(c);
     } else {
       const edit = !manage ? '' : entry?.has_password
         ? tool('vault-edit', 'edit', '更新本机密码记录')
-        : actionButton({
-            action: 'vault-edit', content: '录入', label: '保存账号密码到 NX',
-            size: 'small', className: 'secondary', attrs: `data-email="${esc(account.email)}"`
-          });
+        : pendingMark('vault-edit', '录入密码，补全登录资料', `data-email="${esc(account.email)}"`);
       const value = entry?.has_password
         ? `<div class="vault-value-slot${revealing ? ' is-revealed' : ''}">
             <button type="button" class="vault-value control--embedded mono" data-action="vault-reveal"
               data-email="${esc(account.email)}" aria-label="${revealing ? '隐藏密码' : '显示密码'}">
               <strong>${esc(revealing ? ui.vaultReveal.value : '••••••••')}</strong>
             </button></div>${edit}${copy('password')}`
-        : `<strong>未保存</strong>${edit}`;
+        : manage ? edit : '<strong>未保存</strong>';
       password = `<div class="vault-line"><span class="vault-label">密码</span>${value}</div>`;
     }
     const live = codeWindow(verifier);
@@ -108,11 +111,11 @@ window.NXVault = (() => {
       : '';
     const authenticator = verifier?.has_secret
       ? remaining + replacement + (pending ? tool('binding-copy', 'copy', '复制验证码', codeAttrs) : copy('code', codeAttrs))
-      : !manage ? '' : actionButton({
-          action: bindingAction,
-          content: bindingActive ? '收起' : '绑定', size: 'small', className: 'secondary',
-          attrs: `data-email="${esc(account.email)}" ${bindingAttrs}`
-        });
+      : !manage ? '' : pendingMark(bindingAction, bindingActive ? '收起验证器绑定' : '绑定验证器，补全 2FA',
+          `data-email="${esc(account.email)}" ${bindingAttrs}`);
+    const codeCell = verifier?.has_secret
+      ? `<strong class="mono vault-code${expiring ? ' danger' : ''}">${esc(codeText(verifier, live?.code || ''))}</strong>`
+      : manage ? '' : '<strong class="mono vault-code">未绑定</strong>';
     const actions = editing ? `<div class="vault-inline-actions">${actionButton({
         action: 'vault-cancel', content: '取消', size: 'large', className: 'secondary',
         attrs: editorState.saving ? 'disabled' : ''
@@ -127,7 +130,7 @@ window.NXVault = (() => {
         <strong class="mono" title="${esc(account.email)}">${esc(account.email)}</strong>${copy('email')}</div>
       ${password}
       <div class="vault-line vault-verifier" ${live ? `data-code-expires-at="${esc(verifier.code_expires_at)}"` : ''}><span class="vault-label">2FA</span>
-        <strong class="mono vault-code${expiring ? ' danger' : ''}">${esc(codeText(verifier, live?.code || ''))}</strong>${authenticator}</div>
+        ${codeCell}${authenticator}</div>
       ${actions}${binding}</div>`;
   }
 
@@ -136,11 +139,12 @@ window.NXVault = (() => {
     const expanded = ui.vaultExpanded.has(account.email);
     const entry = find(data, account.email);
     const body = expanded ? credentialDetails(c, account) : '';
+    const state = stateText(entry);
     return `<div class="detail-vault detail-item control-container${expanded ? ' is-open' : ''}"
         data-disclosure="vault:${esc(account.email)}">
       <button class="detail-line detail-action vault-summary control-header" data-action="toggle-vault"
         data-email="${esc(account.email)}" aria-expanded="${expanded}" aria-controls="vault-details">
-        <span>密码与 2FA</span><span class="right"><strong>${esc(stateText(entry))}</strong>${icon('chevron')}</span>
+        <span>密码与 2FA</span><span class="right"><strong${state === '待补全' ? ' class="vault-pending-text"' : ''}>${esc(state)}</strong>${icon('chevron')}</span>
       </button>${body}</div>`;
   }
 

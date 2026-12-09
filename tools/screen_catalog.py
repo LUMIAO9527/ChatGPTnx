@@ -452,7 +452,7 @@ for stage,label in [('reading','读取 JSON'),('review','识别结果'),('empty'
     if stage in {'saving','done'}:
         steps.append(click('import-credential-save'))
     add(G,'credential-'+stage,'导入已有凭据 · '+label,route='add',flow='credential-'+stage,steps=steps)
-    CASES[-1]['expected']='credential-import'
+    CASES[-1]['expected']='credential-done' if stage=='done' else 'credential-import'
 
 G='18 · 列表展开与分页'
 add(G,'early-anchor-paged','接力预热 · 账号分页',route='settings',scenario='many',steps=[selector('[data-disclosure="early-anchor"] > summary')])
@@ -469,6 +469,7 @@ for key,label,route,steps,params in [
  ('vault-detail','详情 · 密码与 2FA','detail',[],{'expand':'vault'}),
  ('vault-detail-other','详情 · 备用账号 2FA','detail',[],{'expand':'vault','email':'backup@example.com'}),
  ('vault-detail-empty','详情 · 未录入资料','detail',[],{'expand':'vault','email':'studio@example.com'}),
+ ('vault-detail-pending','详情 · 缺少密码时标记待补全','detail',[],{'expand':'vault','email':'backup@example.com'}),
  ('vault-password','详情 · 临时显示密码','detail',[click('vault-reveal')],{'expand':'vault'}),
  ('vault-edit','详情 · 录入密码','detail',[click('vault-edit')],{'expand':'vault','email':'studio@example.com'}),
  ('credential-import','导入 · 登录资料','data-transfer',[{'click':'[data-disclosure="credential-import"] > summary'}],{}),
@@ -498,6 +499,18 @@ for key,label,steps in [
 ]:
     add(G,key,label,route='data-transfer',steps=steps)
     CASES[-1]['expected']='data-transfer'
+
+G='22 · 凭据补全'
+add(G,'credential-done-prompt','凭据导入完成 · 待补全提示',route='credential-done',flow='credential-done',
+    note='完成卡片下只给一句轻提示；底部左“查看账号”、右“批量补全账密与 2FA”。')
+add(G,'credential-done-complete','凭据导入完成 · 资料完整',route='credential-done',flow='credential-done-complete',
+    note='都已补全时只保留“查看账号”。')
+add(G,'credential-fill','批量补全 · 粘贴账号资料',route='credential-fill',flow='fill',
+    note='多行输入复用现有账密/2FA 解析器，只补全缺失项。')
+add(G,'credential-fill-review','批量补全 · 匹配结果',route='credential-fill',flow='fill-review',
+    steps=[click('credential-fill-preview',wait=320)],note='已有密码与 2FA 保留，未匹配的行单独列出。')
+for item in CASES:
+    if item['group']==G:item['expected']=item['route']
 
 NATIVE_SURFACES = [
  {'surface':'托盘菜单与气泡通知','source':'src/nx/desktop.py / src/nx/trayicon.py','verification':'由 Windows 原生绘制，须在本机验收；不以 HTML 模型冒充真实截图。'},

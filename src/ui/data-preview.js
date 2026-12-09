@@ -9,6 +9,11 @@ window.NXDataDemo=(()=>{
     {email:'study@example.com',source:'study.json'}
   ];
   const credentialIssues=[{source:'invalid.json',problem:'这个文件缺少登录凭据'}];
+  const imported=credentials.map(item=>item.email);
+  const fillSample=['work-02@example.com----DemoPass2026----JBSWY3DPEHPK3PXP',
+    'backup@example.com----BackupPass2026----JBSWY3DPEHPK3PXP',
+    'studio@example.com----StudioPass2026----JBSWY3DPEHPK3PXP',
+    'travel@example.com----TravelPass2026'].join('\n');
   const filename=()=>`ChatGPTnx-${new Date().toLocaleDateString('sv-SE')}.nxbackup`;
   function fixture(c){
     if(state.loadedAccounts)return state.loadedAccounts;
@@ -42,6 +47,19 @@ window.NXDataDemo=(()=>{
     if(flow==='uninstall-busy')state.blocked=true;
     if(flow==='uninstall-working')state.uninstallStage='working';
     if(flow==='uninstall-done')state.uninstallStage='done';
+    if(flow==='credential-done'||flow==='credential-done-complete'){
+      const entry=flow==='credential-done-complete'?{has_password:true,has_secret:true,code:'482913',remain:23,last_result:'ok'}:null;
+      for(const address of imported){
+        window.NXDemo.importAccount({email:address,identity_key:'email:'+address,plan:'unknown',
+          ok:false,error_code:'reauth_required',windows:[]},entry);
+        // The panel data of this render was read before the import; keep it in step.
+        if(!c.data.vault.some(item=>String(item.email||'').toLowerCase()===address.toLowerCase()))
+          c.data.vault.push({email:address,has_password:false,has_secret:false,last_result:'',...entry});
+      }
+      state.credential={accounts:null,issues:[],working:'',error:'',added:imported.length,emails:imported};
+    }
+    if(flow.startsWith('fill-')||flow==='fill')
+      state.fill={stage:'input',text:fillSample,rows:[],errors:[],totals:null,replace:false,working:'',error:'',result:null};
   }
   const handles=method=>['backup_info','backup_choose','backup_unlock','backup_clear','backup_export','backup_import','uninstall_app',
     'credential_import_choose','credential_import_save','credential_import_clear'].includes(method);
@@ -61,7 +79,7 @@ window.NXDataDemo=(()=>{
       if(flow==='credential-saving')return new Promise(()=>{});
       for(const {email} of credentials)window.NXDemo.importAccount({email,identity_key:'email:'+email,
         plan:'unknown',ok:false,error_code:'reauth_required',windows:[]});
-      return {ok:true,added:credentials.length,issues:[]};
+      return {ok:true,added:credentials.length,emails:imported,issues:[]};
     }
     await new Promise(resolve=>setTimeout(resolve,1000));
     if(method==='backup_export')return {ok:true,filename:filename(),count:args[0].accounts.length+args[0].archived.length};

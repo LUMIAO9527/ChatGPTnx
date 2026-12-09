@@ -154,6 +154,43 @@ window.NXDemo = (() => {
         }
         return {ok:true,added,skipped:lines.length-added,lines:[]};
       }
+      case 'vault_fill_preview':
+      case 'vault_fill_apply':{
+        const payload=email&&typeof email==='object'?email:{};
+        const lines=String(payload.text||'').split(/\r?\n/).map(line=>line.trim()).filter(Boolean);
+        const rows=[],errors=[],writes=[],seen=new Set();
+        for(const [index,line] of lines.entries()){
+          const parts=line.split(/\s*-{4,}\s*|\s*\|\s*|\t+/).map(part=>part.trim());
+          const address=parts[0]||'';
+          if(parts.length<2||!address.includes('@')){errors.push({line:index+1,problem:'未识别账号资料的分隔符'});continue;}
+          if(seen.has(address.toLowerCase())){errors.push({line:index+1,email:address,problem:'同一邮箱重复，保留第一行'});continue;}
+          seen.add(address.toLowerCase());
+          const account=state.accounts.find(item=>item.email.toLowerCase()===address.toLowerCase());
+          if(!account){rows.push({line:index+1,email:address,account:false,fills:[],kept:[],problem:'没有这个账号',has_password:false,has_secret:false});continue;}
+          const entry=state.vault.find(item=>item.email.toLowerCase()===address.toLowerCase());
+          const has_password=!!entry?.has_password,has_secret=!!entry?.has_secret;
+          const material=parts[2]||'',is_secret=!!material&&(/^[A-Z2-7\s-]{16,}=*$/i.test(material)||material.startsWith('otpauth://'));
+          const fills=[],kept=[];
+          if(parts[1])(has_password&&!payload.replace?kept:fills).push('password');
+          if(is_secret)(has_secret&&!payload.replace?kept:fills).push('secret');
+          rows.push({line:index+1,email:account.email,account:true,fills,kept,
+            problem:material&&!is_secret&&!has_secret?'第 3 项不是 2FA 密钥':'',has_password,has_secret});
+          if(fills.length)writes.push({email:account.email,password:fills.includes('password')?parts[1]:'',
+            secret:fills.includes('secret')?material:''});
+        }
+        const totals={matched:rows.filter(row=>row.account).length,unmatched:rows.filter(row=>!row.account).length,
+          filling:rows.filter(row=>row.fills.length).length,complete:rows.filter(row=>row.account&&!row.fills.length).length,
+          password:rows.filter(row=>row.fills.includes('password')).length,secret:rows.filter(row=>row.fills.includes('secret')).length};
+        if(method==='vault_fill_preview')return clone({ok:true,rows,errors,replace:!!payload.replace,written:0,...totals});
+        if(!writes.length)return {ok:false,error:'没有可以补全的资料'};
+        for(const write of writes){
+          let entry=state.vault.find(item=>item.email.toLowerCase()===write.email.toLowerCase());
+          if(!entry){entry={email:write.email,has_password:false,has_secret:false,last_result:''};state.vault.push(entry);}
+          if(write.password){recordedPasswords.set(write.email.toLowerCase(),write.password);entry.has_password=true;}
+          if(write.secret){entry.has_secret=true;Object.assign(entry,demoCode(sec(),0));}
+        }
+        return clone({ok:true,rows,errors,replace:!!payload.replace,written:writes.length,...totals});
+      }
       case 'vault_save':{
         const p=email||{};if(!p.email?.includes('@'))return {ok:false,error:'邮箱格式不正确'};
         let entry=state.vault.find(v=>v.email.toLowerCase()===p.email.toLowerCase());
@@ -592,5 +629,11 @@ window.NXDemo = (() => {
   if(['light','dark'].includes(params.get('appearance')))state.settings.appearance=params.get('appearance');
   if(['glass','solid'].includes(params.get('material')))state.settings.window_material=params.get('material');
   window.NX_SETUP=state.location||null;
-  return {call,scenario,simulate,importAccount:account=>{if(!state.accounts.some(a=>a.email===account.email))state.accounts.push(clone(account));},appearance:value=>{if(['light','dark'].includes(value))state.settings.appearance=value;},state:()=>clone(state)};
+  return {call,scenario,simulate,importAccount:(account,entry=null)=>{
+    if(!state.accounts.some(a=>a.email===account.email))state.accounts.push(clone(account));
+    // A JSON credential never carries the login password or a 2FA seed.
+    let row=state.vault.find(v=>String(v.email||'').toLowerCase()===String(account.email||'').toLowerCase());
+    if(!row){row={email:account.email,has_password:false,has_secret:false,last_result:''};state.vault.push(row);}
+    if(entry)Object.assign(row,entry);
+  },appearance:value=>{if(['light','dark'].includes(value))state.settings.appearance=value;},state:()=>clone(state)};
 })();

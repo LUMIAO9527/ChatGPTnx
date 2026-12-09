@@ -406,6 +406,8 @@ class Bridge:
     def vault_import(self, payload): return self._service.vault_import(payload)
     def vault_forget(self, payload): return self._service.vault_forget(payload)
     def vault_save(self, payload): return self._service.vault_save(payload)
+    def vault_fill_preview(self, payload): return self._service.vault_fill_preview(payload)
+    def vault_fill_apply(self, payload): return self._service.vault_fill_apply(payload)
     def vault_open_exchange(self, payload): return self._service.vault_open_exchange(payload)
     def authenticator_preview(self, payload): return self._service.authenticator_preview(payload)
     def authenticator_commit(self, payload): return self._service.authenticator_commit(payload)

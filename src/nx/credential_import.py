@@ -186,4 +186,5 @@ class CredentialImport:
             self.clear()
         if accounts:
             service.notify()
-        return {'ok': True, 'added': len(accounts), 'issues': skipped}
+        return {'ok': True, 'added': len(accounts), 'emails': [item.email for item in accounts],
+                'issues': skipped}

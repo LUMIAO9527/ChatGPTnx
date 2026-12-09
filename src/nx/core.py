@@ -514,6 +514,31 @@ class Service:
         self.notify()
         return {'ok': True, 'added': len(records), 'skipped': len(errors), 'lines': errors}
 
+    def vault_fill_preview(self, payload):
+        from .vault_fill import FillError, fill
+        payload = payload if isinstance(payload, dict) else {}
+        if self.vault is None:
+            return {'ok': False, 'error': self.vault_error or '账号库不可用'}
+        try:
+            return fill(payload.get('text') or '', accounts=self.accounts.all(), vault=self.vault,
+                        replace=payload.get('replace') is True)
+        except FillError as error:
+            return {'ok': False, 'error': str(error)}
+
+    def vault_fill_apply(self, payload):
+        from .vault_fill import FillError, fill
+        payload = payload if isinstance(payload, dict) else {}
+        if self.vault is None:
+            return {'ok': False, 'error': self.vault_error or '账号库不可用'}
+        try:
+            result = fill(payload.get('text') or '', accounts=self.accounts.all(), vault=self.vault,
+                          replace=payload.get('replace') is True, commit=True)
+        except FillError as error:
+            return {'ok': False, 'error': str(error)}
+        if result['written']:
+            self.notify()
+        return result
+
     def vault_save(self, payload):
         from .account_vault import material_fields, VaultError
         from .totp import TotpError
