@@ -390,7 +390,7 @@ class Accounts:
             return item
         return None
 
-    def write(self, emails: list[str]):
+    def order_bytes(self, emails: list[str]) -> bytes:
         for email in emails:
             safe_email(email)
         try:
@@ -398,7 +398,10 @@ class Accounts:
                         if line.strip().startswith('#')]
         except FileNotFoundError:
             comments = ['# 行序 = 面板顺序 = 全局热键序号；不要放入凭据。']
-        atomic_bytes(self.paths.order, ('\n'.join(comments + emails) + '\n').encode('utf-8'), private=True)
+        return ('\n'.join(comments + emails) + '\n').encode('utf-8')
+
+    def write(self, emails: list[str]):
+        atomic_bytes(self.paths.order, self.order_bytes(emails), private=True)
         with self._order_lock:
             self._order_signature = None
             self._order_values = []

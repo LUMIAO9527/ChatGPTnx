@@ -70,6 +70,8 @@ async def main(browser,output):
             await page.close()
             page=await load(second_bridge)
             await page.locator('[data-action="transfer-import"]').click()
+            checks.append({'name':'credential-entry-is-available-from-the-initial-import-page',
+                           'ok':await page.locator('.sheet-foot [data-action="import-credential-open"]').is_visible()})
             await page.locator('[data-action="import-file"]').click()
             await page.locator('#backup-unlock').fill('incorrect-password')
             before=calls.count('backup_unlock')
@@ -136,6 +138,49 @@ async def main(browser,output):
             archived_rows=unseal(backup.read_bytes(),'synthetic-password-2026')['accounts']
             checks.append({'name':'archive-only-export-writes-the-selected-account',
                            'ok':[(entry['email'],entry['archived']) for entry in archived_rows]==[(archived,True)]})
+            await page.close()
+            new_email, other_email = 'imported@example.com', 'batch@example.com'
+            single, batch, broken = (task / f'{name}.json' for name in ('single', 'batch', 'broken'))
+            single.write_bytes(auth(new_email))
+            batch.write_bytes(b'[' + b','.join(map(auth, (other_email, new_email, email))) + b']')
+            broken.write_bytes(b'{bad json')
+            files = {'ok': True, 'paths': list(map(str, [single, batch, broken]))}
+            first_bridge._host.choose_credential_files.side_effect = [
+                {'ok': True, 'cancelled': True}, files, files,
+            ]
+            desktop_auth_before = first.paths.auth.read_bytes()
+            page = await load(first_bridge)
+            await page.locator('#home [data-action="add"]').click()
+            entry = page.locator('.sheet-foot [data-action="import-credential-open"]')
+            checks.append({'name':'credential-entry-replaces-footer-back',
+                           'ok':await entry.inner_text()=='导入已有凭据' and await page.locator('.sheet-foot [data-action="back"]').count()==0})
+            await entry.click()
+            await entry.wait_for()
+            checks.append({'name':'credential-picker-cancel-returns-to-add',
+                           'ok':await entry.is_visible()})
+            await entry.click()
+            review = page.get_by_role('heading',name='识别成功 2 个账号')
+            await review.wait_for()
+            summary = await page.locator('#sheet').inner_text()
+            checks.append({'name':'credential-review-shows-accounts-and-isolates-invalid-input',
+                           'ok':all(name in summary for name in (new_email, other_email, 'broken.json', '跳过 3 项'))
+                           and 'synthetic-refresh' not in summary})
+            await page.locator('.sheet-head [data-action="back"]').click()
+            await entry.wait_for()
+            for _ in range(30):
+                if not first_bridge._credential_import.pending:break
+                await asyncio.sleep(.02)
+            checks.append({'name':'credential-review-back-releases-native-buffer',
+                           'ok':not first_bridge._credential_import.pending and first.accounts.all()==[email]})
+            await entry.click()
+            await review.wait_for()
+            await page.get_by_role('button',name='全部导入').click()
+            await page.get_by_role('heading',name='凭据导入完成').wait_for()
+            await page.get_by_role('button',name='查看账号').click()
+            await page.locator(f'.quota-overview-row[data-email="{new_email}"]').wait_for()
+            checks.append({'name':'credential-import-refreshes-visible-accounts',
+                           'ok':first.accounts.all()==[email,new_email,other_email]
+                           and first.paths.auth.read_bytes()==desktop_auth_before})
             await engine.close()
         for service in services:
             service.stop.set()

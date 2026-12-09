@@ -140,7 +140,7 @@ def secure_path(path: Path) -> None:
         kernel.LocalFree(descriptor)
 
 
-def _decode(raw: bytes) -> bytes:
+def decode_credential_bytes(raw: bytes) -> bytes:
     try:
         obj = json.loads(raw.decode('utf-8-sig'))
     except (ValueError, UnicodeError):
@@ -159,14 +159,14 @@ def _decode(raw: bytes) -> bytes:
 
 
 def read_credential_bytes(path: Path) -> bytes:
-    return _decode(assert_safe_path(path).read_bytes())
+    return decode_credential_bytes(assert_safe_path(path).read_bytes())
 
 
 def encode_credential_bytes(plaintext: bytes) -> bytes:
     encrypted = _dpapi(plaintext)
     envelope = json.dumps({FORMAT_KEY: 1, 'protection': 'dpapi-current-user',
                            'data': base64.b64encode(encrypted).decode('ascii')}, separators=(',', ':')).encode('ascii')
-    if _decode(envelope) != plaintext:
+    if decode_credential_bytes(envelope) != plaintext:
         raise CredentialProtectionError('Credential encryption verification failed')
     return envelope
 
@@ -261,6 +261,6 @@ def protect_store(paths) -> dict:
             info = path.stat()
             raw = path.read_bytes()
             if FORMAT_KEY not in json.loads(raw.decode('utf-8-sig')):
-                write_credential_bytes(path, _decode(raw), preserve_times=(info.st_atime_ns, info.st_mtime_ns))
+                write_credential_bytes(path, decode_credential_bytes(raw), preserve_times=(info.st_atime_ns, info.st_mtime_ns))
                 migrated += 1
         return {'migrated': migrated, 'protected': len(candidates)}

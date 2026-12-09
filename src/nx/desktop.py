@@ -355,6 +355,8 @@ class Hotkeys:
 class Bridge:
     def __init__(self, service, host):
         self._service, self._host = service, host
+        from .credential_import import CredentialImport
+        self._credential_import = CredentialImport(service)
     def get_data(self): return self._service.get_data()
     def get_diagnostics(self): return self._service.get_diagnostics()
     def retry_query(self, email): return self._service.retry_query(email)
@@ -503,6 +505,28 @@ class Bridge:
     def backup_unlock(self,password): return self._backup_call('unlock',password)
     def backup_clear(self): return self._backup_call('clear')
     def backup_import(self,options): return self._backup_call('import_selected',options)
+    def _credential_import_call(self, method, *args):
+        from .credential_import import ImportProblem
+        try:
+            with self._service.backup_lock:
+                return getattr(self._credential_import, method)(*args)
+        except ImportProblem as error:
+            return {'ok': False, 'error': str(error)}
+        except Exception:
+            return {'ok': False, 'error': '凭据导入未完成，请重试'}
+
+    def credential_import_choose(self):
+        chosen = self._host.choose_credential_files()
+        if not chosen.get('ok') or chosen.get('cancelled'):
+            return chosen
+        return self._credential_import_call('review', chosen['paths'])
+
+    def credential_import_save(self):
+        return self._credential_import_call('save')
+
+    def credential_import_clear(self):
+        return self._credential_import_call('clear')
+
     def backup_export(self,options,password):
         chosen=self._host.choose_backup_file(True)
         if not chosen.get('ok') or chosen.get('cancelled'):return chosen
@@ -694,16 +718,22 @@ class Desktop:
         return {'ok': True, 'path': str(path) if path else None}
 
     def choose_authenticator_images(self):
+        return self._choose_files('二维码图片 (*.png;*.jpg;*.jpeg;*.webp;*.bmp)', '无法打开二维码图片选择')
+
+    def choose_credential_files(self):
+        return self._choose_files('登录凭据 (*.json)', '无法打开凭据文件选择')
+
+    def _choose_files(self, file_type, error):
         self.native_dialog = True
         try:
             import webview
             result = self.window.create_file_dialog(webview.OPEN_DIALOG, allow_multiple=True,
-                file_types=('二维码图片 (*.png;*.jpg;*.jpeg;*.webp;*.bmp)',))
+                file_types=(file_type,))
             if not result:
                 return {'ok': True, 'cancelled': True}
             return {'ok': True, 'paths': [result] if isinstance(result, str) else list(result)}
         except Exception:
-            return {'ok': False, 'error': '无法打开二维码图片选择'}
+            return {'ok': False, 'error': error}
         finally:
             self.native_dialog = False
 

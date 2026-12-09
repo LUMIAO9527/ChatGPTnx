@@ -1,8 +1,9 @@
 /* Shared data-management views and native bridge coordination. */
 'use strict';
 window.NXDataTransfer = (() => {
-  const pages=new Set(['data-transfer','data-export','data-import','uninstall']);
+  const pages=new Set(['data-transfer','data-export','data-import','credential-import','uninstall']);
   let state=null,context=null,ticket=0;
+  let credentialClear=Promise.resolve();
   const authenticatorKey='authenticator-import';
   let authenticator=null;
   const filename=()=>`ChatGPTnx-${new Date().toLocaleDateString('sv-SE')}.nxbackup`;
@@ -12,7 +13,7 @@ window.NXDataTransfer = (() => {
     state={selected:new Set(c.data.accounts.map(a=>a.email)),usage:true,preferences:true,archivedAccounts:null,exportScope:'all',
       password:'',confirm:'',exportStage:'edit',importStage:'choose',file:'',unlock:'',error:'',
       merge:'merge',importSelected:new Set(),keep:true,uninstallStage:'confirm',blocked:false,
-      imported:false,openAccounts:false,loadedAccounts:null,attachments:{usage:true,preferences:true},exportFilename:'',exportCount:0,result:null,pending:false};
+      imported:false,openAccounts:false,loadedAccounts:null,attachments:{usage:true,preferences:true},exportFilename:'',exportCount:0,result:null,pending:false,credential:null};
   }
   function init(params,c){reset(c);window.NXDataDemo?.init(params,c,state);}
   function button(c,text,action,options={}){
@@ -178,6 +179,7 @@ window.NXDataTransfer = (() => {
     let body='',foot='';
     if(state.importStage==='choose'){
       body=`<p class="transfer-intro">从 NX 备份中恢复账号与记录。</p><button class="transfer-file-row" data-action="import-file">${c.icon('folder')}<span class="transfer-copy"><strong>选择备份文件</strong><small>.nxbackup · 加密备份</small></span>${c.icon('chevron')}</button><p class="transfer-help">选择文件后，输入导出时设置的密码。</p>${error()}`;
+      foot=button(c,'导入已有凭据','import-credential-open',{secondary:true});
     }else if(state.importStage==='unlock'){
       body=`<p class="transfer-intro">输入密码以查看备份内容。</p><div class="transfer-file-note">${c.icon('archive')}<span>${c.esc(state.file)}</span></div><button class="control secondary control--small" data-action="import-file">重新选择</button><div class="transfer-passwords">${field(c,'backup-unlock','备份密码',state.unlock,'current-password')}</div><p id="transfer-password-help" class="transfer-help">使用导出这份备份时设置的密码。</p>${error()}`;
       foot=button(c,'查看备份内容','import-unlock',{disabled:!state.unlock});
@@ -200,6 +202,70 @@ window.NXDataTransfer = (() => {
     }
     return {title:'导入备份',body,foot,cls:'transfer-body',footClass:'transfer-footer'};
   }
+  function credentialView(c){
+    const {accounts,issues,working,error,added}=state.credential;
+    const chooser=button(c,accounts?'重选 JSON 文件':'选择 JSON 文件','import-credential-choose',
+      {secondary:!!accounts,disabled:!!working});
+    let body,foot;
+    if(added!==null){
+      body=outcome(c,'凭据导入完成',`新增 ${added} 个账号。`);
+      foot=button(c,'查看账号','import-finish');
+    }else if(working==='read'){
+      body=outcome(c,'选择登录凭据','可同时选择多个 JSON 文件。','',true);
+    }else if(accounts){
+      const rows=window.NXComponents.pagedList(c,'credential-accounts',accounts,row=>
+        `<div class="transfer-account collection-row"><span class="transfer-copy"><strong title="${c.esc(row.email)}">${c.esc(row.email)}</strong><small title="${c.esc(row.source)}">${c.esc(row.source)}</small></span></div>`,
+        {label:'识别成功的账号'});
+      body=`<h3 class="transfer-intro">识别成功 ${accounts.length} 个账号</h3>${accounts.length?rows:''}`;
+      foot=chooser+button(c,working==='save'?'正在导入…':'全部导入','import-credential-save',
+        {disabled:!!working||!accounts.length});
+    }else{
+      body='<p class="transfer-intro">可同时选择多个 JSON 文件。</p>';
+      foot=chooser;
+    }
+    if(issues.length){
+      const rows=window.NXComponents.pagedList(c,'credential-issues',issues,row=>{
+        const title=row.email?`${row.email} · ${row.source}`:row.source;
+        return `<div class="transfer-account collection-row"><span class="transfer-copy"><strong title="${c.esc(title)}">${c.esc(title)}</strong><small title="${c.esc(row.problem)}">${c.esc(row.problem)}</small></span></div>`;
+      },{label:'跳过的凭据'});
+      body+=`<h3 class="transfer-help">跳过 ${issues.length} 项</h3>${rows}`;
+    }
+    if(error)body+=`<p class="transfer-error" role="alert">${c.esc(error)}</p>`;
+    return {title:'导入已有凭据',body,foot,cls:'transfer-body',footClass:'transfer-footer'};
+  }
+  async function chooseCredentials(c){
+    const flow=state.credential;
+    flow.working='read';flow.error='';c.render();
+    let cancelled=false;
+    try{
+      await credentialClear;
+      const result=await c.api('credential_import_choose');
+      if(flow!==state.credential)return;
+      if(!result?.ok)throw new Error(result?.error||'无法读取登录凭据');
+      if(result.cancelled){cancelled=!flow.accounts;return;}
+      flow.accounts=result.accounts;flow.issues=result.issues;
+      c.ui.collectionPages['credential-accounts']=c.ui.collectionPages['credential-issues']=1;
+    }catch(error){if(flow===state.credential)flow.error=error.message;}
+    finally{
+      if(flow===state.credential){
+        flow.working='';
+        if(cancelled)c.back();
+        else c.render();
+      }
+    }
+  }
+  async function saveCredentials(c){
+    const flow=state.credential;
+    flow.working='save';flow.error='';c.render();
+    try{
+      const result=await c.api('credential_import_save');
+      if(!result?.ok)throw new Error(result?.error||'凭据导入未完成');
+      flow.added=result.added;flow.issues=flow.issues.concat(result.issues);
+      c.ui.collectionPages['credential-issues']=1;
+      await c.refresh();
+    }catch(error){flow.error=error.message;}
+    finally{flow.working='';c.render();}
+  }
   function uninstallView(c){
     let body='',foot='';
     if(state.uninstallStage==='working'){
@@ -220,13 +286,14 @@ window.NXDataTransfer = (() => {
     context=c;if(!state)reset(c);
     if(page==='data-export')return exportView(c);
     if(page==='data-import')return importView(c);
+    if(page==='credential-import')return credentialView(c);
     if(page==='uninstall')return uninstallView(c);
     return {title:'导入与导出',cls:'transfer-body',body:`<div class="transfer-overview">
       ${c.settingsGroup('备份',c.link('','导出备份','transfer-export')+c.link('','导入备份','transfer-import'))}
       ${c.settingsGroup('账号资料',window.NXVault.imports(c)+authenticatorView(c))}
     </div>`};
   }
-  function busy(page){return pages.has(page)&&!!(state?.pending||page==='data-export'&&state?.exportStage==='working'||page==='data-import'&&state?.importStage==='working'||page==='uninstall'&&state?.uninstallStage==='working');}
+  function busy(page){return pages.has(page)&&!!(state?.pending||page==='credential-import'&&state?.credential?.working||page==='data-export'&&state?.exportStage==='working'||page==='data-import'&&state?.importStage==='working'||page==='uninstall'&&state?.uninstallStage==='working');}
   function clearPasswords(){
     if(!state)return;
     state.password=state.confirm=state.unlock='';
@@ -239,6 +306,7 @@ window.NXDataTransfer = (() => {
     if(!pages.has(page)||page===next||!state)return;
     clearPasswords();
     if(page==='data-transfer')resetAuthenticator(c);
+    if(page==='credential-import')credentialClear=c.api('credential_import_clear').catch(()=>{});
     if(page==='data-import'){
       ticket++;state.loadedAccounts=null;state.file='';state.importSelected.clear();state.importStage='choose';
       c.api('backup_clear').catch(()=>{});
@@ -304,6 +372,13 @@ window.NXDataTransfer = (() => {
       (c.ui.page!=='data-transfer'||!c.ui.disclosures.has(authenticatorKey)||authenticator.working))return true;
     const key=b.dataset.email;
     switch(action){
+      case 'import-credential-open':
+        state.credential={accounts:null,issues:[],working:'',error:'',added:null};
+        c.show('credential-import');chooseCredentials(c);break;
+      case 'import-credential-choose':chooseCredentials(c);break;
+      case 'import-credential-save':
+        if(state.credential?.accounts?.length&&state.credential.added===null)saveCredentials(c);
+        break;
       case 'transfer-open':reset(c);c.show('data-transfer');break;
       case 'transfer-export':
         state.exportStage='edit';state.error='';c.show('data-export');loadExportArchives(c);break;

@@ -217,7 +217,7 @@
     if (config.demo) return window.NXDemo.call(method,...args);
     const bridge=window.pywebview?.api;
     if (typeof bridge?.[method]!=='function') throw new Error('本地接口尚未就绪或版本不匹配');
-    const opensDialog=['backup_choose','backup_export','authenticator_choose','mfa_choose'].includes(method)
+    const opensDialog=['backup_choose','backup_export','authenticator_choose','mfa_choose','credential_import_choose'].includes(method)
       ||method==='remote_connection'&&args[0]==='export-wifi-certificate';
     if(opensDialog)nativeDialog=true;
     try{return await bridge[method](...args);}finally{if(opensDialog)nativeDialog=false;}
@@ -565,8 +565,9 @@
             tone:draft.problem?'error':data.operation?'progress':ready||ui.email&&!data.adding?'success':'neutral',
             symbol:draft.problem?'info':ready||ui.email&&!data.adding?'check':'clock'})):''}`;
         foot=data.adding?button('cancel-add','取消并恢复')+button('finish-add','重试验证','primary',!ready)
-          :savingForm?button('back','返回')+button('add-save','保存资料','primary')
-          :button('back','返回')+button('start-add','打开登录窗口 '+icon('arrow'),'primary');
+          :button('import-credential-open','导入已有凭据')+(savingForm
+            ?button('add-save','保存资料','primary')
+            :button('start-add','打开登录窗口 '+icon('arrow'),'primary'));
         break;
       }
       case 'reauth': {
