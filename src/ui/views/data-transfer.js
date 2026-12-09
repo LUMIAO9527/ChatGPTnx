@@ -208,20 +208,20 @@ window.NXDataTransfer = (() => {
       {secondary:!!accounts,disabled:!!working});
     let body,foot;
     if(added!==null){
-      body=outcome(c,'凭据导入完成',`新增 ${added} 个账号。`);
+      body=`<div class="transfer-card credential-status">${outcome(c,'凭据导入完成',`新增 ${added} 个账号。`)}</div>`;
       foot=button(c,'查看账号','import-finish');
     }else if(working==='read'){
-      body=outcome(c,'选择登录凭据','可同时选择多个 JSON 文件。','',true);
+      body=`<div class="transfer-card credential-status">${outcome(c,'选择登录凭据','可同时选择多个 JSON 文件。','',true)}</div>`;
       foot=chooser;
     }else if(accounts){
       const rows=window.NXComponents.pagedList(c,'credential-accounts',accounts,row=>
         `<div class="transfer-account collection-row"><span class="transfer-copy"><strong title="${c.esc(row.email)}">${c.esc(row.email)}</strong><small title="${c.esc(row.source)}">${c.esc(row.source)}</small></span></div>`,
-        {label:'识别成功的账号'});
-      body=`<h3 class="transfer-section-title">识别成功 ${accounts.length} 个账号</h3>${accounts.length?rows:''}`;
+        {label:'识别成功的账号',empty:'没有可导入的凭据'});
+      body=`<section><h3 class="transfer-section-title">识别成功 ${accounts.length} 个账号</h3><div class="transfer-card credential-list">${rows}</div></section>`;
       foot=chooser+button(c,working==='save'?'正在导入…':'全部导入','import-credential-save',
         {disabled:!!working||!accounts.length});
     }else{
-      body='<p class="transfer-intro">可同时选择多个 JSON 文件。</p>';
+      body=error?'':'<div class="transfer-card credential-status"><p class="transfer-intro">可同时选择多个 JSON 文件。</p></div>';
       foot=chooser;
     }
     if(issues.length){
@@ -229,10 +229,10 @@ window.NXDataTransfer = (() => {
         const title=row.email?`${row.email} · ${row.source}`:row.source;
         return `<div class="transfer-account collection-row"><span class="transfer-copy"><strong title="${c.esc(title)}">${c.esc(title)}</strong><small title="${c.esc(row.problem)}">${c.esc(row.problem)}</small></span></div>`;
       },{label:'跳过的凭据'});
-      body+=`<h3 class="transfer-section-title">跳过 ${issues.length} 项</h3>${rows}`;
+      body+=`<section><h3 class="transfer-section-title">跳过 ${issues.length} 项</h3><div class="transfer-card credential-list">${rows}</div></section>`;
     }
-    if(error)body+=`<p class="transfer-error" role="alert">${c.esc(error)}</p>`;
-    return {title:'导入已有凭据',body,foot,cls:'transfer-body',footClass:'transfer-footer'};
+    if(error)body+=`<div class="transfer-card credential-status"><p class="transfer-error" role="alert">${c.esc(error)}</p></div>`;
+    return {title:'导入已有凭据',body,foot,cls:'transfer-body credential-body',footClass:'transfer-footer'};
   }
   async function chooseCredentials(c){
     const flow=state.credential;

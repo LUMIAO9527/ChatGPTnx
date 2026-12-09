@@ -314,9 +314,14 @@ h3 { font-size: var(--font-page-title); font-weight: 620; }
 /* Data management uses the same row, disclosure, field and footer geometry. */
 .sheet-body.transfer-body { padding: 8px 16px 12px; }
 .transfer-intro { margin: 0 0 12px; color: var(--muted); font-size: var(--font-control); line-height: 1.7; }
-.transfer-section-title { margin: 0 0 var(--space-4); font-size: var(--font-title); font-weight: 620; }
-.transfer-section-title:not(:first-child) { margin-top: var(--panel-edge); }
+.transfer-section-title { margin: 0 var(--space-6) var(--space-4); font-size: var(--font-title); font-weight: 620; }
 .transfer-card { background: var(--surface); border-radius: var(--radius-card); margin-top: 8px; padding: 0 12px; }
+.credential-body .transfer-card { margin-top: 0; }
+.credential-body > :nth-child(n+2) { margin-top: var(--panel-edge); }
+.transfer-card.credential-list { padding: 0; }
+.transfer-card.credential-status { padding: var(--space-6); }
+.credential-status > :is(.transfer-outcome, .transfer-intro, .transfer-error) { margin: 0; }
+.credential-status .confirm-mark { background: var(--surface-2); }
 .transfer-option { min-height: 54px; display: flex; gap: 12px; align-items: center; }
 .transfer-option + .transfer-option { border-top: 1px solid var(--line); }
 .transfer-copy { display: block; flex: 1; min-width: 0; text-align: left; }

@@ -224,6 +224,17 @@ async def main(browser,output,screenshots=None):
             checks.append({'name':'credential-review-shows-accounts-and-isolates-invalid-input',
                            'ok':all(name in summary for name in (new_email, other_email, 'broken.json', '跳过 3 项'))
                            and 'synthetic-refresh' not in summary})
+            checks.append({'name':'credential-review-uses-separate-surface-cards-with-inner-dividers',
+                           'ok':await page.locator('.credential-body').evaluate('''body=>{
+                             const cards=[...body.querySelectorAll('.transfer-card')];
+                             return cards.length===2&&cards.every(card=>{
+                               const style=getComputedStyle(card);
+                               const rows=[...card.querySelectorAll('.collection-row')];
+                               return style.backgroundColor!=='rgba(0, 0, 0, 0)'&&parseFloat(style.borderRadius)>0
+                                 &&rows.length>1&&getComputedStyle(rows[0],'::before').content==='none'
+                                 &&rows.slice(1).every(row=>getComputedStyle(row,'::before').borderTopWidth==='1px');
+                             });
+                           }''')})
             await page.locator('.sheet-head [data-action="back"]').click()
             await entry.wait_for()
             for _ in range(30):
@@ -234,7 +245,7 @@ async def main(browser,output,screenshots=None):
             await entry.click()
             await review.wait_for()
             await page.get_by_role('button',name='全部导入').click()
-            await page.get_by_role('heading',name='凭据导入完成').wait_for()
+            await page.locator('.transfer-card').get_by_role('heading',name='凭据导入完成').wait_for()
             await page.get_by_role('button',name='查看账号').click()
             await page.locator(f'.quota-overview-row[data-email="{new_email}"]').wait_for()
             checks.append({'name':'credential-import-refreshes-visible-accounts',
