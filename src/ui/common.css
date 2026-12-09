@@ -6,7 +6,8 @@ body.live { background: var(--bg); }
 body.demo { min-height: 100vh; padding: 24px; display: grid; place-items: center; isolation: isolate; }
 body.demo::before { content: ''; position: fixed; inset: 0; z-index: -1; background: var(--surface-2); pointer-events: none; }
 :root[data-panel-capture] body.demo { clip-path: inset(var(--panel-capture-inset) round var(--radius-window)); }
-button, input, textarea, select { font: inherit; }
+/* Fields and controls inherit the single design family, never a UA default. */
+button, input, textarea, select { font: inherit; font-family: var(--font-sans); }
 button { color: inherit; cursor: pointer; -webkit-tap-highlight-color: transparent; }
 /* Noninteractive surfaces. Interactive geometry is defined by the shared control system. */
 #app, .sheet { border-radius: var(--radius-window); }
@@ -569,9 +570,19 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .control.secondary.vault-pending { --control-surface:var(--surface-2); --control-edge:transparent; --control-ink:var(--muted); --control-font-size:var(--font-small); }
 .vault-pending-text { color:var(--muted); font-weight:550; }
 .credential-prompt { margin:0 var(--space-6); color:var(--muted); font-size:var(--font-control); line-height:1.7; }
-.credential-fill-tools { display:flex; align-items:center; justify-content:space-between; gap:var(--space-4); }
-.credential-fill-tools .credential-hint { margin:0; min-width:0; }
-.credential-fill-form > textarea { min-height:132px; max-height:220px; }
+/* 导入账密 2FA: the rounded card is the input surface, sized by the panel itself. */
+.sheet-body.credential-fill-body { display:flex; flex-direction:column; overflow:hidden; }
+.credential-fill-body > .transfer-card { margin-top:0; }
+.credential-fill-body > .transfer-card.credential-fill-draft { flex:1 1 auto; min-height:0; display:flex; flex-direction:column; padding:0; }
+.credential-fill-draft > .field {
+  flex:1 1 auto; min-height:0; height:auto; width:100%; padding:var(--space-6); resize:none;
+  background:transparent; border:0; border-radius:var(--radius-card);
+  font-family:var(--font-sans); font-size:var(--font-body); line-height:var(--line-relaxed); color:var(--ink);
+}
+.credential-fill-draft > .field:focus-visible { outline:none; }
+.credential-fill-draft:has(> .field:focus-visible) { box-shadow:0 0 0 2px var(--ink); }
+.credential-fill-draft > .field::placeholder { color:var(--muted); opacity:1; }
+.credential-fill-draft > .transfer-error { margin:0 var(--space-6) var(--space-6); }
 .detail-compact .account-editor .detail-line { padding-inline:12px; }
 .detail-compact .account-editor .disclosure-body { position:relative; padding:0 12px; }
 .detail-compact .account-editor .inline-field { height:var(--detail-row-size); }

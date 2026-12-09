@@ -332,9 +332,9 @@ window.NXDataTransfer = (() => {
     const flow=state.credential||{added:0,emails:[]};
     const pending=pendingFillAccounts(c,flow.emails);
     const body=`<div class="transfer-card credential-status">${outcome(c,'凭据导入完成',`新增 ${flow.added||0} 个账号。`)}</div>`+
-      (pending.length?`<p class="credential-prompt">有 ${pending.length} 个账号尚未补全账密与 2FA，重登时需要用到。</p>`:'');
+      (pending.length?`<p class="credential-prompt">有 ${pending.length} 个账号待补全账密与 2FA。</p>`:'');
     const foot=button(c,'查看账号','import-finish',{secondary:!!pending.length})+
-      (pending.length?button(c,'批量补全账密与 2FA →','credential-fill-open'):'');
+      (pending.length?button(c,'导入账密 2FA','credential-fill-open'):'');
     return {title:'凭据导入完成',body,foot,cls:'transfer-body credential-body',footClass:'transfer-footer'};
   }
   function fillDraft(){
@@ -356,6 +356,7 @@ window.NXDataTransfer = (() => {
   function credentialFillView(c){
     const fill=fillDraft();
     const working=!!fill.working;
+    const input=fill.stage!=='review'&&fill.stage!=='done';
     let body,foot;
     if(fill.stage==='done'){
       const result=fill.result||{};
@@ -366,7 +367,7 @@ window.NXDataTransfer = (() => {
       const totals=fill.totals||{matched:0,unmatched:0,filling:0,complete:0};
       const accountRows=fill.rows.filter(row=>row.account),skipped=fill.rows.filter(row=>!row.account);
       const replaceRow=`<div class="transfer-option"><span class="transfer-copy"><strong>覆盖已有密码与 2FA</strong>
-        <small>默认只补全缺失项，已有资料保持不动</small></span>${c.selectionButton({
+        <small>默认保留已有资料</small></span>${c.selectionButton({
           label:'覆盖已有密码与 2FA',checked:!!fill.replace,action:'credential-fill-replace',email:'replace'})}</div>`;
       body=formCard(c,`匹配成功 ${totals.matched} 个账号 · 未匹配 ${totals.unmatched} 行`,
         fillRows(c,accountRows,'credential-fill-rows','匹配结果','没有匹配到已有账号'),'credential-list')+
@@ -374,21 +375,23 @@ window.NXDataTransfer = (() => {
           fillRows(c,fill.errors,'credential-fill-invalid','无法识别的行',''),'credential-list'):'')+
         (skipped.length?formCard(c,`${skipped.length} 行未匹配`,
           fillRows(c,skipped,'credential-fill-skipped','未匹配的行',''),'credential-list'):'')+
-        `<div class="transfer-card">${replaceRow}</div>`;
+        `<div class="transfer-card">${replaceRow}</div>`+
+        (fill.error?`<div class="transfer-card credential-status"><p class="transfer-error" role="alert">${c.esc(fill.error)}</p></div>`:'');
       foot=button(c,'返回修改','credential-fill-back',{secondary:true})+
         button(c,working?'正在补全…':`确认补全 ${totals.filling} 个账号`,'credential-fill-save',
           {disabled:working||!totals.filling});
     }else{
-      body=formCard(c,'粘贴账号资料',`<div class="vault-import credential-fill-form${working?' is-busy':''}">
-        <textarea class="field" id="fill-text" rows="6" spellcheck="false" aria-label="账号资料"
-          aria-describedby="fill-hint" placeholder="邮箱----密码----2FA 密钥">${c.esc(fill.text)}</textarea>
-        <div class="credential-fill-tools"><p id="fill-hint" class="credential-hint">每行一个账号，只补全缺失项。</p>
-          <button class="control control--small secondary" data-action="credential-fill-clipboard">读取剪贴板</button></div>
-      </div>${fill.error?`<p class="transfer-error" role="alert">${c.esc(fill.error)}</p>`:''}`);
-      foot=button(c,working?'正在匹配…':'匹配账号','credential-fill-preview',{disabled:working||!fill.text.trim()});
+      // The rounded card is the input surface itself: one field, no nested panels.
+      body=`<div class="transfer-card credential-fill-draft">
+        <textarea class="field" id="fill-text" spellcheck="false" aria-label="账号资料"
+          aria-describedby="fill-error" placeholder="邮箱----密码----2FA，每行一个账号">${c.esc(fill.text)}</textarea>
+        <p id="fill-error" class="transfer-error" role="alert"${fill.error?'':' hidden'}>${c.esc(fill.error||'')}</p>
+      </div>`;
+      foot=button(c,'读取剪贴板','credential-fill-clipboard',{secondary:true,disabled:working})+
+        button(c,working?'正在匹配…':'匹配账号','credential-fill-preview',{disabled:working||!fill.text.trim()});
     }
-    if(fill.stage!=='input'&&fill.error)body+=`<div class="transfer-card credential-status"><p class="transfer-error" role="alert">${c.esc(fill.error)}</p></div>`;
-    return {title:'批量补全账密与 2FA',body,foot,cls:'transfer-body credential-body',footClass:'transfer-footer'};
+    return {title:'导入账密 2FA',body,foot,
+      cls:`transfer-body credential-body${input?' credential-fill-body':''}`,footClass:'transfer-footer'};
   }
   function uninstallView(c){
     let body='',foot='';

@@ -37,7 +37,9 @@
   --status-surface: #fff; --status-edge: #d9d9d9; --status-shadow: 0 8px 26px #00000029, 0 2px 6px #00000014;
   --hover-shadow: var(--shadow-hover); --primary-hover-shadow: var(--shadow-primary);
   --primary-hover-overlay: .08; --ease: cubic-bezier(.2,0,.2,1);
-  font-family: Inter, 'Segoe UI', 'Microsoft YaHei UI', 'Noto Sans CJK SC', sans-serif;
+  /* One family for every surface, field and control; no component overrides it. */
+  --font-sans: Inter, 'Segoe UI', 'Microsoft YaHei UI', 'Noto Sans CJK SC', sans-serif;
+  font-family: var(--font-sans);
   font-size: var(--font-title); color: var(--ink); font-synthesis: none;
   color-scheme: light;
 }

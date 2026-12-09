@@ -502,12 +502,12 @@ for key,label,steps in [
 
 G='22 · 凭据补全'
 add(G,'credential-done-prompt','凭据导入完成 · 待补全提示',route='credential-done',flow='credential-done',
-    note='完成卡片下只给一句轻提示；底部左“查看账号”、右“批量补全账密与 2FA”。')
+    note='完成卡片下只给一句轻提示；底部左“查看账号”、右“导入账密 2FA”。')
 add(G,'credential-done-complete','凭据导入完成 · 资料完整',route='credential-done',flow='credential-done-complete',
     note='都已补全时只保留“查看账号”。')
-add(G,'credential-fill','批量补全 · 粘贴账号资料',route='credential-fill',flow='fill',
-    note='多行输入复用现有账密/2FA 解析器，只补全缺失项。')
-add(G,'credential-fill-review','批量补全 · 匹配结果',route='credential-fill',flow='fill-review',
+add(G,'credential-fill','导入账密 2FA · 输入',route='credential-fill',flow='fill',
+    note='圆角卡片即输入区，撑满中段；底部左“读取剪贴板”、右“匹配账号”。')
+add(G,'credential-fill-review','导入账密 2FA · 匹配结果',route='credential-fill',flow='fill-review',
     steps=[click('credential-fill-preview',wait=320)],note='已有密码与 2FA 保留，未匹配的行单独列出。')
 for item in CASES:
     if item['group']==G:item['expected']=item['route']

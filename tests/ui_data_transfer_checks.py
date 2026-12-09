@@ -265,11 +265,10 @@ async def main(browser,output,screenshots=None):
             await page.locator('.transfer-card').get_by_role('heading',name='凭据导入完成').wait_for()
             done=await page.locator('#sheet').inner_text()
             checks.append({'name':'credential-done-shows-one-gentle-pending-hint',
-                           'ok':'新增 1 个账号' in done
-                           and '有 1 个账号尚未补全账密与 2FA，重登时需要用到' in done})
+                           'ok':'新增 1 个账号' in done and '有 1 个账号待补全账密与 2FA。' in done})
             checks.append({'name':'credential-done-keeps-the-40px-equal-footer',
                            'ok':await equal_footer(page,'.transfer-footer > .control')
-                           and await page.locator('.sheet-foot .control').nth(1).inner_text()=='批量补全账密与 2FA →'})
+                           and await page.locator('.sheet-foot .control').nth(1).inner_text()=='导入账密 2FA'})
             if screenshots:
                 await page.locator('#app').screenshot(path=screenshots/'credential-done-light.png')
             await page.locator('[data-action="credential-fill-open"]').click()
@@ -277,6 +276,32 @@ async def main(browser,output,screenshots=None):
             await fill_page.wait_for()
             checks.append({'name':'credential-fill-input-starts-with-an-empty-draft',
                            'ok':await fill_page.input_value()=='' and await page.locator('[data-action="credential-fill-preview"]').is_disabled()})
+            checks.append({'name':'credential-fill-input-is-one-card-sized-to-the-panel',
+                           'ok':await page.locator('.credential-fill-draft').evaluate('''card=>{
+                             const shown=node=>!node.hidden&&node.getBoundingClientRect().height>0;
+                             const field=card.querySelector('#fill-text'),body=card.closest('.sheet-body');
+                             const box=card.getBoundingClientRect(),inner=field.getBoundingClientRect();
+                             const bodyBox=body.getBoundingClientRect();
+                             return [...card.children].filter(shown).length===1&&shown(field)
+                               &&inner.height>bodyBox.height*0.8&&Math.abs(inner.height-box.height)<1
+                               &&[...body.children].filter(shown).length===1;
+                           }''')})
+            checks.append({'name':'credential-fill-input-uses-the-shared-type-scale',
+                           'ok':await page.locator('#sheet').evaluate('''sheet=>{
+                             const family=getComputedStyle(document.documentElement).fontFamily;
+                             const body='11px',control='12px';
+                             const size=node=>getComputedStyle(node).fontSize;
+                             const field=sheet.querySelector('#fill-text');
+                             const buttons=[...sheet.querySelectorAll('.sheet-foot > .control')];
+                             return getComputedStyle(field).fontFamily===family
+                               &&buttons.every(button=>getComputedStyle(button).fontFamily===family&&size(button)===control)
+                               &&size(field)===body
+                               &&[...sheet.querySelectorAll('*')].every(node=>getComputedStyle(node).fontFamily===family);
+                           }''')})
+            checks.append({'name':'credential-fill-input-keeps-two-equal-footer-actions',
+                           'ok':await equal_footer(page,'.transfer-footer > .control')
+                           and await page.locator('.sheet-foot .control').nth(0).inner_text()=='读取剪贴板'
+                           and await page.locator('.sheet-foot .control').nth(1).inner_text()=='匹配账号'})
             await fill_page.fill(f'{filler}----{filler_password}----{seed}\n'
                                  f'{other_email}----OverwriteMe----{seed}\n'
                                  'stranger@example.com----Whatever')
@@ -308,7 +333,7 @@ async def main(browser,output,screenshots=None):
             await page.locator('.sheet-foot [data-action="transfer-finish"]').click()
             await page.locator('.transfer-card').get_by_role('heading',name='凭据导入完成').wait_for()
             checks.append({'name':'credential-done-drops-the-hint-once-nothing-is-missing',
-                           'ok':'尚未补全' not in await page.locator('#sheet').inner_text()
+                           'ok':'待补全' not in await page.locator('#sheet').inner_text()
                            and await page.locator('.sheet-foot .control').count()==1})
             await engine.close()
         for service in services:
