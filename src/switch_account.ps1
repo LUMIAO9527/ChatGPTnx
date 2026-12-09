@@ -3,12 +3,16 @@
 param(
     [string]$To,
     [string]$AutomaticFrom,
+    [string]$ExpectedAuth,
+    [string]$ExpectedTarget,
+    [long]$QuotaValidUntil,
     [switch]$Snapshot,
     [switch]$Park,
     [switch]$List,
     [switch]$DryRun,
     [switch]$RestoreProjects,
     [string]$AuthFile = (Join-Path $env:USERPROFILE '.codex\auth.json'),
+    [string]$SystemAuthFile = (Join-Path $env:USERPROFILE '.codex\auth.json'),
     [Parameter(Mandatory=$true)]
     [string]$SnapshotDir,
     [string]$AppAumid = 'OpenAI.Codex_2p2nqsd0c76g0!App'
@@ -101,7 +105,17 @@ function Publish-AtomicFile([string]$Temporary, [string]$Destination, [scriptblo
     }
 }
 
-function Atomic-WriteBytes([byte[]]$Bytes, [string]$ToPath) {
+function Byte-Hash([byte[]]$Bytes) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-', '').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+}
+function Assert-AuthVersion([string]$Path, [string]$Expected) {
+    if ((Byte-Hash ([IO.File]::ReadAllBytes($Path))) -cne $Expected) {
+        throw 'Active credential changed during account switch'
+    }
+}
+function Atomic-WriteBytes([byte[]]$Bytes, [string]$ToPath, [string]$Expected, [scriptblock]$Verify) {
     Assert-SafePath $ToPath
     $dir = Split-Path -Parent $ToPath
     [IO.Directory]::CreateDirectory($dir) | Out-Null
@@ -121,9 +135,12 @@ function Atomic-WriteBytes([byte[]]$Bytes, [string]$ToPath) {
         if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($tmp)) -cne [Convert]::ToBase64String($Bytes)) {
             throw 'Credential file verification failed'
         }
-        Publish-AtomicFile $tmp $ToPath {
+        Publish-AtomicFile $tmp $ToPath -Existing:([bool]$Expected -and $Expected -ne 'missing') -BeforePublish {
             param($destination)
+            if ($Expected -eq 'missing') { throw 'Active credential appeared during account switch' }
             Protect-Path $destination
+            if ($Verify) { & $Verify }
+            if ($Expected) { Assert-AuthVersion $destination $Expected }
         }
     } finally {
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
@@ -142,7 +159,10 @@ function Write-ProtectedCredential([byte[]]$Bytes, [string]$ToPath) {
     Atomic-WriteBytes $encoded $ToPath
 }
 function Read-Identity([string]$Path) {
-    $j = $Utf8.GetString((Read-CredentialBytes $Path)).TrimStart([char]0xFEFF) | ConvertFrom-Json
+    Credential-Identity (Read-CredentialBytes $Path)
+}
+function Credential-Identity([byte[]]$Bytes) {
+    $j = $Utf8.GetString($Bytes).TrimStart([char]0xFEFF) | ConvertFrom-Json
     $raw = $j.tokens.id_token
     if (-not $raw) { throw 'id_token missing; no changes made' }
     $parts = $raw.Split('.')
@@ -461,12 +481,13 @@ function Preserve-LocalWorkspace([string]$Credential, [string]$RecoveryPath) {
     Replace-WorkspaceBytes $bytes $path $original
     return @{Path=$path; Backup=$RecoveryPath}
 }
-function Atomic-Copy([string]$From, [string]$ToPath) {
-    Atomic-WriteBytes (Read-CredentialBytes $From) $ToPath
+function Atomic-Copy([string]$From, [string]$ToPath, [string]$Expected) {
+    Atomic-WriteBytes (Read-CredentialBytes $From) $ToPath $Expected
 }
-function Save-Snapshot {
-    $who = Read-Identity $AuthFile
-    Write-ProtectedCredential (Read-CredentialBytes $AuthFile) (Join-Path $SnapshotDir ($who.Email + '.json'))
+function Save-Snapshot([byte[]]$Bytes) {
+    if (-not $Bytes) { $Bytes = Read-CredentialBytes $AuthFile }
+    $who = Credential-Identity $Bytes
+    Write-ProtectedCredential $Bytes (Join-Path $SnapshotDir ($who.Email + '.json'))
     $who
 }
 function Session-AppProcesses {
@@ -474,6 +495,21 @@ function Session-AppProcesses {
     $session = (Get-Process -Id $PID).SessionId
     @(Get-Process -Name ChatGPT -ErrorAction SilentlyContinue |
         Where-Object { $_.SessionId -eq $session })
+}
+function Orca-CanUseSystemAuth {
+    if ([IO.Path]::GetFullPath($AuthFile) -ine [IO.Path]::GetFullPath($SystemAuthFile)) { return $false }
+    # Orca's selector applies to future launches. A managed selection does not
+    # establish that already launched Codex sessions have left the system home.
+    return @(Get-Process -Name Orca -ErrorAction SilentlyContinue).Count -gt 0
+}
+function Assert-AutomaticOwnership {
+    if (Orca-CanUseSystemAuth) { throw 'Orca can use the system credential' }
+    if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge $QuotaValidUntil) {
+        throw 'Quota confirmation expired during automatic account switch'
+    }
+    if (-not $useDesktop -and @(Session-AppProcesses).Count -gt 0) {
+        throw 'Desktop started during automatic account switch'
+    }
 }
 function Stop-App {
     # Stop only the packaged desktop processes.  Do not explicitly kill codex
@@ -521,7 +557,11 @@ function Resolve-Target([string]$Name) {
 }
 
 if ($RestoreProjects -and ($To -or $Snapshot -or $Park -or $List)) { throw 'RestoreProjects cannot be combined with an account operation' }
-if ($AutomaticFrom -and (-not $To -or $Snapshot -or $Park -or $List)) { throw 'Automatic relay requires an account switch' }
+if ($AutomaticFrom -and (-not $To -or $Snapshot -or $Park -or $List -or
+        $ExpectedAuth -cnotmatch '^[0-9a-f]{64}$' -or $ExpectedTarget -cnotmatch '^[0-9a-f]{64}$' -or
+        $QuotaValidUntil -le 0)) {
+    throw 'Automatic relay requires verified source and target credentials'
+}
 if ($List -or (-not $To -and -not $Snapshot -and -not $Park -and -not $RestoreProjects)) {
     if (Test-Path -LiteralPath $AuthFile) { (Read-Identity $AuthFile).Email }
     Get-ChildItem -LiteralPath $SnapshotDir -Filter '*.json' -ErrorAction SilentlyContinue |
@@ -542,15 +582,35 @@ Assert-SafePath $AuthFile
 Protect-Path $SnapshotDir
 $lockPath = Join-Path $SnapshotDir '.credentials.lock'
 Assert-SafePath $lockPath
+$authLock = [Threading.Mutex]::new($false, ('Global\ChatGPTnx.Auth.' +
+    (Byte-Hash ($Utf8.GetBytes([IO.Path]::GetFullPath($AuthFile).ToUpperInvariant())))))
+$authLocked = $false
+$storeLock = $null
+try {
+try { $authLocked = $authLock.WaitOne(0) }
+catch [Threading.AbandonedMutexException] { $authLocked = $true }
+if (-not $authLocked) { throw 'Active credential is busy' }
 try { $storeLock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
 catch { throw 'Credential store is busy; retry after the current operation finishes' }
-try {
 if ($Snapshot) { $null = Save-Snapshot; Write-Output 'Snapshot saved.'; exit 0 }
 
 # An automatic relay restarts the desktop only when this session has one.
 $useDesktop = -not $AutomaticFrom -or @(Session-AppProcesses).Count -gt 0
-if ($AutomaticFrom -and (Read-Identity $AuthFile).Email -ine $AutomaticFrom) {
-    throw 'Active account changed before automatic relay'
+if ($AutomaticFrom) {
+    if (Orca-CanUseSystemAuth) { exit 3 }
+    Assert-AutomaticOwnership
+    Assert-AuthVersion $AuthFile $ExpectedAuth
+    if ((Read-Identity $AuthFile).Email -ine $AutomaticFrom) { throw 'Active account changed before automatic relay' }
+}
+if ($To) {
+    Assert-SafePath $target
+    $targetRaw = [IO.File]::ReadAllBytes($target)
+    if ($AutomaticFrom -and (Byte-Hash $targetRaw) -cne $ExpectedTarget) {
+        throw 'Target credential changed before automatic relay'
+    }
+    $targetBytes = Decode-CredentialBytes $targetRaw
+    $wanted = Credential-Identity $targetBytes
+    if ($wanted.Email -ine $To) { throw 'Target email does not match snapshot' }
 }
 if ($AutomaticFrom -and $useDesktop) { Assert-WorkspaceTransfer $target }
 
@@ -564,6 +624,7 @@ $authChanged = $false
 $appStopped = $false
 $launchAttempted = $false
 $workspaceTransaction = $null
+$previousHash = $null
 try {
     if ($hadAuth) {
         $null = Read-Identity $AuthFile  # refuse destructive operations if unreadable
@@ -577,8 +638,14 @@ try {
     if (Test-Path -LiteralPath $AuthFile) {
         if ($RestoreProjects) { $null = Read-Identity $AuthFile }
         else {
-            $null = Save-Snapshot
-            Write-ProtectedCredential (Read-CredentialBytes $AuthFile) $backup
+            $previousRaw = [IO.File]::ReadAllBytes($AuthFile)
+            $previousHash = Byte-Hash $previousRaw
+            if ($AutomaticFrom -and $previousHash -cne $ExpectedAuth) {
+                throw 'Active credential changed during account switch'
+            }
+            $previousBytes = Decode-CredentialBytes $previousRaw
+            $null = Save-Snapshot $previousBytes
+            Write-ProtectedCredential $previousBytes $backup
         }
         $hadAuth = $true
     }
@@ -589,10 +656,14 @@ try {
             $authChanged = $true
         }
     } elseif (-not $RestoreProjects) {
-        Atomic-Copy $target $AuthFile
+        if ($AutomaticFrom) {
+            $verify = { Assert-AutomaticOwnership }
+            if (-not $previousHash) { throw 'Active credential disappeared during account switch' }
+        } else { $verify = $null }
+        $authVersion = if ($previousHash) { $previousHash } else { 'missing' }
+        Atomic-WriteBytes $targetBytes $AuthFile $authVersion $verify
         $authChanged = $true
         $actual = Read-Identity $AuthFile
-        $wanted = Read-Identity $target
         if ($actual.AccountId -ne $wanted.AccountId -or $actual.Email -ine $wanted.Email) {
             throw 'identity verification failed'
         }
@@ -616,9 +687,11 @@ try {
                 Replace-WorkspaceBytes (Read-CredentialBytes $workspaceTransaction.Backup) $workspaceTransaction.Path $stateNow
             }
             if ($authChanged -and $hadAuth -and (Test-Path -LiteralPath $backup)) {
-                Atomic-Copy $backup $AuthFile
+                $rollbackExpected = if ($To) { Byte-Hash $targetBytes } else { 'missing' }
+                Atomic-Copy $backup $AuthFile $rollbackExpected
             } elseif ($authChanged -and -not $hadAuth) {
                 Assert-SafePath $AuthFile
+                if ($To) { Assert-AuthVersion $AuthFile (Byte-Hash $targetBytes) }
                 if (Test-Path -LiteralPath $AuthFile) { Remove-Item -LiteralPath $AuthFile -Force }
             } elseif ($authChanged) { throw 'Recovery credential missing' }
             if ($useDesktop) { Start-App }
@@ -633,4 +706,8 @@ try {
     throw $failure
 }
 Write-Output 'Local credential operation completed.'
-} finally { $storeLock.Dispose() }
+} finally {
+    if ($storeLock) { $storeLock.Dispose() }
+    if ($authLocked) { $authLock.ReleaseMutex() }
+    $authLock.Dispose()
+}

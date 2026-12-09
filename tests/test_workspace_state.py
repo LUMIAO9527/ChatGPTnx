@@ -87,6 +87,7 @@ class WorkspaceTests(unittest.TestCase):
 $ErrorActionPreference='Stop'
 $Utf8=New-Object Text.UTF8Encoding($false)
 $AuthFile=Join-Path $env:NX_TEST_ROOT 'auth.json'
+$SystemAuthFile=Join-Path $env:USERPROFILE '.codex\auth.json'
 $SnapshotDir=Join-Path $env:NX_TEST_ROOT 'snapshots'
 $DataDir=Join-Path $SnapshotDir 'recovery'
 $tokens=$null; $errors=$null
@@ -314,6 +315,9 @@ $ast.FindAll({param($a) $a -is [Management.Automation.Language.FunctionDefinitio
         self.invoke(r"""
 $To='new@example.com';$RestoreProjects=$false;$List=$false;$DryRun=$false;$Snapshot=$false;$Park=$false
 $AutomaticFrom='old@example.com'
+$ExpectedAuth=Byte-Hash ([IO.File]::ReadAllBytes($AuthFile))
+$ExpectedTarget=Byte-Hash ([IO.File]::ReadAllBytes((Join-Path $SnapshotDir 'new@example.com.json')))
+$QuotaValidUntil=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+60
 function Session-AppProcesses { 'synthetic desktop process' }
 function Stop-App {}
 $script:starts=0
@@ -341,6 +345,68 @@ exit 0
         self.assertEqual(self.state.read_bytes(), original)
         backup = self.snapshots/'recovery/desktop-workspace-recovery.json'
         self.assertNotIn(b'old-private', backup.read_bytes())
+
+    def test_automatic_switch_respects_orca_ownership_before_stopping_desktop(self):
+        before = self.auth.read_bytes()
+        self.snapshots.mkdir()
+        (self.snapshots/'new@example.com.json').write_bytes(credential('new-user', 'new-account', 'new@example.com'))
+        output = self.invoke(r"""
+$To='new@example.com'; $AutomaticFrom='old@example.com'
+$ExpectedAuth=Byte-Hash ([IO.File]::ReadAllBytes($AuthFile))
+$ExpectedTarget=Byte-Hash ([IO.File]::ReadAllBytes((Join-Path $SnapshotDir 'new@example.com.json')))
+$QuotaValidUntil=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+60
+$SystemAuthFile=$AuthFile
+function Get-Process { 'Orca fixture' }
+function Session-AppProcesses { 'desktop fixture' }
+function Stop-App { Write-Output 'unexpected desktop stop' }
+$full=[IO.File]::ReadAllText($env:NX_TEST_SCRIPT)
+Invoke-Expression $full.Substring($full.IndexOf('if ($RestoreProjects -and'))
+""", success=False)
+        self.assertEqual(output, '')
+        self.assertEqual(self.auth.read_bytes(), before)
+        self.assertFalse((self.snapshots/'recovery').exists())
+
+    def test_automatic_switch_preserves_external_replacement_during_desktop_stop(self):
+        external = credential('new-login', 'different-workspace', 'old@example.com')
+        (self.root/'external.json').write_bytes(external)
+        self.snapshots.mkdir()
+        (self.snapshots/'new@example.com.json').write_bytes(credential('new-user', 'new-account', 'new@example.com'))
+        self.invoke(r"""
+$To='new@example.com'; $AutomaticFrom='old@example.com'
+$ExpectedAuth=Byte-Hash ([IO.File]::ReadAllBytes($AuthFile))
+$ExpectedTarget=Byte-Hash ([IO.File]::ReadAllBytes((Join-Path $SnapshotDir 'new@example.com.json')))
+$QuotaValidUntil=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+60
+function Session-AppProcesses { 'desktop fixture' }
+function Stop-App {
+    [IO.File]::WriteAllBytes($AuthFile, [IO.File]::ReadAllBytes((Join-Path $env:NX_TEST_ROOT 'external.json')))
+}
+function Start-App {}
+$full=[IO.File]::ReadAllText($env:NX_TEST_SCRIPT)
+try { Invoke-Expression $full.Substring($full.IndexOf('if ($RestoreProjects -and')) }
+catch {
+    if ($_.Exception.Message -ne 'Active credential changed during account switch') { throw }
+    exit 0
+}
+throw 'Expected the account switch to stop'
+""")
+        self.assertEqual(self.auth.read_bytes(), external)
+        self.assertFalse((self.snapshots/'old@example.com.json').exists())
+
+    def test_same_auth_file_is_locked_across_different_snapshot_stores(self):
+        before = self.auth.read_bytes()
+        self.invoke(r"""
+$mutex=[Threading.Mutex]::new($false, ('Global\ChatGPTnx.Auth.' +
+    (Byte-Hash ($Utf8.GetBytes([IO.Path]::GetFullPath($AuthFile).ToUpperInvariant())))))
+if (-not $mutex.WaitOne(0)) { throw 'Fixture lock busy' }
+try {
+    $secondStore=Join-Path $env:NX_TEST_ROOT 'second-store'
+    $ErrorActionPreference='Continue'
+    $result = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $env:NX_TEST_SCRIPT -AuthFile $AuthFile -SnapshotDir $secondStore -Snapshot 2>&1 | Out-String
+    if ($LASTEXITCODE -eq 0 -or $result -notmatch 'Active credential is busy') { throw $result }
+} finally { $mutex.ReleaseMutex(); $mutex.Dispose() }
+""")
+        self.assertEqual(self.auth.read_bytes(), before)
+        self.assertFalse((self.root/'second-store/old@example.com.json').exists())
 
     def test_workspace_publish_rechecks_bytes_after_a_transient_file_lock(self):
         self.state.write_bytes(b'expected')

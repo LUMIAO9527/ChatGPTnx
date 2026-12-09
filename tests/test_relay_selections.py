@@ -126,6 +126,41 @@ class SelectionTests(unittest.TestCase):
                              'current_changed')
         self.assertEqual(self.accounts.current(), 'b@example.com')
 
+    def test_same_email_relogin_invalidates_prior_exhaustion(self):
+        origin = 'a@example.com'
+        self.service.state.setting(auto_relay=True)
+        self.exhaust(origin)
+        atomic_bytes(self.paths.auth, test_core.auth(origin, {'user_id': 'new-login'}))
+        with patch.object(self.service, '_switch') as switch:
+            self.assertEqual(self.service.auto_relay_on_usage_limit(origin)['reason'], 'confirm_quota')
+            self.assertEqual(self.service.auto_relay_if_needed()['reason'], 'refreshing_candidates')
+            self.wait()
+            switch.assert_not_called()
+
+    def test_auto_relay_cannot_use_cached_target_quota_after_transient_error(self):
+        origin, target = 'a@example.com', 'b@example.com'
+        self.service.state.setting(auto_relay=True)
+        self.exhaust(origin)
+        self.query.codes[target] = 503
+        with patch.object(self.service, 'runner') as runner:
+            self.assertTrue(self.service.auto_relay_if_needed()['accepted'])
+            self.wait()
+            runner.assert_not_called()
+        self.assertEqual(self.accounts.current(), origin)
+
+    def test_source_query_failure_cannot_trigger_either_automatic_route(self):
+        origin = 'a@example.com'
+        self.service.state.setting(auto_relay=True)
+        self.exhaust(origin)
+        for code in ('network', 503):
+            with self.subTest(code=code), patch.object(self.service, '_switch') as switch:
+                self.query.codes[origin] = code
+                self.service._refresh(origin)
+                self.assertEqual(self.service.auto_relay_on_usage_limit(origin)['reason'], 'confirm_quota')
+                self.service.auto_relay_if_needed()
+                self.wait()
+                switch.assert_not_called()
+
     def test_manual_recovery_request_overrides_per_account_automation_preferences(self):
         self.select_both()
         self.service.set_auto_relay_account('a@example.com', False)

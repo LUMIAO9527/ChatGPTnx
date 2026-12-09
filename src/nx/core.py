@@ -246,18 +246,22 @@ class Service:
 
     def _powershell(self, *args):
         neutral_cwd = os.environ.get('WINDIR') or os.environ.get('SystemRoot')
+        system_auth = (Path.home() / '.codex').resolve() / 'auth.json'
         with self.remote.account_change():
             # The relaunched desktop can inherit output handles and outlive PowerShell.
             result = subprocess.run(['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive',
                                      '-ExecutionPolicy', 'Bypass', '-File', str(self.paths.ps1),
                                      '-AuthFile', str(self.paths.auth),
+                                     '-SystemAuthFile', str(system_auth),
                                      '-SnapshotDir', str(self.paths.snapshots), *args],
                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL,
                                     timeout=120, creationflags=NO_WINDOW, cwd=neutral_cwd)
+        if result.returncode == 3 and '-AutomaticFrom' in args:
+            raise RuntimeError('Orca 正在运行，自动接力等待系统凭据可用')
         if result.returncode:
             # Never put raw stdout/stderr or credential contents in diagnostics.
-            raise RuntimeError(f'本地账号操作失败（退出码 {result.returncode}）；原凭据已保留，请检查桌面端路径或文件占用')
+            raise RuntimeError(f'本地账号操作失败（退出码 {result.returncode}）；请检查桌面端路径或文件占用')
 
     def notify(self):
         for listener in tuple(self.listeners):
@@ -1048,6 +1052,9 @@ class Service:
         batches = [[probe], [email for email in targets if email != probe]] if probe else [targets]
         with ThreadPoolExecutor(max_workers=min(2, max(1, int(settings['query_workers'])))) as pool:
             for batch in batches:
+                paths = {email: self.paths.auth if email == current else self.paths.snapshot(email)
+                         for email in batch}
+                credentials = {email: fingerprint(path) for email, path in paths.items()}
                 futures = {pool.submit(self.query.run, email, email == current, cancel=cancel): email for email in batch}
                 for future in as_completed(futures):
                     if cancel and cancel.is_set():
@@ -1057,9 +1064,14 @@ class Service:
                         result = future.result()
                     except Exception:
                         result = {'email': email, 'ok': False, 'err': '查询失败', 'error_code': 'unexpected'}
+                    digest = fingerprint(paths[email])
+                    if result.get('ok') and (not digest or digest != credentials[email]):
+                        result = {'email': email, 'ok': False, 'err': '查询期间账号已变化',
+                                  'error_code': 'identity_mismatch'}
                     if not result.get('ok'):
                         result['attempted_at'] = int(time.time())
-                    result.update(credential_metadata(self.paths.auth if email == current else self.paths.snapshot(email)))
+                    result['quota_credential'] = digest if result.get('ok') else None
+                    result.update(credential_metadata(paths[email]))
                     result = self._store_quota(result)
                     self.early_anchor.observe_limits(result)
                     results[email] = copy.deepcopy(result)
@@ -1109,11 +1121,12 @@ class Service:
             raise RuntimeError('账号已退出自动接力；当前账号没有切换')
 
     def _switch(self, email, source, exhaustion_key=None, failure_events=(), relay_wait_id=None,
-                expected_current=None):
+                expected_current=None, expected_auth=None):
         if email not in self.accounts.all():
             return {'ok': False, 'error': '账号不在清单中'}
         previous = self.accounts.current()
-        if expected_current is not None and previous != expected_current:
+        if expected_current is not None and (previous != expected_current or
+                (expected_auth is not None and fingerprint(self.paths.auth) != expected_auth)):
             return {'ok': True, 'accepted': False, 'reason': 'current_changed'}
         if previous == email:
             self._record_current()
@@ -1147,6 +1160,8 @@ class Service:
                 if target.get('error_code') == 'reauth_required':
                     self.state.update(reauth={'email': email, 'previous': previous, 'phase': 'ready'})
                     raise RuntimeError('目标账号需要重新登录；当前账号没有切换')
+                if automatic and (not fresh_windows(target) or not target.get('quota_credential')):
+                    raise RuntimeError('目标账号额度暂未确认')
                 if not target.get('ok') and not usable_windows(target):
                     raise RuntimeError('目标账号在线状态尚未确认；当前账号没有切换')
                 warning = target.get('query_warning') or {}
@@ -1184,8 +1199,20 @@ class Service:
                     self.phase('保存当前账号 · 本地切换')
                     if automatic:
                         self._verify_automatic_relay(previous, email)
-                    if automatic:
-                        self.runner('-AutomaticFrom', previous, '-To', email)
+                        origin = next((a for a in self.state.get('cache')['accounts']
+                                       if a.get('email') == previous), {})
+                        if (not expected_auth or origin.get('quota_credential') != expected_auth
+                                or fingerprint(self.paths.auth) != expected_auth
+                                or not fresh_windows(origin)
+                                or all(w['used'] < 100 for w in origin['windows'])):
+                            raise RuntimeError('当前账号或额度已变化')
+                        valid_until = min(
+                            min(account['fetched_at'] + 600,
+                                *(w['resets_at'] for w in account['windows']))
+                            for account in (origin, target))
+                        self.runner('-AutomaticFrom', previous, '-ExpectedAuth', expected_auth,
+                                    '-ExpectedTarget', target['quota_credential'],
+                                    '-QuotaValidUntil', str(int(valid_until)), '-To', email)
                     else:
                         self.runner('-To', email)
                     self.phase('核验本地凭据')
@@ -1275,12 +1302,16 @@ class Service:
         if time.monotonic() < self.auto_relay_retry_after:
             return {'ok': True, 'accepted': False, 'reason': 'cooldown'}
         current = data.get('current')
+        if current != self.accounts.current():
+            return {'ok': True, 'accepted': False, 'reason': 'current_changed'}
         if current in set(settings.get('auto_relay_excluded') or []):
             return {'ok': True, 'accepted': False, 'reason': 'excluded'}
         if self.refresh_stale_relay_accounts(data):
             return {'ok': True, 'accepted': False, 'reason': 'refreshing_candidates'}
         account = next((a for a in data['accounts'] if a['email'] == current), None)
-        if not account or not fresh_windows(account):
+        auth_digest = fingerprint(self.paths.auth)
+        if (not account or not fresh_windows(account) or not auth_digest
+                or account.get('quota_credential') != auth_digest):
             return {'ok': True, 'accepted': False, 'reason': 'quota_unavailable'}
         exhausted = [w for w in account['windows']
                      if w['used'] >= 100]
@@ -1294,7 +1325,7 @@ class Service:
         if exhaustion_key == self.auto_relay_attempt:
             return {'ok': True, 'accepted': False, 'reason': 'already_attempted'}
         result = self._switch(target, 'auto', exhaustion_key=exhaustion_key,
-                              expected_current=current)
+                              expected_current=current, expected_auth=auth_digest)
         if result.get('accepted'):
             result['exhaustion_key'] = exhaustion_key
         return result
@@ -1308,8 +1339,10 @@ class Service:
         if current in excluded:
             return False
         now = time.time()
+        auth_digest = fingerprint(self.paths.auth)
         targets = [a['email'] for a in data.get('accounts', [])
-                   if a['email'] not in excluded and not fresh_windows(a, now)
+                   if a['email'] not in excluded and (not fresh_windows(a, now) or
+                       (a['email'] == current and a.get('quota_credential') != auth_digest))
                    and self._query_ready(a['email'], current)]
         if not targets:
             return False
@@ -1330,7 +1363,7 @@ class Service:
             return {'ok': True, 'accepted': False, 'reason': 'disabled'}
         if self.operation or data.get('adding') or data.get('reauth'):
             return {'ok': True, 'accepted': False, 'reason': 'busy'}
-        if not observed_current or data.get('current') != observed_current:
+        if not observed_current or data.get('current') != observed_current or self.accounts.current() != observed_current:
             return {'ok': True, 'accepted': False, 'reason': 'current_changed'}
         if observed_current in set(settings.get('auto_relay_excluded') or []):
             return {'ok': True, 'accepted': False, 'reason': 'excluded'}
@@ -1339,11 +1372,14 @@ class Service:
         account = next((a for a in data['accounts'] if a['email'] == observed_current), None)
         target = data.get('auto_relay_email')
         observed_at = max((int(event.get('created_at') or 0) for event in events), default=0)
-        confirmed = (account and fresh_windows(account) and account['fetched_at'] >= observed_at)
+        auth_digest = fingerprint(self.paths.auth)
+        confirmed = (account and fresh_windows(account) and auth_digest
+                     and account.get('quota_credential') == auth_digest
+                     and account['fetched_at'] >= observed_at)
         exhausted = confirmed and any(window['used'] >= 100 for window in account['windows'])
         if exhausted and target:
             result = self._switch(target, 'auto-limit', failure_events=events,
-                                  expected_current=observed_current)
+                                  expected_current=observed_current, expected_auth=auth_digest)
             if result.get('accepted'):
                 self.log.info('auto_relay_limit_event')
             return result

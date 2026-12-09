@@ -105,6 +105,18 @@ class RelayScopeTests(test_core.Fixture):
             connector.read()
         self.assertEqual(calls, [])
 
+    def test_orca_system_selection_does_not_query_or_replace_shared_credentials(self):
+        connector, selected, calls = self.orca_fixture()
+        selected[0] = None
+        self.service.set_preferences({'orca_relay': True})
+        with (patch('nx.core.OrcaProfiles', return_value=connector),
+              patch.object(self.query, 'run') as probe,
+              patch.object(self.service, 'runner') as desktop):
+            self.service.poll_terminal_relays()
+            probe.assert_not_called()
+            desktop.assert_not_called()
+        self.assertEqual([call[1] for call in calls], ['list'])
+
     def test_two_terminal_clients_can_relay_without_cancelling_each_other(self):
         terminal = self.terminal_fixture()
         connector, selected, _ = self.orca_fixture()
