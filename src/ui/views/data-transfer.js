@@ -178,8 +178,8 @@ window.NXDataTransfer = (() => {
   function importView(c){
     let body='',foot='';
     if(state.importStage==='choose'){
-      body=`<p class="transfer-intro">从 NX 备份中恢复账号与记录。</p><button class="transfer-file-row" data-action="import-file">${c.icon('folder')}<span class="transfer-copy"><strong>选择备份文件</strong><small>.nxbackup · 加密备份</small></span>${c.icon('chevron')}</button><p class="transfer-help">选择文件后，输入导出时设置的密码。</p>${error()}`;
-      foot=button(c,'导入已有凭据','import-credential-open',{secondary:true});
+      body=`<p class="transfer-intro">从 NX 备份中恢复账号与记录。</p><p class="transfer-help">选择 .nxbackup 文件后，输入导出时设置的密码。</p>${error()}`;
+      foot=button(c,'导入已有凭据','import-credential-open',{secondary:true})+button(c,'选择备份文件','import-file');
     }else if(state.importStage==='unlock'){
       body=`<p class="transfer-intro">输入密码以查看备份内容。</p><div class="transfer-file-note">${c.icon('archive')}<span>${c.esc(state.file)}</span></div><button class="control secondary control--small" data-action="import-file">重新选择</button><div class="transfer-passwords">${field(c,'backup-unlock','备份密码',state.unlock,'current-password')}</div><p id="transfer-password-help" class="transfer-help">使用导出这份备份时设置的密码。</p>${error()}`;
       foot=button(c,'查看备份内容','import-unlock',{disabled:!state.unlock});

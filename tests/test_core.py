@@ -851,6 +851,52 @@ class TransactionTests(Fixture):
         snapshot.assert_not_called()
         self.assertEqual(self.accounts.current(),'b@example.com')
         self.assertEqual(self.service.resumer.sessions,[])
+    @unittest.skipUnless(os.name == 'nt', 'Windows credential transaction')
+    def test_background_quota_relay_updates_codex_auth_with_desktop_closed(self):
+        origin, target = self.accounts.all()
+        script = (Path(__file__).resolve().parents[1] / 'src/switch_account.ps1').read_text(encoding='utf-8')
+        transaction = 'if ($RestoreProjects -and'
+        # Use the production transaction with a closed desktop in every Windows session.
+        self.paths.ps1.write_text(script.replace(transaction, '''
+function Session-AppProcesses {}
+function Stop-App { throw 'Headless relay stopped the desktop' }
+function Start-App { throw 'Headless relay launched the desktop' }
+''' + transaction, 1), encoding='utf-8')
+        # Desktop workspace data is irrelevant to a terminal user's auth switch.
+        workspace = self.paths.home / '.codex-global-state.json'
+        workspace.write_bytes(b'incomplete desktop workspace')
+        self.service.runner = self.service._powershell
+        self.service.set_preferences({'auto_relay': True})
+        wait = self.service.stop.wait
+
+        def query(email, current, **kwargs):
+            response = limits()
+            if email == origin and current:
+                response['rateLimits']['secondary']['usedPercent'] = 100
+            return normalize_limits(response, email)
+
+        with (patch('nx.desktop.chatgpt_running', return_value=False),
+              patch.object(self.query, 'run', side_effect=query) as probe,
+              patch.object(self.service.stop, 'wait', side_effect=lambda delay: wait(.05 if delay == 15 else delay)),
+              patch.object(self.service.updater, 'start_monitor')):
+            self.service.start_poll()
+            try:
+                deadline = time.monotonic() + 20
+                while (self.service.last_result or {}).get('source') != 'auto':
+                    if time.monotonic() >= deadline:
+                        self.fail('background quota monitor did not switch accounts')
+                    time.sleep(.02)
+                self.wait()
+                self.assertTrue(self.service.last_result['ok'], self.service.last_error)
+            finally:
+                self.service.stop.set()
+
+        probe.assert_any_call(origin, True, cancel=unittest.mock.ANY)
+        probe.assert_any_call(target, False, cancel=unittest.mock.ANY)
+        self.assertEqual(self.paths.auth.read_bytes(), auth(target))
+        self.assertEqual(identity(self.paths.snapshot(origin))[0], origin)
+        self.assertEqual(workspace.read_bytes(), b'incomplete desktop workspace')
+
     def test_auto_relay_is_disabled_by_default(self):
         self.refresh();result=self.service.auto_relay_if_needed()
         self.assertFalse(result['accepted']);self.assertEqual(result['reason'],'disabled_or_busy')

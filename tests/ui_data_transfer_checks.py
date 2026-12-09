@@ -2,7 +2,7 @@
 import argparse,asyncio,json,sys,tempfile,time
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 ROOT=Path(__file__).resolve().parents[1];sys.path[:0]=[str(ROOT/'src'),str(ROOT/'tools'),str(ROOT/'tests')]
 from build import panel,ui_source_digest
 from nx.backup import unseal
@@ -16,9 +16,27 @@ from test_core import FakeQuery,limits
 from nx.quota import normalize_limits
 from playwright.async_api import async_playwright
 
-async def main(browser,output):
+async def equal_footer(page, selector):
+    return await page.locator(selector).evaluate_all('''buttons => {
+        const properties = ['paddingInlineStart', 'paddingInlineEnd', 'paddingBlockStart',
+            'paddingBlockEnd', 'borderRadius', 'borderTopWidth', 'borderTopStyle',
+            'fontSize', 'lineHeight'];
+        const metrics = button => {
+            const {width, height} = button.getBoundingClientRect();
+            const style = getComputedStyle(button);
+            return [width, height, ...properties.map(key => style[key])];
+        };
+        return buttons.length === 2 && buttons.every(button => button.clientWidth > 0
+            && button.scrollWidth <= button.clientWidth)
+            && JSON.stringify(metrics(buttons[0])) === JSON.stringify(metrics(buttons[1]))
+            && buttons[0].classList.contains('secondary') && buttons[1].classList.contains('primary');
+    }''')
+
+
+async def main(browser,output,screenshots=None):
     checks=[];errors=[];services=[];calls=[]
     with tempfile.TemporaryDirectory() as temporary,ExitStack() as cleanup:
+        cleanup.enter_context(patch('nx.desktop.chatgpt_running', return_value=False))
         task=Path(temporary);backup=task/'portable.nxbackup';email='portable@example.com'
         archived='archived@example.com'
         def setup(name,seed):
@@ -42,8 +60,9 @@ async def main(browser,output):
         second,second_bridge=setup('second',False)
         async with async_playwright() as p:
             engine=await p.chromium.launch(executable_path=str(browser),headless=True)
-            async def load(bridge):
-                page=await engine.new_page(viewport={'width':312,'height':458},reduced_motion='reduce')
+            async def load(bridge, appearance='light'):
+                page=await engine.new_page(viewport={'width':312,'height':458},
+                                           reduced_motion='reduce',color_scheme=appearance)
                 page.on('pageerror',lambda e:errors.append(str(e)))
                 async def native(method,args):
                     calls.append(method)
@@ -68,6 +87,34 @@ async def main(browser,output):
             await page.wait_for_function("document.querySelector('.transfer-outcome h3')?.textContent==='备份已导出'")
             checks.append({'name':'production-export-writes-encrypted-file','ok':backup.exists() and b'synthetic-refresh' not in backup.read_bytes() and email.encode() not in backup.read_bytes()})
             await page.close()
+            if screenshots:
+                screenshots.mkdir(parents=True, exist_ok=True)
+            picker_opened=asyncio.Event()
+            loop=asyncio.get_running_loop()
+            def cancel_picker():
+                loop.call_soon_threadsafe(picker_opened.set)
+                return {'ok':True,'cancelled':True}
+            second_bridge._host.choose_credential_files.side_effect=cancel_picker
+            for appearance in ('light', 'dark'):
+                page=await load(second_bridge, appearance)
+                entry=page.locator('.onboarding-foot [data-action="import-credential-open"]')
+                checks.append({'name':f'onboarding-equal-footer-{appearance}',
+                               'ok':await entry.is_visible() and await equal_footer(page,'.onboarding-foot > .control')})
+                if screenshots:
+                    await page.locator('#app').screenshot(path=screenshots/f'onboarding-{appearance}.png')
+                picker_opened.clear()
+                await entry.click()
+                await asyncio.wait_for(picker_opened.wait(), timeout=5)
+                await page.locator('#sheet').wait_for(state='hidden')
+                checks.append({'name':f'onboarding-opens-credential-picker-{appearance}',
+                               'ok':await entry.is_visible()})
+                await page.locator('[data-action="transfer-import"]').click()
+                checks.append({'name':f'first-import-equal-footer-{appearance}',
+                               'ok':await equal_footer(page,'.transfer-footer > .control')})
+                if screenshots:
+                    await page.locator('#app').screenshot(path=screenshots/f'first-import-{appearance}.png')
+                await page.close()
+            second_bridge._host.choose_credential_files.side_effect=None
             page=await load(second_bridge)
             await page.locator('[data-action="transfer-import"]').click()
             checks.append({'name':'credential-entry-is-available-from-the-initial-import-page',
@@ -154,6 +201,9 @@ async def main(browser,output):
             entry = page.locator('.sheet-foot [data-action="import-credential-open"]')
             checks.append({'name':'credential-entry-replaces-footer-back',
                            'ok':await entry.inner_text()=='导入已有凭据' and await page.locator('.sheet-foot [data-action="back"]').count()==0})
+            checks.append({'name':'add-account-equal-footer','ok':await equal_footer(page,'.add-footer > .control')})
+            if screenshots:
+                await page.locator('#app').screenshot(path=screenshots/'add-account-light.png')
             await entry.click()
             await entry.wait_for()
             checks.append({'name':'credential-picker-cancel-returns-to-add',
@@ -190,5 +240,6 @@ async def main(browser,output):
     print(json.dumps({'checks':len(checks),'failed':failed,'errors':errors},ensure_ascii=False))
     return bool(failed or errors)
 if __name__=='__main__':
-    parser=argparse.ArgumentParser();parser.add_argument('--browser',required=True,type=Path);parser.add_argument('--output',required=True,type=Path);args=parser.parse_args()
-    raise SystemExit(asyncio.run(main(args.browser,args.output)))
+    parser=argparse.ArgumentParser();parser.add_argument('--browser',required=True,type=Path);parser.add_argument('--output',required=True,type=Path)
+    parser.add_argument('--screenshots',type=Path);args=parser.parse_args()
+    raise SystemExit(asyncio.run(main(args.browser,args.output,args.screenshots)))

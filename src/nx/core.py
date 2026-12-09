@@ -1177,7 +1177,10 @@ class Service:
                     self.phase('保存当前账号 · 本地切换')
                     if automatic:
                         self._verify_automatic_relay(previous, email)
-                    self.runner('-To', email)
+                    if automatic:
+                        self.runner('-AutomaticFrom', previous, '-To', email)
+                    else:
+                        self.runner('-To', email)
                     self.phase('核验本地凭据')
                     if self.accounts.current() != email:
                         raise RuntimeError('切换后账号身份未匹配；没有标记为成功')
@@ -1254,9 +1257,7 @@ class Service:
     def auto_relay_if_needed(self):
         """Start one automatic relay for one exhausted quota window.
 
-        The caller owns deduplication across repeated UI/tray refreshes.  This
-        method deliberately requires complete quota in an unexpired window and never
-        treats missing data as exhausted.
+        Relay requires complete quota in an unexpired window.
         """
         data = self.get_data()
         settings = data.get('settings') or {}
@@ -1273,7 +1274,6 @@ class Service:
         account = next((a for a in data['accounts'] if a['email'] == current), None)
         if not account or not fresh_windows(account):
             return {'ok': True, 'accepted': False, 'reason': 'quota_unavailable'}
-        now = time.time()
         exhausted = [w for w in account['windows']
                      if w['used'] >= 100]
         if not exhausted:
@@ -2242,9 +2242,8 @@ class Service:
                                 if a.get('email') == current), None)
                 now = time.time()
                 self.relay_when_recovered()
-                if self.operation:
-                    pass
-                elif settings.get('auto_relay') and self.refresh_stale_relay_accounts(self.get_data()):
+                relay = self.auto_relay_if_needed() if settings.get('auto_relay') else {}
+                if self.operation or relay.get('accepted') or relay.get('reason') == 'refreshing_candidates':
                     pass
                 elif now - (cache.get('updated') or 0) >= interval:
                     self.refresh(background=True)

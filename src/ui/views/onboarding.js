@@ -2,7 +2,7 @@
 'use strict';
 window.NXViews ??= {};
 window.NXViews.onboarding = ({data,ui,config,esc,icon,tool,busy,statusBar,statusRegion,brandMark,connected=true,bridgeError=''}) => {
-  const header=tools=>`<header class="onboarding-head"><div class="brand pywebview-drag-region">${brandMark()}ChatGPTnx</div>${config.demo?'<span class="demo-tag">演示</span>':''}${tools?tool('settings','settings','设置'):''}</header>`;
+  const header=(tools,extra='')=>`<header class="onboarding-head"><div class="brand pywebview-drag-region">${brandMark()}ChatGPTnx</div>${config.demo?'<span class="demo-tag">演示</span>':''}${extra}${tools?tool('settings','settings','设置'):''}</header>`;
   if(data.location){
     const installing=data.operation?.kind==='location';
     const changed=ui.locationTarget&&ui.locationTarget!==data.location.recommended;
@@ -34,12 +34,15 @@ window.NXViews.onboarding = ({data,ui,config,esc,icon,tool,busy,statusBar,status
   const flow=failed
     ?`<ol class="flow-steps flow-steps--advice" aria-label="处理提示">${failCopy.steps.map((step,index)=>`<li><span>${index+1}</span>${esc(step)}</li>`).join('')}</ol>`
     :`<ol class="flow-steps" aria-label="设置进度"><li class="${ready?'done':'active'}"><span>${ready?icon('check'):'1'}</span>登录桌面端</li><li class="${ready?'active':''}"><span>2</span>保存账号</li></ol>`;
+  const canImport=!!window.NXDataTransfer&&!saving;
+  const backup=connected&&!bridgeError&&canImport
+    ?`<button class="control secondary control--small onboarding-import" data-action="transfer-import" ${busy?'disabled':''}>从备份导入</button>`:'';
   const actions=ready
-    ?`<button class="control control--large secondary" data-action="launch-chatgpt" ${busy?'disabled':''}>回到桌面端</button><button class="control control--large primary control--confirmation" data-action="adopt" ${busy?'disabled':''}>确认保存账号 ${icon('arrow')}</button>`
-    :`<button class="control control--large secondary" data-action="refresh-state" ${busy?'disabled':''}>重新检测</button><button class="control control--large primary" data-action="launch-chatgpt" ${busy?'disabled':''}>${running?'回到 ChatGPT':'启动 ChatGPT'} ${icon('arrow')}</button>`;
-  return `${header(true)}
+    ?`<button class="control control--large secondary" data-action="launch-chatgpt" ${busy?'disabled':''}>回到桌面端</button><button class="control control--large primary" data-action="adopt" ${busy?'disabled':''}>确认保存账号 ${icon('arrow')}</button>`
+    :`<button class="control control--large secondary" data-action="${!running&&canImport?'import-credential-open':'refresh-state'}" ${busy?'disabled':''}>${!running&&canImport?'导入已有凭据':'重新检测'}</button><button class="control control--large primary" data-action="launch-chatgpt" ${busy?'disabled':''}>${running?'回到 ChatGPT':'启动 ChatGPT'} ${icon('arrow')}</button>`;
+  return `${header(true,backup)}
     <div class="onboarding-main"><span class="eyebrow">首次设置</span><div class="flow-symbol">${icon(saving?'refresh':failed?'info':ready?'check':'baton',saving?'spinner':'')}</div><h1>${title}</h1><p class="flow-subtitle">${subtitle}</p>
     ${flow}
     ${statusRegion(statusBar({text:failed?'保存未完成 · 未加入账号列表':ready&&!saving?data.pending:status,tone:failed?'error':saving?'progress':ready?'success':'neutral',symbol:failed?'info':ready&&!saving?'user':running?'clock':'external'}))}</div>
-    ${connected&&!bridgeError?`<footer class="onboarding-foot">${actions}${window.NXDataTransfer&&!saving?'<button class="control secondary control--small onboarding-import" data-action="transfer-import">从备份导入</button>':''}</footer>`:''}`;
+    ${connected&&!bridgeError?`<footer class="onboarding-foot">${actions}</footer>`:''}`;
 };

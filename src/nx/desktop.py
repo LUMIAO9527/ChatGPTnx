@@ -1563,13 +1563,11 @@ class Desktop:
                 self._notify_stale_credentials(data)
             if settings.get('notify_reset_expiry', True):
                 self._notify_reset_expiry(data)
-            if settings.get('auto_relay'):
-                result = self.service.auto_relay_if_needed()
-                key = result.get('exhaustion_key')
-                if result.get('accepted') and key != self.last_auto_relay:
-                    self.last_auto_relay = key
-                    if self.icon:
-                        self.icon.notify('当前账号额度已用完，正在自动接力。', 'ChatGPTnx')
+            relay = data.get('operation') or data.get('last_result') or {}
+            if relay.get('source') == 'auto' and relay['id'] != self.last_auto_relay:
+                self.last_auto_relay = relay['id']
+                if self.icon:
+                    self.icon.notify('当前账号额度已用完，已触发自动接力。', 'ChatGPTnx')
             if data.get('last_error'):
                 self.icon.title = ('ChatGPTnx · 操作未完成 · ' + data['last_error']['message'])[:127]
 

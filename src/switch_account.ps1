@@ -2,6 +2,7 @@
 # All dry runs are read-only. All target matches are exact.
 param(
     [string]$To,
+    [string]$AutomaticFrom,
     [switch]$Snapshot,
     [switch]$Park,
     [switch]$List,
@@ -520,6 +521,7 @@ function Resolve-Target([string]$Name) {
 }
 
 if ($RestoreProjects -and ($To -or $Snapshot -or $Park -or $List)) { throw 'RestoreProjects cannot be combined with an account operation' }
+if ($AutomaticFrom -and (-not $To -or $Snapshot -or $Park -or $List)) { throw 'Automatic relay requires an account switch' }
 if ($List -or (-not $To -and -not $Snapshot -and -not $Park -and -not $RestoreProjects)) {
     if (Test-Path -LiteralPath $AuthFile) { (Read-Identity $AuthFile).Email }
     Get-ChildItem -LiteralPath $SnapshotDir -Filter '*.json' -ErrorAction SilentlyContinue |
@@ -533,9 +535,7 @@ if ($DryRun) {
     Write-Output 'Dry run: validated arguments; no files, processes, or credentials changed.'
     exit 0
 }
-# Fail a genuine layout conflict while the current account and desktop are intact.
-# Preserve-LocalWorkspace repeats this check after exit to cover concurrent changes.
-if ($To -or $RestoreProjects) { Assert-WorkspaceTransfer $target }
+if (-not $AutomaticFrom -and ($To -or $RestoreProjects)) { Assert-WorkspaceTransfer $target }
 Assert-SafePath $SnapshotDir
 Assert-SafePath $AuthFile
 [IO.Directory]::CreateDirectory($SnapshotDir) | Out-Null
@@ -546,6 +546,13 @@ try { $storeLock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.F
 catch { throw 'Credential store is busy; retry after the current operation finishes' }
 try {
 if ($Snapshot) { $null = Save-Snapshot; Write-Output 'Snapshot saved.'; exit 0 }
+
+# An automatic relay restarts the desktop only when this session has one.
+$useDesktop = -not $AutomaticFrom -or @(Session-AppProcesses).Count -gt 0
+if ($AutomaticFrom -and (Read-Identity $AuthFile).Email -ine $AutomaticFrom) {
+    throw 'Active account changed before automatic relay'
+}
+if ($AutomaticFrom -and $useDesktop) { Assert-WorkspaceTransfer $target }
 
 # Recovery copies stay encrypted and are never automatically deleted.
 Assert-SafePath $DataDir
@@ -562,8 +569,10 @@ try {
         $null = Read-Identity $AuthFile  # refuse destructive operations if unreadable
         if (-not $RestoreProjects) { Write-ProtectedCredential (Read-CredentialBytes $AuthFile) $backup }
     }
-    Stop-App
-    $appStopped = $true
+    if ($useDesktop) {
+        Stop-App
+        $appStopped = $true
+    }
     # Refresh snapshot only after the desktop process has stopped writing.
     if (Test-Path -LiteralPath $AuthFile) {
         if ($RestoreProjects) { $null = Read-Identity $AuthFile }
@@ -588,18 +597,20 @@ try {
             throw 'identity verification failed'
         }
     }
-    if (-not $Park) {
+    if ($useDesktop -and -not $Park) {
         $workspaceTransaction = Preserve-LocalWorkspace $target (Join-Path $DataDir 'desktop-workspace-recovery.json')
     }
-    $launchAttempted = $true
-    Start-App
+    if ($useDesktop) {
+        $launchAttempted = $true
+        Start-App
+    }
 } catch {
     $failure = $_
     try {
         if ($authChanged -or $workspaceTransaction) {
             # A failed stop must never be swallowed: a running desktop could
             # have renewed its token, making a backup stale at this moment.
-            Stop-App
+            if ($useDesktop) { Stop-App }
             if ($workspaceTransaction) {
                 $stateNow = [IO.File]::ReadAllBytes($workspaceTransaction.Path)
                 Replace-WorkspaceBytes (Read-CredentialBytes $workspaceTransaction.Backup) $workspaceTransaction.Path $stateNow
@@ -610,7 +621,7 @@ try {
                 Assert-SafePath $AuthFile
                 if (Test-Path -LiteralPath $AuthFile) { Remove-Item -LiteralPath $AuthFile -Force }
             } elseif ($authChanged) { throw 'Recovery credential missing' }
-            Start-App
+            if ($useDesktop) { Start-App }
         } elseif ($appStopped -and -not $launchAttempted) {
             # Snapshot/encryption failed before auth mutation; restart with the
             # untouched original bytes, without any rollback write.
@@ -621,5 +632,5 @@ try {
     }
     throw $failure
 }
-Write-Output 'Local credential operation completed; application launch requested.'
+Write-Output 'Local credential operation completed.'
 } finally { $storeLock.Dispose() }

@@ -337,9 +337,6 @@ h3 { font-size: var(--font-page-title); font-weight: 620; }
 .transfer-scope { margin: 20px 2px 0; }
 .transfer-scope h3, .transfer-merge h3 { font-size: var(--font-body); font-weight: 550; margin: 0 0 8px; }
 .transfer-scope ul { margin: 0; padding: 0 0 0 16px; font-size: var(--font-body); color: var(--muted); line-height: 2; }
-.transfer-file-row { width: 100%; display: flex; align-items: center; gap: 10px; padding: 12px; min-height: 68px; background: var(--surface); border-radius: var(--radius-card); }
-.transfer-file-row > .icon:first-child { width: 24px; height: 24px; }
-.transfer-file-row > .icon:last-child { width: 16px; height: 16px; color: var(--muted); }
 .transfer-file-note { display: flex; align-items: center; gap: 8px; padding: 12px; margin: 0 0 10px; background: var(--surface); border-radius: var(--radius-card); font-size: var(--font-body); }
 .transfer-file-note span { min-width: 0; overflow-wrap: anywhere; }
 .transfer-state { font-size: var(--font-caption); color: var(--muted); flex: none; }
@@ -357,8 +354,7 @@ h3 { font-size: var(--font-page-title); font-weight: 620; }
 .sheet-body.uninstall-body { padding-top:20px; }
 .uninstall-identity { margin-bottom:20px; }
 .transfer-footer { padding: 10px 16px; }
-.transfer-footer .control { min-width: 0; }
-.onboarding-foot .onboarding-import { grid-column: 1 / -1; width: 100%; }
+:is(.transfer-footer, .add-footer) > .control { min-width: 0; }
 .settings-section + .settings-section { margin-top:14px; }
 .settings-heading { margin:0 12px 6px; height:16px; line-height:16px; color:var(--muted); font-size:var(--font-small); font-weight:550; }
 .settings-list { display:grid; gap:var(--row-gap); background:transparent; border-radius:var(--radius-control); }
@@ -641,8 +637,8 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .location-label { color: var(--muted); font-size: var(--font-small); }
 .location-row > .icon { width: 16px; height: 16px; color: var(--muted); flex: 0 0 16px; }
 
-.onboarding-foot { display: grid; grid-template-columns: 1fr 1.4fr; gap: 8px; padding: 14px 20px 20px; flex: 0 0 auto; }
-.onboarding-foot [data-action="location-keep"] { --control-padding:5px; }
+.onboarding-foot { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 14px 20px 20px; flex: 0 0 auto; }
+.onboarding-foot > .control { min-width: 0; }
 .onboarding-foot.single { grid-template-columns: 1fr; }
 
 /* Shared two-line account choices. Membership never competes with the name. */

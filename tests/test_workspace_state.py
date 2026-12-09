@@ -305,7 +305,7 @@ $ast.FindAll({param($a) $a -is [Management.Automation.Language.FunctionDefinitio
                     "Workspace-Update $doc 'invalid-owner'", success=False)
         self.assertEqual(self.state.read_bytes(), before)
 
-    def test_shared_switch_failure_rolls_back_auth_and_workspace(self):
+    def test_automatic_switch_with_open_desktop_rolls_back_after_launch_failure(self):
         original = json.dumps(shared_document(), indent=3).encode()+b'\r\n'
         self.state.write_bytes(original)
         auth_before = self.auth.read_bytes()
@@ -313,6 +313,8 @@ $ast.FindAll({param($a) $a -is [Management.Automation.Language.FunctionDefinitio
         (self.snapshots/'new@example.com.json').write_bytes(credential('new-user', 'new-account', 'new@example.com'))
         self.invoke(r"""
 $To='new@example.com';$RestoreProjects=$false;$List=$false;$DryRun=$false;$Snapshot=$false;$Park=$false
+$AutomaticFrom='old@example.com'
+function Session-AppProcesses { 'synthetic desktop process' }
 function Stop-App {}
 $script:starts=0
 function Start-App {
