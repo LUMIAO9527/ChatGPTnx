@@ -49,7 +49,8 @@ fs.mkdirSync(output, {recursive:true});
     assert.deepEqual(errors,[]);
     console.log('Hardening UI: no diagnostics setting, no overflow, 403, optional 403 recovery, 429, degraded monitor passed.');
     if(process.argv[3]) {
-      const broad=await context.newPage();
+      const broad=await browser.newPage({viewport:{width:900,height:800},reducedMotion:'reduce'});
+      await broad.route('**/*', route=>route.abort());
       await broad.setContent(fs.readFileSync(process.argv[3],'utf8'));
       await broad.waitForSelector('#nx-check-results',{state:'attached',timeout:60000});
       const checks=JSON.parse(Buffer.from(await broad.locator('#nx-check-results').innerText(),'base64').toString());

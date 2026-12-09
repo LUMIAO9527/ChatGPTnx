@@ -882,12 +882,17 @@ function Start-App { throw 'Headless relay launched the desktop' }
             self.service.start_poll()
             try:
                 deadline = time.monotonic() + 20
-                while (self.service.last_result or {}).get('source') != 'auto':
+                while True:
+                    with self.service.lock:
+                        relay = next((result for result in self.service.recent_results
+                                      if result['source'] == 'auto'), None)
+                    if relay:
+                        break
                     if time.monotonic() >= deadline:
-                        self.fail('background quota monitor did not switch accounts')
+                        self.fail(f'background quota monitor did not switch accounts: {self.service.last_error}')
                     time.sleep(.02)
                 self.wait()
-                self.assertTrue(self.service.last_result['ok'], self.service.last_error)
+                self.assertTrue(relay['ok'], relay)
             finally:
                 self.service.stop.set()
 

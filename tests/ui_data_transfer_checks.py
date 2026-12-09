@@ -26,8 +26,15 @@ async def equal_footer(page, selector):
             const style = getComputedStyle(button);
             return [width, height, ...properties.map(key => style[key])];
         };
-        return buttons.length === 2 && buttons.every(button => button.clientWidth > 0
-            && button.scrollWidth <= button.clientWidth)
+        if (buttons.length !== 2) return false;
+        const [left, right] = buttons.map(button => button.getBoundingClientRect());
+        const panel = document.querySelector('#app').getBoundingClientRect();
+        const footer = getComputedStyle(buttons[0].parentElement);
+        return footer.borderTopWidth === '0px'
+            && left.height === 40 && left.top === right.top
+            && left.left - panel.left === 20 && panel.right - right.right === 20
+            && panel.bottom - left.bottom === 20 && right.left - left.right === 8
+            && buttons.every(button => button.clientWidth > 0 && button.scrollWidth <= button.clientWidth)
             && JSON.stringify(metrics(buttons[0])) === JSON.stringify(metrics(buttons[1]))
             && buttons[0].classList.contains('secondary') && buttons[1].classList.contains('primary');
     }''')
@@ -211,6 +218,8 @@ async def main(browser,output,screenshots=None):
             await entry.click()
             review = page.get_by_role('heading',name='识别成功 2 个账号')
             await review.wait_for()
+            checks.append({'name':'credential-review-equal-footer',
+                           'ok':await equal_footer(page,'.transfer-footer > .control')})
             summary = await page.locator('#sheet').inner_text()
             checks.append({'name':'credential-review-shows-accounts-and-isolates-invalid-input',
                            'ok':all(name in summary for name in (new_email, other_email, 'broken.json', '跳过 3 项'))

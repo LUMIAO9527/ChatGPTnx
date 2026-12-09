@@ -343,12 +343,19 @@ async function runAudit(kind){
     }
     if(kind==='layout'){
       for(const palette of ['light','dark']){
-        const records=auditResult.records.filter(r=>r.theme===palette),compare=(left,right,keys)=>{
-          for(const key of keys){const a=left?.result.regions[key],b=right?.result.regions[key];if(a&&b&&['x','y','w','h','font'].some(k=>Math.abs(a[k]-b[k])>.5))auditResult.problems.push(palette+' / 固定布局变化 / '+left.id+' → '+right.id+' / '+key);}
+        const records=auditResult.records.filter(r=>r.theme===palette),compare=(left,right,keys,properties=['x','y','w','h','font'])=>{
+          for(const key of keys){const a=left?.result.regions[key],b=right?.result.regions[key];if(a&&b&&properties.some(k=>Math.abs(a[k]-b[k])>.5))auditResult.problems.push(palette+' / 固定布局变化 / '+left.id+' → '+right.id+' / '+key);}
         };
         compare(records.find(r=>r.id==='home-four'),records.find(r=>r.id==='home-many'),['.header','.current-card','.relay','.section-link','.account-list','.row','.row .avatar','.footer']);
         const update=records.find(r=>r.id==='version-update');
-        for(const record of records.filter(r=>r.id.startsWith('version-update-')))compare(update,record,['.update-identity','.update-mark','.update-brand','.update-version','.update-github','.update-primary','.update-state','.update-description','.update-footer']);
+        for(const record of records.filter(r=>r.id.startsWith('version-update-'))){
+          compare(update,record,['.update-identity','.update-mark','.update-brand','.update-version','.update-github','.update-state','.update-description','.update-footer']);
+          if(record.id==='version-update-downloading'){
+            compare(update,record,['.update-primary'],['y','h','font']);
+            const idle=update.result.regions['.update-primary'],busy=record.result.regions['.update-primary'];
+            if(!idle||!busy||Math.abs(busy.x+busy.w-idle.x-idle.w)>.5||Math.abs(busy.w-(idle.w-8)/2)>.5) auditResult.problems.push(palette+' / 下载页底部按钮未等宽对齐');
+          }else compare(update,record,['.update-primary']);
+        }
       }
     }
   }catch(error){auditResult.problems.push(String(error.message||error));}

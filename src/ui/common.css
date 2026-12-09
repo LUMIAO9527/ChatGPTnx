@@ -937,9 +937,9 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
     border-color 180ms var(--ease), opacity 180ms var(--ease),
     box-shadow 160ms var(--ease), transform var(--control-transform-duration,200ms) cubic-bezier(.2,.7,.25,1);
 }
-/* Local row trajectories own transform until rest; CSS must not start a
+/* Row and entry trajectories own transform until rest; CSS must not start a
    second transition when the trajectory releases its final translation. */
-[data-motion-list] > button { --control-transform-duration:0ms; }
+[data-motion-list] > button, #home .current-identity { --control-transform-duration:0ms; }
 :root[data-motion="on"] #app button:is(.row, .quota-overview-row, .account-usage-row, .current-identity, .relay, .link-row, .relay-account-row) {
   --nx-press-scale: .995;
 }
