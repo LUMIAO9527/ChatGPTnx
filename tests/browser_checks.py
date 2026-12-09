@@ -47,15 +47,27 @@ window.addEventListener('unhandledrejection',event=>nxReportHarnessError(event.r
   check('home/all-noncurrent-accounts-including-relay',list.querySelectorAll('.row').length===4&&
         [...list.querySelectorAll('.row')].some(row=>row.dataset.email===window.NXDemo.state().relay_email),
         [list.querySelectorAll('.row').length,list.scrollHeight,list.clientHeight]);
+  const rosterLabelMatches=total=>{
+    const [title,count]=document.querySelector('.section-link').children;
+    return title.textContent==='全部账号'&&count.textContent.trim()===`${total} 个 · 查看全部`;
+  };
+  check('home/heading-count-includes-current-account',rosterLabelMatches(5));
+  const initialRows=[...list.querySelectorAll('.row')],listBottom=box(list).bottom;
+  const visibleRows=initialRows.filter(row=>box(row.querySelector('.avatar')).top<listBottom);
+  check('home/initial-preview-shows-three-rows',visibleRows.length===3&&box(visibleRows.at(-1)).bottom<=listBottom,
+        initialRows.map(row=>[box(row).top,box(row).bottom,listBottom]));
   const homeScroll=stableScrollRegion(list);
   check('home/account-list-scroll-keeps-width',homeScroll.every(Boolean),homeScroll);
   const listBox=box('.account-list'),rowBox=box('.account-list .row');
   check('home/row-shadow-has-real-gutter',rowBox.left-listBox.left>=7&&listBox.right-rowBox.right>=7,
         [rowBox.left-listBox.left,listBox.right-rowBox.right]);
   const sectionLink=box('.section-link');
-  check('home/section-hover-aligns-with-account-rows',Math.abs(sectionLink.left-rowBox.left)<1&&Math.abs(sectionLink.right-rowBox.right)<1&&getComputedStyle(document.querySelector('.section-link')).borderRadius==='12px'&&sectionLink.height===32,
-        [sectionLink.left,rowBox.left,sectionLink.right,rowBox.right,sectionLink.height]);
+const sectionRadius=getComputedStyle(document.querySelector('.section-link')).borderRadius;
+  check('home/section-hover-aligns-with-account-rows',Math.abs(sectionLink.left-rowBox.left)<1&&Math.abs(sectionLink.right-rowBox.right)<1&&sectionRadius==='12px'&&rowStyle.borderRadius==='16.5px'&&sectionLink.height===32,
+        [sectionLink.left,rowBox.left,sectionLink.right,rowBox.right,sectionLink.height,sectionRadius,rowStyle.borderRadius]);
   let footer=document.querySelector('.footer.slim');
+  check('home/footer-fades-without-divider',getComputedStyle(footer).borderTopWidth==='0px'&&
+        getComputedStyle(list).maskImage.startsWith('linear-gradient('));
   check('home/footer-two-whole-actions',!!footer.querySelector('.refresh-status[data-action="refresh"]')&&!!footer.querySelector('[data-action="add"]')&&footer.querySelector('.refresh-status').textContent.trim().length>0);
   check('home/footer-compact',footer.offsetHeight<=40,footer.offsetHeight);
   check('home/add-button-near-panel-bottom',box('#app').bottom-box('.footer.slim .add').bottom<=8,
@@ -65,12 +77,21 @@ window.addEventListener('unhandledrejection',event=>nxReportHarnessError(event.r
     list=document.querySelector('.account-list');footer=document.querySelector('.footer.slim');
     const rows=[...list.querySelectorAll('.row')],head=box('.section-link');
     const positions=rows.map(row=>box(row));
+    check(`home/${name}-heading-count`,rosterLabelMatches(count+1));
     check(`home/${name}-rows-start-at-top`,rows.length===count&&
           positions.every((row,i)=>row.height===44&&
             (i===0?row.top-head.bottom<=10:Math.abs(row.top-positions[i-1].bottom-2)<=1))&&
           box(footer).top-positions.at(-1).bottom>=4,
           [positions.map(row=>[row.top,row.height]),box(footer).top-positions.at(-1).bottom]);
   }
+  await scenario('single-account');
+  check('home/single-account-count-with-empty-preview',rosterLabelMatches(1)&&!!document.querySelector('.roster-empty'));
+  await scenario('many');
+  check('home/many-accounts-heading-count',rosterLabelMatches(14));
+  document.querySelector('.section-link').click();await wait(80);
+  const overviewRows=[...document.querySelectorAll('.quota-overview-row')];
+  check('home/view-all-opens-counted-accounts',overviewRows.length===14&&
+        overviewRows.some(row=>row.dataset.email===NXDemo.state().current));
   await scenario('default');
   await scenario('week-exhausted-auto-off');
   check('home/weekly-limit-shows-disabled-auto-relay',!window.NXDemo.state().settings.auto_relay&&!!document.querySelector('.relay'));

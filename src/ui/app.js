@@ -10,7 +10,7 @@
     const c=current()||(data.adding?data.accounts.find(a=>a.email===data.add_state?.previous):null);
     const accounts=data.accounts.filter(a=>a.email!==c?.email);
     const main=c?accountCard(c,false,data.adding?'添加前账号':'正在使用'):'';
-    return header()+statusRegion(notice())+main+(data.adding?'':relayButton())+`<section class="roster"><button class="section-head control section-link" data-action="quota-overview" aria-label="查看全部账号额度"><span>其他账号</span><span>${accounts.length} 个 · 查看全部 ${icon('chevron')}</span></button><div class="account-list">${accounts.map(accountRow).join('')||'<div class="roster-empty" role="status"><span>没有其他账号</span></div>'}</div></section>`+footer();
+    return header()+statusRegion(notice())+main+(data.adding?'':relayButton())+`<section class="roster"><button class="section-head control section-link" data-action="quota-overview" aria-label="查看全部账号额度"><span>全部账号</span><span>${data.accounts.length} 个 · 查看全部 ${icon('chevron')}</span></button><div class="account-list">${accounts.map(accountRow).join('')||'<div class="roster-empty" role="status"><span>没有其他账号</span></div>'}</div></section>`+footer();
   }
   const $ = (q, root = document) => root.querySelector(q);
   const {esc, icon, tool, actionButton, selectionButton, switchButton, segmented, systemSettings, autoRelaySetting, taskContinuationSetting,

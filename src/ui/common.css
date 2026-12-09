@@ -267,9 +267,9 @@ h3 { font-size: var(--font-page-title); font-weight: 620; }
 .roster-quota { min-width:0; display:grid; grid-template-columns:minmax(15px,max-content) minmax(0,1fr); align-items:center; gap:3px; white-space:nowrap; }
 .roster-quota em { font-style:normal; font-size:var(--font-small); color:var(--muted); line-height:13px; }
 .roster-quota strong { font-size:var(--font-subtitle); line-height:20px; font-weight:550; text-align:left; letter-spacing:-.4px; }
-.footer { display: flex; align-items: center; gap: var(--space-4); margin-top: auto; flex-shrink: 0; border-top: 1px solid var(--line); padding-top: var(--space-4); background: var(--bg); position: relative; z-index: 1; }
+.footer { display: flex; align-items: center; gap: var(--space-4); margin-top: auto; flex-shrink: 0; padding-top: var(--space-4); background: var(--bg); position: relative; z-index: 1; }
 /* The whole refresh status is clickable; add stays on the right. */
-.footer.slim { min-height: 36px; margin-top: 0; padding: 3px 2px 0; gap: 6px; }
+.footer.slim { min-height: 36px; margin-top: 0; padding: 4px 2px 0; gap: 6px; }
 .footer.slim .refresh-status { margin-right:auto; color:var(--muted); font-size:var(--font-caption); text-align:left; }
 .resume-group { margin-bottom: 10px; }
 .resume-group-head { display: flex; justify-content: space-between; align-items: center; padding:2px 12px 5px; color: var(--muted); font-size: var(--font-small); }
@@ -437,6 +437,7 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .roster { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; margin-bottom: -4px; overflow:visible; }
 
 .roster .account-list { display:grid; grid-auto-rows:var(--home-row-height); align-content:start; gap:2px; margin:0 calc(-1 * var(--panel-edge)) -4px; padding:4px var(--panel-edge) 8px; }
+.roster .account-list:has(> .row) { mask-image: linear-gradient(to bottom, #000 calc(100% - 8px), transparent); }
 
 /* The scroll viewport owns a real shadow gutter. Hover elevation therefore
    fades naturally instead of being cut by an invisible list boundary. */
@@ -761,7 +762,7 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
   width: calc(100% + 14px); margin: 0 -7px;
 }
 #home .current-card > .current-identity { --identity-row-height:calc(var(--avatar-size) + 20px); height:var(--identity-row-height); min-height:var(--identity-row-height); border-radius:calc(var(--identity-row-height) * var(--control-radius-ratio)); margin-block:-5px; padding-block:10px; }
-.footer.slim { min-height: 32px; padding: 2px 1px 0; gap: 4px; }
+.footer.slim { min-height: 32px; padding: 3px 1px 0; gap: 4px; }
 .sheet-head { min-height: var(--sheet-header-height); padding: 3px 12px; gap: 7px; margin-bottom: var(--sheet-header-gap); }
 .sheet:has(> .settings-body) .sheet-head { margin-bottom: 0; }
 #home[inert] { visibility: hidden; }
