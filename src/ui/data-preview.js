@@ -1,9 +1,14 @@
 /* Synthetic backup and uninstall adapter for the offline explorer. */
 'use strict';
 window.NXDataDemo=(()=>{
-  let state=null,context=null;
+  let state=null,context=null,flow='';
   const copy=value=>JSON.parse(JSON.stringify(value));
   const archivedAccounts=[{email:'archived@example.com',alias:'归档账号',archived:true}];
+  const credentials=[
+    {email:'travel@example.com',source:'travel.json'},
+    {email:'study@example.com',source:'study.json'}
+  ];
+  const credentialIssues=[{source:'invalid.json',problem:'这个文件缺少登录凭据'}];
   const filename=()=>`ChatGPTnx-${new Date().toLocaleDateString('sv-SE')}.nxbackup`;
   function fixture(c){
     if(state.loadedAccounts)return state.loadedAccounts;
@@ -15,7 +20,7 @@ window.NXDataDemo=(()=>{
   }
   function init(params,c,model){
     state=model;context=c;state.archivedAccounts=archivedAccounts;
-    const flow=params.get('flow')||'';
+    flow=params.get('flow')||'';
     if(flow.startsWith('export-'))state.exportStage=flow.slice(7);
     if(flow==='export-ready'){state.exportStage='edit';state.password=state.confirm='nx-demo-2026';}
     if(flow==='export-mismatch'){state.exportStage='edit';state.password='nx-demo-2026';state.confirm='different';state.error='两次输入的密码不一致。';}
@@ -38,13 +43,26 @@ window.NXDataDemo=(()=>{
     if(flow==='uninstall-working')state.uninstallStage='working';
     if(flow==='uninstall-done')state.uninstallStage='done';
   }
-  const handles=method=>['backup_info','backup_choose','backup_unlock','backup_clear','backup_export','backup_import','uninstall_app'].includes(method);
+  const handles=method=>['backup_info','backup_choose','backup_unlock','backup_clear','backup_export','backup_import','uninstall_app',
+    'credential_import_choose','credential_import_save','credential_import_clear'].includes(method);
   async function call(method,...args){
     const c=context;
     if(method==='backup_clear')return {ok:true};
     if(method==='backup_info')return {ok:true,archived_count:archivedAccounts.length,archived_accounts:archivedAccounts};
     if(method==='backup_choose')return {ok:true,filename:filename()};
     if(method==='backup_unlock')return args[0]==='nx-demo-2026'?{ok:true,accounts:fixture(c),usage:true,preferences:true}:{ok:false,error:'密码不正确，请重新输入。'};
+    if(method==='credential_import_clear')return {ok:true};
+    if(method==='credential_import_choose'){
+      if(flow==='credential-reading')return new Promise(()=>{});
+      if(flow==='credential-error')return {ok:false,error:'无法读取所选的 JSON 文件，请重新选择。'};
+      return {ok:true,accounts:flow==='credential-empty'?[]:copy(credentials),issues:copy(credentialIssues)};
+    }
+    if(method==='credential_import_save'){
+      if(flow==='credential-saving')return new Promise(()=>{});
+      for(const {email} of credentials)window.NXDemo.importAccount({email,identity_key:'email:'+email,
+        plan:'unknown',ok:false,error_code:'reauth_required',windows:[]});
+      return {ok:true,added:credentials.length,issues:[]};
+    }
     await new Promise(resolve=>setTimeout(resolve,1000));
     if(method==='backup_export')return {ok:true,filename:filename(),count:args[0].accounts.length+args[0].archived.length};
     if(method==='uninstall_app')return {ok:true};

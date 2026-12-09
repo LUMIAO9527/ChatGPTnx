@@ -480,7 +480,7 @@ window.NXDemo = (() => {
       const a=state.accounts[4];a.ok=true;a.err=null;
       usages[a.email]={...clone(usages[state.accounts[0].email]),identity_key:a.identity_key,summary:{lifetimeTokens:5483200,currentStreakDays:3,longestStreakDays:10,peakDailyTokens:210000},dailyUsageBuckets:usages[state.accounts[0].email].dailyUsageBuckets.map(b=>({...b,tokens:Math.round(b.tokens*.3)}))};
     }
-    if(which==='first-location'){state.accounts=[];state.current=null;state.pending=null;state.location={current:'C:\\Users\\demo\\Downloads\\ChatGPTnx',recommended:'D:\\ChatGPTnx',can_relocate:true};usages={};}
+    if(which==='first-location'||which==='first-location-single'){state.accounts=[];state.current=null;state.pending=null;state.location={current:'C:\\Users\\demo\\Downloads\\ChatGPTnx',recommended:'D:\\ChatGPTnx',can_relocate:which==='first-location'};usages={};}
     if(which==='first-waiting'){state.accounts=[];state.current=null;state.pending=null;state.chatgpt_running=true;usages={};}
     if(which==='first-saving'){state.accounts=[];state.current=null;state.pending='first-account@example.com';state.operation={kind:'adopt',phase:'正在保存账号快照'};usages={};}
     if(which==='first-failed'){state.accounts=[];state.current=null;state.pending='first-account@example.com';state.last_error={id:'first-save-error',message:'演示：保存失败。',code:(new URLSearchParams(window.NX_PREVIEW_QUERY??location.search).get('failure')||'write')};usages={};}

@@ -590,7 +590,8 @@
     sheet.dataset.page=ui.page;
     const oldErrors=preserve?[...sheet.querySelectorAll('#form-error,#credential-error,#terminal-profile-error')].map(node=>[node.id,node.textContent]):[];
     const oldFields=[...sheet.querySelectorAll('.field')].map(n=>({node:n,id:n.id,value:n.value,invalid:n.getAttribute('aria-invalid'),focused:n===document.activeElement,start:n.selectionStart,end:n.selectionEnd}));
-    const markup=pageHead(title,headActions)+`<div class="sheet-body ${cls}">${statusRegion()}${body}</div>`+(foot?`<footer class="sheet-foot ${footClass}">${foot}</footer>`:'');
+    const bodyClass=foot&&ui.page!=='update'?`${cls} flow-body`:cls;
+    const markup=pageHead(title,headActions)+`<div class="sheet-body ${bodyClass}">${statusRegion()}${body}</div>`+(foot?`<footer class="sheet-foot ${footClass}">${foot}</footer>`:'');
     // Keep shared identity nodes alive across routes. New routes reset input
     // nodes and scroll; passive state refreshes preserve both.
     patchHTML(sheet,markup,{preserveFields:preserve});

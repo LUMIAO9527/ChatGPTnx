@@ -18,6 +18,7 @@ def selector(value, **extra):return {'click':value,**extra}
 
 G='01 · 首次使用与连接'
 add(G,'first-location','首次引导 · 选择程序文件夹',scenario='first-location',note='首次启动先选程序文件夹；推荐 D:\\ChatGPTnx，点击位置卡片可更换。')
+add(G,'first-location-single','首次引导 · 继续使用当前位置',scenario='first-location-single')
 add(G,'first-run','首次引导 · 桌面未启动',scenario='first-run',note='全屏流程；不显示空账号列表。')
 add(G,'first-waiting','首次引导 · 等待登录',scenario='first-waiting')
 add(G,'first-account','首次引导 · 检测到账号',scenario='empty')
@@ -96,6 +97,8 @@ add(G,'resume-clear','清理已结束记录 · 确认',route='resume',scenario='
 
 G='08 · 账号操作与确认'
 for key,label,sc in [('add-confirm','添加账号 · 导入登录资料',None),('add-opening','添加账号 · 正在打开','adding-opening'),('add-waiting','添加账号 · 等待登录','adding-home'),('add-ready','添加账号 · 登录就绪','adding-ready'),('add-unchanged','添加账号 · 仍是原账号','adding-unchanged'),('add-existing','添加账号 · 已在清单','adding-existing'),('add-saving','添加账号 · 保存中','adding-saving'),('add-cancelling','添加账号 · 恢复原账号','adding-cancelling')]:add(G,key,label,route='add',scenario=sc)
+add(G,'add-done','添加账号 · 完成',route='add',
+    steps=[click('start-add',wait=1100),{'simulate':'login','wait':750},{'waitFor':'[data-action="finish-add-view"]'}])
 for key,label,sc in [('reauth','重新登录 · 重启确认','reauth'),('reauth-login','重新登录 · 等待验证','reauth-login'),('reauth-saving','重新登录 · 验证中','reauth-saving'),('reauth-cancelling','重新登录 · 恢复原账号','reauth-cancelling')]:add(G,key,label,route='reauth',scenario=sc,email='remote@example.com')
 add(G,'switch-confirm','切换账号 · 确认',route='confirm')
 add(G,'relay-confirm','账号接力 · 确认',route='confirm',kind='relay')
@@ -209,7 +212,7 @@ from urllib.parse import parse_qs
 for case in CASES:
     query=parse_qs(case['query']);scenario=query.get('scenario',[''])[0]
     expected=case['route']
-    if case['id'] in {'first-location','first-run','first-waiting','first-account','first-saving','first-failed','first-launch-pending','first-launch-failed','first-launch-done','first-recheck','brand-onboarding','connection-error'}:expected='onboarding'
+    if case['id'] in {'first-location','first-location-single','first-run','first-waiting','first-account','first-saving','first-failed','first-launch-pending','first-launch-failed','first-launch-done','first-recheck','brand-onboarding','connection-error'}:expected='onboarding'
     overrides={'detail-date-entry':'detail','detail-date-saved':'detail','resume-clear':'resume-clear','switch-error':'confirm','resume-message-saved':'settings','inline-resume':'resume'}
     expected={'automation':'settings','notifications':'settings','relay-accounts':'settings','hotkeys':'settings','archives':'settings','resume-message':'settings','edit':'detail'}.get(expected,expected)
     case['expected']=overrides.get(case['id'],expected)
@@ -443,6 +446,13 @@ for key,label,route,flow,scenario in [
     CASES[-1]['expected']=route
 add(G,'data-first-import','首次使用 · 从备份导入',scenario='first-run',steps=[click('transfer-import')])
 CASES[-1]['expected']='data-import'
+for stage,label in [('reading','读取 JSON'),('review','识别结果'),('empty','没有可导入的凭据'),
+                    ('error','无法读取文件'),('saving','正在导入'),('done','导入完成')]:
+    steps=[click('import-credential-open')]
+    if stage in {'saving','done'}:
+        steps.append(click('import-credential-save'))
+    add(G,'credential-'+stage,'导入已有凭据 · '+label,route='add',flow='credential-'+stage,steps=steps)
+    CASES[-1]['expected']='credential-import'
 
 G='18 · 列表展开与分页'
 add(G,'early-anchor-paged','接力预热 · 账号分页',route='settings',scenario='many',steps=[selector('[data-disclosure="early-anchor"] > summary')])

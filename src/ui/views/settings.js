@@ -158,12 +158,14 @@ window.NXViews.update = c => {
   return {title:'版本更新',cls:'update-body',
     body:`<section class="update-identity">${c.brandMark('update-mark')}<h3 class="update-brand">ChatGPTnx</h3><p class="update-version">当前版本 ${esc(data.version||window.NX_CONFIG.version)}</p>
       <button class="control control--large update-github" data-action="open-github" title="github.com/LUMIAO9527/ChatGPTnx">${icon('github')}<span>GitHub 项目</span>${icon('external')}</button></section>
-      <button id="update-primary" class="control control--large primary update-primary${action==='install-update'?' control--confirmation':''}" data-action="${action}" aria-busy="${working}" aria-describedby="update-description update-context" ${disabled?'disabled':''}>${icon(!working&&action==='download-update'?'download':'refresh',working?'spinner':'')}<span>${esc(label)}</span></button>
       <section class="update-state" aria-live="polite"><h3 class="update-message">${esc(stateTitle)}</h3>
       <div class="update-release" data-disclosure="update-notes"><div id="update-description" class="update-description">${versionEntry}</div>
       <div id="update-notes-body" class="update-notes-body" tabindex="0" role="region" aria-label="更新内容" ${notesOpen?'':'hidden'}>${esc(u.notes||'')}</div></div>
-      <div class="update-tools" ${status==='downloading'||contextMessage?'':'hidden'}><button class="control control--large update-cancel" data-action="cancel-update-download" ${status==='downloading'?'':'hidden'}>取消下载</button>
+      <div class="update-tools" ${status==='downloading'||contextMessage?'':'hidden'}>
       <p id="update-context" class="update-context" aria-live="polite" ${contextMessage?'':'hidden'}>${esc(contextMessage||'')}</p>
-      <progress class="update-progress" max="100" value="${Number(u.progress)||0}" aria-label="更新下载进度" ${status==='downloading'?'':'hidden'}></progress></div></section>`,
-    foot:'<p class="update-preserve">更新后保留账号与设置</p>',footClass:'update-footer'};
+      <progress class="update-progress" max="100" value="${Number(u.progress)||0}" aria-label="更新下载进度" ${status==='downloading'?'':'hidden'}></progress></div></section>
+      <p class="update-preserve">更新后保留账号与设置</p>`,
+    foot:`${status==='downloading'?'<button class="control control--large secondary update-cancel" data-action="cancel-update-download">取消下载</button>':''}
+      <button id="update-primary" class="control control--large primary update-primary${action==='install-update'?' control--confirmation':''}" data-action="${action}" aria-busy="${working}" aria-describedby="update-description update-context" ${disabled?'disabled':''}>${icon(!working&&action==='download-update'?'download':'refresh',working?'spinner':'')}<span>${esc(label)}</span></button>`,
+    footClass:'update-footer'};
 };

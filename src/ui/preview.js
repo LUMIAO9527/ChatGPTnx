@@ -95,6 +95,18 @@
       const gap=notes.getBoundingClientRect().top-toggle.getBoundingClientRect().bottom;
       if(gap<0||gap>8.5||notes.parentElement!==toggle.closest('.update-release'))problems.push('更新说明与版本入口脱节');
     }
+    const footer=surface?.querySelector(':scope > :is(.onboarding-foot,.sheet-foot)');
+    if(footer&&!footer.__nxMotionOwned&&!footer.querySelector('[style*="position: fixed"]')){
+      const panel=app.getBoundingClientRect(), actions=[...footer.querySelectorAll(':scope > button:not([hidden])')];
+      const boxes=actions.map(button=>button.getBoundingClientRect()), css=getComputedStyle(footer);
+      const width=(panel.width-40-Math.max(0,boxes.length-1)*8)/boxes.length;
+      if(!boxes.length||parseFloat(css.borderTopWidth)!==0||
+        boxes.some((box,i)=>Math.abs(box.bottom-panel.bottom+20)>.5||Math.abs(box.height-40)>.5||
+          Math.abs(box.width-width)>.5||Math.abs(box.left-panel.left-20-i*(width+8))>.5)||
+        actions.some(button=>{const style=getComputedStyle(button);return style.fontSize!=='12px'||style.borderRadius!=='15px'||style.paddingInlineStart!=='10px'||style.paddingInlineEnd!=='10px';})){
+        problems.push('流程底部操作区尺寸、对齐或分割线不一致');
+      }
+    }
     const controls=[];
     for(const button of surface?.querySelectorAll('button,summary')||[]) {
       if(button.__nxLocalMotionOwned||button.__nxMotionOwned||button.closest('[hidden],[inert],details:not([open]) .disclosure-body')||!button.getBoundingClientRect().height)continue;
@@ -126,7 +138,7 @@
     }
     if(surface?.querySelector('.resume-session-stats')||[...surface?.querySelectorAll('.resume-summary > strong')||[]].some(n=>n.textContent.includes('已接续')))problems.push('接续记录保留了多余汇总文字');
     const regions={};
-    for(const selector of ['.header','.current-card','.relay','.section-link','.account-list','.row','.row .avatar','.footer','.sheet-head [data-action="back"]','.update-identity','.update-mark','.update-brand','.update-version','.update-github','.update-primary','.update-state','.update-description','.update-footer']){
+    for(const selector of ['.header','.current-card','.relay','.section-link','.account-list','.row','.row .avatar','.footer','.onboarding-foot','.sheet-foot','.sheet-head [data-action="back"]','.update-identity','.update-mark','.update-brand','.update-version','.update-github','.update-primary','.update-state','.update-description','.update-footer']){
       const node=surface?.querySelector(selector);
       if(node&&node.getBoundingClientRect().height)regions[selector]=bounds(node);
     }
@@ -322,7 +334,7 @@
     if(step.example){window.NXDemoQR.example(step.example);return;}
     if(typeof step.motion==='boolean'){window.NXMotion.setEnabled(step.motion);await wait(step.wait??40);return;}
     if(step.simulate){window.NXDemo.simulate(step.simulate);await window.NXPreview.refresh();await wait(step.wait??80);return;}
-    const target=step.click||step.fill||step.hover||step.scroll;
+    const target=step.click||step.fill||step.hover||step.scroll||step.waitFor;
     let node;
     for(let attempt=0;attempt<40;attempt++){
       node=document.querySelector(target);

@@ -204,7 +204,7 @@ window.NXDataTransfer = (() => {
   }
   function credentialView(c){
     const {accounts,issues,working,error,added}=state.credential;
-    const chooser=button(c,accounts?'重选 JSON 文件':'选择 JSON 文件','import-credential-choose',
+    const chooser=button(c,working==='read'?'正在读取…':accounts?'重选 JSON 文件':'选择 JSON 文件','import-credential-choose',
       {secondary:!!accounts,disabled:!!working});
     let body,foot;
     if(added!==null){
@@ -212,11 +212,12 @@ window.NXDataTransfer = (() => {
       foot=button(c,'查看账号','import-finish');
     }else if(working==='read'){
       body=outcome(c,'选择登录凭据','可同时选择多个 JSON 文件。','',true);
+      foot=chooser;
     }else if(accounts){
       const rows=window.NXComponents.pagedList(c,'credential-accounts',accounts,row=>
         `<div class="transfer-account collection-row"><span class="transfer-copy"><strong title="${c.esc(row.email)}">${c.esc(row.email)}</strong><small title="${c.esc(row.source)}">${c.esc(row.source)}</small></span></div>`,
         {label:'识别成功的账号'});
-      body=`<h3 class="transfer-intro">识别成功 ${accounts.length} 个账号</h3>${accounts.length?rows:''}`;
+      body=`<h3 class="transfer-section-title">识别成功 ${accounts.length} 个账号</h3>${accounts.length?rows:''}`;
       foot=chooser+button(c,working==='save'?'正在导入…':'全部导入','import-credential-save',
         {disabled:!!working||!accounts.length});
     }else{
@@ -228,7 +229,7 @@ window.NXDataTransfer = (() => {
         const title=row.email?`${row.email} · ${row.source}`:row.source;
         return `<div class="transfer-account collection-row"><span class="transfer-copy"><strong title="${c.esc(title)}">${c.esc(title)}</strong><small title="${c.esc(row.problem)}">${c.esc(row.problem)}</small></span></div>`;
       },{label:'跳过的凭据'});
-      body+=`<h3 class="transfer-help">跳过 ${issues.length} 项</h3>${rows}`;
+      body+=`<h3 class="transfer-section-title">跳过 ${issues.length} 项</h3>${rows}`;
     }
     if(error)body+=`<p class="transfer-error" role="alert">${c.esc(error)}</p>`;
     return {title:'导入已有凭据',body,foot,cls:'transfer-body',footClass:'transfer-footer'};
