@@ -10,7 +10,7 @@ import time
 import uuid
 
 from .desktop_resume import attempt_continuation, title_prefixes, latest_turn, THREAD_ID, desktop_task_events
-from .task_metadata import task_metadata
+from .task_metadata import desktop_exclusion, task_metadata
 from .quota_policy import number
 from .storage import atomic_bytes, load_owned_document, account_identity_key
 
@@ -387,7 +387,7 @@ class ResumeCoordinator:
                    (s.get('switched_at') or time.time()) + PENDING_SECONDS]
         return matches[0] if len(matches) == 1 else None
 
-    def note_limit_events(self, events, origin, auto_enabled):
+    def note_limit_events(self, events, origin, auto_enabled, *, active_since=None):
         events = desktop_task_events(self.paths.home, events)
         if not events:
             return
@@ -409,6 +409,8 @@ class ResumeCoordinator:
                     continue
                 started = int(event.get('started_at') or 0)
                 completed = int(event.get('completed_at') or 0)
+                if not origin or (active_since is not None and started < active_since):
+                    continue
                 crossed_switch = any(s.get('switched_at') and s.get('origin') != s.get('target')
                                      and started <= s['switched_at'] <= completed
                                      for s in self.sessions) if started and completed else False
@@ -431,8 +433,8 @@ class ResumeCoordinator:
             self._save()
         self.wake.set()
 
-    def _skip_subagent_work(self):
-        """Retire queued background-agent work without changing old outcomes."""
+    def _skip_external_work(self):
+        """Recheck saved work against the current thread index before dispatch."""
         waiting = [(session, item) for session in self.sessions
                    if session.get('phase') in ('switching', 'resuming')
                    for item in session.get('items', []) if item.get('state') == 'waiting']
@@ -440,13 +442,14 @@ class ResumeCoordinator:
         if not ids:
             return
         metadata = task_metadata(self.paths.home, ids)
-        hidden = {key for key, value in metadata.items() if value.get('kind') == 'subagent'}
+        hidden = {key: reason for key, value in metadata.items()
+                  if (reason := desktop_exclusion(value))}
         if not hidden:
             return
         self.pending = [p for p in self.pending if p['thread_id'] not in hidden]
         for session, item in waiting:
             if item['thread_id'] in hidden:
-                item.update(state='skipped', reason='subagent_task', next_try=0,
+                item.update(state='skipped', reason=hidden[item['thread_id']], next_try=0,
                             retry_authorized=False)
                 session['updated_at'] = time.time()
                 if all(i['state'] in TERMINAL for i in session['items']):
@@ -456,7 +459,7 @@ class ResumeCoordinator:
     def limit_groups(self):
         now = time.time()
         with self.lock:
-            self._skip_subagent_work()
+            self._skip_external_work()
             if self._prune():
                 self._save()
             groups = {}
@@ -567,7 +570,8 @@ class ResumeCoordinator:
 
     def _queue_automatic_retry(self, session, item, reason, now, record=None):
         """Retry only a proven no-send failure or a confirmed terminal turn."""
-        if task_metadata(self.paths.home, [item.get('thread_id')]).get(item.get('thread_id'), {}).get('kind') == 'subagent':
+        thread_id = item.get('thread_id')
+        if desktop_exclusion(task_metadata(self.paths.home, [thread_id]).get(thread_id, {})):
             return False
         delay = auto_retry_delay(reason, item.get('attempts'))
         if (delay is None or self.blocked or session.get('phase') == 'cancelled' or
@@ -628,7 +632,7 @@ class ResumeCoordinator:
                         changed = True
             if changed:
                 self._save()
-            self._skip_subagent_work()
+            self._skip_external_work()
             if not self.settings().get('task_continuation') or self.desktop_transitioning():
                 return None
             for session in self.sessions:
@@ -867,8 +871,11 @@ class ResumeCoordinator:
 
     def retry_task(self, session_id, thread_id):
         """Explicitly retry a safe pre-dispatch failure or a confirmed failed turn."""
-        if task_metadata(self.paths.home, [thread_id]).get(thread_id, {}).get('kind') == 'subagent':
+        excluded = desktop_exclusion(task_metadata(self.paths.home, [thread_id]).get(thread_id, {}))
+        if excluded == 'subagent_task':
             return {'ok': False, 'error': '后台子任务不单独接续，请查看所属主任务'}
+        if excluded == 'external_task':
+            return {'ok': False, 'error': '请在任务所属的客户端接续'}
         with self.lock:
             if self.blocked:
                 return {'ok': False, 'error': '接续记录无法验证，请先恢复记录备份'}

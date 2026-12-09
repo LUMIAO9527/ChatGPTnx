@@ -11,6 +11,7 @@ _ID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 _THREAD_ID = re.compile(_ID + r'\Z')
 _ROLLOUT_ID = re.compile(r'(?:^|[_-])(' + _ID + r')\.jsonl\Z')
 _AGENT_PATH = re.compile(r'/root(?:/[A-Za-z0-9_.-]+)*\Z')
+DESKTOP_ORIGINATORS = frozenset({'codex desktop', 'codex_desktop', 'codex_work_desktop'})
 
 
 def _valid_id(value):
@@ -19,7 +20,15 @@ def _valid_id(value):
 
 def _unknown():
     return {'kind': 'unknown', 'title': None, 'parent_id': None,
-            'agent_path': None, 'canonical_id': None}
+            'agent_path': None, 'canonical_id': None, 'originator': None}
+
+
+def desktop_exclusion(info):
+    if info.get('kind') == 'subagent':
+        return 'subagent_task'
+    if info.get('originator') and info['originator'].casefold() not in DESKTOP_ORIGINATORS:
+        return 'external_task'
+    return None
 
 
 def _title(name, title):
@@ -83,7 +92,7 @@ def task_metadata(home, ids):
             # Fetch only display/relationship metadata; never first_user_message,
             # preview, tool definitions, history item_json, or rollout contents.
             fields = ['id']
-            for field in ('name', 'title', 'source', 'thread_source', 'agent_path', 'rollout_path'):
+            for field in ('name', 'title', 'source', 'thread_source', 'agent_path', 'rollout_path', 'originator'):
                 fields.append(field if field in columns else 'NULL')
             rows = db.execute('SELECT ' + ','.join(fields) + ' FROM threads').fetchall()
             edge_columns = {row[1] for row in db.execute('PRAGMA table_info(thread_spawn_edges)')}
@@ -98,18 +107,19 @@ def task_metadata(home, ids):
     for requested_id in valid:
         matches = []
         for row in rows:
-            canonical, _, _, _, _, _, rollout = row
+            canonical, _, _, _, _, _, rollout, _ = row
             alias = _ROLLOUT_ID.search(rollout) if isinstance(rollout, str) else None
             if canonical == requested_id or (alias and alias[1] == requested_id):
                 matches.append(row)
         if len(matches) != 1 or not _valid_id(matches[0][0]):
             continue
-        canonical, name, title, source, thread_source, agent_path, _ = matches[0]
+        canonical, name, title, source, thread_source, agent_path, _, originator = matches[0]
         kind, parent, source_path = _source(source, thread_source)
         candidates = parents.get(canonical, set()).copy()
         if parent:
             candidates.add(parent)
         parent = next(iter(candidates)) if len(candidates) == 1 and canonical not in candidates else None
         result[requested_id] = {'kind': kind, 'title': _title(name, title), 'parent_id': parent,
-            'agent_path': _agent_path(agent_path) or source_path, 'canonical_id': canonical}
+            'agent_path': _agent_path(agent_path) or source_path, 'canonical_id': canonical,
+            'originator': originator.strip() if isinstance(originator, str) and len(originator) <= 80 else None}
     return result

@@ -5,6 +5,7 @@ import re
 
 DEFAULTS = {'appearance': 'system', 'window_material': 'glass', 'autostart': False,
             'auto_relay': False, 'auto_relay_excluded': [],
+            'terminal_profiles': '', 'orca_relay': False,
             'early_anchor': False, 'early_anchor_accounts': [],
             'task_continuation': True, 'resume_message': '继续',
             'resume_transport': 'desktop_ui',
@@ -29,6 +30,8 @@ def valid_setting(key, value):
     if key == 'resume_message':
         return (isinstance(value, str) and value == value.strip()
                 and 1 <= len(value) <= 200 and value.isprintable())
+    if key == 'terminal_profiles':
+        return isinstance(value, str) and len(value) <= 2048 and (not value or value.isprintable())
     if key == 'resume_source_thread_id':
         return isinstance(value, str) and (value == '' or bool(re.fullmatch(
             r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', value)))

@@ -77,7 +77,7 @@ window.NXComponents = (() => {
     {key:'autostart', label:'开机自启'},
   ];
   const automation = [
-    {key:'auto_relay', label:'额度耗尽时自动接力'},
+    {key:'auto_relay', label:'桌面账号额度耗尽时自动接力'},
     {key:'task_continuation', label:'切号后自动接续任务'},
   ];
   const notifications = [

@@ -232,7 +232,7 @@ class Paths:
         self.data = self.root / '_data'
         self.snapshots = self.root / 'snapshots'
         self.order = self.root / 'accounts.txt'
-        self.home = (codex_home or Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))).expanduser().resolve()
+        self.home = (codex_home or Path.home() / '.codex').expanduser().resolve()
         self.auth = self.home / 'auth.json'
         self.ps1 = self.resources / 'switch_account.ps1'
         self.desktop_resume_ps1 = self.resources / 'continue_in_desktop.ps1'

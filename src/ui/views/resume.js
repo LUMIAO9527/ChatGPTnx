@@ -16,6 +16,7 @@ window.NXResumeDisplay=(()=>{
       resume_state_unavailable:'接续记录无法验证，已停止自动接续',legacy_route_removed:'旧接续路径已停用，请查看原任务',
       duplicate_attempt:'该回合已处理，未重复操作',
       subagent_task:'后台子任务，不单独接续',
+      external_task:'请在原客户端接续',
       desktop_bridge_ambiguous:'存在多个桌面桥接，未发送消息',
       resume_source_unavailable:'接续连接暂不可用，请打开一条主任务后重试',
       native_turn_resumed:'原任务已恢复运行',

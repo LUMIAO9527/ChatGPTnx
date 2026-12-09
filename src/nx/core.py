@@ -31,6 +31,7 @@ from .quota_policy import complete_windows, fresh_windows, known_windows, usable
 from .settings import valid_setting
 from .diagnostics import Diagnostics, query_summary
 from .reset_credits import ResetCredits, MESSAGES as RESET_MESSAGES
+from .relay_scope import OrcaProfiles, ScopeUnavailable, TerminalProfiles, choose
 
 
 class SaveFailure(RuntimeError):
@@ -193,6 +194,10 @@ class Service:
         self._relay_wait_attempt_after = 0.0
         self.auto_relay_attempt = None
         self.auto_relay_retry_after = 0.0
+        self._desktop_binding = None
+        self._desktop_binding_since = time.time()
+        self._terminal_status = {}
+        self._terminal_probe_after = {}
         self.hotkey_status = {}
         self._cancel_event = None
         self.desktop_gate = threading.Lock()
@@ -277,7 +282,7 @@ class Service:
             with self.lock:
                 maintenance = bool(self.operation and (self.operation.get('background')
                                                         or self.operation.get('interruptible')))
-                if maintenance and self._cancel_event:
+                if not background and maintenance and self._cancel_event:
                     self._cancel_event.set()
             # A foreground click may arrive just after show() asked automatic
             # maintenance to stop. Waiting here blocks only the bridge worker,
@@ -389,6 +394,7 @@ class Service:
             accounts.append(item)
         with self.lock:
             raw_op = copy.deepcopy(self.operation)
+            terminal_status = self._terminal_status.copy()
         op = None if raw_op and raw_op.get('background') else raw_op
         try:
             from .desktop import chatgpt_running
@@ -435,6 +441,7 @@ class Service:
                 'hotkeys': [{'email': email, 'shortcut': hotkeys.get(email),
                              'registered': self.hotkey_status.get(email)} for email in emails],
                 'settings': settings, 'relay_wait': self.state.get('relay_wait'),
+                'terminal_relay': terminal_status,
                 'relay_email': recommended.get('email') if recommended else None,
                 'auto_relay_email': automatic['email'] if automatic and current_email not in excluded else None,
                 'relay_order': [a['email'] for a in ranked_all],
@@ -1184,6 +1191,7 @@ class Service:
                     self.phase('核验本地凭据')
                     if self.accounts.current() != email:
                         raise RuntimeError('切换后账号身份未匹配；没有标记为成功')
+                    self._observe_desktop_account()
                     self._record_current()
                     with self.lock:
                         if self.relay_pick == email:
@@ -1315,7 +1323,7 @@ class Service:
         return bool(result.get('accepted'))
 
     def auto_relay_on_usage_limit(self, observed_current, events=()):
-        """Relay on an exact task limit error even while quota cache is stale."""
+        """Use a task failure to prompt an account-specific quota read."""
         data = self.get_data()
         settings = data.get('settings') or {}
         if not settings.get('auto_relay'):
@@ -1330,7 +1338,10 @@ class Service:
             return {'ok': True, 'accepted': False, 'reason': 'cooldown'}
         account = next((a for a in data['accounts'] if a['email'] == observed_current), None)
         target = data.get('auto_relay_email')
-        if target:
+        observed_at = max((int(event.get('created_at') or 0) for event in events), default=0)
+        confirmed = (account and fresh_windows(account) and account['fetched_at'] >= observed_at)
+        exhausted = confirmed and any(window['used'] >= 100 for window in account['windows'])
+        if exhausted and target:
             result = self._switch(target, 'auto-limit', failure_events=events,
                                   expected_current=observed_current)
             if result.get('accepted'):
@@ -1343,13 +1354,105 @@ class Service:
             isinstance((account or {}).get('fetched_at'), (int, float)) and
             account['fetched_at'] >= int(event.get('created_at', 0))
             for event in events))
-        if reset_confirmed and account and relay_candidates([account], None):
+        if reset_confirmed and confirmed and relay_candidates([account], None):
             if settings.get('task_continuation') and self.resumer.recover_current(observed_current):
                 self.log.info('auto_relay_current_recovered')
                 return {'ok': True, 'accepted': True, 'recovered_current': True}
             self.resumer.discard_origin(observed_current)
             return {'ok': True, 'accepted': False, 'reason': 'current_recovered'}
+        if not confirmed or not exhausted:
+            return {'ok': True, 'accepted': False, 'reason': 'confirm_quota' if not confirmed else 'quota_available'}
         return {'ok': True, 'accepted': False, 'reason': 'no_candidate'}
+
+    def _terminal_feedback(self, key, message):
+        with self.lock:
+            if self._terminal_status.get(key) == message:
+                return
+            self._terminal_status[key] = message
+        self.notify()
+
+    def _terminal_accounts(self, selection):
+        """Match the NX quota roster to this client's signed-in account and workspace."""
+        desktop = self.accounts.current()
+        available = {}
+        for email in self.accounts.all():
+            path = self.paths.auth if email == desktop else self.paths.snapshot(email)
+            signed_in, workspace = identity(path)
+            if not signed_in or signed_in.casefold() != email.casefold() or not workspace:
+                continue
+            matches = [login for login in selection.accounts if login.key == (email.casefold(), workspace)]
+            if len(matches) == 1:
+                available[email] = matches[0]
+        return available
+
+    def _terminal_scope_tick(self, setting, config, connector):
+        try:
+            selection = connector.read()
+        except ScopeUnavailable as error:
+            self._terminal_feedback(setting, str(error))
+            return
+        if not selection.current:
+            self._terminal_feedback(setting, '等待由此客户端启动的独立账号')
+            return
+        bindings = self._terminal_accounts(selection)
+        origin = next((email for email, login in bindings.items() if login == selection.current), None)
+        excluded = self.state.get('settings')['auto_relay_excluded']
+        if not origin or origin in excluded:
+            self._terminal_feedback(setting, '当前账号未参与 NX 接力')
+            return
+        now = time.monotonic()
+        key = setting, selection.scope, selection.current
+        previous, retry_at = self._terminal_probe_after.get(setting, (None, 0))
+        if previous == key and now < retry_at:
+            return
+        self._terminal_feedback(setting, f'当前选择 {origin}')
+        cached = self.state.get('cache')['accounts']
+        before = next((account for account in cached if account['email'] == origin), {})
+        if fresh_windows(before) and time.time() - before['fetched_at'] < 45 and all(
+                window['used'] < 100 for window in before['windows']):
+            return
+
+        cancel = threading.Event()
+
+        def still_enabled(target=None):
+            settings = self.state.get('settings')
+            return (not self.stop.is_set() and not cancel.is_set() and settings.get(setting) == config
+                    and origin not in settings['auto_relay_excluded']
+                    and target not in settings['auto_relay_excluded'])
+
+        def work():
+            source = self._refresh(origin, cancel).get(origin, {})
+            if not still_enabled() or source.get('identity_verified') is not True or not fresh_windows(source):
+                return
+            if all(window['used'] < 100 for window in source['windows']):
+                return
+            candidates = [account for account in self.state.get('cache')['accounts'] if account['email'] in bindings]
+            eligible = relay_candidates(candidates, origin, self.state.get('settings')['auto_relay_excluded'])
+            if not eligible:
+                self._terminal_feedback(setting, '当前账号额度已耗尽，等待可用账号')
+                return
+            email = eligible[0]['email']
+            target = self._refresh(email, cancel).get(email, {})
+            if not still_enabled(email) or target.get('identity_verified') is not True or not fresh_windows(target):
+                return
+            if not relay_candidates([target], origin) or self._terminal_accounts(selection) != bindings:
+                return
+            if choose(connector, selection, bindings[email]):
+                self._terminal_feedback(setting, f'下一次启动使用 {email}')
+                self.log.info('terminal_account_selected client=%s', setting)
+
+        result = self.begin('terminal-relay', origin, work, background=True,
+                            interruptible=True, cancel_event=cancel)
+        if result.get('accepted'):
+            self._terminal_probe_after[setting] = (key, now + 60)
+
+    def poll_terminal_relays(self):
+        settings = self.state.get('settings')
+        profiles = settings['terminal_profiles']
+        if profiles:
+            self._terminal_scope_tick('terminal_profiles', profiles, TerminalProfiles(profiles, self.paths.auth))
+        if settings['orca_relay']:
+            self._terminal_scope_tick('orca_relay', True, OrcaProfiles())
 
     @staticmethod
     def _next_relay_reset_at(accounts, excluded=(), now=None):
@@ -1966,12 +2069,24 @@ class Service:
         if not isinstance(changes, dict):
             return {'ok': False, 'error': '设置格式不合法'}
         writable = {'appearance', 'notify_low', 'notify_reset_expiry', 'notify_credential',
-                    'auto_relay', 'early_anchor', 'task_continuation', 'resume_message'}
+                    'auto_relay', 'early_anchor', 'task_continuation', 'resume_message',
+                    'terminal_profiles', 'orca_relay'}
         if any(key not in writable or not valid_setting(key, value) for key, value in changes.items()):
             return {'ok': False, 'error': '设置项或值不合法'}
         allowed = changes
+        if allowed.get('terminal_profiles'):
+            try:
+                root = Path(allowed['terminal_profiles'])
+                resolved = root.resolve()
+                if not root.is_absolute() or resolved == self.paths.home or self.paths.home in resolved.parents:
+                    return {'ok': False, 'error': '请选择桌面端登录目录以外的终端配置目录'}
+            except (OSError, ValueError):
+                return {'ok': False, 'error': '终端配置目录无效'}
         with self.lock:
             self.state.setting(**allowed)
+            for setting in ('terminal_profiles', 'orca_relay'):
+                if setting in allowed:
+                    self._terminal_status.pop(setting, None)
         if allowed.get('task_continuation') is False:
             self.resumer.cancel_active()
         else:
@@ -2134,9 +2249,22 @@ class Service:
         self.notify()
         return {'ok': True, 'meta': saved[email]}
 
-    def _record_usage_limit_events(self, events):
-        settings = self.state.get('settings')
+    def _observe_desktop_account(self):
         origin = self.accounts.current()
+        key = account_identity_key(self.paths.auth, origin) if origin else None
+        with self.lock:
+            if key != self._desktop_binding:
+                self._desktop_binding = key
+                self._desktop_binding_since = time.time()
+            return origin, self._desktop_binding_since
+
+    def _record_usage_limit_events(self, events):
+        from .desktop_resume import desktop_task_events
+        events = desktop_task_events(self.paths.home, events, require_origin=True)
+        if not events:
+            return
+        settings = self.state.get('settings')
+        origin, active_since = self._observe_desktop_account()
         account = next((a for a in self.state.get('cache').get('accounts', [])
                         if a.get('email') == origin), None)
         exhausted = [w.get('resets_at') for w in (account or {}).get('windows') or []
@@ -2147,7 +2275,8 @@ class Service:
         self.resumer.note_limit_events(
             events, origin,
             settings.get('auto_relay') and
-            origin not in set(settings.get('auto_relay_excluded') or []))
+            origin not in set(settings.get('auto_relay_excluded') or []),
+            active_since=active_since)
         self.log.info('usage_limit_event_detected tasks=%d',
                       len(events))
 
@@ -2189,6 +2318,7 @@ class Service:
             delay = 1
             while not self.stop.wait(delay):
                 try:
+                    self._observe_desktop_account()
                     watcher.poll(self._record_usage_limit_events)
                     if not watcher.available:
                         raise RuntimeError('history_unavailable')
@@ -2199,6 +2329,11 @@ class Service:
                         result = self.auto_relay_on_usage_limit(origin, group['events'])
                         if result.get('accepted'):
                             self.resumer.defer_limit(origin, 5)
+                        elif result.get('reason') == 'confirm_quota':
+                            refresh = self.refresh(origin, background=True)
+                            self.resumer.defer_limit(origin, 15 if refresh.get('accepted') else 5)
+                        elif result.get('reason') == 'quota_available':
+                            self.resumer.defer_limit(origin, 60)
                         elif result.get('reason') == 'no_candidate' and not group['refreshed']:
                             refresh = self.refresh(background=True)
                             accepted = bool(refresh.get('accepted'))
@@ -2228,6 +2363,14 @@ class Service:
                     delay = self.diagnostics.monitor_failed(error, watcher.failure if not watcher.available else None)
                     self.notify()
         threading.Thread(target=watch_usage_limit, name='nx-limit-watch', daemon=True).start()
+
+        def watch_terminals():
+            while not self.stop.wait(15):
+                try:
+                    self.poll_terminal_relays()
+                except (OSError, RuntimeError, ValueError) as error:
+                    self.log.warning('terminal_relay_poll_failed type=%s', type(error).__name__)
+        threading.Thread(target=watch_terminals, name='nx-terminal-watch', daemon=True).start()
 
         def loop():
             # Refresh the roster slowly. Near exhaustion, probe only the active

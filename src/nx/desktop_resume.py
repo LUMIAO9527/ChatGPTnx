@@ -16,17 +16,21 @@ THREAD_ID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 from .history_store import latest_database, read_only as _read_only
 from .resume_policy import message_resume_eligible, turn_failure_reason
 from .storage import fingerprint
-from .task_metadata import task_metadata
+from .task_metadata import desktop_exclusion, task_metadata
 
 
-def desktop_task_events(home, events):
-    """Exclude only explicitly identified background agents, not unknown tasks."""
+def desktop_task_events(home, events, *, require_origin=False):
+    """Scope shared history to desktop tasks. Legacy records can still be located by ID."""
     events = list(events)
     if not events:
         return events
     metadata = task_metadata(home, [event.get('thread_id') for event in events])
-    return [event for event in events
-            if metadata.get(event.get('thread_id'), {}).get('kind') != 'subagent']
+    result = []
+    for event in events:
+        info = metadata.get(event.get('thread_id'), {})
+        if not desktop_exclusion(info) and (not require_origin or info.get('originator')):
+            result.append(event)
+    return result
 
 
 def _history(home):
@@ -248,8 +252,9 @@ def attempt_continuation(home, script, item, stop, log):
         return 'failed', 'shutting_down'
     if not all(THREAD_ID.fullmatch(str(v)) for v in (thread_id, turn_id)):
         return 'failed', 'invalid_task_id'
-    if task_metadata(home, [thread_id]).get(thread_id, {}).get('kind') == 'subagent':
-        return 'skipped', 'subagent_task'
+    excluded = desktop_exclusion(task_metadata(home, [thread_id]).get(thread_id, {}))
+    if excluded:
+        return 'skipped', excluded
     record = latest_turn(home, thread_id)
     route, outcome = continuation_route(record, turn_id)
     if outcome:

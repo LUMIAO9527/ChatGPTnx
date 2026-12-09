@@ -927,8 +927,16 @@ function Start-App { throw 'Headless relay launched the desktop' }
         self.service.state.update(cache=cache);self.service.set_preferences({'auto_relay':True})
         result=self.service.auto_relay_if_needed();self.assertEqual(result['reason'],'refreshing_candidates')
         self.wait();self.assertEqual(self.accounts.current(),'a@example.com')
-    def test_limit_event_relay_bypasses_stale_current_quota(self):
+    def test_limit_event_requests_a_current_quota_read_before_relay(self):
         self.refresh();self.service.set_preferences({'auto_relay':True})
+        cache = self.service.state.get('cache')
+        current = next(a for a in cache['accounts'] if a['email'] == 'a@example.com')
+        current['fetched_at'] = int(time.time()) - 601
+        self.service.state.update(cache=cache)
+        self.assertEqual(self.service.auto_relay_on_usage_limit('a@example.com')['reason'], 'confirm_quota')
+        current['fetched_at'] = int(time.time())
+        current['windows'][0]['used'] = 100
+        self.service.state.update(cache=cache)
         result=self.service.auto_relay_on_usage_limit('a@example.com')
         self.assertTrue(result['accepted']);self.assertEqual(result['source'],'auto-limit');self.wait()
         self.assertEqual(self.accounts.current(),'b@example.com')
@@ -948,17 +956,23 @@ function Start-App { throw 'Headless relay launched the desktop' }
         cache=self.service.state.get('cache')
         next_account=next(a for a in cache['accounts'] if a['email']=='b@example.com')
         next_account['windows'][1]['used']=100
+        next(a for a in cache['accounts'] if a['email']=='a@example.com')['windows'][0]['used']=100
         self.service.state.update(cache=cache)
         event={'thread_id':'67cc833f-6330-5bae-a638-9232b5ddfa21',
                'turn_id':'42d1e863-8084-556e-a03c-d7c800c7055b'}
         self.service.resumer.note_limit_events([event],'a@example.com',True)
         pending=self.service.resumer.pending[0]
+        next(a for a in cache['accounts'] if a['email']=='a@example.com')['fetched_at']=int(pending['created_at'])
+        self.service.state.update(cache=cache)
         self.assertIsNone(pending['expires_at'])
         self.assertEqual(self.service.auto_relay_on_usage_limit('a@example.com',
             self.service.resumer.limit_groups()['a@example.com']['events'])['reason'],'no_candidate')
         self.service.resumer.defer_limit('a@example.com',60,refreshed=False)
         self.assertNotIn('a@example.com',self.service.resumer.limit_groups())
         self.refresh()
+        cache=self.service.state.get('cache')
+        next(a for a in cache['accounts'] if a['email']=='a@example.com')['windows'][0]['used']=100
+        self.service.state.update(cache=cache)
         self.assertIn('a@example.com',self.service.resumer.limit_groups())
         with patch('nx.desktop_resume.active_turns',return_value=[]):
             result=self.service.auto_relay_on_usage_limit('a@example.com',
@@ -994,9 +1008,15 @@ function Start-App { throw 'Headless relay launched the desktop' }
                'turn_id':'42d1e863-8084-556e-a03c-d7c800c7055b'}
         self.service.resumer.note_limit_events([event],'a@example.com',True)
         self.service.resumer.defer_limit('a@example.com',0,refreshed=True)
-        result=self.service.auto_relay_on_usage_limit('a@example.com',
-            self.service.resumer.limit_groups()['a@example.com']['events'])
-        self.assertEqual(result['reason'],'no_candidate')
+        events=self.service.resumer.limit_groups()['a@example.com']['events']
+        current=next(a for a in cache['accounts'] if a['email']=='a@example.com')
+        current['fetched_at']=int(events[0]['created_at'])-1
+        self.service.state.update(cache=cache)
+        self.assertEqual(self.service.auto_relay_on_usage_limit('a@example.com',events)['reason'],'confirm_quota')
+        current['fetched_at']=int(events[0]['created_at'])
+        self.service.state.update(cache=cache)
+        result=self.service.auto_relay_on_usage_limit('a@example.com',events)
+        self.assertEqual(result['reason'],'quota_available')
         self.assertEqual(len(self.service.resumer.pending),1)
     def test_limit_event_never_switches_a_different_current_account(self):
         self.refresh();self.service.set_preferences({'auto_relay':True})
