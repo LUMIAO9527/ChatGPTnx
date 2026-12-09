@@ -38,19 +38,19 @@ CASES = [
  body=document.querySelector('.sheet-body');return body.scrollTop===top&&body.clientWidth===width&&document.activeElement.dataset.email===email;
 }'''),
 ('roster/participation-identities-fit-with-long-names', 'scenario=long-names&open=relay-accounts', r'''() => {
- const rows=[...document.querySelectorAll('.relay-account-row')];return rows.length===NXDemo.state().accounts.length&&rows.every(row=>{
+ const rows=[...document.querySelectorAll('[data-collection=relay] .relay-account-row')];return rows.length===NXDemo.state().accounts.length&&rows.every(row=>{
  const name=row.querySelector('.relay-account-name'),plan=row.querySelector('.badge'),r=plan.getBoundingClientRect(),b=row.getBoundingClientRect();
  return name.textContent.trim()&&plan.textContent.trim()&&r.left>=b.left&&r.right<=b.right&&plan.scrollWidth<=plan.clientWidth+1&&!row.querySelector('.choice-quotas,.current-chip');
  });
 }'''),
-('resume/history-is-newest-first', 'scenario=resume-history&open=resume', r'''() =>
- [...document.querySelectorAll('.resume-summary')].map(x=>x.dataset.value).join(',')==='history-today,history-draft,history-old'
+('resume/history-is-newest-first', 'scenario=resume-history&open=resume', r'''async () =>
+ [...document.querySelectorAll('.resume-inline-title')].map(x=>x.textContent).join(',')===(await NXDemo.call('get_resume_details')).sort((a,b)=>b.updated_at-a.updated_at).flatMap(s=>s.items.map(i=>i.title)).slice(0,NXComponents.listPageSize).join(',')
 '''),
 ('resume/clear-requires-confirmation', 'scenario=resume-history&open=resume', r'''async () => {
  document.querySelector('[data-action="resume-clear"]').click();
  if((await NXDemo.call('get_resume_details')).length!==3)return false;
- document.querySelector('[data-action="execute-resume-clear"]').click();await new Promise(r=>setTimeout(r,120));
- return document.querySelector('#sheet-title').textContent==='任务接续'&&(await NXDemo.call('get_resume_details')).length===0;
+ document.querySelector('[data-action="resume-clear"]').click();await new Promise(r=>setTimeout(r,120));
+ return document.querySelector('[data-disclosure=resume-history]').open&&(await NXDemo.call('get_resume_details')).length===0;
 }'''),
 ('onboarding/no-login-cannot-save', 'scenario=first-run', r'''async () => {
  const button=document.querySelector('[data-action="adopt"]');
@@ -60,10 +60,10 @@ CASES = [
  document.querySelector('.relay').textContent.includes('等待可用接力账号')&&!document.querySelector('[data-action="relay"]')
 '''),
 ('settings/index-keeps-reference-rows-and-scrolls', 'open=settings', r'''() => {
- const body=document.querySelector('.sheet-body');body.scrollTop=body.scrollHeight;return body.scrollWidth===body.clientWidth&&body.querySelector('[data-disclosure=archives]').getBoundingClientRect().bottom<=body.getBoundingClientRect().bottom&&document.querySelectorAll('.settings-section').length===3;
+ const body=document.querySelector('.sheet-body');body.scrollTop=body.scrollHeight;return body.scrollWidth===body.clientWidth&&body.querySelector('[data-disclosure=archives]').getBoundingClientRect().bottom<=body.getBoundingClientRect().bottom&&document.querySelectorAll('.settings-section').length===4;
 }'''),
 ('resume/waiting-is-not-a-red-failure', 'scenario=resume-waiting&open=resume', r'''() =>
- !document.querySelector('.resume-zero')&&document.querySelector('.resume-body').textContent.includes('预计')&&document.querySelectorAll('.resume-task').length===2
+ document.querySelectorAll('.resume-inline-row').length===2&&[...document.querySelectorAll('.resume-inline-row')].every(row=>row.querySelector('.state-waiting')&&!row.querySelector('.is-failed'))
 '''),
 ]
 

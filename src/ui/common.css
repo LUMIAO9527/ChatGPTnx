@@ -351,7 +351,6 @@ h3 { font-size: var(--font-page-title); font-weight: 620; }
 .transfer-facts > div + div { border-top: 1px solid var(--line); }
 .transfer-facts span { color: var(--muted); }
 .transfer-facts strong { font-weight: 400; }
-.sheet-body.uninstall-body { padding-top:20px; }
 .uninstall-identity { margin-bottom:20px; }
 .transfer-footer { padding: 10px 16px; }
 :is(.transfer-footer, .add-footer) > .control { min-width: 0; }
@@ -993,6 +992,7 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .panel-list > .link-row:focus-visible, .panel-list > .settings-disclosure > summary:focus-visible { outline-offset:-2px; }
 .transfer-body .settings-disclosure > .disclosure-body { padding:var(--space-4) var(--space-6) var(--space-6); }
 .sheet-body.transfer-body { padding:var(--content-top) var(--panel-edge) var(--space-4); }
+.sheet-body.transfer-body.uninstall-body { padding-top:20px; }
 .authenticator-import > :is(.credential-hint,.transfer-error) { margin:0; }
 .authenticator-review { display:grid; gap:var(--space-2); min-width:0; }
 .authenticator-review-head { display:flex; justify-content:space-between; align-items:center; gap:var(--space-4);

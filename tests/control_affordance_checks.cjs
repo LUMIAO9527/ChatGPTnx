@@ -33,7 +33,7 @@ fs.mkdirSync(output,{recursive:true});
         assert.notEqual(css.bg,'rgba(0, 0, 0, 0)');assert.notEqual(css.edge,'rgba(0, 0, 0, 0)');
         assert(css.width>=1);assert.equal(css.weight,'400');assert(Math.abs(css.r-css.height*.375)<.1);
         await hover(back);await page.locator('#app').screenshot({path:path.join(output,'add-'+appearance+'.png')});
-        await back.click();assert.equal(await page.evaluate(()=>NXPreview.info().page),'home');
+        await back.click();assert.equal(await page.evaluate(()=>NXPreview.info().page),'credential-import');
       });
       await load('open=relay-accounts');
       await check('compact-selection-hover-and-persistence',async()=>{

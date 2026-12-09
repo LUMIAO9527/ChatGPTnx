@@ -915,7 +915,7 @@
           ui.resumeClearConfirm=true;paintResumeClearControl();
           $('#announcer').textContent='再次点击确认，清理已结束的接续记录。';break;
         }
-        holdSettingsScroll(sheet.querySelector('.sheet-body'));
+        holdContentScroll(sheet.querySelector('.sheet-body'));
         ui.resumeClearConfirm=false;ui.resumeClearPending=true;
         try {
           if(await run('clear_resume_history')&&navigation.current(ticket)){

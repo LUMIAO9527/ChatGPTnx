@@ -17,8 +17,7 @@ $('#search').addEventListener('input',render);$('#group').addEventListener('chan
 [...new Set(items.map(c=>c.group))].forEach(g=>{const o=document.createElement('option');o.value=g;o.textContent=g;$('#group').append(o);});$('#nativeRows').innerHTML=native.map(n=>`<p><strong>${esc(n.surface)}</strong>：${esc(n.verification)}</p>`).join('');render();
 </script></body></html>'''
 
-def build_gallery(output:Path):
-    folder=ROOT/'docs/previews'
+def build_gallery(output:Path, folder:Path):
     report=json.loads((folder/'matrix.json').read_text(encoding='utf-8'))
     digest=ui_source_digest()
     if report.get('version')!=APP_VERSION or report.get('source_sha256')!=digest:
@@ -52,10 +51,14 @@ def build_gallery(output:Path):
         lines.append(f"| {case['label']} | `{case['id']}` | `{case['route']}` → `{case['expected']}` | {'首屏 + 完整内容长图' if row.get('fullImage') else '首屏'} |")
     lines.extend(['','## 不以 HTML 截图代替的原生表面',''])
     for n in NATIVE_SURFACES:lines.append(f"**{n['surface']}**（`{n['source']}`）：{n['verification']}\n")
-    (ROOT/'docs/SCREEN_MAP.md').write_text('\n'.join(lines)+'\n',encoding='utf-8')
-    (ROOT/'docs/screen-catalog.json').write_text(json.dumps({'cases':CASES,'native':NATIVE_SURFACES},ensure_ascii=False,indent=2),encoding='utf-8')
+    (output.parent/'SCREEN_MAP.md').write_text('\n'.join(lines)+'\n',encoding='utf-8')
+    (output.parent/'screen-catalog.json').write_text(json.dumps({'cases':CASES,'native':NATIVE_SURFACES},ensure_ascii=False,indent=2),encoding='utf-8')
     print(f'Gallery: {len(records)} states, {nimages} PNGs, {output.stat().st_size:,} bytes')
     return len(records),nimages
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('--output',type=Path,default=ROOT/'docs/ui-gallery.html');build_gallery(p.parse_args().output.resolve())
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--previews',type=Path,default=ROOT/'_wip/gallery/previews')
+    parser.add_argument('--output',type=Path,default=ROOT/'_wip/gallery/ui-gallery.html')
+    args=parser.parse_args()
+    build_gallery(args.output.resolve(),args.previews.resolve())

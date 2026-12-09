@@ -38,7 +38,7 @@ window.NXViews.onboarding = ({data,ui,config,esc,icon,tool,busy,statusBar,status
   const backup=connected&&!bridgeError&&canImport
     ?`<button class="control secondary control--small onboarding-import" data-action="transfer-import" ${busy?'disabled':''}>从备份导入</button>`:'';
   const actions=ready
-    ?`<button class="control control--large secondary" data-action="launch-chatgpt" ${busy?'disabled':''}>回到桌面端</button><button class="control control--large primary" data-action="adopt" ${busy?'disabled':''}>确认保存账号 ${icon('arrow')}</button>`
+    ?`<button class="control control--large secondary" data-action="launch-chatgpt" ${busy?'disabled':''}>回到桌面端</button><button class="control control--large primary control--confirmation" data-action="adopt" ${busy?'disabled':''}>确认保存账号 ${icon('arrow')}</button>`
     :`<button class="control control--large secondary" data-action="${!running&&canImport?'import-credential-open':'refresh-state'}" ${busy?'disabled':''}>${!running&&canImport?'导入已有凭据':'重新检测'}</button><button class="control control--large primary" data-action="launch-chatgpt" ${busy?'disabled':''}>${running?'回到 ChatGPT':'启动 ChatGPT'} ${icon('arrow')}</button>`;
   return `${header(true,backup)}
     <div class="onboarding-main"><span class="eyebrow">首次设置</span><div class="flow-symbol">${icon(saving?'refresh':failed?'info':ready?'check':'baton',saving?'spinner':'')}</div><h1>${title}</h1><p class="flow-subtitle">${subtitle}</p>

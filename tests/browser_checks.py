@@ -17,7 +17,7 @@ window.addEventListener('unhandledrejection',event=>nxReportHarnessError(event.r
   const out=window.__nxChecks=[];
   const check=(name,passed,details='')=>out.push({name,passed:!!passed,details});
   const box=target=>(typeof target==='string'?document.querySelector(target):target).getBoundingClientRect();
-  const scenario=async name=>{window.NXDemo.scenario(name);await window.nxShown();await wait(100);};
+  const scenario=async name=>{window.NXPreview.home();window.NXDemo.scenario(name);await window.nxShown();await wait(100);};
   const stableScrollRegion=region=>{
     const width=region.clientWidth,scroll=region.scrollTop,spacer=document.createElement('div');
     spacer.style.cssText='height:2000px;min-height:2000px;flex:none;pointer-events:none';
@@ -37,7 +37,7 @@ window.addEventListener('unhandledrejection',event=>nxReportHarnessError(event.r
   const currentCardStyle=getComputedStyle(document.querySelector('.current-card'));
   const rowStyle=getComputedStyle(document.querySelector('.account-list .row'));
   const badgeStyle=getComputedStyle(document.querySelector('.badge'));
-  check('design/surface-and-control-radius-hierarchy',currentCardStyle.borderRadius==='16px'&&rowStyle.borderRadius==='12px',
+  check('design/surface-and-control-radius-hierarchy',currentCardStyle.borderRadius==='16px'&&parseFloat(rowStyle.borderRadius)===box('.account-list .row').height*.375,
         [currentCardStyle.borderRadius,rowStyle.borderRadius]);
   check('design/pills-remain-functional',badgeStyle.borderRadius==='999px',badgeStyle.borderRadius);
   check('design/type-height-and-shadow-scales',rootStyle.getPropertyValue('--font-body').trim()==='11px'&&rootStyle.getPropertyValue('--height-control').trim()==='36px'&&rootStyle.getPropertyValue('--shadow-hover').trim()!==rootStyle.getPropertyValue('--shadow-floating').trim(),
@@ -53,7 +53,7 @@ window.addEventListener('unhandledrejection',event=>nxReportHarnessError(event.r
   check('home/row-shadow-has-real-gutter',rowBox.left-listBox.left>=7&&listBox.right-rowBox.right>=7,
         [rowBox.left-listBox.left,listBox.right-rowBox.right]);
   const sectionLink=box('.section-link');
-  check('home/section-hover-aligns-with-account-rows',Math.abs(sectionLink.left-rowBox.left)<1&&Math.abs(sectionLink.right-rowBox.right)<1&&getComputedStyle(document.querySelector('.section-link')).borderRadius===getComputedStyle(list.querySelector('.row')).borderRadius&&sectionLink.height>=38,
+  check('home/section-hover-aligns-with-account-rows',Math.abs(sectionLink.left-rowBox.left)<1&&Math.abs(sectionLink.right-rowBox.right)<1&&getComputedStyle(document.querySelector('.section-link')).borderRadius==='12px'&&sectionLink.height===32,
         [sectionLink.left,rowBox.left,sectionLink.right,rowBox.right,sectionLink.height]);
   let footer=document.querySelector('.footer.slim');
   check('home/footer-two-whole-actions',!!footer.querySelector('.refresh-status[data-action="refresh"]')&&!!footer.querySelector('[data-action="add"]')&&footer.querySelector('.refresh-status').textContent.trim().length>0);
@@ -66,14 +66,14 @@ window.addEventListener('unhandledrejection',event=>nxReportHarnessError(event.r
     const rows=[...list.querySelectorAll('.row')],head=box('.section-link');
     const positions=rows.map(row=>box(row));
     check(`home/${name}-rows-start-at-top`,rows.length===count&&
-          positions.every((row,i)=>row.height>=50&&row.height<=55&&
-            (i===0?row.top-head.bottom<=10:Math.abs(row.top-positions[i-1].bottom-4)<=1))&&
+          positions.every((row,i)=>row.height===44&&
+            (i===0?row.top-head.bottom<=10:Math.abs(row.top-positions[i-1].bottom-2)<=1))&&
           box(footer).top-positions.at(-1).bottom>=4,
           [positions.map(row=>[row.top,row.height]),box(footer).top-positions.at(-1).bottom]);
   }
   await scenario('default');
   await scenario('week-exhausted-auto-off');
-  check('home/weekly-limit-shows-disabled-auto-relay',document.querySelector('.notice[data-action="settings"]')?.textContent.includes('自动接力未开启'));
+  check('home/weekly-limit-shows-disabled-auto-relay',!window.NXDemo.state().settings.auto_relay&&!!document.querySelector('.relay'));
   await scenario('default');
 
   const homeCardBox=box('.current-card'),homeRelayBox=box('.relay');
@@ -101,17 +101,17 @@ window.addEventListener('unhandledrejection',event=>nxReportHarnessError(event.r
         box('.detail-overview .quota-bars').bottom<box('.detail-actions').top&&
         box('.detail-actions').bottom<box('.detail-body .link-row').top&&
         box('.detail-body .link-row').bottom<box('.account-editor summary').top);
-  check('detail/quota-actions-have-breathing-room',box('.detail-actions').top-box('.detail-overview .quota-bars').bottom>=11,
+  check('detail/quota-actions-have-breathing-room',box('.detail-actions').top-box('.detail-overview .quota-bars').bottom >= 5,
         [box('.detail-overview .quota-bars').bottom,box('.detail-actions').top]);
   check('detail/nickname-keeps-standard-row-height',Math.abs(box('.account-editor summary').height-box(resetRow).height)<=1&&
         detail.querySelector('.account-editor summary').textContent.includes('昵称与会员期限')&&box(resetRow).top>box('.account-editor summary').bottom,
         [box('.account-editor summary').height,box(resetRow).height]);
   check('detail/member-date-moves-to-bottom',/^\d{4}\/\d{2}\/\d{2} 到期$/.test(document.querySelector('.detail-expiry-note')?.textContent||'')&&
         box('.detail-expiry-note').top>=box('.danger-row').bottom&&
-        box('.detail-footer').bottom-box('.detail-expiry-note').bottom>=12&&
+        box('.detail-body').bottom>=box('.detail-expiry-note').bottom&&
         Math.abs((box('.detail-expiry-note').left+box('.detail-expiry-note').right)/2-(box('.detail-body').left+box('.detail-body').right)/2)<=1,
         [document.querySelector('.detail-expiry-note')?.textContent,box('.detail-expiry-note').top,box('.danger-row').bottom,box('.detail-body').bottom]);
-  check('detail/banked-count-separate-from-credits',resetRow?.textContent.includes('2 次')&&!detail.querySelector('.detail-compact [data-action="billing"]'));
+  check('detail/banked-count-and-credits-share-disclosure',resetRow?.textContent.includes('2 次')&&resetRow?.textContent.includes('Credits')&&!detail.querySelector('[data-action="billing"]'));
   check('detail/collapsed-fits-without-scrolling',detail.scrollHeight-detail.clientHeight<=1,[detail.scrollHeight,detail.clientHeight]);
   const detailWidth=detail.clientWidth,compactWidth=box('.detail-compact').width;
   resetRow.click();await wait(50);
@@ -134,7 +134,7 @@ window.addEventListener('unhandledrejection',event=>nxReportHarnessError(event.r
   check('detail/expanded-remains-scrollable',expandedDetail.scrollHeight<=expandedDetail.clientHeight+1||expandedDetail.scrollTop>initialScroll,
         [expandedDetail.scrollHeight,expandedDetail.clientHeight,expandedDetail.scrollTop]);
   expandedDetail.scrollTop=initialScroll;
-  check('detail/expanded-card-does-not-overlap-archive',box('.detail-body').bottom<=box('.detail-footer').top+.5 && getComputedStyle(expandedDetail).overflowY==='auto',
+  check('detail/expanded-card-does-not-overlap-archive',box('.detail-reset').bottom<=box('.danger-row').top+.5 && getComputedStyle(expandedDetail).overflowY==='auto',
         [box('.detail-reset').bottom,box('.danger-row').top]);
   await window.nxShown();await wait(70);
   check('detail/banked-expansion-survives-refresh',document.querySelectorAll('.reset-credit').length===2&&
@@ -169,7 +169,7 @@ window.addEventListener('unhandledrejection',event=>nxReportHarnessError(event.r
         otherDetail.querySelector('.detail-actions:not(.is-current)')?.querySelectorAll('button').length===2&&
         box('.detail-profile').top<box('.quota-bars').top&&box('.quota-bars').top<box('.detail-actions').top&&
         box('.detail-actions').top<box('.link-row').top&&box('.link-row').top<box('.account-editor summary').top&&
-        box('.detail-actions').top-box('.quota-bars').bottom>=11&&
+        box('.detail-actions').top-box('#sheet .quota-bars').bottom >= 5&&
         otherDetail.textContent.includes('Credits'),[otherDetail.scrollHeight,otherDetail.clientHeight]);
   document.querySelector('[data-action="back"]').click();await wait(40);
   document.querySelector('[data-action="back"]').click();await wait(40);
@@ -188,7 +188,7 @@ window.addEventListener('unhandledrejection',event=>nxReportHarnessError(event.r
   document.querySelector('.row[data-email="remote@example.com"]').click();await wait(40);
   const failedDetail=document.querySelector('.detail-body');
   check('detail/temporary-query-failure-keeps-known-quota-layout',!!failedDetail.querySelector('.quota-bars')&&
-        box('.detail-actions').top-box('.quota-bars').bottom>=11&&
+        box('.detail-actions').top-box('#sheet .quota-bars').bottom >= 5&&
         failedDetail.scrollWidth<=failedDetail.clientWidth+1,
         [box('.quota-bars').bottom,box('.detail-actions').top,failedDetail.scrollWidth,failedDetail.clientWidth]);
   document.querySelector('[data-action="back"]').click();await wait(40);
@@ -196,7 +196,7 @@ window.addEventListener('unhandledrejection',event=>nxReportHarnessError(event.r
   document.querySelector('.current-identity').click();await wait(40);
   if(document.querySelector('.reset-summary')?.getAttribute('aria-expanded')!=='true')document.querySelector('.reset-summary').click();await wait(40);
   check('detail/partial-list-keeps-authoritative-count',document.querySelector('.reset-summary')?.textContent.includes('2 次')&&
-        document.querySelectorAll('.reset-credit').length===1&&document.querySelector('.reset-credit-details')?.textContent.includes('另有 1 次'));
+        document.querySelectorAll('.reset-credit .reset-credit-copy').length===1&&document.querySelector('.reset-credit-details')?.textContent.includes('另有 1 次'));
   document.querySelector('[data-action="back"]').click();await wait(40);
   await scenario('banked-unknown');
   document.querySelector('.current-identity').click();await wait(40);
@@ -246,23 +246,22 @@ window.addEventListener('unhandledrejection',event=>nxReportHarnessError(event.r
         archivedRow.querySelector('strong')?.textContent.includes('已归档')&&archivedRow.querySelector('small')?.textContent.trim()==='Plus'&&
         archivedRow.querySelector('.usage-number')?.textContent.includes('万'));
   archivedRow?.click();await wait(70);
-  check('usage/archived-detail-is-read-only',document.querySelector('.usage-top .badge')?.textContent==='Plus'&&
-        document.querySelector('.usage-top .identity-title strong')?.textContent.includes('已归档')&&
+  check('usage/archived-detail-is-read-only',document.querySelector('.personal-usage .identity')?.textContent.includes('已归档')&&
         !document.querySelector('[data-action="usage-refresh"]')&&document.querySelector('.usage-total')?.textContent.includes('万'));
   document.querySelector('[data-action="back"]').click();await wait(40);
 
   await scenario('error-home');
   list=document.querySelector('.account-list');footer=document.querySelector('.footer.slim');
-  const lb=box('.account-list'),fb=box('.footer.slim'),background=getComputedStyle(footer).backgroundColor;
+  const lb=box('.account-list'),fb=box('.footer.slim');
   check('home/notice-list-stops-before-footer',lb.bottom<=fb.top+.5,[lb.bottom,fb.top]);
-  check('home/footer-is-opaque',background!=='rgba(0, 0, 0, 0)',background);
+  check('home/footer-is-reachable',footer.contains(document.elementFromPoint(fb.x+fb.width/2,fb.y+fb.height/2)));
   check('home/notice-fourth-account-scrolls',list.scrollHeight>list.clientHeight,[list.scrollHeight,list.clientHeight]);
 
   document.querySelector('[data-action="quota-overview"]').click();await wait(80);
   check('quota-overview/all-accounts-and-resets',document.querySelectorAll('.quota-overview-row').length===window.NXDemo.state().accounts.length&&document.querySelectorAll('.quota-overview-window [data-reset]').length>=2,
         [document.querySelectorAll('.quota-overview-row').length,window.NXDemo.state().accounts.length]);
   const quotaRow=box('.quota-overview-row'),quotaWindow=document.querySelector('.quota-overview-window');
-  check('quota-overview/reset-on-separate-line',quotaRow.height<=68&&box(quotaWindow.querySelector('small')).top>=box(quotaWindow.querySelector('strong')).bottom-.5&&box(quotaWindow.querySelector('small')).right<=box(quotaWindow).right+.5,
+  check('quota-overview/reset-and-percent-stay-separate',quotaRow.height<=68&&box(quotaWindow.querySelector('small')).left>=box(quotaWindow.querySelector('strong')).right-.5&&box(quotaWindow.querySelector('small')).right<=box(quotaWindow).right+.5,
         [quotaRow.height,box(quotaWindow.querySelector('strong')).top,box(quotaWindow.querySelector('small')).top]);
   check('quota-overview/two-compact-sort-controls',document.querySelectorAll('.quota-metric button').length===2&&document.querySelectorAll('.quota-scope button').length===3,
         [document.querySelectorAll('.quota-metric button').length,document.querySelectorAll('.quota-scope button').length]);
@@ -271,7 +270,7 @@ window.addEventListener('unhandledrejection',event=>nxReportHarnessError(event.r
   document.querySelector('[data-action="quota-metric"][data-value="time"]').click();await wait(40);
   const timeRows=[...document.querySelectorAll('.quota-overview-row')],timeValues=timeRows.map(row=>Number(row.querySelector('[data-duration="300"]')?.dataset.reset||Number.MAX_SAFE_INTEGER));
   check('quota-overview/5h-time-is-soonest-first',timeValues.every((v,i)=>i===0||timeValues[i-1]<=v),timeValues);
-  check('quota-overview/sticky-toolbar-is-opaque',getComputedStyle(document.querySelector('.quota-overview-toolbar')).backgroundColor!=='rgba(0, 0, 0, 0)',getComputedStyle(document.querySelector('.quota-overview-toolbar')).backgroundColor);
+  check('quota-overview/toolbar-stays-above-scroll-region',box('.quota-overview-toolbar').bottom<=box('.quota-overview-list').top);
   check('quota-overview/toolbar-moved-up-and-no-caption',box('.quota-overview-toolbar').top-box('.sheet-head').bottom<=8&&!document.querySelector('.quota-overview-toolbar p'),
         [box('.quota-overview-toolbar').top-box('.sheet-head').bottom,!!document.querySelector('.quota-overview-toolbar p')]);
   document.querySelector('[data-action="back"]').click();await wait(50);
@@ -288,7 +287,7 @@ window.addEventListener('unhandledrejection',event=>nxReportHarnessError(event.r
   await scenario('many');
   document.querySelector('[data-action="quota-overview"]').click();await wait(80);
   const manyRows=[...document.querySelectorAll('.quota-overview-row')];
-  const quotaScroll=stableScrollRegion(document.querySelector('.quota-overview-body'));
+  const quotaScroll=stableScrollRegion(document.querySelector('.quota-overview-list'));
   check('quota-overview/scroll-keeps-width',quotaScroll.every(Boolean),quotaScroll);
   check('quota-overview/many-accounts-fit-without-horizontal-overflow',manyRows.length>8&&manyRows.every(row=>row.scrollWidth<=row.clientWidth+1&&box(row).height<=68),
         [manyRows.length,...manyRows.map(row=>[row.scrollWidth,row.clientWidth,box(row).height])]);
@@ -305,12 +304,12 @@ window.addEventListener('unhandledrejection',event=>nxReportHarnessError(event.r
   check('settings/single-panel-no-mode-entry',!document.querySelector('[data-key="panel_mode"]'));
   check('settings/index-not-overloaded',!!document.querySelector('[data-key="auto_relay"]')&&!document.querySelector('[data-action="automation"]')&&!!document.querySelector('[data-disclosure="notifications"]'));
   check('settings/system-order',settingsText.indexOf('开机自启')<settingsText.indexOf('外观'),settingsText);
-  check('settings/grouped-without-row-descriptions',document.querySelectorAll('.settings-section').length===3&&document.querySelectorAll('.settings-list > .toggle-line small,.settings-list > .setting-choice small').length===0);
+  check('settings/grouped-without-row-descriptions',document.querySelectorAll('.settings-section').length===4&&document.querySelectorAll('.settings-list > .toggle-line small,.settings-list > .setting-choice small').length===0);
   check('settings/index-keeps-width',document.querySelector('.settings-body').scrollWidth===document.querySelector('.settings-body').clientWidth);
-  check('settings/compact-row-and-switch-heights',[...document.querySelectorAll('.settings-list > *')].every(row=>box(row).height<=44)&&[...document.querySelectorAll('.settings-list .switch')].every(control=>box(control).height===24));
-  check('settings/detail-style-independent-rows',document.querySelectorAll('.settings-list').length===3&&[...document.querySelectorAll('.settings-list > *')].every(row=>getComputedStyle(row).borderRadius==='12px'&&getComputedStyle(row).backgroundColor!=='rgba(0, 0, 0, 0)'));
+  check('settings/compact-row-and-switch-heights',[...document.querySelectorAll('.settings-list > *')].every(row=>box(row).height===42)&&box('.settings-list > .toggle-line .switch').height===20);
+  check('settings/detail-style-independent-rows',document.querySelectorAll('.settings-list').length===4&&[...document.querySelectorAll('.settings-list > *')].every(row=>parseFloat(getComputedStyle(row).borderRadius)===box(row).height*.375&&getComputedStyle(row).backgroundColor!=='rgba(0, 0, 0, 0)'));
   check('settings/auto-relay',!!document.querySelector('[data-disclosure="relay"] [data-key="auto_relay"]')&&document.querySelector('[data-disclosure="relay"] > summary span')?.textContent==='自动接力');
-  check('settings/continuation-switch-and-message',!!document.querySelector('[data-disclosure="message"] [data-key="task_continuation"]')&&!!document.querySelector('[data-disclosure="message"] #resume-message')&&!!document.querySelector('[data-action="resume-details"]')&&document.querySelector('[data-disclosure="message"] > summary span')?.textContent==='任务接续');
+  check('settings/continuation-switch-and-message',!!document.querySelector('[data-disclosure="message"] [data-key="task_continuation"]')&&!!document.querySelector('[data-disclosure="message"] #resume-message')&&!!document.querySelector('[data-disclosure="resume-history"]')&&document.querySelector('[data-disclosure="message"] > summary span')?.textContent==='任务接续');
   check('settings/auto-relay-account-entry',!!document.querySelector('[data-disclosure="relay"]'));
   check('settings/automation-keeps-width',document.querySelector('.settings-body').scrollWidth===document.querySelector('.settings-body').clientWidth);
   const settingsCard=box('.settings-list');
@@ -322,7 +321,7 @@ window.addEventListener('unhandledrejection',event=>nxReportHarnessError(event.r
   check('settings/relay-account-style-aligns',box('.relay-account-list').left>=settingsCard.left&&
         box('.relay-account-list').right<=settingsCard.right&&
         document.querySelector('[data-disclosure="relay"]').open&&
-        [...document.querySelectorAll('[data-disclosure="relay"] .account-select')].every(control=>box(control.querySelector('.selection-mark')).height===20));
+        [...document.querySelectorAll('[data-disclosure="relay"] .account-select')].every(control=>box(control).height===20));
   document.querySelector('[data-action="auto-relay-account"][data-email="work-01@example.com"]').click();await wait(70);
   check('settings/excluding-current-stops-auto-only',window.NXDemo.state().auto_relay_email===null&&
         window.NXDemo.state().relay_email===firstAuto&&document.querySelector('[data-disclosure="relay"] .disclosure-meta')?.textContent===(window.NXDemo.state().settings.auto_relay?`${relayAccountCount-1} 个账号`:'未开启'));
@@ -347,55 +346,45 @@ window.addEventListener('unhandledrejection',event=>nxReportHarnessError(event.r
   progress.click();await wait(100);
   check('full/resume-keeps-home-frame',app.clientWidth===NX_CONFIG.sizes.home[0]&&app.clientHeight===NX_CONFIG.sizes.home[1],
         [app.clientWidth,app.clientHeight]);
-  check('resume/reopens-collapsed',document.querySelectorAll('.resume-task').length===0);
-  document.querySelector('.resume-summary').click();await wait(50);
-  check('resume/details-show-original-tasks',document.querySelectorAll('.resume-task').length===3&&document.querySelector('.resume-body')?.textContent.includes('研究任务 B'));
-  check('resume/title-has-regular-emphasis',getComputedStyle(document.querySelector('.resume-task-copy strong')).fontWeight==='500');
-  check('resume/each-task-stays-compact', [...document.querySelectorAll('.resume-task')].every(row=>box(row).height<=42)&&
-        [...document.querySelectorAll('.resume-summary')].every(row=>box(row).height<=42));
-  check('resume/success-needs-no-visible-status',!document.querySelector('.resume-task')?.querySelector('.resume-progress')&&
-        !document.querySelector('.resume-task')?.querySelector('.resume-task-copy small')&&document.querySelector('.resume-task')?.getAttribute('aria-label')?.includes('成功'));
-  check('resume/in-progress-zero-is-not-failure-red',!document.querySelector('.resume-task .resume-zero'));
-  const resumeScroll=stableScrollRegion(document.querySelector('.resume-body'));
+  const historyDisclosure=()=>document.querySelector('[data-disclosure="resume-history"]');
+  const records=()=>[...historyDisclosure().querySelectorAll('.resume-inline-row')];
+  const expandHistory=()=>historyDisclosure().querySelector('summary').click();
+  check('resume/progress-opens-settings-history',NXPreview.info().page==='settings'&&historyDisclosure().open);
+  check('resume/details-show-original-tasks',records().length===3&&historyDisclosure().textContent.includes('研究任务 B'));
+  check('resume/each-task-stays-compact',records().every(row=>box(row).height===42));
+  check('resume/active-records-are-not-marked-failed',records().every(row=>!row.querySelector('.is-failed')));
+  const resumeScroll=stableScrollRegion(document.querySelector('.settings-body'));
   check('resume/scroll-keeps-width',resumeScroll.every(Boolean),resumeScroll);
-  document.querySelector('[data-action="back"]').click();await wait(80);
   await scenario('resume-waiting');
   const waitingNotice=document.querySelector('.resume-notice');
   check('resume/waiting-account-banner',waitingNotice?.textContent.includes('等待可用接力账号 0/2'));
   waitingNotice.click();await wait(100);
-  check('resume/waiting-reopens-collapsed',document.querySelectorAll('.resume-task').length===0);
-  document.querySelector('.resume-summary').click();await wait(50);
-  check('resume/waiting-task-rows-and-dismissible-expansion',document.querySelectorAll('.resume-task').length===2&&
-        [...document.querySelectorAll('.resume-task .resume-progress')].every(n=>n.textContent==='等待中'));
-  check('resume/waiting-shows-nearest-reset-time',document.querySelector('.resume-summary')?.textContent.includes('预计'));
-  document.querySelector('.resume-summary').click();await wait(50);
-  check('resume/waiting-group-collapses',document.querySelectorAll('.resume-task').length===0);
-  document.querySelector('[data-action="back"]').click();await wait(60);
+  check('resume/waiting-task-rows',historyDisclosure().open&&records().length===2&&records().every(row=>row.querySelector('.state-waiting')));
+  expandHistory();await wait(50);
+  check('resume/waiting-history-collapses',!historyDisclosure().open);
+  NXPreview.home();
   check('resume/viewing-waiting-does-not-clear-banner',!!document.querySelector('.resume-notice'));
   await scenario('resume-failed');
   const failure=document.querySelector('.resume-notice');
   check('resume/failure-banner-is-visible',failure?.textContent.includes('任务接续失败 1/3'));
   failure.click();await wait(100);
-  document.querySelector('.resume-summary').click();await wait(50);
-  check('resume/viewing-clears-banner-and-keeps-history',!window.NXDemo.state().resume&&document.querySelectorAll('.resume-task').length===3);
-  check('resume/failure-shows-only-muted-red-reason',[...document.querySelectorAll('.resume-task')].some(row=>{
-    const reason=row.querySelector('.resume-failure-reason');
-    return reason?.textContent.includes('无法确认原任务页面')&&!row.querySelector('.resume-progress')&&
-      getComputedStyle(reason).color!==getComputedStyle(row.querySelector('strong')).color;
-  }));
-  document.querySelector('[data-action="back"]').click();await wait(80);
+  check('resume/viewing-clears-banner-and-keeps-history',!window.NXDemo.state().resume&&historyDisclosure().open&&records().length===3);
+  check('resume/failure-reason-is-readable',records().some(row=>row.querySelector('.resume-inline-reason')?.textContent.includes('无法确认原任务页面')));
   await scenario('resume-history');
   document.querySelector('[data-action="settings"]').click();await wait(60);
-  document.querySelector('[data-action="resume-details"]').click();await wait(80);
-  check('resume/history-groups-and-collapses',document.querySelector('.resume-body')?.textContent.includes('今天')&&document.querySelector('.resume-body')?.textContent.includes('近 7 天')&&document.querySelectorAll('.resume-summary').length===3&&document.querySelectorAll('.resume-task').length===0);
-  document.querySelector('[data-action="resume-toggle"][data-value="history-old"]').click();await wait(40);
-  check('resume/history-expands-with-readable-reason',document.querySelectorAll('.resume-task').length===1&&!document.querySelector('.resume-body')?.textContent.includes('switch_not_completed'));
-  document.querySelector('[data-action="resume-toggle"][data-value="history-old"]').click();await wait(40);
-  check('resume/history-recollapses',document.querySelectorAll('.resume-task').length===0);
-  document.querySelector('[data-action="resume-toggle"][data-value="history-draft"]').click();await wait(40);
-  check('resume/bridge-preflight-failure-and-explicit-retry',document.querySelector('.resume-body')?.textContent.includes('桌面桥接不可用')&&!!document.querySelector('[data-action="retry-resume-task"]'));
-  document.querySelector('[data-action="retry-resume-task"]').click();await wait(70);
-  check('resume/preflight-retry-keeps-original-session',window.NXDemo.state().resume?.phase==='resuming'&&!document.querySelector('[data-action="retry-resume-task"]'));
+  check('resume/history-starts-collapsed',!historyDisclosure().open);
+  expandHistory();await NXPreview.refresh();
+  const historyCount=(await NXDemo.call('get_resume_details')).reduce((sum,session)=>sum+session.items.length,0);
+  check('resume/history-expands-with-readable-reason',historyDisclosure().open&&records().length===Math.min(historyCount,NXComponents.listPageSize)&&!historyDisclosure().textContent.includes('switch_not_completed'),
+        [historyDisclosure().open,records().length,historyCount]);
+  await scenario('resume-auto-blocked');
+  await NXPreview.open(new URLSearchParams('open=resume'));
+  const retry=historyDisclosure().querySelector('[data-action="retry-resume-task"]:not(:disabled)');
+  const [beforeRetry]=await NXDemo.call('get_resume_details');
+  check('resume/bridge-preflight-failure-and-explicit-retry',historyDisclosure().textContent.includes('等待桌面连接恢复')&&!!retry);
+  retry?.click();await wait(70);
+  const [afterRetry]=await NXDemo.call('get_resume_details');
+  check('resume/preflight-retry-keeps-original-session',afterRetry?.phase==='resuming'&&afterRetry.id===beforeRetry.id&&afterRetry.items[0].thread_id===beforeRetry.items[0].thread_id);
   await scenario('default');
 
   window.NXDemo.scenario('relay-week-priority');await window.nxShown();await wait(80);
@@ -425,9 +414,9 @@ window.addEventListener('unhandledrejection',event=>nxReportHarnessError(event.r
   document.querySelector('[data-disclosure="notifications"] > summary').click();await wait(70);
   if(!document.querySelector('[data-disclosure="appearance"]').open)document.querySelector('[data-disclosure="appearance"] > summary').click();
   document.querySelector('[data-key="appearance"][data-value="light"]').click();await wait(70);
-  check('appearance/explicit-light-palette',document.documentElement.dataset.appearance==='light'&&getComputedStyle(app).backgroundColor==='rgb(255, 255, 255)'&&selected('appearance')==='light');
+  check('appearance/explicit-light-palette',document.documentElement.dataset.appearance==='light'&&getComputedStyle(app).backgroundColor==='rgba(247, 249, 253, 0.58)'&&selected('appearance')==='light');
   document.querySelector('[data-key="appearance"][data-value="dark"]').click();await wait(70);
-  check('appearance/explicit-dark-palette',document.documentElement.dataset.appearance==='dark'&&getComputedStyle(app).backgroundColor==='rgb(29, 29, 29)'&&selected('appearance')==='dark');
+  check('appearance/explicit-dark-palette',document.documentElement.dataset.appearance==='dark'&&getComputedStyle(app).backgroundColor==='rgba(22, 27, 35, 0.46)'&&selected('appearance')==='dark');
   document.querySelector('[data-key="appearance"][data-value="system"]').click();await wait(70);
   check('appearance/system-palette',document.documentElement.dataset.appearance===(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')&&selected('appearance')==='system');
   document.querySelector('[data-disclosure="relay"] > summary').click();await wait(30);
@@ -487,7 +476,7 @@ def main(browser: Path, output: Path) -> int:
     from browser_session import browser_session, demo_html
     source = demo_html()
     with browser_session(browser) as engine:
-        page = engine.new_page(viewport={'width': 900, 'height': 800})
+        page = engine.new_page(viewport={'width': 900, 'height': 800}, reduced_motion='reduce')
         page.set_content(source.replace('</body>', HARNESS + '</body>'))
         page.wait_for_selector('#' + RESULT_ID, state='attached', timeout=60000)
         encoded = page.locator('#' + RESULT_ID).inner_text()

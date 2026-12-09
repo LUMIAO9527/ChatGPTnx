@@ -16,7 +16,7 @@ def main(browser: Path, output: Path, gallery: Path | None = None) -> int:
         errors, requests = [], []
         page.on('pageerror', lambda e: errors.append(str(e)))
         page.on('request', lambda r: requests.append(r.url))
-        page.set_content((gallery or ROOT / 'docs/ui-gallery.html').read_text(encoding='utf-8'))
+        page.set_content((gallery or ROOT / '_wip/gallery/ui-gallery.html').read_text(encoding='utf-8'))
         def check(name, passed):
             results.append({'name': name, 'passed': bool(passed), 'errors': list(errors)})
         page.locator('article').first.wait_for()
@@ -66,7 +66,7 @@ def main(browser: Path, output: Path, gallery: Path | None = None) -> int:
 if __name__=='__main__':
     parser=argparse.ArgumentParser()
     parser.add_argument('--browser',required=True,type=Path)
-    parser.add_argument('--output',default=ROOT/'docs/validation/gallery-tests.json',type=Path)
+    parser.add_argument('--output',default=ROOT/'_wip/gallery/gallery-tests.json',type=Path)
     parser.add_argument('--gallery',type=Path)
     args=parser.parse_args()
     raise SystemExit(main(args.browser,args.output,args.gallery))

@@ -4,20 +4,23 @@ from pathlib import Path
 from ui_final_checks import CASES, add, main
 
 CASES.clear()
-add('resume/exclusive-active-and-history', 'open=resume&scenario=resume-progress', """
+add('resume/active-first-and-exclusive-history-disclosure', 'open=resume&scenario=resume-progress', """
 const call=NXDemo.call, base=await call('get_resume_details');
-const mixed=[base[0],{...base[0],id:'today',phase:'done'},
-  {...base[0],id:'old',phase:'failed',updated_at:base[0].updated_at-172800}];
+const fixture=(id,phase,updated_at)=>({...base[0],id,phase,updated_at,
+  items:[{...base[0].items[0],title:id}]});
+const mixed=[fixture('old','failed',base[0].updated_at-172800),
+  fixture('today','done',base[0].updated_at+1),fixture('active','resuming',base[0].updated_at)];
 NXDemo.call=(m,...args)=>m==='get_resume_details'?structuredClone(mixed):call(m,...args);
-await NXPreview.refresh();
-for(const id of ['today','old','demo-resume','today','demo-resume']){
-  $('[data-action=resume-toggle][data-value="'+id+'"]').click();
+const titles=()=>$$('[data-disclosure=resume-history] .resume-inline-title').map(n=>n.textContent).join(',');
+const summary=key=>$('[data-disclosure="'+key+'"] > summary');
+for(const key of ['notifications','resume-history','archives','resume-history']){
+  summary(key).click();
   await NXPreview.refresh();
-  const open=$$('[data-action=resume-toggle][aria-expanded=true]');
-  if(open.length!==1||open[0].dataset.value!==id||$$('.resume-tasks').length!==1)return false;
+  if($$('.settings-disclosure[open]').map(n=>n.dataset.disclosure).join()!==key)return false;
+  if(key==='resume-history'&&titles()!=='active,today,old')return false;
 }
-$('[data-action=resume-toggle][data-value="demo-resume"]').click();
-return $$('[aria-expanded=true]').length===0&&$$('.resume-tasks').length===0;
+summary('resume-history').click();
+return !summary('resume-history').parentElement.open;
 """)
 add('error/no-separate-page', 'open=error', "return NXPreview.info().page==='home'&&!document.body.textContent.includes('操作需要查看');")
 add('error/inline-message', '', """

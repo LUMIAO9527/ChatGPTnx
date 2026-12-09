@@ -24,7 +24,7 @@ window.NXRemote = (() => {
   let state = {enabled:false, reason:'starting', devices:[], pair:null};
   let editing = null, removing = null, running = null, polling = false, generation = 0;
   let error = '', pickerOpen = false, mode = null, waitingForRoute = false;
-  let qrExit = null;
+  let visibleQr = null, qrExit = null;
   const methods = [['tailscale','Tailscale','network'],['wifi','Wi-Fi','wifi']];
   const routeActions = {
     tailscale_disabled:['启用','enable-tailscale']
@@ -117,6 +117,7 @@ window.NXRemote = (() => {
 
   function pairingPanel(locked) {
     const pair = currentPair();
+    const qr = pair?.qr || visibleQr;
     const localHint = mode==='wifi' && state.routes?.wifi==='ready'
       ? '<span>手机与电脑需在同一局域网。</span>' : '';
     const wifiTrust = localHint ? '<div class="remote-route-detail remote-wifi-trust">'
@@ -137,7 +138,7 @@ window.NXRemote = (() => {
           <div id="remote-pair" class="remote-expand" data-expanded="${Boolean(pair)}">
             <div class="remote-clip"${pair?'':' inert aria-hidden="true"'}>
               <div class="remote-pair-content">
-                <div class="remote-qr-slot"></div>
+                <div class="remote-qr-slot">${qr?`<img class="remote-qr-image" alt="配对二维码" src="${esc(qr)}">`:''}</div>
                 <div class="remote-pair-tools">
                   <div class="remote-duration">${tool('refresh','remote-pair','刷新二维码',pairLocked)}
                     <span data-remote-seconds aria-label="配对码有效时间">${seconds()}</span></div>
@@ -170,14 +171,7 @@ window.NXRemote = (() => {
     const image = slot.firstElementChild;
     if (pair) {
       qrExit = null;
-      const qr = image || document.createElement('img');
-      if (qr.getAttribute('src')!==pair.qr) qr.src = pair.qr;
-      if (!image) {
-        qr.className = 'remote-qr-image';
-        qr.alt = '配对二维码';
-        qr.__nxMotionRetained = true;
-        slot.append(qr);
-      }
+      visibleQr = pair.qr;
     } else if (image && !qrExit) {
       // Keep the same image throughout the close, including passive renders.
       const transitions = region.getAnimations?.() || [];
@@ -185,6 +179,7 @@ window.NXRemote = (() => {
       qrExit = exit;
       void exit.then(()=>{
         if (qrExit!==exit) return;
+        visibleQr = null;
         image.remove();
         qrExit = null;
       });
@@ -222,6 +217,7 @@ window.NXRemote = (() => {
     resetPicker();
     editing=removing=null;
     error='';
+    visibleQr = null;
     qrExit = null;
     document.querySelector('#remote-pair .remote-qr-image')?.remove();
     if(close) Promise.resolve(running).then(()=>{

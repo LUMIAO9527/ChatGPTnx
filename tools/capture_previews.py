@@ -64,7 +64,13 @@ def main(browser,output,appearance='both',only=None,resume=False):
      row={'id':case['id'],'name':case['id'],'appearance':palette,'label':case['label'],'group':case['group']}
      try:
       query=case['query']+'&case='+case['id']+'&appearance='+palette
-      page.set_content(demo_html(query))
+      # Use a secure origin so authenticator fixtures can use Web Crypto.
+      # Playwright fulfills the document locally and blocks other requests.
+      origin='https://preview.chatgptnx.invalid/'
+      html=demo_html(query)
+      page.route('**/*',lambda route:route.fulfill(content_type='text/html; charset=utf-8',body=html)
+                 if route.request.url==origin else route.abort())
+      page.goto(origin)
       page.wait_for_function('window.NX_CASE_READY || window.NX_CASE_ERROR',timeout=9000)
       if page.evaluate('window.NX_CASE_ERROR||null'):errors.append(page.evaluate('window.NX_CASE_ERROR'))
       for step in case['steps']:
@@ -93,5 +99,5 @@ def main(browser,output,appearance='both',only=None,resume=False):
  return int(bool(failed))
 
 if __name__=='__main__':
- p=argparse.ArgumentParser();p.add_argument('--browser',required=True,type=Path);p.add_argument('--output',type=Path,default=ROOT/'docs/previews');p.add_argument('--appearance',choices=['light','dark','both'],default='both');p.add_argument('--only',nargs='+');p.add_argument('--resume',action='store_true');a=p.parse_args()
+ p=argparse.ArgumentParser();p.add_argument('--browser',required=True,type=Path);p.add_argument('--output',type=Path,default=ROOT/'_wip/gallery/previews');p.add_argument('--appearance',choices=['light','dark','both'],default='both');p.add_argument('--only',nargs='+');p.add_argument('--resume',action='store_true');a=p.parse_args()
  raise SystemExit(main(a.browser.resolve(),a.output.resolve(),a.appearance,a.only,a.resume))
