@@ -1123,8 +1123,8 @@ class Service:
 
     def _store_quota(self, value, preserve_resets=False):
         stored = None
-        # A switch preflight reads only the primary quota endpoint. The last
-        # confirmed reset details stay untouched instead of being erased.
+        # A read that did not confirm the reset entitlement (a preflight, or a
+        # detail request that failed) keeps the last confirmed pair untouched.
         keep_details = preserve_resets or value.get('reset_details_skipped') is True
         def merge(cache):
             nonlocal stored
@@ -1134,7 +1134,10 @@ class Service:
             if keep_details:
                 incoming.pop('banked_resets', None)
                 incoming.pop('reset_details_fetched_at', None)
-                if (previous.get('query_warning') or {}).get('scope') == 'reset_credits':
+                # A read that carries its own detail warning describes the
+                # current state better than the warning already stored.
+                if ('query_warning' not in value and
+                        (previous.get('query_warning') or {}).get('scope') == 'reset_credits'):
                     incoming['query_warning'] = previous['query_warning']
             stored = merge_quota(previous, incoming)
             cache['accounts'] = [stored if a.get('email') == value['email'] else a for a in accounts]

@@ -70,8 +70,10 @@ class InFlight:
     The shared unit covers the wire request and its own failure accounting, so
     the published outcome already carries the final cooldown and a joining
     caller never reports a cooldown the leader has not written yet. Each caller
-    still keeps its own deadline, policy gate and identity check, and a leader
-    cancelled on its own behalf never cancels a caller that is still waiting.
+    still keeps its own deadline, policy gate and identity check. A leader
+    cancelled on its own behalf does not cancel a waiting caller: the waiters
+    compete under the lock for the next attempt, so several of them share one
+    new leader instead of each starting a rival read.
     """
 
     def __init__(self):
@@ -79,13 +81,19 @@ class InFlight:
         self._calls = {}
 
     def run(self, key, work, deadline, cancel=None, timeout=0.0):
-        with self._lock:
-            call = self._calls.get(key)
-            leader = call is None
+        while True:
+            if cancel and cancel.is_set():
+                raise RPCError('后台查询已暂停', 'cancelled')
+            with self._lock:
+                call = self._calls.get(key)
+                leader = call is None or call['done'].is_set()
+                if leader:
+                    # Claiming leadership and inspecting the previous attempt
+                    # happen under one lock, so exactly one waiter continues.
+                    call = {'done': threading.Event(), 'value': None, 'error': None}
+                    self._calls[key] = call
             if leader:
-                call = {'done': threading.Event(), 'value': None, 'error': None}
-                self._calls[key] = call
-        if not leader:
+                break
             while not call['done'].wait(.05):
                 if cancel and cancel.is_set():
                     raise RPCError('后台查询已暂停', 'cancelled')
@@ -94,9 +102,12 @@ class InFlight:
             if call['error'] is None:
                 return copy.deepcopy(call['value']), True
             error = call['error']
-            if not isinstance(error, RPCError) or getattr(error, 'code', None) == 'cancelled':
-                # The leader's own cancellation or an unexpected failure says
-                # nothing about this caller, which keeps its own budget.
+            if isinstance(error, RPCError) and getattr(error, 'code', None) == 'cancelled':
+                # The leader's own cancellation says nothing about this caller,
+                # which joins the next attempt instead of racing it.
+                continue
+            if not isinstance(error, RPCError):
+                # An unexpected failure keeps this caller's own semantics.
                 return work(), False
             failure = shared_failure(error, getattr(error, 'policy_state', None))
             failure.shared_primary = True
@@ -104,15 +115,21 @@ class InFlight:
         try:
             value = work()
         except BaseException as error:
-            call['error'] = error
+            with self._lock:
+                call['error'] = error
+                if not (isinstance(error, RPCError)
+                        and getattr(error, 'code', None) == 'cancelled') \
+                        and self._calls.get(key) is call:
+                    self._calls.pop(key, None)
+            call['done'].set()
             raise
         else:
-            call['value'] = value
-            return copy.deepcopy(value), False
-        finally:
             with self._lock:
-                self._calls.pop(key, None)
+                call['value'] = value
+                if self._calls.get(key) is call:
+                    self._calls.pop(key, None)
             call['done'].set()
+            return copy.deepcopy(value), False
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -514,6 +531,7 @@ class Query:
                     result = normalize_limits(payload, email)
                     result.update(fetched_at=quota_read_at, reset_details_skipped=True)
                 else:
+                    details_at = None
                     optional = self.policy.status(email, credential, scope='reset_credits')
                     if not optional['ready']:
                         warning = self._failure(email, optional['error_code'], optional, optional)
@@ -529,13 +547,24 @@ class Query:
                             details = failure_details(error, phase)
                             state = self._record_failure(email, credential, code, details, scope='reset_credits')
                             warning = self._failure(email, code, details, state)
+                        else:
+                            # The entitlement is its own read, so it is stamped
+                            # when it actually returned, never with the primary
+                            # read's time.
+                            details_at = self.clock()
                     if warning:
                         warning.pop('email', None)
                         warning['scope'] = 'reset_credits'
                         if warning['error_code'] == 403:
                             warning.update(scope='reset_credits', err='额度重置详情不可用，已暂停该接口；主额度查询继续')
                     result = normalize_limits(payload, email)
-                    result.update(fetched_at=quota_read_at, reset_details_fetched_at=quota_read_at)
+                    result['fetched_at'] = quota_read_at
+                    if details_at is None:
+                        # Only a real detail response may write details and their
+                        # stamp; a skipped or failed one keeps the confirmed pair.
+                        result['reset_details_skipped'] = True
+                    else:
+                        result['reset_details_fetched_at'] = details_at
             if cancel and cancel.is_set():
                 raise RPCError('后台查询已暂停', 'cancelled')
             if fingerprint(path) != before:

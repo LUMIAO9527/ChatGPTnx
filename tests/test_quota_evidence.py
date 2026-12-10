@@ -85,6 +85,49 @@ class QueryModeTests(unittest.TestCase):
         self.assertNotIn('reset_details_skipped', result)
         self.assertEqual(result['reset_details_fetched_at'], self.now)
 
+    def test_the_detail_stamp_is_the_detail_read_time_only(self):
+        """The entitlement is stamped when it returned, not with the primary read."""
+        self.now = 1800000000
+
+        def answer(endpoint, *args):
+            if endpoint == DETAIL:
+                self.now += 40
+                return {'available_count': 2, 'credits': []}
+            return response()
+
+        self.client.get.side_effect = answer
+        result = self.q.run('a@example.com', False)
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['fetched_at'], 1800000000)
+        self.assertEqual(result['reset_details_fetched_at'], 1800000040)
+        self.assertNotIn('reset_details_skipped', result)
+
+    def test_a_failed_detail_read_never_stamps_or_replaces_confirmed_details(self):
+        for code in (403, 429, 'timeout'):
+            with self.subTest(code=code):
+                self.setUp()
+                confirmed = self.q.run('a@example.com', False)
+                stamp = confirmed['reset_details_fetched_at']
+                banked = confirmed['banked_resets']
+                self.assertIsNotNone(stamp)
+
+                def answer(endpoint, *args, code=code):
+                    if endpoint == DETAIL:
+                        raise RPCError('detail unavailable', code)
+                    return response()
+
+                self.client.get.side_effect = answer
+                self.now += 60
+                failed = self.q.run('a@example.com', False)
+                self.assertTrue(failed['ok'])
+                self.assertEqual(failed['query_warning']['scope'], 'reset_credits')
+                self.assertNotIn('reset_details_fetched_at', failed)
+                self.assertTrue(failed['reset_details_skipped'])
+                merged = merge_quota(confirmed, failed)
+                self.assertEqual(merged['fetched_at'], failed['fetched_at'])
+                self.assertEqual(merged['banked_resets'], banked)
+                self.assertEqual(merged['reset_details_fetched_at'], stamp)
+
     def test_injected_detail_delay_is_never_paid_by_the_preflight(self):
         delay = .4
 
@@ -271,6 +314,50 @@ class QueryModeTests(unittest.TestCase):
                          [[{'label': '5h', 'duration_mins': 300, 'used': 25,
                             'resets_at': 1900000000}]])
 
+    def test_a_cancelled_leader_leaves_one_new_leader_for_every_waiter(self):
+        """Waiters re-compete for leadership instead of each reading on its own."""
+        entered, release, joined, joined_release = (
+            threading.Event(), threading.Event(), threading.Event(), threading.Event())
+        calls = []
+
+        def answer(endpoint, *args):
+            calls.append(endpoint)
+            if len(calls) == 1:
+                entered.set()
+                release.wait(4)
+                raise RPCError('后台查询已暂停', 'cancelled')
+            if len(calls) == 2:
+                joined.set()
+                joined_release.wait(4)
+            return response()
+
+        self.client.get.side_effect = answer
+        results, errors = [], []
+
+        def guard():
+            try:
+                results.append(self.q.run('a@example.com', False, preflight=True))
+            except Exception as error:  # pragma: no cover - diagnostic only
+                errors.append(error)
+
+        first = threading.Thread(target=guard)
+        first.start()
+        self.assertTrue(entered.wait(2))
+        waiting = [threading.Thread(target=guard) for _ in range(2)]
+        for thread in waiting:
+            thread.start()
+        time.sleep(.25)
+        release.set()
+        self.assertTrue(joined.wait(2))
+        time.sleep(.25)
+        joined_release.set()
+        for thread in [first] + waiting:
+            thread.join(6)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 3)
+        self.assertEqual(calls, [PRIMARY, PRIMARY])
+        self.assertEqual(sorted(result['ok'] for result in results), [False, True, True])
+
     def test_distinct_files_are_never_shared(self):
         atomic_bytes(self.paths.auth, json.dumps(self.saved).encode())
         entered, release = threading.Event(), threading.Event()
@@ -382,6 +469,19 @@ class AvailabilityEvidenceTests(unittest.TestCase):
                     self.account(reject_reason=reason))['reject_reason'])
         long_reason = sanitize_cached_account(self.account(reject_reason='x' * 65))
         self.assertIsNone(long_reason['reject_reason'])
+
+    def test_a_newer_primary_read_never_rolls_back_a_newer_detail(self):
+        previous = normalize_limits(limits_payload(response()), 'a@example.com')
+        previous.update(fetched_at=100, reset_details_fetched_at=300,
+                        banked_resets={'available_count': 7, 'items': []})
+        incoming = normalize_limits(limits_payload(response(used=20)), 'a@example.com')
+        incoming.update(fetched_at=200, reset_details_fetched_at=250,
+                        banked_resets={'available_count': 1, 'items': None})
+        merged = merge_quota(previous, incoming)
+        self.assertEqual(merged['fetched_at'], 200)
+        self.assertEqual(merged['windows'][0]['used'], 20)
+        self.assertEqual(merged['banked_resets'], {'available_count': 7, 'items': []})
+        self.assertEqual(merged['reset_details_fetched_at'], 300)
 
     def test_a_late_full_refresh_still_delivers_its_newer_reset_detail(self):
         """A slow detail read finishes after a newer preflight; keep the detail."""
