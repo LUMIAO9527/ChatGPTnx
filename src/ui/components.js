@@ -77,7 +77,7 @@ window.NXComponents = (() => {
     {key:'autostart', label:'开机自启'},
   ];
   const automation = [
-    {key:'auto_relay', label:'桌面账号额度耗尽时自动接力'},
+    {key:'auto_relay', label:'额度耗尽时自动接力', scope:'（桌面与终端）'},
     {key:'task_continuation', label:'切号后自动接续任务'},
   ];
   const notifications = [
@@ -92,8 +92,8 @@ window.NXComponents = (() => {
     return `<div class="segmented ${className}" data-segment="${esc(key?'pref:'+key:action)}" role="group" aria-label="${esc(label)}" style="--segment-index:${index};--segment-count:${options.length}">${buttons}</div>`;
   }
   function settingRow(item, settings) {
-    const {key, label, options} = item;
-    const copy = `<span>${esc(label)}</span>`;
+    const {key, label, options, scope} = item;
+    const copy = `<span>${esc(label)}${scope?`<span class="toggle-note">${esc(scope)}</span>`:''}</span>`;
     if (options) {
       const className = `setting-choice ${key==='appearance'?'appearance-choice':''}`;
       return `<div class="${className}">${copy}${segmented({label, action:'pref', key, options, value:settings[key]??options[0][0], className:'compact'})}</div>`;

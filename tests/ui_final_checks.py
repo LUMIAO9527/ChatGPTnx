@@ -13,7 +13,7 @@ def add(name,q,body):
     CASES.append((name,q,'async()=>{'+setup+body+'}'))
 
 add('reference/detail-rows-and-gaps','open=detail',"const rows=$$('.detail-compact .detail-item').map(n=>n.querySelector('.control-header')||n);return rows.length===4&&rows.every(n=>rect(n).height===40)&&rows.slice(1).every((n,i)=>near(rect(n).top-rect(rows[i]).bottom,6));")
-add('reference/settings-rows-and-gaps','open=settings',"const rows=$$('.settings-list > *');return rows.length===14&&rows.every(n=>rect(n).height===42&&near(parseFloat(getComputedStyle(n).borderRadius),42*.375))&&getComputedStyle($('.settings-list')).gap==='8px';")
+add('reference/settings-rows-and-gaps','open=settings',"const rows=$$('.settings-list > *');return rows.length===13&&rows.every(n=>rect(n).height===42&&near(parseFloat(getComputedStyle(n).borderRadius),42*.375))&&getComputedStyle($('.settings-list')).gap==='8px';")
 add('shapes/avatars-round-not-clickable','',"return $$('.avatar').every(n=>getComputedStyle(n).borderRadius==='50%'&&n.getAttribute('aria-hidden')==='true'&&!n.dataset.action)&&getComputedStyle($('.avatar')).boxShadow==='none';")
 add('shapes/segmented-pills-concentric','open=notifications&scenario=notify-low',"const groups=$$('.segmented').filter(n=>rect(n).height>0);return groups.length>0&&groups.every(n=>{const s=getComputedStyle(n),indicator=getComputedStyle(n,'::before');return near(parseFloat(s.borderRadius),parseFloat(indicator.borderRadius)+parseFloat(s.paddingLeft));});")
 add('shapes/usage-range-pill','open=usage',"const n=$('.usage-filter');return $$('.usage-filter button').length===4&&near(parseFloat(getComputedStyle(n).borderRadius),parseFloat(getComputedStyle(n,'::before').borderRadius)+parseFloat(getComputedStyle(n).paddingLeft));")

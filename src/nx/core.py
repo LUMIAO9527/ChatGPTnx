@@ -31,7 +31,7 @@ from .quota_policy import complete_windows, fresh_windows, known_windows, usable
 from .settings import valid_setting
 from .diagnostics import Diagnostics, query_summary
 from .reset_credits import ResetCredits, MESSAGES as RESET_MESSAGES
-from .relay_scope import OrcaProfiles, ScopeUnavailable, TerminalProfiles, choose
+from .relay_scope import OrcaProfiles, ScopeUnavailable, SelfManaging, TerminalProfiles, choose
 
 
 class SaveFailure(RuntimeError):
@@ -44,6 +44,9 @@ class SaveFailure(RuntimeError):
 
 LOCATION_MARKER = '.chatgptnx-location'
 LOCATION_SCHEMA = 1
+# Shown only while another tool really owns account selection. Wording stays
+# vendor-neutral because any Codex client can write the same credential path.
+TERMINAL_SYSTEM_BUSY = '检测到外部工具正在使用系统凭据，自动接力已暂缓'
 # How long a freshly started launcher must stay alive before the restart is
 # considered handed off. The old core still owns the single-instance mutex
 # briefly, so a new core may spend that window retrying acquisition.
@@ -196,7 +199,7 @@ class Service:
         self.auto_relay_retry_after = 0.0
         self._desktop_binding = None
         self._desktop_binding_since = time.time()
-        self._terminal_status = {}
+        self._terminal_notice = None
         self._terminal_probe_after = {}
         self.hotkey_status = {}
         self._cancel_event = None
@@ -258,7 +261,10 @@ class Service:
                                     stderr=subprocess.DEVNULL,
                                     timeout=120, creationflags=NO_WINDOW, cwd=neutral_cwd)
         if result.returncode == 3 and '-AutomaticFrom' in args:
-            raise RuntimeError('Orca 正在运行，自动接力等待系统凭据可用')
+            # Another client owns the shared system credential right now; the
+            # transaction stopped before writing, so wait instead of competing.
+            self._terminal_notice_set('system', TERMINAL_SYSTEM_BUSY)
+            raise RuntimeError(TERMINAL_SYSTEM_BUSY)
         if result.returncode:
             # Never put raw stdout/stderr or credential contents in diagnostics.
             raise RuntimeError(f'本地账号操作失败（退出码 {result.returncode}）；请检查桌面端路径或文件占用')
@@ -398,7 +404,7 @@ class Service:
             accounts.append(item)
         with self.lock:
             raw_op = copy.deepcopy(self.operation)
-            terminal_status = self._terminal_status.copy()
+            terminal_notice = self._terminal_notice[1] if self._terminal_notice else ''
         op = None if raw_op and raw_op.get('background') else raw_op
         try:
             from .desktop import chatgpt_running
@@ -445,7 +451,7 @@ class Service:
                 'hotkeys': [{'email': email, 'shortcut': hotkeys.get(email),
                              'registered': self.hotkey_status.get(email)} for email in emails],
                 'settings': settings, 'relay_wait': self.state.get('relay_wait'),
-                'terminal_relay': terminal_status,
+                'terminal_relay': {'notice': terminal_notice} if terminal_notice else {},
                 'relay_email': recommended.get('email') if recommended else None,
                 'auto_relay_email': automatic['email'] if automatic and current_email not in excluded else None,
                 'relay_order': [a['email'] for a in ranked_all],
@@ -1262,6 +1268,8 @@ class Service:
                     self.resumer.switched(session_id)
                 else:
                     self.resumer.discard_origin(previous)
+            if automatic:
+                self._terminal_notice_clear('system')
             if source == 'auto' and exhaustion_key:
                 self.auto_relay_attempt = exhaustion_key
         result = self.begin('switch', email, work, cancel_event=cancel,
@@ -1425,11 +1433,19 @@ class Service:
             return {'ok': True, 'accepted': False, 'reason': 'confirm_quota' if not confirmed else 'quota_available'}
         return {'ok': True, 'accepted': False, 'reason': 'no_candidate'}
 
-    def _terminal_feedback(self, key, message):
+    def _terminal_notice_set(self, source, message):
+        """Record the one hint the settings panel may show; nothing else leaks."""
         with self.lock:
-            if self._terminal_status.get(key) == message:
+            if self._terminal_notice == (source, message):
                 return
-            self._terminal_status[key] = message
+            self._terminal_notice = (source, message)
+        self.notify()
+
+    def _terminal_notice_clear(self, source=None):
+        with self.lock:
+            if not self._terminal_notice or (source and self._terminal_notice[0] != source):
+                return
+            self._terminal_notice = None
         self.notify()
 
     def _terminal_accounts(self, selection):
@@ -1446,27 +1462,32 @@ class Service:
                 available[email] = matches[0]
         return available
 
-    def _terminal_scope_tick(self, setting, config, connector):
+    def _terminal_scope_tick(self, client, enabled, connector):
+        """Relay one terminal client, or stand aside when it selects accounts itself.
+
+        Informational states stay internal: the panel only shows a conflict hint,
+        so a quiet configuration stays quiet.
+        """
         try:
             selection = connector.read()
-        except ScopeUnavailable as error:
-            self._terminal_feedback(setting, str(error))
+        except SelfManaging as error:
+            self._terminal_notice_set(client, str(error))
             return
+        except ScopeUnavailable:
+            return
+        self._terminal_notice_clear(client)
         if not selection.current:
-            self._terminal_feedback(setting, '等待由此客户端启动的独立账号')
             return
         bindings = self._terminal_accounts(selection)
         origin = next((email for email, login in bindings.items() if login == selection.current), None)
         excluded = self.state.get('settings')['auto_relay_excluded']
         if not origin or origin in excluded:
-            self._terminal_feedback(setting, '当前账号未参与 NX 接力')
             return
         now = time.monotonic()
-        key = setting, selection.scope, selection.current
-        previous, retry_at = self._terminal_probe_after.get(setting, (None, 0))
+        key = client, selection.scope, selection.current
+        previous, retry_at = self._terminal_probe_after.get(client, (None, 0))
         if previous == key and now < retry_at:
             return
-        self._terminal_feedback(setting, f'当前选择 {origin}')
         cached = self.state.get('cache')['accounts']
         before = next((account for account in cached if account['email'] == origin), {})
         if fresh_windows(before) and time.time() - before['fetched_at'] < 45 and all(
@@ -1477,7 +1498,7 @@ class Service:
 
         def still_enabled(target=None):
             settings = self.state.get('settings')
-            return (not self.stop.is_set() and not cancel.is_set() and settings.get(setting) == config
+            return (not self.stop.is_set() and not cancel.is_set() and enabled()
                     and origin not in settings['auto_relay_excluded']
                     and target not in settings['auto_relay_excluded'])
 
@@ -1490,7 +1511,6 @@ class Service:
             candidates = [account for account in self.state.get('cache')['accounts'] if account['email'] in bindings]
             eligible = relay_candidates(candidates, origin, self.state.get('settings')['auto_relay_excluded'])
             if not eligible:
-                self._terminal_feedback(setting, '当前账号额度已耗尽，等待可用账号')
                 return
             email = eligible[0]['email']
             target = self._refresh(email, cancel).get(email, {})
@@ -1499,21 +1519,33 @@ class Service:
             if not relay_candidates([target], origin) or self._terminal_accounts(selection) != bindings:
                 return
             if choose(connector, selection, bindings[email]):
-                self._terminal_feedback(setting, f'下一次启动使用 {email}')
-                self.log.info('terminal_account_selected client=%s', setting)
+                self.log.info('terminal_account_selected client=%s', client)
 
         result = self.begin('terminal-relay', origin, work, background=True,
                             interruptible=True, cancel_event=cancel)
         if result.get('accepted'):
-            self._terminal_probe_after[setting] = (key, now + 60)
+            self._terminal_probe_after[client] = (key, now + 60)
 
     def poll_terminal_relays(self):
+        """Automatic relay also follows the standard ~/.codex/auth.json clients.
+
+        The desktop transaction already replaces that credential, so a standard
+        terminal needs no configuration. A custom profiles directory is optional,
+        and an installed client that selects accounts itself is only observed.
+        """
         settings = self.state.get('settings')
-        profiles = settings['terminal_profiles']
+        if not settings.get('auto_relay'):
+            return
+        profiles = settings.get('terminal_profiles')
         if profiles:
-            self._terminal_scope_tick('terminal_profiles', profiles, TerminalProfiles(profiles, self.paths.auth))
-        if settings['orca_relay']:
-            self._terminal_scope_tick('orca_relay', True, OrcaProfiles())
+            self._terminal_scope_tick(
+                'terminal_profiles',
+                lambda: self.state.get('settings').get('terminal_profiles') == profiles,
+                TerminalProfiles(profiles, self.paths.auth))
+        external = OrcaProfiles()
+        if external.available():
+            self._terminal_scope_tick(
+                'external', lambda: bool(self.state.get('settings').get('auto_relay')), external)
 
     @staticmethod
     def _next_relay_reset_at(accounts, excluded=(), now=None):
@@ -2131,7 +2163,7 @@ class Service:
             return {'ok': False, 'error': '设置格式不合法'}
         writable = {'appearance', 'notify_low', 'notify_reset_expiry', 'notify_credential',
                     'auto_relay', 'early_anchor', 'task_continuation', 'resume_message',
-                    'terminal_profiles', 'orca_relay'}
+                    'terminal_profiles'}
         if any(key not in writable or not valid_setting(key, value) for key, value in changes.items()):
             return {'ok': False, 'error': '设置项或值不合法'}
         allowed = changes
@@ -2145,9 +2177,9 @@ class Service:
                 return {'ok': False, 'error': '终端配置目录无效'}
         with self.lock:
             self.state.setting(**allowed)
-            for setting in ('terminal_profiles', 'orca_relay'):
-                if setting in allowed:
-                    self._terminal_status.pop(setting, None)
+            # A changed directory or a disabled switch invalidates the hint at once.
+            if 'terminal_profiles' in allowed or allowed.get('auto_relay') is False:
+                self._terminal_notice = None
         if allowed.get('task_continuation') is False:
             self.resumer.cancel_active()
         else:

@@ -32,6 +32,50 @@ CASES = [
     }'''),
 ('expiry/plain-text-and-stable-actions', 'open=detail&scenario=member-none', r'''async()=>{const n=document.querySelector('.detail-expiry-note'),y=document.querySelector('.danger-row').getBoundingClientRect().top;n.click();if(NXPreview.info().page!=='detail'||n.tagName!=='DIV')return false;document.querySelector('.account-editor summary').click();document.querySelector('#manual-date').value='2027-01-11';document.querySelector('[data-action="save-expiry"]').click();await new Promise(r=>setTimeout(r,80));document.querySelector('.account-editor summary').click();return document.querySelector('.detail-expiry-note').textContent.includes('2027/01/11')&&document.querySelector('.danger-row').getBoundingClientRect().top===y;}'''),
 ('inline/relay-opens-without-third-level', 'open=automation', r'''async()=>{const s='[data-disclosure="relay"]';document.querySelector(s+' > summary').click();await new Promise(r=>setTimeout(r,60));const good=NXPreview.info().page==='settings'&&document.querySelector(s).open&&document.querySelector(s+' [data-key="auto_relay"]')&&document.querySelector(s+' > summary span').textContent==='自动接力';document.querySelector(s+' > summary').click();await new Promise(r=>setTimeout(r,20));return good&&!document.querySelector(s).open;}'''),
+('relay/terminal-options-live-inside-auto-relay', 'open=automation', r'''async()=>{
+      const section='[data-disclosure="relay"]';
+      document.querySelector(section+' > summary').click();
+      await new Promise(r=>setTimeout(r,60));
+      const body=document.querySelector(section),text=document.querySelector('.settings-body').textContent;
+      const field=body.querySelector('#terminal-profiles');
+      return !document.querySelector('[data-disclosure="terminal-relay"]')&&!text.includes('终端接力')&&!text.includes('Orca')
+        &&!!field&&field.value===''&&field.placeholder==='留空使用默认目录'
+        &&body.querySelector('.relay-terminal-head span').textContent==='自定义 Codex 配置目录'
+        &&body.querySelector('.toggle-line > span').textContent.includes('桌面与终端')
+        &&!body.querySelector('.relay-terminal-notice')&&NXPreview.info().page==='settings';
+    }'''),
+('relay/custom-directory-saves-in-place', 'open=automation', r'''async()=>{
+      const section='[data-disclosure="relay"]';
+      document.querySelector(section+' > summary').click();
+      await new Promise(r=>setTimeout(r,40));
+      const field=document.querySelector('#terminal-profiles');
+      field.value='D:\\Codex-Profiles';
+      field.dispatchEvent(new Event('input',{bubbles:true}));
+      document.querySelector('[data-action="save-terminal-profiles"]').click();
+      await new Promise(r=>setTimeout(r,120));
+      return NXDemo.state().settings.terminal_profiles==='D:\\Codex-Profiles'
+        &&NXPreview.info().page==='settings'&&document.querySelector(section).open
+        &&document.querySelector('#terminal-profiles').value==='D:\\Codex-Profiles'
+        &&!document.querySelector('#terminal-profile-error').textContent;
+    }'''),
+('relay/avoided-notice-is-one-line-and-generic', 'open=automation&scenario=terminal-avoided', r'''async()=>{
+      const section='[data-disclosure="relay"]';
+      document.querySelector(section+' > summary').click();
+      await new Promise(r=>setTimeout(r,60));
+      const notice=document.querySelector(section+' .relay-terminal-notice');
+      if(!notice||!notice.textContent.includes('已避让')||notice.textContent.includes('Orca'))return false;
+      const walker=document.createTreeWalker(notice,NodeFilter.SHOW_TEXT),node=walker.nextNode();
+      const chars=[...node.textContent],lines=new Map();
+      for(let i=0;i<chars.length;i++){
+        const range=document.createRange();range.setStart(node,i);range.setEnd(node,i+1);
+        const box=range.getBoundingClientRect();if(!box.width)continue;
+        const y=Math.round(box.y);lines.set(y,(lines.get(y)||'')+chars[i]);
+      }
+      const rows=[...lines.values()];
+      const style=getComputedStyle(notice);
+      return rows.length===1&&rows.every(row=>[...row].length>1)
+        &&parseFloat(style.paddingLeft)>=8&&parseFloat(style.fontSize)<=11;
+    }'''),
 ('inline/message-opens-without-third-level', 'open=automation', r'''async()=>{const s='[data-disclosure="message"]';document.querySelector(s+' > summary').click();await new Promise(r=>setTimeout(r,60));const good=NXPreview.info().page==='settings'&&document.querySelector(s).open&&document.querySelector(s+' [data-key="task_continuation"]')&&document.querySelector(s+' #resume-message')&&document.querySelector(s+' > summary span').textContent==='任务接续';document.querySelector(s+' > summary').click();await new Promise(r=>setTimeout(r,20));return good&&!document.querySelector(s).open;}'''),
 ('history/opens-inline-and-loads-records', 'open=settings&scenario=resume-history', r'''async()=>{
       const section='[data-disclosure="resume-history"]';

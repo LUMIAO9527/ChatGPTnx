@@ -711,6 +711,16 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .account-editor .disclosure-meta { max-width:90px; }
 .account-editor .disclosure-body { padding:0 12px; }
 .settings-disclosure[data-disclosure="message"] .inline-field { border-top:1px solid var(--line); }
+/* An optional terminal directory lives inside automatic relay, not beside it. */
+.relay-terminal-config { margin:0 12px 10px; padding:1px 10px; border-radius:calc(var(--height-row) * var(--control-radius-ratio));
+  background:var(--surface-2); font-family:var(--font-sans); }
+.relay-terminal-head { display:flex; align-items:baseline; justify-content:space-between; gap:8px; padding-top:5px;
+  color:var(--muted); font-size:var(--font-small); line-height:15px; }
+.relay-terminal-config .inline-field { height:34px; }
+.relay-terminal-config .field { background:var(--surface); }
+.relay-terminal-config .field-feedback { padding-bottom:4px; }
+.relay-terminal-notice { margin:0; padding:0 12px 6px; color:var(--muted); font-size:var(--font-small);
+  line-height:16px; font-family:var(--font-sans); }
 .roster .account-list:has(> .roster-empty) { display:flex; padding:0; margin:0; align-items:stretch; }
 .roster-empty { flex:1; display:grid; place-items:center; min-height:0; color:var(--muted); font-size:var(--font-body); text-align:center; }
 .inline-help { color:var(--muted); font-size:var(--font-small); line-height:18px; margin:2px 0; }

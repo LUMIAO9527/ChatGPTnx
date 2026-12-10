@@ -332,9 +332,25 @@ const sectionRadius=getComputedStyle(document.querySelector('.section-link')).bo
   check('settings/auto-relay',!!document.querySelector('[data-disclosure="relay"] [data-key="auto_relay"]')&&document.querySelector('[data-disclosure="relay"] > summary span')?.textContent==='自动接力');
   check('settings/continuation-switch-and-message',!!document.querySelector('[data-disclosure="message"] [data-key="task_continuation"]')&&!!document.querySelector('[data-disclosure="message"] #resume-message')&&!!document.querySelector('[data-disclosure="resume-history"]')&&document.querySelector('[data-disclosure="message"] > summary span')?.textContent==='任务接续');
   check('settings/auto-relay-account-entry',!!document.querySelector('[data-disclosure="relay"]'));
+  check('settings/terminal-relay-card-removed',!document.querySelector('[data-disclosure="terminal-relay"]')&&!settingsText.includes('终端接力')&&!settingsText.includes('Orca'));
+  check('settings/auto-relay-covers-terminal',document.querySelector('[data-disclosure="relay"] .toggle-line > span')?.textContent.includes('桌面与终端'),
+        document.querySelector('[data-disclosure="relay"] .toggle-line > span')?.textContent);
   check('settings/automation-keeps-width',document.querySelector('.settings-body').scrollWidth===document.querySelector('.settings-body').clientWidth);
   const settingsCard=box('.settings-list');
   document.querySelector('[data-disclosure="relay"] > summary').click();await wait(70);
+  const terminalDirectory=document.querySelector('[data-disclosure="relay"] #terminal-profiles');
+  check('settings/relay-terminal-directory-is-optional',!!terminalDirectory&&terminalDirectory.value===''&&
+        terminalDirectory.placeholder==='留空使用默认目录'&&box('.relay-terminal-config').left>=settingsCard.left&&
+        box('.relay-terminal-config').right<=settingsCard.right&&
+        getComputedStyle(document.querySelector('.relay-terminal-config')).fontFamily.includes('Inter')&&
+        !document.querySelector('.relay-terminal-notice'),
+        [terminalDirectory?.value,terminalDirectory?.placeholder,box('.relay-terminal-config')]);
+  terminalDirectory.value='D:\\Codex-Profiles';
+  terminalDirectory.dispatchEvent(new Event('input',{bubbles:true}));
+  document.querySelector('[data-action="save-terminal-profiles"]').click();await wait(90);
+  check('settings/relay-terminal-directory-saves-in-place',window.NXDemo.state().settings.terminal_profiles==='D:\\Codex-Profiles'&&
+        document.querySelector('[data-disclosure="relay"]').open&&document.querySelector('#terminal-profiles').value==='D:\\Codex-Profiles'&&
+        NXPreview.info().page==='settings',[window.NXDemo.state().settings.terminal_profiles,!!document.querySelector('.settings-body')]);
   const firstAuto=window.NXDemo.state().relay_email;
   const relayAccountCount=window.NXDemo.state().accounts.length;
   check('settings/relay-account-list',document.querySelectorAll('[data-disclosure="relay"] .relay-account-row [role="checkbox"]').length===relayAccountCount&&

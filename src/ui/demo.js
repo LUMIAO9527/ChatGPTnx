@@ -48,7 +48,7 @@ window.NXDemo = (() => {
       hotkeys:accounts.map((a,i)=>({email:a.email,shortcut:`ctrl+alt+${i+1}`,registered:true})),
       settings:{appearance:'system',window_material:'glass',autostart:false,auto_relay:false,auto_relay_excluded:[],
         early_anchor:false,early_anchor_accounts:accounts.filter(a=>a.plan==='plus').map(a=>a.email),
-        task_continuation:true,resume_message:'继续',notify_credential:true,
+        task_continuation:true,resume_message:'继续',notify_credential:true,terminal_profiles:'',
         notify_low:false,notify_reset_expiry:true,relay_pick:null},
       vault:[
         {email:accounts[0].email,has_password:true,has_secret:true,code:'482913',remain:23,last_result:'ok'},
@@ -543,6 +543,8 @@ window.NXDemo = (() => {
     if(which==='excluded-all')state.settings.auto_relay_excluded=state.accounts.map(a=>a.email);
     if(which==='automation-on'){state.settings.auto_relay=true;state.settings.task_continuation=true;}
     if(which==='automation-off'){state.settings.auto_relay=false;state.settings.task_continuation=false;}
+    if(which==='terminal-custom'){state.settings.auto_relay=true;state.settings.terminal_profiles='D:\\Codex-Profiles';}
+    if(which==='terminal-avoided'){state.settings.auto_relay=true;state.terminal_relay={notice:'检测到外部工具正在自行选号，自动接力已避让'};}
     if(which==='notify-low')state.settings.notify_low=true;
     if(which==='hotkey-conflict')state.hotkeys[0].registered=false;
     if(which==='adding-unchanged'||which==='adding-existing'||which==='adding-opening'||which==='adding-saving'||which==='adding-cancelling'){

@@ -30,6 +30,12 @@ class SinglePresentationTests(unittest.TestCase):
    # Derive the current metadata filename from State rather than assume a legacy filename.
    st=State(paths);st.update(settings={'**':'ignored','panel_mode':'compact','appearance':'dark','notify_low':True})
    loaded=State(paths);self.assertNotIn('panel_mode',loaded.get('settings'));self.assertEqual(loaded.get('settings')['appearance'],'dark');self.assertTrue(loaded.get('settings')['notify_low'])
+ def test_real_state_upgrade_keeps_auto_relay_and_terminal_directory(self):
+  with tempfile.TemporaryDirectory() as d:
+   paths=Paths(Path(d),Path(d)/'home');paths.data.mkdir(parents=True,exist_ok=True)
+   st=State(paths);st.update(settings={'auto_relay':True,'terminal_profiles':'D:\\Codex-Profiles','orca_relay':True})
+   loaded=State(paths);settings=loaded.get('settings')
+   self.assertNotIn('orca_relay',settings);self.assertTrue(settings['auto_relay']);self.assertEqual(settings['terminal_profiles'],'D:\\Codex-Profiles')
  def test_unicode_message_policy_keeps_valid_scalar_text(self):
   self.assertTrue(valid_setting('resume_message','继续 🙂'))
   for bad in ('x\ny','继续\x00','\ud800',' x', 'x'*201):self.assertFalse(valid_setting('resume_message',bad))

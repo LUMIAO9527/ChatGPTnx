@@ -104,6 +104,16 @@ class SettingsAndQuotaTests(unittest.TestCase):
         one['auto_relay_excluded'].append('c')
         self.assertEqual(normalize_settings({})['auto_relay_excluded'], [])
 
+    def test_removed_terminal_switch_keeps_auto_relay_and_directory(self):
+        settings = normalize_settings({'auto_relay': True, 'terminal_profiles': 'D:\\Codex-Profiles',
+                                       'orca_relay': True})
+        self.assertNotIn('orca_relay', settings)
+        self.assertIs(settings['auto_relay'], True)
+        self.assertEqual(settings['terminal_profiles'], 'D:\\Codex-Profiles')
+        self.assertFalse(valid_setting('orca_relay', True))
+        self.assertTrue(valid_setting('terminal_profiles', ''))
+        self.assertIs(normalize_settings({})['auto_relay'], False)
+
     def test_malformed_quota_numbers_never_enter_ranking(self):
         for value in (True, None, '20', -1, 101, float('nan'), float('inf'), 10**1000):
             with self.subTest(value=repr(value)[:20]):

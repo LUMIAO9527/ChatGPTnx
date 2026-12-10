@@ -8,9 +8,11 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import test_core
+from nx.core import TERMINAL_SYSTEM_BUSY
 from nx.quota import normalize_limits
-from nx.relay_scope import OrcaProfiles, ScopeUnavailable, TerminalProfiles, choose
-from nx.storage import atomic_bytes
+from nx.relay_scope import (SELF_MANAGING_NOTICE, OrcaProfiles, SelfManaging, TerminalProfiles,
+                            choose)
+from nx.storage import atomic_bytes, identity
 
 
 class RelayScopeTests(test_core.Fixture):
@@ -21,8 +23,8 @@ class RelayScopeTests(test_core.Fixture):
         atomic_bytes(directory / 'active-profile', b'first\n')
         return TerminalProfiles(directory, self.paths.auth)
 
-    def orca_fixture(self, auto=False):
-        root = self.paths.root / 'orca'
+    def orca_fixture(self, auto=False, name='orca'):
+        root = self.paths.root / name
         atomic_bytes(root / 'orca-profile-index.json', b'{"activeProfileId":"local-default"}')
         folder = root / 'profiles' / 'local-default'
         folder.mkdir(parents=True)
@@ -61,6 +63,7 @@ class RelayScopeTests(test_core.Fixture):
             return result
 
         with (patch.object(self.service, 'runner') as desktop,
+              patch.object(OrcaProfiles, 'available', return_value=False),
               patch('nx.desktop.chatgpt_running', return_value=True),
               patch.object(self.query, 'run', side_effect=query)):
             self.refresh()
@@ -76,7 +79,7 @@ class RelayScopeTests(test_core.Fixture):
 
     def test_orca_selects_once_and_verifies_the_active_host_account(self):
         connector, selected, calls = self.orca_fixture()
-        self.service.set_preferences({'orca_relay': True})
+        self.service.set_preferences({'auto_relay': True})
 
         def query(email, current, **kwargs):
             result = normalize_limits(test_core.limits(), email)
@@ -101,14 +104,86 @@ class RelayScopeTests(test_core.Fixture):
 
     def test_native_orca_switcher_keeps_selection_ownership(self):
         connector, _, calls = self.orca_fixture(auto=True)
-        with self.assertRaisesRegex(ScopeUnavailable, 'Orca 正在自行选号'):
+        with self.assertRaises(SelfManaging) as raised:
             connector.read()
+        self.assertNotIn('Orca', str(raised.exception))
         self.assertEqual(calls, [])
+
+    def test_self_managed_external_tool_is_reported_generically_and_cleared(self):
+        connector, _, calls = self.orca_fixture(auto=True)
+        self.service.set_preferences({'auto_relay': True})
+        with (patch('nx.core.OrcaProfiles', return_value=connector),
+              patch.object(self.query, 'run') as probe):
+            self.service.poll_terminal_relays()
+            notice = self.service.get_data()['terminal_relay']
+            probe.assert_not_called()
+        self.assertEqual(notice, {'notice': SELF_MANAGING_NOTICE})
+        self.assertNotIn('Orca', notice['notice'])
+        self.assertNotIn('orca', notice['notice'].lower())
+        self.assertEqual([call[1] for call in calls], [])
+        quiet, _, _ = self.orca_fixture(auto=False, name='orca-quiet')
+        with patch('nx.core.OrcaProfiles', return_value=quiet):
+            self.service.poll_terminal_relays()
+        self.assertEqual(self.service.get_data()['terminal_relay'], {})
+
+    def test_absent_external_tool_stays_silent(self):
+        self.service.set_preferences({'auto_relay': True})
+        with patch.object(OrcaProfiles, 'available', return_value=False):
+            self.service.poll_terminal_relays()
+        self.assertEqual(self.service.get_data()['terminal_relay'], {})
+
+    def test_auto_relay_covers_the_standard_codex_home_without_configuration(self):
+        self.refresh()
+        cache = self.service.state.get('cache')
+        next(a for a in cache['accounts'] if a['email'] == 'a@example.com')['windows'][0]['used'] = 100
+        self.service.state.update(cache=cache)
+        self.service.set_preferences({'auto_relay': True})
+        self.assertEqual(self.service.get_data()['settings']['terminal_profiles'], '')
+        with (patch.object(OrcaProfiles, 'available', return_value=False),
+              patch.object(self.service, 'runner', wraps=self.runner) as desktop,
+              patch.object(self.query, 'run', side_effect=lambda email, current, **k: {
+                  **normalize_limits(test_core.limits(), email), 'identity_verified': True})):
+            self.service.poll_terminal_relays()
+            self.assertEqual(self.service.get_data()['terminal_relay'], {})
+            self.assertTrue(self.service.auto_relay_if_needed()['accepted'])
+            self.wait()
+        desktop.assert_called()
+        self.assertEqual(identity(self.paths.auth)[0], 'b@example.com')
+
+    def test_terminal_clients_follow_the_auto_relay_switch(self):
+        terminal = self.terminal_fixture()
+        self.service.set_preferences({'terminal_profiles': str(terminal.root)})
+        with patch.object(self.query, 'run') as probe, patch.object(self.service, 'runner') as desktop:
+            self.service.poll_terminal_relays()
+            probe.assert_not_called()
+            desktop.assert_not_called()
+        self.assertEqual(terminal.read().current.selector, 'first')
+
+    def test_custom_terminal_directory_is_optional_and_validated(self):
+        self.assertTrue(self.service.set_preferences({'auto_relay': True, 'terminal_profiles': ''})['ok'])
+        missing = self.paths.root / 'absent-profiles'
+        self.assertTrue(self.service.set_preferences({'terminal_profiles': str(missing)})['ok'])
+        with patch.object(OrcaProfiles, 'available', return_value=False):
+            self.service.poll_terminal_relays()
+        self.assertEqual(self.service.get_data()['terminal_relay'], {})
+        self.assertFalse(self.service.set_preferences({'terminal_profiles': 'relative-profiles'})['ok'])
+        self.assertFalse(self.service.set_preferences({'terminal_profiles': str(self.paths.home)})['ok'])
+        self.assertFalse(self.service.set_preferences({'orca_relay': True})['ok'])
+
+    def test_system_credential_ownership_surfaces_a_generic_notice(self):
+        with patch('nx.core.subprocess.run') as run:
+            run.return_value = type('R', (), {'returncode': 3})()
+            with self.assertRaisesRegex(RuntimeError, '外部工具'):
+                self.service._powershell('-AutomaticFrom', 'a@example.com', '-To', 'b@example.com')
+        self.assertEqual(self.service.get_data()['terminal_relay'], {'notice': TERMINAL_SYSTEM_BUSY})
+        self.assertNotIn('Orca', TERMINAL_SYSTEM_BUSY)
+        self.assertTrue(self.service.set_preferences({'auto_relay': False})['ok'])
+        self.assertEqual(self.service.get_data()['terminal_relay'], {})
 
     def test_orca_system_selection_does_not_query_or_replace_shared_credentials(self):
         connector, selected, calls = self.orca_fixture()
         selected[0] = None
-        self.service.set_preferences({'orca_relay': True})
+        self.service.set_preferences({'auto_relay': True})
         with (patch('nx.core.OrcaProfiles', return_value=connector),
               patch.object(self.query, 'run') as probe,
               patch.object(self.service, 'runner') as desktop):
@@ -120,7 +195,7 @@ class RelayScopeTests(test_core.Fixture):
     def test_two_terminal_clients_can_relay_without_cancelling_each_other(self):
         terminal = self.terminal_fixture()
         connector, selected, _ = self.orca_fixture()
-        self.service.set_preferences({'terminal_profiles': str(terminal.root), 'orca_relay': True})
+        self.service.set_preferences({'auto_relay': True, 'terminal_profiles': str(terminal.root)})
         started, release = threading.Event(), threading.Event()
 
         def query(email, current, **kwargs):

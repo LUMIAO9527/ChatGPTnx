@@ -876,6 +876,7 @@ function Start-App { throw 'Headless relay launched the desktop' }
             return normalize_limits(response, email)
 
         with (patch('nx.desktop.chatgpt_running', return_value=False),
+              patch('nx.core.OrcaProfiles.available', return_value=False),
               patch.object(self.query, 'run', side_effect=query) as probe,
               patch.object(self.service.stop, 'wait', side_effect=lambda delay: wait(.05 if delay == 15 else delay)),
               patch.object(self.service.updater, 'start_monitor')):

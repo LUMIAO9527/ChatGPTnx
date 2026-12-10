@@ -9,22 +9,22 @@ window.NXSettingsContent = (()=>{
   function collection(c,key,items,render) {
     return window.NXComponents.pagedList(c,key,items,render);
   }
-  function terminalRelay(c) {
-    const {data,ui,esc,switchButton}=c;
-    const {terminal_profiles,orca_relay}=data.settings;
-    const status=data.terminal_relay||{};
-    const statusLine=text=>text?`<div class="inline-empty" role="status">${esc(text)}</div>`:'';
-    return window.NXEditors.row({id:'terminal-profiles',label:'Codex 终端配置目录',
-      value:ui.terminalProfilesDraft??terminal_profiles,action:'save-terminal-profiles',
-      max:2048,visibleLabel:true,errorId:'terminal-profile-error'})
-      +'<span id="terminal-profile-error" class="field-feedback" role="alert"></span>'
-      +statusLine(terminal_profiles?status.terminal_profiles:'')
-      +`<div class="toggle-line"><span>Orca 账号接力</span>${switchButton({label:'Orca 账号接力',checked:orca_relay,key:'orca_relay'})}</div>`
-      +statusLine(orca_relay?status.orca_relay:'');
+  function terminalConfig(c) {
+    const {data,ui}=c;
+    return `<div class="relay-terminal-config"><div class="relay-terminal-head"><span>自定义 Codex 配置目录</span><span class="toggle-note">可选</span></div>`
+      +window.NXEditors.row({id:'terminal-profiles',label:'自定义 Codex 配置目录',placeholder:'留空使用默认目录',
+        value:ui.terminalProfilesDraft??data.settings.terminal_profiles,action:'save-terminal-profiles',
+        max:2048,errorId:'terminal-profile-error'})
+      +'<span id="terminal-profile-error" class="field-feedback" role="alert"></span></div>';
+  }
+  function relayNotice(c) {
+    const text=c.data.terminal_relay?.notice;
+    return text?`<p class="relay-terminal-notice" role="status">${c.esc(text)}</p>`:'';
   }
   function relay(c) {
     const {data,esc,name,plan,icon}=c,excluded=new Set(data.settings.auto_relay_excluded||[]);
-    return `<div class="relay-account-list">${collection(c,'relay',data.accounts,a=>`<div class="relay-account-row collection-row"><span class="relay-account-identity"><span class="relay-account-name" title="${esc(name(a))} · ${esc(a.email)}">${esc(name(a))}</span><span class="badge">${esc(plan(a.plan))}</span></span>${c.selectionButton({label:name(a)+'参与自动接力',checked:!excluded.has(a.email),action:'auto-relay-account',email:a.email})}</div>`)}</div>`;
+    return `<div class="relay-account-list">${collection(c,'relay',data.accounts,a=>`<div class="relay-account-row collection-row"><span class="relay-account-identity"><span class="relay-account-name" title="${esc(name(a))} · ${esc(a.email)}">${esc(name(a))}</span><span class="badge">${esc(plan(a.plan))}</span></span>${c.selectionButton({label:name(a)+'参与自动接力',checked:!excluded.has(a.email),action:'auto-relay-account',email:a.email})}</div>`)}</div>`
+      +terminalConfig(c);
   }
   function hotkeys(c) {
     const {data,ui,esc,name,hotkeyLabel}=c;
@@ -102,7 +102,7 @@ window.NXSettingsContent = (()=>{
     return `<div class="resume-inline-list${totalPages>1?' has-pagination':''}" data-motion-pages="resume" data-page="${page}" data-page-count="${totalPages}"><div class="resume-page-content">${rows}</div></div>${tools}`;
   }
 
-  return {disclosure,relay,terminalRelay,hotkeys,archives,message,earlyAnchor,resumeHistory,resumeClearControl,resumeRecord};
+  return {disclosure,relay,relayNotice,hotkeys,archives,message,earlyAnchor,resumeHistory,resumeClearControl,resumeRecord};
 })();
 window.NXViews.settings = c => {
   const {data,ui,settingsGroup,systemSettings,autoRelaySetting,taskContinuationSetting,notificationSettings,segmented,link}=c;
@@ -110,8 +110,7 @@ window.NXViews.settings = c => {
   const options=[['system','系统'],['light','浅色'],['dark','深色']];
   const appearance=x.disclosure(c,'appearance','外观',segmented({label:'外观',action:'pref',key:'appearance',options,value:data.settings.appearance,className:'compact'})+segmented({label:'窗口材质',action:'pref',key:'window_material',options:[['glass','磨砂玻璃'],['solid','纯色']],value:data.settings.window_material||'glass',className:'compact'}),options.find(([v])=>v===data.settings.appearance)?.[1]||'系统');
   const body=settingsGroup('系统',systemSettings(data.settings)+appearance+x.disclosure(c,'notifications','通知',notificationSettings(data.settings)))
-    +settingsGroup('接力与接续',x.disclosure(c,'relay','自动接力',autoRelaySetting(data.settings)+x.relay(c),data.settings.auto_relay?`${n} 个账号`:'未开启')
-      +x.disclosure(c,'terminal-relay','终端接力',x.terminalRelay(c),data.settings.terminal_profiles||data.settings.orca_relay?'已配置':'未开启')
+    +settingsGroup('接力与接续',x.disclosure(c,'relay','自动接力',autoRelaySetting(data.settings)+x.relayNotice(c)+x.relay(c),data.settings.auto_relay?`${n} 个账号`:'未开启')
       +x.disclosure(c,'early-anchor','接力预热',x.earlyAnchor(c),data.settings.early_anchor?`${data.accounts.filter(a=>a.plan==='plus'&&(data.settings.early_anchor_accounts||[]).includes(a.email)).length} 个账号`:'未开启')
       +x.disclosure(c,'message','任务接续',taskContinuationSetting(data.settings)+x.message(c),data.settings.task_continuation?'已开启':'未开启')
       +x.disclosure(c,'resume-history','任务接续记录',x.resumeHistory(c),(()=>{const count=(ui.resumeDetails||[]).reduce((n,s)=>n+(s.items?.length||0),0);return count?`${count} 条`:''})()))

@@ -21,6 +21,21 @@ class ScopeUnavailable(RuntimeError):
     pass
 
 
+SELF_MANAGING_NOTICE = '检测到外部工具正在自行选号，自动接力已避让'
+
+
+class SelfManaging(ScopeUnavailable):
+    """The client selects accounts itself; NX only observes and stands aside.
+
+    Any client integration raises this when it detects that the client owns
+    account selection, so automatic relay never writes over that choice and
+    never starts a selection loop of its own.
+    """
+
+    def __init__(self, message=SELF_MANAGING_NOTICE):
+        super().__init__(message)
+
+
 @dataclass(frozen=True)
 class Login:
     selector: str
@@ -95,6 +110,10 @@ class OrcaProfiles:
         bundled = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'Programs/orca/resources/bin/orca.exe'
         self.executable = executable or shutil.which('orca.exe') or (str(bundled) if bundled.is_file() else None)
 
+    def available(self):
+        """Whether this client exists at all; absence stays silent in the UI."""
+        return bool(self.executable) or (self.root / 'orca-profile-index.json').is_file()
+
     def _command(self, *args):
         if not self.executable:
             raise ScopeUnavailable('未找到 Orca CLI')
@@ -129,7 +148,7 @@ class OrcaProfiles:
     def read(self):
         profile, settings = self._profile_settings()
         if settings.get('automaticAccountSwitching'):
-            raise ScopeUnavailable('Orca 正在自行选号。由 NX 选号时，请在 Orca 关闭自动切换')
+            raise SelfManaging()
         result = self._command('account', 'list', '--agent', 'codex')
         if not isinstance(result, dict) or not isinstance(result.get('accounts'), list):
             raise ScopeUnavailable('Orca 未返回本机托管账号')
