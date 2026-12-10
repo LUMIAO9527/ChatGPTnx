@@ -93,6 +93,18 @@ class LanListenerTests(unittest.TestCase):
             self.remote._poll_aux()
         return listen
 
+    def listen_fake(self):
+        """A stand-in listener with a recording close(), as PairProxy provides."""
+        closed = Mock()
+        self.remote._wifi = SimpleNamespace(close=closed, server_address=('192.0.2.10', 8767),
+                                           subnet=self.link.network)
+        return closed
+
+    @staticmethod
+    def authority(*devices, pending=False, account_ready=True):
+        return {'accountReady': account_ready, 'pairingReady': True, 'ticketPending': pending,
+                'devices': [{'id': name, 'name': name} for name in devices]}
+
     def test_startup_without_a_wifi_phone_never_binds_the_lan_port(self):
         self.poll().assert_not_called()
         status = self.remote.request()
@@ -167,4 +179,92 @@ class LanListenerTests(unittest.TestCase):
         self.remote._ticket = None
         self.assertFalse(self.remote.request('toggle')['enabled'])
         closed.assert_called_once_with()
+        # The roster survives: re-enabling must be able to listen for the phone
+        # that paired over Wi-Fi without pairing it again.
+        self.assertEqual(self.remote._wifi_devices, {'pad'})
+        self.assertFalse(Remote(self.paths).wifi_listening())
+
+    def test_revoking_the_last_wifi_phone_closes_the_lan_port_at_once(self):
+        self.remote._wifi_devices = {'pad'}
+        closed = self.listen_fake()
+        with patch.object(self.remote, '_admin', return_value=self.authority()):
+            result = self.remote.request('revoke', {'deviceId': 'pad'})
+        closed.assert_called_once_with()
+        self.assertFalse(result['wifiListening'])
+        self.assertTrue(result['deviceManagementReady'])
         self.assertEqual(self.remote._wifi_devices, set())
+        self.assertEqual(json.loads(self.remote.settings.read_text(encoding='utf-8'))['wifiDevices'], [])
+
+    def test_revoking_one_of_two_wifi_phones_keeps_listening(self):
+        self.remote._wifi_devices = {'pad', 'phone'}
+        closed = self.listen_fake()
+        with patch.object(self.remote, '_admin', return_value=self.authority('phone')):
+            result = self.remote.request('revoke', {'deviceId': 'pad'})
+        closed.assert_not_called()
+        self.assertTrue(result['wifiListening'])
+        self.assertEqual(self.remote._wifi_devices, {'phone'})
+
+    def test_closing_the_pairing_code_clears_the_request_and_the_port(self):
+        self.remote._wifi_want_until = time.monotonic() + 600
+        closed = self.listen_fake()
+        self.remote._ticket = {'mode': 'wifi', 'expiresAt': int(time.time()) + 120,
+                               'url': 'https://192.0.2.10:8767/?pair=t', 'qr': 'data:image/png;base64,x'}
+        with patch.object(self.remote, '_admin', return_value=self.authority()) as admin:
+            result = self.remote.request('close')
+        admin.assert_any_call(payload={'action': 'cancelTicket'})
+        closed.assert_called_once_with()
+        self.assertIsNone(self.remote._ticket)
+        self.assertEqual(self.remote._wifi_want_until, 0.)
+        self.assertFalse(result['wifiListening'])
+        self.assertFalse(self.remote._wifi_demand())
+
+    def test_an_expired_wifi_code_closes_the_port_without_waiting_for_a_poll(self):
+        self.remote._wifi_want_until = time.monotonic() + 600
+        closed = self.listen_fake()
+        self.remote._ticket = {'mode': 'wifi', 'expiresAt': int(time.time()) - 1,
+                               'url': 'https://192.0.2.10:8767/?pair=t', 'qr': 'data:image/png;base64,x'}
+        self.remote._forget_expired_ticket()
+        closed.assert_called_once_with()
+        self.assertIsNone(self.remote._ticket)
+        self.assertFalse(self.remote.wifi_listening())
+        self.assertFalse(self.remote._wifi_demand())
+
+    def test_status_notices_an_expired_code_and_settles_the_port(self):
+        self.remote._wifi_want_until = time.monotonic() + 600
+        closed = self.listen_fake()
+        self.remote._ticket = {'mode': 'wifi', 'expiresAt': int(time.time()) - 1,
+                               'url': 'u', 'qr': 'q'}
+        with patch.object(self.remote, '_admin', return_value=self.authority()):
+            status = self.remote.request()
+        closed.assert_called_once_with()
+        self.assertFalse(status['wifiListening'])
+        self.assertIsNone(status['pair'])
+
+    def test_a_tailscale_code_releases_the_wifi_port(self):
+        self.remote._origin = 'https://device.ts.net:10000'
+        self.remote._ready = True
+        self.remote._wifi_want_until = time.monotonic() + 600
+        closed = self.listen_fake()
+        self.remote._ticket = {'mode': 'wifi', 'expiresAt': int(time.time()) + 120, 'url': 'u', 'qr': 'q'}
+        answers = [self.authority(), {'ticket': 'pair-ticket', 'expiresIn': 120},
+                   self.authority(pending=True)]
+        with patch.object(self.remote, '_admin', side_effect=answers):
+            result = self.remote.request('pair', {'mode': 'tailscale'})
+        closed.assert_called_once_with()
+        self.assertEqual(self.remote._wifi_want_until, 0.)
+        self.assertEqual(result['pair']['mode'], 'tailscale')
+        self.assertFalse(result['wifiListening'])
+
+    def test_a_bridge_restart_keeps_the_persisted_wifi_roster(self):
+        self.remote._wifi_devices = {'pad'}
+        self.remote._remember_wifi_devices()
+        self.remote._close_children()
+        self.assertEqual(self.remote._wifi_devices, {'pad'})
+        restarted = Remote(self.paths)
+        self.assertEqual(restarted._wifi_devices, {'pad'})
+        with patch('nx.remote.wifi_interface', return_value=self.link), \
+                patch.object(restarted, '_bridge_port', return_value=45123), \
+                patch.object(restarted, '_listen_wifi') as listen:
+            restarted._next_aux = 0.
+            restarted._poll_aux()
+        listen.assert_called_once_with(self.link, 45123)

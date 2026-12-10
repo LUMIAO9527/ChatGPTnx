@@ -13,7 +13,8 @@ import unittest
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from nx.remote_bridge import MobileBridge, account_id, masked_name, plan_label
+from nx.remote_bridge import (MobileBridge, account_id, display_name, masked_name, plan_label,
+                              redact, resume_activity)
 
 
 class State(dict):
@@ -36,7 +37,7 @@ class Accounts:
 class Service:
     def __init__(self, *, current='work-01@example.com', others=(), cache=(), meta=None,
                  settings=None, operation=None, resume=None, switch_result=None,
-                 preferences_result=None):
+                 preferences_result=None, listening=False):
         self.accounts = Accounts(current, *others) if current else Accounts('', *others)
         self.state = State(cache={'accounts': list(cache)}, account_meta=meta or {},
                            settings=settings or {})
@@ -46,6 +47,9 @@ class Service:
         self.resumer.summary.return_value = resume
         self.switch = Mock(return_value=switch_result if switch_result is not None else {'ok': True, 'accepted': True})
         self.set_preferences = Mock(return_value=preferences_result if preferences_result is not None else {'ok': True})
+        self.listening = listening
+        self.remote = Mock()
+        self.remote.wifi_listening = Mock(side_effect=lambda: self.listening)
 
 
 def quota(used, minutes, resets_in=3600, label=''):
@@ -121,6 +125,54 @@ class StatusTests(unittest.TestCase):
         self.assertNotEqual(first, account_id('backup@example.com'))
         self.assertEqual(len(first), 16)
         self.assertNotIn('@', first)
+
+    def test_an_alias_that_holds_a_mailbox_is_still_masked(self):
+        service = Service(others=['backup@example.com'],
+                          meta={'work-01@example.com': {'alias': '工作 work-01@example.com'},
+                                'backup@example.com': {'alias': 'backup@example.com'}},
+                          cache=[account('work-01@example.com'), account('backup@example.com')])
+        status = MobileBridge(service).status()
+        names = [row['name'] for row in status['accounts']]
+        self.assertEqual(names, ['工作 w***@example.com', 'b***@example.com'])
+        text = json.dumps(status, ensure_ascii=False)
+        self.assertNotIn('work-01@example.com', text)
+        self.assertNotIn('backup@example.com', text)
+        self.assertEqual(display_name('', 'work-01@example.com'), 'w***@example.com')
+        self.assertEqual(display_name('普通别名', 'work-01@example.com'), '普通别名')
+        self.assertEqual(display_name('a@b.c 与 d@e.f', ''), 'a***@b.c 与 d***@e.f')
+        self.assertEqual(redact('联系 backup@example.com 或 local-only'), '联系 b***@example.com 或 local-only')
+
+    def test_resume_activity_never_carries_an_address_or_internal_id(self):
+        service = Service(others=['backup@example.com'],
+                          cache=[account('work-01@example.com'), account('backup@example.com')],
+                          resume={'id': 'waiting:backup@example.com', 'phase': 'waiting_account',
+                                  'done': 0, 'failed': 0, 'total': 2})
+        status = MobileBridge(service).status()
+        activity = status['resume']['activity']
+        self.assertEqual(activity, {'state': 'waiting_account', 'label': '等待账号',
+                                    'done': 0, 'failed': 0, 'attention': 0, 'total': 2})
+        text = json.dumps(status, ensure_ascii=False)
+        self.assertNotIn('backup@example.com', text)
+        self.assertNotIn('waiting:', text)
+        self.assertEqual(resume_activity({'id': 'r1', 'phase': 'resuming', 'done': 3,
+                                          'failed': 1, 'attention': 1, 'total': 5}),
+                         {'state': 'resuming', 'label': '正在接续', 'done': 3, 'failed': 1,
+                          'attention': 1, 'total': 5})
+        self.assertIsNone(resume_activity({'phase': 'unknown_phase'}))
+        self.assertIsNone(resume_activity(None))
+        self.assertIsNone(resume_activity('waiting:backup@example.com'))
+
+    def test_status_reports_whether_a_lan_listener_is_open(self):
+        for listening in (True, False):
+            service = Service(cache=[account('work-01@example.com')], listening=listening)
+            status = MobileBridge(service).status()
+            self.assertIs(status['wifiListening'], listening)
+            service.remote.wifi_listening.assert_called_with()
+        service = Service(cache=[account('work-01@example.com')])
+        service.remote.wifi_listening.side_effect = OSError('gone')
+        self.assertIs(MobileBridge(service).status()['wifiListening'], False)
+        del service.remote
+        self.assertIs(MobileBridge(service).status()['wifiListening'], False)
 
 
 class WriteTests(unittest.TestCase):

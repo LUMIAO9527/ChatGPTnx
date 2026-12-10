@@ -170,13 +170,13 @@ class MobileLayerTests(unittest.TestCase):
                                enhance={'css': '.m-toast{bottom:8px}', 'js': 'window.NXLayer=1;'})
         self.addCleanup(self.proxy.close)
 
-    def request(self, method, path, *, body=None, token='tablet', host=None, headers=None):
+    def request(self, method, path, *, body=None, token='tablet', host=None, headers=None, raw=None):
         connection = http.client.HTTPConnection('127.0.0.1', self.proxy.server_port, timeout=5)
         try:
             sent = {'Host': host or self.HOST, **(headers or {})}
             if token:
                 sent['Authorization'] = 'Bearer ' + token
-            payload = json.dumps(body).encode() if body is not None else None
+            payload = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
             if payload is not None:
                 sent['Content-Type'] = 'application/json'
             connection.request(method, path, body=payload, headers=sent)
@@ -184,6 +184,21 @@ class MobileLayerTests(unittest.TestCase):
             return response.status, dict(response.getheaders()), response.read()
         finally:
             connection.close()
+
+    def test_authorization_comes_before_the_body_is_judged(self):
+        # An unpaired caller learns nothing about its own payload: neither a
+        # malformed body nor an oversized one may answer 400 before the 401.
+        for raw in (b'not json at all', b'["list"]', b'x' * 9000):
+            for path in ('/v1/nx/resume/toggle', '/v1/nx/accounts/switch'):
+                status, _, body = self.request('POST', path, token=None, raw=raw)
+                self.assertEqual(status, 401, path)
+                self.assertEqual(json.loads(body)['code'], 'pairing_required')
+        self.assertEqual(self.nx.calls, [])
+        # A paired caller still gets the precise protocol error.
+        self.assertEqual(self.request('POST', '/v1/nx/resume/toggle', raw=b'not json')[0], 400)
+        self.assertEqual(self.request('POST', '/v1/nx/accounts/switch', raw=b'[]')[0], 400)
+        self.assertEqual(self.request('POST', '/v1/nx/resume/toggle', raw=b'x' * 9000)[0], 400)
+        self.assertEqual(self.nx.calls, [])
 
     def test_unpaired_callers_get_no_status_and_no_bridge_work(self):
         status, headers, body = self.request('GET', '/v1/nx/status', token=None)

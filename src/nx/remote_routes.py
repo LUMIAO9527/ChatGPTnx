@@ -323,6 +323,11 @@ class PairRequest(BaseHTTPRequestHandler):
         if NX_ROUTES[name] != self.command:
             self.send_error(405)
             return
+        # Authorize before anything is read or judged: an unpaired caller must
+        # not learn whether its body would have been acceptable.
+        if not self.paired():
+            self.json(401, {'ok': False, 'code': 'pairing_required', 'error': 'pairing_required'})
+            return
         lengths = self.headers.get_all('Content-Length', [])
         raw_length = lengths[0] if len(lengths) == 1 else '0'
         if (len(lengths) > 1 or not raw_length.isascii() or not raw_length.isdecimal()
@@ -345,9 +350,6 @@ class PairRequest(BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 self.send_error(400)
                 return
-        if not self.paired():
-            self.json(401, {'ok': False, 'code': 'pairing_required', 'error': 'pairing_required'})
-            return
         bridge = self.server.nx
         try:
             if name == '/v1/nx/status':

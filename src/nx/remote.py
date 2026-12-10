@@ -144,6 +144,7 @@ class Remote:
         self._next_aux = 0.
         self._proxy_factory = PairProxy
         self._enhance = None
+        self._settling = False
         self.bridge = None
         self.tailscale_enabled = False
         try:
@@ -283,18 +284,24 @@ class Remote:
         previous = {device.get('id') for device in self._devices}
         ticket = self._ticket
         self._devices = result['devices']
+        live = {device.get('id') for device in self._devices}
+        live.discard(None)
         if ticket and not result['ticketPending']:
             self._ticket = None
             if ticket.get('mode') == 'wifi':
-                fresh = {device.get('id') for device in self._devices} - previous
-                fresh.discard(None)
+                fresh = live - previous
                 if fresh:
                     self._wifi_devices |= fresh
-                    self._wifi_want_until = 0.
                     self._remember_wifi_devices()
-        elif not self._wifi_devices <= {device.get('id') for device in self._devices}:
-            self._wifi_devices &= {device.get('id') for device in self._devices}
+                else:
+                    # The code was used up, cancelled or timed out without a
+                    # phone joining: the request for the LAN port is over.
+                    self._wifi_want_until = 0.
+        elif not self._wifi_devices <= live:
+            # Only an authoritative upstream list may prune the roster.
+            self._wifi_devices &= live
             self._remember_wifi_devices()
+        self._settle_wifi()
 
     def _remember_wifi_devices(self):
         try:
@@ -305,6 +312,34 @@ class Remote:
     def _wifi_demand(self):
         """A LAN listener exists only for a Wi-Fi phone or an explicit code."""
         return bool(self._wifi_devices) or time.monotonic() < self._wifi_want_until
+
+    def _settle_wifi(self):
+        """Close the LAN listener the moment nothing needs it any more."""
+        if self._settling:
+            return
+        self._settling = True
+        try:
+            if not self._wifi_devices and time.monotonic() >= self._wifi_want_until:
+                self._wifi_want_until = 0.
+            if not self._wifi_demand():
+                self._close_wifi()
+        finally:
+            self._settling = False
+
+    def _forget_expired_ticket(self):
+        """A timed-out pairing code must never keep the LAN port open."""
+        if not self._ticket or self._ticket['expiresAt'] > time.time():
+            return False
+        wifi = self._ticket.get('mode') == 'wifi'
+        self._ticket = None
+        if wifi:
+            self._wifi_want_until = 0.
+            self._settle_wifi()
+        return True
+
+    def wifi_listening(self):
+        """True while a non-loopback LAN listener is open."""
+        return bool(self._wifi)
 
     def _poll_route(self):
         if not self._origin:
@@ -348,7 +383,8 @@ class Remote:
             self._wifi.close()
         self._wifi = None
         self._wifi_link = None
-        self._wifi_devices = set()
+        # The persisted Wi-Fi roster survives a bridge restart: it is the only
+        # record that lets an already paired phone be listened for again.
         self._wifi_want_until = 0.
         self._wifi_ca = ''
         self._wifi_authority = None
@@ -474,6 +510,8 @@ class Remote:
         elif self.tailscale_enabled and not self._origin and time.monotonic() >= self._retry_at:
             self._retry_at = time.monotonic() + 8
             self._origin = self._find_origin()
+        self._forget_expired_ticket()
+        self._settle_wifi()
         self._poll_aux()
         self._poll_route()
 
@@ -550,25 +588,32 @@ class Remote:
                         desktop = self._desktop_connection(desktop_running)
                 except (OSError, ValueError, KeyError, http.client.HTTPException):
                     reason = 'starting'
-        if not self._ticket or self._ticket['expiresAt'] <= time.time():
-            self._ticket = None
+        self._forget_expired_ticket()
         return {'enabled': self.enabled, 'reason': reason, 'desktop': desktop,
                 'devices': self._devices, 'pair': self._ticket, 'routes': self._routes(),
-                'wifiListening': bool(self._wifi),
+                'wifiListening': self.wifi_listening(),
                 'pairingReady': pairing_ready, 'deviceManagementReady': device_management_ready}
 
     def _issue(self, mode='tailscale'):
-        status = self._status()
-        if mode not in ('tailscale','wifi') or not status['pairingReady']:
+        if mode not in ('tailscale', 'wifi'):
             raise OSError('pairing_not_ready')
-        if status['routes'].get(mode) != 'ready':
-            raise OSError('pairing_route_not_ready')
-        if mode == 'wifi':
-            # The person asked for a Wi-Fi code: only now does the app listen
-            # on the LAN address, and only for as long as the code lives.
-            self._wifi_want_until = time.monotonic() + WIFI_DEMAND_SECONDS
-            if not self._open_wifi():
+        # Raise or drop the demand before any status sweep: a Wi-Fi code must
+        # not close and reopen the same listener inside one request, and a
+        # Tailscale code must not keep a Wi-Fi port alive.
+        self._wifi_want_until = time.monotonic() + WIFI_DEMAND_SECONDS if mode == 'wifi' else 0.
+        try:
+            status = self._status()
+            if not status['pairingReady']:
+                raise OSError('pairing_not_ready')
+            if status['routes'].get(mode) != 'ready':
                 raise OSError('pairing_route_not_ready')
+            if mode == 'wifi' and not self._open_wifi():
+                raise OSError('pairing_route_not_ready')
+        except OSError:
+            if mode == 'wifi':
+                self._wifi_want_until = 0.
+                self._settle_wifi()
+            raise
         target, ca = (self._wifi.origin, self._wifi_ca) if mode == 'wifi' else (self._origin, '')
         value = self._admin('/v1/pair', {'action': 'ticket', 'followAccount': True})
         prefix = self._wifi.subnet.prefixlen if mode == 'wifi' else None
@@ -623,9 +668,8 @@ class Remote:
                     self._next_aux = 0.
                     self._wifi_check_at = 0.
                     self._route_reason = 'network'
-                    if self.enabled and not self._wifi_demand():
-                        self._close_wifi()
-                    elif self.enabled and self._wifi_demand():
+                    self._settle_wifi()
+                    if self.enabled and self._wifi_demand():
                         self._open_wifi()
                 elif action == 'close':
                     self._cancel()
@@ -641,5 +685,11 @@ class Remote:
 
     def _cancel(self):
         if self._ticket:
-            self._set_devices(self._admin(payload={'action': 'cancelTicket'}))
-            self._ticket = None
+            try:
+                self._set_devices(self._admin(payload={'action': 'cancelTicket'}))
+            finally:
+                self._ticket = None
+        # A cancelled code is no reason to keep listening on the LAN.
+        if not self._wifi_devices:
+            self._wifi_want_until = 0.
+        self._settle_wifi()
