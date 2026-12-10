@@ -269,6 +269,51 @@ class RelayOptimizationTests(unittest.TestCase):
         self.assertEqual(self.accounts.current(), 'a@example.com')
         self.assertEqual(self.preflights(), ['b@example.com'])
 
+    def test_same_exhaustion_window_is_attempted_once_even_after_a_fallback(self):
+        self.exhaust()
+        self.query.errors['b@example.com'] = 'reauth_required'
+        with patch.object(self.service, 'runner', wraps=self.runner) as runner:
+            self.assertTrue(self.service.auto_relay_if_needed()['accepted'])
+            self.wait()
+            self.assertEqual(runner.call_count, 1)
+        self.assertEqual(self.accounts.current(), 'c@example.com')
+        self.assertIsNotNone(self.service.auto_relay_attempt)
+        # Back on the same source with the same exhausted window: one round only.
+        # The pending re-login prompt for b is resolved by the user first.
+        self.service.state.update(reauth=None)
+        atomic_bytes(self.paths.auth, self.paths.snapshot('a@example.com').read_bytes())
+        self.query.errors.pop('b@example.com', None)
+        self.refresh()
+        self.exhaust()
+        self.service._relay_refresh_after = 0
+        self.reset_calls()
+        with patch.object(self.service, 'runner', wraps=self.runner) as runner:
+            self.assertEqual(self.service.auto_relay_if_needed()['reason'], 'already_attempted')
+            self.wait()
+            runner.assert_not_called()
+        self.assertEqual(self.accounts.current(), 'a@example.com')
+        self.assertEqual(self.preflights(), [])
+
+    def test_source_identity_change_stops_the_round(self):
+        self.exhaust()
+        self.query.errors['b@example.com'] = 'reauth_required'
+        original = self.query.run
+
+        def run(email, current, **options):
+            if email == 'b@example.com':
+                # Another client replaced the live credential mid-round.
+                atomic_bytes(self.paths.auth, self.paths.snapshot('c@example.com').read_bytes())
+            return original(email, current, **options)
+
+        self.query.run = run
+        with patch.object(self.service, 'runner', wraps=self.runner) as runner:
+            self.assertTrue(self.service.auto_relay_if_needed()['accepted'])
+            self.wait()
+            runner.assert_not_called()
+        self.assertFalse(self.service.last_result['ok'])
+        self.assertEqual(self.accounts.current(), 'c@example.com')
+        self.assertEqual(self.preflights(), ['b@example.com'])
+
     def test_manual_switch_never_reads_quota_or_consults_the_ranking(self):
         self.query.set('b@example.com', used=100, allowed=False, reason='spend limit reached')
         self.query.errors['b@example.com'] = 'reauth_required'
