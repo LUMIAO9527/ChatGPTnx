@@ -202,6 +202,75 @@ class QueryModeTests(unittest.TestCase):
         entry = self.q.policy._read()['accounts'][account_key('a@example.com')]
         self.assertEqual(entry['attempts'], 1)
 
+    def _slow_recording(self, result_factory):
+        """A leader that is still writing its cooldown while the caller waits."""
+        original = self.q._record_failure
+        def slow(*args, **kwargs):
+            time.sleep(.25)
+            return original(*args, **kwargs)
+        self.q._record_failure = slow
+        return self._two_readers(result_factory)
+
+    def test_a_shared_failure_publishes_the_cooldown_it_wrote(self):
+        """Both callers must report the retry_at of the one real request."""
+
+        def work(endpoint):
+            raise RPCError('limited', 429)
+
+        results, calls = self._slow_recording(work)
+        self.assertEqual(calls, [PRIMARY])
+        self.assertEqual([result['error_code'] for result in results], [429, 429])
+        self.assertIsNotNone(results[0]['retry_at'])
+        self.assertEqual([result['retry_at'] for result in results][1:],
+                         [results[0]['retry_at']])
+        entry = self.q.policy._read()['accounts'][account_key('a@example.com')]
+        self.assertEqual(entry['attempts'], 1)
+        self.assertEqual(entry['retry_at'], results[0]['retry_at'])
+
+    def test_a_shared_pause_is_published_to_both_callers(self):
+        def work(endpoint):
+            raise RPCError('denied', 403)
+
+        results, calls = self._slow_recording(work)
+        self.assertEqual(calls, [PRIMARY])
+        for result in results:
+            self.assertEqual(result['error_code'], 403)
+            self.assertTrue(result['paused'])
+            self.assertIsNone(result['retry_at'])
+
+    def test_a_cancelled_leader_never_cancels_a_waiting_caller(self):
+        entered, release = threading.Event(), threading.Event()
+        calls, leader_cancel = [], threading.Event()
+
+        def answer(endpoint, *args):
+            calls.append(endpoint)
+            if len(calls) == 1:
+                entered.set()
+                release.wait(3)
+                raise RPCError('后台查询已暂停', 'cancelled')
+            return response()
+
+        self.client.get.side_effect = answer
+        results = []
+        first = threading.Thread(target=lambda: results.append(
+            self.q.run('a@example.com', False, preflight=True, cancel=leader_cancel)))
+        first.start()
+        self.assertTrue(entered.wait(2))
+        second = threading.Thread(target=lambda: results.append(
+            self.q.run('a@example.com', False, preflight=True)))
+        second.start()
+        time.sleep(.2)
+        release.set()
+        first.join(5)
+        second.join(5)
+        self.assertEqual(calls, [PRIMARY, PRIMARY])
+        self.assertEqual(sorted(result['ok'] for result in results), [False, True])
+        self.assertEqual([result['error_code'] for result in results if not result['ok']],
+                         ['cancelled'])
+        self.assertEqual([result['windows'] for result in results if result['ok']],
+                         [[{'label': '5h', 'duration_mins': 300, 'used': 25,
+                            'resets_at': 1900000000}]])
+
     def test_distinct_files_are_never_shared(self):
         atomic_bytes(self.paths.auth, json.dumps(self.saved).encode())
         entered, release = threading.Event(), threading.Event()
@@ -313,6 +382,60 @@ class AvailabilityEvidenceTests(unittest.TestCase):
                     self.account(reject_reason=reason))['reject_reason'])
         long_reason = sanitize_cached_account(self.account(reject_reason='x' * 65))
         self.assertIsNone(long_reason['reject_reason'])
+
+    def test_a_late_full_refresh_still_delivers_its_newer_reset_detail(self):
+        """A slow detail read finishes after a newer preflight; keep the detail."""
+        preflight = normalize_limits(limits_payload(response(used=10)), 'a@example.com')
+        preflight.update(fetched_at=300, reset_details_skipped=True)
+        preflight.pop('banked_resets', None)
+        preflight.pop('reset_details_fetched_at', None)
+        stale_full = normalize_limits(limits_payload(response(used=20)), 'a@example.com')
+        stale_full.update(fetched_at=200, reset_details_fetched_at=250,
+                          banked_resets={'available_count': 6, 'items': None})
+        merged = merge_quota(preflight, stale_full)
+        self.assertEqual(merged['fetched_at'], 300)
+        self.assertEqual(merged['windows'][0]['used'], 10)
+        self.assertEqual(merged['banked_resets'], {'available_count': 6, 'items': None})
+        self.assertEqual(merged['reset_details_fetched_at'], 250)
+        # Nothing about the newer primary read is disturbed by the detail merge.
+        self.assertNotIn('reset_details_skipped', merged)
+
+    def test_an_older_detail_never_replaces_a_confirmed_one(self):
+        previous = normalize_limits(limits_payload(response()), 'a@example.com')
+        previous.update(fetched_at=300, reset_details_fetched_at=250,
+                        banked_resets={'available_count': 4, 'items': None})
+        stale = normalize_limits(limits_payload(response()), 'a@example.com')
+        stale.update(fetched_at=200, reset_details_fetched_at=150,
+                     banked_resets={'available_count': 1, 'items': None})
+        merged = merge_quota(previous, stale)
+        self.assertEqual(merged['fetched_at'], 300)
+        self.assertEqual(merged['banked_resets'], {'available_count': 4, 'items': None})
+        self.assertEqual(merged['reset_details_fetched_at'], 250)
+
+    def test_a_stale_read_without_details_never_touches_the_confirmed_ones(self):
+        previous = normalize_limits(limits_payload(response()), 'a@example.com')
+        previous.update(fetched_at=300, reset_details_fetched_at=250,
+                        banked_resets={'available_count': 4, 'items': None})
+        stale = normalize_limits(limits_payload(response()), 'a@example.com')
+        stale.update(fetched_at=200)
+        stale.pop('reset_details_fetched_at', None)
+        merged = merge_quota(previous, stale)
+        self.assertEqual(merged['reset_details_fetched_at'], 250)
+        self.assertEqual(merged['banked_resets'], {'available_count': 4, 'items': None})
+
+    def test_a_preflight_merge_never_clears_a_confirmed_detail(self):
+        previous = normalize_limits(limits_payload(response()), 'a@example.com')
+        previous.update(fetched_at=100, reset_details_fetched_at=100,
+                        banked_resets={'available_count': 4, 'items': []})
+        preflight = normalize_limits(limits_payload(response(used=5)), 'a@example.com')
+        preflight.update(fetched_at=200, reset_details_skipped=True)
+        # The usage read still carries a count, but never the confirmed items.
+        self.assertIsNone(preflight['banked_resets']['items'])
+        merged = merge_quota(previous, preflight)
+        self.assertEqual(merged['fetched_at'], 200)
+        self.assertEqual(merged['windows'][0]['used'], 5)
+        self.assertEqual(merged['banked_resets'], {'available_count': 4, 'items': []})
+        self.assertEqual(merged['reset_details_fetched_at'], 100)
 
     def test_merge_keeps_evidence_and_clears_a_deferred_detail_marker(self):
         previous = normalize_limits(limits_payload(response()), 'a@example.com')
