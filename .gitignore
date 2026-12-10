@@ -8,6 +8,7 @@ snapshots/
 _data/
 logs/
 tests/REPORT.md
+docs/validation/
 .env
 .env.*
 !.env.example
