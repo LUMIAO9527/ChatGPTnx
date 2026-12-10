@@ -523,7 +523,11 @@
         cls=`detail-body ${isCurrent?'is-current':''} has-credits${ui.resetExpanded.has(a.email)?' reset-expanded':''}${ui.vaultExpanded.has(a.email)?' vault-expanded':''}`;break;}
       case 'confirm': {
         const quota=quotaSummary(a);
-        title=ui.switchKind==='relay'?'账号接力':'切换账号';body=`<div class="confirm-mark">${icon('baton')}</div><h3 class="confirm-title">${ui.switchKind==='relay'?'下一棒，交给':'切换到'}<br>${esc(name(a))}</h3><p class="note">将重启 ChatGPT 桌面端。</p><button class="confirm-account" data-action="detail" ${attr} aria-label="查看 ${esc(name(a))} 的账号详情">${avatar(a)}<span class="confirm-account-copy"><span class="identity-title"><strong title="${esc(name(a))}">${esc(name(a))}</strong><span class="badge">${esc(plan(a?.plan))}</span></span><span class="confirm-account-quota">${quota}</span></span><span class="confirm-account-more">详情 ${icon('chevron')}</span></button>${data.operation?statusRegion(statusBar({text:data.operation.phase,tone:'progress',className:'operation-notice'})):''}`;
+        // The window is restarted only when it is already open; a pure CLI or
+        // Orca user gets a silent credential swap, so never promise a restart.
+        const desktopOpen=data.chatgpt_running!==false;
+        const scope=desktopOpen?'将重启 ChatGPT 桌面端。':'桌面端未运行；只替换账号凭据，不打开 ChatGPT。';
+        title=ui.switchKind==='relay'?'账号接力':'切换账号';body=`<div class="confirm-mark">${icon('baton')}</div><h3 class="confirm-title">${ui.switchKind==='relay'?'下一棒，交给':'切换到'}<br>${esc(name(a))}</h3><p class="note">${esc(scope)}</p><button class="confirm-account" data-action="detail" ${attr} aria-label="查看 ${esc(name(a))} 的账号详情">${avatar(a)}<span class="confirm-account-copy"><span class="identity-title"><strong title="${esc(name(a))}">${esc(name(a))}</strong><span class="badge">${esc(plan(a?.plan))}</span></span><span class="confirm-account-quota">${quota}</span></span><span class="confirm-account-more">详情 ${icon('chevron')}</span></button>${data.operation?statusRegion(statusBar({text:data.operation.phase,tone:'progress',className:'operation-notice'})):''}`;
         foot=`<button class="control control--large secondary" data-action="back" ${data.switching?'disabled':''}>返回</button><button class="control control--large primary control--confirmation" data-action="execute-switch" ${attr} ${disabled()}>${ui.switchKind==='relay'?'开始接力':'确认切换'} ${icon('arrow')}</button>`;break;
       }
       case 'remote':

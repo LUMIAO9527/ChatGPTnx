@@ -594,8 +594,12 @@ try { $storeLock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.F
 catch { throw 'Credential store is busy; retry after the current operation finishes' }
 if ($Snapshot) { $null = Save-Snapshot; Write-Output 'Snapshot saved.'; exit 0 }
 
-# An automatic relay restarts the desktop only when this session has one.
-$useDesktop = -not $AutomaticFrom -or @(Session-AppProcesses).Count -gt 0
+# A window is stopped and restarted only when this Windows session already runs
+# the desktop. A pure CLI or Orca user must never get a window opened behind
+# their back: the credential is replaced in place, and the next client launch
+# picks it up. The check is taken here, at transaction time, so it also covers a
+# desktop the user opened or closed while the switch was being prepared.
+$useDesktop = @(Session-AppProcesses).Count -gt 0
 if ($AutomaticFrom) {
     if (Orca-CanUseSystemAuth) { exit 3 }
     Assert-AutomaticOwnership
@@ -668,7 +672,10 @@ try {
             throw 'identity verification failed'
         }
     }
-    if ($useDesktop -and -not $Park) {
+    # The layout is prepared whenever that state is ours to write: always for a
+    # deliberate switch, and for an automatic relay only while a desktop is open
+    # (an automatic relay never touches a closed desktop's workspace).
+    if ((-not $AutomaticFrom -or $useDesktop) -and -not $Park) {
         $workspaceTransaction = Preserve-LocalWorkspace $target (Join-Path $DataDir 'desktop-workspace-recovery.json')
     }
     if ($useDesktop) {

@@ -1363,8 +1363,11 @@ class Service:
                     {**value, 'origin': data['current']} if value and value['id'] == request_id else value)
             if not waiting or waiting['id'] != request_id:
                 return {'ok': True, 'accepted': False, 'reason': 'no_request'}
+        # The desktop is not required: a switch replaces the credential in place
+        # and a closed client is never launched, so a pure CLI or Orca user can
+        # still let a waited-for account take over.
         if (self.operation or data.get('adding') or data.get('reauth')
-                or data.get('chatgpt_running') is False or self.stop.is_set()):
+                or self.stop.is_set()):
             return {'ok': True, 'accepted': False, 'reason': 'busy'}
         if not self._query_ready_or_known(waiting['email'], data['current'], target):
             return {'ok': True, 'accepted': False, 'reason': 'query_paused'}

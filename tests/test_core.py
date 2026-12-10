@@ -908,6 +908,44 @@ function Start-App { throw 'Headless relay launched the desktop' }
         self.assertEqual(identity(self.paths.snapshot(origin))[0], origin)
         self.assertEqual(workspace.read_bytes(), b'incomplete desktop workspace')
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows credential transaction')
+    def test_manual_switch_replaces_credentials_without_launching_a_closed_desktop(self):
+        origin, target = self.accounts.all()
+        script = (Path(__file__).resolve().parents[1] / 'src/switch_account.ps1').read_text(encoding='utf-8')
+        marker = 'if ($RestoreProjects -and'
+        self.paths.ps1.write_text(script.replace(marker, '''
+function Session-AppProcesses {}
+function Stop-App { throw 'A closed desktop was stopped' }
+function Start-App { throw 'A closed desktop was launched' }
+''' + marker, 1), encoding='utf-8')
+        self.service.runner = self.service._powershell
+        with patch('nx.desktop.chatgpt_running', return_value=False):
+            self.assertTrue(self.service.switch(target)['accepted'])
+            self.wait()
+        self.assertTrue(self.service.last_result['ok'], self.service.last_error)
+        self.assertEqual(self.accounts.current(), target)
+        self.assertEqual(identity(self.paths.auth)[0], target)
+        self.assertEqual(identity(self.paths.snapshot(origin))[0], origin)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows credential transaction')
+    def test_manual_switch_restarts_the_running_desktop(self):
+        origin, target = self.accounts.all()
+        script = (Path(__file__).resolve().parents[1] / 'src/switch_account.ps1').read_text(encoding='utf-8')
+        marker = 'if ($RestoreProjects -and'
+        self.paths.ps1.write_text(script.replace(marker, '''
+function Session-AppProcesses { 'desktop fixture' }
+function Stop-App { Add-Content -LiteralPath (Join-Path $SnapshotDir 'stopped.txt') -Value 1 }
+function Start-App { Add-Content -LiteralPath (Join-Path $SnapshotDir 'started.txt') -Value 1 }
+''' + marker, 1), encoding='utf-8')
+        self.service.runner = self.service._powershell
+        with patch('nx.desktop.chatgpt_running', return_value=True):
+            self.assertTrue(self.service.switch(target)['accepted'])
+            self.wait()
+        self.assertTrue(self.service.last_result['ok'], self.service.last_error)
+        self.assertEqual(self.accounts.current(), target)
+        self.assertEqual((self.paths.snapshots/'stopped.txt').read_text().split(), ['1'])
+        self.assertEqual((self.paths.snapshots/'started.txt').read_text().split(), ['1'])
+
     def test_auto_relay_is_disabled_by_default(self):
         self.refresh();result=self.service.auto_relay_if_needed()
         self.assertFalse(result['accepted']);self.assertEqual(result['reason'],'disabled_or_busy')

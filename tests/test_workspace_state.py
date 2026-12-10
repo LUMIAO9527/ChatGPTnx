@@ -392,6 +392,45 @@ throw 'Expected the account switch to stop'
         self.assertEqual(self.auth.read_bytes(), external)
         self.assertFalse((self.snapshots/'old@example.com.json').exists())
 
+    def test_manual_switch_restarts_a_running_desktop(self):
+        self.state.write_bytes(json.dumps(document()).encode())
+        self.snapshots.mkdir()
+        (self.snapshots/'new@example.com.json').write_bytes(credential('new-user', 'new-account', 'new@example.com'))
+        output = self.invoke(r"""
+$To='new@example.com';$RestoreProjects=$false;$List=$false;$DryRun=$false;$Snapshot=$false;$Park=$false
+$AutomaticFrom=$null;$ExpectedAuth=$null;$ExpectedTarget=$null;$QuotaValidUntil=0
+function Session-AppProcesses { 'desktop fixture' }
+$script:stopped=0; $script:started=0
+function Stop-App { $script:stopped++ }
+function Start-App { $script:started++ }
+$full=[IO.File]::ReadAllText($env:NX_TEST_SCRIPT)
+Invoke-Expression $full.Substring($full.IndexOf('if ($RestoreProjects -and'))
+'{0}/{1}/{2}' -f $script:stopped,$script:started,(Read-Identity $AuthFile).Email
+""")
+        self.assertEqual(output.splitlines()[-1], '1/1/new@example.com')
+
+    def test_manual_switch_with_closed_desktop_switches_silently(self):
+        original = json.dumps(document()).encode()
+        self.state.write_bytes(original)
+        self.snapshots.mkdir()
+        (self.snapshots/'new@example.com.json').write_bytes(credential('new-user', 'new-account', 'new@example.com'))
+        output = self.invoke(r"""
+$To='new@example.com';$RestoreProjects=$false;$List=$false;$DryRun=$false;$Snapshot=$false;$Park=$false
+$AutomaticFrom=$null;$ExpectedAuth=$null;$ExpectedTarget=$null;$QuotaValidUntil=0
+function Session-AppProcesses {}
+function Stop-App { throw 'A closed desktop must not be stopped' }
+function Start-App { throw 'A closed desktop must not be launched' }
+$full=[IO.File]::ReadAllText($env:NX_TEST_SCRIPT)
+Invoke-Expression $full.Substring($full.IndexOf('if ($RestoreProjects -and'))
+(Read-Identity $AuthFile).Email
+""")
+        self.assertEqual(output.splitlines()[-1], 'new@example.com')
+        # The layout still moves to the target account; only the window stays closed.
+        migrated = json.loads(self.state.read_text(encoding='utf-8'))
+        target = migrated['electron-account-renderer-state-v1']['inactive'][NEW]
+        self.assertEqual(target['globals']['local-projects'], workspace()['local-projects'])
+        self.assertEqual(migrated['unrelated-global'], {'exact': ['preserve', 7, False]})
+
     def test_same_auth_file_is_locked_across_different_snapshot_stores(self):
         before = self.auth.read_bytes()
         self.invoke(r"""
@@ -555,6 +594,7 @@ Replace-WorkspaceBytes (Read-CredentialBytes $r.Backup) $r.Path $now
         (self.snapshots/'new@example.com.json').write_bytes(credential('new-user', 'new-account', 'new@example.com'))
         self.invoke(r'''
 $To='new@example.com';$RestoreProjects=$false;$List=$false;$DryRun=$false;$Snapshot=$false;$Park=$false
+function Session-AppProcesses { 'desktop fixture' }
 function Stop-App {}
 $script:starts=0
 function Start-App { $script:starts++; if($script:starts -eq 1){throw 'Synthetic launch failure'} }
@@ -570,6 +610,7 @@ Invoke-Expression $full.Substring($full.IndexOf('if ($RestoreProjects -and'))
         auth_before = self.auth.read_bytes()
         self.invoke(r'''
 $To=$null;$RestoreProjects=$true;$List=$false;$DryRun=$false;$Snapshot=$false;$Park=$false
+function Session-AppProcesses { 'desktop fixture' }
 function Stop-App {}
 $script:starts=0
 function Start-App { $script:starts++ }

@@ -220,6 +220,7 @@ $ErrorActionPreference='Stop'
 $global:stops=0; $global:starts=0
 $global:scenario='SCENARIO'
 $mock=@'
+function Session-AppProcesses { 'desktop fixture' }
 function Stop-App {
     $global:stops++
     if($global:scenario -eq 'initial_stop_failure') {

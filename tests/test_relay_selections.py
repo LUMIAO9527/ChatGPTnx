@@ -173,6 +173,16 @@ class SelectionTests(unittest.TestCase):
         self.wait()
         self.assertEqual(self.accounts.current(), 'c@example.com')
 
+    def test_recovery_request_carries_on_with_the_desktop_closed(self):
+        self.select_both()
+        self.refresh()
+        with patch('nx.desktop.chatgpt_running', return_value=False):
+            result = self.service.relay_when_recovered()
+        self.assertTrue(result['accepted'])
+        self.assertEqual(result['source'], 'recovery')
+        self.wait()
+        self.assertEqual(self.accounts.current(), 'c@example.com')
+
     def test_targeted_cancellation_leaves_the_other_choice(self):
         self.select_both()
         self.service.cancel_relay_pick('b@example.com')

@@ -42,7 +42,11 @@ fs.mkdirSync(output, {recursive:true});
         await page.waitForSelector('#sheet:not([hidden])');
         assert.equal(await page.evaluate(()=>NXPreview.info().page),'confirm');
         assert((await page.locator('#sheet').innerText()).includes('下一棒，交给'));
-        // The confirmation really offers the handover, not a launcher.
+        // The confirmation really offers the handover, not a launcher, and it
+        // never promises to open a desktop that is not running.
+        const scope=await page.locator('#sheet .note').first().innerText();
+        assert.equal(scope,'桌面端未运行；只替换账号凭据，不打开 ChatGPT。');
+        assert(!scope.includes('重启'));
         const confirm=page.locator('[data-action="execute-switch"]');
         assert.equal(await confirm.isEnabled(),true);
         assert((await confirm.innerText()).includes('开始接力'));
@@ -95,6 +99,15 @@ fs.mkdirSync(output, {recursive:true});
           return box.bottom<=row.bottom&&box.top>=row.top&&box.right<=row.right && box.height>0;
         }));
         await page.locator('#app').screenshot({path:path.join(output,'resume-terminal-records-'+appearance+'.png')});
+      });
+
+      await check(name('running-desktop-confirmation-still-promises-a-restart'),async()=>{
+        await load('appearance='+appearance,'.relay');
+        await page.locator('.relay').first().click();
+        await page.waitForSelector('#sheet:not([hidden])');
+        assert.equal(await page.locator('#sheet .note').first().innerText(),'将重启 ChatGPT 桌面端。');
+        await page.locator('#sheet .sheet-foot [data-action="back"]').click();
+        await page.waitForFunction(()=>NXPreview.info().page==='home');
       });
 
       await load('scenario=chatgpt-off&appearance='+appearance,'.relay');
