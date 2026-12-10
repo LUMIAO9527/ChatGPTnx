@@ -613,15 +613,17 @@ class Remote:
             prefix = self._wifi.subnet.prefixlen if mode == 'wifi' else None
             url = pair_parameters(mode,target,value['ticket'],ca=ca,prefix=prefix)
             qr = qr_image(url)
-        except (OSError, ValueError, KeyError, http.client.HTTPException):
+            # Read the lifetime inside the same guard: a response without it is
+            # a failed request, not a ticket of unknown length.
+            expires_at = int(time.time()) + int(value['expiresIn'])
+        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
             # A failed ticket must not leave the LAN port listening for a code
             # that does not exist.
             if mode == 'wifi':
                 self._wifi_want_until = 0.
                 self._settle_wifi()
             raise
-        self._ticket = {'url': url, 'qr': qr, 'mode': mode,
-                        'expiresAt': int(time.time()) + value['expiresIn']}
+        self._ticket = {'url': url, 'qr': qr, 'mode': mode, 'expiresAt': expires_at}
 
     def request(self, action='status', payload=None, *, desktop_running=None):
         with self._lock:
@@ -690,9 +692,9 @@ class Remote:
             if self._ticket:
                 self._set_devices(self._admin(payload={'action': 'cancelTicket'}))
         finally:
-            # A cancelled code is no reason to keep listening on the LAN, even
-            # when the upstream cancel itself fails.
+            # The temporary request for a code ends here whatever happens: an
+            # already paired phone keeps the port through its roster entry, but
+            # it must never inherit the cancelled code's ten-minute window.
             self._ticket = None
-            if not self._wifi_devices:
-                self._wifi_want_until = 0.
+            self._wifi_want_until = 0.
             self._settle_wifi()
