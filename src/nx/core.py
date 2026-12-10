@@ -36,6 +36,10 @@ from .reset_credits import ResetCredits, MESSAGES as RESET_MESSAGES
 from .relay_scope import (OrcaProfiles, ScopeUnavailable, SelfManaging, TerminalProfiles,
                           choose, native_continuation, takeover)
 
+# Operation keys kept for local diagnostics only. They are never serialized to
+# the panel bridge or the mobile status.
+OPERATION_LOCAL_ONLY = ('timings',)
+
 
 class SaveFailure(RuntimeError):
     """First-run save failure carrying the action class the panel should show."""
@@ -134,10 +138,11 @@ def relay_candidates(accounts, current, excluded=()):
         return None
 
     def usable(account):
-        # An explicit backend refusal or an exhausted window outranks ranking;
-        # a percentage of 100 alone still counts as no headroom for a target.
+        # One rule for the source and for every target: an explicit backend
+        # refusal disqualifies the account, and a window the service still
+        # allows or covers with usable credits is not an exhausted window.
         return (usable_windows(account, now) and not refused(account)
-                and all(w['used'] < 100 for w in account['windows']))
+                and not exhausted_windows(account))
 
     excluded = set(excluded)
     candidates = [account for account in accounts if account.get('email') != current
@@ -437,6 +442,11 @@ class Service:
         with self.lock:
             raw_op = copy.deepcopy(self.operation)
             terminal_notice = self._terminal_notice[1] if self._terminal_notice else ''
+        if raw_op:
+            # Local stage durations stay in run.log and the continuation journal;
+            # the panel and the mobile status never receive them.
+            for key in OPERATION_LOCAL_ONLY:
+                raw_op.pop(key, None)
         op = None if raw_op and raw_op.get('background') else raw_op
         try:
             from .desktop import chatgpt_running
@@ -1271,7 +1281,26 @@ class Service:
         if not self._query_ready_or_known(email, previous, target):
             raise self._preflight_fault('目标账号查询已暂停；当前账号没有切换',
                                         target=self._target_policy_local(email), code=code)
+        # Availability belongs inside the candidate check: a target that this read
+        # proved unusable is one more target-only fault the round may fall past.
+        if not relay_candidates([target], None):
+            raise self._preflight_fault('目标账号额度已耗尽；当前账号没有切换',
+                                        target=True, code=code)
         return target
+
+    def _clear_target_reauth(self, email, previous):
+        """A target that fell through leaves no re-login parked on the old source.
+
+        Only the marker this very preflight just wrote is dropped: a re-login the
+        user already started (any later phase, another origin) stays untouched.
+        """
+        pending = self.state.get('reauth')
+        if not pending or pending.get('email') != email:
+            return
+        if pending.get('phase') != 'ready' or pending.get('previous') != previous:
+            return
+        self.state.update(reauth=None)
+        self.log.info('relay_target_reauth_cleared')
 
     def _target_policy_local(self, email):
         """A pause recorded against this credential alone may fall through."""
@@ -1339,6 +1368,9 @@ class Service:
                                 raise
                             if not self._fallback_allowed(previous, cancel, expected_auth):
                                 raise
+                            # The skipped target needs its own re-login; a marker
+                            # pointing at the old source would outlive this round.
+                            self._clear_target_reauth(candidate, previous)
                             self.log.info('relay_candidate_skipped code=%s round=1',
                                           safe_code(getattr(error, 'preflight_code', None)))
                             marks['alternate_at'] = time.time()
@@ -1353,9 +1385,6 @@ class Service:
                         break
                 if self.stop.is_set() or cancel.is_set():
                     raise RuntimeError('操作已取消；当前账号没有切换')
-                if source in ('relay', 'recovery', 'auto', 'auto-limit') \
-                        and not relay_candidates([target], None):
-                    raise RuntimeError('目标账号额度已耗尽；当前账号没有切换')
                 # One gate serializes desktop continuation and account replacement.
                 # Snapshot after preflight, as close to stopping ChatGPT as possible.
                 with self.desktop_gate:

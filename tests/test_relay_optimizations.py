@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import test_core
 from nx.quota import normalize_limits
 from nx.resume_flow import ResumeCoordinator
-from nx.storage import Paths, atomic_bytes, identity
+from nx.storage import Paths, atomic_bytes
 
 THREAD = '67cc833f-6330-5bae-a638-9232b5ddfa21'
 TURN = '42d1e863-8084-556e-a03c-d7c800c7055b'
@@ -188,7 +188,25 @@ class RelayOptimizationTests(unittest.TestCase):
         self.assertEqual(self.preflights(), ['b@example.com', 'c@example.com'])
         self.assertTrue(all(self.query.preflights))
         self.assertEqual(self.service.last_result['target'], 'c@example.com')
-        self.assertEqual(self.service.state.get('reauth')['email'], 'b@example.com')
+        # The skipped target's re-login prompt never outlives the round.
+        self.assertIsNone(self.service.state.get('reauth'))
+
+    def test_skipped_target_leaves_no_re_login_parked_on_the_old_source(self):
+        self.exhaust()
+        self.query.errors['b@example.com'] = 'reauth_required'
+        with patch.object(self.service, 'runner', wraps=self.runner):
+            self.assertTrue(self.service.auto_relay_if_needed()['accepted'])
+            self.wait()
+        self.assertEqual(self.accounts.current(), 'c@example.com')
+        self.assertIsNone(self.service.state.get('reauth'))
+        # A re-login for b starts from the account that is current now, so
+        # cancelling it can never restore the previous source.
+        self.assertTrue(self.service.reauth_start('b@example.com')['accepted'])
+        self.wait()
+        self.assertEqual(self.service.state.get('reauth')['previous'], 'c@example.com')
+        self.assertTrue(self.service.reauth_cancel()['accepted'])
+        self.wait()
+        self.assertEqual(self.accounts.current(), 'c@example.com')
 
     def test_shared_failure_stops_the_round_before_a_second_preflight(self):
         self.exhaust()
@@ -313,6 +331,69 @@ class RelayOptimizationTests(unittest.TestCase):
         self.assertFalse(self.service.last_result['ok'])
         self.assertEqual(self.accounts.current(), 'c@example.com')
         self.assertEqual(self.preflights(), ['b@example.com'])
+
+    def test_full_percentage_that_the_backend_allows_stays_a_candidate(self):
+        """A refused target is disqualified; one the service still allows is not."""
+        for options in ({'allowed': True}, {'balance': '3.00', 'declared': True}):
+            with self.subTest(options=options):
+                self.reset_round()
+                self.query.set('b@example.com', used=100, **options)
+                self.query.set('c@example.com', used=20)
+                self.refresh()
+                self.assertIn('b@example.com', self.service.get_data()['relay_order'])
+                self.assertTrue(self.service.set_auto_relay_account('c@example.com', False)['ok'])
+                self.exhaust()
+                self.assertEqual(self.service.get_data()['auto_relay_email'], 'b@example.com')
+                self.reset_calls()
+                with patch.object(self.service, 'runner', wraps=self.runner) as runner:
+                    self.assertTrue(self.service.auto_relay_if_needed()['accepted'])
+                    self.wait()
+                    self.assertEqual(runner.call_args.args[-1], 'b@example.com')
+                self.assertEqual(self.accounts.current(), 'b@example.com')
+                self.assertEqual(self.preflights(), ['b@example.com'])
+
+    def reset_round(self, email='a@example.com'):
+        """Put the fixture back on one source with no leftover round state."""
+        self.runner('-To', email)
+        self.service.auto_relay_attempt = None
+        self.service.auto_relay_retry_after = 0
+        self.service._relay_refresh_after = 0
+        self.service.set_auto_relay_account('c@example.com', True)
+
+    def test_a_refused_first_target_yields_to_the_second_candidate(self):
+        """The availability verdict belongs inside the candidate check."""
+        self.exhaust()
+        # The cached ranking still expects b; its fresh read is the refusal.
+        self.query.set('b@example.com', used=5, allowed=False, reason='spend limit reached')
+        self.assertEqual(self.service.get_data()['auto_relay_email'], 'b@example.com')
+        self.reset_calls()
+        with patch.object(self.service, 'runner', wraps=self.runner) as runner:
+            self.assertTrue(self.service.auto_relay_if_needed()['accepted'])
+            self.wait()
+            self.assertEqual(runner.call_count, 1)
+            self.assertEqual(runner.call_args.args[-1], 'c@example.com')
+        self.assertEqual(self.accounts.current(), 'c@example.com')
+        self.assertEqual(self.preflights(), ['b@example.com', 'c@example.com'])
+        self.assertIsNone(self.service.state.get('reauth'))
+
+    def test_local_stage_timings_never_reach_the_serialized_operation(self):
+        with self.service.lock:
+            self.service.operation = {'id': 'fixture', 'kind': 'switch',
+                                      'target': 'b@example.com', 'phase': '准备中',
+                                      'started_at': time.time(),
+                                      'timings': {'event_to_preflight_ms': 5,
+                                                  'preflight_to_cred_ms': 7}}
+        try:
+            operation = self.service.get_data()['operation']
+            self.assertEqual(operation['target'], 'b@example.com')
+            self.assertNotIn('timings', operation)
+            # The panel bridge returns exactly this payload, so it cannot leak
+            # the numbers either; they stay in run.log and the journal only.
+            self.assertEqual(operation, {key: value for key, value in operation.items()
+                                         if key != 'timings'})
+        finally:
+            with self.service.lock:
+                self.service.operation = None
 
     def test_manual_switch_never_reads_quota_or_consults_the_ranking(self):
         self.query.set('b@example.com', used=100, allowed=False, reason='spend limit reached')

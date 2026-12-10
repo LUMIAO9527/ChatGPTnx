@@ -52,13 +52,26 @@ def timeout_failure(timeout, deadline):
     return error
 
 
+def shared_failure(error, state):
+    """Copy a failure together with the cooldown it already wrote for its scope.
+
+    Publishing the recorded state is what makes a joining caller see the same
+    `retry_at` as the request that actually failed.
+    """
+    failure = RPCError(str(error), getattr(error, 'code', None))
+    failure.diagnostics = dict(getattr(error, 'diagnostics', {}) or {})
+    failure.policy_state = dict(state) if isinstance(state, dict) else None
+    return failure
+
+
 class InFlight:
     """Share one in-flight primary quota read per path, credential and scope.
 
-    Only the wire request is shared. Every caller keeps its own deadline,
-    policy gate and identity check, so a cancelled or stale caller can never
-    publish its verdict as another caller's result. A shared failure is marked
-    so the joining caller does not record the same wire failure twice.
+    The shared unit covers the wire request and its own failure accounting, so
+    the published outcome already carries the final cooldown and a joining
+    caller never reports a cooldown the leader has not written yet. Each caller
+    still keeps its own deadline, policy gate and identity check, and a leader
+    cancelled on its own behalf never cancels a caller that is still waiting.
     """
 
     def __init__(self):
@@ -81,11 +94,11 @@ class InFlight:
             if call['error'] is None:
                 return copy.deepcopy(call['value']), True
             error = call['error']
-            if not isinstance(error, RPCError):
-                # An unexpected failure keeps this caller's own semantics.
+            if not isinstance(error, RPCError) or getattr(error, 'code', None) == 'cancelled':
+                # The leader's own cancellation or an unexpected failure says
+                # nothing about this caller, which keeps its own budget.
                 return work(), False
-            failure = RPCError(str(error), getattr(error, 'code', None))
-            failure.diagnostics = dict(getattr(error, 'diagnostics', {}) or {})
+            failure = shared_failure(error, getattr(error, 'policy_state', None))
             failure.shared_primary = True
             raise failure
         try:
@@ -398,14 +411,6 @@ class Query:
             self._policy_unavailable = True
             return {'paused': True, 'retry_at': None, 'error_code': 'query_policy_unavailable'}
 
-    def _current_policy(self, email, credential):
-        """Read the shared failure state a single-flight leader just recorded."""
-        try:
-            return self.policy.status(email, credential)
-        except (OSError, ValueError, TypeError):
-            self._policy_unavailable = True
-            return {'paused': True, 'retry_at': None, 'error_code': 'query_policy_unavailable'}
-
     def cleanup_orphans(self):
         # Migration only: old versions left isolated app-server query homes.
         root = self.paths.data.resolve()
@@ -475,9 +480,23 @@ class Query:
                 if remaining <= 0:
                     raise timeout_failure(timeout, deadline)
                 return self.client.get(PRIMARY_ENDPOINT, token, account_id, remaining, cancel)
+            def shared_primary():
+                """The wire read and its own failure accounting, published once.
+
+                Recording the failure inside the shared unit means the cooldown
+                is on disk before any waiting caller is woken, so leader and
+                follower report the same `retry_at`.
+                """
+                try:
+                    return primary()
+                except (RPCError, OSError, ValueError, TypeError, AttributeError) as error:
+                    code = safe_code(getattr(error, 'code', 'credential_unreadable'))
+                    state = self._record_failure(email, credential, code,
+                                                 failure_details(error, 'quota'))
+                    raise shared_failure(error, state) from None
             # Ranking and the switch preflight may ask for the same credential at
             # the same moment; one wire request answers both.
-            raw, _ = self.flight.run((str(path), credential, 'quota'), primary,
+            raw, _ = self.flight.run((str(path), credential, 'quota'), shared_primary,
                                      deadline, cancel=cancel, timeout=timeout)
             quota_read_at = self.clock()
             if raw.get('account_id') != account_id or str(raw.get('email', '')).casefold() != email.casefold():
@@ -535,11 +554,12 @@ class Query:
         except (RPCError, OSError, ValueError, TypeError, AttributeError) as error:
             code = safe_code(getattr(error, 'code', 'credential_unreadable'))
             details = failure_details(error, phase)
-            if getattr(error, 'shared_primary', False) and credential:
-                # The in-flight leader already recorded this exact wire failure
-                # on the same credential scope; counting it twice would double
-                # the backoff of a single real request.
-                state = self._current_policy(email, credential)
+            recorded = getattr(error, 'policy_state', None)
+            if isinstance(recorded, dict):
+                # The shared primary read already wrote this exact cooldown for
+                # the same credential scope; counting it twice would double the
+                # backoff of one real request.
+                state = recorded
             else:
                 state = self._record_failure(email, credential, code, details) if credential else None
             result = self._failure(email, code, details, state)

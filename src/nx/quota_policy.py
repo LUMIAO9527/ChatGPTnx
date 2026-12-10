@@ -44,6 +44,26 @@ def fresh_windows(account, now=None, *, require_timestamp=True):
         return False
     return all(w['resets_at'] > now for w in account['windows'])
 
+DETAIL_FIELDS = ('banked_resets', 'reset_details_fetched_at')
+
+def merge_reset_details(previous, result):
+    """The reset entitlement has its own read time, independent of the windows.
+
+    A slow full refresh finishes after a newer preflight, so its windows lose
+    that race while the detail it just fetched may still be the newest one.
+    """
+    incoming = result.get('reset_details_fetched_at')
+    if not number(incoming):
+        return previous
+    known = previous.get('reset_details_fetched_at')
+    if number(known) and known >= incoming:
+        return previous
+    merged = {**previous, 'banked_resets': result.get('banked_resets'),
+              'reset_details_fetched_at': incoming}
+    # A confirmed detail read makes the deferred-detail marker obsolete.
+    merged.pop('reset_details_skipped', None)
+    return merged
+
 def merge_quota(previous, result):
     """Merge one account, retaining good data on failure and newer reads on races."""
     if not result.get('ok'):
@@ -52,8 +72,15 @@ def merge_quota(previous, result):
         return {**previous, **failure, 'fetched_at': previous.get('fetched_at')}
     if number(previous.get('fetched_at')) and number(result.get('fetched_at')) \
             and previous['fetched_at'] > result['fetched_at']:
-        return previous
+        return merge_reset_details(previous, result)
     updated = {**previous, **result}
+    if result.get('reset_details_skipped') is True:
+        # A preflight proves the windows, never the independent entitlement.
+        for key in DETAIL_FIELDS:
+            if key in previous:
+                updated[key] = previous[key]
+            else:
+                updated.pop(key, None)
     for key in ('query_warning', 'http_status', 'request_id', 'server_error_code',
                 'phase', 'transport_error', 'timeout_ms', 'elapsed_ms',
                 'reset_details_skipped'):
