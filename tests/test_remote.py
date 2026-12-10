@@ -268,3 +268,73 @@ class LanListenerTests(unittest.TestCase):
             restarted._next_aux = 0.
             restarted._poll_aux()
         listen.assert_called_once_with(self.link, 45123)
+
+    def test_a_completed_wifi_pairing_ends_the_temporary_request(self):
+        # Issue a code, have a phone join it, then revoke that phone at once:
+        # the leftover request window must not keep the LAN port for 600s.
+        self.remote._wifi_want_until = time.monotonic() + 600
+        closed = self.listen_fake()
+        self.remote._ticket = {'mode': 'wifi', 'expiresAt': int(time.time()) + 120,
+                               'url': 'https://192.0.2.10:8767/?pair=t', 'qr': 'data:image/png;base64,x'}
+        with patch.object(self.remote, '_admin',
+                          return_value=self.authority('pad', pending=False)):
+            paired = self.remote.request()
+        self.assertEqual(self.remote._wifi_devices, {'pad'})
+        self.assertEqual(self.remote._wifi_want_until, 0.)
+        self.assertIsNone(paired['pair'])
+        self.assertFalse(closed.called)
+        with patch.object(self.remote, '_admin', return_value=self.authority()):
+            revoked = self.remote.request('revoke', {'deviceId': 'pad'})
+        closed.assert_called_once_with()
+        self.assertFalse(revoked['wifiListening'])
+        self.assertEqual(self.remote._wifi_devices, set())
+
+    def test_a_failed_upstream_call_still_releases_the_lan_port(self):
+        def fresh():
+            remote = Remote(self.paths)
+            remote.enabled = True
+            remote._origin = 'https://device.ts.net:10000'
+            remote._ready = True
+            remote._wifi_link = self.link
+            closed = Mock()
+            remote._wifi = SimpleNamespace(close=closed, server_address=('192.0.2.10', 8767),
+                                          subnet=self.link.network)
+            remote._wifi_want_until = time.monotonic() + 600
+            remote._ticket = {'mode': 'wifi', 'expiresAt': int(time.time()) + 120,
+                              'url': 'u', 'qr': 'q'}
+            return remote, closed
+
+        # 1. The upstream cancel fails.
+        remote, closed = fresh()
+        with patch.object(remote, '_admin', side_effect=OSError('upstream down')):
+            result = remote.request('close')
+        self.assertIn('error', result)
+        closed.assert_called_with()
+        self.assertEqual(remote._wifi_want_until, 0.)
+        self.assertFalse(remote.wifi_listening())
+        self.assertIsNone(remote._ticket)
+        remote._close_children()
+
+        # 2. Issuing the Wi-Fi ticket fails after the port opened.
+        remote, closed = fresh()
+        remote._ticket = None
+        with patch.object(remote, '_admin',
+                          side_effect=[self.authority(), OSError('upstream down')]), \
+                patch.object(remote, '_open_wifi', return_value=True):
+            result = remote.request('pair', {'mode': 'wifi'})
+        self.assertIn('error', result)
+        closed.assert_called_with()
+        self.assertEqual(remote._wifi_want_until, 0.)
+        self.assertIsNone(remote._ticket)
+        remote._close_children()
+
+        # 3. The port itself cannot open: no request may outlive the failure.
+        remote, closed = fresh()
+        remote._ticket = None
+        with patch.object(remote, '_admin', return_value=self.authority()), \
+                patch.object(remote, '_open_wifi', return_value=False):
+            result = remote.request('pair', {'mode': 'wifi'})
+        self.assertIn('error', result)
+        closed.assert_called_with()
+        self.assertEqual(remote._wifi_want_until, 0.)
+        remote._close_children()

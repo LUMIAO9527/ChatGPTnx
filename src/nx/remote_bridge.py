@@ -16,8 +16,10 @@ import time
 
 ACCOUNT_ID = re.compile(r'[0-9a-f]{16}')
 # Any address-shaped token in a label is masked before it leaves the process:
-# aliases are free text, so they can carry the account's own mailbox.
-ADDRESS = re.compile(r'[^\s@,;:/<>()\[\]{}"]{1,64}@[^\s@,;:/<>()\[\]{}"]{1,255}')
+# aliases are free text, so they can carry the account's own mailbox. The local
+# part accepts every RFC-legal character (including '/', '+', '=' and quotes),
+# so an address is never skipped just for its spelling.
+ADDRESS = re.compile(r'[^\s@]{1,64}@[^\s@,;:<>()\[\]{}"]{1,255}')
 RESUME_STATES = {'switching': '正在切号', 'resuming': '正在接续', 'waiting_account': '等待账号',
                  'failed': '接续失败', 'done': '接续完成', 'cancelled': '已取消'}
 PLAN_LABELS = {'plus': 'Plus', 'pro': 'Pro', 'prolite': 'Pro', 'free': 'Free', 'go': 'Go',
@@ -32,7 +34,7 @@ def account_id(email):
 def masked_name(email):
     address = str(email or '')
     local, _, domain = address.partition('@')
-    visible = local[:1] or '*'
+    visible = next((character for character in local if character.isalnum()), '*')
     return f'{visible}***@{domain}' if domain else f'{visible}***'
 
 
