@@ -233,8 +233,8 @@
     copy.append(el('strong', '', status.resume.enabled ? '自动续跑已开启' : '自动续跑已暂停'));
     const activity = status.resume.activity;
     const detail = status.resume.enabled
-      ? (activity && activity.phase && activity.total
-          ? `${activity.phase === 'switching' ? '正在切号' : activity.phase === 'resuming' ? '正在接续' : '等待账号'} · ${activity.done || 0}/${activity.total}`
+      ? (activity && activity.state && activity.total
+          ? `${activity.label || '进行中'} · ${activity.done || 0}/${activity.total}`
           : '切号后自动把未完成的任务接着发出去')
       : '已暂停：切号后不会自动发送';
     copy.append(el('small', '', detail));

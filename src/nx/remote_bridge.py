@@ -15,6 +15,11 @@ import re
 import time
 
 ACCOUNT_ID = re.compile(r'[0-9a-f]{16}')
+# Any address-shaped token in a label is masked before it leaves the process:
+# aliases are free text, so they can carry the account's own mailbox.
+ADDRESS = re.compile(r'[^\s@,;:/<>()\[\]{}"]{1,64}@[^\s@,;:/<>()\[\]{}"]{1,255}')
+RESUME_STATES = {'switching': '正在切号', 'resuming': '正在接续', 'waiting_account': '等待账号',
+                 'failed': '接续失败', 'done': '接续完成', 'cancelled': '已取消'}
 PLAN_LABELS = {'plus': 'Plus', 'pro': 'Pro', 'prolite': 'Pro', 'free': 'Free', 'go': 'Go',
                'team': 'Team', 'business': 'Business', 'enterprise': 'Enterprise', 'edu': 'Edu'}
 
@@ -31,6 +36,17 @@ def masked_name(email):
     return f'{visible}***@{domain}' if domain else f'{visible}***'
 
 
+def redact(text):
+    """Mask every address-shaped token, whatever string it arrived in."""
+    return ADDRESS.sub(lambda match: masked_name(match.group(0)), str(text or ''))
+
+
+def display_name(alias, email):
+    """Aliases are free text: an alias holding a mailbox is still a mailbox."""
+    label = redact(str(alias or '').strip())
+    return label or masked_name(email)
+
+
 def plan_label(plan):
     return PLAN_LABELS.get(plan) or ('其他' if isinstance(plan, str) and plan != 'unknown' else '待查询')
 
@@ -40,6 +56,28 @@ def percent(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         return None
     return round(min(100.0, max(0.0, float(value))), 1)
+
+
+def count(value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def resume_activity(summary):
+    """A whitelist of the continuation summary, never the internal record.
+
+    ``ResumeCoordinator.summary()`` builds ids such as 'waiting:<address>' and
+    the raw session id; neither may reach the phone.
+    """
+    if not isinstance(summary, dict):
+        return None
+    state = str(summary.get('phase') or '')
+    if state not in RESUME_STATES:
+        return None
+    return {'state': state, 'label': RESUME_STATES[state],
+            'done': count(summary.get('done')), 'failed': count(summary.get('failed')),
+            'attention': count(summary.get('attention')), 'total': count(summary.get('total'))}
 
 
 def windows(account, now):
@@ -82,10 +120,20 @@ class MobileBridge:
             return None
 
     def _identity(self, email, alias, current, item, now):
-        return {'id': account_id(email), 'name': alias or masked_name(email),
+        return {'id': account_id(email), 'name': display_name(alias, email),
                 'plan': plan_label(item.get('plan') if isinstance(item, dict) else None),
                 'current': email == current,
                 'windows': windows(item, now)}
+
+    def _listening(self):
+        """Whether the desktop currently listens on a LAN address."""
+        remote = getattr(self.service, 'remote', None)
+        if remote is None or not hasattr(remote, 'wifi_listening'):
+            return False
+        try:
+            return bool(remote.wifi_listening())
+        except (OSError, ValueError, AttributeError, TypeError):
+            return False
 
     def status(self):
         now = time.time()
@@ -103,16 +151,16 @@ class MobileBridge:
             target = next((row['name'] for row in accounts if row['id'] == wanted), None) \
                 or masked_name(operation['target'])
         settings = self.service.state.get('settings') or {}
-        summary = self._resume_activity()
         return {'ok': True, 'readAt': int(now),
                 'currentId': account_id(current) if current else '',
                 'accounts': accounts,
                 'current': next((row for row in accounts if row['current']), None),
-                'switching': {'active': switching, 'phase': str(operation.get('phase') or ''),
+                'switching': {'active': switching, 'phase': redact(operation.get('phase') or ''),
                               'target': target} if switching else {'active': False, 'phase': '', 'target': None},
+                'wifiListening': self._listening(),
                 'resume': {'enabled': settings.get('task_continuation') is True,
                            'autoRelay': settings.get('auto_relay') is True,
-                           'activity': summary if isinstance(summary, dict) else None}}
+                           'activity': resume_activity(self._resume_activity())}}
 
     # ---- writing -------------------------------------------------------
     def _target(self, payload):
@@ -153,4 +201,4 @@ class MobileBridge:
         for email in self.service.accounts.all():
             if email and email in text:
                 text = text.replace(email, masked_name(email))
-        return text
+        return redact(text)
