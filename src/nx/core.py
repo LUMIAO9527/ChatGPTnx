@@ -31,7 +31,8 @@ from .quota_policy import complete_windows, fresh_windows, known_windows, usable
 from .settings import valid_setting
 from .diagnostics import Diagnostics, query_summary
 from .reset_credits import ResetCredits, MESSAGES as RESET_MESSAGES
-from .relay_scope import OrcaProfiles, ScopeUnavailable, SelfManaging, TerminalProfiles, choose
+from .relay_scope import (OrcaProfiles, ScopeUnavailable, SelfManaging, TerminalProfiles,
+                          choose, native_continuation, takeover)
 
 
 class SaveFailure(RuntimeError):
@@ -40,6 +41,13 @@ class SaveFailure(RuntimeError):
     def __init__(self, message, code):
         super().__init__(message)
         self.code = code
+
+
+class SystemCredentialBusy(RuntimeError):
+    """Another client holds the shared credential; an automatic write stops."""
+
+    def __init__(self):
+        super().__init__(TERMINAL_SYSTEM_BUSY)
 
 
 LOCATION_MARKER = '.chatgptnx-location'
@@ -199,6 +207,8 @@ class Service:
         self.auto_relay_retry_after = 0.0
         self._desktop_binding = None
         self._desktop_binding_since = time.time()
+        self._external_takeover = None
+        self._external_takeover_until = 0.0
         self._terminal_notice = None
         self._terminal_probe_after = {}
         self.hotkey_status = {}
@@ -264,7 +274,7 @@ class Service:
             # Another client owns the shared system credential right now; the
             # transaction stopped before writing, so wait instead of competing.
             self._terminal_notice_set('system', TERMINAL_SYSTEM_BUSY)
-            raise RuntimeError(TERMINAL_SYSTEM_BUSY)
+            raise SystemCredentialBusy()
         if result.returncode:
             # Never put raw stdout/stderr or credential contents in diagnostics.
             raise RuntimeError(f'本地账号操作失败（退出码 {result.returncode}）；请检查桌面端路径或文件占用')
@@ -354,6 +364,10 @@ class Service:
                                         'started_at': started_at, 'finished_at': time.time()}
                     if source in ('auto', 'auto-limit'):
                         self.auto_relay_retry_after = time.monotonic() + 15
+                        if isinstance(error, SystemCredentialBusy):
+                            # A held credential does not free itself in 15
+                            # seconds; wait for the account or window to change.
+                            self.auto_relay_retry_after = time.monotonic() + 1800
                 self.log.warning('operation_failed kind=%s source=%s type=%s',
                                  kind, source or 'direct', type(error).__name__)
             finally:
@@ -430,10 +444,14 @@ class Service:
         settings['relay_pick'] = picked
         excluded = set(settings.get('auto_relay_excluded') or [])
         ranked_all = relay_candidates(accounts, None)
-        ranked = [a for a in ranked_all if a['email'] != current_email]
-        ranked_auto = [a for a in ranked if a['email'] not in excluded]
+        # One exclusion set for both the suggestion and the automatic action.
+        ranked_auto = [a for a in ranked_all if a['email'] != current_email
+                       and a['email'] not in excluded]
+        # The home page suggestion is an offer to act, so it never names an
+        # account the user removed from automatic relay. An explicit pick is a
+        # user choice and stays as it is.
         recommended = next((a for a in accounts if a['email'] == picked), None) if picked else (
-            ranked[0] if ranked else None)
+            ranked_auto[0] if ranked_auto else None)
         automatic = next((a for a in ranked_auto if a['email'] == picked), None) if picked else (
             ranked_auto[0] if ranked_auto else None)
         return {'version': APP_VERSION, 'updated': cache.get('updated'), 'accounts': accounts,
@@ -1292,10 +1310,16 @@ class Service:
                         self.state.change('relay_wait', lambda value:
                             None if value and value['email'] == email else
                             {**value, 'origin': email} if value else None)
-                except Exception:
+                except Exception as error:
                     if session_id:
                         if self.accounts.current() == email:
                             self.resumer.switched(session_id)
+                        elif automatic and isinstance(error, SystemCredentialBusy):
+                            # The shared credential stayed with the other client.
+                            # Record it once as an avoidance, not as a failure.
+                            self._terminal_notice_set('external', TERMINAL_SYSTEM_BUSY)
+                            self.resumer.external_avoidance(session_id,
+                                                           'system_credential_shared')
                         else:
                             self.resumer.switch_failed(session_id)
                     raise
@@ -1357,6 +1381,26 @@ class Service:
         self._relay_wait_attempt_after = time.monotonic() + 60
         return self._switch(waiting['email'], 'recovery', relay_wait_id=waiting['id'])
 
+    def external_takeover(self):
+        """One read-only decision: may automatic relay touch the credential now?
+
+        Checked before any online quota read, prepared session or credential
+        write, so standing aside never costs a request and never produces a
+        failure record. A short silence keeps a repeated poll cheap.
+        """
+        now = time.monotonic()
+        with self.lock:
+            cached = self._external_takeover
+            if cached is not None and now < self._external_takeover_until:
+                return cached
+        decision = takeover()
+        with self.lock:
+            self._external_takeover = decision
+            self._external_takeover_until = now + 30
+        if decision:
+            self._terminal_notice_set('external', decision.notice)
+        return decision
+
     def auto_relay_if_needed(self):
         """Start one automatic relay for one exhausted quota window.
 
@@ -1385,6 +1429,9 @@ class Service:
                      if w['used'] >= 100]
         if not exhausted:
             return {'ok': True, 'accepted': False, 'reason': 'not_exhausted'}
+        taken = self.external_takeover()
+        if taken:
+            return {'ok': True, 'accepted': False, 'reason': taken.reason}
         target = data.get('auto_relay_email')
         if not target:
             return {'ok': True, 'accepted': False, 'reason': 'no_candidate'}
@@ -1446,6 +1493,14 @@ class Service:
                      and account['fetched_at'] >= observed_at)
         exhausted = confirmed and any(window['used'] >= 100 for window in account['windows'])
         if exhausted and target:
+            taken = self.external_takeover()
+            if taken:
+                # Another client already owns selection/credential: record the
+                # avoidance once per turn and stop polling this origin. Never
+                # re-arm the short retry that produced the exit-3 storm.
+                self.resumer.note_external_avoidance(events, observed_current, taken.reason)
+                self.log.info('auto_relay_external_avoided reason=%s', taken.reason)
+                return {'ok': True, 'accepted': False, 'reason': taken.reason}
             result = self._switch(target, 'auto-limit', failure_events=events,
                                   expected_current=observed_current, expected_auth=auth_digest)
             if result.get('accepted'):
@@ -2387,12 +2442,18 @@ class Service:
             return origin, self._desktop_binding_since
 
     def _record_usage_limit_events(self, events):
-        from .desktop_resume import desktop_task_events
-        events = desktop_task_events(self.paths.home, events, require_origin=True)
+        from .desktop_resume import task_events
+        events = task_events(self.paths.home, events, require_origin=True)
         if not events:
             return
         settings = self.state.get('settings')
         origin, active_since = self._observe_desktop_account()
+        owned, events = self._client_owned_events(events)
+        if owned:
+            # Never drive a task the owning client already continues by itself.
+            self.resumer.note_external_avoidance(owned, origin, 'owned_by_orca_native')
+        if not events:
+            return
         account = next((a for a in self.state.get('cache').get('accounts', [])
                         if a.get('email') == origin), None)
         exhausted = [w.get('resets_at') for w in (account or {}).get('windows') or []
@@ -2407,6 +2468,19 @@ class Service:
             active_since=active_since)
         self.log.info('usage_limit_event_detected tasks=%d',
                       len(events))
+
+    def _client_owned_events(self, events):
+        """Split off limit failures another client already continues itself."""
+        if not native_continuation():
+            return [], events
+        from .task_metadata import task_metadata
+        info = task_metadata(self.paths.home, [event['thread_id'] for event in events])
+        owned = [event for event in events
+                 if (info.get(event['thread_id'], {}).get('originator') or '').casefold()
+                 .startswith('orca')]
+        if not owned:
+            return [], events
+        return owned, [event for event in events if event not in owned]
 
     def start_poll(self):
         self.resumer.start()
@@ -2479,6 +2553,11 @@ class Service:
                                 self.resumer.defer_limit(origin, interval, refreshed=True)
                         elif result.get('reason') in ('busy', 'cooldown'):
                             self.resumer.defer_limit(origin, 5)
+                        elif result.get('reason') in ('external_managed', 'system_credential_shared',
+                                                      'owned_by_orca_native'):
+                            # The event was already retired with a trace; a long
+                            # defer keeps a stale queue from re-polling it.
+                            self.resumer.defer_limit(origin, 300)
                         elif result.get('reason') in ('disabled', 'excluded'):
                             self.resumer.disable_limit(origin)
                         elif result.get('reason') in ('current_changed', 'current_recovered'):

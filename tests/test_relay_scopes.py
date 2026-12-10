@@ -234,22 +234,30 @@ class RelayScopeTests(test_core.Fixture):
         self.assertEqual([call for call in calls if call[1] == 'select'], [])
 
     def test_shared_failures_and_saved_queue_follow_client_provenance(self):
+        """Every top-level client reaches one queue; hidden work never does."""
         self.service.set_preferences({'auto_relay': True})
         self.service._observe_desktop_account()
         stamp = int(time.time()) + 1
-        origins = ['orca_desktop'] * 12 + ['other_codex_client', 'codex_work_desktop']
+        origins = ['orca_desktop'] * 12 + ['other_codex_client', 'codex_work_desktop',
+                                           'guardian_review', None]
+        threads = ['user'] * (len(origins) - 2) + ['guardian_review', 'subagent']
         events = [{'thread_id': str(uuid4()), 'turn_id': str(uuid4()),
                    'started_at': stamp, 'completed_at': stamp} for _ in origins]
         with sqlite3.connect(self.paths.home / 'state_5.sqlite') as db:
-            db.execute('CREATE TABLE threads (id, originator, source)')
-            db.executemany('INSERT INTO threads VALUES (?, ?, ?)',
-                           [(event['thread_id'], origin, 'vscode') for event, origin in zip(events, origins)])
+            db.execute('CREATE TABLE threads (id, originator, source, thread_source, archived)')
+            db.executemany('INSERT INTO threads VALUES (?, ?, ?, ?, 0)',
+                           [(event['thread_id'], origin, 'vscode', thread_source)
+                            for event, origin, thread_source in zip(events, origins, threads)])
         db.close()
-        self.service.resumer.pending.extend({**event, 'origin': 'a@example.com',
-            'auto_enabled': True, 'next_try': 0} for event in events[:-1])
-        self.service._record_usage_limit_events(events)
+        with patch('nx.core.native_continuation', return_value=False):
+            self.service._record_usage_limit_events(events)
         queued = self.service.resumer.limit_groups()['a@example.com']['events']
-        self.assertEqual([event['turn_id'] for event in queued], [events[-1]['turn_id']])
+        # One queue for desktop, Orca and any other top-level Codex client.
+        self.assertEqual([event['turn_id'] for event in queued],
+                         [event['turn_id'] for event in events[:-2]])
+        # A guardian review and a row without an owner never become work here.
+        self.assertEqual(len(queued), 14)
+        self.assertEqual(self.service.resumer.sessions, [])
 
     def test_late_desktop_error_cannot_join_new_account_queue(self):
         self.service.set_preferences({'auto_relay': True})

@@ -9,13 +9,18 @@ import threading
 import time
 import uuid
 
-from .desktop_resume import attempt_continuation, title_prefixes, latest_turn, THREAD_ID, desktop_task_events
-from .task_metadata import desktop_exclusion, task_metadata
+from .desktop_resume import (attempt_continuation, continuation_guard, latest_turn,
+                             title_prefixes, THREAD_ID, task_events)
+from .task_metadata import continuation_channel, task_exclusion, task_metadata
+from .cli_resume import attempt_terminal_continuation, observed_turn
 from .quota_policy import number
 from .storage import atomic_bytes, load_owned_document, account_identity_key
 
 
 TERMINAL = {'done', 'failed', 'skipped'}
+# Reasons that mean "another client owns this work"; they are recorded, never acted on.
+EXTERNAL_REASONS = frozenset({'external_managed', 'owned_by_orca_native',
+                              'system_credential_shared'})
 HISTORY_SECONDS = 7 * 86400
 ACTIVE_SECONDS = 86400
 FAILURE_BANNER_SECONDS = 300
@@ -61,7 +66,8 @@ class ResumeCoordinator:
                            if i.get('state') == 'acting' or
                            (i.get('state') in TERMINAL and i.get('attempts', 0) > 0)
                            or i.get('reason') in ('action_outcome_unknown', 'start_not_observed',
-                                                  'new_turn_observed', 'native_turn_resumed'))
+                                                  'new_turn_observed', 'native_turn_resumed',
+                                                  'cli_resume_started'))
         self._committed = copy.deepcopy((self.sessions, self.pending, self.claims))
         if self.blocked:
             self._save()
@@ -332,7 +338,7 @@ class ResumeCoordinator:
             self._prune()
             all_events = list(active) + list(failures)
             all_events += [p for p in self.pending if p.get('origin') == origin]
-            all_events = desktop_task_events(self.paths.home, all_events)
+            all_events = task_events(self.paths.home, all_events)
             unique = {}
             for event in all_events:
                 key = self._key(event)
@@ -388,7 +394,7 @@ class ResumeCoordinator:
         return matches[0] if len(matches) == 1 else None
 
     def note_limit_events(self, events, origin, auto_enabled, *, active_since=None):
-        events = desktop_task_events(self.paths.home, events)
+        events = task_events(self.paths.home, events)
         if not events:
             return
         now = time.time()
@@ -433,8 +439,55 @@ class ResumeCoordinator:
             self._save()
         self.wake.set()
 
+    def note_external_avoidance(self, events, origin, reason):
+        """Record once, without any action, that another client owns this turn.
+
+        The claim and the trace land together, so a repeated poll of the same
+        turn can never produce a second record or a second attempt.
+        """
+        if not events or reason not in EXTERNAL_REASONS:
+            return False
+        now = time.time()
+        with self.lock:
+            fresh = [event for event in events if self._claim_key(event) not in self.claims]
+            if not fresh:
+                return False
+            keys = {self._key(event) for event in fresh}
+            self.claims.update(self._claim_key(event) for event in fresh)
+            self.pending = [p for p in self.pending if self._key(p) not in keys]
+            self.sessions.append({
+                'id': uuid.uuid4().hex, 'source': 'auto-limit', 'origin': origin,
+                'target': None, 'phase': 'skipped', 'created_at': now, 'updated_at': now,
+                'switched_at': None, 'seen_at': now,
+                'items': [{**self._item(event), 'state': 'skipped', 'reason': reason}
+                          for event in fresh]})
+            self._save()
+        self.log.info('resume_external_avoided reason=%s tasks=%d', reason, len(fresh))
+        return True
+
+    def external_avoidance(self, session_id, reason):
+        """A prepared session whose switch lost the credential to another client."""
+        if reason not in EXTERNAL_REASONS:
+            return False
+        with self.lock:
+            session = self._session(session_id)
+            for item in session.get('items', []):
+                if item.get('state') not in TERMINAL:
+                    item['state'] = 'skipped'
+                    item['reason'] = reason
+                    self.claims.add(self._claim_key(item))
+            session['phase'] = 'skipped'
+            session['seen_at'] = session['updated_at'] = time.time()
+            self._save()
+        self.log.info('resume_external_avoided reason=%s', reason)
+        return True
+
     def _skip_external_work(self):
-        """Recheck saved work against the current thread index before dispatch."""
+        """Recheck saved work against the current thread index before dispatch.
+
+        Only hidden work is dropped. A task owned by another client (Codex CLI,
+        Orca) is a real continuation target and reaches its terminal channel.
+        """
         waiting = [(session, item) for session in self.sessions
                    if session.get('phase') in ('switching', 'resuming')
                    for item in session.get('items', []) if item.get('state') == 'waiting']
@@ -443,7 +496,7 @@ class ResumeCoordinator:
             return
         metadata = task_metadata(self.paths.home, ids)
         hidden = {key: reason for key, value in metadata.items()
-                  if (reason := desktop_exclusion(value))}
+                  if (reason := task_exclusion(value))}
         if not hidden:
             return
         self.pending = [p for p in self.pending if p['thread_id'] not in hidden]
@@ -571,7 +624,7 @@ class ResumeCoordinator:
     def _queue_automatic_retry(self, session, item, reason, now, record=None):
         """Retry only a proven no-send failure or a confirmed terminal turn."""
         thread_id = item.get('thread_id')
-        if desktop_exclusion(task_metadata(self.paths.home, [thread_id]).get(thread_id, {})):
+        if task_exclusion(task_metadata(self.paths.home, [thread_id]).get(thread_id, {})):
             return False
         delay = auto_retry_delay(reason, item.get('attempts'))
         if (delay is None or self.blocked or session.get('phase') == 'cancelled' or
@@ -612,7 +665,8 @@ class ResumeCoordinator:
             for session in self.sessions:
                 for item in session['items']:
                     observed = item.get('observed_turn_id')
-                    if item.get('reason') not in ('new_turn_observed', 'native_turn_resumed') or not observed:
+                    if item.get('reason') not in ('new_turn_observed', 'native_turn_resumed',
+                                                  'cli_resume_started') or not observed:
                         continue
                     record = latest_turn(self.paths.home, item['thread_id'], observed)
                     if not record or record['turn_id'] != observed:
@@ -698,13 +752,43 @@ class ResumeCoordinator:
                     state, reason = 'failed', 'account_changed'
                 else:
                     try:
-                        state, reason = attempt_continuation(
-                            self.paths.home, self.paths.desktop_resume_ps1, item, self.stop,
-                            self.log)
+                        state, reason = self._continue(item)
                     except Exception as error:
                         self.log.warning('desktop_resume_error type=%s', type(error).__name__)
                         state, reason = 'failed', 'action_outcome_unknown'
             self._persist_outcome(session_id, item, state, reason)
+
+    def _continue(self, item):
+        """One channel per task; the caller already holds the single gate."""
+        thread_id = item.get('thread_id')
+        info = task_metadata(self.paths.home, [thread_id]).get(thread_id, {})
+        channel = continuation_channel(info)
+        if channel is None:
+            return 'skipped', task_exclusion(info)
+        if channel == 'desktop':
+            return attempt_continuation(self.paths.home, self.paths.desktop_resume_ps1, item,
+                                        self.stop, self.log)
+        return self._continue_in_terminal(info, item)
+
+    def _continue_in_terminal(self, info, item):
+        """Replay the original record in the CLI that owns it; never rewrite it."""
+        message = self.settings().get('resume_message') or '继续'
+        home = info.get('codex_home') or self.paths.home
+        try:
+            expected, reason = continuation_guard(home, item)
+        except Exception:
+            return 'failed', 'account_guard_unavailable'
+        if not expected:
+            return 'failed', reason
+        state, reason = attempt_terminal_continuation(home, item, message, log=self.log)
+        record = observed_turn(home, item) if state == 'done' else None
+        if record:
+            # Watch the real new turn from here on, instead of trusting the
+            # process exit alone.
+            item['observed_turn_id'] = record['turn_id']
+            if record.get('status') == 'failed':
+                return 'failed', turn_failure_reason(record.get('error'))
+        return state, reason
 
     def _persist_outcome(self, session_id, item, state, reason):
         """Retry the journal commit, never repeat the desktop side effect.
@@ -871,11 +955,11 @@ class ResumeCoordinator:
 
     def retry_task(self, session_id, thread_id):
         """Explicitly retry a safe pre-dispatch failure or a confirmed failed turn."""
-        excluded = desktop_exclusion(task_metadata(self.paths.home, [thread_id]).get(thread_id, {}))
+        excluded = task_exclusion(task_metadata(self.paths.home, [thread_id]).get(thread_id, {}))
         if excluded == 'subagent_task':
             return {'ok': False, 'error': '后台子任务不单独接续，请查看所属主任务'}
-        if excluded == 'external_task':
-            return {'ok': False, 'error': '请在任务所属的客户端接续'}
+        if excluded:
+            return {'ok': False, 'error': '该任务不在可接续范围内'}
         with self.lock:
             if self.blocked:
                 return {'ok': False, 'error': '接续记录无法验证，请先恢复记录备份'}

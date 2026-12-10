@@ -22,6 +22,7 @@ class ScopeUnavailable(RuntimeError):
 
 
 SELF_MANAGING_NOTICE = '检测到外部工具正在自行选号，自动接力已避让'
+SHARED_SERVERS_NOTICE = '外部工具的共享服务已开启，未自动切号'
 
 
 class SelfManaging(ScopeUnavailable):
@@ -34,6 +35,48 @@ class SelfManaging(ScopeUnavailable):
 
     def __init__(self, message=SELF_MANAGING_NOTICE):
         super().__init__(message)
+
+
+@dataclass(frozen=True)
+class Takeover:
+    """A client already owning account selection or the shared credential."""
+
+    reason: str
+    notice: str
+
+
+def takeover(client=None):
+    """Whether another client already owns the shared credential, read-only.
+
+    Automatic account replacement is skipped whenever this returns a value: the
+    same credential would be rewritten behind a running client's back, or a
+    shared server would keep serving its cached account.  An unreadable profile
+    reports nothing, so a missing integration never blocks the automatic path.
+    """
+    client = client or OrcaProfiles()
+    try:
+        if not client.available():
+            return None
+        settings = client.profile_settings()
+    except ScopeUnavailable:
+        return None
+    if settings.get('automaticAccountSwitching') is True:
+        return Takeover('external_managed', SELF_MANAGING_NOTICE)
+    if settings.get('experimentalSharedCodexServers') is True:
+        return Takeover('system_credential_shared', SHARED_SERVERS_NOTICE)
+    return None
+
+
+def native_continuation(client=None):
+    """Whether this client continues its own usage-limited chats by itself."""
+    client = client or OrcaProfiles()
+    try:
+        if not client.available():
+            return False
+        settings = client.profile_settings()
+    except ScopeUnavailable:
+        return False
+    return settings.get('nativeChatAutoContinueAfterUsageLimit') is True
 
 
 @dataclass(frozen=True)
@@ -129,6 +172,14 @@ class OrcaProfiles:
             return reply.get('result')
         except (OSError, ValueError, subprocess.SubprocessError):
             raise ScopeUnavailable('Orca 账号接口暂不可用') from None
+
+    def run(self, *args):
+        """One read-only or explicitly requested Orca command, JSON validated."""
+        return self._command(*args)
+
+    def profile_settings(self):
+        """The active profile's settings document; read-only."""
+        return self._profile_settings()[1]
 
     def _profile_settings(self):
         try:

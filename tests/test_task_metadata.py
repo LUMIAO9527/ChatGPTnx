@@ -51,7 +51,8 @@ class TaskMetadataTests(unittest.TestCase):
         self.edge(PARENT, CHILD)
         self.assertEqual(self.get(), {'kind': 'subagent', 'title': None, 'parent_id': PARENT,
                                      'agent_path': '/root/audit', 'canonical_id': CHILD,
-                                     'originator': None})
+                                     'originator': None, 'cwd': None, 'codex_home': None,
+                                     'archived': False})
 
     def test_column_marker_and_other_subagent_source_types_are_explicit(self):
         self.insert(CHILD, thread_source='subagent', source='vscode', agent_path='/root/child')

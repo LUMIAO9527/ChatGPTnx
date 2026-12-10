@@ -174,7 +174,9 @@
   }
   function relayButton(a=relay()) {
     if (!data.accounts.length) return '';
-    if (data.chatgpt_running === false) return `<button class="relay" data-action="launch-chatgpt" ${busy()||data.adding?'disabled':''} aria-label="启动 ChatGPT 桌面端"><span><strong class="relay-label">${icon('baton')}启动 ChatGPT</strong><small>桌面端未运行</small></span><span class="relay-arrow">${icon('arrow')}</span></button>`;
+    // A pure CLI or Orca user never opens the desktop app. Replacing this
+    // button with "启动 ChatGPT" would hide the only way to hand over the baton,
+    // so the switch itself never depends on the desktop running.
     const exhausted=data.accounts.filter(item=>item.email!==data.current);
     const waiting=exhausted.length>0&&exhausted.every(item=>displayWindows(item).some(w=>w.used>=100));
     if (!a) return `<button class="relay" data-action="refresh" ${disabled()}><span><strong class="relay-label">${icon('baton')}等待可用接力账号</strong><small>${waiting?'等待额度恢复 · 点击刷新':'点击刷新账号额度'}</small></span>${icon('refresh')}</button>`;

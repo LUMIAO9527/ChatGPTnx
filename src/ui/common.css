@@ -724,6 +724,7 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .roster .account-list:has(> .roster-empty) { display:flex; padding:0; margin:0; align-items:stretch; }
 .roster-empty { flex:1; display:grid; place-items:center; min-height:0; color:var(--muted); font-size:var(--font-body); text-align:center; }
 .inline-help { color:var(--muted); font-size:var(--font-small); line-height:18px; margin:2px 0; }
+.resume-scope-note { color:var(--muted); font-size:var(--font-small); line-height:18px; margin:0 0 6px; }
 .inline-empty { height:var(--height-row); min-height:var(--height-row); display:grid; place-items:center; color:var(--muted); font-size:var(--font-small); text-align:center; }
 .collection-more { width:calc(100% - 8px); margin:var(--control-clearance); color:var(--muted); }
 .archive-row { display:flex; align-items:center; gap:8px; }

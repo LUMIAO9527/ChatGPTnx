@@ -364,8 +364,12 @@ const sectionRadius=getComputedStyle(document.querySelector('.section-link')).bo
         window.NXDemo.state().relay_email===firstAuto&&document.querySelector('[data-disclosure="relay"] .disclosure-meta')?.textContent===(window.NXDemo.state().settings.auto_relay?`${relayAccountCount-1} 个账号`:'未开启'));
   document.querySelector('[data-action="auto-relay-account"][data-email="work-01@example.com"]').click();await wait(70);
   document.querySelector(`[data-action="auto-relay-account"][data-email="${firstAuto}"]`).click();await wait(70);
-  check('settings/excluding-target-preserves-manual-suggestion',window.NXDemo.state().auto_relay_email!==firstAuto&&
-        window.NXDemo.state().relay_email===firstAuto&&window.NXDemo.state().settings.auto_relay_excluded.includes(firstAuto));
+  const afterExcludingTarget=window.NXDemo.state();
+  check('settings/excluding-target-drops-it-from-suggestion',afterExcludingTarget.auto_relay_email!==firstAuto&&
+        afterExcludingTarget.relay_email!==firstAuto&&
+        (!afterExcludingTarget.relay_email||!afterExcludingTarget.settings.auto_relay_excluded.includes(afterExcludingTarget.relay_email))&&
+        afterExcludingTarget.settings.auto_relay_excluded.includes(firstAuto),
+        [firstAuto,afterExcludingTarget.relay_email,afterExcludingTarget.auto_relay_email]);
   document.querySelector('[data-disclosure="relay"] > summary').click();await wait(70);
   document.querySelector('[data-disclosure="hotkeys"] > summary').click();await wait(70);
   check('settings/hotkeys-use-grouped-list',document.querySelectorAll('.hotkey-row').length===relayAccountCount&&

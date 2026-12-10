@@ -118,7 +118,7 @@ window.NXDemo = (() => {
         state.relay_order=demoRelayOrder();
         const picked=state.settings.relay_pick;
         state.relay_email=(picked&&picked!==state.current&&state.accounts.some(a=>a.email===picked)?picked:null)
-          ||state.relay_order.find(email=>email!==state.current)||null;
+          ||state.relay_order.find(email=>email!==state.current&&!state.settings.auto_relay_excluded.includes(email))||null;
         state.auto_relay_email=state.settings.auto_relay_excluded.includes(state.current)?null:picked?
           (state.relay_order.includes(picked)&&!state.settings.auto_relay_excluded.includes(picked)?picked:null):
           state.relay_order.find(email=>email!==state.current&&!state.settings.auto_relay_excluded.includes(email))||null;
@@ -453,6 +453,18 @@ window.NXDemo = (() => {
         return {id:`history-many-${index}`,target:state.accounts[1].email,phase:failed?'failed':'done',updated_at:sec()-index*1800,
           items:[item(`20000000-0000-4000-8000-${String(index+1).padStart(12,'0')}`,index%5===0?`核对实验数据并整理本周所有任务的接续结果 ${index+1}`:`任务记录 ${index+1}`,failed?'failed':'done',failed?'desktop_bridge_unavailable':'new_turn_observed')]};
       });
+    }
+    if(which==='resume-terminal-channels'){
+      const item=(thread_id,title,state,reason)=>({thread_id,title,state,reason});
+      resumeDetails=[
+        {id:'terminal-today',target:state.accounts[1].email,phase:'done',updated_at:sec(),items:[
+          item('67cc833f-6330-5bae-a638-9232b5ddfa21','在终端里继续的任务','done','cli_resume_started'),
+          item('10000000-0000-4000-8000-000000000021','外部工具自行选号的任务','skipped','external_managed'),
+          item('10000000-0000-4000-8000-000000000022','系统凭据被占用时的任务','skipped','system_credential_shared')]},
+        {id:'terminal-yesterday',target:state.accounts[1].email,phase:'done',updated_at:sec()-86400,items:[
+          item('10000000-0000-4000-8000-000000000023','原生续跑接管的任务','skipped','owned_by_orca_native'),
+          item('10000000-0000-4000-8000-000000000024','跨账号历史不可解的任务','failed','cli_resume_unsupported')]}
+      ];
     }
     if(which==='stale')state.accounts.forEach(a=>a.fetched_at=sec()-3600);
     if(which==='expired')state.accounts[0].windows[1].resets_at=sec()-1;

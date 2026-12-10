@@ -1,4 +1,8 @@
-"""Read-only, transactional detection of newly quota-rejected desktop turns."""
+"""Read-only, transactional detection of newly quota-rejected top-level turns.
+
+The same projection holds desktop, Codex CLI and Orca sessions, so one query
+covers every client. Nothing here writes to the Codex databases.
+"""
 from __future__ import annotations
 import json
 import sqlite3
@@ -73,8 +77,8 @@ class UsageLimitWatcher:
                                    'started_at':int(started or 0),'completed_at':int(completed or 0)})
             except (TypeError, ValueError, OverflowError):
                 continue
-        from .desktop_resume import desktop_task_events
-        events = desktop_task_events(self.codex_home, events)
+        from .desktop_resume import task_events
+        events = task_events(self.codex_home, events)
         if events and consume is not None:
             consume(events)  # A failed journal write leaves the cursor untouched.
         boundary = max(newest,self.completed_at)

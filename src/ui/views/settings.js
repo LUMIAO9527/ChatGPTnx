@@ -49,7 +49,8 @@ window.NXSettingsContent = (()=>{
     return `<div class="archive-list">${collection(c,'archives',ui.archives||[],x=>`<div class="archive-row collection-row"><strong class="collection-name" title="${esc(x.email)} · ${dt(x.archived_at)}">${esc(x.email)}</strong><button class="control secondary small-action control--small" data-action="restore" data-value="${esc(x.key)}">恢复</button></div>`)}</div>`;
   }
   function message(c) {
-    return window.NXEditors.row({id:'resume-message',label:'接续消息',value:String(c.ui.messageDraft??c.data.settings.resume_message).replace(/\r\n?|\n/g,' '),action:'save-resume-message',max:200,visibleLabel:true})
+    return '<p class="resume-scope-note">同时覆盖桌面端与通用 Codex 终端；接续使用本地完整会话记录，不做摘要。</p>'
+      +window.NXEditors.row({id:'resume-message',label:'接续消息',value:String(c.ui.messageDraft??c.data.settings.resume_message).replace(/\r\n?|\n/g,' '),action:'save-resume-message',max:200,visibleLabel:true})
       +'<span id="form-error" class="field-feedback" role="alert"></span>';
   }
 
@@ -79,7 +80,10 @@ window.NXSettingsContent = (()=>{
     const compactTime=time;
     const retry=!i.is_subagent&&i.state==='failed'&&window.NX_RESUME_POLICY.retryable.includes(i.reason);
     const result=i.state==='failed'&&!subagent?actionButton({content:'重试',action:'retry-resume-task',size:'small',tone:'danger',className:'resume-inline-retry',label:'重试接续：'+title,title:retry?'重试接续':(reason+'；此记录暂不可重试，点击任务查看'),attrs:`data-session="${esc(s.id)}" data-value="${esc(i.thread_id)}" ${retry?'':'disabled'}`}):esc(status);
-    const detail=reason&&['waiting','failed'].includes(i.state)?`<small class="resume-inline-reason">${esc(reason)}</small>`:'';
+    // Any recorded outcome explains itself: which channel continued the task,
+    // why it was left alone, or why it needs a person. An unknown reason for a
+    // finished task stays silent instead of inventing text.
+    const detail=reason&&['done','waiting','failed','skipped'].includes(i.state)?`<small class="resume-inline-reason">${esc(reason)}</small>`:'';
     const hint=[title,i.state==='failed'?'接续失败':status,reason,compactTime,navigation].filter(Boolean).join(' · ');
     return `<div class="resume-inline-row interaction-row${collection?' collection-row':''}${subagent?' is-subagent':''}"><button class="resume-inline-task control--embedded" ${target?`data-action="open-resume-task" data-value="${esc(target)}"`:'disabled'} aria-label="${esc(hint)}" title="${esc(hint)}"><i class="resume-inline-dot state-${stateClass}" aria-hidden="true"></i><span class="resume-inline-copy"><span class="resume-inline-title">${esc(title)}</span>${detail}</span><span class="resume-inline-time">${esc(compactTime)}</span></button><span class="resume-inline-result ${i.state==='failed'?'is-failed':''}">${result}</span></div>`;
   }

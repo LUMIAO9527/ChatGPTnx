@@ -69,6 +69,11 @@ class Fixture(unittest.TestCase):
         for email in self.accounts.all():atomic_bytes(self.paths.snapshot(email),auth(email))
         atomic_bytes(self.paths.auth,auth('a@example.com'))
         self.query=FakeQuery()
+        # No external client is installed for these fixtures: automatic relay
+        # must be decided by quota alone, never by this machine's Orca profile.
+        self.external=patch('nx.core.takeover',return_value=None)
+        self.external.start()
+        self.addCleanup(self.external.stop)
         self.service=Service(self.paths,self.query,self.runner)
     def test_early_anchor_selection_persists_only_plus_and_stays_optional(self):
         atomic_bytes(self.paths.snapshot('b@example.com'),
@@ -949,10 +954,19 @@ function Start-App { throw 'Headless relay launched the desktop' }
     def test_auto_relay_account_selection_does_not_change_manual_relay(self):
         self.refresh();self.service.set_preferences({'auto_relay':True})
         self.assertEqual(self.service.get_data()['auto_relay_email'],'b@example.com')
+        self.assertEqual(self.service.get_data()['relay_email'],'b@example.com')
         self.assertTrue(self.service.set_auto_relay_account('b@example.com',False)['ok'])
         data=self.service.get_data()
         self.assertIsNone(data['auto_relay_email'])
-        self.assertEqual(data['relay_email'],'b@example.com')
+        # An account removed from automatic relay is never offered as the next
+        # baton; only an explicit pick from the user can still name it.
+        self.assertIsNone(data['relay_email'])
+        self.assertEqual(self.service.set_relay_pick('b@example.com')['mode'],'picked')
+        data=self.service.get_data()
+        self.assertEqual(data['relay_email'],'b@example.com');self.assertIsNone(data['auto_relay_email'])
+        with patch.object(self.service,'_switch',return_value={'ok':True}) as switch:
+            self.assertTrue(self.service.relay()['ok'])
+            switch.assert_called_once_with('b@example.com','relay')
         self.assertTrue(self.service.set_auto_relay_account('b@example.com',True)['ok'])
         self.assertTrue(self.service.set_auto_relay_account('a@example.com',False)['ok'])
         self.assertEqual(self.service.auto_relay_if_needed()['reason'],'excluded')

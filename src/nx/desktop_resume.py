@@ -16,11 +16,17 @@ THREAD_ID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 from .history_store import latest_database, read_only as _read_only
 from .resume_policy import message_resume_eligible, turn_failure_reason
 from .storage import fingerprint
-from .task_metadata import desktop_exclusion, task_metadata
+from .task_metadata import continuation_channel, task_exclusion, task_metadata
 
 
-def desktop_task_events(home, events, *, require_origin=False):
-    """Scope shared history to desktop tasks. Legacy records can still be located by ID."""
+def task_events(home, events, *, require_origin=False):
+    """Scope shared history to top-level tasks, whichever client owns them.
+
+    Codex CLI and Orca sessions live in the same read-only projection as the
+    desktop ones, so they are real continuation candidates now. Hidden agent
+    work, guardian reviews and archived rows are still dropped here, and a
+    legacy record without an indexed identity stays locatable by ID alone.
+    """
     events = list(events)
     if not events:
         return events
@@ -28,7 +34,7 @@ def desktop_task_events(home, events, *, require_origin=False):
     result = []
     for event in events:
         info = metadata.get(event.get('thread_id'), {})
-        if not desktop_exclusion(info) and (not require_origin or info.get('originator')):
+        if not task_exclusion(info) and (not require_origin or info.get('originator')):
             result.append(event)
     return result
 
@@ -80,7 +86,7 @@ def active_turns(home):
                               ('inProgress', int(time.time()) - 86400)).fetchall()
     except (OSError, sqlite3.Error):
         return []
-    return desktop_task_events(home, [{'thread_id': thread, 'turn_id': turn, 'was_active': True}
+    return task_events(home, [{'thread_id': thread, 'turn_id': turn, 'was_active': True}
             for thread, turn in rows])
 
 
@@ -246,15 +252,22 @@ def continuation_route(record, turn_id):
 
 
 def attempt_continuation(home, script, item, stop, log):
-    """Dispatch at most one continuation action for the exact queued turn."""
+    """Dispatch at most one continuation action for the exact queued turn.
+
+    Only an existing desktop window is used; a task owned by Codex CLI or Orca
+    never reaches this route (it is continued by the terminal channel instead).
+    """
     thread_id, turn_id = item.get('thread_id'), item.get('turn_id')
     if stop.is_set():
         return 'failed', 'shutting_down'
     if not all(THREAD_ID.fullmatch(str(v)) for v in (thread_id, turn_id)):
         return 'failed', 'invalid_task_id'
-    excluded = desktop_exclusion(task_metadata(home, [thread_id]).get(thread_id, {}))
-    if excluded:
-        return 'skipped', excluded
+    info = task_metadata(home, [thread_id]).get(thread_id, {})
+    channel = continuation_channel(info)
+    if channel is None:
+        return 'skipped', task_exclusion(info)
+    if channel != 'desktop':
+        return 'skipped', 'external_task'
     record = latest_turn(home, thread_id)
     route, outcome = continuation_route(record, turn_id)
     if outcome:

@@ -97,6 +97,16 @@ for key,label,sc in [('resume-empty','接续记录 · 无记录',None),('resume-
 add(G,'resume-history-expanded','接续记录 · 历史展开',route='resume',scenario='resume-history',steps=[click('resume-toggle')])
 add(G,'resume-collapsed','接续记录 · 折叠进行中',route='resume',scenario='resume-progress',steps=[click('resume-toggle')])
 add(G,'resume-clear','清理已结束记录 · 确认',route='resume',scenario='resume-history',steps=[click('resume-clear')])
+# Terminal continuation: one explanation inside the existing disclosure, and the
+# same record rows show why a task was continued elsewhere or left alone.
+add(G,'terminal-home-desktop-off','首页 · 无桌面端仍可交接',scenario='chatgpt-off',
+    note='未运行 ChatGPT 桌面端时首页仍给出「下一棒」；纯 CLI 或 Orca 用户也能交接账号。')
+add(G,'terminal-task-continuation','设置 · 任务接续说明',route='settings',
+    steps=[selector('[data-disclosure="message"] > summary')],
+    note='只在既有任务接续里加一句说明，没有新增一级卡片，也没有接续方式开关。')
+add(G,'terminal-resume-records','任务接续记录 · 终端接续与避让',route='settings',
+    scenario='resume-terminal-channels',expand='resume-history',
+    note='已跳过的记录同样显示原因小字：外部工具接管、系统凭据占用或已在终端接续。')
 
 G='08 · 账号操作与确认'
 for key,label,sc in [('add-confirm','添加账号 · 导入登录资料',None),('add-opening','添加账号 · 正在打开','adding-opening'),('add-waiting','添加账号 · 等待登录','adding-home'),('add-ready','添加账号 · 登录就绪','adding-ready'),('add-unchanged','添加账号 · 仍是原账号','adding-unchanged'),('add-existing','添加账号 · 已在清单','adding-existing'),('add-saving','添加账号 · 保存中','adding-saving'),('add-cancelling','添加账号 · 恢复原账号','adding-cancelling')]:add(G,key,label,route='add',scenario=sc)

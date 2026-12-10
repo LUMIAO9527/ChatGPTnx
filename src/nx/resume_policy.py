@@ -12,6 +12,8 @@ AUTO_RETRY_PRE_DISPATCH = frozenset({
     'desktop_not_running', 'desktop_task_not_idle',
     'task_identity_unavailable',
     'resume_source_unavailable',
+    # No Codex CLI to start: provably nothing was sent, so one retry is safe.
+    'cli_resume_unavailable',
 })
 AUTO_RETRY_TURN_FAILURES = frozenset({
     'resumed_turn_overloaded', 'resumed_turn_network',
