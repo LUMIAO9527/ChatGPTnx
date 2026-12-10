@@ -46,9 +46,10 @@ def limits():
              'secondary':{'usedPercent':92,'windowDurationMins':10080,'resetsAt':1900500000},'credits':{'balance':'12.50'}}}
 
 class FakeQuery:
-    def __init__(self): self.calls=[];self.fail=set();self.codes={};self.delay=0
-    def run(self,email,current,usage=False,subscription=False,cancel=None):
+    def __init__(self): self.calls=[];self.fail=set();self.codes={};self.delay=0;self.preflight=[]
+    def run(self,email,current,usage=False,subscription=False,cancel=None,preflight=False):
         self.calls.append((email,current,usage))
+        self.preflight.append((email,preflight))
         until=time.monotonic()+self.delay
         while time.monotonic()<until:
             if cancel and cancel.is_set():return {'email':email,'ok':False,'err':'paused','error_code':'cancelled'}

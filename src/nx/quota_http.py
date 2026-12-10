@@ -1,6 +1,7 @@
 """Read-only account HTTP queries. No child processes or credential refreshes."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import http.client
 import json
@@ -12,7 +13,7 @@ import time
 import urllib.error
 import urllib.request
 
-from .quota import RPCError, normalize_limits, normalize_usage
+from .quota import RPCError, normalize_limits, normalize_usage, safe_reason
 from .storage import fingerprint, identity, timestamp
 from .credentials import read_credential_bytes
 from .diagnostics_http import http_diagnostics, message, safe_code, safe_fields
@@ -20,8 +21,13 @@ from .query_policy import QueryPolicy
 from .version import APP_VERSION
 
 BASE = 'https://chatgpt.com/backend-api'
-ENDPOINTS = frozenset(('/wham/usage', '/wham/profiles/me', '/wham/rate-limit-reset-credits'))
+PRIMARY_ENDPOINT = '/wham/usage'
+RESET_DETAIL_ENDPOINT = '/wham/rate-limit-reset-credits'
+ENDPOINTS = frozenset((PRIMARY_ENDPOINT, '/wham/profiles/me', RESET_DETAIL_ENDPOINT))
 MAX_BYTES = 2 * 1024 * 1024
+# Optional spelling variants of one optional denial label. Missing or unusable
+# values always degrade to None; nothing here is required for a valid read.
+REASON_KEYS = ('reason', 'rejection_reason', 'blocked_reason', 'limit_reason')
 
 
 def credential_fingerprint(saved):
@@ -34,6 +40,66 @@ def failure_details(error, phase):
     raw = getattr(error, 'diagnostics', {})
     raw = raw if isinstance(raw, dict) else {}
     return {**safe_fields(raw), 'phase': phase, 'retry_after_at': raw.get('retry_after_at')}
+
+
+def timeout_failure(timeout, deadline):
+    remaining = max(0.0, deadline - time.monotonic())
+    elapsed = max(0.0, timeout - remaining)
+    error = RPCError('查询超时', 'timeout')
+    error.diagnostics = {'transport_error': 'timeout',
+                         'timeout_ms': round(timeout * 1000),
+                         'elapsed_ms': round(elapsed * 1000)}
+    return error
+
+
+class InFlight:
+    """Share one in-flight primary quota read per path, credential and scope.
+
+    Only the wire request is shared. Every caller keeps its own deadline,
+    policy gate and identity check, so a cancelled or stale caller can never
+    publish its verdict as another caller's result. A shared failure is marked
+    so the joining caller does not record the same wire failure twice.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._calls = {}
+
+    def run(self, key, work, deadline, cancel=None, timeout=0.0):
+        with self._lock:
+            call = self._calls.get(key)
+            leader = call is None
+            if leader:
+                call = {'done': threading.Event(), 'value': None, 'error': None}
+                self._calls[key] = call
+        if not leader:
+            while not call['done'].wait(.05):
+                if cancel and cancel.is_set():
+                    raise RPCError('后台查询已暂停', 'cancelled')
+                if time.monotonic() >= deadline:
+                    raise timeout_failure(timeout, deadline)
+            if call['error'] is None:
+                return copy.deepcopy(call['value']), True
+            error = call['error']
+            if not isinstance(error, RPCError):
+                # An unexpected failure keeps this caller's own semantics.
+                return work(), False
+            failure = RPCError(str(error), getattr(error, 'code', None))
+            failure.diagnostics = dict(getattr(error, 'diagnostics', {}) or {})
+            failure.shared_primary = True
+            raise failure
+        try:
+            value = work()
+        except BaseException as error:
+            call['error'] = error
+            raise
+        else:
+            call['value'] = value
+            return copy.deepcopy(value), False
+        finally:
+            with self._lock:
+                self._calls.pop(key, None)
+            call['done'].set()
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -64,11 +130,7 @@ class HTTPClient:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 abort.set()
-                error = RPCError('查询超时', 'timeout')
-                error.diagnostics = {'transport_error': 'timeout',
-                                     'timeout_ms': round(timeout * 1000),
-                                     'elapsed_ms': round((time.monotonic() - started) * 1000)}
-                raise error
+                raise timeout_failure(timeout, deadline)
             return remaining
 
         while not self._slots.acquire(timeout=min(.05, check())):
@@ -150,6 +212,27 @@ class HTTPClient:
             raise RPCError('查询结构无法识别', 'schema') from None
 
 
+def rejection_reason(rate):
+    """The first readable denial label; anything else degrades to None."""
+    for key in REASON_KEYS:
+        text = safe_reason(rate.get(key))
+        if text:
+            return text
+    return None
+
+
+def availability(rate):
+    """A three-state backend verdict; a full percentage is not the same proof.
+
+    `allowed` is kept only when the backend actually sent a boolean, so a
+    missing field stays `None` instead of looking like a rejection.
+    """
+    allowed, reached = rate.get('allowed'), rate.get('limit_reached')
+    return {'allowed': allowed if type(allowed) is bool else None,
+            'limitReached': reached if type(reached) is bool else None,
+            'rejectReason': rejection_reason(rate)}
+
+
 def limits_payload(raw):
     def window(value):
         if value is None:
@@ -170,7 +253,8 @@ def limits_payload(raw):
     resets = raw.get('rate_limit_reset_credits')
     return {'rateLimits': {'limitId': 'codex', 'planType': raw.get('plan_type'),
             'primary': window(rate.get('primary_window')),
-            'secondary': window(rate.get('secondary_window')), 'credits': credits},
+            'secondary': window(rate.get('secondary_window')), 'credits': credits,
+            **availability(rate)},
             'rateLimitResetCredits': {'availableCount': resets.get('available_count')}
                 if isinstance(resets, dict) else None}
 
@@ -206,6 +290,7 @@ class Query:
         self.policy = QueryPolicy(paths.data, self.clock)
         self._policy_unavailable = False
         self._status_cache = {}
+        self.flight = InFlight()
 
     def _credential_hint(self, path, email):
         """Cache only an opaque digest and local error category, never plaintext."""
@@ -313,6 +398,14 @@ class Query:
             self._policy_unavailable = True
             return {'paused': True, 'retry_at': None, 'error_code': 'query_policy_unavailable'}
 
+    def _current_policy(self, email, credential):
+        """Read the shared failure state a single-flight leader just recorded."""
+        try:
+            return self.policy.status(email, credential)
+        except (OSError, ValueError, TypeError):
+            self._policy_unavailable = True
+            return {'paused': True, 'retry_at': None, 'error_code': 'query_policy_unavailable'}
+
     def cleanup_orphans(self):
         # Migration only: old versions left isolated app-server query homes.
         root = self.paths.data.resolve()
@@ -328,7 +421,13 @@ class Query:
                 failed += 1
         return removed, failed
 
-    def run(self, email, current, usage=False, subscription=False, cancel=None):
+    def run(self, email, current, usage=False, subscription=False, cancel=None, preflight=False):
+        """Read one account. `preflight` waits only for the verified primary read.
+
+        A switch preflight needs identity, windows, credits and the backend
+        verdict; the independent reset-detail entitlement has its own cooldown
+        and stays with the full detail refresh.
+        """
         path = self.paths.auth if current else self.paths.snapshot(email)
         before, credential, phase, warning = None, None, 'credentials', None
         identity_verified = False
@@ -355,18 +454,31 @@ class Query:
                 return self._failure(email, 'query_policy_unavailable', {'phase': 'policy'}, {'paused': True})
             if not state['ready']:
                 return self._failure(email, state['error_code'], state, state)
-            deadline = time.monotonic() + float(self.settings().get('query_timeout', 45))
+            timeout = float(self.settings().get('query_timeout', 45))
+            deadline = time.monotonic() + timeout
             def get(endpoint):
                 nonlocal phase
-                phase = {'/wham/usage': 'quota', '/wham/profiles/me': 'usage',
-                         '/wham/rate-limit-reset-credits': 'reset_credits'}[endpoint]
+                phase = {PRIMARY_ENDPOINT: 'quota', '/wham/profiles/me': 'usage',
+                         RESET_DETAIL_ENDPOINT: 'reset_credits'}[endpoint]
                 if fingerprint(path) != before:
                     raise RPCError('查询期间账号已变化', 'identity_mismatch')
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise RPCError('查询超时', 'timeout')
+                    raise timeout_failure(timeout, deadline)
                 return self.client.get(endpoint, token, account_id, remaining, cancel)
-            raw = get('/wham/usage')
+            def primary():
+                nonlocal phase
+                phase = 'quota'
+                if fingerprint(path) != before:
+                    raise RPCError('查询期间账号已变化', 'identity_mismatch')
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise timeout_failure(timeout, deadline)
+                return self.client.get(PRIMARY_ENDPOINT, token, account_id, remaining, cancel)
+            # Ranking and the switch preflight may ask for the same credential at
+            # the same moment; one wire request answers both.
+            raw, _ = self.flight.run((str(path), credential, 'quota'), primary,
+                                     deadline, cancel=cancel, timeout=timeout)
             quota_read_at = self.clock()
             if raw.get('account_id') != account_id or str(raw.get('email', '')).casefold() != email.casefold():
                 raise RPCError('查询身份与账号清单不一致', 'identity_mismatch')
@@ -379,28 +491,32 @@ class Query:
                           'plan': raw.get('plan_type') or 'unknown'}
             else:
                 payload = limits_payload(raw)
-                optional = self.policy.status(email, credential, scope='reset_credits')
-                if not optional['ready']:
-                    warning = self._failure(email, optional['error_code'], optional, optional)
+                if preflight:
+                    result = normalize_limits(payload, email)
+                    result.update(fetched_at=quota_read_at, reset_details_skipped=True)
                 else:
-                    try:
-                        payload['rateLimitResetCredits'] = reset_payload(get('/wham/rate-limit-reset-credits'))
-                    except RPCError as error:
-                        if error.code in ('reauth_required', 'identity_mismatch', 'cancelled'):
-                            raise
-                        # A denied optional entitlement endpoint does not revoke
-                        # access to the successful primary quota endpoint.
-                        code = safe_code(error.code)
-                        details = failure_details(error, phase)
-                        state = self._record_failure(email, credential, code, details, scope='reset_credits')
-                        warning = self._failure(email, code, details, state)
-                if warning:
-                    warning.pop('email', None)
-                    warning['scope'] = 'reset_credits'
-                    if warning['error_code'] == 403:
-                        warning.update(scope='reset_credits', err='额度重置详情不可用，已暂停该接口；主额度查询继续')
-                result = normalize_limits(payload, email)
-                result['fetched_at'] = quota_read_at
+                    optional = self.policy.status(email, credential, scope='reset_credits')
+                    if not optional['ready']:
+                        warning = self._failure(email, optional['error_code'], optional, optional)
+                    else:
+                        try:
+                            payload['rateLimitResetCredits'] = reset_payload(get(RESET_DETAIL_ENDPOINT))
+                        except RPCError as error:
+                            if error.code in ('reauth_required', 'identity_mismatch', 'cancelled'):
+                                raise
+                            # A denied optional entitlement endpoint does not revoke
+                            # access to the successful primary quota endpoint.
+                            code = safe_code(error.code)
+                            details = failure_details(error, phase)
+                            state = self._record_failure(email, credential, code, details, scope='reset_credits')
+                            warning = self._failure(email, code, details, state)
+                    if warning:
+                        warning.pop('email', None)
+                        warning['scope'] = 'reset_credits'
+                        if warning['error_code'] == 403:
+                            warning.update(scope='reset_credits', err='额度重置详情不可用，已暂停该接口；主额度查询继续')
+                    result = normalize_limits(payload, email)
+                    result.update(fetched_at=quota_read_at, reset_details_fetched_at=quota_read_at)
             if cancel and cancel.is_set():
                 raise RPCError('后台查询已暂停', 'cancelled')
             if fingerprint(path) != before:
@@ -419,7 +535,13 @@ class Query:
         except (RPCError, OSError, ValueError, TypeError, AttributeError) as error:
             code = safe_code(getattr(error, 'code', 'credential_unreadable'))
             details = failure_details(error, phase)
-            state = self._record_failure(email, credential, code, details) if credential else None
+            if getattr(error, 'shared_primary', False) and credential:
+                # The in-flight leader already recorded this exact wire failure
+                # on the same credential scope; counting it twice would double
+                # the backoff of a single real request.
+                state = self._current_policy(email, credential)
+            else:
+                state = self._record_failure(email, credential, code, details) if credential else None
             result = self._failure(email, code, details, state)
             # Distinguish successful server identity from a later quota parse
             # or optional query failure. Revocation, cancellation and credential

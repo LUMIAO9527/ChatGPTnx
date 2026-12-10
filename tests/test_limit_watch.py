@@ -85,6 +85,26 @@ class LimitWatcherTests(unittest.TestCase):
             self.assertEqual([(e['thread_id'],e['turn_id']) for e in events],[('new','turn-new')])
             self.assertEqual(watcher.poll(),[])
 
+    def test_rate_limit_and_network_failures_are_not_quota_events(self):
+        with tempfile.TemporaryDirectory() as raw:
+            home = Path(raw); path = home / 'thread_history_1.sqlite'
+            with database(path) as db:
+                db.execute('INSERT INTO thread_turns VALUES (?,?,?,?,?,?,?)',
+                           ('base','base-turn',1,'completed',None,1,10))
+            watcher = UsageLimitWatcher(home);self.assertTrue(watcher.prime())
+            with closing(sqlite3.connect(path)) as db:
+                for index, payload in enumerate((
+                        json.dumps({'message': '429 Too Many Requests', 'codexErrorInfo': 'other'}),
+                        json.dumps({'message': 'network error', 'codexErrorInfo': 'other'}),
+                        json.dumps({'message': 'Selected model is at capacity.',
+                                    'codexErrorInfo': 'serverOverloaded'}))):
+                    db.execute('INSERT INTO thread_turns VALUES (?,?,?,?,?,?,?)',
+                               (f'other{index}', f'turn-{index}', 1, 'failed', payload, 2, 11))
+                db.commit()
+            # One short 429, a dropped connection or a capacity error never
+            # proves an account is out of quota.
+            self.assertEqual(watcher.poll(), [])
+
     def test_non_limit_failure_is_never_emitted(self):
         with tempfile.TemporaryDirectory() as raw:
             home = Path(raw); path = home / 'thread_history_1.sqlite'

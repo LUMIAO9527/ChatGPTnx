@@ -28,6 +28,16 @@ def label(minutes):
     return f'{minutes}m' if minutes else '?'
 
 
+def safe_reason(value):
+    """A bounded denial label; anything unreadable or absent degrades to None."""
+    if not isinstance(value, str):
+        return None
+    text = ''.join(char if char.isalnum() or char in '_.:-' else '_'
+                   for char in value.strip().casefold())[:64]
+    text = '_'.join(part for part in text.split('_') if part)
+    return text or None
+
+
 def normalize_banked_resets(raw):
     """Keep the read-only reset entitlement separate from usage credits."""
     def timestamp(value):
@@ -122,9 +132,20 @@ def normalize_limits(result: dict, email: str) -> dict:
     if not windows or malformed:
         raise RPCError('额度窗口数据不完整', 'schema')
     credit = normalize_usage_credits(limit.get('credits'))
+    raw_credits = limit.get('credits')
+    def verdict(value):
+        # Absent or malformed evidence is None, never False: old persisted
+        # state and older servers must keep working unchanged.
+        return value if type(value) is bool else None
+    reason = safe_reason(limit.get('rejectReason'))
     return {'email': email, 'ok': True, 'err': None, 'error_code': None,
             'plan': limit.get('planType') or primary.get('planType') or 'unknown',
             'windows': windows, 'credits': credit['balance'], 'credit_info': credit,
+            'credits_declared': verdict(raw_credits.get('hasCredits')
+                                        if isinstance(raw_credits, dict) else None),
+            'allowed': verdict(limit.get('allowed')),
+            'limit_reached': verdict(limit.get('limitReached')),
+            'reject_reason': reason,
             'banked_resets': normalize_banked_resets(result.get('rateLimitResetCredits')),
             'bucket': limit.get('limitId') or 'codex',
             'other_buckets': sorted(str(k) for k in by_id if k != (limit.get('limitId') or 'codex')),
