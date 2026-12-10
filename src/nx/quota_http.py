@@ -70,66 +70,108 @@ class InFlight:
     The shared unit covers the wire request and its own failure accounting, so
     the published outcome already carries the final cooldown and a joining
     caller never reports a cooldown the leader has not written yet. Each caller
-    still keeps its own deadline, policy gate and identity check. A leader
-    cancelled on its own behalf does not cancel a waiting caller: the waiters
-    compete under the lock for the next attempt, so several of them share one
-    new leader instead of each starting a rival read.
+    still keeps its own deadline, policy gate and identity check.
+
+    A leader cancelled on its own behalf leaves the table at once. Callers that
+    were already waiting keep that old entry, and the first of them to wake
+    registers one replacement through `old['replacement']` as the next leader;
+    every later waiter follows that pointer instead of looking the key up
+    again, so it reuses the replacement's result even after it finished and
+    never starts a rival request.
     """
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._calls = {}
+        self._entries = {}
 
     def run(self, key, work, deadline, cancel=None, timeout=0.0):
-        while True:
-            if cancel and cancel.is_set():
-                raise RPCError('后台查询已暂停', 'cancelled')
-            with self._lock:
-                call = self._calls.get(key)
-                leader = call is None or call['done'].is_set()
-                if leader:
-                    # Claiming leadership and inspecting the previous attempt
-                    # happen under one lock, so exactly one waiter continues.
-                    call = {'done': threading.Event(), 'value': None, 'error': None}
-                    self._calls[key] = call
-            if leader:
-                break
-            while not call['done'].wait(.05):
+        if cancel and cancel.is_set():
+            raise RPCError('后台查询已暂停', 'cancelled')
+        entry, leader = self._claim(key)
+        while not leader:
+            while not entry['done'].wait(.05):
                 if cancel and cancel.is_set():
+                    self._release(entry)
                     raise RPCError('后台查询已暂停', 'cancelled')
                 if time.monotonic() >= deadline:
+                    self._release(entry)
                     raise timeout_failure(timeout, deadline)
-            if call['error'] is None:
-                return copy.deepcopy(call['value']), True
-            error = call['error']
-            if isinstance(error, RPCError) and getattr(error, 'code', None) == 'cancelled':
-                # The leader's own cancellation says nothing about this caller,
-                # which joins the next attempt instead of racing it.
-                continue
-            if not isinstance(error, RPCError):
-                # An unexpected failure keeps this caller's own semantics.
-                return work(), False
-            failure = shared_failure(error, getattr(error, 'policy_state', None))
-            failure.shared_primary = True
-            raise failure
+            self._release(entry)
+            error = entry['error']
+            if error is None:
+                return copy.deepcopy(entry['value']), True
+            if not (isinstance(error, RPCError) and getattr(error, 'code', None) == 'cancelled'):
+                if not isinstance(error, RPCError):
+                    # An unexpected failure keeps this caller's own semantics.
+                    return work(), False
+                failure = shared_failure(error, getattr(error, 'policy_state', None))
+                failure.shared_primary = True
+                raise failure
+            # The leader was cancelled on its own behalf, which says nothing
+            # about this caller: follow its single replacement.
+            entry, leader = self._replace(key, entry)
         try:
             value = work()
         except BaseException as error:
-            with self._lock:
-                call['error'] = error
-                if not (isinstance(error, RPCError)
-                        and getattr(error, 'code', None) == 'cancelled') \
-                        and self._calls.get(key) is call:
-                    self._calls.pop(key, None)
-            call['done'].set()
+            self._complete(key, entry, error=error)
             raise
-        else:
-            with self._lock:
-                call['value'] = value
-                if self._calls.get(key) is call:
-                    self._calls.pop(key, None)
-            call['done'].set()
-            return copy.deepcopy(value), False
+        self._complete(key, entry, value=value)
+        return copy.deepcopy(value), False
+
+    def _attempt(self, key):
+        """Register a fresh attempt; the caller already holds the lock."""
+        entry = {'done': threading.Event(), 'value': None, 'error': None,
+                 'waiters': 0, 'replacement': None}
+        self._entries[key] = entry
+        return entry
+
+    def _claim(self, key):
+        """Join the live attempt for this key, or become its leader."""
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return self._attempt(key), True
+            entry['waiters'] += 1
+            return entry, False
+
+    def _release(self, entry):
+        with self._lock:
+            entry['waiters'] = max(0, entry['waiters'] - 1)
+
+    def _replace(self, key, old):
+        """Point a cancelled attempt's waiters at one shared replacement.
+
+        The first waiter to arrive creates it under the lock and leads it; every
+        other waiter, however late it wakes, follows the same entry and reuses
+        its result even when it has already completed.
+        """
+        with self._lock:
+            entry = old['replacement']
+            if entry is not None:
+                entry['waiters'] += 1
+                return entry, False
+            entry = self._entries.get(key)
+            if entry is not None:
+                # A brand-new caller already leads this key; share that attempt.
+                old['replacement'] = entry
+                entry['waiters'] += 1
+                return entry, False
+            entry = self._attempt(key)
+            old['replacement'] = entry
+            return entry, True
+
+    def _complete(self, key, entry, *, value=None, error=None):
+        """Publish one attempt and drop it from the table inside the lock.
+
+        A cancelled attempt leaves at once, so nothing stays behind when no
+        caller was waiting; its waiters reach the replacement through the old
+        entry itself.
+        """
+        with self._lock:
+            entry['value'], entry['error'] = value, error
+            if self._entries.get(key) is entry:
+                self._entries.pop(key, None)
+        entry['done'].set()
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):

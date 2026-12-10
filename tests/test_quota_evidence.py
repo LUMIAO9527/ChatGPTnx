@@ -10,7 +10,7 @@ from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from nx.quota import RPCError, normalize_limits
-from nx.quota_http import Query, credential_fingerprint, limits_payload
+from nx.quota_http import InFlight, Query, credential_fingerprint, limits_payload
 from nx.quota_policy import (credits_available, exhausted_windows, merge_quota,
                              refused, sanitize_cached_account)
 from nx.query_policy import account_key
@@ -315,9 +315,8 @@ class QueryModeTests(unittest.TestCase):
                             'resets_at': 1900000000}]])
 
     def test_a_cancelled_leader_leaves_one_new_leader_for_every_waiter(self):
-        """Waiters re-compete for leadership instead of each reading on its own."""
-        entered, release, joined, joined_release = (
-            threading.Event(), threading.Event(), threading.Event(), threading.Event())
+        """Waiters share the one replacement instead of each reading on its own."""
+        entered, release = threading.Event(), threading.Event()
         calls = []
 
         def answer(endpoint, *args):
@@ -326,9 +325,6 @@ class QueryModeTests(unittest.TestCase):
                 entered.set()
                 release.wait(4)
                 raise RPCError('后台查询已暂停', 'cancelled')
-            if len(calls) == 2:
-                joined.set()
-                joined_release.wait(4)
             return response()
 
         self.client.get.side_effect = answer
@@ -348,15 +344,92 @@ class QueryModeTests(unittest.TestCase):
             thread.start()
         time.sleep(.25)
         release.set()
-        self.assertTrue(joined.wait(2))
-        time.sleep(.25)
-        joined_release.set()
         for thread in [first] + waiting:
             thread.join(6)
         self.assertEqual(errors, [])
         self.assertEqual(len(results), 3)
         self.assertEqual(calls, [PRIMARY, PRIMARY])
         self.assertEqual(sorted(result['ok'] for result in results), [False, True, True])
+        self.assertEqual(self.q.flight._entries, {})
+
+    def test_a_cancelled_leader_without_waiters_leaves_no_entry(self):
+        self.client.get.side_effect = RPCError('后台查询已暂停', 'cancelled')
+        result = self.q.run('a@example.com', False, preflight=True)
+        self.assertEqual(result['error_code'], 'cancelled')
+        self.assertEqual(self.q.flight._entries, {})
+
+    def test_a_follower_waking_after_the_replacement_finished_reuses_it(self):
+        """The replacement result is reached through the old entry, not the key."""
+        flight = InFlight()
+        key = ('fixture', 'credential', 'quota')
+        calls = []
+        leader_entered, leader_release = threading.Event(), threading.Event()
+        replaced, gate = threading.Event(), threading.Event()
+        created = []
+        original_attempt = flight._attempt
+        original_replace = flight._replace
+
+        def recording_attempt(attempt_key):
+            entry = original_attempt(attempt_key)
+            created.append(entry)
+            return entry
+
+        def gated_replace(attempt_key, old):
+            if threading.current_thread().name == 'late-follower':
+                # The replacement has already finished by the time this caller
+                # wakes, and it still must not read again.
+                gate.wait(4)
+            return original_replace(attempt_key, old)
+
+        flight._attempt = recording_attempt
+        flight._replace = gated_replace
+        results, errors = [], []
+
+        def run_as(tag, name=None):
+            def work():
+                calls.append(tag)
+                if tag == 'leader':
+                    leader_entered.set()
+                    leader_release.wait(4)
+                    raise RPCError('后台查询已暂停', 'cancelled')
+                replaced.set()
+                return {'tag': tag}
+
+            def start():
+                try:
+                    results.append(flight.run(key, work, time.monotonic() + 8))
+                except RPCError as error:
+                    # Only the leader is expected to surface its own cancellation.
+                    if tag != 'leader' or error.code != 'cancelled':
+                        errors.append(error)
+                except Exception as error:  # pragma: no cover - diagnostic only
+                    errors.append(error)
+
+            return threading.Thread(target=start, name=name or tag)
+
+        leader = run_as('leader')
+        early = run_as('early-follower')
+        late = run_as('late-follower', 'late-follower')
+        leader.start()
+        self.assertTrue(leader_entered.wait(2))
+        early.start()
+        late.start()
+        time.sleep(.25)
+        leader_release.set()
+        self.assertTrue(replaced.wait(3))
+        self.assertEqual(flight._entries, {})
+        gate.set()
+        for thread in (leader, early, late):
+            thread.join(6)
+        self.assertEqual(errors, [])
+        # The early follower led the one replacement request; the late one only
+        # reused its published result, so both report the same read.
+        self.assertEqual(calls, ['leader', 'early-follower'])
+        self.assertEqual([result[0]['tag'] for result in results],
+                         ['early-follower', 'early-follower'])
+        # Two attempts in total, both released, and nothing left in the table.
+        self.assertEqual([entry['waiters'] for entry in created], [0, 0])
+        self.assertEqual(flight._entries, {})
 
     def test_distinct_files_are_never_shared(self):
         atomic_bytes(self.paths.auth, json.dumps(self.saved).encode())
