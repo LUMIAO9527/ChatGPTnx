@@ -49,20 +49,24 @@ DETAIL_FIELDS = ('banked_resets', 'reset_details_fetched_at')
 def merge_reset_details(previous, result):
     """The reset entitlement has its own read time, independent of the windows.
 
-    A slow full refresh finishes after a newer preflight, so its windows lose
-    that race while the detail it just fetched may still be the newest one.
+    It is read by its own request, so it is always chosen by its own stamp: a
+    slow full refresh behind a newer preflight still delivers what it fetched,
+    a newer primary read never rolls a confirmed detail back, and a read that
+    did not confirm the entitlement never touches the stored pair.
+
+    Returns the detail fields this merge must keep (or None to leave the
+    incoming ones) and whether this result confirmed them most recently.
     """
     incoming = result.get('reset_details_fetched_at')
-    if not number(incoming):
-        return previous
-    known = previous.get('reset_details_fetched_at')
-    if number(known) and known >= incoming:
-        return previous
-    merged = {**previous, 'banked_resets': result.get('banked_resets'),
-              'reset_details_fetched_at': incoming}
-    # A confirmed detail read makes the deferred-detail marker obsolete.
-    merged.pop('reset_details_skipped', None)
-    return merged
+    if number(incoming):
+        known = previous.get('reset_details_fetched_at')
+        if number(known) and known > incoming:
+            return {key: previous[key] for key in DETAIL_FIELDS if key in previous} or None, False
+        return ({'banked_resets': result.get('banked_resets'),
+                 'reset_details_fetched_at': incoming}, True)
+    if result.get('reset_details_skipped') is True:
+        return {key: previous[key] for key in DETAIL_FIELDS if key in previous} or None, False
+    return None, False
 
 def merge_quota(previous, result):
     """Merge one account, retaining good data on failure and newer reads on races."""
@@ -70,17 +74,20 @@ def merge_quota(previous, result):
         failure = {key: value for key, value in result.items() if key not in
                    ('windows', 'fetched_at', 'credits', 'credit_info', 'banked_resets')}
         return {**previous, **failure, 'fetched_at': previous.get('fetched_at')}
+    details, confirmed = merge_reset_details(previous, result)
     if number(previous.get('fetched_at')) and number(result.get('fetched_at')) \
             and previous['fetched_at'] > result['fetched_at']:
-        return merge_reset_details(previous, result)
+        # The windows lose this race, but the entitlement keeps its own verdict.
+        merged = {**previous} if details is None else {**previous, **details}
+        if confirmed:
+            # A confirmed detail makes the deferred-detail marker obsolete.
+            merged.pop('reset_details_skipped', None)
+        return merged
     updated = {**previous, **result}
-    if result.get('reset_details_skipped') is True:
-        # A preflight proves the windows, never the independent entitlement.
-        for key in DETAIL_FIELDS:
-            if key in previous:
-                updated[key] = previous[key]
-            else:
-                updated.pop(key, None)
+    if details is not None:
+        updated.update(details)
+    if confirmed:
+        updated.pop('reset_details_skipped', None)
     for key in ('query_warning', 'http_status', 'request_id', 'server_error_code',
                 'phase', 'transport_error', 'timeout_ms', 'elapsed_ms',
                 'reset_details_skipped'):
