@@ -529,6 +529,63 @@ class Bridge:
     def credential_import_clear(self):
         return self._credential_import_call('clear')
 
+    # ---- one account, from its own detail page -------------------------
+    def _account_transfer(self, method, payload):
+        payload = payload if isinstance(payload, dict) else {}
+        try:
+            with self._service.backup_lock:
+                return getattr(self._service, method)(payload)
+        except Exception:
+            return {'ok': False, 'error': '操作未完成，请重试'}
+
+    def _save_account_file(self, text, filename, file_type):
+        chosen = self._host.choose_export_file(filename, file_type)
+        if not chosen.get('ok') or chosen.get('cancelled'):
+            return chosen
+        from pathlib import Path
+        from .storage import atomic_bytes
+        path = Path(chosen['path'])
+        try:
+            atomic_bytes(path, str(text).encode('utf-8'), private=True)
+        except OSError:
+            return {'ok': False, 'error': '文件未能保存，请换个位置重试'}
+        return {'ok': True, 'filename': path.name}
+
+    def account_export_credential(self, payload):
+        payload = payload if isinstance(payload, dict) else {}
+        result = self._account_transfer('account_credential_text', payload)
+        if not result.get('ok'):
+            return result
+        from .account_transfer import filename
+        return self._save_account_file(result['document'],
+                                       filename(payload.get('email'), 'json'), '登录凭据 (*.json)')
+
+    def account_copy_login(self, payload):
+        result = self._account_transfer('account_login_line', payload)
+        if not result.get('ok'):
+            return result
+        return self.copy_text(result['text'])
+
+    def account_save_login(self, payload):
+        payload = payload if isinstance(payload, dict) else {}
+        result = self._account_transfer('account_login_line', payload)
+        if not result.get('ok'):
+            return result
+        from .account_transfer import filename
+        return self._save_account_file(result['text'],
+                                       filename(payload.get('email'), 'txt'), '文本文件 (*.txt)')
+
+    def account_import_login(self, payload):
+        return self._account_transfer('account_import_login', payload)
+
+    def account_import_credential(self, payload):
+        payload = dict(payload) if isinstance(payload, dict) else {}
+        chosen = self._host.choose_credential_files()
+        if not chosen.get('ok') or chosen.get('cancelled'):
+            return chosen
+        payload['paths'] = chosen['paths']
+        return self._account_transfer('account_import_credential', payload)
+
     def backup_export(self,options,password):
         chosen=self._host.choose_backup_file(True)
         if not chosen.get('ok') or chosen.get('cancelled'):return chosen
@@ -724,6 +781,19 @@ class Desktop:
 
     def choose_credential_files(self):
         return self._choose_files('登录凭据 (*.json)', '无法打开凭据文件选择')
+
+    def choose_export_file(self, filename, file_type):
+        self.native_dialog = True
+        try:
+            import webview
+            result = self.window.create_file_dialog(webview.SAVE_DIALOG,
+                save_filename=str(filename), file_types=(str(file_type),))
+            path = result if isinstance(result, str) else result[0] if result else None
+            return {'ok': True, 'path': str(path)} if path else {'ok': True, 'cancelled': True}
+        except Exception:
+            return {'ok': False, 'error': '无法打开保存文件选择'}
+        finally:
+            self.native_dialog = False
 
     def _choose_files(self, file_type, error):
         self.native_dialog = True

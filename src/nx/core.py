@@ -394,6 +394,8 @@ class Service:
             auth_path = self.paths.auth if current_email == email else self.paths.snapshot(email)
             item['identity_key'] = account_identity_key(auth_path, email)
             item['activity_key'] = activity_identity_key(auth_path, email)
+            # Whether this account can be exported from its own detail page.
+            item['credential_ready'] = bool(identity(auth_path)[0])
             item['reset_attempt'] = self.resetter.pending(email)
             from .subscription import from_credential
             subscription = subscriptions.get(email)
@@ -544,6 +546,39 @@ class Service:
         if result['written']:
             self.notify()
         return result
+
+    # ---- single-account transfer (account detail page) -----------------
+    def _account_call(self, action, payload):
+        from .account_transfer import TransferError
+        payload = payload if isinstance(payload, dict) else {}
+        try:
+            return action(payload)
+        except TransferError as error:
+            return {'ok': False, 'error': str(error)}
+        except (ValueError, KeyError, TypeError):
+            return {'ok': False, 'error': '操作未完成，请重试'}
+        except OSError:
+            return {'ok': False, 'error': '读写未完成，请检查文件后重试'}
+
+    def account_credential_text(self, payload):
+        from .account_transfer import credential_text
+        return self._account_call(
+            lambda item: {'ok': True, 'document': credential_text(self, item.get('email'))}, payload)
+
+    def account_login_line(self, payload):
+        from .account_transfer import login_line
+        return self._account_call(
+            lambda item: {'ok': True, 'text': login_line(self, item.get('email'))}, payload)
+
+    def account_import_login(self, payload):
+        from .account_transfer import import_login
+        return self._account_call(
+            lambda item: import_login(self, item.get('email'), item.get('text')), payload)
+
+    def account_import_credential(self, payload):
+        from .account_transfer import import_credential
+        return self._account_call(
+            lambda item: import_credential(self, item.get('email'), item.get('paths')), payload)
 
     def vault_save(self, payload):
         from .account_vault import material_fields, VaultError

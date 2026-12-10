@@ -1064,3 +1064,17 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .add-fields input::placeholder { color:var(--muted); }
 .add-fields details { font-size:var(--font-caption); }
 .add-fields pre { white-space:pre-wrap; overflow-wrap:anywhere; }
+
+/* One account: its own import and export page, same rows as the shared one. */
+.sheet[data-page="account-transfer"] { --sheet-header-gap:0px; --content-top:8px; }
+.sheet[data-page="account-transfer"] .sheet-head { padding-inline:var(--panel-edge); gap:var(--space-4); }
+.account-target { display:flex; align-items:center; gap:8px; min-height:52px; margin:0 0 10px; padding:6px 12px; }
+.account-target .transfer-copy strong { font-weight:500; }
+.account-target > .current-chip { flex:none; }
+.account-notice { margin:8px 2px 0; color:var(--muted); font-size:var(--font-small); line-height:var(--line-relaxed); }
+.transfer-action:disabled { opacity:1; color:var(--muted); cursor:not-allowed; }
+.transfer-action > .transfer-state { margin-left:auto; }
+.sheet-body.account-fill-body { display:flex; flex-direction:column; overflow:hidden; gap:8px; }
+.account-fill-body > .transfer-card { margin-top:0; }
+.account-fill-body > .account-target { flex:none; }
+.account-fill-body > .credential-fill-draft { flex:1 1 auto; min-height:0; display:flex; flex-direction:column; padding:0; }

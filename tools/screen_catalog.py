@@ -515,6 +515,25 @@ add(G,'credential-fill-review','导入账密 2FA · 匹配结果',route='credent
 for item in CASES:
     if item['group']==G:item['expected']=item['route']
 
+G='23 · 单账号导入与导出'
+add(G,'account-transfer','账号详情 · 导入与导出',route='account-transfer',
+    note='账号详情右上角图标进入当前账号的导入与导出，页面顶部标明目标账号。')
+add(G,'account-transfer-empty','账号详情 · 未录入账密 2FA',route='account-transfer',email='studio@example.com',
+    note='没有密码也没有 2FA 时，复制与保存置灰并标明未录入。')
+add(G,'account-transfer-no-credential','账号详情 · 缺少登录凭据',route='account-transfer',scenario='account-no-credential',
+    note='没有可导出的登录凭据时禁止导出 JSON。')
+add(G,'account-transfer-notice','账号详情 · 已复制账密 2FA',route='account-transfer',flow='account-notice')
+add(G,'account-transfer-import-mismatch','账号详情 · 凭据与账号不一致',route='account-transfer',flow='account-import-mismatch',
+    steps=[click('account-transfer-import',wait=1400)],note='所选 JSON 的邮箱与当前账号不同，直接拒绝，不覆盖原凭据。')
+add(G,'account-fill','导入账密 2FA · 单账号',route='account-fill',flow='account-fill-input',
+    note='圆角卡片是输入区，底部左“读取剪贴板”、右“保存到账号”。')
+add(G,'account-fill-sample','导入账密 2FA · 已粘贴',route='account-fill',flow='account-fill-sample')
+add(G,'account-fill-mismatch','导入账密 2FA · 邮箱不一致',route='account-fill',flow='account-fill-error',
+    note='粘贴的邮箱与当前账号不同时明确拦截。')
+add(G,'account-fill-done','导入账密 2FA · 已保存',route='account-fill',flow='account-fill-done')
+for item in CASES:
+    if item['group']==G:item['expected']=item['route']
+
 NATIVE_SURFACES = [
  {'surface':'托盘菜单与气泡通知','source':'src/nx/desktop.py / src/nx/trayicon.py','verification':'由 Windows 原生绘制，须在本机验收；不以 HTML 模型冒充真实截图。'},
  {'surface':'ChatGPT 登录、继续按钮和系统权限窗口','source':'src/switch_account.ps1 / src/continue_in_desktop.ps1','verification':'外部应用/系统窗口，不由本项目渲染。演示仅模拟外部事件，不操作真实桌面。'},

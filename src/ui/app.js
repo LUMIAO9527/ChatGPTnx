@@ -218,7 +218,8 @@
     if (config.demo) return window.NXDemo.call(method,...args);
     const bridge=window.pywebview?.api;
     if (typeof bridge?.[method]!=='function') throw new Error('本地接口尚未就绪或版本不匹配');
-    const opensDialog=['backup_choose','backup_export','authenticator_choose','mfa_choose','credential_import_choose'].includes(method)
+    const opensDialog=['backup_choose','backup_export','authenticator_choose','mfa_choose','credential_import_choose',
+      'account_export_credential','account_save_login','account_import_credential'].includes(method)
       ||method==='remote_connection'&&args[0]==='export-wifi-certificate';
     if(opensDialog)nativeDialog=true;
     try{return await bridge[method](...args);}finally{if(opensDialog)nativeDialog=false;}
@@ -281,7 +282,7 @@
   function sheetHistory() {
     const saved={page:ui.page,email:ui.email,scope:ui.scope,
       scroll:captureScroll(sheet),focus:focusKey(document.activeElement)};
-    if(['settings','detail','data-transfer'].includes(ui.page)){
+    if(['settings','detail','data-transfer','account-transfer'].includes(ui.page)){
       saved.disclosures=[...ui.disclosures];
       saved.collectionPages={...ui.collectionPages};
     }
@@ -430,7 +431,8 @@
     ui.scope=saved.scope;show(saved.page,saved.email,false,saved);
   }
   const link=(i,label,action,attrs='',description='')=>`<button class="link-row" data-action="${action}" ${attrs}>${i?icon(i):''}<span${description?' class="settings-link-copy"':''}>${esc(label)}${description?`<small>${esc(description)}</small>`:''}</span>${icon('chevron')}</button>`;
-  const settingsGroup=(label,...groups)=>`<section class="settings-section"><h3 class="settings-heading">${esc(label)}</h3>${groups.map(content=>`<div class="settings-list${ui.page==='data-transfer'?' panel-list':''}">${content}</div>`).join('')}</section>`;
+  const dataTransferPages=['data-transfer','account-transfer'];
+  const settingsGroup=(label,...groups)=>`<section class="settings-section"><h3 class="settings-heading">${esc(label)}</h3>${groups.map(content=>`<div class="settings-list${dataTransferPages.includes(ui.page)?' panel-list':''}">${content}</div>`).join('')}</section>`;
   const detail=(label,value,hint='')=>`<div class="detail-line detail-item detail-value-row"><span>${esc(label)}</span><span class="right"><strong>${esc(value)}</strong>${hint?`<small>${esc(hint)}</small>`:''}</span></div>`;
   function resetCredits(a) {
     const bank=readableQuota(a)?a.banked_resets:null;
@@ -500,7 +502,9 @@
         title='额度总览';body=quotaOverviewContent();cls='quota-overview-body';break;
       case 'detail': {
         if(!a){closeSheet();return;}
-        title='账号详情';const m=a.membership||{},isCurrent=a.email===data.current;
+        title='账号详情';
+        // One glyph in the top-right: the account's own import and export page.
+        headActions=tool('exchange','account-transfer-open','导入与导出',attr);const m=a.membership||{},isCurrent=a.email===data.current;
         const manualDate=recordedDate(a.manual_subscription_date);
         const expiryNote=manualDate?`${manualDate} 到期`:m.date?`${dt(m.date)} 到期`:'未录入到期时间';
         const waiting=data.relay_wait?.email===a.email,picked=data.settings.relay_pick===a.email;
@@ -1331,7 +1335,7 @@
           await openUsage(params.get('email')||'all');return;
         }
         if(page==='resume'){await openResumeDetails();return;}
-        const target=['detail','edit','remove','reauth'].includes(page)?data.accounts.find(a=>a.email===params.get('email'))||current()||data.accounts.find(a=>a.error_code==='reauth_required'):page==='confirm'?relay():null;
+        const target=['detail','edit','remove','reauth','account-transfer','account-fill'].includes(page)?data.accounts.find(a=>a.email===params.get('email'))||current()||data.accounts.find(a=>a.error_code==='reauth_required'):page==='confirm'?relay():null;
         if(page==='confirm')ui.switchKind=params.get('kind')==='relay'?'relay':'manual';
         show(page,target?.email||null,true,null,params.get('expand')||'');
         if(page==='settings'&&params.get('expand')==='resume-history'){ui.disclosures.add('resume-history');await loadInline('resume-history');}

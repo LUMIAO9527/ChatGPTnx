@@ -1,7 +1,8 @@
 /* Shared data-management views and native bridge coordination. */
 'use strict';
 window.NXDataTransfer = (() => {
-  const pages=new Set(['data-transfer','data-export','data-import','credential-import','credential-done','credential-fill','uninstall']);
+  const pages=new Set(['data-transfer','data-export','data-import','credential-import','credential-done','credential-fill','uninstall','account-transfer','account-fill']);
+  const accountPages=new Set(['account-transfer','account-fill']);
   let state=null,context=null,ticket=0;
   let credentialClear=Promise.resolve();
   const authenticatorKey='authenticator-import';
@@ -13,7 +14,8 @@ window.NXDataTransfer = (() => {
     state={selected:new Set(c.data.accounts.map(a=>a.email)),usage:true,preferences:true,archivedAccounts:null,exportScope:'all',
       password:'',confirm:'',exportStage:'edit',importStage:'choose',file:'',unlock:'',error:'',
       merge:'merge',importSelected:new Set(),keep:true,uninstallStage:'confirm',blocked:false,
-      imported:false,openAccounts:false,loadedAccounts:null,attachments:{usage:true,preferences:true},exportFilename:'',exportCount:0,result:null,pending:false,credential:null,fill:null};
+      imported:false,openAccounts:false,loadedAccounts:null,attachments:{usage:true,preferences:true},exportFilename:'',exportCount:0,result:null,pending:false,credential:null,fill:null,
+      account:blankAccount()};
   }
   function init(params,c){reset(c);window.NXDataDemo?.init(params,c,state);}
   function button(c,text,action,options={}){
@@ -393,6 +395,95 @@ window.NXDataTransfer = (() => {
     return {title:'导入账密 2FA',body,foot,
       cls:`transfer-body credential-body${input?' credential-fill-body':''}`,footClass:'transfer-footer'};
   }
+  // One account, entered from its own detail page: the page always names the
+  // account it works on and only ever touches that one.
+  function blankAccount(){
+    return {stage:'input',text:'',working:'',error:'',notice:'',password:false,secret:false};
+  }
+  function accountDraft(c){
+    if(!state)reset(c);
+    return state.account??(state.account=blankAccount());
+  }
+  function targetAccount(c){
+    return (c.data.accounts||[]).find(item=>item.email===c.ui.email)||null;
+  }
+  function accountTarget(c,a){
+    return `<section class="transfer-card account-target">${c.avatar(a)}<span class="transfer-copy"><strong title="${c.esc(c.name(a))}">${c.esc(c.name(a))}</strong><small title="${c.esc(a.email)}">${c.esc(a.email)}</small></span>${a.email===c.data.current?'<span class="current-chip">当前</span>':''}</section>`;
+  }
+  function accountRow(c,action,label,{note='',disabled=false}={}){
+    return `<button class="link-row transfer-action" data-action="${action}"${disabled?' disabled aria-disabled="true"':''}><span>${c.esc(label)}</span>${disabled?`<span class="transfer-state">${c.esc(note||'暂不可用')}</span>`:c.icon('chevron')}</button>`;
+  }
+  function accountNotice(c){
+    const draft=accountDraft(c);
+    if(draft.error)return `<p class="transfer-error account-notice" role="alert">${c.esc(draft.error)}</p>`;
+    return draft.notice?`<p class="account-notice" role="status">${c.esc(draft.notice)}</p>`:'';
+  }
+  function accountTransferView(c){
+    const a=targetAccount(c);
+    if(!a)return {title:'导入与导出',cls:'transfer-body',body:'<p class="transfer-help">这个账号已不在列表中。</p>'};
+    const entry=window.NXVault.find(c.data,a.email);
+    const material=!!(entry&&(entry.has_password||entry.has_secret));
+    const credential=!!a.credential_ready;
+    const body=`${accountTarget(c,a)}<div class="transfer-overview">
+      ${c.settingsGroup('导出',
+        accountRow(c,'account-transfer-credential','导出登录凭据',{note:'未保存',disabled:!credential})+
+        accountRow(c,'account-transfer-copy','复制账密与 2FA',{note:'未录入',disabled:!material})+
+        accountRow(c,'account-transfer-save','保存账密与 2FA',{note:'未录入',disabled:!material}))}
+      ${c.settingsGroup('导入',
+        accountRow(c,'account-fill-open','导入账密 2FA')+
+        accountRow(c,'account-transfer-import','更新登录凭据'))}
+    </div>${accountNotice(c)}`;
+    return {title:'导入与导出',body,cls:'transfer-body account-transfer-body'};
+  }
+  function accountFillView(c){
+    const a=targetAccount(c);
+    if(!a)return {title:'导入账密 2FA',cls:'transfer-body',body:'<p class="transfer-help">这个账号已不在列表中。</p>'};
+    const draft=accountDraft(c),working=!!draft.working;
+    if(draft.stage==='done'){
+      const fields=[draft.password?'密码':'',draft.secret?'2FA':''].filter(Boolean).join(' 与 ');
+      return {title:'导入账密 2FA',cls:'transfer-body credential-body',
+        body:`<div class="transfer-card credential-status">${outcome(c,'已保存',fields||'密码与 2FA')}</div>`,
+        foot:button(c,'完成','account-fill-finish')};
+    }
+    const body=`${accountTarget(c,a)}<div class="transfer-card credential-fill-draft">
+        <textarea class="field" id="account-fill-text" spellcheck="false" aria-label="账号资料"
+          aria-describedby="account-fill-error" placeholder="邮箱----密码----2FA">${c.esc(draft.text)}</textarea>
+        <p id="account-fill-error" class="transfer-error" role="alert"${draft.error?'':' hidden'}>${c.esc(draft.error||'')}</p>
+      </div>`;
+    const foot=button(c,'读取剪贴板','account-fill-clipboard',{secondary:true,disabled:working})+
+      button(c,working?'正在保存…':'保存到账号','account-fill-save',{disabled:working||!draft.text.trim()});
+    return {title:'导入账密 2FA',body,foot,cls:'transfer-body account-fill-body',footClass:'transfer-footer'};
+  }
+  async function accountRun(c,method,payload,done){
+    const draft=accountDraft(c);
+    if(draft.working)return;
+    draft.working=method;draft.error='';draft.notice='';c.render();
+    try{
+      const result=await c.api(method,payload);
+      if(accountDraft(c)!==draft)return;
+      if(result?.cancelled)return;
+      if(!result?.ok)throw new Error(result?.error||'操作未完成，请重试');
+      await done(result);
+    }catch(error){if(accountDraft(c)===draft)draft.error=error.message||'操作未完成，请重试';}
+    finally{
+      if(accountDraft(c)===draft){
+        draft.working='';
+        if(accountPages.has(c.ui.page))c.render();
+      }
+    }
+  }
+  async function readAccountClipboard(c){
+    const draft=accountDraft(c);
+    if(draft.working)return;
+    draft.error='';draft.notice='';draft.working='clipboard';c.render();
+    try{
+      const text=await c.api('read_account_clipboard');
+      if(accountDraft(c)!==draft)return;
+      if(!text)throw new Error('剪贴板里没有文字');
+      draft.text=String(text).slice(0,8192);
+    }catch(error){if(accountDraft(c)===draft)draft.error=error.message||'剪贴板暂时无法读取';}
+    finally{if(accountDraft(c)===draft){draft.working='';c.render();}}
+  }
   function uninstallView(c){
     let body='',foot='';
     if(state.uninstallStage==='working'){
@@ -416,13 +507,15 @@ window.NXDataTransfer = (() => {
     if(page==='credential-import')return credentialView(c);
     if(page==='credential-done')return credentialDoneView(c);
     if(page==='credential-fill')return credentialFillView(c);
+    if(page==='account-transfer')return accountTransferView(c);
+    if(page==='account-fill')return accountFillView(c);
     if(page==='uninstall')return uninstallView(c);
     return {title:'导入与导出',cls:'transfer-body',body:`<div class="transfer-overview">
       ${c.settingsGroup('备份',c.link('','导出备份','transfer-export')+c.link('','导入备份','transfer-import'))}
       ${c.settingsGroup('账号资料',window.NXVault.imports(c)+authenticatorView(c))}
     </div>`};
   }
-  function busy(page){return pages.has(page)&&!!(state?.pending||page==='credential-import'&&state?.credential?.working||page==='credential-fill'&&state?.fill?.working||page==='data-export'&&state?.exportStage==='working'||page==='data-import'&&state?.importStage==='working'||page==='uninstall'&&state?.uninstallStage==='working');}
+  function busy(page){return pages.has(page)&&!!(state?.pending||page==='credential-import'&&state?.credential?.working||page==='credential-fill'&&state?.fill?.working||page==='data-export'&&state?.exportStage==='working'||page==='data-import'&&state?.importStage==='working'||page==='uninstall'&&state?.uninstallStage==='working'||accountPages.has(page)&&state?.account?.working);}
   function clearPasswords(){
     if(!state)return;
     state.password=state.confirm=state.unlock='';
@@ -437,18 +530,25 @@ window.NXDataTransfer = (() => {
     const field=document.getElementById('fill-text');
     if(field)field.value='';
   }
+  function clearAccountDraft(){
+    if(!state?.account)return;
+    state.account=blankAccount();
+    const field=document.getElementById('account-fill-text');
+    if(field)field.value='';
+  }
   function leave(page,next,c){
     if(!pages.has(page)||page===next||!state)return;
     clearPasswords();
     if(page==='data-transfer')resetAuthenticator(c);
     if(page==='credential-import')credentialClear=c.api('credential_import_clear').catch(()=>{});
     if(page==='credential-fill')clearFill();
+    if(accountPages.has(page))clearAccountDraft();
     if(page==='data-import'){
       ticket++;state.loadedAccounts=null;state.file='';state.importSelected.clear();state.importStage='choose';
       c.api('backup_clear').catch(()=>{});
     }
   }
-  function hidden(page,c){if(busy(page)){clearPasswords();clearFill();}else leave(page,null,c);}
+  function hidden(page,c){if(busy(page)){clearPasswords();clearFill();clearAccountDraft();}else leave(page,null,c);}
   async function perform(c,key,page,method,args=[],done=null){
     const previous=state[key],current=++ticket;
     state[key]='working';state.error='';c.render();
@@ -501,9 +601,12 @@ window.NXDataTransfer = (() => {
   }
   function handle(b,c){
     const action=b.dataset.action;
-    if(!/^(transfer-|export-|import-|uninstall-|authenticator-|credential-)/.test(action))return false;
+    if(!/^(transfer-|export-|import-|uninstall-|authenticator-|credential-|account-transfer-|account-fill-)/.test(action))return false;
     if(busy(c.ui.page))return true;
     context=c;if(!state)reset(c);
+    if((action.startsWith('account-transfer-')||action.startsWith('account-fill-'))&&action!=='account-transfer-open'){
+      if(!accountPages.has(c.ui.page)||!targetAccount(c))return true;
+    }
     if(action.startsWith('authenticator-')&&
       (c.ui.page!=='data-transfer'||!c.ui.disclosures.has(authenticatorKey)||authenticator.working))return true;
     const key=b.dataset.email;
@@ -531,6 +634,41 @@ window.NXDataTransfer = (() => {
         if(state.fill&&!state.fill.working&&(state.fill.totals?.filling||0)>0)applyFill(c);
         break;
       case 'transfer-open':reset(c);c.show('data-transfer');break;
+      case 'account-transfer-open':{
+        state.account=blankAccount();
+        c.show('account-transfer',c.ui.email);break;
+      }
+      case 'account-transfer-credential':
+        accountRun(c,'account_export_credential',{email:c.ui.email},
+          async result=>{accountDraft(c).notice=`已保存 ${result.filename||'登录凭据'}`;});
+        break;
+      case 'account-transfer-copy':
+        accountRun(c,'account_copy_login',{email:c.ui.email},
+          async()=>{accountDraft(c).notice='已复制账密与 2FA';});
+        break;
+      case 'account-transfer-save':
+        accountRun(c,'account_save_login',{email:c.ui.email},
+          async result=>{accountDraft(c).notice=`已保存 ${result.filename||'文本文件'}`;});
+        break;
+      case 'account-transfer-import':
+        accountRun(c,'account_import_credential',{email:c.ui.email},
+          async()=>{accountDraft(c).notice='登录凭据已更新';await c.refresh();});
+        break;
+      case 'account-fill-open':{
+        state.account=blankAccount();
+        c.show('account-fill',c.ui.email);break;
+      }
+      case 'account-fill-clipboard':readAccountClipboard(c);break;
+      case 'account-fill-save':{
+        const draft=accountDraft(c);
+        if(!draft.working&&draft.text.trim())accountRun(c,'account_import_login',{email:c.ui.email,text:draft.text},async result=>{
+          const flow=accountDraft(c);
+          flow.stage='done';flow.password=!!result.password;flow.secret=!!result.secret;flow.text='';
+          await c.refresh();
+        });
+        break;
+      }
+      case 'account-fill-finish':c.show('account-transfer',c.ui.email,false);break;
       case 'transfer-export':
         state.exportStage='edit';state.error='';c.show('data-export');loadExportArchives(c);break;
       case 'transfer-import':reset(c);state.importStage='choose';c.show('data-import');break;
@@ -583,6 +721,14 @@ window.NXDataTransfer = (() => {
   }
   document.addEventListener('input',event=>{
     if(!state||!context)return;
+    if(event.target.id==='account-fill-text'&&state.account){
+      state.account.text=event.target.value;state.account.error='';
+      const save=document.querySelector('[data-action="account-fill-save"]');
+      if(save)save.disabled=!state.account.text.trim();
+      const errorNode=document.getElementById('account-fill-error');
+      if(errorNode){errorNode.hidden=true;errorNode.textContent='';}
+      return;
+    }
     if(event.target.id==='fill-text'&&state.fill){
       state.fill.text=event.target.value;state.fill.error='';
       const preview=document.querySelector('[data-action="credential-fill-preview"]');

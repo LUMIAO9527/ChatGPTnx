@@ -32,7 +32,7 @@ window.NXDemo = (() => {
     const n=sec(), day=86400;
     const defs=[['work-01@example.com','工作 01','plus',58,92],['work-02@example.com','工作 02','plus',17,29],
       ['studio@example.com','长任务','prolite',null,36],['backup@example.com','备用','plus',44,77],['remote@example.com','远程','plus',23,48]];
-    const accounts=defs.map(([email,alias,plan,h,w],i)=>({email,alias,plan,identity_key:'email:'+email,ok:i!==4,
+    const accounts=defs.map(([email,alias,plan,h,w],i)=>({email,alias,plan,identity_key:'email:'+email,ok:i!==4,credential_ready:true,
       err:i===4?'Codex 查询服务暂时出错，请稍后重试':null,error_code:i===4?-32603:null,bucket:'codex',fetched_at:n-60,
       windows:[...(h===null?[]:[{label:'5h',duration_mins:300,used:h,resets_at:n+3600+i*1200}]),{label:'周',duration_mins:10080,used:w,resets_at:n+(2+i)*day+13200}],
       credits:i===2?'12.50':null,snapshot_at:n-day*(i+1),
@@ -599,6 +599,7 @@ window.NXDemo = (() => {
       state.resume={id:'subagent-history',phase:'failed',done:2,failed:1,total:6};
     }
     if(which==='archives-many')archives=Array.from({length:12},(_,i)=>{const email=`archived-${i+1}@example.com`;return {key:`archived-demo-${i+1}`,email,archived_at:sec()-i*86400,account:{...clone(state.accounts[1]),email,alias:`归档账号 ${i+1}`,identity_key:`archived-${i+1}`}};});
+    if(which==='account-no-credential')state.accounts[0].credential_ready=false;
     if(which==='many')for(let i=5;i<14;i++)state.accounts.push({...clone(state.accounts[1]),email:`extra-${i}@example.com`,alias:`账号 ${i+1}`,identity_key:`extra-${i}`});
   }
   function simulate(event) {
@@ -637,5 +638,6 @@ window.NXDemo = (() => {
     let row=state.vault.find(v=>String(v.email||'').toLowerCase()===String(account.email||'').toLowerCase());
     if(!row){row={email:account.email,has_password:false,has_secret:false,last_result:''};state.vault.push(row);}
     if(entry)Object.assign(row,entry);
-  },appearance:value=>{if(['light','dark'].includes(value))state.settings.appearance=value;},state:()=>clone(state)};
+  },setCredential:(email,ready=true)=>{const a=state.accounts.find(item=>item.email===email);if(a)a.credential_ready=!!ready;},
+  appearance:value=>{if(['light','dark'].includes(value))state.settings.appearance=value;},state:()=>clone(state)};
 })();

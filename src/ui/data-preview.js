@@ -14,6 +14,16 @@ window.NXDataDemo=(()=>{
     'backup@example.com----BackupPass2026----JBSWY3DPEHPK3PXP',
     'studio@example.com----StudioPass2026----JBSWY3DPEHPK3PXP',
     'travel@example.com----TravelPass2026'].join('\n');
+  const sampleLine=email=>`${email}----DemoPass2026----JBSWY3DPEHPK3PXP`;
+  function accountFile(payload,suffix){
+    const email=String(payload?.email||'account');
+    return `ChatGPTnx-${email.replace(/[^A-Za-z0-9._-]+/g,'-')}-${new Date().toLocaleDateString('sv-SE')}.${suffix}`;
+  }
+  function accountState(email){
+    const account=(context?.data.accounts||[]).find(item=>item.email===email);
+    const entry=(context?.data.vault||[]).find(item=>String(item.email||'').toLowerCase()===String(email||'').toLowerCase());
+    return {account,entry};
+  }
   const filename=()=>`ChatGPTnx-${new Date().toLocaleDateString('sv-SE')}.nxbackup`;
   function fixture(c){
     if(state.loadedAccounts)return state.loadedAccounts;
@@ -60,9 +70,17 @@ window.NXDataDemo=(()=>{
     }
     if(flow.startsWith('fill-')||flow==='fill')
       state.fill={stage:'input',text:fillSample,rows:[],errors:[],totals:null,replace:false,working:'',error:'',result:null};
+    if(flow.startsWith('account-fill-')){
+      state.account={stage:'input',text:'',working:'',error:'',notice:'',password:false,secret:false};
+      if(flow==='account-fill-sample')state.account.text=sampleLine('work-02@example.com');
+      if(flow==='account-fill-error'){state.account.text='other@example.com----DemoPass2026';state.account.error='邮箱与当前账号不一致';}
+      if(flow==='account-fill-done')state.account={stage:'done',text:'',working:'',error:'',notice:'',password:true,secret:true};
+    }
+    if(flow==='account-notice')state.account={stage:'input',text:'',working:'',error:'',notice:'已复制账密与 2FA',password:false,secret:false};
   }
   const handles=method=>['backup_info','backup_choose','backup_unlock','backup_clear','backup_export','backup_import','uninstall_app',
-    'credential_import_choose','credential_import_save','credential_import_clear'].includes(method);
+    'credential_import_choose','credential_import_save','credential_import_clear','read_account_clipboard',
+    'account_export_credential','account_copy_login','account_save_login','account_import_login','account_import_credential'].includes(method);
   async function call(method,...args){
     const c=context;
     if(method==='backup_clear')return {ok:true};
@@ -82,6 +100,34 @@ window.NXDataDemo=(()=>{
       return {ok:true,added:credentials.length,emails:imported,issues:[]};
     }
     await new Promise(resolve=>setTimeout(resolve,1000));
+    if(method==='read_account_clipboard')return sampleLine((c.ui.email||(c.data.accounts[0]||{}).email)||'work-02@example.com');
+    if(method==='account_export_credential'){
+      const {account}=accountState(args[0]?.email);
+      if(!account)return {ok:false,error:'这个账号已不在列表中'};
+      if(!account.credential_ready)return {ok:false,error:'这个账号缺少可导出的登录凭据'};
+      return {ok:true,filename:accountFile(args[0],'json')};
+    }
+    if(method==='account_copy_login')return {ok:true};
+    if(method==='account_save_login')return {ok:true,filename:accountFile(args[0],'txt')};
+    if(method==='account_import_credential'){
+      const payload=args[0]||{};
+      if(flow==='account-import-mismatch')return {ok:false,error:'所选凭据与当前账号不一致'};
+      window.NXDemo.setCredential(payload.email,true);
+      return {ok:true,email:payload.email};
+    }
+    if(method==='account_import_login'){
+      const payload=args[0]||{},line=String(payload.text||'').split(/\r?\n/).find(item=>item.trim())||'';
+      const values=line.split(/-{4,}|\||\t+/).map(item=>item.trim());
+      const named=!!values[0]&&values[0].includes('@');
+      if(named&&values[0].toLowerCase()!==String(payload.email).toLowerCase())return {ok:false,error:'邮箱与当前账号不一致'};
+      const password=named?values[1]||'':values[0]||'',secret=named?values[2]||'':values[1]||'';
+      if(!password&&!secret)return {ok:false,error:'请填写密码或 2FA'};
+      const entry={};
+      if(password)entry.has_password=true;
+      if(secret){entry.has_secret=true;entry.code='482913';entry.remain=23;entry.demo_code_offset=0;}
+      window.NXDemo.importAccount({email:payload.email},entry);
+      return {ok:true,password:!!password,secret:!!secret};
+    }
     if(method==='backup_export')return {ok:true,filename:filename(),count:args[0].accounts.length+args[0].archived.length};
     if(method==='uninstall_app')return {ok:true};
     if(method==='backup_import'){
