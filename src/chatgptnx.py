@@ -126,7 +126,8 @@ def main():
                 raise RuntimeError('authenticator image reader check failed')
             result['authenticator_reader_ready'] = True
             required = ('panel.html', 'nx.ico', 'nx-light.ico', 'nx-dark.ico', 'switch_account.ps1',
-                        'continue_in_desktop.ps1', 'ChatGPTnx.Update.exe', 'uninstall.ps1')
+                        'continue_in_desktop.ps1', 'ChatGPTnx.Update.exe', 'uninstall.ps1',
+                        'remote-mobile.css', 'remote-mobile.js')
             if not all((resources / name).is_file() for name in required):
                 raise RuntimeError('runtime resources missing')
             from nx.remote import qr_image, system_dll_search

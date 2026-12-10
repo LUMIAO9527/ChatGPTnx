@@ -86,11 +86,15 @@ window.NXComponents = (() => {
     {key:'notify_low', label:'低额度提醒'},
     {key:'notify_reset_expiry', label:'重置次数到期提醒'},
   ];
-  function segmented({label, action, options, value, key, className=''}) {
-    const buttons=options.map(([id,text])=>actionButton({content:esc(text),action,className:String(value)===String(id)?'active':'',
-      attrs:`data-value="${esc(id)}" ${key?`data-key="${esc(key)}"`:''} aria-pressed="${String(value)===String(id)}"`})).join('');
-    const index=Math.max(0,options.findIndex(([id])=>String(id)===String(value)));
-    return `<div class="segmented ${className}" data-segment="${esc(key?'pref:'+key:action)}" role="group" aria-label="${esc(label)}" style="--segment-index:${index};--segment-count:${options.length}">${buttons}</div>`;
+  function segmented({label, action, options, value, key, className='', attrs='', disabled=''}) {
+    const buttons=options.map(option=>{
+      const [id,text,dot]=option;
+      const dotMarkup=dot?`<i class="segment-dot" data-state="${esc(dot)}" aria-hidden="true"></i>`:'';
+      return actionButton({content:dotMarkup+esc(text),action,className:String(value)===String(id)?'active':'',
+        attrs:`data-value="${esc(id)}" ${key?`data-key="${esc(key)}"`:''} aria-pressed="${String(value)===String(id)}" ${disabled}`});
+    }).join('');
+    const index=Math.max(0,options.findIndex(option=>String(option[0])===String(value)));
+    return `<div class="segmented ${className}" data-segment="${esc(key?'pref:'+key:action)}" role="group" aria-label="${esc(label)}" ${attrs} style="--segment-index:${index};--segment-count:${options.length}">${buttons}</div>`;
   }
   function settingRow(item, settings) {
     const {key, label, options, scope} = item;

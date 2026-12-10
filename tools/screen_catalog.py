@@ -30,8 +30,21 @@ G='02 · 首页'
 for key,label,sc in [('home','首页 · 常规',None),('home-single','首页 · 一个账号','single-account'),('home-three','首页 · 三个账号','three-accounts'),('home-four','首页 · 四个账号','four-accounts'),('home-many','首页 · 14 个账号','many'),('home-long-names','首页 · 长名称','long-names'),('home-error','首页 · 操作失败','error-home'),('home-stale','首页 · 缓存过期','stale'),('home-expired','首页 · 到点待核验','expired'),('home-no-relay','首页 · 无可用接力账号','no-relay'),('home-desktop-off','首页 · 桌面未运行','chatgpt-off'),('home-exhausted','首页 · 已耗尽且自动接力关闭','week-exhausted-auto-off'),('home-refreshing','首页 · 正在刷新','refreshing'),('home-resuming','首页 · 接续进行中','resume-progress'),('home-waiting','首页 · 等待账号恢复','resume-waiting'),('home-failed','首页 · 接续失败','resume-failed')]:add(G,key,label,scenario=sc)
 
 add('02 · 首页','remote-connection','远程连接 · 已配对设备',route='remote')
+add('02 · 首页','remote-routes','远程连接 · 展开选路',route='remote',
+    steps=[click('remote-picker')],note='线路用滑块选择，每项带 6px 实时状态圆点。')
 add('02 · 首页','remote-pairing','远程连接 · 扫码配对',route='remote',
     steps=[click('remote-picker'),selector('[data-action="remote-mode"][data-value="tailscale"]')])
+add('02 · 首页','remote-pairing-wifi','远程连接 · 局域网配对与证书',route='remote',
+    steps=[click('remote-picker'),selector('[data-action="remote-mode"][data-value="wifi"]')],
+    note='证书导出收拢为二维码下方的一条紧凑引导。')
+add('02 · 首页','remote-pairing-expired','远程连接 · 配对码过期',route='remote',
+    steps=[click('remote-picker'),selector('[data-action="remote-mode"][data-value="tailscale"]'),
+           {'simulate':'expire-pair'},{'waitFor':'.remote-qr-card[data-expired="true"]','wait':260}],
+    note='归零后覆盖毛玻璃遮罩，点击即可刷新。')
+add('02 · 首页','remote-device-rename','远程连接 · 重命名确认',route='remote',
+    steps=[selector('[data-action="remote-rename"]')])
+add('02 · 首页','remote-device-remove','远程连接 · 移除确认',route='remote',
+    steps=[selector('[data-action="remote-revoke"]')])
 add('02 · 首页','remote-paused','远程连接 · 已暂停',route='remote',
     steps=[selector('.sheet-head [data-action="remote-toggle"]')])
 

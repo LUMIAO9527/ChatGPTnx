@@ -3,7 +3,11 @@
 window.NXDemo = (() => {
   const clone=v=>JSON.parse(JSON.stringify(v));
   const recordedPasswords=new Map();
-  let remote = {enabled:true,reason:'ready',desktop:'connected',pairingReady:true,deviceManagementReady:true,devices:[{id:'pad',name:'平板'},{id:'phone',name:'手机'}],pair:null};
+  let remote = {enabled:true,reason:'ready',desktop:'connected',pairingReady:true,deviceManagementReady:true,
+    routes:{tailscale:'ready',wifi:'ready'},
+    devices:[{id:'pad',name:'平板',lastActive:'2 小时前',mode:'tailscale'},
+             {id:'phone',name:'手机',lastActive:'昨天',mode:'wifi'}],pair:null};
+  let holdExpiredPair = false;
   let state, usages, archives=[], resumeDetails=[], serial=0, failNext=false, previous=null, generation=0;
   const sec=()=>Math.floor(Date.now()/1000);
   function demoCode(moment,offset=0) {
@@ -29,6 +33,7 @@ window.NXDemo = (() => {
     window.NXDemoQR.reset();
     recordedPasswords.clear();
     generation++;
+    holdExpiredPair = false;
     const n=sec(), day=86400;
     const defs=[['work-01@example.com','工作 01','plus',58,92],['work-02@example.com','工作 02','plus',17,29],
       ['studio@example.com','长任务','prolite',null,36],['backup@example.com','备用','plus',44,77],['remote@example.com','远程','plus',23,48]];
@@ -95,9 +100,10 @@ window.NXDemo = (() => {
       case 'remote_connection':{
         if (email==='toggle') {remote.enabled=!remote.enabled;remote.pairingReady=remote.deviceManagementReady=remote.enabled;remote.reason=remote.enabled?'ready':'paused';remote.desktop=remote.enabled?'connected':'paused';remote.pair=null;}
         if (email==='enable-tailscale') remote.routes={...remote.routes,tailscale:'ready'};
+        if (email==='recheck') remote.routes={tailscale:'ready',wifi:'ready'};
         if (email==='pair') remote.pair={url:'https://remote.example.invalid/',qr:window.NX_DEMO_IMAGES['batch:phone'],expiresAt:sec()+120,mode:force?.mode||'tailscale'};
         remote.routes??={tailscale:'ready',wifi:'ready'};
-        if (email==='close' || remote.pair?.expiresAt<=sec()) remote.pair=null;
+        if (email==='close' || (!holdExpiredPair && remote.pair?.expiresAt<=sec())) remote.pair=null;
         if (email==='rename') remote.devices=remote.devices.map(device=>device.id===force.deviceId?{...device,name:force.name}:device);
         if (email==='revoke') remote.devices=remote.devices.filter(device=>device.id!==force.deviceId);
         return clone(remote);
@@ -634,6 +640,12 @@ window.NXDemo = (() => {
       resumeDetails=[{id:'dynamic-resume',target:state.accounts[1]?.email,phase:'resuming',updated_at:sec(),items:[{thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa21',title:'继续检查当前任务',state:'waiting',reason:''}]}];
       state.resume={id:'dynamic-resume',phase:'resuming',done:0,failed:0,total:1};
     }else if(event==='clear-status'){state.resume=null;state.last_error=null;}
+    else if(event==='expire-pair'){
+      // Hold the stale ticket so the phone shows its own expired state, the way
+      // a real host answers until the countdown actually reaches zero.
+      if(remote.pair){remote.pair={...remote.pair,expiresAt:sec()-1};holdExpiredPair=true;}
+    }
+    else if(event==='drop-pair'){holdExpiredPair=false;remote.pair=null;}
     else if(event==='recover-service')state.demo_connection_error=false;
     else if(event==='disconnect-service')state.demo_connection_error=true;
     else if(event==='restore-quota'){

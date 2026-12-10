@@ -1,0 +1,246 @@
+"""Regressions for the Remote connection and phone pairing page.
+
+Both appearances run against the offline demo panel: route dots, the sliding
+chooser, the QR card's quiet zone and countdown states, copy feedback, pairing
+success feedback, and inline device renaming and removal.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+from browser_session import browser_session, demo_html
+
+SELECT_PICKER = "document.querySelector('[data-action=\"remote-picker\"]').click()"
+SELECT_TAILSCALE = "document.querySelector('[data-action=\"remote-mode\"][data-value=\"tailscale\"]').click()"
+SELECT_WIFI = "document.querySelector('[data-action=\"remote-mode\"][data-value=\"wifi\"]').click()"
+
+CASES = [
+    ('remote/routes-are-one-sliding-chooser', 'open=remote', SELECT_PICKER, r'''async () => {
+      const group = document.querySelector('.remote-routes');
+      const buttons = [...group.querySelectorAll('[data-action="remote-mode"]')];
+      const style = getComputedStyle(group);
+      const dots = buttons.map(button => button.querySelector('.segment-dot'));
+      const boxes = buttons.map(button => button.getBoundingClientRect());
+      return style.display === 'flex' && buttons.length === 2
+        && Math.abs(boxes[0].width - boxes[1].width) < 1
+        && dots.length === 2 && dots.every(dot => dot.dataset.state === 'ready'
+             && Math.abs(dot.getBoundingClientRect().width - 6) < .2)
+        && buttons[0].getAttribute('aria-pressed') === 'true'
+        && getComputedStyle(group, '::before').transitionDuration.includes('0.23s');
+    }'''),
+    ('remote/route-dot-reflects-each-lane', 'open=remote&scenario=no-relay', SELECT_PICKER, r'''async () => {
+      const dots = [...document.querySelectorAll('.segment-dot')].map(dot => dot.dataset.state);
+      return dots.length === 2 && dots.every(state => ['ready', 'checking', 'off'].includes(state));
+    }'''),
+    ('remote/abnormal-route-can-be-rechecked', 'open=remote', r'''async () => {
+      const real = NXDemo.call;
+      NXDemo.call = (method, action, ...rest) => method === 'remote_connection'
+        ? real(method, action, ...rest).then(state =>
+            ({...state, routes: {tailscale: 'tailscale_disabled', wifi: 'wifi_error'}}))
+        : real(method, action, ...rest);
+      await new Promise(r => setTimeout(r, 1300));
+      document.querySelector('[data-action="remote-picker"]').click();
+      await new Promise(r => setTimeout(r, 80));
+      document.querySelector('[data-action="remote-mode"][data-value="tailscale"]').click();
+      await new Promise(r => setTimeout(r, 120));
+      const dots = [...document.querySelectorAll('.segment-dot')].map(dot => dot.dataset.state);
+      const retry = document.querySelector('[data-action="remote-check"]');
+      const visible = retry && retry.offsetParent !== null;
+      const enable = !!document.querySelector('[data-action="remote-enable-tailscale"]');
+      retry.click();
+      await new Promise(r => setTimeout(r, 120));
+      NXDemo.call = real;
+      return dots.every(state => state === 'off') && visible && enable;
+    }'''),
+    ('remote/wifi-certificate-is-one-quiet-line', 'open=remote', r'''async () => {
+      document.querySelector('[data-action="remote-picker"]').click();
+      await new Promise(r => setTimeout(r, 60));
+      document.querySelector('[data-action="remote-mode"][data-value="wifi"]').click();
+      await new Promise(r => setTimeout(r, 80));
+      const trust = document.querySelector('.remote-wifi-trust');
+      const box = trust.getBoundingClientRect();
+      const exportButton = trust.querySelector('[data-action="remote-export-wifi-certificate"]');
+      return trust.querySelectorAll('.control').length === 1 && !!exportButton
+        && box.height <= 40 && box.top < document.querySelector('.remote-qr-card').getBoundingClientRect().top;
+    }'''),
+    ('remote/qr-card-has-badge-quiet-zone-and-frame', 'open=remote',
+     SELECT_PICKER + ';' + SELECT_TAILSCALE, r'''async () => {
+      const card = document.querySelector('.remote-qr-card');
+      const slot = card.querySelector('.remote-qr-slot');
+      const style = getComputedStyle(card);
+      const padding = getComputedStyle(card).paddingTop;
+      return !!card.querySelector('.remote-qr-badge') && card.querySelector('.remote-qr-badge').textContent.includes('Tailscale')
+        && style.borderTopLeftRadius === '14px' && style.borderTopColor === 'rgb(82, 86, 99)'
+        && Math.abs(parseFloat(padding) - 10) < .1
+        && !!card.querySelector('.remote-qr-image')
+        && slot.getBoundingClientRect().width >= 140
+        && getComputedStyle(card.querySelector('.remote-qr-image')).animationDuration === '0.2s';
+    }'''),
+    ('remote/countdown-turns-amber-under-30s', 'open=remote',
+     SELECT_PICKER + ';' + SELECT_TAILSCALE, r'''async () => {
+      const real = NXDemo.call;
+      NXDemo.call = (method, action, payload) => {
+        if (method !== 'remote_connection') return real(method, action, payload);
+        return real(method, action, payload).then(state => state.pair
+          ? {...state, pair: {...state.pair, expiresAt: Math.floor(Date.now() / 1000) + 20}} : state);
+      };
+      document.querySelector('[data-action="remote-pair"]').click();
+      await new Promise(r => setTimeout(r, 1500));
+      const duration = document.querySelector('.remote-duration');
+      const card = document.querySelector('.remote-qr-card');
+      NXDemo.call = real;
+      return duration.dataset.warn === 'true' && card.dataset.warn === 'true'
+        && document.querySelector('[data-remote-seconds]').textContent.match(/^00:(1[0-9]|20)$/) !== null
+        && getComputedStyle(duration).fontVariantNumeric === 'tabular-nums';
+    }'''),
+    ('remote/expired-code-shows-frosted-overlay-then-survives-clear', 'open=remote',
+     SELECT_PICKER + ';' + SELECT_TAILSCALE, r'''async () => {
+      await new Promise(r => setTimeout(r, 60));
+      NXDemo.simulate('expire-pair');
+      await NXPreview.refresh();
+      for (let i = 0; i < 40 && document.querySelector('.remote-qr-card')?.dataset.expired !== 'true'; i++)
+        await new Promise(r => setTimeout(r, 100));
+      const card = document.querySelector('.remote-qr-card');
+      const overlay = card.querySelector('.remote-qr-expired');
+      const shown = getComputedStyle(overlay).display === 'grid';
+      const frosted = getComputedStyle(overlay).backdropFilter.includes('blur');
+      const text = overlay.textContent;
+      const copy = document.querySelector('[data-action="remote-copy"]');
+      NXDemo.simulate('drop-pair');
+      await NXPreview.refresh();
+      await new Promise(r => setTimeout(r, 1200));
+      const kept = document.querySelector('.remote-qr-card')?.dataset.expired === 'true';
+      const refreshable = !document.querySelector('[data-action="remote-pair"]').disabled;
+      return shown && frosted && text.includes('配对码已过期') && text.includes('点击刷新')
+        && copy.disabled && kept && refreshable && document.querySelector('[data-remote-seconds]').textContent === '00:00';
+    }'''),
+    ('remote/copy-reports-copied-with-a-check', 'open=remote',
+     'Object.defineProperty(navigator, "clipboard", {value: {writeText: async () => {}}, configurable: true});'
+     + SELECT_PICKER + ';' + SELECT_TAILSCALE, r'''async () => {
+      await new Promise(r => setTimeout(r, 60));
+      const button = document.querySelector('[data-action="remote-copy"]');
+      button.click();
+      await new Promise(r => setTimeout(r, 120));
+      const feedback = button.querySelector('.control-feedback');
+      const showed = button.classList.contains('has-feedback') && !!feedback
+        && feedback.textContent.includes('已复制') && !!feedback.querySelector('.icon');
+      await new Promise(r => setTimeout(r, 1500));
+      const cleared = !document.querySelector('[data-action="remote-copy"]').classList.contains('has-feedback');
+      return showed && cleared;
+    }'''),
+    ('remote/pairing-collapses-and-names-the-new-device', 'open=remote',
+     SELECT_PICKER + ';' + SELECT_TAILSCALE, r'''async () => {
+      await new Promise(r => setTimeout(r, 60));
+      const real = NXDemo.call;
+      NXDemo.call = (method, action, payload) => real(method, action, payload).then(state => {
+        if (method !== 'remote_connection') return state;
+        return {...state, pair: null,
+                devices: [...state.devices, {id: 'watch', name: '手表', lastActive: '刚刚', mode: 'tailscale'}]};
+      });
+      await new Promise(r => setTimeout(r, 1200));
+      const collapsed = document.querySelector('#remote-picker').dataset.expanded === 'false';
+      const dock = document.querySelector('.status-dock:not([hidden]) .status-text');
+      const notice = dock ? dock.textContent : '';
+      const row = document.querySelector('.remote-device[data-key="watch"]');
+      const highlighted = row && row.dataset.new === 'true';
+      await new Promise(r => setTimeout(r, 2100));
+      const cleared = document.querySelector('.remote-device[data-key="watch"]')?.dataset.new !== 'true';
+      NXDemo.call = real;
+      return collapsed && notice === '已配对：手表' && highlighted && cleared
+        && row.querySelector('.remote-identity small').textContent.includes('最近活跃 刚刚');
+    }'''),
+    ('remote/rename-and-remove-swap-inline', 'open=remote', r'''async () => {
+      const actions = () => document.querySelector('.remote-device-actions');
+      document.querySelector('[data-action="remote-rename"]').click();
+      await new Promise(r => setTimeout(r, 60));
+      const field = document.querySelector('#remote-name');
+      const renameMode = actions().dataset.motionIdentity.endsWith(':rename')
+        && !!document.querySelector('[data-action="remote-save"]')
+        && document.activeElement === field;
+      field.value = '工作室平板';
+      document.querySelector('[data-action="remote-save"]').click();
+      await new Promise(r => setTimeout(r, 120));
+      const renamed = document.querySelector('.remote-identity strong').textContent === '工作室平板';
+      document.querySelector('[data-action="remote-revoke"]').click();
+      await new Promise(r => setTimeout(r, 60));
+      const removeMode = actions().dataset.motionIdentity.endsWith(':remove')
+        && !!document.querySelector('[data-action="remote-confirm"]')
+        && document.activeElement === document.querySelector('[data-action="remote-confirm"]');
+      document.querySelector('[data-action="remote-cancel"]').click();
+      await new Promise(r => setTimeout(r, 60));
+      const back = actions().dataset.motionIdentity.endsWith(':idle')
+        && document.querySelectorAll('.remote-device').length === 2;
+      return renameMode && renamed && removeMode && back;
+    }'''),
+    ('remote/device-without-metadata-keeps-one-line', 'open=remote', r'''async () => {
+      const real = NXDemo.call;
+      NXDemo.call = (method, action, payload) => real(method, action, payload).then(state =>
+        method === 'remote_connection' ? {...state, devices: [{id: 'plain', name: '旧手机'}]} : state);
+      await new Promise(r => setTimeout(r, 1200));
+      const row = document.querySelector('.remote-device[data-key="plain"]');
+      const small = row.querySelectorAll('.remote-identity small');
+      const height = row.getBoundingClientRect().height;
+      NXDemo.call = real;
+      return small.length === 0 && height <= 46;
+    }'''),
+    ('remote/motion-is-quiet-when-reduced', 'open=remote', SELECT_PICKER, r'''async () => {
+      const expand = document.querySelector('#remote-picker');
+      const dot = document.querySelector('.segment-dot');
+      const actions = document.querySelector('.remote-device-actions');
+      return getComputedStyle(expand).transitionDuration.split(',').every(value => parseFloat(value) < 0.002)
+        && parseFloat(getComputedStyle(actions).animationDuration) < 0.002
+        && getComputedStyle(dot).animationName === 'none';
+    }'''),
+]
+
+
+def main(browser_path: Path, output: Path) -> int:
+    results = []
+    cases = [(name, query, '') + tuple(rest) if len(rest) == 1 else (name, query) + tuple(rest)
+             for name, query, *rest in CASES]
+    with browser_session(browser_path) as engine:
+        for palette in ('light', 'dark'):
+            for name, query, setup, script in cases:
+                reduced = 'reduce' if 'motion-is-quiet' in name else 'no-preference'
+                context = engine.new_context(viewport={'width': 520, 'height': 700},
+                                             color_scheme=palette, reduced_motion=reduced)
+                context.grant_permissions(['clipboard-read', 'clipboard-write'])
+                page = context.new_page()
+                errors: list[str] = []
+                page.on('pageerror', lambda error: errors.append(str(error)))
+                passed = False
+                try:
+                    page.set_content(demo_html(query + '&appearance=' + palette))
+                    page.wait_for_function('window.NX_CASE_READY', timeout=6000)
+                    page.evaluate('async () => { await NXPreview.refresh(); }')
+                    if setup:
+                        page.evaluate('async () => { ' + setup + '; }')
+                        page.wait_for_timeout(220)
+                    passed = page.evaluate('() => Promise.race([Promise.resolve().then(() => (' + script + ')()),'
+                                           'new Promise((_, reject) => setTimeout(() => reject(new Error('
+                                           '"断言超时")), 9000))])') is True
+                except Exception as error:  # noqa: BLE001 - the report carries the reason
+                    errors.append(str(error).splitlines()[0])
+                results.append({'name': name, 'appearance': palette, 'passed': passed and not errors,
+                                'errors': errors})
+                context.close()
+    failed = [row for row in results if not row['passed']]
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding='utf-8')
+    print('Remote page:', len(results) - len(failed), '/', len(results))
+    for row in failed:
+        print(row['name'], row['appearance'], row['errors'])
+    return int(bool(failed))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--browser', required=True, type=Path)
+    parser.add_argument('--output', type=Path, default=ROOT / 'docs/validation/ui-remote-tests.json')
+    arguments = parser.parse_args()
+    raise SystemExit(main(arguments.browser.resolve(), arguments.output))

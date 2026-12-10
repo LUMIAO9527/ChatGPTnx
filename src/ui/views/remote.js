@@ -1,6 +1,6 @@
 'use strict';
 window.NXRemote = (() => {
-  const {esc, icon, tool, actionButton} = window.NXComponents;
+  const {esc, icon, tool, actionButton, segmented} = window.NXComponents;
   const desktopLabels = {
     paused:['远程连接已暂停',''],
     closed:['ChatGPT 未打开',''],
@@ -21,17 +21,24 @@ window.NXRemote = (() => {
     wifi_unavailable:['局域网未就绪','手机与电脑需在同一局域网。'],
     wifi_error:['局域网连接失败','检查电脑的局域网连接。']
   };
+  const laneNames = {
+    tailscale:['Tailscale','公网'],
+    wifi:['Wi-Fi','局域网']
+  };
   let state = {enabled:false, reason:'starting', devices:[], pair:null};
+  let expiredPair = null;
   let editing = null, removing = null, running = null, polling = false, generation = 0;
   let error = '', pickerOpen = false, mode = null, waitingForRoute = false;
-  let visibleQr = null, qrExit = null;
-  const methods = [['tailscale','Tailscale','network'],['wifi','Wi-Fi','wifi']];
-  const routeActions = {
-    tailscale_disabled:['启用','enable-tailscale']
-  };
+  let visibleQr = null, qrExit = null, freshDevice = '', freshTimer = 0;
+  const methods = [['tailscale','Tailscale'],['wifi','Wi-Fi']];
+  const methodIcons = {tailscale:'network', wifi:'wifi'};
+  const routeActions = {tailscale_disabled:['启用','enable-tailscale']};
 
   function command(label, action, attrs='', options={}) {
     return actionButton({content:label, action:'remote-'+action, attrs, size:'small', ...options});
+  }
+  function labelled(label, action, attrs='', options={}) {
+    return actionButton({content:label, action:'remote-'+action, attrs, ...options});
   }
   function desktopStatus() {
     return state.desktop || (state.reason==='ready'?'connected':'connecting');
@@ -40,15 +47,57 @@ window.NXRemote = (() => {
     return state.pairingReady && state.routes?.[mode]==='ready';
   }
   function currentPair() {
-    return pickerOpen && canPair() && state.pair?.mode===mode ? state.pair : null;
+    if (!pickerOpen || !canPair()) return null;
+    if (state.pair?.mode===mode) return state.pair;
+    // Keep the expired code on screen until it is refreshed: the overlay is
+    // the affordance, so the card must not disappear on its own.
+    return expiredPair?.mode===mode ? expiredPair : null;
   }
   function resetPicker() {
     pickerOpen = false;
     mode = null;
     waitingForRoute = false;
+    expiredPair = null;
+  }
+  function remainingSeconds() {
+    const pair = currentPair() || state.pair;
+    if (!pair?.expiresAt) return 0;
+    return Math.max(0, Math.ceil(pair.expiresAt - Date.now()/1000));
+  }
+  function secondsText(remaining) {
+    const min=String(Math.floor(remaining/60)).padStart(2,'0');
+    const sec=String(remaining%60).padStart(2,'0');
+    return min+':'+sec;
+  }
+  function seconds() { return secondsText(remainingSeconds()); }
+  // One dot state per route: green ready, amber checking, gray not ready.
+  function routeDot(id) {
+    const reason = state.routes?.[id];
+    if (reason==='ready') return 'ready';
+    if (reason==='network') return 'checking';
+    return 'off';
+  }
+  function routeChoices(locked) {
+    const options = methods.map(([id,label])=>[id,label,routeDot(id)]);
+    const disabled = pickerOpen ? locked : 'disabled';
+    return segmented({label:'选择连接方式', action:'remote-mode', options,
+      value: mode || 'tailscale', className:'remote-routes', disabled});
+  }
+  function laneBadge() {
+    const [title, scope] = laneNames[mode] || ['配对',''];
+    return `<span class="remote-qr-badge"><i class="segment-dot" data-state="${routeDot(mode)}" aria-hidden="true"></i>${esc(title)} · ${esc(scope)}</span>`;
+  }
+  // Metadata is optional: a device without it keeps its single-line row.
+  function deviceMeta(device) {
+    const parts = [];
+    if (device.lastActive) parts.push('最近活跃 ' + esc(device.lastActive));
+    else if (device.lastSeen) parts.push('最近活跃 ' + esc(device.lastSeen));
+    if (device.mode && laneNames[device.mode]) parts.push(esc(laneNames[device.mode][0]));
+    return parts.length ? `<small>${parts.join(' · ')}</small>` : '';
   }
   function deviceRow(device, usable) {
     const id = esc(device.id), attr = 'data-device="'+id+'"';
+    const stateName = editing === device.id ? 'rename' : removing === device.id ? 'remove' : 'idle';
     const buttons = editing === device.id
       ? tool('check','remote-save','保存设备名称',attr,'save-check')+tool('close','remote-cancel','取消')
       : removing === device.id
@@ -57,9 +106,12 @@ window.NXRemote = (() => {
           +tool('trash','remote-revoke','移除 '+device.name,attr+(usable?'':' disabled'));
     const copy = editing === device.id
       ? '<input class="field" id="remote-name" maxlength="100" aria-label="设备名称" value="'+esc(device.name)+'">'
-      : '<span class="remote-identity"><strong title="'+esc(device.name)+'">'+esc(device.name)+'</strong></span>';
-    return '<li class="remote-device" data-key="'+id+'"><div class="remote-device-copy"><span class="remote-device-icon">'
-      +icon('phone')+'</span>'+copy+'</div><div class="remote-device-actions">'+buttons+'</div></li>';
+      : '<span class="remote-identity"><strong title="'+esc(device.name)+'">'+esc(device.name)+'</strong>'
+        +deviceMeta(device)+'</span>';
+    const fresh = freshDevice && freshDevice === device.id ? ' data-new="true"' : '';
+    return '<li class="remote-device" data-key="'+id+'"'+fresh+'><div class="remote-device-copy"><span class="remote-device-icon">'
+      +icon('phone')+'</span>'+copy+'</div><div class="remote-device-actions" data-motion-identity="remote-actions:'
+      +id+':'+stateName+'">'+buttons+'</div></li>';
   }
   function view() {
     const {enabled, devices} = state;
@@ -111,56 +163,55 @@ window.NXRemote = (() => {
     const pending = routeActions[reason];
     return `<div class="remote-route-detail">
       <div class="remote-copy" role="status"><strong>${esc(label)}</strong>${hint?'<small>'+esc(hint)+'</small>':''}</div>
-      ${pending?command(...pending,locked,{className:'secondary'}):''}
+      <div class="remote-route-actions">${pending?command(...pending,locked,{className:'secondary'}):''}
+      ${command('重新检测','check',locked,{className:'secondary'})}</div>
     </div>`;
   }
 
   function pairingPanel(locked) {
     const pair = currentPair();
     const qr = pair?.qr || visibleQr;
+    const secondsLeft = remainingSeconds();
+    const expired = Boolean(pair) && secondsLeft<=0;
+    const warn = Boolean(pair) && !expired && secondsLeft<=30;
     const localHint = mode==='wifi' && state.routes?.wifi==='ready'
-      ? '<span>手机与电脑需在同一局域网。</span>' : '';
-    const wifiTrust = localHint ? '<div class="remote-route-detail remote-wifi-trust">'
-      + '<div class="remote-copy"><small>首次使用时，将证书导入手机的「证书与凭据」。</small></div>'
-      + command('导出证书','export-wifi-certificate',locked,{className:'secondary'})
-      + '</div>' : '';
+      ? '<span>手机与电脑需在同一局域网</span>' : '';
+    const wifiTrust = mode==='wifi' && state.routes?.wifi==='ready'
+      ? '<div class="remote-wifi-trust"><small>手机首次连接需先信任导出的证书</small>'
+        +command('导出证书','export-wifi-certificate',locked,{className:'secondary'})+'</div>' : '';
     const choicesLocked = pickerOpen ? locked : 'disabled';
-    const pairLocked = pair ? locked : 'disabled';
-    const choices = methods.map(([id,label,glyph])=>command(icon(glyph)+label,'mode',
-      `data-value="${id}" aria-pressed="${mode===id}" ${choicesLocked}`,
-      {size:'regular',className:'remote-route-choice'})).join('');
+    const refreshLocked = pair ? locked : 'disabled';
+    const copyLocked = pair && !expired ? locked : 'disabled';
+    const badge = pair || qr ? laneBadge() : '';
     return `<div id="remote-picker" class="remote-expand" data-expanded="${pickerOpen}">
       <div class="remote-clip"${pickerOpen?'':' inert aria-hidden="true"'}>
         <div class="remote-picker-content">
           <div class="remote-choice-head"><h3 id="remote-route-label">选择连接方式</h3>${localHint}</div>
-          <div class="remote-routes" role="group" aria-labelledby="remote-route-label">${choices}</div>
+          ${routeChoices(choicesLocked)}
           <div class="remote-route-status">${routeDetail(pair,locked)}</div>
+          ${wifiTrust}
           <div id="remote-pair" class="remote-expand" data-expanded="${Boolean(pair)}">
             <div class="remote-clip"${pair?'':' inert aria-hidden="true"'}>
               <div class="remote-pair-content">
-                <div class="remote-qr-slot">${qr?`<img class="remote-qr-image" alt="配对二维码" src="${esc(qr)}">`:''}</div>
+                <div class="remote-qr-card" data-expired="${expired}" data-warn="${warn}">
+                  ${badge}
+                  <div class="remote-qr-slot">${qr?`<img class="remote-qr-image" alt="配对二维码" src="${esc(qr)}">`:''}</div>
+                  <div class="remote-qr-expired" data-action="remote-pair">
+                    <strong>配对码已过期</strong>
+                    ${actionButton({content:'点击刷新',action:'remote-pair',className:'remote-qr-refresh secondary'})}
+                  </div>
+                </div>
                 <div class="remote-pair-tools">
-                  <div class="remote-duration">${tool('refresh','remote-pair','刷新二维码',pairLocked)}
+                  <div class="remote-duration" data-warn="${warn}">${tool('refresh','remote-pair','刷新二维码',refreshLocked)}
                     <span data-remote-seconds aria-label="配对码有效时间">${seconds()}</span></div>
-                  ${command(icon('copy')+'复制链接','copy',pairLocked,{className:'secondary'})}
+                  ${labelled(icon('copy')+'复制链接','copy',copyLocked,{className:'secondary'})}
                 </div>
               </div>
             </div>
           </div>
-          ${wifiTrust}
         </div>
       </div>
     </div>`;
-  }
-
-  function seconds() {
-    const remaining = Math.max(0, Math.ceil((state.pair?.expiresAt || 0)-Date.now()/1000));
-    return secondsText(remaining);
-  }
-  function secondsText(remaining) {
-    const min=String(Math.floor(remaining/60)).padStart(2,'0');
-    const sec=String(remaining%60).padStart(2,'0');
-    return min+':'+sec;
   }
 
   function after(root) {
@@ -168,7 +219,7 @@ window.NXRemote = (() => {
     const slot = region?.querySelector('.remote-qr-slot');
     if (!slot) return;
     const pair = currentPair();
-    const image = slot.firstElementChild;
+    const image = slot.querySelector('.remote-qr-image');
     if (pair) {
       qrExit = null;
       visibleQr = pair.qr;
@@ -186,23 +237,52 @@ window.NXRemote = (() => {
     }
   }
 
-  function setState(next) {
-    const paired = state.pair && !next.pair &&
-      next.devices.some(device=>!state.devices.some(known=>known.id===device.id));
-    state=next;
-    if (paired || !state.enabled || desktopStatus()==='package') resetPicker();
+  function newlyPaired(previous, next) {
+    if (!previous.pair || next.pair) return null;
+    const known = new Set(previous.devices.map(device=>device.id));
+    return next.devices.find(device=>!known.has(device.id)) || null;
+  }
+
+  function setState(next, ctx) {
+    const fresh = newlyPaired(state, next);
+    if (next.pair) expiredPair = null;
+    else if (state.pair?.expiresAt && state.pair.expiresAt<=Date.now()/1000) expiredPair = state.pair;
+    state = next;
+    if (fresh || !state.enabled || desktopStatus()==='package') resetPicker();
+    if (!fresh) return;
+    // Pairing succeeded: collapse the panel, name the new device at the bottom,
+    // and hold its row highlighted for two seconds.
+    freshDevice = fresh.id;
+    editing = removing = null;
+    if (ctx) ctx.notify('已配对：' + fresh.name, {tone:'success'});
+    clearTimeout(freshTimer);
+    freshTimer = setTimeout(()=>{
+      freshDevice = '';
+      if (ctx?.active()) ctx.render();
+    }, 2000);
   }
 
   async function tick(ctx, root) {
     const counter = root?.querySelector('[data-remote-seconds]');
-    if (counter) counter.textContent=seconds();
+    if (counter) {
+      const pair = currentPair();
+      const left = remainingSeconds();
+      counter.textContent = secondsText(left);
+      const card = root.querySelector('.remote-qr-card');
+      const expired = Boolean(pair) && left<=0;
+      const warn = Boolean(pair) && !expired && left<=30;
+      if (card && card.dataset.expired!==String(expired)) card.dataset.expired = String(expired);
+      if (card && card.dataset.warn!==String(warn)) card.dataset.warn = String(warn);
+      const duration = root.querySelector('.remote-duration');
+      if (duration && duration.dataset.warn!==String(warn)) duration.dataset.warn = String(warn);
+    }
     if (running || polling) return;
     const epoch = generation;
     polling = true;
     try {
       const result = await ctx.api('remote_connection','status');
       if (epoch !== generation || !ctx.active()) return;
-      if (JSON.stringify(state)!==JSON.stringify(result)) {setState(result);ctx.render();}
+      if (JSON.stringify(state)!==JSON.stringify(result)) {setState(result, ctx);ctx.render();}
       if (waitingForRoute && canPair()) {
         await perform(ctx,'pair',{mode});
       }
@@ -219,6 +299,8 @@ window.NXRemote = (() => {
     error='';
     visibleQr = null;
     qrExit = null;
+    freshDevice = '';
+    clearTimeout(freshTimer);
     document.querySelector('#remote-pair .remote-qr-image')?.remove();
     if(close) Promise.resolve(running).then(()=>{
       if(generation===epoch) return api('remote_connection','close');
@@ -241,6 +323,7 @@ window.NXRemote = (() => {
       if (!pickerOpen || !methods.some(([id])=>id===nextMode)) return;
       if (nextMode===mode && (state.pair?.mode===mode || !canPair())) return;
       mode=nextMode;
+      expiredPair=null;
       waitingForRoute=!canPair();
       if (!waitingForRoute) return perform(ctx,'pair',{mode});
       if (state.pair) return perform(ctx,'clear');
@@ -248,11 +331,14 @@ window.NXRemote = (() => {
       return;
     }
     if (action==='pair') {
+      expiredPair=null;
       if (pickerOpen && canPair()) return perform(ctx,'pair',{mode});
       return;
     }
+    if (action==='check') return perform(ctx,'recheck');
     if (action==='copy') {
-      if (state.pair?.expiresAt > Date.now()/1000) await ctx.copy(button,state.pair.url);
+      const pair = currentPair();
+      if (pair?.expiresAt > Date.now()/1000) await ctx.copy(button,pair.url);
       return;
     }
     if (action==='rename' || action==='revoke' || action==='cancel') {
@@ -285,7 +371,7 @@ window.NXRemote = (() => {
       const result = await running;
       if (epoch!==generation || !ctx.active()) return;
       const {error:message,...next} = result;
-      setState(next);
+      setState(next, ctx);
       error=message||'';
       if (action==='close' && !error) resetPicker();
       if (!error) {editing=null;removing=null;}

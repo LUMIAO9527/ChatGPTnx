@@ -247,7 +247,7 @@
     const label=$('#'+id);if(label)label.textContent=message;
     $('#announcer').textContent=message;
   }
-  async function copyValue(source,value) {
+  async function copyValue(source,value,{duration=1200,label='已复制'}={}) {
     const token=feedback.begin(source,'正在复制…');
     try{
       if(config.demo)await navigator.clipboard.writeText(value);
@@ -255,7 +255,7 @@
         const result=await api('copy_text',value);
         if(!result?.ok)throw new Error(result?.error||'复制失败');
       }
-      feedback.finish(token,{text:'已复制'});
+      feedback.finish(token,{text:label,duration});
     }catch(error){feedback.finish(token,{text:error.message||'复制失败',tone:'error'});}
   }
   function fieldError(field,message) {
@@ -490,7 +490,9 @@
       notificationSettings,quotaSummary,accountChoice,statusBar,statusRegion,hotkeyLabel,dt,resumeContent,
       accountCard,accountRow,header,footer,notice,relayButton,current,relay,age,creditValue,brandMark,avatar,accountIdentity};
   }
-  function remoteContext(){return {api,active:()=>ui.page==='remote'&&panelVisible,render:()=>renderSheet(),copy:copyValue};}
+  function remoteContext(){return {api,active:()=>ui.page==='remote'&&panelVisible,render:()=>renderSheet(),
+    copy:(node,value)=>copyValue(node,value,{duration:1500}),
+    notify:(message,options)=>notify(message,options)};}
   let composingField=null, deferredSheet=false;
   function renderSheet(preserve=true,usageTransition=false) {
     if(preserve&&composingField?.isConnected&&sheet.contains(composingField)){deferredSheet=true;return;}
