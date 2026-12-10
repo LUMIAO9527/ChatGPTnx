@@ -1,5 +1,6 @@
 // Windows 10-compatible primitives shared by the launcher and update worker.
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -181,8 +182,31 @@ internal static class UpdateFiles
         else File.Move(Extended(temp), Extended(path));
     }
 
+    /* A Windows environment can hold the same name twice with different casing
+       (NO_PROXY and no_proxy). ProcessStartInfo keeps its copy in a case
+       sensitive Hashtable, so the first read of EnvironmentVariables throws --
+       and the launcher turned that into a startup error dialog. Keep the first
+       spelling before any ProcessStartInfo is built. */
+    internal static void DeduplicateEnvironment()
+    {
+        try
+        {
+            var seen = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var remove = new List<string>();
+            foreach (DictionaryEntry entry in Environment.GetEnvironmentVariables())
+            {
+                var name = (string)entry.Key;
+                if (seen.ContainsKey(name)) remove.Add(name);
+                else seen[name] = name;
+            }
+            foreach (var name in remove) Environment.SetEnvironmentVariable(name, null);
+        }
+        catch { } // Never trade a launch for an environment tidy-up.
+    }
+
     internal static void CleanEnvironment(ProcessStartInfo start)
     {
+        DeduplicateEnvironment();
         var remove = new List<string>();
         string oldRuntime = start.EnvironmentVariables["_PYI_APPLICATION_HOME_DIR"] ?? start.EnvironmentVariables["_MEIPASS2"];
         foreach (var key in start.EnvironmentVariables.Keys)

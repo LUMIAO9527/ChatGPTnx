@@ -292,5 +292,5 @@ internal static class UpdateHelper
         }
     }
 
-    public static int Main(string[] args) { UpdateFiles.ResetDllDirectory(); try { return Run(args); } catch { return 1; } }
+    public static int Main(string[] args) { UpdateFiles.ResetDllDirectory(); UpdateFiles.DeduplicateEnvironment(); try { return Run(args); } catch { return 1; } }
 }

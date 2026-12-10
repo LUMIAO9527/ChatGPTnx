@@ -1,0 +1,255 @@
+/* ChatGPTnx mobile layer, served by the pairing proxy after the Remote stylesheet.
+   Soft graphite dark and minimal light share one type scale and one motion
+   vocabulary; nothing here replaces upstream behaviour, it only refines it. */
+:root {
+  --nx-canvas: #FAFAFA; --nx-panel: #F2F2F3; --nx-floating: #FFFFFF; --nx-surface: #FFFFFF;
+  --nx-user: #ECECEE; --nx-hover: #F1F1F2; --nx-selected: #E8E8EA; --nx-surface-hi: #F2F2F3;
+  --nx-line: #EBEBED; --nx-stroke: #D5D5D8; --nx-ink: #1B1B1F; --nx-muted: #545459;
+  --nx-faint: #64646A; --nx-action: #1B1B1F; --nx-on-action: #FFFFFF;
+  --nx-green: #1F8C53; --nx-warn: #8C641E; --nx-warn-bg: #FBF5E8;
+  --nx-danger: #A84037; --nx-danger-bg: #FCF0EE;
+  --nx-glass: rgba(255, 255, 255, .82); --nx-glass-strong: rgba(255, 255, 255, .94);
+  --nx-edge: rgba(0, 0, 0, .06);
+  /* Legacy names kept in step for markup that predates the layer. */
+  --m-canvas: var(--nx-canvas); --m-bg: var(--nx-canvas); --m-panel: var(--nx-panel);
+  --m-floating: var(--nx-floating); --m-surface: var(--nx-surface); --m-user: var(--nx-user);
+  --m-hover: var(--nx-hover); --m-selected: var(--nx-selected);
+  --m-line: var(--nx-line); --m-stroke: var(--nx-stroke); --m-ink: var(--nx-ink);
+  --m-muted: var(--nx-muted); --m-faint: var(--nx-faint); --m-action: var(--nx-action);
+  --m-on-action: var(--nx-on-action); --m-green: var(--nx-green); --m-warn: var(--nx-warn);
+  --m-warn-bg: var(--nx-warn-bg); --m-danger: var(--nx-danger); --m-danger-bg: var(--nx-danger-bg);
+  --m-glass: var(--nx-glass); --m-glass-strong: var(--nx-glass-strong); --m-edge: var(--nx-edge);
+  --m-ease-press: cubic-bezier(.2, .72, .28, 1); --m-ease-open: cubic-bezier(.22, .78, .24, 1);
+  color-scheme: light;
+}
+/* Dark is the phone's default appearance: soft graphite keeps four layers readable. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --nx-canvas: #212226; --nx-panel: #1B1C20; --nx-floating: #2E3037; --nx-surface: #2E3037;
+    --nx-user: #363841; --nx-hover: #363841; --nx-selected: #4D515E; --nx-surface-hi: #3B3E47;
+    --nx-line: #464954; --nx-stroke: #5E6372; --nx-ink: #F7F8FA; --nx-muted: #D6D8DF;
+    --nx-faint: #B2B6C2; --nx-action: #F0F2F7; --nx-on-action: #1B1C20;
+    --nx-green: #82E3A5; --nx-warn: #F6D69D; --nx-warn-bg: #2C2922;
+    --nx-danger: #FFBAB2; --nx-danger-bg: #3A2A28;
+    --nx-glass: rgba(51, 54, 63, .82); --nx-glass-strong: rgba(51, 54, 63, .94);
+    --nx-edge: rgba(255, 255, 255, .08);
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --nx-canvas: #212226; --nx-panel: #1B1C20; --nx-floating: #2E3037; --nx-surface: #2E3037;
+  --nx-user: #363841; --nx-hover: #363841; --nx-selected: #4D515E; --nx-surface-hi: #3B3E47;
+  --nx-line: #464954; --nx-stroke: #5E6372; --nx-ink: #F7F8FA; --nx-muted: #D6D8DF;
+  --nx-faint: #B2B6C2; --nx-action: #F0F2F7; --nx-on-action: #1B1C20;
+  --nx-green: #82E3A5; --nx-warn: #F6D69D; --nx-warn-bg: #2C2922;
+  --nx-danger: #FFBAB2; --nx-danger-bg: #3A2A28;
+  --nx-glass: rgba(51, 54, 63, .82); --nx-glass-strong: rgba(51, 54, 63, .94);
+  --nx-edge: rgba(255, 255, 255, .08);
+  color-scheme: dark;
+}
+/* The app shell carries its own canvas upstream, so rebind on the shell itself. */
+.native-app, .m-pair {
+  --m-canvas: var(--nx-canvas); --m-bg: var(--nx-canvas); --m-panel: var(--nx-panel);
+  --m-floating: var(--nx-floating); --m-surface: var(--nx-surface); --m-user: var(--nx-user);
+  --m-hover: var(--nx-hover); --m-selected: var(--nx-selected); --m-line: var(--nx-line);
+  --m-stroke: var(--nx-stroke); --m-ink: var(--nx-ink); --m-muted: var(--nx-muted);
+  --m-faint: var(--nx-faint); --m-action: var(--nx-action); --m-on-action: var(--nx-on-action);
+  --m-green: var(--nx-green); --m-warn: var(--nx-warn); --m-warn-bg: var(--nx-warn-bg);
+  --m-danger: var(--nx-danger); --m-danger-bg: var(--nx-danger-bg);
+  --m-glass: var(--nx-glass); --m-glass-strong: var(--nx-glass-strong); --m-edge: var(--nx-edge);
+  --font-sans: Inter, 'Segoe UI', 'Microsoft YaHei UI', 'Noto Sans CJK SC', 'PingFang SC', sans-serif;
+  font-family: var(--font-sans);
+  background: var(--m-canvas); color: var(--m-ink);
+  font-variant-numeric: tabular-nums;
+  color-scheme: inherit;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) :is(.native-app, .m-pair) {
+    --m-canvas: var(--nx-canvas); --m-bg: var(--nx-canvas); --m-panel: var(--nx-panel);
+    --m-floating: var(--nx-floating); --m-surface: var(--nx-surface); --m-user: var(--nx-user);
+    --m-hover: var(--nx-hover); --m-selected: var(--nx-selected); --m-line: var(--nx-line);
+    --m-stroke: var(--nx-stroke); --m-ink: var(--nx-ink); --m-muted: var(--nx-muted);
+    --m-faint: var(--nx-faint); --m-action: var(--nx-action); --m-on-action: var(--nx-on-action);
+    --m-green: var(--nx-green); --m-warn: var(--nx-warn); --m-warn-bg: var(--nx-warn-bg);
+    --m-danger: var(--nx-danger); --m-danger-bg: var(--nx-danger-bg);
+    --m-glass: var(--nx-glass); --m-glass-strong: var(--nx-glass-strong); --m-edge: var(--nx-edge);
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] :is(.native-app, .m-pair) {
+  --m-canvas: var(--nx-canvas); --m-bg: var(--nx-canvas); --m-panel: var(--nx-panel);
+  --m-floating: var(--nx-floating); --m-surface: var(--nx-surface); --m-user: var(--nx-user);
+  --m-hover: var(--nx-hover); --m-selected: var(--nx-selected); --m-line: var(--nx-line);
+  --m-stroke: var(--nx-stroke); --m-ink: var(--nx-ink); --m-muted: var(--nx-muted);
+  --m-faint: var(--nx-faint); --m-action: var(--nx-action); --m-on-action: var(--nx-on-action);
+  --m-green: var(--nx-green); --m-warn: var(--nx-warn); --m-warn-bg: var(--nx-warn-bg);
+  --m-danger: var(--nx-danger); --m-danger-bg: var(--nx-danger-bg);
+  --m-glass: var(--nx-glass); --m-glass-strong: var(--nx-glass-strong); --m-edge: var(--nx-edge);
+  color-scheme: dark;
+}
+.native-app :where(.m-sheet, .m-drawer, .m-composer, .m-toast, .nx-status-card) { font-family: var(--font-sans); }
+.native-app { -webkit-font-smoothing: antialiased; }
+
+/* ---- floating glass bars with a soft edge fade ------------------------- */
+.m-screen { background: var(--m-canvas); }
+.m-topbar, .m-composer-dock { position: relative; z-index: 6; }
+.m-topbar {
+  background: var(--m-glass); border-bottom: 1px solid transparent;
+  backdrop-filter: blur(20px) saturate(1.25); -webkit-backdrop-filter: blur(20px) saturate(1.25);
+}
+.m-topbar::after {
+  content: ""; position: absolute; left: 0; right: 0; top: 100%; height: 24px; pointer-events: none;
+  background: linear-gradient(to bottom, var(--m-canvas), color-mix(in srgb, var(--m-canvas) 0%, transparent));
+}
+.m-topbar > #nativeMenu, .m-topbar-actions, .m-context-pill {
+  background: var(--m-glass-strong); border: 1px solid var(--m-edge); box-shadow: none;
+}
+.m-context-pill strong { letter-spacing: -.2px; }
+.m-chat { padding-top: 30px; padding-bottom: 46px; }
+.m-main::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 34px; pointer-events: none; z-index: 3;
+  background: linear-gradient(to top, var(--m-canvas), transparent);
+}
+.m-composer-dock {
+  background: var(--m-glass); border-top: 1px solid transparent;
+  backdrop-filter: blur(20px) saturate(1.25); -webkit-backdrop-filter: blur(20px) saturate(1.25);
+  padding-top: 8px;
+}
+.m-composer-dock::before {
+  content: ""; position: absolute; left: 0; right: 0; bottom: 100%; height: 36px; pointer-events: none;
+  background: linear-gradient(to top, var(--m-canvas), transparent);
+}
+.m-composer {
+  background: var(--m-glass-strong); border: 1px solid var(--m-stroke); border-radius: 22px;
+  transition: border-radius 230ms var(--m-ease-open), box-shadow 230ms var(--m-ease-open);
+  box-shadow: 0 8px 26px rgba(0, 0, 0, .10);
+}
+.m-composer[data-expanded="false"] { border-radius: 999px; }
+.m-composer:focus-within { border-color: color-mix(in srgb, var(--m-ink) 34%, var(--m-stroke)); }
+.m-composer-option { border-radius: 13px; }
+.m-composer[data-expanded="false"] .m-composer-option { border-radius: 50%; }
+.m-scroll-bottom {
+  border: 1px solid var(--m-stroke); background: var(--m-glass-strong); color: var(--m-ink);
+  backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+}
+.m-message[data-role="user"] .m-message-body { background: var(--m-user); border-radius: 20px; }
+.m-chat-card, .m-tool, .m-empty-mark { border-color: var(--m-line); }
+.native-app :where(.m-sheet, .m-drawer) { background: var(--m-floating); }
+.m-sheet { border-radius: 26px 26px 0 0; border-top: 1px solid var(--m-stroke); }
+.m-drawer { border-right: 1px solid var(--m-line); }
+.m-sheet-description, .m-sheet-group { color: var(--m-muted); }
+.m-sheet-row, .m-settings-row { border-color: var(--m-line); }
+
+/* ---- motion vocabulary ------------------------------------------------ */
+.native-app button:not(:disabled):not(.m-overlay):active,
+.m-pair button:not(:disabled):active {
+  transform: scale(.98); transition-duration: 140ms; transition-timing-function: var(--m-ease-press);
+}
+.native-app button, .m-pair button { transition: background-color 140ms var(--m-ease-press), color 140ms var(--m-ease-press), transform 140ms var(--m-ease-press); }
+.m-sheet-row, .m-thread, .m-choice-row { transition: background-color 140ms var(--m-ease-press); }
+.m-sheet { animation: nx-sheet-in 280ms var(--m-ease-open); }
+.m-sheet[data-closing="true"] { animation: nx-sheet-out 180ms var(--m-ease-press) forwards; }
+.m-drawer[data-entering="true"] { animation: nx-drawer-in 280ms var(--m-ease-open); }
+.m-overlay[data-entering="true"] { animation: nx-fade-in 220ms var(--m-ease-press); }
+@keyframes nx-sheet-in { from { opacity: .8; translate: 0 26px; } to { opacity: 1; translate: 0 0; } }
+@keyframes nx-sheet-out { to { opacity: 0; translate: 0 26px; } }
+@keyframes nx-drawer-in { from { transform: translateX(-100%); } to { transform: translateX(0); } }
+@keyframes nx-fade-in { from { opacity: 0; } to { opacity: 1; } }
+
+/* ---- bottom notification capsule (replaces the top toast) -------------- */
+.native-app .m-toast {
+  top: auto; left: 50%; right: auto; transform: translateX(-50%);
+  bottom: calc(var(--viewport-bottom, 0px) + var(--nx-dock-height, 96px) + 8px);
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  min-height: 44px; max-width: min(86vw, 460px); padding: 10px 18px;
+  border: 1px solid var(--m-stroke); border-radius: 999px;
+  background: var(--m-glass); color: var(--m-ink);
+  backdrop-filter: blur(20px) saturate(1.2); -webkit-backdrop-filter: blur(20px) saturate(1.2);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .22), 0 0 0 1px var(--m-edge);
+  font-size: 13px; line-height: 1.45; text-align: center; font-weight: 500;
+  animation: nx-toast-in 200ms var(--m-ease-open);
+}
+.native-app .m-toast[data-tone="warn"] { color: var(--m-warn); }
+.native-app .m-toast[data-tone="error"] { color: var(--m-danger); }
+.native-app .m-toast[data-jump="true"] {
+  bottom: calc(var(--viewport-bottom, 0px) + var(--nx-dock-height, 96px) + 56px);
+}
+@keyframes nx-toast-in { from { opacity: 0; transform: translate(-50%, 8px); } to { opacity: 1; transform: translate(-50%, 0); } }
+
+/* ---- pairing page ---------------------------------------------------- */
+.m-pair-form { display: grid; gap: 10px; }
+.m-pair-form input { margin-bottom: 0; background: var(--m-panel); border: 1px solid var(--m-stroke); border-radius: 16px; }
+.m-pair-form input[aria-invalid="true"] { border-color: var(--m-danger); }
+.nx-pair-actions { display: flex; gap: 8px; }
+.nx-pair-actions > * { flex: 1; }
+.nx-pair-actions .m-secondary { min-height: 51px; border-radius: 999px; }
+.nx-pair-check { min-height: 18px; font-size: 12px; line-height: 1.5; color: var(--m-muted); }
+.nx-pair-check[data-tone="error"] { color: var(--m-danger); }
+.nx-pair-check[data-tone="ok"] { color: var(--m-green); }
+.nx-pair-illustration { color: var(--m-green); }
+
+/* ---- account, quota and continuation sheet --------------------------- */
+.nx-status-card {
+  border: 1px solid var(--m-stroke); border-radius: 20px; padding: 16px 16px 14px;
+  background: var(--m-panel); display: grid; gap: 14px;
+}
+.nx-status-head { display: flex; align-items: flex-start; gap: 12px; }
+.nx-status-avatar {
+  flex: none; width: 40px; height: 40px; border-radius: 14px; display: grid; place-items: center;
+  background: var(--m-surface-hi, var(--m-surface)); color: var(--m-ink); font-size: 17px; font-weight: 650;
+}
+.nx-status-identity { display: grid; gap: 2px; min-width: 0; flex: 1; }
+.nx-status-identity strong { font-size: 15px; font-weight: 650; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nx-status-identity small { color: var(--m-muted); font-size: 11px; line-height: 1.45; }
+.nx-status-pill {
+  flex: none; align-self: center; padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 600;
+  background: var(--m-surface); color: var(--m-muted); border: 1px solid var(--m-line);
+}
+.nx-quota { display: grid; gap: 12px; }
+.nx-quota-row { display: grid; gap: 6px; }
+.nx-quota-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: 12px; }
+.nx-quota-head em { font-style: normal; color: var(--m-muted); }
+.nx-quota-head strong { font-size: 14px; font-variant-numeric: tabular-nums; font-weight: 650; }
+.nx-quota-head small { color: var(--m-faint); font-size: 11px; font-variant-numeric: tabular-nums; }
+.nx-quota-track { height: 6px; border-radius: 999px; background: var(--m-line); overflow: hidden; }
+.nx-quota-fill {
+  display: block; height: 100%; border-radius: 999px; background: var(--m-green);
+  transition: width 230ms var(--m-ease-open);
+}
+.nx-quota-row[data-low="true"] .nx-quota-fill { background: var(--m-warn); }
+.nx-quota-row[data-low="true"] .nx-quota-head strong { color: var(--m-warn); }
+.nx-status-empty { color: var(--m-muted); font-size: 12px; line-height: 1.6; }
+.nx-resume-line { display: flex; align-items: center; gap: 12px; }
+.nx-resume-copy { flex: 1; display: grid; gap: 2px; min-width: 0; }
+.nx-resume-copy strong { font-size: 13px; font-weight: 600; }
+.nx-resume-copy small { color: var(--m-muted); font-size: 11px; line-height: 1.5; }
+.nx-switch { width: 46px; height: 28px; flex: none; border: 0; border-radius: 999px; padding: 3px; background: var(--m-line); position: relative; }
+.nx-switch i { display: block; width: 22px; height: 22px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .28); transition: transform 230ms var(--m-ease-open); }
+.nx-switch[aria-checked="true"] { background: var(--m-green); }
+.nx-switch[aria-checked="true"] i { transform: translateX(18px); }
+.nx-account-list { display: grid; gap: 6px; }
+.nx-account-row {
+  display: flex; align-items: center; gap: 12px; width: 100%; min-height: 56px; padding: 10px 12px;
+  border: 1px solid var(--m-line); border-radius: 14px; background: var(--m-floating); text-align: left;
+}
+.nx-account-row:not(:disabled):hover { background: var(--m-surface); }
+.nx-account-row[aria-current="true"] { border-color: var(--m-stroke); background: var(--m-panel); }
+.nx-account-copy { display: grid; gap: 2px; min-width: 0; flex: 1; }
+.nx-account-copy strong { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nx-account-copy small { color: var(--m-muted); font-size: 11px; }
+.nx-account-current { flex: none; color: var(--m-green); font-size: 11px; font-weight: 600; }
+.nx-confirm-actions { display: flex; gap: 8px; margin-top: 16px; }
+.nx-confirm-actions > * { flex: 1; }
+.nx-switching { display: flex; align-items: center; gap: 10px; color: var(--m-muted); font-size: 12px; }
+.nx-switching .m-dot { animation: m-pulse 1.4s ease-in-out infinite; background: var(--m-warn); }
+.nx-conn-facts { display: grid; gap: 8px; margin: 0 0 6px; }
+.nx-conn-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; }
+.nx-conn-row span { color: var(--m-muted); }
+.nx-conn-row strong { font-weight: 600; text-align: right; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nx-danger-row { color: var(--m-danger); }
+.nx-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+@media (prefers-reduced-motion: reduce) {
+  .native-app *, .m-pair * { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+  :is(.native-app, .m-pair) button:not(:disabled):active { transform: none !important; }
+}

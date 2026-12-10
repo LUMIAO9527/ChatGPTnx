@@ -251,6 +251,10 @@ class Service:
         self.backups = Backups(self)
         self.backup_lock = threading.RLock()
         self.update_parent_pid = update_parent_pid
+        # A paired phone reaches these three endpoints through the Remote proxy;
+        # the proxy proves the device token before calling in.
+        from .remote_bridge import MobileBridge
+        self.remote.bridge = MobileBridge(self)
         if self.state.recovery_path or self.resumer.recovery_path:
             self.last_error = {'id': uuid.uuid4().hex, 'kind': 'recovery', 'target': None,
                 'message': '本地状态文件损坏，已保留原文件并恢复；请检查设置与接续记录',

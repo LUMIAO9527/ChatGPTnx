@@ -1,11 +1,13 @@
-from ipaddress import ip_network
+from ipaddress import IPv4Address, ip_network
+import json
 from pathlib import Path
 import os
 import sys
 import tempfile
 from types import SimpleNamespace
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from nx.remote import Remote
@@ -50,8 +52,11 @@ class RemoteTests(unittest.TestCase):
 
     def test_wifi_can_issue_a_host_ticket_without_a_desktop_account(self):
         self.assertTrue(self.remote.request('toggle')['enabled'])
+        link = SimpleNamespace(ip=IPv4Address('192.0.2.10'), network=ip_network('192.0.2.0/24'))
+        self.remote._wifi_link = link
+        self.remote._wifi = SimpleNamespace(origin='https://192.0.2.10:8767', subnet=link.network,
+                                            server_address=('192.0.2.10', 8767))
         self.remote._wifi_reason = 'ready'
-        self.remote._wifi = SimpleNamespace(origin='https://192.0.2.10:8767', subnet=ip_network('192.0.2.0/24'))
         state = {'accountReady': False, 'pairingReady': True, 'devices': [], 'ticketPending': True}
         ticket = {'ticket': 'pair-ticket', 'expiresIn': 120}
         with patch.object(self.remote, '_admin', side_effect=[state, ticket, state]) as admin:
@@ -61,3 +66,105 @@ class RemoteTests(unittest.TestCase):
         self.assertTrue(result['pairingReady'])
         self.assertEqual(result['pair']['url'], 'https://192.0.2.10:8767/?pair=pair-ticket&mode=wifi&prefix=24')
         self.assertTrue(result['pair']['qr'].startswith('data:image/png;base64,'))
+
+
+@unittest.skipUnless(os.name == 'nt', 'Windows Remote lifecycle')
+class LanListenerTests(unittest.TestCase):
+    """Windows asks for a firewall rule whenever a new build listens on a LAN
+    address, so the LAN port may only open for a phone that pairs over Wi-Fi."""
+
+    def setUp(self):
+        self.root = tempfile.TemporaryDirectory()
+        self.addCleanup(self.root.cleanup)
+        root = Path(self.root.name)
+        self.paths = Paths(root, root / 'profile', root / 'resources')
+        self.remote = Remote(self.paths)
+        self.remote.adapter.parent.mkdir(parents=True)
+        self.remote.adapter.touch()
+        self.link = SimpleNamespace(ip=IPv4Address('192.0.2.10'),
+                                    network=ip_network('192.0.2.0/24'))
+        self.assertTrue(self.remote.request('toggle')['enabled'])
+
+    def poll(self):
+        with patch('nx.remote.wifi_interface', return_value=self.link), \
+                patch.object(self.remote, '_bridge_port', return_value=45123), \
+                patch.object(self.remote, '_listen_wifi') as listen:
+            self.remote._next_aux = 0.
+            self.remote._poll_aux()
+        return listen
+
+    def test_startup_without_a_wifi_phone_never_binds_the_lan_port(self):
+        self.poll().assert_not_called()
+        status = self.remote.request()
+        self.assertFalse(status['wifiListening'])
+        self.assertEqual(status['routes']['wifi'], 'ready')
+        self.assertFalse(self.remote._wifi_demand())
+
+    def test_an_explicit_wifi_code_opens_the_port_and_a_lapsed_one_closes_it(self):
+        self.remote._wifi_want_until = time.monotonic() + 60
+        self.poll().assert_called_once_with(self.link, 45123)
+        self.assertTrue(self.remote._wifi_demand())
+        # A code the person asked for keeps the port; once it lapses, the next
+        # sweep closes the listener instead of binding it again.
+        self.remote._wifi_want_until = time.monotonic() - 1
+        closed = Mock()
+        self.remote._wifi = SimpleNamespace(close=closed, server_address=('192.0.2.10', 8767),
+                                            subnet=self.link.network)
+        self.assertFalse(self.remote._wifi_demand())
+        self.poll().assert_not_called()
+        closed.assert_called_once_with()
+        self.assertIsNone(self.remote._wifi)
+
+    def test_a_wifi_paired_phone_is_remembered_across_restarts(self):
+        self.remote._ticket = {'mode': 'wifi', 'expiresAt': int(time.time()) + 100}
+        self.remote._set_devices({'devices': [{'id': 'pad', 'name': '平板'}], 'ticketPending': False})
+        self.assertEqual(self.remote._wifi_devices, {'pad'})
+        restarted = Remote(self.paths)
+        self.assertEqual(restarted._wifi_devices, {'pad'})
+        with patch('nx.remote.wifi_interface', return_value=self.link), \
+                patch.object(restarted, '_bridge_port', return_value=45123), \
+                patch.object(restarted, '_listen_wifi') as listen:
+            restarted._next_aux = 0.
+            restarted._poll_aux()
+        listen.assert_called_once_with(self.link, 45123)
+
+    def test_a_tailscale_only_pairing_never_marks_a_lan_device(self):
+        self.remote._ticket = {'mode': 'tailscale', 'expiresAt': int(time.time()) + 100}
+        self.remote._set_devices({'devices': [{'id': 'phone', 'name': '手机'}], 'ticketPending': False})
+        self.assertEqual(self.remote._wifi_devices, set())
+        saved = json.loads(self.remote.settings.read_text(encoding='utf-8'))
+        self.assertEqual(saved['wifiDevices'], [])
+        self.poll().assert_not_called()
+
+    def test_revoking_the_last_wifi_phone_closes_the_lan_port(self):
+        self.remote._wifi_devices = {'pad'}
+        closed = Mock()
+        self.remote._wifi = SimpleNamespace(close=closed, server_address=('192.0.2.10', 8767),
+                                           subnet=self.link.network)
+        self.remote._ticket = None
+        self.remote._set_devices({'devices': [], 'ticketPending': False})
+        self.assertEqual(self.remote._wifi_devices, set())
+        self.poll().assert_not_called()
+        closed.assert_called_once_with()
+        self.assertIsNone(self.remote._wifi)
+
+    def test_recheck_clears_the_backoff_and_keeps_the_port_closed(self):
+        self.remote._retry_at = time.monotonic() + 60
+        self.remote._wifi_check_at = time.monotonic() + 60
+        self.remote._next_aux = time.monotonic() + 60
+        result = self.remote.request('recheck')
+        self.assertEqual(self.remote._retry_at, 0.)
+        self.assertEqual(self.remote._wifi_check_at, 0.)
+        self.assertEqual(self.remote._next_aux, 0.)
+        self.assertFalse(result['wifiListening'])
+
+    def test_disabling_remote_releases_every_wifi_listener(self):
+        self.remote._wifi_devices = {'pad'}
+        self.poll()
+        closed = Mock()
+        self.remote._wifi = SimpleNamespace(close=closed, server_address=('192.0.2.10', 8767),
+                                           subnet=self.link.network)
+        self.remote._ticket = None
+        self.assertFalse(self.remote.request('toggle')['enabled'])
+        closed.assert_called_once_with()
+        self.assertEqual(self.remote._wifi_devices, set())

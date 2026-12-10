@@ -260,6 +260,7 @@ internal static class ChatGPTnxLauncher
     public static int Main(string[] args)
     {
         UpdateFiles.ResetDllDirectory();
+        UpdateFiles.DeduplicateEnvironment();
         string runtime = null, runtimeOwner = null;
         try
         {

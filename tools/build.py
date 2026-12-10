@@ -104,6 +104,11 @@ def build():
     (RESOURCES / 'demo.html').write_text(panel(demo=True), encoding='utf-8')
     (RESOURCES / 'version.txt').write_text(windows_version(), encoding='utf-8')
     (RESOURCES / 'nx.ico').write_bytes((ROOT / 'src' / 'assets' / 'nx.ico').read_bytes())
+    # The paired phone's overlay is served by the pairing proxy next to the
+    # upstream Remote page, so the app owns it without republishing upstream.
+    for source, staged in (('mobile-enhance.css', 'remote-mobile.css'),
+                           ('mobile-enhance.js', 'remote-mobile.js')):
+        (RESOURCES / staged).write_bytes((ROOT / 'src' / 'ui' / 'remote-mobile' / source).read_bytes())
     for theme in ('light', 'dark'):
         (RESOURCES / f'nx-{theme}.ico').write_bytes((ROOT/'src/assets'/f'nx-{theme}.ico').read_bytes())
     (RESOURCES / 'switch_account.ps1').write_bytes((ROOT / 'src' / 'switch_account.ps1').read_bytes())

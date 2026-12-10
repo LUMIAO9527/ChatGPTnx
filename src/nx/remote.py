@@ -25,6 +25,10 @@ from .remote_routes import PairProxy, WIFI_PORT, local_certificate, pair_paramet
 NO_WINDOW = 0x08000000
 FUNNEL_PORT = 10000
 HOST_ENV = 'CHATGPT_REMOTE_DESKTOP_HOST_CONFIG'
+# A Wi-Fi pairing request keeps the LAN listener alive long enough for the
+# person to scan the code, then the port closes again unless a Wi-Fi device
+# was actually paired.
+WIFI_DEMAND_SECONDS = 600.
 
 
 def private_json(path, value):
@@ -129,12 +133,18 @@ class Remote:
         self._route_reason = 'network'
         self._devices = []
         self._wifi = None
+        self._wifi_link = None
+        self._wifi_devices = set()
+        self._wifi_want_until = 0.
         self._wifi_ca = ''
         self._wifi_authority = None
         self._wifi_certificate_mtime = None
         self._wifi_check_at = 0.
         self._wifi_reason = 'wifi_unavailable'
         self._next_aux = 0.
+        self._proxy_factory = PairProxy
+        self._enhance = None
+        self.bridge = None
         self.tailscale_enabled = False
         try:
             saved = json.loads(assert_safe_path(self.settings).read_text(encoding='utf-8'))
@@ -145,6 +155,10 @@ class Remote:
             if not re.fullmatch(r'nx-[0-9a-f]{32}', self.host_id) or type(self.port) is not int or not 1024 <= self.port <= 65535:
                 raise ValueError('invalid_remote_settings')
             self._devices = self._saved_devices()
+            saved_wifi = saved.get('wifiDevices')
+            if isinstance(saved_wifi, list):
+                self._wifi_devices = {value for value in saved_wifi
+                                      if isinstance(value, str) and 0 < len(value) <= 64}
         except (OSError, ValueError, AttributeError, TypeError):
             self.enabled = False
             self.host_id, self.port = '', 0
@@ -178,7 +192,22 @@ class Remote:
     def _save(self):
         self._prepare()
         private_json(self.settings, {'enabled': self.enabled, 'hostId': self.host_id, 'port': self.port,
-                                     'tailscaleEnabled': self.tailscale_enabled})
+                                     'tailscaleEnabled': self.tailscale_enabled,
+                                     'wifiDevices': sorted(self._wifi_devices)})
+
+    def _mobile_assets(self):
+        """The ChatGPTnx mobile layer, served by the proxy beside upstream pages."""
+        if self._enhance is None:
+            try:
+                self._enhance = {name: assert_safe_path(self.paths.resources / name).read_text(encoding='utf-8')
+                                 for name in ('remote-mobile.css', 'remote-mobile.js')}
+            except OSError:
+                self._enhance = {}
+        return self._enhance or None
+
+    def _open_proxy(self, address, origin, port, **options):
+        return self._proxy_factory(address, origin, port, routes=self._route_catalog,
+                                   nx=self.bridge, enhance=self._mobile_assets(), **options)
 
     def start(self):
         with self._lock:
@@ -251,9 +280,31 @@ class Remote:
                           {'X-Management-Token': key})
 
     def _set_devices(self, result):
+        previous = {device.get('id') for device in self._devices}
+        ticket = self._ticket
         self._devices = result['devices']
-        if self._ticket and not result['ticketPending']:
+        if ticket and not result['ticketPending']:
             self._ticket = None
+            if ticket.get('mode') == 'wifi':
+                fresh = {device.get('id') for device in self._devices} - previous
+                fresh.discard(None)
+                if fresh:
+                    self._wifi_devices |= fresh
+                    self._wifi_want_until = 0.
+                    self._remember_wifi_devices()
+        elif not self._wifi_devices <= {device.get('id') for device in self._devices}:
+            self._wifi_devices &= {device.get('id') for device in self._devices}
+            self._remember_wifi_devices()
+
+    def _remember_wifi_devices(self):
+        try:
+            self._save()
+        except OSError:
+            pass
+
+    def _wifi_demand(self):
+        """A LAN listener exists only for a Wi-Fi phone or an explicit code."""
+        return bool(self._wifi_devices) or time.monotonic() < self._wifi_want_until
 
     def _poll_route(self):
         if not self._origin:
@@ -273,7 +324,7 @@ class Remote:
                 self._retry_at = time.monotonic() + 8
                 return
             self._route_reason = 'network'
-            self._funnel_proxy = PairProxy(('127.0.0.1', 0), self._origin, port, routes=self._route_catalog)
+            self._funnel_proxy = self._open_proxy(('127.0.0.1', 0), self._origin, port)
             try:
                 self._route = start_child([str(self.tailscale), 'funnel', '--yes', f'--https={FUNNEL_PORT}',
                                            f'http://127.0.0.1:{self._funnel_proxy.server_port}'])
@@ -296,6 +347,9 @@ class Remote:
         if self._wifi:
             self._wifi.close()
         self._wifi = None
+        self._wifi_link = None
+        self._wifi_devices = set()
+        self._wifi_want_until = 0.
         self._wifi_ca = ''
         self._wifi_authority = None
         self._wifi_certificate_mtime = None
@@ -310,30 +364,65 @@ class Remote:
         self._next_aux = time.monotonic() + 12
         try:
             link = wifi_interface()
-            changed = bool(link and (not self._wifi or self._wifi.server_address[0] != str(link.ip)
-                                     or self._wifi.subnet != link.network))
-            if link and (changed or time.monotonic() >= self._wifi_check_at):
-                cert, key, authority = local_certificate(self.root, link.ip)
-                certificate_mtime = cert.stat().st_mtime_ns
-                if changed or certificate_mtime != self._wifi_certificate_mtime:
-                    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                    tls.minimum_version = ssl.TLSVersion.TLSv1_2
-                    tls.load_cert_chain(cert, key)
-                    if self._wifi:
-                        self._close_wifi()
-                    self._wifi = PairProxy((str(link.ip), WIFI_PORT), f'https://{link.ip}:{WIFI_PORT}',
-                                           port, subnet=link.network, tls=tls, routes=self._route_catalog)
-                    self._wifi_authority = authority
-                    self._wifi_ca = pem_link(authority.read_text(encoding='ascii'))
-                    self._wifi_certificate_mtime = certificate_mtime
-                self._wifi_check_at = time.monotonic() + 86400
-            elif not link and self._wifi:
+            self._wifi_link = link
+            if not link:
                 self._close_wifi()
+                self._wifi_reason = 'wifi_unavailable'
+                return
+            # Startup stays loopback-only: Windows asks for a firewall rule
+            # every time a new build listens on a LAN address, and the app has
+            # no reason to open one before a phone actually pairs over Wi-Fi.
+            if not self._wifi_demand():
+                self._close_wifi()
+                self._wifi_reason = 'ready'
+                return
+            self._listen_wifi(link, port)
             self._wifi_reason = 'ready' if self._wifi else 'wifi_unavailable'
         except (OSError, ValueError, subprocess.SubprocessError):
             self._wifi_reason = 'wifi_error'
 
+    def _listen_wifi(self, link, port):
+        changed = bool(not self._wifi or self._wifi.server_address[0] != str(link.ip)
+                       or self._wifi.subnet != link.network)
+        if not changed and time.monotonic() < self._wifi_check_at:
+            return
+        cert, key, authority = local_certificate(self.root, link.ip)
+        certificate_mtime = cert.stat().st_mtime_ns
+        if changed or certificate_mtime != self._wifi_certificate_mtime:
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.minimum_version = ssl.TLSVersion.TLSv1_2
+            tls.load_cert_chain(cert, key)
+            if self._wifi:
+                self._close_wifi()
+            self._wifi = self._open_proxy((str(link.ip), WIFI_PORT), f'https://{link.ip}:{WIFI_PORT}',
+                                          port, subnet=link.network, tls=tls)
+            self._wifi_authority = authority
+            self._wifi_ca = pem_link(authority.read_text(encoding='ascii'))
+            self._wifi_certificate_mtime = certificate_mtime
+        self._wifi_check_at = time.monotonic() + 86400
+
+    def _open_wifi(self):
+        """Bind the LAN port for the pairing code the person just requested."""
+        link = self._wifi_link or wifi_interface()
+        self._wifi_link = link
+        if not link:
+            self._wifi_reason = 'wifi_unavailable'
+            return False
+        if (self._wifi and getattr(self._wifi, 'server_address', ('',))[0] == str(link.ip)
+                and self._wifi.subnet == link.network):
+            self._wifi_reason = 'ready'
+            return True
+        try:
+            self._listen_wifi(link, self._bridge_port())
+        except (OSError, ValueError):
+            self._wifi_reason = 'wifi_error'
+            return False
+        self._wifi_reason = 'ready' if self._wifi else 'wifi_unavailable'
+        return bool(self._wifi)
+
     def _close_wifi(self):
+        if not self._wifi:
+            return
         self._wifi.close()
         self._wifi = None
         self._wifi_ca = ''
@@ -465,6 +554,7 @@ class Remote:
             self._ticket = None
         return {'enabled': self.enabled, 'reason': reason, 'desktop': desktop,
                 'devices': self._devices, 'pair': self._ticket, 'routes': self._routes(),
+                'wifiListening': bool(self._wifi),
                 'pairingReady': pairing_ready, 'deviceManagementReady': device_management_ready}
 
     def _issue(self, mode='tailscale'):
@@ -473,6 +563,12 @@ class Remote:
             raise OSError('pairing_not_ready')
         if status['routes'].get(mode) != 'ready':
             raise OSError('pairing_route_not_ready')
+        if mode == 'wifi':
+            # The person asked for a Wi-Fi code: only now does the app listen
+            # on the LAN address, and only for as long as the code lives.
+            self._wifi_want_until = time.monotonic() + WIFI_DEMAND_SECONDS
+            if not self._open_wifi():
+                raise OSError('pairing_route_not_ready')
         target, ca = (self._wifi.origin, self._wifi_ca) if mode == 'wifi' else (self._origin, '')
         value = self._admin('/v1/pair', {'action': 'ticket', 'followAccount': True})
         prefix = self._wifi.subnet.prefixlen if mode == 'wifi' else None
@@ -509,13 +605,28 @@ class Remote:
                     self._route_reason = 'network'
                     self._retry_at = 0.
                 elif action == 'export-wifi-certificate' and isinstance(payload,dict):
-                    if not self._wifi_authority:
-                        raise OSError('wifi_unavailable')
+                    authority = self._wifi_authority
+                    if authority is None:
+                        link = self._wifi_link or wifi_interface()
+                        if not link:
+                            raise OSError('wifi_unavailable')
+                        _, _, authority = local_certificate(self.root, link.ip)
                     path = assert_safe_path(Path(payload['path']))
                     if path.suffix.casefold() != '.cer':
                         raise ValueError('wifi_certificate_extension')
-                    data = ssl.PEM_cert_to_DER_cert(self._wifi_authority.read_text(encoding='ascii'))
+                    data = ssl.PEM_cert_to_DER_cert(authority.read_text(encoding='ascii'))
                     atomic_bytes(path,data)
+                elif action == 'recheck':
+                    # Retry the routes immediately instead of waiting for the
+                    # next background attempt.
+                    self._retry_at = 0.
+                    self._next_aux = 0.
+                    self._wifi_check_at = 0.
+                    self._route_reason = 'network'
+                    if self.enabled and not self._wifi_demand():
+                        self._close_wifi()
+                    elif self.enabled and self._wifi_demand():
+                        self._open_wifi()
                 elif action == 'close':
                     self._cancel()
                 elif action in ('rename', 'revoke') and isinstance(payload, dict):
