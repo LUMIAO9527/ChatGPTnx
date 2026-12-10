@@ -513,6 +513,8 @@ window.NXDemo = (() => {
     if(which==='detail-dense')state.accounts[0].credits='12.50';
     if(which==='detail-dense-other'){state.accounts[0].credits='12.50';state.current=state.accounts[2].email;}
     if(which==='reauth'){const a=state.accounts.at(-1);a.ok=false;a.error_code='reauth_required';a.err='登录状态需要恢复';state.current=state.accounts[0].email;}
+    // A re-login target whose password and 2FA are already saved.
+    if(which==='reauth-saved'){const a=state.accounts[1];a.ok=false;a.error_code='reauth_required';a.err='登录状态需要恢复';state.current=state.accounts[0].email;}
     if(which==='complete'){
       const a=state.accounts[4];a.ok=true;a.err=null;
       usages[a.email]={...clone(usages[state.accounts[0].email]),identity_key:a.identity_key,summary:{lifetimeTokens:5483200,currentStreakDays:3,longestStreakDays:10,peakDailyTokens:210000},dailyUsageBuckets:usages[state.accounts[0].email].dailyUsageBuckets.map(b=>({...b,tokens:Math.round(b.tokens*.3)}))};

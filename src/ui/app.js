@@ -29,6 +29,8 @@
   const app = $('#app');
   app.innerHTML = '<main id="home"></main><section id="sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden></section><div id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>';
   const home = $('#home'), sheet = $('#sheet');
+  // Pages that show one account's own saved password and 2FA through the vault.
+  const credentialPages = new Set(['detail', 'reauth']);
   // Keep inline disclosure headings in place when the natural scroll range shrinks.
   function holdContentScroll(body,top=body?.scrollTop||0) {
     const content=body?.querySelector(':scope > .settings-content');
@@ -331,7 +333,7 @@
   function revealCredentialActions(selector,isActive) {
     const reveal=()=>{
       if(!isActive())return;
-      const viewport=sheet.querySelector('.detail-body');
+      const viewport=sheet.querySelector('.sheet-body');
       const actions=viewport?.querySelector(selector);
       if(!actions)return;
       if(actions.closest('.detail-vault')?.__nxDisclosureOwned){
@@ -345,7 +347,7 @@
   }
   async function readBinding(method,image=null) {
     const binding=ui.binding;
-    if(ui.page!=='detail'||!binding||binding.email!==ui.email||binding.busy||binding.pending)return;
+    if(!credentialPages.has(ui.page)||!binding||binding.email!==ui.email||binding.busy||binding.pending)return;
     const ticket=navigation.ticket();
     binding.error='';binding.busy=true;renderSheet();
     try {
@@ -372,12 +374,12 @@
     const previous=push&&ui.page?sheetHistory():null;
     resetConfirmation=null;ui.resumeClearConfirm=false;
     clearCredentialForms();
-    if(page!=='detail')ui.vaultExpanded.clear();
+    if(!credentialPages.has(page))ui.vaultExpanded.clear();
     const aliases={automation:null,notifications:'notifications','relay-accounts':'relay',hotkeys:'hotkeys',archives:'archives','resume-message':'message','resume-clear':'resume-history'};
     const initial=page;
     if(Object.hasOwn(aliases,page))page='settings';
     if(page==='edit')page='detail';
-    if(page!=='detail'||target!==ui.email)ui.vaultReveal=null;
+    if(!credentialPages.has(page)||target!==ui.email)ui.vaultReveal=null;
     window.NXDataTransfer?.leave(ui.page,page,{api});
     if(ui.page==='remote'&&page!=='remote')window.NXRemote.leave(api);
     window.NXMotion?.begin(ui.page ? sheet : home, saved ? -1 : 1, page==='usage'?ui.scope:['detail','confirm','remove','reauth'].includes(page)?target:null,{from:ui.page||'home',to:page});
@@ -579,7 +581,10 @@
       case 'reauth': {
         if(!a){closeSheet();return;}
         title='重新登录';const pending=data.reauth?.email===a.email,started=pending&&data.reauth.phase!=='ready';
-        body=`<div class="confirm-mark">${icon('user')}</div><h3 class="confirm-title">重新登录<br>${esc(name(a))}。</h3>${started?'':'<p class="note">将重启 ChatGPT 桌面端。</p>'}${statusRegion(started||data.operation?statusBar({text:data.operation?.phase||data.login_progress?.message||'等待登录',tone:data.operation?'progress':'neutral',className:'flow-status'}):'')}`;
+        // The account's own saved login material travels with the flow: one
+        // click opens the e-mail, password and the live 2FA code. The title
+        // replaces the decorative mark so all three rows fit without scrolling.
+        body=`<h3 class="confirm-title">重新登录<br>${esc(name(a))}。</h3>${started?'':'<p class="note">将重启 ChatGPT 桌面端。</p>'}<div class="detail-compact flow-credential-card">${window.NXVault.row(viewContext(),a)}</div>${statusRegion(started||data.operation?statusBar({text:data.operation?.phase||data.login_progress?.message||'等待登录',tone:data.operation?'progress':'neutral',className:'flow-status'}):'')}`;
         foot=started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:`<button class="control control--large secondary" data-action="${pending?'cancel-reauth':'back'}">返回</button><button class="control control--large primary control--confirmation" data-action="start-reauth" ${attr} ${disabled()}>打开登录窗口</button>`;break;}
       case 'scenarios':
         title='演示场景';body=`<div class="menu-list">${[['default','正常 · 含 1 个失败账号'],['detail-dense','详情含双额度与 Credits'],['banked-partial','重置次数有部分详情'],['banked-unknown','重置次数未提供'],['resume-progress','任务接续中'],['resume-waiting','等待可用接力账号'],['resume-failed','任务接续失败'],['reauth','账号需要重新登录'],['chatgpt-off','ChatGPT 桌面端未运行'],['complete','所有账号用量可读'],['usage-empty','所有用量均未提供'],['stale','额度缓存过期'],['expired','窗口到点待核验'],['fail-switch','下一次接力失败'],['many','14 个账号'],['empty','空账号清单'],['member-none','会员日期未提供']].map(([key,label])=>`<button class="control control--large secondary" data-action="scenario" data-value="${key}">${label}</button>`).join('')}</div>`;break;
@@ -963,7 +968,7 @@
       case 'toggle-reset-credits':disclose(()=>{resetConfirmation=null;if(ui.resetExpanded.has(target))ui.resetExpanded.delete(target);else {ui.resetExpanded.add(target);ui.vaultExpanded.delete(target);clearCredentialForms();ui.disclosures.delete('meta:'+target);}renderSheet();});break;
       case 'toggle-vault':disclose(()=>{if(ui.vaultExpanded.has(target)){ui.vaultExpanded.delete(target);clearCredentialForms();}else {ui.vaultExpanded.add(target);ui.disclosures.delete('meta:'+target);ui.resetExpanded.delete(target);ui.collectionPages['reset:'+target]=1;}renderSheet();});break;
       case 'vault-import-authenticator': {
-        if(ui.page==='detail'&&target===ui.email&&data.accounts.some(account=>account.email===target)){
+        if(credentialPages.has(ui.page)&&target===ui.email&&data.accounts.some(account=>account.email===target)){
           const binding=window.NXBinding.initial(target);
           disclose(()=>{clearCredentialForms();ui.binding=binding;renderSheet();});
           revealCredentialActions('.binding-actions',()=>ui.binding===binding);
@@ -983,7 +988,7 @@
       case 'binding-confirm':{
         const binding=ui.binding;
         const preview=window.NXBinding.preview(binding,data);
-        if(ui.page!=='detail'||!binding||binding.email!==ui.email||binding.busy||!preview?.code)break;
+        if(!credentialPages.has(ui.page)||!binding||binding.email!==ui.email||binding.busy||!preview?.code)break;
         binding.error='';binding.busy=true;renderSheet();
         try{
           const result=await api('mfa_commit',{email:binding.email,token:binding.pending.token,confirmed:true});
@@ -995,7 +1000,7 @@
         finally{binding.busy=false;if(ui.binding===binding)renderSheet();}
         break;}
       case 'vault-edit':{
-        if(ui.page!=='detail'||target!==ui.email||!ui.vaultExpanded.has(target))break;
+        if(!credentialPages.has(ui.page)||target!==ui.email||!ui.vaultExpanded.has(target))break;
         const editor={email:target,password:'',saving:false};
         disclose(()=>{clearCredentialForms();ui.vaultEditor=editor;renderSheet();});
         $('#vault-password')?.focus({preventScroll:true});
@@ -1197,7 +1202,7 @@
   app.addEventListener('compositionstart',event=>{if(event.target.matches('.field'))composingField=event.target;});
   app.addEventListener('compositionend',()=>{composingField=null;if(deferredSheet){deferredSheet=false;renderSheet();}});
   if(config.demo)app.addEventListener('paste',event=>{
-    if(ui.page!=='detail'||!ui.binding||ui.binding.busy||ui.binding.pending||event.target.closest?.('input,textarea'))return;
+    if(!credentialPages.has(ui.page)||!ui.binding||ui.binding.busy||ui.binding.pending||event.target.closest?.('input,textarea'))return;
     const image=[...(event.clipboardData?.files||[])].find(file=>file.type.startsWith('image/'));
     if(!image)return;
     event.preventDefault();

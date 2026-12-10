@@ -102,7 +102,15 @@ G='08 · 账号操作与确认'
 for key,label,sc in [('add-confirm','添加账号 · 导入登录资料',None),('add-opening','添加账号 · 正在打开','adding-opening'),('add-waiting','添加账号 · 等待登录','adding-home'),('add-ready','添加账号 · 登录就绪','adding-ready'),('add-unchanged','添加账号 · 仍是原账号','adding-unchanged'),('add-existing','添加账号 · 已在清单','adding-existing'),('add-saving','添加账号 · 保存中','adding-saving'),('add-cancelling','添加账号 · 恢复原账号','adding-cancelling')]:add(G,key,label,route='add',scenario=sc)
 add(G,'add-done','添加账号 · 完成',route='add',
     steps=[click('start-add',wait=1100),{'simulate':'login','wait':750},{'waitFor':'[data-action="finish-add-view"]'}])
+add(G,'add-card','添加账号 · 账密 2FA 卡片',route='add',steps=[click('toggle-add-fields')],
+    note='同一张账号资料卡展开邮箱、密码和 2FA 密钥；左右边缘与底部双按钮同宽。')
 for key,label,sc in [('reauth','重新登录 · 重启确认','reauth'),('reauth-login','重新登录 · 等待验证','reauth-login'),('reauth-saving','重新登录 · 验证中','reauth-saving'),('reauth-cancelling','重新登录 · 恢复原账号','reauth-cancelling')]:add(G,key,label,route='reauth',scenario=sc,email='remote@example.com')
+add(G,'reauth-card','重新登录 · 账密 2FA 卡片',route='reauth',scenario='reauth-saved',email='work-02@example.com',
+    note='页面上直接可点开该账号的邮箱、密码与实时 2FA 验证码；卡片左右边缘与底部双按钮同宽。')
+add(G,'reauth-card-open','重新登录 · 展开账密 2FA 卡片',route='reauth',scenario='reauth-saved',email='work-02@example.com',
+    steps=[click('toggle-vault')])
+add(G,'reauth-card-empty','重新登录 · 未录入账密 2FA',route='reauth',scenario='reauth',email='remote@example.com',
+    steps=[click('toggle-vault')],note='未录入时给出补全入口，不显示空壳数据。')
 add(G,'switch-confirm','切换账号 · 确认',route='confirm')
 add(G,'relay-confirm','账号接力 · 确认',route='confirm',kind='relay')
 add(G,'switch-in-progress','切换账号 · 正在切换',route='confirm',scenario='switching')

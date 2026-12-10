@@ -106,6 +106,18 @@
         actions.some(button=>{const style=getComputedStyle(button);return style.fontSize!=='12px'||style.borderRadius!=='15px'||style.paddingInlineStart!=='10px'||style.paddingInlineEnd!=='10px';})){
         problems.push('流程底部操作区尺寸、对齐或分割线不一致');
       }
+      // One edge: every main card shares the action bar's left and right outline.
+      const content=surface.querySelector(':scope > :is(.sheet-body,.onboarding-main)');
+      const left=Math.min(...boxes.map(box=>box.left)), right=Math.max(...boxes.map(box=>box.right));
+      const contentStyle=getComputedStyle(content), contentBox=content.getBoundingClientRect();
+      const column=contentBox.width-parseFloat(contentStyle.paddingLeft)-parseFloat(contentStyle.paddingRight);
+      const cards=[...content.querySelectorAll('*')].filter(node=>{
+        const box=node.getBoundingClientRect(), style=getComputedStyle(node), radius=parseFloat(style.borderTopLeftRadius);
+        return box.width&&box.height&&!node.closest('[hidden]')&&radius>=8
+          &&!/rgba\(0, 0, 0, 0\)|transparent/.test(style.backgroundColor)
+          &&Math.abs(box.width-column)<1;
+      });
+      if(cards.some(node=>{const box=node.getBoundingClientRect();return Math.abs(box.left-left)>.5||Math.abs(box.right-right)>.5;}))problems.push('流程主卡片未与底部操作栏同宽');
     }
     const controls=[];
     for(const button of surface?.querySelectorAll('button,summary')||[]) {

@@ -633,7 +633,7 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 /* Full-panel onboarding: no empty roster/footer behind the first-use flow. */
 #home.is-onboarding { padding: 0; gap: 0; }
 .onboarding-head { display: flex; align-items: center; min-height: 64px; padding: 14px var(--flow-edge) 10px; gap: 8px; }
-.onboarding-main { flex: 1; min-height: 0; overflow-y: auto; padding: 12px var(--flow-content-edge) 18px; }
+.onboarding-main { flex: 1; min-height: 0; overflow-y: auto; padding: 12px var(--flow-edge) 18px; }
 .onboarding-main .eyebrow { font-size: 11px; }
 .flow-symbol { margin-top: 22px; }
 .flow-steps { display: flex; list-style: none; padding: 0; margin: 24px 0 18px; gap: 24px; }
@@ -1018,7 +1018,7 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .panel-list > .link-row:focus-visible, .panel-list > .settings-disclosure > summary:focus-visible { outline-offset:-2px; }
 .transfer-body .settings-disclosure > .disclosure-body { padding:var(--space-4) var(--space-6) var(--space-6); }
 .sheet-body.transfer-body { padding:var(--content-top) var(--panel-edge) var(--space-4); }
-.sheet-body.flow-body { padding: var(--space-6) var(--flow-content-edge) var(--space-4); }
+.sheet-body.flow-body { padding: var(--space-6) var(--flow-edge) var(--space-4); }
 .sheet-body.transfer-body.uninstall-body { padding-top:20px; }
 .authenticator-import > :is(.credential-hint,.transfer-error) { margin:0; }
 .authenticator-review { display:grid; gap:var(--space-2); min-width:0; }
@@ -1047,6 +1047,13 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 
 .add-body:has(#add-fields:not([hidden]) > .vault-details) { padding-bottom:0; }
 .add-material .vault-details { padding-bottom:0; }
+/* Re-login carries the account's own password and 2FA card, on the same row
+   geometry and column as every other flow card. */
+.flow-credential-card {
+  --detail-row-size:var(--height-action);
+  --detail-row-radius:calc(var(--detail-row-size) * var(--control-radius-ratio));
+  margin-top:18px;
+}
 .add-card { border-radius:var(--radius-card); }
 .add-import, .add-toggle { background:transparent; border:0; padding:0; cursor:pointer; }
 .add-import { display:flex; align-items:center; gap:inherit; flex:1; min-width:0; color:inherit; text-align:left; }
