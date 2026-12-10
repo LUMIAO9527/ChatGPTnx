@@ -289,14 +289,13 @@ class Remote:
         if ticket and not result['ticketPending']:
             self._ticket = None
             if ticket.get('mode') == 'wifi':
+                # The code is spent either way, so the temporary request for
+                # the LAN port ends here; only a recorded device keeps it.
+                self._wifi_want_until = 0.
                 fresh = live - previous
                 if fresh:
                     self._wifi_devices |= fresh
                     self._remember_wifi_devices()
-                else:
-                    # The code was used up, cancelled or timed out without a
-                    # phone joining: the request for the LAN port is over.
-                    self._wifi_want_until = 0.
         elif not self._wifi_devices <= live:
             # Only an authoritative upstream list may prune the roster.
             self._wifi_devices &= live
@@ -609,16 +608,19 @@ class Remote:
                 raise OSError('pairing_route_not_ready')
             if mode == 'wifi' and not self._open_wifi():
                 raise OSError('pairing_route_not_ready')
-        except OSError:
+            target, ca = (self._wifi.origin, self._wifi_ca) if mode == 'wifi' else (self._origin, '')
+            value = self._admin('/v1/pair', {'action': 'ticket', 'followAccount': True})
+            prefix = self._wifi.subnet.prefixlen if mode == 'wifi' else None
+            url = pair_parameters(mode,target,value['ticket'],ca=ca,prefix=prefix)
+            qr = qr_image(url)
+        except (OSError, ValueError, KeyError, http.client.HTTPException):
+            # A failed ticket must not leave the LAN port listening for a code
+            # that does not exist.
             if mode == 'wifi':
                 self._wifi_want_until = 0.
                 self._settle_wifi()
             raise
-        target, ca = (self._wifi.origin, self._wifi_ca) if mode == 'wifi' else (self._origin, '')
-        value = self._admin('/v1/pair', {'action': 'ticket', 'followAccount': True})
-        prefix = self._wifi.subnet.prefixlen if mode == 'wifi' else None
-        url = pair_parameters(mode,target,value['ticket'],ca=ca,prefix=prefix)
-        self._ticket = {'url': url, 'qr': qr_image(url), 'mode': mode,
+        self._ticket = {'url': url, 'qr': qr, 'mode': mode,
                         'expiresAt': int(time.time()) + value['expiresIn']}
 
     def request(self, action='status', payload=None, *, desktop_running=None):
@@ -684,12 +686,13 @@ class Remote:
                 return {**self._status(desktop_running), 'error': '操作未完成，请重试'}
 
     def _cancel(self):
-        if self._ticket:
-            try:
+        try:
+            if self._ticket:
                 self._set_devices(self._admin(payload={'action': 'cancelTicket'}))
-            finally:
-                self._ticket = None
-        # A cancelled code is no reason to keep listening on the LAN.
-        if not self._wifi_devices:
-            self._wifi_want_until = 0.
-        self._settle_wifi()
+        finally:
+            # A cancelled code is no reason to keep listening on the LAN, even
+            # when the upstream cancel itself fails.
+            self._ticket = None
+            if not self._wifi_devices:
+                self._wifi_want_until = 0.
+            self._settle_wifi()

@@ -142,6 +142,23 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(display_name('a@b.c 与 d@e.f', ''), 'a***@b.c 与 d***@e.f')
         self.assertEqual(redact('联系 backup@example.com 或 local-only'), '联系 b***@example.com 或 local-only')
 
+    def test_an_address_with_slash_or_quotes_in_its_local_part_is_masked(self):
+        # '/' is legal in an address local part; a narrowing character class
+        # used to let such an address through untouched.
+        for address, expected in (('a/@example.invalid', 'a***@example.invalid'),
+                                  ('/a@example.invalid', 'a***@example.invalid'),
+                                  ("o'brien@example.invalid", 'o***@example.invalid'),
+                                  ('first.last+tag@example.invalid', 'f***@example.invalid'),
+                                  ('x=y@example.invalid', 'x***@example.invalid')):
+            with self.subTest(address=address):
+                self.assertEqual(redact(address), expected)
+                self.assertNotIn(address.split('@')[0], expected.replace('***', ''))
+        service = Service(meta={'work-01@example.com': {'alias': '工作 a/@example.invalid'}},
+                          cache=[account('work-01@example.com')])
+        status = MobileBridge(service).status()
+        self.assertEqual(status['current']['name'], '工作 a***@example.invalid')
+        self.assertNotIn('a/@example.invalid', json.dumps(status, ensure_ascii=False))
+
     def test_resume_activity_never_carries_an_address_or_internal_id(self):
         service = Service(others=['backup@example.com'],
                           cache=[account('work-01@example.com'), account('backup@example.com')],
