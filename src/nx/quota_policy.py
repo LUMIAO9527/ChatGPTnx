@@ -55,11 +55,52 @@ def merge_quota(previous, result):
         return previous
     updated = {**previous, **result}
     for key in ('query_warning', 'http_status', 'request_id', 'server_error_code',
-                'phase', 'transport_error', 'timeout_ms', 'elapsed_ms'):
+                'phase', 'transport_error', 'timeout_ms', 'elapsed_ms',
+                'reset_details_skipped'):
         if key not in result:
             updated.pop(key, None)
     updated.update(paused=False, retry_at=None)
     return updated
+
+
+def refused(account):
+    """A backend verdict that outranks the percentage, which cannot express it."""
+    return account.get('allowed') is False or account.get('limit_reached') is True
+
+
+def credits_available(account):
+    """Usable credits need the backend's own declaration, never a guess.
+
+    A positive balance without an explicit has_credits declaration keeps the
+    previous percentage-based behaviour, so older persisted state is unchanged.
+    """
+    info = account.get('credit_info')
+    info = info if isinstance(info, dict) else {}
+    if info.get('status') == 'unlimited':
+        return True
+    if account.get('credits_declared') is not True:
+        return False
+    try:
+        return float(info.get('balance')) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def exhausted_windows(account):
+    """Windows a relay may treat as used up: percentage plus backend evidence.
+
+    A full-looking percentage is not proof of exhaustion when the backend still
+    allows the account or usable credits remain, so those reads never count as
+    an exhausted window on the percentage alone.
+    """
+    windows = [window for window in account.get('windows') or []
+               if isinstance(window, dict) and number(window.get('used'))
+               and window['used'] >= 100]
+    if not windows:
+        return []
+    if account.get('allowed') is True or credits_available(account):
+        return []
+    return windows
 
 def sanitize_cached_account(account):
     account = dict(account)
@@ -71,4 +112,13 @@ def sanitize_cached_account(account):
         account['fetched_at'] = None
     if not isinstance(account.get('plan'), str):
         account['plan'] = 'unknown'
+    # Older persisted records simply lack this evidence; a damaged value must
+    # degrade to "unknown" rather than look like a rejection.
+    for key in ('allowed', 'limit_reached', 'credits_declared'):
+        if key in account and type(account[key]) is not bool:
+            account[key] = None
+    if 'reject_reason' in account and not isinstance(account['reject_reason'], str):
+        account['reject_reason'] = None
+    if isinstance(account.get('reject_reason'), str) and len(account['reject_reason']) > 64:
+        account['reject_reason'] = None
     return account

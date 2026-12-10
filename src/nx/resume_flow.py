@@ -29,6 +29,39 @@ from .resume_policy import (ATTENTION_REASONS, RETRYABLE_REASONS,
                             AUTO_RETRY_PRE_DISPATCH, AUTO_RETRY_TURN_FAILURES,
                             auto_retry_delay, turn_failure_reason)
 
+# Local stage marks of one switch. They are only ever written to this journal
+# and the run log; no panel, setting or prompt shows them.
+TIMING_KEYS = ('event_at', 'preflight_at', 'alternate_at', 'cred_ready_at',
+               'client_ready_at', 'turn_started_at')
+TIMING_STAGES = (('event_at', 'preflight_at', 'event_to_preflight_ms'),
+                 ('preflight_at', 'cred_ready_at', 'preflight_to_cred_ms'),
+                 ('cred_ready_at', 'client_ready_at', 'cred_to_ready_ms'),
+                 ('client_ready_at', 'turn_started_at', 'ready_to_turn_ms'))
+
+
+def stage_marks(value):
+    """Keep only bounded numeric marks; a damaged journal never blocks a switch."""
+    if not isinstance(value, dict):
+        return {}
+    marks = {}
+    for key in TIMING_KEYS:
+        stamp = value.get(key)
+        if number(stamp) and 0 < stamp < 253402300800:
+            marks[key] = float(stamp)
+    return marks
+
+
+def stage_timings(marks):
+    """Four whole-millisecond stage durations; unknown stages stay absent."""
+    marks = marks if isinstance(marks, dict) else {}
+    timings = {}
+    for earlier, later, key in TIMING_STAGES:
+        start, end = marks.get(earlier), marks.get(later)
+        if number(start) and number(end) and end >= start:
+            timings[key] = int(round((end - start) * 1000))
+    return timings
+
+
 class ResumeCoordinator:
     """One NX worker acts in the existing desktop window, never an app-server."""
 
@@ -102,6 +135,8 @@ class ResumeCoordinator:
             for key in ('origin', 'target', 'source'):
                 if not isinstance(s.get(key), str):
                     s[key] = None
+            s['marks'] = stage_marks(s.get('marks'))
+            s['timings'] = stage_timings(s['marks'])
             unique = {}
             for raw_item in s['items']:
                 if not isinstance(raw_item, dict) or not all(THREAD_ID.fullmatch(str(raw_item.get(k, ''))) for k in ('thread_id', 'turn_id')):
@@ -332,7 +367,7 @@ class ResumeCoordinator:
         self.worker.start()
         self.wake.set()
 
-    def prepare(self, origin, target, source, active, failures=()):
+    def prepare(self, origin, target, source, active, failures=(), marks=None):
         now = time.time()
         with self.lock:
             self._prune()
@@ -350,7 +385,8 @@ class ResumeCoordinator:
                        'target': target, 'target_identity_key': self._target_identity(target),
                        'phase': 'switching', 'created_at': now,
                        'updated_at': now, 'switched_at': None, 'seen_at': None,
-                       'items': list(unique.values())}
+                       'marks': stage_marks(marks), 'items': list(unique.values())}
+            session['timings'] = stage_timings(session['marks'])
             self.sessions.append(session)
             self._save()
             return session['id']
@@ -360,6 +396,11 @@ class ResumeCoordinator:
             session = self._session(session_id)
             session['phase'] = 'resuming' if session['items'] else 'done'
             session['switched_at'] = session['updated_at'] = time.time()
+            marks = stage_marks(session.get('marks'))
+            # Credential write and read-back just completed under the gate.
+            marks.setdefault('cred_ready_at', session['switched_at'])
+            session['marks'] = marks
+            session['timings'] = stage_timings(marks)
             keys = {self._key(item) for item in session['items']}
             self.pending = [p for p in self.pending if self._key(p) not in keys]
             self._save()
@@ -751,12 +792,26 @@ class ResumeCoordinator:
                 elif self.current_email() != target:
                     state, reason = 'failed', 'account_changed'
                 else:
+                    # The client is ready at this point: the gate is free, no
+                    # transition is running and the target identity is verified.
+                    self._mark_ready(session_id)
                     try:
                         state, reason = self._continue(item)
                     except Exception as error:
                         self.log.warning('desktop_resume_error type=%s', type(error).__name__)
                         state, reason = 'failed', 'action_outcome_unknown'
             self._persist_outcome(session_id, item, state, reason)
+
+    def _mark_ready(self, session_id):
+        """Record the one local mark that separates preparation from dispatch."""
+        with self.lock:
+            session = next((s for s in self.sessions if s['id'] == session_id), None)
+            if session is None:
+                return
+            marks = stage_marks(session.get('marks'))
+            marks.setdefault('client_ready_at', time.time())
+            session['marks'] = marks
+            session['timings'] = stage_timings(marks)
 
     def _continue(self, item):
         """One channel per task; the caller already holds the single gate."""
@@ -821,6 +876,22 @@ class ResumeCoordinator:
                 if all(i['state'] in TERMINAL for i in session['items']):
                     session['phase'] = 'failed' if any(i['state'] == 'failed'
                                                       for i in session['items']) else 'done'
+                marks = stage_marks(session.get('marks'))
+                if live.get('observed_turn_id') and 'turn_started_at' not in marks:
+                    # The original thread's turn was observed to have started.
+                    marks['turn_started_at'] = time.time()
+                if marks:
+                    session['marks'] = marks
+                    session['timings'] = stage_timings(marks)
+                    timings = session['timings']
+                    if 'ready_to_turn_ms' in timings:
+                        self.log.info('resume_timing event_to_preflight_ms=%s '
+                                      'preflight_to_cred_ms=%s cred_to_ready_ms=%s '
+                                      'ready_to_turn_ms=%s',
+                                      timings.get('event_to_preflight_ms'),
+                                      timings.get('preflight_to_cred_ms'),
+                                      timings.get('cred_to_ready_ms'),
+                                      timings.get('ready_to_turn_ms'))
                 try:
                     self._save()
                     return
@@ -888,6 +959,11 @@ class ResumeCoordinator:
             if self._prune():
                 self._save()
             sessions = copy.deepcopy([s for s in self.sessions if s.get('items')])
+            # Stage marks stay in the journal and the log; the panel payload is
+            # unchanged, so no new field or control appears anywhere.
+            for session in sessions:
+                session.pop('marks', None)
+                session.pop('timings', None)
             waiting = self._waiting_session()
             if waiting:
                 sessions.append(waiting)
