@@ -50,9 +50,8 @@ def _codex_home(rollout):
 def task_exclusion(info):
     """Only user-visible top-level tasks participate, whatever client owns them.
 
-    Hidden subagent work, guardian reviews and archived rows stay out.  A task
-    owned by another client (Codex CLI, Orca) is not an exclusion any more: it
-    is continued through the terminal channel instead of the desktop one.
+    Hidden subagent work, guardian reviews and archived rows stay out.
+    Top-level Orca tasks still participate in account relay.
     """
     if info.get('kind') == 'subagent':
         return 'subagent_task'

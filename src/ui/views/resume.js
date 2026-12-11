@@ -51,7 +51,7 @@ window.NXResumeDisplay=(()=>{
       cli_resume_auth_failed:'接续回合账号认证失败，请在终端重新登录',
       cli_resume_unsupported:'原会话含跨账号不可解密的历史，请回原账号继续',
       external_managed:'外部工具正在自行选号，已避让',
-      owned_by_orca_native:'已由外部工具原生续跑接管',
+      owned_by_orca_native:'此会话由 Orca 负责接续',
       system_credential_shared:'外部工具正在使用系统凭据，自动接续已暂缓',
       resumed_turn_overloaded:'接续回合遇到模型繁忙',
       resumed_turn_network:'接续回合遇到网络错误',

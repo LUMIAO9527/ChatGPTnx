@@ -7,6 +7,7 @@ import sqlite3
 import time
 import unittest
 from contextlib import closing
+from subprocess import CompletedProcess
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
@@ -19,10 +20,10 @@ class AvoidanceTests(test_core.Fixture):
     event = staticmethod(lambda **extra: {'thread_id': str(uuid4()), 'turn_id': str(uuid4()),
                                           'created_at': int(time.time()) - 5, **extra})
 
-    def exhaust_current(self):
+    def exhaust_current(self, window=0):
         cache = self.service.state.get('cache')
         current = next(a for a in cache['accounts'] if a['email'] == 'a@example.com')
-        current['windows'][0]['used'] = 100
+        current['windows'][window]['used'] = 100
         current['fetched_at'] = int(time.time())
         self.service.state.update(cache=cache)
         return current
@@ -116,46 +117,87 @@ class AvoidanceTests(test_core.Fixture):
         self.assertEqual(len(sessions), 1)
         self.assertEqual(sessions[0]['target'], 'a@example.com')
 
-    def orca_limit_event(self):
+    def indexed_limit_event(self, originator='orca_desktop', source='vscode'):
         self.service._observe_desktop_account()
         stamp = int(time.time()) + 1
         event = {'thread_id': str(uuid4()), 'turn_id': str(uuid4()),
                  'started_at': stamp, 'completed_at': stamp}
         with closing(sqlite3.connect(self.paths.home / 'state_5.sqlite')) as db, db:
-            db.execute('CREATE TABLE threads (id, name, title, source, thread_source, agent_path, '
+            db.execute('CREATE TABLE IF NOT EXISTS threads (id, name, title, source, thread_source, agent_path, '
                        'rollout_path, originator, cwd, archived)')
             db.execute('INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,0)',
-                       (event['thread_id'], '任务', '任务', 'vscode', 'user', None, None,
-                        'orca_desktop', 'C:\\work'))
+                       (event['thread_id'], '任务', '任务', source, 'user', None, None,
+                        originator, 'C:\\work'))
         return event
 
     def test_owned_native_session_is_recorded_without_driving_it(self):
         self.service.set_preferences({'auto_relay': True})
-        event = self.orca_limit_event()
+        event = self.indexed_limit_event()
         with patch('nx.relay_scope.OrcaProfiles', return_value=self.orca(selected='managed')):
             self.service._record_usage_limit_events([event])
         self.assertEqual(self.traces(), [('skipped', 'owned_by_orca_native')])
         self.assertEqual(self.service.resumer.pending, [])
 
-    def test_orca_system_limit_queues_continuation_and_switches_without_cooldown(self):
+    def test_orca_system_5h_limit_switches_for_an_orca_only_failure(self):
+        event = self.indexed_limit_event()
+        self.switch_for_system_limit([event], window=0)
+        resumer = self.service.resumer
+        with patch('nx.cli_resume._run') as run, patch('nx.cli_resume.orca_worktrees') as worktrees:
+            self.assertEqual(resumer._continue(event), ('skipped', 'owned_by_orca_native'))
+            worktrees.assert_not_called()
+            run.assert_not_called()
+
+    def test_orca_system_weekly_limit_switches_and_only_continues_cli_and_desktop(self):
+        orca_event = self.indexed_limit_event()
+        cli_event = self.indexed_limit_event('codex_exec', 'exec')
+        desktop_event = self.indexed_limit_event('Codex Desktop')
+        self.switch_for_system_limit([orca_event, cli_event, desktop_event], window=1)
+        resumer = self.service.resumer
+        with patch('nx.resume_flow.attempt_continuation', return_value=('done', 'native_turn_resumed')) as desktop, \
+             patch('nx.cli_resume.orca_worktrees', return_value=[]) as worktrees, \
+             patch('nx.cli_resume._run', return_value=CompletedProcess(
+                 [], 0, stdout='{"type":"turn.completed"}\n', stderr='')) as run:
+            resumer.start()
+            try:
+                deadline = time.monotonic() + 4
+                while resumer.summary()['phase'] == 'resuming' and time.monotonic() < deadline:
+                    time.sleep(.015)
+            finally:
+                resumer.stop.set()
+                resumer.wake.set()
+                resumer.worker.join(timeout=4)
+            desktop.assert_called_once()
+            self.assertEqual(desktop.call_args.args[2]['thread_id'], desktop_event['thread_id'])
+            worktrees.assert_called_once()
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0][:4],
+                             ['codex', 'exec', 'resume', cli_event['thread_id']])
+        session, = resumer.details()
+        self.assertEqual(session['phase'], 'done')
+        self.assertEqual({item['thread_id']: (item['state'], item['reason']) for item in session['items']}, {
+            orca_event['thread_id']: ('skipped', 'owned_by_orca_native'),
+            cli_event['thread_id']: ('done', 'cli_resume_started'),
+            desktop_event['thread_id']: ('done', 'native_turn_resumed'),
+        })
+        self.assertEqual(resumer.summary()['failed'], 0)
+        self.assertFalse(resumer.retry_task(session['id'], orca_event['thread_id'])['ok'])
+
+    def switch_for_system_limit(self, events, window):
+        target = 'b@example.com'
+        test_core.atomic_bytes(self.paths.snapshot(target), test_core.auth(target, subject='fixture-b'))
         self.refresh()
         self.service.set_preferences({'auto_relay': True, 'task_continuation': True})
-        event = self.orca_limit_event()
-        self.exhaust_current()
+        self.exhaust_current(window)
         client = self.orca(selected='system')
         with patch('nx.relay_scope.OrcaProfiles', return_value=client), \
              patch('nx.core.takeover', side_effect=lambda: takeover(client)):
-            self.service._record_usage_limit_events([event])
+            self.service._record_usage_limit_events(events)
             queued = self.service.resumer.limit_groups()['a@example.com']['events']
-            self.assertEqual([item['turn_id'] for item in queued], [event['turn_id']])
+            self.assertEqual({item['turn_id'] for item in queued}, {event['turn_id'] for event in events})
             self.assertTrue(self.service.auto_relay_on_usage_limit('a@example.com', queued)['accepted'])
             self.wait()
-        self.assertEqual(self.accounts.current(), 'b@example.com')
+        self.assertEqual(test_core.identity(self.paths.auth)[0], target)
         self.assertLessEqual(self.service.auto_relay_retry_after, time.monotonic())
-        session, = self.service.resumer.sessions
-        self.assertEqual(session['phase'], 'resuming')
-        item, = session['items']
-        self.assertEqual(item['thread_id'], event['thread_id'])
 
 
 if __name__ == '__main__':
