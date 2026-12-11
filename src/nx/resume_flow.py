@@ -506,23 +506,6 @@ class ResumeCoordinator:
         self.log.info('resume_external_avoided reason=%s tasks=%d', reason, len(fresh))
         return True
 
-    def external_avoidance(self, session_id, reason):
-        """A prepared session whose switch lost the credential to another client."""
-        if reason not in EXTERNAL_REASONS:
-            return False
-        with self.lock:
-            session = self._session(session_id)
-            for item in session.get('items', []):
-                if item.get('state') not in TERMINAL:
-                    item['state'] = 'skipped'
-                    item['reason'] = reason
-                    self.claims.add(self._claim_key(item))
-            session['phase'] = 'skipped'
-            session['seen_at'] = session['updated_at'] = time.time()
-            self._save()
-        self.log.info('resume_external_avoided reason=%s', reason)
-        return True
-
     def _skip_external_work(self):
         """Recheck saved work against the current thread index before dispatch.
 
