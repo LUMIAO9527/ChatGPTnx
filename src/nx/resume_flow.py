@@ -803,6 +803,8 @@ class ResumeCoordinator:
         channel = continuation_channel(info)
         if channel is None:
             return 'skipped', task_exclusion(info)
+        if (info.get('originator') or '').casefold().startswith('orca'):
+            return 'skipped', 'owned_by_orca_native'
         if channel == 'desktop':
             return attempt_continuation(self.paths.home, self.paths.desktop_resume_ps1, item,
                                         self.stop, self.log)

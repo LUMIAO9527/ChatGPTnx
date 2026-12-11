@@ -34,8 +34,10 @@ def tearDownModule():
     if _windll_patch:
         _windll_patch.stop()
 
-def auth(email, extra=None):
+def auth(email, extra=None, *, subject=None):
     payload={'email':email, 'exp':1900000000, 'https://api.openai.com/auth':extra or {}}
+    if subject:
+        payload['sub'] = subject
     middle=base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip('=')
     return json.dumps({'tokens':{'id_token':'fixture.'+middle+'.not-signed','account_id':'fixture-'+email,
                                  'access_token':'synthetic-test-only',

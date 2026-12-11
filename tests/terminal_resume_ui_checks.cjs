@@ -62,11 +62,7 @@ fs.mkdirSync(output, {recursive:true});
         const body=page.locator('[data-disclosure="message"] .disclosure-body');
         const note=body.locator('p.resume-scope-note');
         assert.equal(await note.count(),1);
-        const text=await note.innerText();
-        assert(text.includes('桌面端'));
-        assert(text.includes('Codex 终端'));
-        assert(text.includes('不做摘要'));
-        assert(!text.includes('Orca'));
+        assert.equal(await note.innerText(),'支持桌面端与 Codex 终端');
         assert.equal(await body.locator('[data-key="resume_transport"]').count(),0);  // no mode switch
         assert.equal(await body.locator('[data-key="task_continuation"]').count(),1);
         assert.equal(await body.locator('#resume-message').count(),1);
@@ -84,11 +80,13 @@ fs.mkdirSync(output, {recursive:true});
           '已在 Codex 终端接续原会话',
           '外部工具正在自行选号，已避让',
           '外部工具正在使用系统凭据，自动接续已暂缓',
-          '已由外部工具原生续跑接管',
+          '此会话由 Orca 负责接续',
           '原会话含跨账号不可解密的历史，请回原账号继续',
         ]);
         // A skipped row still shows why, and never offers a retry button.
         const skipped=rows.nth(1);
+        assert.equal(await rows.nth(3).locator('.state-skipped').count(),1);
+        assert.equal(await rows.nth(3).locator('[data-action="retry-resume-task"]').count(),0);
         assert.equal(await skipped.locator('.state-skipped').count(),1);
         assert.equal(await skipped.locator('[data-action="retry-resume-task"]').count(),0);
         assert((await skipped.locator('.resume-inline-task').getAttribute('title'))

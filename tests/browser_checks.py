@@ -136,10 +136,14 @@ const sectionRadius=getComputedStyle(document.querySelector('.section-link')).bo
   check('detail/collapsed-fits-without-scrolling',detail.scrollHeight-detail.clientHeight<=1,[detail.scrollHeight,detail.clientHeight]);
   const detailWidth=detail.clientWidth,compactWidth=box('.detail-compact').width;
   resetRow.click();await wait(50);
-  check('detail/banked-expands-individual-expiries',document.querySelectorAll('.reset-credit').length===2&&
-        document.querySelectorAll('.reset-credit strong').length===2&&
-        [...document.querySelectorAll('.reset-credit')].every(row=>box(row).height<=42&&row.textContent.includes('2026/'))&&
-        document.querySelector('.reset-summary')?.getAttribute('aria-expanded')==='true');
+  const resetCredits=[...document.querySelectorAll('.reset-credit')];
+  const demoState=window.NXDemo.state();
+  const resetExpiries=demoState.accounts.find(a=>a.email===demoState.current).banked_resets.items.map(item=>
+    new Date(item.expires_at*1000).toLocaleString('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false})+' 到期');
+  check('detail/banked-expands-individual-expiries',resetCredits.length===2&&
+        resetCredits.every((row,i)=>box(row).height<=42&&row.querySelector('strong')?.textContent===resetExpiries[i])&&
+        document.querySelector('.reset-summary')?.getAttribute('aria-expanded')==='true',
+        [resetCredits.map(row=>row.querySelector('strong')?.textContent),resetExpiries]);
   document.querySelector('.account-editor summary').click();await wait(50);
   check('detail/opening-editor-closes-reset',document.querySelector('.account-editor details').open&&!document.querySelector('.reset-credit-details'));
   document.querySelector('.reset-summary').click();await wait(50);
