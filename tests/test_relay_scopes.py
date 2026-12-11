@@ -8,10 +8,9 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import test_core
-from nx.core import TERMINAL_SYSTEM_BUSY
 from nx.quota import normalize_limits
 from nx.relay_scope import (SELF_MANAGING_NOTICE, OrcaProfiles, SelfManaging, TerminalProfiles,
-                            choose)
+                            choose, native_continuation)
 from nx.storage import atomic_bytes, identity
 
 
@@ -109,6 +108,19 @@ class RelayScopeTests(test_core.Fixture):
         self.assertNotIn('Orca', str(raised.exception))
         self.assertEqual(calls, [])
 
+    def test_native_continuation_needs_an_orca_managed_account(self):
+        auto, _, calls = self.orca_fixture(auto=True, name='orca-auto')
+        self.assertTrue(native_continuation(auto))
+        self.assertEqual(calls, [])
+        manual, selected, _ = self.orca_fixture()
+        for selector, expected in (('first', True), ('system', False), (None, False)):
+            with self.subTest(selector=selector):
+                selected[0] = selector
+                self.assertIs(native_continuation(manual), expected)
+        with patch.object(auto, 'profile_settings', return_value={
+                'automaticAccountSwitching': True, 'nativeChatAutoContinueAfterUsageLimit': False}):
+            self.assertFalse(native_continuation(auto))
+
     def test_self_managed_external_tool_is_reported_generically_and_cleared(self):
         connector, _, calls = self.orca_fixture(auto=True)
         self.service.set_preferences({'auto_relay': True})
@@ -169,16 +181,6 @@ class RelayScopeTests(test_core.Fixture):
         self.assertFalse(self.service.set_preferences({'terminal_profiles': 'relative-profiles'})['ok'])
         self.assertFalse(self.service.set_preferences({'terminal_profiles': str(self.paths.home)})['ok'])
         self.assertFalse(self.service.set_preferences({'orca_relay': True})['ok'])
-
-    def test_system_credential_ownership_surfaces_a_generic_notice(self):
-        with patch('nx.core.subprocess.run') as run:
-            run.return_value = type('R', (), {'returncode': 3})()
-            with self.assertRaisesRegex(RuntimeError, '外部工具'):
-                self.service._powershell('-AutomaticFrom', 'a@example.com', '-To', 'b@example.com')
-        self.assertEqual(self.service.get_data()['terminal_relay'], {'notice': TERMINAL_SYSTEM_BUSY})
-        self.assertNotIn('Orca', TERMINAL_SYSTEM_BUSY)
-        self.assertTrue(self.service.set_preferences({'auto_relay': False})['ok'])
-        self.assertEqual(self.service.get_data()['terminal_relay'], {})
 
     def test_orca_system_selection_does_not_query_or_replace_shared_credentials(self):
         connector, selected, calls = self.orca_fixture()

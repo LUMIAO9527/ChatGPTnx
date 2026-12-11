@@ -87,7 +87,6 @@ class WorkspaceTests(unittest.TestCase):
 $ErrorActionPreference='Stop'
 $Utf8=New-Object Text.UTF8Encoding($false)
 $AuthFile=Join-Path $env:NX_TEST_ROOT 'auth.json'
-$SystemAuthFile=Join-Path $env:USERPROFILE '.codex\auth.json'
 $SnapshotDir=Join-Path $env:NX_TEST_ROOT 'snapshots'
 $DataDir=Join-Path $SnapshotDir 'recovery'
 $tokens=$null; $errors=$null
@@ -346,25 +345,25 @@ exit 0
         backup = self.snapshots/'recovery/desktop-workspace-recovery.json'
         self.assertNotIn(b'old-private', backup.read_bytes())
 
-    def test_automatic_switch_respects_orca_ownership_before_stopping_desktop(self):
-        before = self.auth.read_bytes()
+    def test_automatic_switch_can_replace_system_auth_while_orca_is_running(self):
+        target = credential('new-user', 'new-account', 'new@example.com')
         self.snapshots.mkdir()
-        (self.snapshots/'new@example.com.json').write_bytes(credential('new-user', 'new-account', 'new@example.com'))
+        (self.snapshots/'new@example.com.json').write_bytes(target)
         output = self.invoke(r"""
 $To='new@example.com'; $AutomaticFrom='old@example.com'
 $ExpectedAuth=Byte-Hash ([IO.File]::ReadAllBytes($AuthFile))
 $ExpectedTarget=Byte-Hash ([IO.File]::ReadAllBytes((Join-Path $SnapshotDir 'new@example.com.json')))
 $QuotaValidUntil=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+60
 $SystemAuthFile=$AuthFile
-function Get-Process { 'Orca fixture' }
-function Session-AppProcesses { 'desktop fixture' }
-function Stop-App { Write-Output 'unexpected desktop stop' }
+function Get-Process { param($Name) if ($Name -eq 'Orca') { 'Orca fixture' } }
+function Session-AppProcesses {}
+function Stop-App { throw 'Unexpected desktop stop' }
+function Start-App { throw 'Unexpected desktop launch' }
 $full=[IO.File]::ReadAllText($env:NX_TEST_SCRIPT)
 Invoke-Expression $full.Substring($full.IndexOf('if ($RestoreProjects -and'))
-""", success=False)
-        self.assertEqual(output, '')
-        self.assertEqual(self.auth.read_bytes(), before)
-        self.assertFalse((self.snapshots/'recovery').exists())
+""")
+        self.assertIn('Local credential operation completed.', output)
+        self.assertEqual(self.auth.read_bytes(), target)
 
     def test_automatic_switch_preserves_external_replacement_during_desktop_stop(self):
         external = credential('new-login', 'different-workspace', 'old@example.com')

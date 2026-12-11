@@ -49,18 +49,8 @@ class SaveFailure(RuntimeError):
         self.code = code
 
 
-class SystemCredentialBusy(RuntimeError):
-    """Another client holds the shared credential; an automatic write stops."""
-
-    def __init__(self):
-        super().__init__(TERMINAL_SYSTEM_BUSY)
-
-
 LOCATION_MARKER = '.chatgptnx-location'
 LOCATION_SCHEMA = 1
-# Shown only while another tool really owns account selection. Wording stays
-# vendor-neutral because any Codex client can write the same credential path.
-TERMINAL_SYSTEM_BUSY = '检测到外部工具正在使用系统凭据，自动接力已暂缓'
 # How long a freshly started launcher must stay alive before the restart is
 # considered handed off. The old core still owns the single-instance mutex
 # briefly, so a new core may spend that window retrying acquisition.
@@ -272,22 +262,15 @@ class Service:
 
     def _powershell(self, *args):
         neutral_cwd = os.environ.get('WINDIR') or os.environ.get('SystemRoot')
-        system_auth = (Path.home() / '.codex').resolve() / 'auth.json'
         with self.remote.account_change():
             # The relaunched desktop can inherit output handles and outlive PowerShell.
             result = subprocess.run(['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive',
                                      '-ExecutionPolicy', 'Bypass', '-File', str(self.paths.ps1),
                                      '-AuthFile', str(self.paths.auth),
-                                     '-SystemAuthFile', str(system_auth),
                                      '-SnapshotDir', str(self.paths.snapshots), *args],
                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL,
                                     timeout=120, creationflags=NO_WINDOW, cwd=neutral_cwd)
-        if result.returncode == 3 and '-AutomaticFrom' in args:
-            # Another client owns the shared system credential right now; the
-            # transaction stopped before writing, so wait instead of competing.
-            self._terminal_notice_set('system', TERMINAL_SYSTEM_BUSY)
-            raise SystemCredentialBusy()
         if result.returncode:
             # Never put raw stdout/stderr or credential contents in diagnostics.
             raise RuntimeError(f'本地账号操作失败（退出码 {result.returncode}）；请检查桌面端路径或文件占用')
@@ -385,10 +368,6 @@ class Service:
                                         'started_at': started_at, 'finished_at': time.time()}
                     if source in ('auto', 'auto-limit'):
                         self.auto_relay_retry_after = time.monotonic() + 15
-                        if isinstance(error, SystemCredentialBusy):
-                            # A held credential does not free itself in 15
-                            # seconds; wait for the account or window to change.
-                            self.auto_relay_retry_after = time.monotonic() + 1800
                 self.log.warning('operation_failed kind=%s source=%s type=%s',
                                  kind, source or 'direct', type(error).__name__)
             finally:
@@ -1442,16 +1421,10 @@ class Service:
                             self.state.change('relay_wait', lambda value:
                                 None if value and value['email'] == email else
                                 {**value, 'origin': email} if value else None)
-                    except Exception as error:
+                    except Exception:
                         if session_id:
                             if self.accounts.current() == email:
                                 self.resumer.switched(session_id)
-                            elif automatic and isinstance(error, SystemCredentialBusy):
-                                # The shared credential stayed with the other client.
-                                # Record it once as an avoidance, not as a failure.
-                                self._terminal_notice_set('external', TERMINAL_SYSTEM_BUSY)
-                                self.resumer.external_avoidance(session_id,
-                                                               'system_credential_shared')
                             else:
                                 self.resumer.switch_failed(session_id)
                         raise
@@ -1459,8 +1432,6 @@ class Service:
                         self.resumer.switched(session_id)
                     else:
                         self.resumer.discard_origin(previous)
-                if automatic:
-                    self._terminal_notice_clear('system')
                 if source == 'auto' and exhaustion_key:
                     self.auto_relay_attempt = exhaustion_key
             finally:
@@ -1703,7 +1674,7 @@ class Service:
             if taken:
                 # Another client already owns selection/credential: record the
                 # avoidance once per turn and stop polling this origin. Never
-                # re-arm the short retry that produced the exit-3 storm.
+                # re-arm retries for this turn.
                 self.resumer.note_external_avoidance(events, observed_current, taken.reason)
                 self.log.info('auto_relay_external_avoided reason=%s', taken.reason)
                 return {'ok': True, 'accepted': False, 'reason': taken.reason}

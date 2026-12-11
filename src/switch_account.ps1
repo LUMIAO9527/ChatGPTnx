@@ -12,7 +12,6 @@ param(
     [switch]$DryRun,
     [switch]$RestoreProjects,
     [string]$AuthFile = (Join-Path $env:USERPROFILE '.codex\auth.json'),
-    [string]$SystemAuthFile = (Join-Path $env:USERPROFILE '.codex\auth.json'),
     [Parameter(Mandatory=$true)]
     [string]$SnapshotDir,
     [string]$AppAumid = 'OpenAI.Codex_2p2nqsd0c76g0!App'
@@ -496,14 +495,7 @@ function Session-AppProcesses {
     @(Get-Process -Name ChatGPT -ErrorAction SilentlyContinue |
         Where-Object { $_.SessionId -eq $session })
 }
-function Orca-CanUseSystemAuth {
-    if ([IO.Path]::GetFullPath($AuthFile) -ine [IO.Path]::GetFullPath($SystemAuthFile)) { return $false }
-    # Orca's selector applies to future launches. A managed selection does not
-    # establish that already launched Codex sessions have left the system home.
-    return @(Get-Process -Name Orca -ErrorAction SilentlyContinue).Count -gt 0
-}
-function Assert-AutomaticOwnership {
-    if (Orca-CanUseSystemAuth) { throw 'Orca can use the system credential' }
+function Assert-AutomaticSwitch {
     if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge $QuotaValidUntil) {
         throw 'Quota confirmation expired during automatic account switch'
     }
@@ -601,8 +593,7 @@ if ($Snapshot) { $null = Save-Snapshot; Write-Output 'Snapshot saved.'; exit 0 }
 # desktop the user opened or closed while the switch was being prepared.
 $useDesktop = @(Session-AppProcesses).Count -gt 0
 if ($AutomaticFrom) {
-    if (Orca-CanUseSystemAuth) { exit 3 }
-    Assert-AutomaticOwnership
+    Assert-AutomaticSwitch
     Assert-AuthVersion $AuthFile $ExpectedAuth
     if ((Read-Identity $AuthFile).Email -ine $AutomaticFrom) { throw 'Active account changed before automatic relay' }
 }
@@ -661,7 +652,7 @@ try {
         }
     } elseif (-not $RestoreProjects) {
         if ($AutomaticFrom) {
-            $verify = { Assert-AutomaticOwnership }
+            $verify = { Assert-AutomaticSwitch }
             if (-not $previousHash) { throw 'Active credential disappeared during account switch' }
         } else { $verify = $null }
         $authVersion = if ($previousHash) { $previousHash } else { 'missing' }

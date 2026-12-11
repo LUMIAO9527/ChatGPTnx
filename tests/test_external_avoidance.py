@@ -7,12 +7,12 @@ import sqlite3
 import time
 import unittest
 from contextlib import closing
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import test_core
-from nx.core import TERMINAL_SYSTEM_BUSY, SystemCredentialBusy
-from nx.relay_scope import SELF_MANAGING_NOTICE, SHARED_SERVERS_NOTICE, Takeover
+from nx.relay_scope import (SELF_MANAGING_NOTICE, SHARED_SERVERS_NOTICE, OrcaProfiles,
+                            Takeover, takeover)
 
 
 class AvoidanceTests(test_core.Fixture):
@@ -31,13 +31,28 @@ class AvoidanceTests(test_core.Fixture):
         return [(item['state'], item['reason']) for session in self.service.resumer.sessions
                 for item in session['items']]
 
+    def orca(self, selected=None, **settings):
+        client = OrcaProfiles(self.paths.root, 'fixture')
+        client._profile_settings = Mock(return_value=('fixture', {
+            'automaticAccountSwitching': False,
+            'experimentalSharedCodexServers': False,
+            'nativeChatAutoContinueAfterUsageLimit': True,
+            **settings,
+        }))
+        client._command = Mock(return_value={
+            'activeAccountIdsByRuntime': {'host': selected},
+            'accounts': [{'id': 'managed', 'email': 'a@example.com',
+                          'workspaceAccountId': 'fixture', 'managedHomeRuntime': 'host'}],
+        })
+        return client
+
     def test_self_managing_client_is_recorded_once_and_never_switched(self):
         self.refresh()
         self.service.set_preferences({'auto_relay': True})
         self.exhaust_current()
         events = [self.event(), self.event()]
-        taken = Takeover('external_managed', SELF_MANAGING_NOTICE)
-        with patch('nx.core.takeover', return_value=taken), \
+        client = self.orca(automaticAccountSwitching=True)
+        with patch('nx.core.takeover', side_effect=lambda: takeover(client)), \
              patch.object(self.service, '_switch') as switch, \
              patch.object(self.service, '_refresh') as refresh:
             result = self.service.auto_relay_on_usage_limit('a@example.com', events)
@@ -54,40 +69,18 @@ class AvoidanceTests(test_core.Fixture):
         self.refresh()
         self.service.set_preferences({'auto_relay': True})
         self.exhaust_current()
-        taken = Takeover('system_credential_shared', SHARED_SERVERS_NOTICE)
-        with patch('nx.core.takeover', return_value=taken), \
-             patch.object(self.service, '_switch') as switch:
+        client = self.orca(experimentalSharedCodexServers=True)
+        with patch('nx.core.takeover', side_effect=lambda: takeover(client)), \
+             patch.object(self.service, '_switch') as switch, \
+             patch.object(self.service, '_refresh') as refresh:
             result = self.service.auto_relay_on_usage_limit('a@example.com', [self.event()])
             self.assertEqual(result['reason'], 'system_credential_shared')
             switch.assert_not_called()
+            refresh.assert_not_called()
         data = self.service.get_data()
         self.assertEqual(data['terminal_relay']['notice'], SHARED_SERVERS_NOTICE)
         self.assertEqual(data['settings']['auto_relay'], True)
         self.assertEqual(self.traces(), [('skipped', 'system_credential_shared')])
-
-    def test_exit_three_records_avoidance_and_stops_the_retry_storm(self):
-        self.refresh()
-        self.service.set_preferences({'auto_relay': True})
-        self.exhaust_current()
-
-        def runner(*args):
-            raise SystemCredentialBusy()
-
-        self.service.runner = runner
-        events = [self.event()]
-        with patch('nx.core.takeover', return_value=None):
-            self.assertTrue(self.service.auto_relay_on_usage_limit('a@example.com', events)['accepted'])
-            self.wait()
-            self.assertEqual(self.traces(), [('skipped', 'system_credential_shared')])
-            self.assertEqual(len(self.service.resumer.sessions), 1)
-            self.assertNotIn('switch_failed', {item['reason'] for session in self.service.resumer.sessions
-                                               for item in session['items']})
-            # The next automatic attempt is minutes away, not fifteen seconds.
-            self.assertGreater(self.service.auto_relay_retry_after - time.monotonic(), 600)
-            self.assertEqual(self.service.auto_relay_on_usage_limit('a@example.com', events)['reason'],
-                             'cooldown')
-            self.assertEqual(len(self.service.resumer.sessions), 1)
-        self.assertEqual(self.service.get_data()['terminal_relay']['notice'], TERMINAL_SYSTEM_BUSY)
 
     def test_manual_switch_is_never_blocked_by_external_ownership(self):
         self.refresh()
@@ -123,8 +116,7 @@ class AvoidanceTests(test_core.Fixture):
         self.assertEqual(len(sessions), 1)
         self.assertEqual(sessions[0]['target'], 'a@example.com')
 
-    def test_owned_native_session_is_recorded_without_driving_it(self):
-        self.service.set_preferences({'auto_relay': True})
+    def orca_limit_event(self):
         self.service._observe_desktop_account()
         stamp = int(time.time()) + 1
         event = {'thread_id': str(uuid4()), 'turn_id': str(uuid4()),
@@ -135,11 +127,35 @@ class AvoidanceTests(test_core.Fixture):
             db.execute('INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,0)',
                        (event['thread_id'], '任务', '任务', 'vscode', 'user', None, None,
                         'orca_desktop', 'C:\\work'))
-        with patch('nx.core.native_continuation', return_value=True), \
-             patch('nx.core.takeover', return_value=None):
+        return event
+
+    def test_owned_native_session_is_recorded_without_driving_it(self):
+        self.service.set_preferences({'auto_relay': True})
+        event = self.orca_limit_event()
+        with patch('nx.relay_scope.OrcaProfiles', return_value=self.orca(selected='managed')):
             self.service._record_usage_limit_events([event])
         self.assertEqual(self.traces(), [('skipped', 'owned_by_orca_native')])
         self.assertEqual(self.service.resumer.pending, [])
+
+    def test_orca_system_limit_queues_continuation_and_switches_without_cooldown(self):
+        self.refresh()
+        self.service.set_preferences({'auto_relay': True, 'task_continuation': True})
+        event = self.orca_limit_event()
+        self.exhaust_current()
+        client = self.orca(selected='system')
+        with patch('nx.relay_scope.OrcaProfiles', return_value=client), \
+             patch('nx.core.takeover', side_effect=lambda: takeover(client)):
+            self.service._record_usage_limit_events([event])
+            queued = self.service.resumer.limit_groups()['a@example.com']['events']
+            self.assertEqual([item['turn_id'] for item in queued], [event['turn_id']])
+            self.assertTrue(self.service.auto_relay_on_usage_limit('a@example.com', queued)['accepted'])
+            self.wait()
+        self.assertEqual(self.accounts.current(), 'b@example.com')
+        self.assertLessEqual(self.service.auto_relay_retry_after, time.monotonic())
+        session, = self.service.resumer.sessions
+        self.assertEqual(session['phase'], 'resuming')
+        item, = session['items']
+        self.assertEqual(item['thread_id'], event['thread_id'])
 
 
 if __name__ == '__main__':

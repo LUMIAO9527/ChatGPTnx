@@ -74,9 +74,13 @@ def native_continuation(client=None):
         if not client.available():
             return False
         settings = client.profile_settings()
+        if settings.get('nativeChatAutoContinueAfterUsageLimit') is not True:
+            return False
+        if settings.get('automaticAccountSwitching') is True:
+            return True
+        return client.read().current is not None
     except ScopeUnavailable:
         return False
-    return settings.get('nativeChatAutoContinueAfterUsageLimit') is True
 
 
 @dataclass(frozen=True)
