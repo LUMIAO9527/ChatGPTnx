@@ -42,7 +42,8 @@ class SurfaceBuildTests(unittest.TestCase):
         src=(ROOT/'src/ui/views/usage.js').read_text(encoding='utf-8')
         self.assertIn('usage-context',src)
         self.assertIn('usage-summary',src)
-        self.assertIn('accountIdentity(',src)
+        self.assertIn('accountCard(',src)
+        self.assertIn('usage-platforms',src)
         self.assertIn('usage-accounts',src)
 
 if __name__=='__main__':unittest.main()

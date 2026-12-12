@@ -178,6 +178,8 @@ class Service:
         with credential_store_lock(paths.snapshots):
             recover(paths)
         self.paths, self.accounts, self.state = paths, Accounts(paths), State(paths)
+        from .multi_agent_usage import MultiAgentUsage
+        self.multi_agent_usage = MultiAgentUsage(paths.home)
         from .remote import Remote
         self.remote = Remote(paths)
         from .account_vault import Vault, VaultError
@@ -2403,6 +2405,30 @@ class Service:
         cancel = threading.Event()
         return self.begin('usage', None, lambda: self._load_usage(targets, cancel),
                           interruptible=True, cancel_event=cancel)
+
+    def read_agent_usage(self, days=30, platform='all', account=None, force=False, include_activity=True):
+        from .multi_agent_usage import combine_activity
+        report = self.multi_agent_usage.report(days, platform, None if include_activity and platform == 'codex' else account,
+                                               force=force is True)
+        if include_activity:
+            activity = self.read_usage_all(days) if platform in ('all', 'codex') else None
+            return combine_activity(report, activity, days=days, account=account)
+        return report
+
+    def refresh_usage_scope(self, email=None):
+        targets = self.accounts.all()
+        if email is not None:
+            if email not in targets:
+                return {'ok': False, 'error': '账号不存在'}
+            targets = [email]
+        cancel = threading.Event()
+
+        def work():
+            self._load_usage(targets, cancel)
+            if not cancel.is_set():
+                self._refresh(targets, cancel)
+
+        return self.begin('usage', email, work, interruptible=True, cancel_event=cancel)
 
     def get_subscription(self, email, force=False):
         if email not in self.accounts.all():

@@ -10,6 +10,46 @@ window.NXDemo = (() => {
   let holdExpiredPair = false;
   let state, usages, archives=[], resumeDetails=[], serial=0, failNext=false, previous=null, generation=0;
   const sec=()=>Math.floor(Date.now()/1000);
+  function demoAgentUsage(days) {
+    const {aggregate}=window.NXMath, end=Date.now();
+    const config={
+      antigravity:['本机订阅账号',26000,['gemini-3.1-flash-lite','claude-sonnet-4-6'],'USD'],
+      dsh:['本机账号',17000,['deepseek-v4-pro','deepseek-v4-flash'],'CNY'],
+      claude:['本机账号',11500,['claude-sonnet-4-6','claude-haiku-4-5'],'USD'],
+    };
+    const format=(tokens,models,currency)=>{
+      const cached=Math.floor(tokens*.55), input=Math.floor(tokens*.38);
+      return {tokens:String(tokens),input:String(input),cached:String(cached), output:String(tokens-input-cached),
+        models:models.map((name,i)=>({name,tokens:String(i?Math.floor(tokens*.22):tokens-Math.floor(tokens*.22))})),
+        costs:[{currency,amount:(tokens*(currency==='CNY'?2.4:1.1)/1e6).toFixed(2),unpriced_models:[]}]};
+    };
+    const rows=Object.entries(config).map(([id,[name,level,models,currency]],j)=>{
+      const history=Array.from({length:44},(_,i)=>{
+        const d=new Date(end);
+        d.setDate(d.getDate()-43+i);
+        const date=[d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-');
+        return {date,complete:true,tokens:String(Math.round(level*(.15+Math.abs(Math.sin(i*.65+j))*1.8)))};
+      });
+      const daily=history.slice(days==='all'?0:-days),total=xs=>xs.reduce((n,d)=>n+Number(d.tokens),0);
+      return {id,name,platform:id,daily,lifetime_tokens:String(total(history)),...format(total(daily),models,currency)};
+    });
+    const bucket=(window,remaining_fraction,offset)=>({window,remaining_fraction,reset_time:offset?new Date(end+offset*3600000).toISOString():null});
+    rows[0].quota={updated_at:Math.floor(end/60000)*60,groups:[
+      {name:'Gemini',buckets:[bucket('5h',.84,2),bucket('weekly',.17,71)]},
+      {name:'Claude & GPT',buckets:[bucket('5h',1,0),bucket('weekly',.62,84)]},
+    ]};
+    const codex_accounts={};
+    for(const a of state.accounts){
+      const item=aggregate([a],usages,days);
+      const tokens=Number(days==='all'?item.total_tokens:item.period.recorded_tokens);
+      if(tokens)codex_accounts[a.identity_key]=format(tokens,['gpt-5.4','gpt-5.3-codex'],'USD');
+    }
+    const entries=Object.values(codex_accounts),total=entries.reduce((sum,a)=>sum+Number(a.tokens),0);
+    const codex=format(total,['gpt-5.4','gpt-5.3-codex'],'USD');
+    const costs=['USD','CNY'].map(currency=>({currency,unpriced_models:[],
+      amount:[...rows,codex].flatMap(r=>r.costs).filter(c=>c.currency===currency).reduce((n,c)=>n+Number(c.amount),0).toFixed(2)}));
+    return {rows,available:{codex:true,antigravity:true,dsh:true,claude:true},stats:{codex,codex_accounts},costs};
+  }
   function demoCode(moment,offset=0) {
     const remain=30-moment%30;
     return {code:String(100000+(Math.floor(moment/30)+offset)%900000),remain,code_expires_at:moment+remain};
@@ -275,7 +315,9 @@ window.NXDemo = (() => {
         state.resume={id:session.id,phase:'resuming',done:0,failed:0,total:session.items.length};
         return {ok:true};}
       case 'read_usage_all':if(state.demo_usage_loading)return null;return window.NXMath.aggregate([...state.accounts,...archives.map(x=>({...x.account,archived:true}))],usages,args[0]||30);
+      case 'read_agent_usage':return demoAgentUsage(args[0]||30);
       case 'read_usage':return clone(usages[email]||null);
+      case 'refresh_usage_scope':return call(email?'get_usage':'get_usage_all',...(email?[email,true]:[true]));
       case 'get_usage_all':
         if(!args[0])return {ok:true,accepted:false};
         return operation('usage',null,()=>state.accounts.forEach(a=>{if(usages[a.email]?.ok)usages[a.email].fetched_at=sec();}));

@@ -646,6 +646,9 @@ class Bridge:
     def restore(self, key): return self._service.restore(key)
     def get_usage_all(self, force=False): return self._service.get_usage_all(force)
     def read_usage_all(self, days=30): return self._service.read_usage_all(days)
+    def read_agent_usage(self, days=30, platform='all', account=None, force=False, include_activity=True):
+        return self._service.read_agent_usage(days, platform, account, force, include_activity)
+    def refresh_usage_scope(self, email=None): return self._service.refresh_usage_scope(email)
     def get_subscription(self, email, force=False): return self._service.get_subscription(email, force)
     def resize_panel(self, view='home'):
         if view not in ('home', 'workspace'):

@@ -22,7 +22,7 @@
   let data = {accounts:[], current:null, updated:null, settings:{...defaults}, hotkeys:[], location:window.NX_SETUP||null};
   let workflowResume = false;
   let lastLoginResult = '';
-  const ui = {page:null, email:null, locationTarget:null, history:[], scope:'all', days:30, usage:null, usageRevision:-1, submitted:null, recording:null, switchKind:'manual', quotaMetric:'quota', quotaScope:'relay', resumeDetails:[], resumePage:1, resumeClearConfirm:false, resumeClearPending:false, settingsScrollFloor:0, resumeExpanded:new Set(), resumeCollapsed:new Set(), resetExpanded:new Set(), vaultExpanded:new Set(), vaultReveal:null, vaultDraft:'', vaultEditor:null, disclosures:new Set(), collectionPages:{}, inlineLoading:{archives:'idle'}, inlineRequests:{}, messageDraft:null, metaDrafts:new Map(), fieldRevisions:new Map(),
+  const ui = {page:null, email:null, locationTarget:null, history:[], scope:'all', usagePlatform:'all', agentUsage:null, agentUsageDays:null, agentRefreshing:false, days:30, usage:null, usageRevision:-1, submitted:null, recording:null, switchKind:'manual', quotaMetric:'quota', quotaScope:'relay', resumeDetails:[], resumePage:1, resumeClearConfirm:false, resumeClearPending:false, settingsScrollFloor:0, resumeExpanded:new Set(), resumeCollapsed:new Set(), resetExpanded:new Set(), vaultExpanded:new Set(), vaultReveal:null, vaultDraft:'', vaultEditor:null, disclosures:new Set(), collectionPages:{}, inlineLoading:{archives:'idle'}, inlineRequests:{}, messageDraft:null, metaDrafts:new Map(), fieldRevisions:new Map(),
     binding:null,terminalProfilesDraft:null};
   let connected = false, bridgeError = '', acting = false, nativeDialog = false, previousFocus = null, previousFocusKey = null, freshSignature = '', lastErrorId = '', pollTimer = null, panelVisible = !!config.demo;
   let addAccountOpen = false, credentialsExpanded = false, focusGuardRevision = 0;
@@ -284,7 +284,7 @@
     return `<header class="sheet-head">${tool('back','back','返回')}<h2 id="sheet-title" tabindex="-1">${esc(title)}</h2>${actions}${config.demo?'<span class="demo-tag">演示</span>':''}</header>`;
   }
   function sheetHistory() {
-    const saved={page:ui.page,email:ui.email,scope:ui.scope,
+    const saved={page:ui.page,email:ui.email,scope:ui.scope,usagePlatform:ui.usagePlatform,
       scroll:captureScroll(sheet),focus:focusKey(document.activeElement)};
     if(['settings','detail','data-transfer','account-transfer'].includes(ui.page)){
       saved.disclosures=[...ui.disclosures];
@@ -432,7 +432,7 @@
   function back() {
     if(window.NXDataTransfer?.busy(ui.page))return;
     const saved=ui.history.pop();if(!saved){closeSheet();return;}
-    ui.scope=saved.scope;show(saved.page,saved.email,false,saved);
+    ui.scope=saved.scope;ui.usagePlatform=saved.usagePlatform||'all';show(saved.page,saved.email,false,saved);
   }
   const link=(i,label,action,attrs='',description='')=>`<button class="link-row" data-action="${action}" ${attrs}>${i?icon(i):''}<span${description?' class="settings-link-copy"':''}>${esc(label)}${description?`<small>${esc(description)}</small>`:''}</span>${icon('chevron')}</button>`;
   const dataTransferPages=['data-transfer','account-transfer'];
@@ -503,7 +503,7 @@
     let title='',body='',foot='',cls='',headActions='',footClass='';
     switch(ui.page){
       case 'usage':
-        title=ui.scope==='all'?'用量总览':'个人用量';body=usageContent();cls='usage-body usage-report '+(ui.scope==='all'?'all-usage':'personal-usage');foot='';break;
+        title=ui.scope==='all'?'用量总览':ui.history.at(-1)?.page==='usage'?'账号详情':'个人用量';body=usageContent();cls='usage-body usage-report '+(ui.scope==='all'?'all-usage':'personal-usage');foot='';break;
       case 'quota-overview':
         title='额度总览';body=quotaOverviewContent();cls='quota-overview-body';break;
       case 'detail': {
@@ -713,6 +713,7 @@
         const signature=v=>JSON.stringify(v ? {...v,generated_at:0} : v);
         if(navigation.current(ticket)&&ui.page==='usage'&&ui.days===period){extraChanged=signature(usage)!==signature(ui.usage);ui.usage=usage;ui.usageRevision=usageRevision;}
       }
+      if(ui.page==='usage'&&!ui.agentRefreshing)void loadAgentUsage(ticket,period);
       if(ui.page==='settings'&&ui.disclosures.has('archives')&&ui.inlineLoading.archives==='ready') {
         const archives=await api('get_archives');
         if(navigation.current(ticket)&&(ui.page==='settings'&&ui.disclosures.has('archives')&&ui.inlineLoading.archives==='ready')){extraChanged=JSON.stringify(archives)!==JSON.stringify(ui.archives);ui.archives=archives;}
@@ -748,17 +749,42 @@
     }catch(e){bridgeError=e.message;renderHome();}
     finally{schedulePoll();}
   }
+  const agentUsageReads=new Map();
+  async function loadAgentUsage(ticket=navigation.ticket(),period=ui.days,force=false,platform='all') {
+    try {
+      let request=force?null:agentUsageReads.get(period);
+      if(!request){
+        request=api('read_agent_usage',period,platform,null,force,false);
+        if(!force){
+          request=request.finally(()=>agentUsageReads.delete(period));
+          agentUsageReads.set(period,request);
+        }
+      }
+      const report=await request;
+      if(!navigation.current(ticket)||ui.page!=='usage'||ui.days!==period)return;
+      if(platform!=='all')return loadAgentUsage(ticket,period);
+      if(ui.agentUsageDays!==period||JSON.stringify(report)!==JSON.stringify(ui.agentUsage)){
+        ui.agentUsage=report;ui.agentUsageDays=period;
+        if(!['all','codex'].includes(ui.usagePlatform)&&!report.available[ui.usagePlatform])ui.usagePlatform='all';
+        if(!ui.usage||ui.usage.period.days===period||ui.scope.startsWith('agent:'))renderSheet(true);
+      }
+    } catch(error) {
+      if(force&&navigation.current(ticket))notify(error.message||'本机用量读取失败');
+    }
+  }
   async function loadUsage(animate=false) {
     const ticket=navigation.ticket(),period=ui.days;
+    if(!ui.agentRefreshing)void loadAgentUsage(ticket,period);
     try {
       const result=await api('read_usage_all',period);
       if(navigation.current(ticket)&&ui.page==='usage'&&period===ui.days){ui.usage=result;ui.usageRevision=Number(data.usage_revision||0);renderSheet(true,animate);}
     } catch(error){if(navigation.current(ticket))notify(error.message||'用量读取失败');}
   }
   async function openUsage(scope='all',force=false) {
-    if(scope!=='all'&&!data.accounts.some(a=>a.email===scope)&&!ui.usage?.rows?.some(r=>r.email===scope&&r.archived))scope='all';
+    if(scope!=='all'&&!ui.agentUsage?.rows?.some(r=>'agent:'+r.id===scope)&&!data.accounts.some(a=>a.email===scope)&&!ui.usage?.rows?.some(r=>r.email===scope&&r.archived))scope='all';
     if(ui.page!=='usage'||ui.scope!==scope){
       if(ui.page)ui.history.push(sheetHistory());
+      if(ui.page!=='usage'&&scope==='all')ui.usagePlatform='all';
       ui.scope=scope;show('usage',null,false);
     }
     const ticket=navigation.ticket();
@@ -766,8 +792,18 @@
     if(!navigation.current(ticket))return;
     if(scope!=='all'&&ui.usage?.rows?.some(r=>r.email===scope&&r.archived))return;
     // Refresh is a bridge transaction; leaving the screen never causes navigation.
-    if(force) await action(scope==='all'?'get_usage_all':'get_usage',...(scope==='all'?[true]:[scope,true]));
-    else {try{await api(scope==='all'?'get_usage_all':'get_usage',...(scope==='all'?[false]:[scope,false]));}catch(error){if(navigation.current(ticket))notify(error.message);}}
+    const platform=scope.startsWith('agent:')?scope.slice(6):scope==='all'?ui.usagePlatform:'codex';
+    if(force) {
+      ui.agentRefreshing=true;renderSheet(true);
+      try {
+        const local=loadAgentUsage(ticket,ui.days,true,platform);
+        if(['all','codex'].includes(platform)){
+          await action('refresh_usage_scope',scope==='all'?null:scope);
+        }
+        await local;
+      } finally {ui.agentRefreshing=false;if(ui.page==='usage')renderSheet(true);}
+    }
+    else if(['all','codex'].includes(platform)){try{await api(scope==='all'?'get_usage_all':'get_usage',...(scope==='all'?[false]:[scope,false]));}catch(error){if(navigation.current(ticket))notify(error.message);}}
   }
   async function openResumeDetails() {
     let ticket=navigation.ticket();
@@ -1160,6 +1196,9 @@
         break;
       }
       case 'usage-account':await openUsage(target);break;
+      case 'usage-platform':
+        if(ui.usagePlatform!==val) {ui.usagePlatform=val;renderSheet(true,true);}
+        break;
       case 'usage-refresh':await openUsage(ui.scope,true);break;
       case 'usage-period':{
         const days=val==='all'?'all':Number(val);if(days===ui.days)break;
