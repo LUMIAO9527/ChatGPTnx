@@ -173,9 +173,9 @@ const motionFlows=[
   ]},
   {id:'usage-30',steps:[
     {click:'#sheet [data-action="usage-account"]',report:true,reportMove:true,reportChart:true},
-    {click:'#sheet [data-action="usage-all"]',report:true,reportMove:true,reportChart:true,reportReturn:true},
+    {click:'#sheet .sheet-head [data-action="back"]',report:true,reportMove:true,reportChart:true,reportReturn:true},
     {click:'#sheet [data-action="usage-account"]',report:true,wait:70,interrupt:true},
-    {click:'#sheet [data-action="usage-all"]',report:true,wait:65,interrupt:true},
+    {click:'#sheet .sheet-head [data-action="back"]',report:true,wait:65,interrupt:true},
     {click:'#sheet [data-action="usage-account"]',report:true,wait:65,interrupt:true},
     {simulate:'clear-status',report:true,wait:40,interrupt:true},
     {click:'[data-action="usage-period"][data-value="7"]',report:true,reportChart:true},
@@ -183,12 +183,12 @@ const motionFlows=[
     {click:'#sheet .sheet-head [data-action="back"]',report:true,reportMove:true,reportChart:true,reportReturn:true},
     {motion:false},
     {click:'#sheet [data-action="usage-account"]',report:true},
-    {click:'#sheet [data-action="usage-all"]',report:true,reportReturn:true},
+    {click:'#sheet .sheet-head [data-action="back"]',report:true,reportReturn:true},
     {motion:true}
   ]},
   {id:'usage-zero',steps:[
     {click:'#sheet [data-action="usage-account"]',report:true,reportMove:true},
-    {click:'#sheet [data-action="usage-all"]',report:true,reportMove:true,reportReturn:true}
+    {click:'#sheet .sheet-head [data-action="back"]',report:true,reportMove:true,reportReturn:true}
   ]},
   {id:'resume-history-many',steps:[
     {click:'[data-action="resume-page"][data-value="next"]',shared:true,pagination:2,pageMove:true},

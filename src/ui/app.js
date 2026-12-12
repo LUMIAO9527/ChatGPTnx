@@ -503,7 +503,7 @@
     let title='',body='',foot='',cls='',headActions='',footClass='';
     switch(ui.page){
       case 'usage':
-        title=ui.scope==='all'?'用量总览':ui.history.at(-1)?.page==='usage'?'账号详情':'个人用量';body=usageContent();cls='usage-body usage-report '+(ui.scope==='all'?'all-usage':'personal-usage');foot='';break;
+        title=ui.scope==='all'?'用量总览':ui.history.at(-1)?.page==='usage'?'账号详情':'个人用量';body=usageContent();cls='usage-body usage-report '+(ui.scope==='all'?'all-usage':'personal-usage'+(title==='账号详情'?' usage-account-fit':''));foot='';break;
       case 'quota-overview':
         title='额度总览';body=quotaOverviewContent();cls='quota-overview-body';break;
       case 'detail': {
