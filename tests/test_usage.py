@@ -134,6 +134,50 @@ class SubscriptionAndServiceTests(Fixture):
         self.assertEqual(archive_path.read_bytes(), archive_bytes)
         self.assertNotIn('synthetic-test-only', json.dumps(archived))
 
+    def test_archive_survives_snapshot_cleanup_and_refresh(self):
+        email = 'b@example.com'
+        self.refresh()
+        self.service.get_usage_all()
+        self.wait()
+        self.service.state.update(account_meta={email: {'alias': 'Old'}})
+        self.service.remove(email)
+        self.wait()
+        self.assertNotIn(email, self.accounts.all())
+        for path in (self.paths.snapshots / 'removed').glob('*.json'):
+            path.unlink()
+        self.service.get_usage_all(force=True)
+        self.wait()
+        self.service.state = State(self.paths)
+        row = next(r for r in self.service.read_usage_all()['rows'] if r['archived'])
+        self.assertEqual((row['alias'], row['tokens']), ('Old', '42'))
+        self.assertTrue(row['windows'])
+
+    def test_empty_and_partial_refresh_keep_prior_days(self):
+        from nx.usage import merge_activity
+        old = item('key', 42, [{'startDate': '2026-01-01', 'tokens': 42}])
+        for empty in (item('key', None, []), item('key', 0, []), {'ok': False}):
+            value = merge_activity(old, empty)
+            self.assertEqual(value['summary'], old['summary'])
+            self.assertEqual(value['dailyUsageBuckets'], old['dailyUsageBuckets'])
+        new = item('key', 55, [{'startDate': '2026-02-01', 'tokens': 13}])
+        self.assertEqual(len(merge_activity(old, new)['dailyUsageBuckets']), 2)
+
+    def test_empty_quota_keeps_snapshot_without_marking_it_fresh(self):
+        from nx.quota_policy import merge_quota
+        old = {'ok': True, 'windows': [{'used': 33, 'resets_at': NOW}], 'fetched_at': NOW}
+        merged = merge_quota(old, {'ok': True, 'windows': [], 'fetched_at': NOW+30})
+        self.assertFalse(merged['ok'])
+        self.assertEqual(merged['windows'], old['windows'])
+        self.assertEqual(merged['fetched_at'], NOW)
+
+    def test_orphaned_legacy_history_keeps_period_empty(self):
+        old = item('legacy', 42, [{'startDate': '2020-01-01', 'tokens': 42}])
+        self.service.state.update(usage={'former@example.com': old})
+        self.service.state = State(self.paths)
+        row = next(r for r in self.service.read_usage_all()['rows'] if r['archived'])
+        self.assertIsNone(row['period_tokens'])
+        self.assertEqual(row['tokens'], '42')
+
     def test_failed_account_kept_separate(self):
         self.query.fail.add('b@example.com');self.service.get_usage_all();self.wait();r=self.service.read_usage_all();self.assertEqual(r['total_tokens'],'42');self.assertEqual(r['included_accounts'],1)
     def test_switch_terminal_result_survives_followup_refresh(self):

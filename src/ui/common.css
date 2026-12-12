@@ -295,7 +295,8 @@ h3 { font-size: var(--font-page-title); font-weight: 620; }
 .spinner { animation: spin 1.2s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .sheet { position: absolute; inset: 0; background: var(--bg); z-index: 3; }
-.sheet-head { padding: 9px 14px; display: flex; align-items: center; gap: 9px; min-height: 56px; flex-shrink: 0; border-bottom: 1px solid var(--line); }
+.sheet-head { padding: 9px 14px; display: flex; align-items: center; gap: 9px; min-height: 56px; flex-shrink: 0; }
+.sheet-head + .sheet-body { mask-image: linear-gradient(to bottom, transparent, #000 var(--edge-fade)); }
 .sheet-head h2 { margin-right: auto; }
 .sheet-head h2:focus { outline: none; }
 .sheet-body { flex: 1; min-height: 0; padding: 18px; overflow-y: auto; }
@@ -438,7 +439,8 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .roster { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; margin-bottom: -4px; overflow:visible; }
 
 .roster .account-list { display:grid; grid-auto-rows:var(--home-row-height); align-content:start; gap:2px; margin:0 calc(-1 * var(--panel-edge)) -4px; padding:4px var(--panel-edge) 8px; }
-.roster .account-list:has(> .row) { mask-image: linear-gradient(to bottom, #000 calc(100% - 8px), transparent); }
+:root { --edge-fade: 8px; }
+.roster .account-list:has(> .row) { mask-image: linear-gradient(to bottom, #000 calc(100% - var(--edge-fade)), transparent); }
 
 /* The scroll viewport owns a real shadow gutter. Hover elevation therefore
    fades naturally instead of being cut by an invisible list boundary. */

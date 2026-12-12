@@ -223,9 +223,9 @@
 .nx-resume-copy { flex: 1; display: grid; gap: 2px; min-width: 0; }
 .nx-resume-copy strong { font-size: 13px; font-weight: 600; }
 .nx-resume-copy small { color: var(--m-muted); font-size: 11px; line-height: 1.5; }
-.nx-switch { width: 46px; height: 28px; flex: none; border: 0; border-radius: 999px; padding: 3px; background: var(--m-line); position: relative; }
+.nx-switch { box-sizing:border-box; width:46px; height:44px; border-block:8px solid transparent; background-clip:padding-box; flex:none; border-inline:0; border-radius:23px / 22px; padding:3px; background-color:var(--m-line); position: relative; }
 .nx-switch i { display: block; width: 22px; height: 22px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .28); transition: transform 230ms var(--m-ease-open); }
-.nx-switch[aria-checked="true"] { background: var(--m-green); }
+.nx-switch[aria-checked="true"] { background-color: var(--m-green); }
 .nx-switch[aria-checked="true"] i { transform: translateX(18px); }
 .nx-account-list { display: grid; gap: 6px; }
 .nx-account-row {
@@ -247,6 +247,53 @@
 .nx-conn-row span { color: var(--m-muted); }
 .nx-conn-row strong { font-weight: 600; text-align: right; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nx-danger-row { color: var(--m-danger); }
+/* A fourth control occupies the free half of the floating menu rail. */
+.m-topbar:has(.nx-entry) {
+  --m-top-controls:90px;
+  grid-template-columns:44px 44px minmax(0,1fr) var(--m-top-controls); gap:6px;
+}
+.m-topbar:has(.nx-entry) > #nativeMenu, .nx-entry {
+  width:44px; height:44px; min-width:44px; border-radius:50%; display:grid; place-items:center;
+  color:var(--m-ink); padding:0; border:1px solid var(--m-edge); background:var(--m-glass-strong);
+}
+.m-topbar-actions .m-icon-button { width:44px; min-width:44px; }
+.m-sheet:has(.nx-link) {
+  background:var(--m-glass); backdrop-filter:blur(28px) saturate(1.25);
+  -webkit-backdrop-filter:blur(28px) saturate(1.25);
+  max-height:calc(var(--viewport-height,100dvh) - max(18px, env(safe-area-inset-top)));
+  padding-bottom:max(16px,env(safe-area-inset-bottom));
+}
+.nx-view { font-variant-numeric:tabular-nums; }
+.nx-link {
+  display:flex; align-items:center; gap:8px; margin:0 5px 12px;
+  font-size:12px; font-weight:550; color:var(--m-muted);
+}
+.nx-link .m-dot { width:7px; height:7px; }
+.nx-link > :nth-child(2) { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
+.nx-route { margin-left:auto; flex:none; }
+.nx-view .nx-status-card, .nx-account-list {
+  border:1px solid var(--m-edge); background:var(--m-glass-strong);
+  box-shadow:0 4px 16px #00000008; border-radius:21px;
+}
+.nx-view .nx-status-head { align-items:center; }
+.nx-view .nx-status-avatar { background:var(--m-ink); color:var(--m-canvas); }
+.nx-quota-row { grid-template-columns:auto minmax(0,1fr) auto; align-items:center; }
+.nx-quota-head { display:contents; }
+.nx-quota-head em { grid-area:1/1; font-size:13px; color:var(--m-ink); }
+.nx-quota-head em::after { content:" 剩余"; }
+.nx-quota-head strong { grid-area:1/3; font-size:16px; }
+.nx-quota-row small { grid-area:1/2; text-align:right; color:var(--m-muted); margin-right:8px; font-size:11px; }
+.nx-quota-track { grid-area:2/1/3/4; height:7px; }
+.nx-view .m-sheet-group { margin:16px 5px 7px; font-size:13px; font-weight:600; }
+.nx-account-list { gap:0; padding:3px 6px; }
+.nx-account-row { min-width:0; min-height:54px; background:transparent; border:0; padding:7px 10px; }
+.native-app .nx-account-row[aria-current="true"]:disabled { opacity:1; background:var(--m-surface); }
+.nx-account-current { font-size:12px; }
+.nx-account-row:not([aria-current="true"]) .nx-account-current {
+  padding:6px 13px; border-radius:999px; color:var(--m-ink); background:var(--m-panel);
+}
+.nx-account-copy small { line-height:1.45; }
+.nx-confirm-actions button { min-height:44px; }
 .nx-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 @media (prefers-reduced-motion: reduce) {

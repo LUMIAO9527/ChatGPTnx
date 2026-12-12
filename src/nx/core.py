@@ -2311,6 +2311,16 @@ class Service:
 
     def remove(self, email):
         def work():
+            # Capture before the credential moves. Active identities always win on read.
+            account = next(a for a in self.get_data()['accounts'] if a['email'] == email)
+            snapshot = {k: account.get(k) for k in ('alias', 'plan', 'identity_key', 'activity_key',
+                                                     'manual_subscription_date')}
+            quota = next((a for a in self.state.get('cache')['accounts'] if a['email'] == email), {})
+            usage = self.read_usage(email)
+            if not self.paths.snapshot(email).exists() and usage and usage.get('identity_key'):
+                snapshot['identity_key'] = usage['identity_key']
+            snapshot.update(usage=usage, quota=quota)
+            self.state.change('usage_archive', lambda rows: {**rows, email: snapshot})
             self.accounts.archive(email)
             self.cancel_relay_pick(email)
             self._record_current()
@@ -2340,12 +2350,8 @@ class Service:
                 except Exception:
                     value = {'ok': False, 'err': '用量查询失败', 'attempted_at': int(time.time())}
                 items = self.state.get('usage')
-                # A failed retry must not blank a previously valid dashboard.
-                if not value.get('ok') and items.get(email, {}).get('ok'):
-                    old = items[email]
-                    value = {**old, 'attempted_at': value.get('attempted_at', int(time.time())),
-                             'last_attempt_error': value.get('err') or '用量查询失败'}
-                items[email] = value
+                from .usage import merge_activity
+                items[email] = merge_activity(items.get(email), value)
                 revision = int(self.state.get('usage_revision', 0) or 0) + 1
                 self.state.update(usage=items, usage_revision=revision)
                 self.phase(f'读取用量 {index}/{len(targets)}')
@@ -2368,10 +2374,14 @@ class Service:
         return self.state.get('usage').get(email)
 
     def read_usage_all(self, days=30):
-        from .usage import aggregate
+        from .usage import aggregate, merge_activity
         accounts = self.get_data()['accounts']
         meta = self.state.get('account_meta', {})
-        archived_emails = set()
+        cache = self.state.get('usage')
+        saved = self.state.get('usage_archive', {})
+        quotas = {a['email']: a for a in self.state.get('cache')['accounts']}
+        archived_emails = {a['email'].casefold() for a in accounts}
+        archived_rows = {}
         for archived in self.accounts.archived():
             email = archived['email']
             if email.casefold() in archived_emails:
@@ -2380,11 +2390,37 @@ class Service:
             path = self.paths.snapshots / 'removed' / archived['key']
             archived_auth = claims(path).get('https://api.openai.com/auth') or {}
             archived_plan = archived_auth.get('chatgpt_plan_type') if isinstance(archived_auth, dict) else None
-            accounts.append({'email': email, 'alias': meta.get(email, {}).get('alias', ''),
+            archived_rows[email] = {'email': email, 'alias': meta.get(email, {}).get('alias', ''),
                              'plan': archived_plan if isinstance(archived_plan, str) else 'unknown', 'archived': True,
                              'identity_key': account_identity_key(path, email),
-                             'activity_key': activity_identity_key(path, email)})
-        return aggregate(accounts, self.state.get('usage'), days=days)
+                             'activity_key': activity_identity_key(path, email)}
+        # Older archives may have only the identity-bound activity cache left.
+        for email in dict.fromkeys([*archived_rows, *saved, *cache]):
+            if email not in archived_rows and email.casefold() in archived_emails:
+                continue
+            archived_emails.add(email.casefold())
+            record = saved.get(email, {})
+            row = archived_rows.get(email, {})
+            if row and record.get('identity_key') != row['identity_key']:
+                record = {}
+            usage = cache.get(email) or {}
+            if record.get('usage'):
+                frozen = record['usage']
+                if usage.get('identity_key') == record.get('identity_key'):
+                    frozen = merge_activity(frozen, usage)
+                usage = cache[email] = frozen
+            quota = record.get('quota') or quotas.get(email, {})
+            key = row.get('identity_key') or record.get('identity_key') or usage.get('identity_key')
+            if not row and not record and not (key and usage.get('ok')):
+                continue
+            plan = next((v for v in (record.get('plan'), row.get('plan'), quota.get('plan'))
+                         if v and v != 'unknown'), 'unknown')
+            accounts.append({'email': email, 'archived': True, 'identity_key': key,
+                             'activity_key': row.get('activity_key') or record.get('activity_key') or key,
+                             'alias': record.get('alias') or meta.get(email, {}).get('alias', ''),
+                             'plan': plan,
+                             'windows': quota.get('windows') or [], 'quota_at': quota.get('fetched_at')})
+        return aggregate(accounts, cache, days=days)
 
     def get_usage_all(self, force=False):
         cache = self.state.get('usage')

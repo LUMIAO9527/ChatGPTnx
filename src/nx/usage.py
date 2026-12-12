@@ -72,6 +72,29 @@ def normalized(result: dict, now=None) -> dict:
     }
 
 
+def merge_activity(old, new):
+    if not old or not old.get('ok') or old.get('source') != SOURCE:
+        return new
+    total = count((new.get('summary') or {}).get('lifetimeTokens'))
+    previous = count((old.get('summary') or {}).get('lifetimeTokens'))
+    if (not new.get('ok') or new.get('source') != SOURCE or
+            (not new.get('dailyUsageBuckets') and total is None) or
+            (total == 0 and (previous or old.get('dailyUsageBuckets')) and
+             not any(count(b.get('tokens')) for b in new.get('dailyUsageBuckets') or []))):
+        return {**old, 'attempted_at': new.get('attempted_at', int(time.time())),
+                'last_attempt_error': new.get('err') or '未返回用量记录'}
+    if old.get('identity_key') != new.get('identity_key'):
+        return new
+    if (old.get('fetched_at') or 0) > (new.get('fetched_at') or 0):
+        old, new = new, old
+    days = {b['startDate']: b for b in old.get('dailyUsageBuckets') or []}
+    days.update({b['startDate']: b for b in new.get('dailyUsageBuckets') or []})
+    merged = {**(old.get('summary') or {}), **{k: v for k, v in (new.get('summary') or {}).items()
+                                             if v is not None}}
+    return {**new, 'summary': merged,
+            'dailyUsageBuckets': [days[k] for k in sorted(days)] if days else new.get('dailyUsageBuckets')}
+
+
 def _aggregate_days(eligible, start, end, unique_count):
     by_day = {}
     for value in eligible:
@@ -118,6 +141,8 @@ def aggregate(accounts: list[dict], cache: dict, *, days=30, now=None) -> dict:
             'alias': account.get('alias', ''),
             'plan': account.get('plan', 'unknown'),
             'archived': bool(account.get('archived')),
+            **({'windows': account.get('windows', []), 'quota_at': account.get('quota_at')}
+               if account.get('archived') else {}),
             'identity_key': key,
             'activity_key': activity_key,
             'status': status,

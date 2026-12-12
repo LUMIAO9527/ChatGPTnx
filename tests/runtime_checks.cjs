@@ -202,7 +202,7 @@ const patch=(root,next,options)=>{dom.next=next;context.window.NXRuntime.patchHT
     const avatar=node('span',{class:'avatar'},[text('A')]),card=node('section',{'data-motion-identity':'a'},[avatar]);
     const body=node('div',{class:'sheet-body detail-body'},[card]),sheet=node('section',{},[body]);body.scrollTop=57;
     const incoming=()=>node('section',{},[node('div',{class:'sheet-body usage-body'},[node('section',{'data-motion-identity':'a'},[node('span',{class:'avatar'},[text('A')])])])]);
-    const env={sheet,ui:{page:'usage',scope:'a'},data:{accounts:[]},composingField:null,document:{activeElement:null},window:{NXMotion:{paint(){}}},
+    const env={sheet,ui:{page:'usage',scope:'a',history:[]},data:{accounts:[]},composingField:null,document:{activeElement:null},window:{NXMotion:{paint(){}}},
       esc:components.esc,captureScroll:context.window.NXRuntime.captureScroll,restoreScroll:context.window.NXRuntime.restoreScroll,focusKey:()=>null,restoreFocus(){},
       usageContent:()=>'',pageHead:()=>'',statusRegion:()=>'',paintNotifications(){},syncPanelFocusGuard(){},feedback:{paint(){}},patchHTML:context.window.NXRuntime.patchHTML};
     dom.next=incoming();vm.runInNewContext(renderer+'renderSheet(false);',env);
