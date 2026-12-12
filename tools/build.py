@@ -23,7 +23,7 @@ from nx.resume_policy import ATTENTION_REASONS, RETRYABLE_REASONS
 from screen_catalog import CASES
 
 STYLES = ('tokens.css', 'common.css', 'feedback.css', 'material.css', 'remote.css')
-SCRIPTS = ('material.js', 'usage.js', 'components.js', 'runtime.js', 'preferences.js', 'feedback.js', 'views/accounts.js', 'views/resume.js', 'views/usage.js', 'views/settings.js', 'views/editors.js', 'views/onboarding.js', 'views/data-transfer.js', 'views/remote.js', 'motion.js', 'range-motion.js', 'local-motion.js', 'disclosure.js', 'vault.js', 'binding.js', 'app.js')
+SCRIPTS = ('material.js', 'usage.js', 'agent-marks.js', 'components.js', 'runtime.js', 'preferences.js', 'feedback.js', 'views/accounts.js', 'views/resume.js', 'views/usage.js', 'views/settings.js', 'views/editors.js', 'views/onboarding.js', 'views/data-transfer.js', 'views/remote.js', 'motion.js', 'range-motion.js', 'local-motion.js', 'disclosure.js', 'vault.js', 'binding.js', 'app.js')
 
 
 def ui_source_digest():
