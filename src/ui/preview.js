@@ -228,7 +228,9 @@
         if(recording)requestAnimationFrame(capture);
       };
       capture();
-      await applyStep({...step,wait:step.wait??420});
+      const action=applyStep({...step,wait:step.wait??420});
+      const immediateReport=step.report&&step.click?rangeState():null;
+      await action;
       if(!step.interrupt)await waitForRest();
       recording=false;
       const after=inspectLayout(),problems=after.problems.filter(p=>!(step.interrupt&&p==='动画结束后样式未释放'));
@@ -323,12 +325,25 @@
         if(step.rangeReturn&&JSON.stringify(endRange?.count)!==JSON.stringify(originalRange?.count))problems.push('来回切换后数值没有恢复');
       }
       if(step.report){
-        const values=frames.map(frame=>frame.range).filter(Boolean),end=rangeState();
+        const reportFrames=frames.filter(frame=>frame.range),values=reportFrames.map(frame=>frame.range),end=rangeState();
         if(values.some(value=>value.opacity!==1||value.plotOpacity!==1))problems.push('账号范围切换重新淡入用量内容');
         if(values.some(value=>value.transform!=='none'&&!/^matrix\(1, 0, 0, 1,/.test(value.transform)))problems.push('用量报告文字发生缩放');
         if(step.reportMove&&new Set(values.map(value=>value.summary.y.toFixed(2))).size<3)problems.push('用量报告没有连续移动');
         if(step.reportChart&&!values.some(value=>value.pieces))problems.push('账号范围切换没有延续图表形态');
-        if(window.NXMotion.enabled()&&beforeRange&&values[1]&&Math.abs(values[1].summary.y-beforeRange.summary.y)>8)problems.push('报告移动第一帧出现跳变');
+        if(window.NXMotion.enabled()&&beforeRange&&values[1]){
+          // Date changes can arrive mid-transition. Measure the discontinuity
+          // relative to the report's existing motion, not its entire travel.
+          const frameTime=reportFrames[1].time-reportFrames[0].time;
+          const periodChange=step.click?.includes('[data-action="usage-period"]');
+          const ongoing=periodChange&&beforeRange.transform!=='none';
+          const previous=ongoing?results.at(-1)?.frames.filter(frame=>frame.range).slice(-2):null;
+          const travel=previous?.length===2&&previous[1].time>previous[0].time?
+            (previous[1].range.summary.y-previous[0].range.summary.y)*frameTime/(previous[1].time-previous[0].time):0;
+          const layoutTop=value=>value.summary.y-(value.transform==='none'?0:new DOMMatrixReadOnly(value.transform).m42);
+          const movedOnClick=immediateReport&&Math.abs(immediateReport.summary.y-beforeRange.summary.y)>8;
+          const reportShift=ongoing&&Math.abs(layoutTop(values[1])-layoutTop(beforeRange))>.5;
+          if(movedOnClick||reportShift||Math.abs(values[1].summary.y-beforeRange.summary.y-travel)>8)problems.push('报告移动第一帧出现跳变');
+        }
         if(!step.interrupt&&end&&(end.pieces||end.hiddenBars))problems.push('账号范围切换后图表未释放');
         if(step.reportReturn&&JSON.stringify(end?.count)!==JSON.stringify(originalRange?.count))problems.push('返回总览后数据没有恢复');
       }

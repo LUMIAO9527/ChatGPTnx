@@ -18,11 +18,60 @@ def capture(panel, output=None):
     return image
 
 
-def expect_one_screen(frame):
-    body = frame.locator('.sheet-body.usage-account-fit')
-    sizes = body.evaluate('(el) => ({content: el.scrollHeight, frame: el.clientHeight})')
-    assert sizes['content'] <= sizes['frame'], sizes
-    assert body.evaluate('(el) => [...el.children].filter(c => c.matches(".agent-quota,.usage-summary,.usage-account-details")).every(c => c.getBoundingClientRect().bottom <= el.getBoundingClientRect().bottom)')
+def expect_detail_layout(frame):
+    body = frame.locator('.sheet-body.usage-account-report')
+    layout = body.evaluate("""body => {
+        const box = node => node.getBoundingClientRect();
+        const sections = [...body.children].filter(n => n.matches(
+            '.usage-context, .usage-filter, .usage-summary, .usage-breakdown, .usage-account-details'));
+        const [head, , summary] = sections;
+        const headline = summary.querySelector('.usage-headline');
+        const costs = headline.querySelector('.usage-cost');
+        const total = summary.querySelector('.usage-total');
+        return {
+            overflow: body.scrollWidth - body.clientWidth,
+            gaps: sections.slice(1).map((section, i) => box(section).top - box(sections[i]).bottom),
+            header: [box(head).x, box(head).y + body.scrollTop, box(head).width, box(head).height],
+            plotHeight: box(summary.querySelector('.trend')).height,
+            totalBelowLabel: box(total).top >= box(headline).bottom,
+            costOnRight: !costs || box(costs).right === box(headline).right,
+            quotaInside: !body.querySelector('.agent-quota') || !!head.querySelector('.agent-quota'),
+            quotaGaps: [...head.querySelectorAll('.agent-quota-group')].map(group => {
+                const windows = [...group.querySelectorAll('.agent-quota-window')];
+                return [windows.map(window => {
+                    const [text, track] = window.children;
+                    return box(track).top - box(text).bottom;
+                }), windows.length === 2 && box(windows[1]).top > box(windows[0]).top
+                    ? box(windows[1]).top - box(windows[0]).bottom : null];
+            })
+        };
+    }""")
+    assert layout['overflow'] == 0, layout
+    assert all(12 <= gap <= 14 for gap in layout['gaps']), layout
+    assert 56 <= layout['plotHeight'] <= 68, layout
+    assert layout['totalBelowLabel'] and layout['costOnRight'] and layout['quotaInside'], layout
+    for track_gaps, window_gap in layout['quotaGaps']:
+        assert all(gap >= 4 for gap in track_gaps), layout
+        assert window_gap is None or 6 <= window_gap <= 8, layout
+    return layout['header']
+
+
+def overview_geometry(frame):
+    return frame.locator('.all-usage').evaluate("""body => [
+        '.usage-context', '.usage-filter', '.usage-summary', '.usage-total', '.usage-cost',
+        '.usage-trend', '.trend', '.usage-accounts .section-title', '.account-usage-row'
+    ].map(sel => {
+        const rect = body.querySelector(sel).getBoundingClientRect();
+        return [rect.x, rect.y, rect.width, rect.height];
+    })""")
+
+
+def expect_quiet_icons(icons):
+    assert icons.evaluate_all("""nodes => nodes.length > 0 && nodes.every(node => {
+        const style = getComputedStyle(node), mark = node.querySelector('svg')?.getBoundingClientRect();
+        return style.backgroundColor === 'rgba(0, 0, 0, 0)' && style.opacity === '0.85' &&
+               mark?.width === 20 && mark?.height === 20;
+    })""")
 
 
 def run(browser, baseline, output):
@@ -55,19 +104,33 @@ def run(browser, baseline, output):
             tabs = frame.locator('.usage-platforms button')
             expect(tabs).to_have_count(5)
             assert tabs.evaluate_all('(buttons) => buttons.map(b => b.dataset.value)') == ['all', *PLATFORMS]
-            tiles = tabs.locator(':scope > span').evaluate_all(
+            tiles = tabs.evaluate_all(
                 '(nodes) => nodes.map(n => {const r=n.getBoundingClientRect(); return [r.top,r.width,r.height]})')
-            assert all(tile == [tiles[0][0], 36, 36] for tile in tiles), tiles
+            assert all(tile == [tiles[0][0], 30, 30] for tile in tiles), tiles
             expect(tabs.locator('svg')).to_have_count(5)
+            expect(tabs.first.locator('rect')).to_have_css('display', 'none')
             header = frame.locator('.sheet-body > .usage-hero')
-            height = header.evaluate('(card) => card.getBoundingClientRect().height')
+            header_alignment = header.evaluate("""card => {
+                const [row, labels] = card.children;
+                const [tabs, refresh] = row.children;
+                const [title, detail] = labels.children;
+                const box = el => el.getBoundingClientRect();
+                return [box(tabs).y === box(refresh).y, box(refresh).right === box(row).right,
+                        box(title).bottom > box(detail).top, box(title).right < box(detail).left,
+                        box(detail).right === box(labels).right, box(card).height];
+            }""")
+            assert header_alignment == [True, True, True, True, True, 68], header_alignment
+            expect(header.locator('.usage-scope-line strong')).to_have_css('font-size', '13px')
+            expect(header.locator('.usage-scope-line small')).to_have_css('font-size', '11px')
             rows = frame.locator('.account-usage-row')
             assert set(rows.evaluate_all('(rows) => rows.map(r => r.dataset.platform)')) == set(PLATFORMS)
             assert rows.evaluate_all('(rows) => rows.every(r => r.querySelector(".avatar[data-agent-mark] svg"))')
+            expect_quiet_icons(rows.locator('.agent-mark.avatar'))
             counts = rows.locator('.usage-number').evaluate_all('(rows) => rows.map(r => Number(r.dataset.countValue || -1))')
             assert counts == sorted(counts, reverse=True)
             expect(frame.locator('.usage-cost')).to_contain_text('订阅折合 $')
             expect(frame.locator('.usage-cost')).to_contain_text('按量估算 ¥')
+            geometry = overview_geometry(frame)
             capture(panel, output / f'{theme}-overview-nx.png')
             trend = frame.locator('.trend .trend-bar:not(.missing)')
             nx_series = trend.evaluate_all('(bars) => bars.map(b => b.getAttribute("aria-label"))')
@@ -76,7 +139,13 @@ def run(browser, baseline, output):
                 tab = frame.locator(f'[data-action="usage-platform"][data-value="{platform}"]')
                 tab.click()
                 expect(tab).to_have_attribute('aria-pressed', 'true')
-                assert header.evaluate('(card) => card.getBoundingClientRect().height') == height
+                assert overview_geometry(frame) == geometry, platform
+                assert tabs.evaluate_all("""nodes => nodes.every(node => {
+                    const bg = getComputedStyle(node).backgroundColor;
+                    return node.getAttribute('aria-pressed') === 'true' ?
+                        bg.startsWith('rgba(') && bg !== 'rgba(0, 0, 0, 0)' :
+                        bg === 'rgba(0, 0, 0, 0)';
+                })""")
                 assert set(rows.evaluate_all('(rows) => rows.map(r => r.dataset.platform)')) == {platform}
                 daily = trend.evaluate_all('(bars) => bars.map(b => b.getAttribute("aria-label"))')
                 assert daily and daily != nx_series
@@ -85,28 +154,33 @@ def run(browser, baseline, output):
                     capture(panel, output / 'dark-overview-antigravity.png')
                 rows.first.click()
                 expect(frame.locator('#sheet-title')).to_have_text('账号详情')
+                expect_quiet_icons(frame.locator('.usage-platform-mark'))
                 expect(frame.locator('.usage-breakdown .metric')).to_have_count(3)
                 expect(frame.locator('.usage-models h3')).to_have_text('模型分布')
                 expect(frame.locator('.agent-quota')).to_have_count(1 if platform in ('antigravity', 'codex') else 0)
                 if platform == 'antigravity':
                     expect(frame.locator('.agent-quota-window')).to_have_count(4)
                     expect(frame.locator('.agent-quota-window.danger')).to_have_count(1)
-                expect_one_screen(frame)
+                expect_detail_layout(frame)
                 if platform == 'antigravity' or theme == 'dark' and platform in ('dsh', 'claude'):
                     page.mouse.move(400, 480)
                     capture(panel, output / f'{theme}-detail-{platform}.png')
                 frame.locator('#sheet .sheet-head [data-action="back"]').click()
                 expect(tab).to_have_attribute('aria-pressed', 'true')
-                assert header.evaluate('(card) => card.getBoundingClientRect().height') == height
+                assert overview_geometry(frame) == geometry, platform
             assert len(series) == len(PLATFORMS)
             frame.locator('[data-action="usage-platform"][data-value="antigravity"]').click()
             rows.first.click()
+            detail_header = expect_detail_layout(frame)
             frame.locator('html').evaluate("""() => {
                 const original = NXDemo.call;
                 NXDemo.call = async (method, ...args) => {
                     const result = await original(method, ...args);
                     if (method === 'read_agent_usage') {
                         const antigravity = result.rows.find(r => r.platform === 'antigravity');
+                        const dsh = result.rows.find(r => r.platform === 'dsh');
+                        dsh.costs = [];
+                        dsh.daily = [];
                         for (const row of [antigravity, ...Object.values(result.stats.codex_accounts)]) {
                             const total = BigInt(row.tokens);
                             row.models = ['gemini-3.1-flash-lite', 'claude-sonnet-4-6', 'gemini-4-hydrogen-tiered-high',
@@ -123,17 +197,24 @@ def run(browser, baseline, output):
                 frame.locator(f'[data-action="usage-period"][data-value="{period}"]').click()
                 expect(frame.locator('.usage-model')).to_have_count(5)
                 expect(frame.locator('.usage-unpriced')).to_have_text('含未定价')
-                expect_one_screen(frame)
+                assert expect_detail_layout(frame) == detail_header
+            frame.locator('.usage-model').last.scroll_into_view_if_needed()
+            assert frame.locator('.usage-account-report').evaluate("""body => body.scrollTop > 0 &&
+                body.querySelector('.usage-model:last-child').getBoundingClientRect().bottom <= body.getBoundingClientRect().bottom""")
             frame.locator('#sheet .sheet-head [data-action="back"]').click()
             frame.locator('[data-action="usage-platform"][data-value="codex"]').click()
             rows.first.click()
             expect(frame.locator('.usage-model')).to_have_count(5)
-            expect_one_screen(frame)
+            expect_detail_layout(frame)
             frame.locator('#sheet .sheet-head [data-action="back"]').click()
+            frame.locator('[data-action="usage-platform"][data-value="dsh"]').click()
+            expect(frame.locator('.usage-cost')).to_be_empty()
+            expect(frame.locator('.usage-chart-empty')).to_have_text('暂无用量记录')
+            assert overview_geometry(frame) == geometry
             frame.locator('[data-action="usage-platform"][data-value="all"]').click()
-            assert header.evaluate('(card) => card.getBoundingClientRect().height') == height
+            assert overview_geometry(frame) == geometry
             assert not errors, errors
-            print(f'{theme}: unchanged home pixels, five fixed-height tabs, and four account detail routes')
+            print(f'{theme}: unchanged home pixels, fixed overview geometry, and scrollable account reports')
             context.close()
         chrome.close()
 
