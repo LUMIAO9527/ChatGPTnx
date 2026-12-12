@@ -236,6 +236,7 @@ const sectionRadius=getComputedStyle(document.querySelector('.section-link')).bo
         [app.clientWidth,app.clientHeight]);
   const usageTotal=()=>document.querySelector('.usage-total')?.getAttribute('aria-label');
   const usageRows=()=>[...document.querySelectorAll('.account-usage-row .usage-number')].map(n=>n.textContent);
+  document.querySelector('[data-action="usage-platform"][data-value="codex"]').click();await wait(100);
   const firstRangeTotal=usageTotal(),firstRangeRows=usageRows();
   check('usage/filter-above-cumulative-total',document.querySelectorAll('.usage-filter [data-action="usage-period"]').length===4&&box('.usage-filter').bottom<box('.usage-total').top&&document.querySelector('.usage-hero .eyebrow')?.textContent==='累计 Tokens',
         [document.querySelectorAll('.usage-filter button').length,box('.usage-filter').bottom,box('.usage-total').top]);
@@ -260,7 +261,7 @@ const sectionRadius=getComputedStyle(document.querySelector('.section-link')).bo
   const selectedUsage=NXMath.aggregate([statsAccount],{[statsAccountEmail]:statsUsage},30);
   const selectedPeak=selectedUsage.daily.reduce((max,d)=>BigInt(d.tokens)>max?BigInt(d.tokens):max,0n);
   const selectedMean=selectedUsage.daily.reduce((sum,d)=>sum+BigInt(d.tokens),0n)/BigInt(selectedUsage.daily.length);
-  const metricText=document.querySelector('.metrics-row')?.textContent||'';
+  const metricText=document.querySelector('.usage-account-details .metrics-row')?.textContent||'';
   check('usage/account-window-stats-follow-selection',metricText.includes('单日峰值'+NXMath.compactText(selectedPeak))&&metricText.includes('日均用量'+NXMath.compactText(selectedMean)),metricText);
   document.querySelector('[data-action="back"]').click();await wait(50);
 
@@ -268,7 +269,7 @@ const sectionRadius=getComputedStyle(document.querySelector('.section-link')).bo
   document.querySelector('[data-action="usage-all"]').click();await wait(100);
   const archivedRow=document.querySelector('.account-usage-row[data-email="archived@example.com"]');
   check('usage/archived-history-keeps-plan-and-subtle-style',!!archivedRow&&archivedRow.classList.contains('archived')&&
-        archivedRow.querySelector('strong')?.textContent.includes('已归档')&&archivedRow.querySelector('small')?.textContent.trim()==='Plus'&&
+        archivedRow.querySelector('strong')?.textContent.includes('已归档')&&archivedRow.querySelector('small')?.textContent.trim()==='Plus · Codex'&&
         archivedRow.querySelector('.usage-number')?.textContent.includes('万'));
   archivedRow?.click();await wait(70);
   check('usage/archived-detail-is-read-only',document.querySelector('.personal-usage .identity')?.textContent.includes('已归档')&&

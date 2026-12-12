@@ -1086,3 +1086,49 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .account-fill-body > .transfer-card { margin-top:0; }
 .account-fill-body > .account-target { flex:none; }
 .account-fill-body > .credential-fill-draft { flex:1 1 auto; min-height:0; display:flex; flex-direction:column; padding:0; }
+
+/* Usage overview and account reports share the panel's existing surfaces. */
+.usage-report .usage-context.usage-hero { height: 98px; min-height: 98px; padding-bottom: 6px; }
+.personal-usage > .usage-context { height: 66px; min-height: 66px; }
+.usage-report .usage-context .usage-top { height: 44px; min-height: 44px; }
+.usage-report .usage-platform-mark { width: 36px; height: 36px; min-width: 36px; flex: 0 0 36px; }
+.agent-mark { display: grid; place-items: center; color: var(--ink); background: var(--surface-2); border-radius: 11px; }
+.agent-mark svg { width: 20px; height: 20px; }
+.usage-platforms { height: 32px; display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+.usage-platforms .control { --control-size: 30px; --control-surface: transparent; --control-edge: transparent; padding: 0; color: var(--muted); }
+.usage-platforms button:hover,.usage-platforms button[aria-pressed="true"] { color: var(--ink); }
+.usage-platforms button[aria-pressed="true"] { background: var(--surface-2); border-color: var(--line); }
+.usage-platforms .agent-mark,.usage-report .usage-platforms .usage-brand { width: 20px; height: 20px; min-width: 20px; max-width: 20px; border: 0; background: none; color: inherit; }
+.usage-platforms .mark svg { width: 18px; height: 18px; }
+.usage-platforms .mark svg rect { display: none; }
+.usage-platforms .mark svg g { stroke: currentColor; }
+.account-usage-row .agent-mark.avatar { border-radius: 50%; }
+.usage-report .usage-summary > .usage-hero { height: auto; min-height: 50px; }
+.usage-report .usage-total { font-size: 26px; height: 28px; }
+.usage-headline,.agent-quota-heading { display: flex; justify-content: space-between; align-items: baseline; }
+.usage-headline small,.usage-cost,.agent-quota small,.usage-model small { color: var(--muted); font-size: 10px; }
+.usage-headline b,.usage-cost b { color: var(--ink); }
+.usage-cost { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-height: 16px; }
+.usage-unpriced { border: 1px solid var(--line); border-radius: 4px; padding: 0 3px; }
+.usage-report .usage-breakdown .metrics-row { margin: 3px 0; padding: 3px 0; height: auto; min-height: 35px; background: transparent; }
+.usage-breakdown .metric small { font-size: 10px; }
+.usage-breakdown .metric strong { font-size: 15px; }
+.usage-breakdown .metric .count-unit { font-size: 10px; }
+.sheet-body.personal-usage { display: flex; flex-direction: column; align-content: initial; }
+.personal-usage > .usage-filter,.personal-usage > .usage-context,.personal-usage > .usage-summary { flex: none; }
+.personal-usage .usage-bottom-back { align-self: center; flex: none; }
+.agent-quota { flex: none; padding: 4px 11px 6px; border-bottom: 1px solid var(--line); font-size: 11px; }
+.agent-quota-group { margin-top: 5px; }
+.agent-quota-group > strong { font-size: 10px; }
+.agent-quota-windows { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
+.agent-quota-window > div:first-child { display: flex; align-items: baseline; gap: 4px; min-height: 16px; }
+.agent-quota-window small { margin-left: auto; white-space: nowrap; }
+.agent-quota-window.danger b { color: var(--danger); }
+.agent-meter { height: 3px; border-radius: 3px; overflow: hidden; background: var(--surface-2); }
+.agent-meter i { display: block; height: 100%; border-radius: inherit; background: var(--ink); opacity: .55; }
+.danger .agent-meter i { background: var(--danger); opacity: 1; }
+.usage-models { padding: 7px 12px; }
+.usage-models h3 { margin: 0 0 4px; font-size: 11px; }
+.usage-model { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: baseline; gap: 2px 8px; padding: 3px 0; font-size: 11px; }
+.usage-model strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-model .agent-meter { grid-column: span 2; height: 2px; }

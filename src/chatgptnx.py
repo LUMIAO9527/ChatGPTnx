@@ -125,6 +125,11 @@ def main():
             if len(codes) != 1 or codes[0].text != 'NX runtime check':
                 raise RuntimeError('authenticator image reader check failed')
             result['authenticator_reader_ready'] = True
+            import zstandard
+            token_sample = b'{"type":"assistant/message"}\n'
+            if zstandard.ZstdDecompressor().decompress(zstandard.ZstdCompressor().compress(token_sample)) != token_sample:
+                raise RuntimeError('compressed usage reader check failed')
+            result['compressed_usage_ready'] = True
             required = ('panel.html', 'nx.ico', 'nx-light.ico', 'nx-dark.ico', 'switch_account.ps1',
                         'continue_in_desktop.ps1', 'ChatGPTnx.Update.exe', 'uninstall.ps1',
                         'remote-mobile.css', 'remote-mobile.js')
