@@ -191,7 +191,7 @@
       const app = window.nativeRemoteApp;
       if (!app || app.panel !== 'sheet' || !panel) { stopClock(); return; }
       paintCountdowns();
-      if (panel.status?.switching?.active && !panel.busy && Date.now() - panel.lastFetch > 1500) refresh();
+      if (!panel.busy && !panel.saving && Date.now() - panel.lastFetch > (panel.status?.switching?.active ? 1500 : 30000)) refresh();
     }, 1000);
   }
   function paintCountdowns() {
@@ -199,15 +199,16 @@
     for (const node of panel.root.querySelectorAll('[data-nx-reset]')) {
       node.textContent = countdown(Number(node.dataset.nxReset));
     }
-    for (const node of panel.root.querySelectorAll('[data-nx-ago]')) {
-      const left = Math.max(0, Number(node.dataset.nxAgo) - Date.now() / 1000);
-      node.textContent = left > 0 ? '稍后更新' : '刚刚更新';
+    const link = panel.root.querySelector('.nx-link');
+    if (link) {
+      link.firstChild.dataset.state = $('nativeConnectionDot')?.dataset.state || 'connecting';
+      link.children[1].textContent = $('nativeConnectionLabel')?.textContent || '连接中';
     }
   }
 
   function quotaRow(entry) {
     const row = el('div', 'nx-quota-row');
-    const remaining = Number(entry.remaining);
+    const remaining = entry.remaining == null ? NaN : Number(entry.remaining);
     if (Number.isFinite(remaining) && remaining <= 15) row.dataset.low = 'true';
     const head = el('div', 'nx-quota-head');
     head.append(el('em', '', entry.label || '额度'));
@@ -246,9 +247,17 @@
     toggle.addEventListener('click', async () => {
       const next = !status.resume.enabled;
       toggle.setAttribute('aria-checked', String(next));
+      const owner = panel;
+      if (!owner || owner.busy) {
+        toggle.setAttribute('aria-checked', String(!next));
+        return;
+      }
+      owner.saving = true;
       toggle.disabled = true;
       try {
-        await app.api('/v1/nx/resume/toggle', {method: 'POST', scoped: false, body: {enabled: next}});
+        const result = await app.api('/v1/nx/resume/toggle', {method: 'POST', scoped: false, body: {enabled: next}});
+        if (owner !== panel) return;
+        if (!result?.ok || result.enabled !== next) throw new Error();
         status.resume.enabled = next;
         app.toast(next ? '已开启自动续跑' : '已暂停自动续跑');
         paint();
@@ -256,6 +265,7 @@
         toggle.setAttribute('aria-checked', String(!next));
         app.toast('续跑状态未保存，请重试');
       } finally {
+        owner.saving = false;
         toggle.disabled = false;
       }
     });
@@ -272,7 +282,7 @@
     const list = el('div', 'nx-account-list');
     for (const account of status.accounts || []) {
       const row = button('', 'nx-account-row');
-      row.disabled = account.current;
+      row.disabled = account.current || !!status.switching?.active;
       row.setAttribute('aria-current', String(!!account.current));
       const copy = el('span', 'nx-account-copy');
       copy.append(el('strong', '', account.name));
@@ -294,7 +304,7 @@
     if (!panel) return;
     const {app, root, status} = panel;
     const view = el('div', 'nx-view');
-    if (!reducedMotion()) view.style.animation = 'nx-fade-in 260ms cubic-bezier(.22,.78,.24,1)';
+    if (!root.querySelector('.nx-view') && !reducedMotion()) view.style.animation = 'nx-fade-in 260ms cubic-bezier(.22,.78,.24,1)';
     if (!status) {
       view.append(el('p', 'm-sheet-description', panel.error || '正在读取电脑上的账号与额度…'));
       if (panel.error) {
@@ -305,6 +315,12 @@
       root.replaceChildren(view);
       return;
     }
+    const connection = el('div', 'nx-link');
+    const dot = el('span', 'm-dot');
+    dot.dataset.state = $('nativeConnectionDot')?.dataset.state || 'connecting';
+    const label = el('span', '', $('nativeConnectionLabel')?.textContent || '连接中');
+    connection.append(dot, label, el('span', 'nx-route', lane(app).label));
+    view.append(connection);
     const current = status.current;
     const card = el('div', 'nx-status-card');
     const head = el('div', 'nx-status-head');
@@ -327,25 +343,22 @@
     }
     view.append(card);
 
-    view.append(el('p', 'm-sheet-group', '自动续跑'));
-    view.append(resumeCard(app, status));
-
-    view.append(el('p', 'm-sheet-group', '远程切号'));
+    view.append(el('p', 'm-sheet-group', '快捷切号'));
     view.append(accountRows(app, status));
 
-    const meta = el('p', 'm-sheet-group', '');
-    meta.dataset.nxAgo = String((status.readAt || 0) + 60);
-    meta.textContent = '刚刚更新';
-    view.append(meta);
+    view.append(el('p', 'm-sheet-group', '任务接续'));
+    view.append(resumeCard(app, status));
     root.replaceChildren(view);
   }
 
   async function refresh() {
     if (!panel || panel.busy) return;
+    const owner = panel;
     panel.busy = true;
     const wasSwitching = !!panel.status?.switching?.active;
     try {
       const status = await panel.app.api('/v1/nx/status', {scoped: false});
+      if (owner !== panel) return;
       panel.status = status;
       panel.error = '';
       panel.lastFetch = Date.now();
@@ -355,21 +368,27 @@
         panel.app.connect();
       }
     } catch (error) {
+      if (owner !== panel) return;
       const code = error?.code;
+      if (code === 'pairing_required' || code === 'device_account_mismatch') panel.status = null;
+      panel.lastFetch = Date.now();
       panel.error = code === 'pairing_required' || code === 'device_account_mismatch'
         ? '这台手机的配对已失效，请重新配对后再查看。'
         : '暂时无法读取电脑上的账号与额度。';
       if (!panel.status) paint();
       else panel.app.toast(panel.error);
     } finally {
-      panel.busy = false;
+      owner.busy = false;
     }
   }
 
   function confirmSwitch(app, account) {
+    const currentName = panel?.status?.current?.name;
+    panel = null;
+    stopClock();
     const root = app.sheet('切换账号');
     const view = el('div', 'nx-view');
-    const current = panel?.status?.current?.name || '当前账号';
+    const current = currentName || '当前账号';
     view.append(el('p', 'm-sheet-description',
       `从「${current}」切换到「${account.name}」时，电脑会先保存当前快照，ChatGPT 会短暂退出再登录；手机上会自动重新连接。`));
     const actions = el('div', 'nx-confirm-actions');
@@ -385,8 +404,9 @@
       view.append(busy);
       try {
         const result = await app.api('/v1/nx/accounts/switch', {method: 'POST', scoped: false, body: {id: account.id}});
-        if (result && result.accepted === false) {
-          showSwitchError(view, account, result.error || '电脑没有接受这次切换。', app);
+        if (!view.isConnected) return;
+        if (!result?.ok || result.accepted === false) {
+          showSwitchError(view, account, result?.error || '电脑没有接受这次切换。', app);
           return;
         }
         app.toast(`正在切换到 ${account.name}`);
@@ -527,6 +547,11 @@
     if (app.__nxLayer) return;
     app.__nxLayer = true;
     enhancePair(app);
+    const entry = button('', 'nx-entry', () => openAccountSheet(app));
+    entry.setAttribute('aria-label', '账号与额度');
+    entry.setAttribute('aria-haspopup', 'dialog');
+    entry.innerHTML = '<svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="8" r="3.5"/><path d="M4.5 20c.4-7.6 14.6-7.6 15 0"/></svg>';
+    $('nativeMenu')?.after(entry);
     measureDock();
     window.addEventListener('resize', measureDock);
     window.visualViewport?.addEventListener('resize', measureDock);

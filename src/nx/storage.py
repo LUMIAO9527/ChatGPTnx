@@ -247,7 +247,7 @@ class State:
         self.lock = threading.RLock()
         existing, self.recovery_path = load_owned_document(self.path)
         original = copy.deepcopy(existing)
-        allowed_state = {'settings', 'cache', 'account_meta', 'usage', 'usage_revision',
+        allowed_state = {'settings', 'cache', 'account_meta', 'usage', 'usage_revision', 'usage_archive',
                          'adding', 'reauth', 'subscriptions', 'hotkeys', 'reset_expiry_notices',
                          'relay_wait', 'relay_pick'}
         self.value = {key: value for key, value in existing.items() if key in allowed_state}
@@ -259,6 +259,7 @@ class State:
         self.value.setdefault('cache', {'updated': None, 'current': None, 'accounts': []})
         self.value.setdefault('account_meta', {})
         self.value.setdefault('usage', {})
+        self.value.setdefault('usage_archive', {})
         self.value.setdefault('usage_revision', 0)
         self.value.setdefault('adding', None)
         self.value.setdefault('reauth', None)
@@ -284,7 +285,7 @@ class State:
             if isinstance(k, str) and len(k) == 64 and type(v) is int and 0 < v <= 253402300799} \
             if isinstance(notices, dict) else {}
         # Shape-check caches and workflow state before callers dereference them.
-        for key in ('account_meta', 'usage', 'subscriptions'):
+        for key in ('account_meta', 'usage', 'subscriptions', 'usage_archive'):
             raw = self.value[key]
             self.value[key] = {k: v for k, v in raw.items()
                                if isinstance(k, str) and isinstance(v, dict)} if isinstance(raw, dict) else {}

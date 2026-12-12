@@ -557,10 +557,17 @@ window.NXDemo = (() => {
       resumeDetails=[{id:'automatic-blocked',target:state.current,phase:'failed',updated_at:sec(),items:[
         {thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa21',title:'等待自动接续的任务',state:'failed',reason:'desktop_bridge_unavailable'}]}];
     }
-    if(which==='archived'){
+    if(which==='archived'||which==='archived-history'){
       const account={...clone(state.accounts[1]),email:'archived@example.com',identity_key:'archived-demo'};
       archives=[{key:'demo-archive',email:account.email,archived_at:sec()-86400,account}];
       usages[account.email]={...clone(usages[state.accounts[1].email]),identity_key:account.identity_key};
+      if(which==='archived-history'){
+        account.alias='旧工作账号';
+        account.fetched_at=sec()-60*86400;
+        const old=usages[account.email];
+        old.fetched_at-=86400*60;
+        old.dailyUsageBuckets=old.dailyUsageBuckets.map(b=>({...b,startDate:new Date(Date.parse(b.startDate)-86400000*60).toISOString().slice(0,10)}));
+      }
     }
     if(which==='usage-empty')usages={};
     if(which==='usage-loading')state.demo_usage_loading=true;

@@ -29,17 +29,33 @@ window.NXViews.usage = c => {
     const known=values.map(math.count).filter(v=>v!==null);
     return known.length?known.reduce((a,b)=>a+b,0n):null;
   };
-  const codexTotal=original?(lifetime?(all?original.total_tokens:summary.lifetimeTokens):original.period.recorded_tokens):null;
+  function archivedFallback(row){
+    if(!row?.archived)return null;
+    if(row.status==='duplicate')return {note:'重复账号'};
+    if(row.status==='identity_changed')return {note:'身份已变更'};
+    if(!['ready','missing_total'].includes(row.status))return {note:'暂无查询记录'};
+    if(lifetime?row.included:row.period_tokens!=null)return null;
+    if(row.included)return {value:row.tokens,note:'末次累计'};
+    const known=sum((row.usage?.dailyUsageBuckets||[]).map(b=>b.tokens));
+    return known==null?{note:'暂无查询记录'}:{value:known,note:'已记录合计'};
+  }
+  const fallback=archivedFallback(record);
+  const historical=fallback?.value!=null&&!lifetime;
+  const codexTotal=fallback?.value??(original?(lifetime?(all?original.total_tokens:summary.lifetimeTokens):original.period.recorded_tokens):null);
   // Account activity owns Codex totals. Local rollout counters enrich this view.
   const cumulative=platform==='antigravity'&&!lifetime&&selected[0]?.cumulative;
   const totalValue=sum([...(withCodex?[codexTotal]:[]),...selected.map(r=>r.tokens),cumulative?.tokens]);
   const dailyMap=new Map();
-  for(const d of [...(withCodex?original?.daily||[]:[]),...selected.flatMap(r=>r.daily)]){
+  // Only a single archived report may move its chart back to the last recorded date.
+  const lastDay=historical&&record.usage.dailyUsageBuckets?.at(-1)?.startDate;
+  const chartSource=lastDay?math.aggregate([record],{[record.email]:record.usage},period,
+    new Date(lastDay+'T12:00:00').getTime()/1000):original;
+  for(const d of [...(withCodex?chartSource?.daily||[]:[]),...selected.flatMap(r=>r.daily)]){
     const previous=dailyMap.get(d.date);
     dailyMap.set(d.date,{date:d.date,tokens:sum([previous?.tokens,d.tokens]).toString(),complete:d.complete&&(!previous||previous.complete)});
   }
   const daily=[...dailyMap.values()].sort((a,b)=>a.date.localeCompare(b.date));
-  const today=new Date(),end=original?.period.end||`${today.getFullYear()}-${String(today.getMonth()+1).padStart(2,'0')}-${String(today.getDate()).padStart(2,'0')}`;
+  const today=new Date(),end=chartSource?.period.end||`${today.getFullYear()}-${String(today.getMonth()+1).padStart(2,'0')}-${String(today.getDate()).padStart(2,'0')}`;
   const endMs=Date.parse(end+'T00:00:00Z');
   const start=lifetime?daily[0]?.date||null:new Date(endMs-(period-1)*86400000).toISOString().slice(0,10);
   const u={daily,period:{start,end,span_days:start?Math.round((endMs-Date.parse(start+'T00:00:00Z'))/86400000)+1:0}};
@@ -72,22 +88,22 @@ window.NXViews.usage = c => {
   ])}</div>`:'';
   const costLine=all||costs.length?`<div class="usage-cost">${costs.join('')}</div>`:'';
   const hint=cumulative?'<small>本机累计</small>':all&&decimals?`<small>缓存命中 <b>${decimals}</b></small>`:'';
-  const hero=`<div class="usage-hero"><div class="usage-headline"><div class="eyebrow">累计 Tokens</div>${hint}${all?'':costLine}</div><div class="usage-total mono" data-count-key="usage-total" data-count-value="${math.count(totalValue)??''}" data-count-format="tokens" aria-label="${math.exact(totalValue)} Tokens">${countMarkup(totalValue)}</div>${all?costLine:''}</div>`;
+  const hero=`<div class="usage-hero"><div class="usage-headline"><div class="eyebrow">${fallback?fallback.note+(fallback.value!=null?' Tokens':''):'累计 Tokens'}</div>${hint}${all?'':costLine}</div><div class="usage-total mono" data-count-key="usage-total" data-count-value="${math.count(totalValue)??''}" data-count-format="tokens" aria-label="${math.exact(totalValue)} Tokens">${countMarkup(totalValue)}</div>${all?costLine:''}</div>`;
   const noTimeline=platform==='antigravity'&&selected.some(r=>r.cumulative_only||r.lifetime_tokens==null&&r.quota);
   const {groups,groupLabel,chartStartLabel,chartEndLabel}=math.trendGroups(u,lifetime);
   const max=groups.reduce((m,g)=>g.tokens>m?g.tokens:m,1n);
   const bars=(!noTimeline&&(daily.length||withCodex&&original)?groups:[]).map(g=>{
-    const missing=!g.recorded,partial=g.complete<g.length,isToday=!lifetime&&g.first<=end&&g.last>=end;
+    const missing=!g.recorded,partial=g.complete<g.length,isToday=!historical&&!lifetime&&g.first<=end&&g.last>=end;
     const height=missing?0:Math.max(g.tokens===0n?0:isToday?8:5,Number(g.tokens*10000n/max)/100);
     const range=g.label||`${g.first}${g.first===g.last?'':' — '+g.last}`,tip=`${range} · ${missing?'无记录':math.compactText(g.tokens)+' Tokens'}`;
     return `<i class="trend-bar ${missing?'missing':partial?'partial':g.tokens===0n?'zero':''} ${isToday?'today':''}" style="height:${height}%" tabindex="0" role="img" aria-label="${esc(tip)}" data-float-tip="${esc(tip)}"></i>`;
   }).join('');
-  const todayValue=daily.find(d=>d.date===end)?.tokens;
+  const todayValue=historical?null:daily.find(d=>d.date===end)?.tokens;
   const todayLabel=todayValue==null?'':` · 今日 <span class="usage-today mono" data-count-key="usage-today" data-count-value="${todayValue}" data-count-format="tokens">${countMarkup(todayValue)}</span>`;
-  const chart=`<section class="usage-trend"><div class="usage-chart-heading"><strong>${lifetime?'月度用量':'用量趋势'}</strong><span>${groupLabel}${todayLabel}</span></div><div class="trend" role="group" aria-label="Token 用量趋势">${bars||`<span class="usage-chart-empty">${noTimeline?'该平台暂仅支持累计与实时额度':original||local?'暂无用量记录':'正在读取…'}</span>`}</div><div class="trend-labels"><span>${noTimeline?'':chartStartLabel||''}</span><span>${noTimeline?'':chartEndLabel||''}</span></div></section>`;
+  const chart=`<section class="usage-trend"><div class="usage-chart-heading"><strong>${lastDay?'历史趋势':lifetime?'月度用量':'用量趋势'}</strong><span>${groupLabel}${todayLabel}</span></div><div class="trend" role="group" aria-label="Token 用量趋势">${bars||`<span class="usage-chart-empty">${noTimeline?'该平台暂仅支持累计与实时额度':original||local?'暂无用量记录':'正在读取…'}</span>`}</div><div class="trend-labels"><span>${noTimeline?'':chartStartLabel||''}</span><span>${noTimeline?'':chartEndLabel||''}</span></div></section>`;
 
-  const codexWindows=withCodex&&!all?window.NXComponents.displayWindows(account).filter(w=>[300,10080].includes(w.duration_mins)):[];
-  const quota=withCodex?codexWindows.length?{updated_at:account.fetched_at,groups:[{name:'',buckets:codexWindows.map(w=>({
+  const codexWindows=withCodex&&!all?window.NXComponents.displayWindows(account?.archived?{...account,ok:true}:account).filter(w=>[300,10080].includes(w.duration_mins)):[];
+  const quota=withCodex?codexWindows.length?{updated_at:account.archived?account.quota_at:account.fetched_at,groups:[{name:'',buckets:codexWindows.map(w=>({
     window:w.duration_mins===300?'5h':'weekly',remaining_fraction:1-w.used/100,reset_time:new Date(w.resets_at*1000).toISOString(),
   }))}]}:null:detail?.quota;
   const clockOptions={hour:'2-digit',minute:'2-digit',hour12:false};
@@ -97,13 +113,13 @@ window.NXViews.usage = c => {
     return when.toLocaleDateString()===today.toLocaleDateString()?when.toLocaleTimeString('zh-CN',clockOptions):
       when.toLocaleDateString('zh-CN',when-today<7*86400000?{weekday:'short'}:{month:'numeric',day:'numeric'});
   }
-  const quotaCard=!all&&!personalCard&&quota?.groups?.length?`<section class="agent-quota" aria-label="实时额度"><div class="agent-quota-groups">${quota.groups.map(g=>
+  const quotaCard=!all&&!personalCard&&quota?.groups?.length?`<section class="agent-quota" aria-label="${account?.archived?'归档额度':'实时额度'}"><div class="agent-quota-groups">${quota.groups.map(g=>
     `<div class="agent-quota-group">${g.name?`<strong>${esc(g.name)}</strong>`:''}<div class="agent-quota-windows">${g.buckets.map(w=>{
       const pct=Math.min(100,Math.max(0,w.remaining_fraction*100));
-      const label=esc(resetLabel(w)), description=w.reset_time&&label?`${label} 重置`:label;
+      const label=account?.archived?'归档时':esc(resetLabel(w)), description=w.reset_time&&label?`${label} 重置`:label;
       return `<div class="agent-quota-window ${pct<=20?'low danger':''}"><div class="quota-bar-head"><span class="quota-label">${w.window==='5h'?'5h':'周'}剩余</span><span class="reset mono" title="${description}">${label}</span><b class="mono">${Number(pct.toFixed(1))}%</b></div><div class="track"><span style="width:${pct}%"></span></div></div>`;
     }).join('')}</div></div>`).join('')}</div></section>`:'';
-  const updated=quotaCard&&quota.updated_at?` · ${new Date(quota.updated_at*1000).toLocaleTimeString('zh-CN',clockOptions)} 更新`:'';
+  const updated=account?.archived&&account.fetched_at?` · ${new Date(account.fetched_at*1000).toLocaleDateString('zh-CN',{month:'numeric',day:'numeric'})} 查询`:quotaCard&&quota.updated_at?` · ${new Date(quota.updated_at*1000).toLocaleTimeString('zh-CN',clockOptions)} 更新`:'';
   const identityText=`<div class="identity-copy"><span class="identity-title"><strong>${esc(title)}</strong></span><small>${esc(sub+updated)}</small></div>`;
   const profile=all?`<div class="usage-platform-line">${tabs}${refresh}</div><div class="usage-scope-line"><strong>${esc(title)}</strong><small>${esc(sub)}</small></div>`:
     `<div class="current-identity detail-profile usage-top"><div class="identity usage-source">${badge(platform,'usage-platform-mark')}${identityText}</div>${refresh}</div>${quotaCard}`;
@@ -119,8 +135,12 @@ window.NXViews.usage = c => {
   let lower;
   if(all){
     const rows=[
-      ...(withCodex?(ui.usage?.rows||[]).map(r=>({account:data.accounts.find(a=>a.email===r.email)||r,id:r.email,
-        platform:'codex',archived:r.archived,periodValue:lifetime?(r.included?r.tokens:null):r.period_tokens})):[]),
+      ...(withCodex?(ui.usage?.rows||[]).map(r=>{
+        const saved=archivedFallback(r);
+        return {account:data.accounts.find(a=>a.email===r.email)||r,id:r.email,
+          platform:'codex',archived:r.archived,fallback:saved?.value,note:saved?.note,
+          periodValue:lifetime?(r.included?r.tokens:null):r.period_tokens};
+      }):[]),
       ...selected.map(r=>({id:'agent:'+r.id,platform:r.platform,label:r.name,periodValue:r.tokens,fallback:r.cumulative_only?r.lifetime_tokens:null,
         note:r.cumulative_only&&!lifetime?'本机累计':r.tokens==null&&r.quota?'实时额度':''})),
     ].sort((a,b)=>{const diff=(math.count(b.periodValue)??-1n)-(math.count(a.periodValue)??-1n);return diff<0n?-1:diff>0n?1:0;});

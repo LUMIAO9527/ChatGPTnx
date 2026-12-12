@@ -2,7 +2,7 @@
 window.NXRemote = (() => {
   const {esc, icon, tool, actionButton, segmented} = window.NXComponents;
   const desktopLabels = {
-    paused:['远程连接已暂停',''],
+    paused:['远程连接已暂停','启用后可从手机访问电脑'],
     closed:['ChatGPT 未打开',''],
     unshared:['ChatGPT 会话未接入',''],
     connecting:['正在连接 ChatGPT',''],
@@ -85,7 +85,7 @@ window.NXRemote = (() => {
   }
   function laneBadge() {
     const [title, scope] = laneNames[mode] || ['配对',''];
-    return `<span class="remote-qr-badge"><i class="segment-dot" data-state="${routeDot(mode)}" aria-hidden="true"></i>${esc(title)} · ${esc(scope)}</span>`;
+    return `<span class="remote-qr-badge"><i class="segment-dot" data-state="${routeDot(mode)}" aria-hidden="true"></i>${esc(title)} · ${esc(scope)} · 手机扫码</span>`;
   }
   // Metadata is optional: a device without it keeps its single-line row.
   function deviceMeta(device) {
@@ -139,13 +139,19 @@ window.NXRemote = (() => {
       <div class="section-head"><h3 id="remote-devices-title">已配对设备</h3>${count}</div>
       <ul class="remote-card">${devices.length
         ? devices.map(device=>deviceRow(device,state.deviceManagementReady&&!locked)).join('')
-        : '<li class="remote-device remote-empty"><span class="remote-device-icon">'+icon('phone')+'</span>暂无设备</li>'}
+        : '<li class="remote-device remote-empty"><span class="remote-device-icon">'+icon('phone')+'</span>扫码配对后，设备将显示在这里</li>'}
       </ul></section>`;
-    const headActions = enabled || paused
-      ? tool(paused?'play':'pause','remote-toggle',paused?'恢复远程连接':'暂停远程连接',
+    const headActions = enabled && !paused
+      ? tool('pause','remote-toggle','暂停远程连接',
         `${locked} data-state="${esc(desktop)}"`)
       : '';
-    return {title:'远程连接', body:desktopCard
+    const guide = paused ? `<section class="remote-guide" aria-label="手机配对指南">
+      <h3>连接手机</h3>
+      <div class="remote-card">
+        <div>${icon('network')}<div class="remote-copy"><strong>选择连接方式</strong><small>启用后点「开始配对」。同一局域网选 Wi-Fi，异地访问选 Tailscale 公网。</small></div></div>
+        <div>${icon('qr')}<div class="remote-copy"><strong>用手机扫码</strong><small>在浏览器打开配对链接，即可查看额度、切换账号或接续任务。</small></div></div>
+      </div></section>` : '';
+    return {title:'远程连接', body:desktopCard+guide
       +(error?'<p class="remote-error" role="alert">'+esc(error)+'</p>':'')+list, cls:'remote-body', headActions};
   }
 
@@ -248,6 +254,9 @@ window.NXRemote = (() => {
     if (next.pair) expiredPair = null;
     else if (state.pair?.expiresAt && state.pair.expiresAt<=Date.now()/1000) expiredPair = state.pair;
     state = next;
+    if (!next.deviceManagementReady || !next.devices.some(d=>d.id===editing||d.id===removing)) {
+      editing=removing=null;
+    }
     if (fresh || !state.enabled || desktopStatus()==='package') resetPicker();
     if (!fresh) return;
     // Pairing succeeded: collapse the panel, name the new device at the bottom,
@@ -282,7 +291,9 @@ window.NXRemote = (() => {
     try {
       const result = await ctx.api('remote_connection','status');
       if (epoch !== generation || !ctx.active()) return;
-      if (JSON.stringify(state)!==JSON.stringify(result)) {setState(result, ctx);ctx.render();}
+      const recovered = error==='无法读取远程连接状态';
+      if (recovered) error='';
+      if (recovered || JSON.stringify(state)!==JSON.stringify(result)) {setState(result, ctx);ctx.render();}
       if (waitingForRoute && canPair()) {
         await perform(ctx,'pair',{mode});
       }
@@ -363,10 +374,8 @@ window.NXRemote = (() => {
     const epoch = ++generation;
     const operation = action==='clear'?'close':action;
     running = ctx.api('remote_connection',operation,payload);
-    if (action==='pair') {
-      waitingForRoute=false;
-      ctx.render();
-    }
+    if (action==='pair') waitingForRoute=false;
+    ctx.render();
     try {
       const result = await running;
       if (epoch!==generation || !ctx.active()) return;
@@ -374,7 +383,11 @@ window.NXRemote = (() => {
       setState(next, ctx);
       error=message||'';
       if (action==='close' && !error) resetPicker();
-      if (!error) {editing=null;removing=null;}
+      if (!error) {
+        editing=removing=null;
+        if (action==='revoke'||action==='rename')
+          ctx.notify(action==='revoke'?'已解除设备配对':'设备名称已更新',{tone:'success'});
+      }
     } catch {
       if (epoch===generation) error='操作未完成，请重试';
     } finally {

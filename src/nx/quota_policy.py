@@ -74,6 +74,10 @@ def merge_quota(previous, result):
         failure = {key: value for key, value in result.items() if key not in
                    ('windows', 'fetched_at', 'credits', 'credit_info', 'banked_resets')}
         return {**previous, **failure, 'fetched_at': previous.get('fetched_at')}
+    if previous.get('windows') and not result.get('windows'):
+        # An empty response cannot verify either the credential or the limits.
+        return {**previous, 'attempted_at': result.get('attempted_at') or result.get('fetched_at'),
+                'ok': False, 'error_code': 'schema', 'err': '未返回额度记录'}
     details, confirmed = merge_reset_details(previous, result)
     if number(previous.get('fetched_at')) and number(result.get('fetched_at')) \
             and previous['fetched_at'] > result['fetched_at']:
