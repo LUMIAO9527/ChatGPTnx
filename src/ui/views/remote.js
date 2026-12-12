@@ -2,7 +2,7 @@
 window.NXRemote = (() => {
   const {esc, icon, tool, actionButton, segmented} = window.NXComponents;
   const desktopLabels = {
-    paused:['远程连接已暂停','启用后可从手机访问电脑'],
+    paused:['远程连接已暂停',''],
     closed:['ChatGPT 未打开',''],
     unshared:['ChatGPT 会话未接入',''],
     connecting:['正在连接 ChatGPT',''],
@@ -85,7 +85,7 @@ window.NXRemote = (() => {
   }
   function laneBadge() {
     const [title, scope] = laneNames[mode] || ['配对',''];
-    return `<span class="remote-qr-badge"><i class="segment-dot" data-state="${routeDot(mode)}" aria-hidden="true"></i>${esc(title)} · ${esc(scope)} · 手机扫码</span>`;
+    return `<span class="remote-qr-badge"><i class="segment-dot" data-state="${routeDot(mode)}" aria-hidden="true"></i>${esc(title)} · ${esc(scope)}</span>`;
   }
   // Metadata is optional: a device without it keeps its single-line row.
   function deviceMeta(device) {
@@ -139,19 +139,13 @@ window.NXRemote = (() => {
       <div class="section-head"><h3 id="remote-devices-title">已配对设备</h3>${count}</div>
       <ul class="remote-card">${devices.length
         ? devices.map(device=>deviceRow(device,state.deviceManagementReady&&!locked)).join('')
-        : '<li class="remote-device remote-empty"><span class="remote-device-icon">'+icon('phone')+'</span>扫码配对后，设备将显示在这里</li>'}
+        : '<li class="remote-device remote-empty"><span class="remote-device-icon">'+icon('phone')+'</span>暂无设备</li>'}
       </ul></section>`;
     const headActions = enabled && !paused
       ? tool('pause','remote-toggle','暂停远程连接',
         `${locked} data-state="${esc(desktop)}"`)
       : '';
-    const guide = paused ? `<section class="remote-guide" aria-label="手机配对指南">
-      <h3>连接手机</h3>
-      <div class="remote-card">
-        <div>${icon('network')}<div class="remote-copy"><strong>选择连接方式</strong><small>启用后点「开始配对」。同一局域网选 Wi-Fi，异地访问选 Tailscale 公网。</small></div></div>
-        <div>${icon('qr')}<div class="remote-copy"><strong>用手机扫码</strong><small>在浏览器打开配对链接，即可查看额度、切换账号或接续任务。</small></div></div>
-      </div></section>` : '';
-    return {title:'远程连接', body:desktopCard+guide
+    return {title:'远程连接', body:desktopCard
       +(error?'<p class="remote-error" role="alert">'+esc(error)+'</p>':'')+list, cls:'remote-body', headActions};
   }
 
@@ -182,9 +176,9 @@ window.NXRemote = (() => {
     const warn = Boolean(pair) && !expired && secondsLeft<=30;
     const localHint = mode==='wifi' && state.routes?.wifi==='ready'
       ? '<span>手机与电脑需在同一局域网</span>' : '';
-    const wifiTrust = mode==='wifi' && state.routes?.wifi==='ready'
-      ? '<div class="remote-wifi-trust"><small>手机首次连接需先信任导出的证书</small>'
-        +command('导出证书','export-wifi-certificate',locked,{className:'secondary'})+'</div>' : '';
+    const wifiOpen = Boolean(localHint);
+    const wifiTrust = '<div class="remote-wifi-trust"><small>手机首次连接需先信任导出的证书</small>'
+        +command('导出证书','export-wifi-certificate',locked,{className:'secondary'})+'</div>';
     const choicesLocked = pickerOpen ? locked : 'disabled';
     const refreshLocked = pair ? locked : 'disabled';
     const copyLocked = pair && !expired ? locked : 'disabled';
@@ -195,7 +189,9 @@ window.NXRemote = (() => {
           <div class="remote-choice-head"><h3 id="remote-route-label">选择连接方式</h3>${localHint}</div>
           ${routeChoices(choicesLocked)}
           <div class="remote-route-status">${routeDetail(pair,locked)}</div>
-          ${wifiTrust}
+          <div id="remote-trust" class="remote-expand" data-expanded="${wifiOpen}">
+            <div class="remote-clip"${wifiOpen?'':' inert aria-hidden="true"'}>${wifiTrust}</div>
+          </div>
           <div id="remote-pair" class="remote-expand" data-expanded="${Boolean(pair)}">
             <div class="remote-clip"${pair?'':' inert aria-hidden="true"'}>
               <div class="remote-pair-content">

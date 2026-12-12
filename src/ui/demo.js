@@ -38,6 +38,14 @@ window.NXDemo = (() => {
       {name:'Gemini',buckets:[bucket('5h',.84,2),bucket('weekly',.17,71)]},
       {name:'Claude & GPT',buckets:[bucket('5h',1,0),bucket('weekly',.62,84)]},
     ]};
+    const device_usage=rows.shift();
+    const {quota}=device_usage;
+    delete device_usage.quota;
+    rows.unshift(...['river***@example.com','sky***@example.com'].map((name,i)=>({
+      name,id:'antigravity:'+i,platform:'antigravity',active:!i,quota:i?null:quota,
+      tokens:null,daily:[],costs:[],models:[],
+    })));
+    rows.find(r=>r.platform==='dsh').route='custom';
     const codex_accounts={};
     for(const a of state.accounts){
       const item=aggregate([a],usages,days);
@@ -47,8 +55,8 @@ window.NXDemo = (() => {
     const entries=Object.values(codex_accounts),total=entries.reduce((sum,a)=>sum+Number(a.tokens),0);
     const codex=format(total,['gpt-5.4','gpt-5.3-codex'],'USD');
     const costs=['USD','CNY'].map(currency=>({currency,unpriced_models:[],
-      amount:[...rows,codex].flatMap(r=>r.costs).filter(c=>c.currency===currency).reduce((n,c)=>n+Number(c.amount),0).toFixed(2)}));
-    return {rows,available:{codex:true,antigravity:true,dsh:true,claude:true},stats:{codex,codex_accounts},costs};
+      amount:[...rows,device_usage,codex].flatMap(r=>r.costs).filter(c=>c.currency===currency).reduce((n,c)=>n+Number(c.amount),0).toFixed(2)}));
+    return {rows,device_usage,available:{codex:true,antigravity:true,dsh:true,claude:true},stats:{codex,codex_accounts},costs};
   }
   function demoCode(moment,offset=0) {
     const remain=30-moment%30;
@@ -175,7 +183,7 @@ window.NXDemo = (() => {
           state.operation.source='recovery';
         }
         await window.NXDemoQR.refresh(state.vault,state.mfa_pending);
-        return clone(state);}
+        return email?{...clone(state),agent_usage:demoAgentUsage(30)}:clone(state);}
       case 'vault_secret':{
         const payload=email&&typeof email==='object'?email:{},entry=state.vault.find(v=>v.email===payload.email);
         if(!entry)return {ok:false,error:'没有保存这项资料'};

@@ -178,8 +178,6 @@ class Service:
         with credential_store_lock(paths.snapshots):
             recover(paths)
         self.paths, self.accounts, self.state = paths, Accounts(paths), State(paths)
-        from .multi_agent_usage import MultiAgentUsage
-        self.multi_agent_usage = MultiAgentUsage(paths.home)
         from .remote import Remote
         self.remote = Remote(paths)
         from .account_vault import Vault, VaultError
@@ -230,6 +228,8 @@ class Service:
         handler = RotatingFileHandler(paths.data / 'run.log', maxBytes=128 * 1024, backupCount=1, encoding='utf-8')
         handler.setFormatter(logging.Formatter('%(asctime)s %(message)s'))
         self.log.addHandler(handler)
+        from .multi_agent_usage import MultiAgentUsage
+        self.multi_agent_usage = MultiAgentUsage(paths.home, data=paths.data, log=self.log)
         self.diagnostics = Diagnostics(self.log)
         if isinstance(self.query, Query):
             self.query.log = self.log
@@ -2444,6 +2444,8 @@ class Service:
 
     def read_agent_usage(self, days=30, platform='all', account=None, force=False, include_activity=True):
         from .multi_agent_usage import combine_activity
+        if not include_activity and account is None and self.multi_agent_usage.reports:
+            return self.multi_agent_usage.cached_report(days, platform, force is True)
         report = self.multi_agent_usage.report(days, platform, None if include_activity and platform == 'codex' else account,
                                                force=force is True)
         if include_activity:

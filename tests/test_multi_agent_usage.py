@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -10,7 +11,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from nx.agent_quota import AgentQuota, parse_quota
+from nx.agent_quota import AgentQuota, accounts_from_orca, executable, parse_quota
+from nx.dsh_balance import DshBalance, route
 from nx.core import Service
 from nx.multi_agent_usage import MultiAgentUsage, Usage, combine_costs, zstandard
 from nx.pricing import estimate
@@ -78,6 +80,61 @@ class UsageParserTests(unittest.TestCase):
         final = {**message['message'], 'usage': {**message['message']['usage'], 'output_tokens': 8}}
         self.write('claude', 'two.jsonl', {**message, 'message': final}, {**message, 'message': final})
 
+    def test_disk_cache_precedes_scan_and_retains_archived_codex(self):
+        self.fixture()
+        path = self.roots['codex'][0] / 'rollout-test.jsonl'
+        archived = path.parent / 'archived_sessions'
+        archived.mkdir()
+        path.rename(archived / path.name)
+        (path.parent / 'rollout-copy.jsonl').unlink()
+        first = MultiAgentUsage(roots=self.roots, data=self.root)
+        first.reports.refresh()
+        first.balance.publish({'route': 'custom'})
+        first.quota.publish({'accounts': accounts_from_orca(ORCA), 'snapshots': {}})
+        second = MultiAgentUsage(roots=self.roots, data=self.root)
+        with patch('nx.agent_quota.Thread') as thread:
+            report = second.cached_report('all')
+            self.assertEqual(thread.call_count, 3)
+            self.assertEqual(second.records, {})
+        self.assertTrue(all(report['available'].values()))
+        self.assertEqual(report['stats']['codex']['tokens'], '100')
+        self.assertEqual(report['device_usage']['tokens'], '110')
+        self.assertEqual([r['tokens'] for r in report['rows']], [None, None, '60', '17'])
+        self.assertNotIn('TOP SECRET', json.dumps(report))
+        self.assertNotIn('alpha@example', json.dumps(report))
+
+    def test_official_route_and_balance_are_filtered(self):
+        desktop = self.root / 'profiles/desktop'
+        desktop.mkdir(parents=True)
+        config = desktop / 'cordis.patch.yml'
+        config.write_text('- name: "@deepseek-ai/dsh-agent-default-model"\n  config: {provider: deepseek}')
+        credentials = self.root / '.credentials.yaml'
+        credentials.write_text('refs: {DEEPSEEK_API_KEY: sk-test-only}')
+        balance = DshBalance(path=self.root / 'balance.json')
+        with patch.dict(os.environ, {'USERPROFILE': str(self.root), 'HOME': str(self.root)}, clear=True), \
+             patch('nx.dsh_balance.HTTPSConnection') as connection:
+            self.assertEqual(route(self.root), ('official', 'sk-test-only'))
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = json.dumps({'balance_infos': [
+                dict(currency='CNY', total_balance='2.00'), dict(currency='USD', total_balance='3.50'),
+                dict(currency='CNY', total_balance='invalid'), dict(currency='EUR', total_balance='1')]})
+            with patch('nx.dsh_balance.route', return_value=route(self.root)):
+                balance.refresh()
+                self.assertEqual([b['amount'] for b in balance.result['balances']], ['2.00', '3.50'])
+                connection.return_value.request.assert_called_once_with(
+                    'GET', '/user/balance', headers={'Authorization': 'Bearer sk-test-only'})
+                self.assertNotIn('sk-test-only', balance.path.read_text())
+                response.status = 503
+                with self.assertLogs('nx.agent_quota', level='WARNING'):
+                    balance._update()
+                self.assertEqual(len(balance.result['balances']), 2)
+            config.write_text('- name: "@deepseek-ai/dsh-agent-default-model"\n  config: {provider: campus}')
+            with patch('nx.dsh_balance.route', return_value=route(self.root)):
+                balance.refresh()
+            self.assertEqual(balance.result, {'route': 'custom'})
+            self.assertEqual(connection.call_count, 2)
+
     def test_all_agent_parsers_and_deduplication(self):
         self.fixture()
         result = self.collector.report(7, today=TODAY)
@@ -139,6 +196,14 @@ class UsageParserTests(unittest.TestCase):
         self.assertEqual(dsh['total_tokens'], '60')
 
 
+ORCA = """Managed Codex accounts (1):
+  ignored other@example.test (active)
+Managed Antigravity accounts (2):
+  id-one alpha@example.test (active)
+  id-two beta@example.test
+"""
+
+
 class PricingAndQuotaTests(unittest.TestCase):
     def test_currency_cache_and_unpriced_routing(self):
         amounts = 1_000_000, 1_000_000, 1_000_000
@@ -151,7 +216,43 @@ class PricingAndQuotaTests(unittest.TestCase):
         claude = Usage(0, 'claude-sonnet-4-6', 0, 0, 0, cache_write=1_000_000, cache_write_hour=1_000_000)
         self.assertEqual(estimate('claude', [claude])['amount'], '9.75')
 
-    def test_quota_parse_and_background_ttl(self):
+    def test_minimal_path_and_independent_snapshots(self):
+        with TemporaryDirectory() as temp, patch.dict(os.environ, LOCALAPPDATA=temp), \
+             patch('nx.agent_quota.shutil.which', return_value=None):
+            path = Path(temp) / 'agy/bin/agy.exe'
+            path.parent.mkdir(parents=True)
+            path.touch()
+            self.assertEqual(executable('agy'), str(path))
+            cache = Path(temp) / 'quota.json'
+            accounts = accounts_from_orca(ORCA)
+            self.assertEqual([a['active'] for a in accounts], [True, False])
+            changed = [{**a, 'active': not a['active']} for a in accounts]
+            quota = AgentQuota(path=cache)
+            with patch('nx.agent_quota.discover', return_value=accounts), \
+                 patch('nx.agent_quota.run_cli', return_value=json.dumps(QUOTAS)):
+                quota.refresh()
+            first, second = [a['id'] for a in accounts]
+            before = quota.result['snapshots'][first]
+            with patch('nx.agent_quota.discover', return_value=changed), \
+                 patch('nx.agent_quota.run_cli', return_value=json.dumps(QUOTAS).replace('0.25', '0.75')):
+                quota.refresh()
+            saved = AgentQuota(path=cache)
+            self.assertEqual(saved.result['snapshots'][first], before)
+            self.assertNotEqual(saved.result['snapshots'][second]['groups'], before['groups'])
+            with patch('nx.agent_quota.discover', return_value=changed), \
+                 patch('nx.agent_quota.run_cli', side_effect=subprocess.TimeoutExpired('private', 18)), \
+                 self.assertLogs('nx.agent_quota', level='WARNING') as logs:
+                saved._update()
+            self.assertNotIn('private', str(logs.output))
+            self.assertEqual(AgentQuota(path=cache).result, quota.result)
+            with patch('nx.agent_quota.discover', side_effect=[changed, accounts]), \
+                 patch('nx.agent_quota.run_cli', return_value=json.dumps(QUOTAS)), \
+                 self.assertLogs('nx.agent_quota', level='WARNING'):
+                saved._update()
+            self.assertEqual(saved.result, quota.result)
+
+    @patch('nx.agent_quota.discover', return_value=[])
+    def test_quota_parse_and_background_ttl(self, discover):
         groups = parse_quota(QUOTAS)
         self.assertEqual([g['name'] for g in groups], ['Gemini', 'Claude & GPT'])
         self.assertEqual(groups[0]['buckets'][0]['window'], '5h')
@@ -176,9 +277,9 @@ class PricingAndQuotaTests(unittest.TestCase):
             self.assertTrue(done.wait(3))
             self.assertEqual(quota.read()['groups'], groups)
             self.assertEqual(launch.call_args.args[0], ['agy', 'usage', '--json'])
-            self.assertEqual(launch.call_args.kwargs['timeout'], 9)
+            self.assertEqual(launch.call_args.kwargs['timeout'], 18)
             self.assertEqual(launch.call_count, 1)
-        with patch('nx.agent_quota.shutil.which', return_value=None):
+        with patch('nx.agent_quota.executable', return_value=None):
             offline = AgentQuota()
             offline._update()
             self.assertIsNone(offline.read())

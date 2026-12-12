@@ -357,7 +357,11 @@ class Bridge:
         self._service, self._host = service, host
         from .credential_import import CredentialImport
         self._credential_import = CredentialImport(service)
-    def get_data(self): return self._service.get_data()
+    def get_data(self, initial=False):
+        data = self._service.get_data()
+        if initial:
+            data['agent_usage'] = self._service.multi_agent_usage.cached_report()
+        return data
     def get_diagnostics(self): return self._service.get_diagnostics()
     def retry_query(self, email): return self._service.retry_query(email)
     def dismiss_error(self, error_id): return self._service.dismiss_error(error_id)

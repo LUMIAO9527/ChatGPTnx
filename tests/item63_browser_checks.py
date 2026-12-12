@@ -24,7 +24,7 @@ def desktop(browser, theme):
         page.wait_for_selector('.sheet-head')
         page.wait_for_timeout(450)
         assert page.locator('.sheet-head').evaluate("e=>getComputedStyle(e).borderBottomWidth==='0px'")
-        assert page.locator('.sheet-body').evaluate("e=>getComputedStyle(e).maskImage.includes('8px')")
+        assert page.locator('.sheet-body').evaluate("e=>getComputedStyle(e).maskImage.includes('6px')")
 
     def snap(name):
         page.wait_for_timeout(360)
@@ -61,7 +61,8 @@ def desktop(browser, theme):
         snap('usage-archived-detail')
     show('remote')
     page.locator('.sheet-head [data-action=remote-toggle]').click()
-    page.wait_for_selector('.remote-guide')
+    page.wait_for_selector('.remote-desktop[data-state=paused]')
+    assert page.locator('.remote-guide').count() == 0
     assert page.locator('[data-action=remote-toggle]').count() == 1
     if theme == 'light':
         snap('remote-paused')

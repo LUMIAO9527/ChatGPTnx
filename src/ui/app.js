@@ -705,7 +705,12 @@
   async function performPoll() {
     try{
       const settingsTicket=preferences.readTicket();
-      const value=await api('get_data');if(!value||!Array.isArray(value.accounts))throw new Error('状态格式不正确');
+      const preload=!ui.agentUsage||(!ui.page&&ui.days===30&&ui.agentUsage.pending);
+      const value=await api('get_data',Boolean(preload));if(!value||!Array.isArray(value.accounts))throw new Error('状态格式不正确');
+      if(value.agent_usage){
+        if(ui.days===30&&!ui.page){ui.agentUsage=value.agent_usage;ui.agentUsageDays=30;}
+        delete value.agent_usage;
+      }
       const previousAddStatus=data.add_login_status,revealAdd=workflowResume,recovered=!!bridgeError;
       const prev=JSON.stringify(data);data={...value,settings:{...defaults,...value.settings}};preferences.reconcile(data,settingsTicket);connected=true;bridgeError='';workflowResume=false;
       applyAppearance(data.settings.appearance);
@@ -796,7 +801,7 @@
     if(!navigation.current(ticket))return;
     if(scope!=='all'&&ui.usage?.rows?.some(r=>r.email===scope&&r.archived))return;
     // Refresh is a bridge transaction; leaving the screen never causes navigation.
-    const platform=scope.startsWith('agent:')?scope.slice(6):scope==='all'?ui.usagePlatform:'codex';
+    const platform=scope.startsWith('agent:')?scope.split(':')[1]:scope==='all'?ui.usagePlatform:'codex';
     if(force) {
       ui.agentRefreshing=true;renderSheet(true);
       try {
