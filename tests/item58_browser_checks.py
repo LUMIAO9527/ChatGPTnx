@@ -177,7 +177,7 @@ def run(browser, baseline, output):
                 NXDemo.call = async (method, ...args) => {
                     const result = await original(method, ...args);
                     if (method === 'read_agent_usage') {
-                        const antigravity = result.rows.find(r => r.platform === 'antigravity');
+                        const antigravity = result.device_usage;
                         const dsh = result.rows.find(r => r.platform === 'dsh');
                         dsh.costs = [];
                         dsh.daily = [];

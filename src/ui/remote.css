@@ -1,16 +1,10 @@
 /* Remote connection and phone pairing.
    One card for the desktop link, one segmented route chooser with live state
    dots, one quiet-zone QR card, and inline device management. */
-.sheet[data-page="remote"] { --sheet-header-gap:0px; --content-top:12px;
+.sheet[data-page="remote"] {
   --remote-warn:#a2661a; --remote-qr-frame:#525663; --remote-quiet:#fff; }
 :root[data-appearance="dark"] .sheet[data-page="remote"] { --remote-warn:#f6d69d; }
 .sheet-head [data-action="remote-toggle"][data-state="connected"] .icon { color:var(--ok); }
-.remote-guide h3 { font-size:var(--font-title); margin:16px 4px 6px; }
-.remote-guide .remote-card { display:grid; gap:16px; padding:16px 14px; }
-.remote-guide .remote-card > div { display:flex; gap:12px; }
-.remote-guide .icon { flex:none; color:var(--muted); }
-.remote-guide .remote-copy strong { font-size:var(--font-control); }
-.remote-guide .remote-copy small { line-height:1.6; }
 .sheet-body.remote-body { padding-bottom:var(--space-6); }
 .remote-card {
   min-width:0; border:1px solid var(--line); border-radius:var(--radius-card);
@@ -30,7 +24,7 @@
 .remote-copy { flex:1; display:grid; gap:3px; min-width:0; }
 .remote-copy strong { font-size:var(--font-title); font-weight:650; line-height:var(--line-tight); }
 .remote-copy small { color:var(--muted); font-size:var(--font-small); line-height:1.35; }
-.remote-start.control { --control-size:var(--height-small); min-width:64px; }
+.remote-start.control { --control-size:var(--height-small); width:86px; }
 .remote-up { transform:rotate(-90deg); }
 .remote-picker-content {
   margin-inline:var(--space-6); border-top:1px solid var(--line);

@@ -12,7 +12,8 @@ from pathlib import Path
 from threading import Lock
 from time import monotonic
 
-from .agent_quota import AgentQuota
+from .agent_quota import AgentQuota, BackgroundSnapshot
+from .dsh_balance import DshBalance
 from .pricing import estimate, model_name
 from .storage import timestamp
 
@@ -286,6 +287,9 @@ def combine_activity(report, activity, *, days, account=None):
     from .usage import aggregate
 
     rows = list(report['rows'])
+    device = report.get('device_usage')
+    if device and not account:
+        rows.append(dict(device, name='本机合计', device_total=True))
     daily = {}
     costs = [cost for row in rows for cost in row['costs']]
 
@@ -329,8 +333,58 @@ def combine_activity(report, activity, *, days, account=None):
                       for day, (tokens, complete) in sorted(daily.items())]}
 
 
+class UsageCache(BackgroundSnapshot):
+    """One scan produces all selectable periods. Persist aggregates only."""
+    def __init__(self, collector, path, log):
+        super().__init__(path=path, log=log)
+        self.collector = collector
+
+    def refresh(self):
+        collector = self.collector
+        with collector.lock:
+            collector._scan()
+            collector.checked = monotonic()
+            records = collector.records
+        end = date.today()
+        reports = {str(days): collector.aggregate(records, days, end, 'all', None)
+                   for days in (30, 7, 180, 'all')}
+        self.publish(reports)
+
+
+def with_sources(report, quota, balance, platform='all', account=None):
+    available = dict(report['available'])
+    available['antigravity'] |= bool(quota)
+    available['dsh'] |= bool(balance and balance.get('route') in ('custom', 'official'))
+    rows = []
+    for agent in LOCAL_NAMES:
+        if platform not in ('all', agent) or not available[agent]:
+            continue
+        row = next((r for r in report['rows'] if r['platform'] == agent), None)
+        if not row:
+            row = dict(summarize(agent, []), platform=agent, id=agent, name=LOCAL_NAMES[agent],
+                       lifetime_tokens=None, cumulative_only=False)
+        if agent == 'antigravity' and quota:
+            if quota.get('accounts'):
+                # The device transcript has no owner. Count it once in the
+                # platform totals and keep each subscription's quota separate.
+                for entry in quota['accounts']:
+                    if account is None or account == entry['id']:
+                        rows.append(dict(summarize(agent, []), platform=agent, **entry,
+                                         quota=quota['snapshots'].get(entry['id']), lifetime_tokens=None))
+                if account is None or any(r['id'] == account for r in rows):
+                    report = {**report, 'device_usage': row}
+                continue
+            if quota.get('groups'):
+                row = dict(row, quota={k: quota[k] for k in ('groups', 'updated_at')})
+        elif agent == 'dsh' and balance:
+            row = dict(row, **{k: balance[k] for k in ('route', 'balances', 'updated_at') if k in balance})
+        if account in (None, agent):
+            rows.append(row)
+    return {**report, 'available': available, 'rows': rows}
+
+
 class MultiAgentUsage:
-    def __init__(self, codex_home=None, *, roots=None, quota=None):
+    def __init__(self, codex_home=None, *, roots=None, quota=None, data=None, log=None):
         home = Path.home()
         appdata = os.getenv('APPDATA')
         orca = Path(appdata) / 'orca' if appdata else None
@@ -342,7 +396,9 @@ class MultiAgentUsage:
             'dsh': [home / '.dsh' / 'sessions'], 'claude': [home / '.claude' / 'projects'],
         }
         self.lock = Lock()
-        self.quota = quota if quota is not None else AgentQuota()
+        self.quota = quota if quota is not None else AgentQuota(path=data and data / 'agent-quota.json', log=log)
+        self.balance = DshBalance(path=data / 'dsh-balance.json', log=log) if data else None
+        self.reports = UsageCache(self, data / 'agent-usage.json', log) if data else None
         self.cache = {}
         self.records = {}
         self.checked = float('-inf')
@@ -377,20 +433,38 @@ class MultiAgentUsage:
             records[agent] = tuple(deduplicate(files()))
         self.cache, self.records = updated, records
 
+    def cached_report(self, days=30, platform='all', force=False):
+        quota = self.quota.read(force and platform in ('all', 'antigravity'))
+        balance = self.balance.read(force and platform in ('all', 'dsh'))
+        reports = self.reports.read(force) or {}
+        report = reports.get(str(days))
+        if not report:
+            # First install: cheap directory checks while transcripts are scanned.
+            available = {a: any(p.is_dir() for p in self.roots.get(a, ())) for a in AGENTS}
+            report = dict(available=available, rows=[], stats={}, costs=[])
+        snapshot = with_sources(report, quota, balance)
+        snapshot['pending'] = any(source.pending for source in (self.reports, self.quota, self.balance))
+        return snapshot
+
     def report(self, days=30, platform='all', account=None, *, force=False, today=None):
         if platform not in ('all', *AGENTS) or account is not None and not isinstance(account, str):
             raise ValueError('Invalid usage scope')
         days = days if days in (7, 30, 180, 'all') else 30
         end = today or date.today()
-        start = None if days == 'all' else end - timedelta(days=days - 1)
         quota = self.quota.read(force and platform in ('all', 'antigravity'))
         with self.lock:
             if force or monotonic() - self.checked >= 60:
                 self._scan()
                 self.checked = monotonic()
             records = self.records
+        balance = self.balance.read(force and platform in ('all', 'dsh')) if self.balance else None
+        report = self.aggregate(records, days, end, platform, account)
+        return with_sources(report, quota, balance, platform, account)
+
+    @staticmethod
+    def aggregate(records, days, end, platform, account):
+        start = None if days == 'all' else end - timedelta(days=days - 1)
         availability = {a: bool(records[a]) for a in AGENTS}
-        availability['antigravity'] |= bool(quota)
         rows, stats = [], {}
         for agent in AGENTS:
             if platform not in ('all', agent):
@@ -404,7 +478,7 @@ class MultiAgentUsage:
                         if row.owner:
                             owned[row.owner].append(row)
                     stats['codex_accounts'] = {k: summarize(agent, v) for k, v in owned.items()}
-            elif availability[agent] and account in (None, agent):
+            elif availability[agent]:
                 row = summarize(agent, selected)
                 cumulative_only = bool(records[agent]) and all(r.stamp is None for r in records[agent])
                 row.update(platform=agent, id=agent, name=LOCAL_NAMES[agent],
@@ -412,8 +486,6 @@ class MultiAgentUsage:
                            cumulative_only=cumulative_only)
                 if cumulative_only and not selected:
                     row['cumulative'] = summarize(agent, records[agent])
-                if agent == 'antigravity' and quota:
-                    row['quota'] = quota
                 rows.append(row)
         return {'available': availability, 'rows': rows, 'stats': stats,
                 'costs': combine_costs([cost for row in [*rows, stats.get('codex', {})] for cost in row.get('costs', [])])}
