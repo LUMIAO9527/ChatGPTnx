@@ -57,12 +57,6 @@ window.NXViews.usage = c => {
   }).join('')}</div>`:'';
   const overviewEntry=ui.history.at(-1)?.page==='usage'&&ui.history.at(-1)?.scope==='all';
   const personalCard=!all&&withCodex&&account&&!account.archived&&!overviewEntry;
-  const identityText=`<div class="identity-copy"><span class="identity-title"><strong>${esc(title)}</strong></span><small>${esc(sub)}</small></div>`;
-  const profile=all?`<div class="usage-platform-line">${tabs}${refresh}</div>${identityText}`:
-    `<div class="current-identity detail-profile usage-top"><div class="identity usage-source">${badge(platform,'usage-platform-mark')}${identityText}</div>${refresh}</div>`;
-  const header=personalCard?accountCard(account,true,account.email===data.current?'正在使用':'')
-    .replace('data-action="refresh-one"','data-action="usage-refresh"').replace('aria-label="刷新此账号额度"','aria-label="刷新个人用量"'):
-    `<section class="card current-card detail-overview usage-context ${all?'usage-hero':''}" data-motion-surface="account-context" data-motion-identity="${esc(ui.scope)}">${profile}</section>`;
 
   const entries=all&&platform==='all'?local?.costs:cumulative&&all?cumulative.costs:stats.flatMap(r=>r.costs);
   const costs=(entries||[]).map(cost=>`<span>${cost.amount==null?'':`${cost.currency==='USD'?'订阅折合':'按量估算'} <b class="mono">${cost.currency==='USD'?'$':'¥'}${esc(cost.amount)}</b>`}</span>`).filter(s=>s!=='<span></span>');
@@ -76,7 +70,9 @@ window.NXViews.usage = c => {
     [`缓存命中${decimals?' '+decimals:''}`,'',{value:detailStats.cached,format:'tokens'}],
     ['输出','',{value:detailStats.output,format:'tokens'}],
   ])}</div>`:'';
-  const hero=`<div class="usage-hero"><div class="usage-headline"><div class="eyebrow">累计 Tokens</div>${cumulative?'<small>本机累计</small>':all&&decimals?`<small>缓存命中 <b>${decimals}</b></small>`:''}</div><div class="usage-total mono" data-count-key="usage-total" data-count-value="${math.count(totalValue)??''}" data-count-format="tokens" aria-label="${math.exact(totalValue)} Tokens">${countMarkup(totalValue)}</div>${breakdown}${costs.length?`<div class="usage-cost">${costs.join('')}</div>`:''}</div>`;
+  const costLine=all||costs.length?`<div class="usage-cost">${costs.join('')}</div>`:'';
+  const hint=cumulative?'<small>本机累计</small>':all&&decimals?`<small>缓存命中 <b>${decimals}</b></small>`:'';
+  const hero=`<div class="usage-hero"><div class="usage-headline"><div class="eyebrow">累计 Tokens</div>${hint}${all?'':costLine}</div><div class="usage-total mono" data-count-key="usage-total" data-count-value="${math.count(totalValue)??''}" data-count-format="tokens" aria-label="${math.exact(totalValue)} Tokens">${countMarkup(totalValue)}</div>${all?costLine:''}</div>`;
   const noTimeline=platform==='antigravity'&&selected.some(r=>r.cumulative_only||r.lifetime_tokens==null&&r.quota);
   const {groups,groupLabel,chartStartLabel,chartEndLabel}=math.trendGroups(u,lifetime);
   const max=groups.reduce((m,g)=>g.tokens>m?g.tokens:m,1n);
@@ -98,15 +94,22 @@ window.NXViews.usage = c => {
   function resetLabel(w) {
     const when=w.reset_time?new Date(w.reset_time):null;
     if(!when||Number.isNaN(when.getTime()))return w.remaining_fraction===1?'已满':'';
-    const label=when.toLocaleDateString()===today.toLocaleDateString()?when.toLocaleTimeString('zh-CN',clockOptions):
+    return when.toLocaleDateString()===today.toLocaleDateString()?when.toLocaleTimeString('zh-CN',clockOptions):
       when.toLocaleDateString('zh-CN',when-today<7*86400000?{weekday:'short'}:{month:'numeric',day:'numeric'});
-    return label+' 重置';
   }
-  const quotaCard=!all&&!personalCard&&quota?.groups?.length?`<section class="agent-quota" aria-label="实时额度"><div class="agent-quota-heading"><strong>实时额度</strong>${quota.updated_at?`<small>${new Date(quota.updated_at*1000).toLocaleTimeString('zh-CN',clockOptions)} 更新</small>`:''}</div><div class="agent-quota-groups">${quota.groups.map(g=>
+  const quotaCard=!all&&!personalCard&&quota?.groups?.length?`<section class="agent-quota" aria-label="实时额度"><div class="agent-quota-groups">${quota.groups.map(g=>
     `<div class="agent-quota-group">${g.name?`<strong>${esc(g.name)}</strong>`:''}<div class="agent-quota-windows">${g.buckets.map(w=>{
       const pct=Math.min(100,Math.max(0,w.remaining_fraction*100));
-      return `<div class="agent-quota-window ${pct<=20?'danger':''}"><div><span>${w.window==='5h'?'5h':'周'}</span> <b class="mono">${Number(pct.toFixed(1))}%</b><small>${esc(resetLabel(w))}</small></div><div class="agent-meter"><i style="width:${pct}%"></i></div></div>`;
+      const label=esc(resetLabel(w)), description=w.reset_time&&label?`${label} 重置`:label;
+      return `<div class="agent-quota-window ${pct<=20?'low danger':''}"><div class="quota-bar-head"><span class="quota-label">${w.window==='5h'?'5h':'周'}剩余</span><span class="reset mono" title="${description}">${label}</span><b class="mono">${Number(pct.toFixed(1))}%</b></div><div class="track"><span style="width:${pct}%"></span></div></div>`;
     }).join('')}</div></div>`).join('')}</div></section>`:'';
+  const updated=quotaCard&&quota.updated_at?` · ${new Date(quota.updated_at*1000).toLocaleTimeString('zh-CN',clockOptions)} 更新`:'';
+  const identityText=`<div class="identity-copy"><span class="identity-title"><strong>${esc(title)}</strong></span><small>${esc(sub+updated)}</small></div>`;
+  const profile=all?`<div class="usage-platform-line">${tabs}${refresh}</div><div class="usage-scope-line"><strong>${esc(title)}</strong><small>${esc(sub)}</small></div>`:
+    `<div class="current-identity detail-profile usage-top"><div class="identity usage-source">${badge(platform,'usage-platform-mark')}${identityText}</div>${refresh}</div>${quotaCard}`;
+  const header=personalCard?accountCard(account,true,account.email===data.current?'正在使用':'')
+    .replace('data-action="refresh-one"','data-action="usage-refresh"').replace('aria-label="刷新此账号额度"','aria-label="刷新个人用量"'):
+    `<section class="card current-card detail-overview usage-context ${all?'usage-hero':''}" data-motion-surface="account-context" data-motion-identity="${esc(ui.scope)}">${profile}</section>`;
 
   const models=detailStats?.models||[],modelTotal=math.count(detailStats?.tokens)||0n;
   const modelBlock=!all&&models.length?`<section class="usage-models"><h3>模型分布</h3>${models.map(m=>{
@@ -138,5 +141,5 @@ window.NXViews.usage = c => {
     lower=(modelBlock||legacy?`<section class="usage-account-details">${modelBlock}${legacy}</section>`:'')+
       (overviewEntry?'':`<button class="control usage-bottom-back" data-action="usage-all"><span class="usage-bottom-back-label">全部账号</span>${icon('chevron')}</button>`);
   }
-  return header+quotaCard+filters+`<section class="usage-summary" aria-label="用量统计">${hero}${chart}</section>`+lower+'<div id="float-tip" class="float-tip" hidden></div>';
+  return header+filters+`<section class="usage-summary" aria-label="用量统计">${hero}${chart}</section>`+breakdown+lower+'<div id="float-tip" class="float-tip" hidden></div>';
 };
