@@ -16,9 +16,34 @@ def mobile(browser,theme,out):
         page.on('pageerror',lambda e:errors.append(str(e)))
         page.set_default_timeout(6000)
         try:
+            page.add_init_script('''{
+              const Native=WebSocket;
+              window.WebSocket=class extends Native {
+                constructor(...args){
+                  super(...args);
+                  if(args[0].endsWith('/control'))window.testControl=this;
+                }
+              };
+            }''')
             page.goto(remote.url)
             page.wait_for_selector('#panel article')
             assert not page.evaluate('location.hash')
+            page.evaluate('''()=>{
+              window.stale=testControl;stale.onclose=null;
+              dispatchEvent(new Event('pagehide'));
+              document.dispatchEvent(new Event('visibilitychange'));
+            }''')
+            page.wait_for_selector('#link.live')
+            assert page.evaluate('testControl!==stale')
+            page.evaluate('''()=>{
+              window.stale=testControl;stale.onclose=null;stale.onmessage=null;
+            }''')
+            for _ in range(60):
+                page.wait_for_timeout(95)
+                if page.evaluate("testControl!==stale && !!document.querySelector('#link.live')"):
+                    break
+            else:
+                raise AssertionError('missing control watchdog reconnect')
             assert page.locator('.stats strong').all_text_contents()==['2','1','1','1']
             page.screenshot(path=out/f'mobile-console-{theme}.png')
             page.click('#view')

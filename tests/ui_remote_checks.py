@@ -17,6 +17,28 @@ sys.path.insert(0, str(ROOT / 'tools'))
 from browser_session import browser_session, demo_html
 
 CASES = [
+    ('remote/relay-configuration-stable-every-frame','open=remote', r"""async () => {
+      const heights=new Set(), wait=()=>new Promise(resolve=>setTimeout(resolve,180));
+      let done=false;
+      function sample(){
+        const dimensions=['.remote-session','#remote-picker'].flatMap(sel=>{
+          const e=document.querySelector(sel);
+          return [e.offsetHeight,Math.round(e.getBoundingClientRect().height*devicePixelRatio)];
+        });
+        heights.add(dimensions.join('/'));
+        if(!done)requestAnimationFrame(sample);
+      }
+      sample();
+      document.querySelector('[data-value="relay"]').click();await wait();
+      document.querySelector('#relay-url').value='https://relay.example.com';
+      document.querySelector('[data-action="remote-configure-relay"]').click();await wait();
+      document.querySelector('.remote-route-actions [data-action="remote-pair"]').click();await wait();
+      const relay=document.querySelector('.remote-address').textContent==='relay.example.com';
+      document.querySelector('[data-value="wifi"]').click();await wait();
+      done=true;
+      if(heights.size!==1)throw Error([...heights].join(','));
+      return relay && document.querySelector('.remote-qr-badge').textContent.includes('Wi-Fi');
+    }"""),
     ('remote/disabled-entry-falls-back-on-serve-failure', 'open=remote', r'''async () => {
       const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
       document.querySelector('.sheet-head [data-action="remote-toggle"]').click();
@@ -96,21 +118,22 @@ CASES = [
       return qr();
     }'''),
     ('remote/routes-are-one-sliding-chooser', 'open=remote', r'''async () => {
+      await new Promise(resolve=>setTimeout(resolve,350));
       const group = document.querySelector('.remote-routes');
       const buttons = [...group.querySelectorAll('[data-action="remote-mode"]')];
       const style = getComputedStyle(group);
       const dots = buttons.map(button => button.querySelector('.segment-dot'));
       const boxes = buttons.map(button => button.getBoundingClientRect());
-      return style.display === 'flex' && buttons.length === 2
+      return style.display === 'flex' && buttons.length === 3
         && Math.abs(boxes[0].width - boxes[1].width) < 1
-        && dots.length === 2 && dots.every(dot => dot.dataset.state === 'ready'
+        && dots.length === 3 && dots[0].dataset.state==='off' && dots.slice(1).every(dot => dot.dataset.state === 'ready'
              && Math.abs(dot.getBoundingClientRect().width - 6) < .2)
-        && buttons[0].getAttribute('aria-pressed') === 'true'
+        && buttons[1].getAttribute('aria-pressed') === 'true'
         && getComputedStyle(group, '::before').transitionDuration.includes('0.23s');
     }'''),
     ('remote/route-dot-reflects-each-lane', 'open=remote&scenario=no-relay', r'''async () => {
       const dots = [...document.querySelectorAll('.remote-routes .segment-dot')].map(dot => dot.dataset.state);
-      return dots.length === 2 && dots.every(state => ['ready', 'checking', 'off'].includes(state));
+      return dots.length === 3 && dots.every(state => ['ready', 'checking', 'off'].includes(state));
     }'''),
     ('remote/abnormal-route-can-be-rechecked', 'open=remote', r'''async () => {
       const real = NXDemo.call;
@@ -276,6 +299,22 @@ def main(browser_path: Path, output: Path) -> int:
              for name, query, *rest in CASES]
     with browser_session(browser_path) as engine:
         for palette in ('light', 'dark'):
+            if os.getenv('NX_RELAY_SHOTS'):
+                page = engine.new_page(viewport=dict(width=360,height=560),device_scale_factor=2,
+                                       color_scheme=palette,reduced_motion='reduce')
+                page.set_content(demo_html('open=remote&appearance='+palette))
+                page.wait_for_selector('.remote-qr-image')
+                page.click('[data-value="relay"]')
+                page.fill('#relay-url','https://relay.example.com')
+                page.click('[data-action="remote-configure-relay"]')
+                page.click('.remote-route-actions [data-action="remote-pair"]')
+                page.wait_for_selector('.remote-qr-image')
+                page.wait_for_timeout(350)
+                widths=page.locator('.remote-routes button').evaluate_all(
+                    '(bs)=>bs.map(b=>[b.getBoundingClientRect().width,b.scrollWidth,b.clientWidth])')
+                assert len(widths)==3 and all(scroll<=client for _,scroll,client in widths),widths
+                page.screenshot(path=Path(os.environ['NX_RELAY_SHOTS'])/f'remote-relay-{palette}.png')
+                page.close()
             if os.getenv('NX_SCREENSHOTS'):
                 page = engine.new_page(viewport={'width': 360, 'height': 560}, device_scale_factor=1.75,
                                        color_scheme=palette, reduced_motion='reduce')
@@ -302,7 +341,9 @@ def main(browser_path: Path, output: Path) -> int:
                 page.close()
             for name, query, setup, script in cases:
                 reduced = 'reduce' if 'motion-is-quiet' in name else 'no-preference'
-                context = engine.new_context(viewport={'width': 520, 'height': 700},
+                narrow = 'relay-configuration' in name
+                context = engine.new_context(viewport={'width': 360 if narrow else 520, 'height': 700},
+                                             device_scale_factor=2 if narrow else 1,
                                              color_scheme=palette, reduced_motion=reduced)
                 context.grant_permissions(['clipboard-read', 'clipboard-write'])
                 page = context.new_page()

@@ -1,0 +1,38 @@
+[Unit]
+Description=ChatGPTnx relay
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+User=nx-relay
+Group=nx-relay
+WorkingDirectory=/opt/nx-relay/current
+EnvironmentFile=/opt/nx-relay/etc/relay.env
+Environment=NX_HOSTS=/opt/nx-relay/etc/hosts.json
+ExecStart=/opt/nx-relay/current/node --max-old-space-size=96 server.mjs
+Restart=always
+RestartSec=3
+TimeoutStopSec=8
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=localhost
+UMask=0077
+MemoryHigh=192M
+MemoryMax=256M
+MemorySwapMax=0
+TasksMax=48
+CPUQuota=75%
+LimitNOFILE=1024
+LimitCORE=0
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target

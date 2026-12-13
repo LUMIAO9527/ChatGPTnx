@@ -1,0 +1,346 @@
+"""Outbound-only relay adapter. Each Link owns a single tunnel generation."""
+import json
+import logging
+import queue
+import random
+import secrets
+import ssl
+import threading
+import time
+from types import SimpleNamespace
+
+from websockets.sync.client import connect
+from websockets.exceptions import ConnectionClosed
+
+from .remote_relay_crypto import Slot, decode, encode
+from .remote_routes import dispatch
+from .remote_windows import require, unlocked
+
+
+def dial(origin, channel):
+    logger = logging.Logger('relay')
+    logger.disabled = True
+    ws = connect('wss'+origin[5:]+'/_relay/'+channel, subprotocols=['nx.relay.v1'],
+                 proxy=None, compression=None, open_timeout=5, close_timeout=1,
+                 ping_interval=2, ping_timeout=4, max_size=131072, max_queue=8, logger=logger)
+    if ws.subprotocol!='nx.relay.v1':
+        ws.close()
+        raise PermissionError
+    return ws
+
+
+def record(*fields):
+    return json.dumps(fields,separators=(',',':')).encode()
+
+
+def background(target,*args):
+    threading.Thread(target=target,args=args,daemon=True).start()
+
+
+class RelayRoute:
+    mode = 'relay'
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.origin = owner.relay_url
+        self.identity = owner.relay_identity
+        self.enabled = True
+        self.reason = 'relay_connecting'
+        self.link = None
+        self.stop = threading.Event()
+        self.workers = threading.BoundedSemaphore(16)
+
+    def issue(self):
+        slot = Slot(self.origin,self.identity['host'])
+        url = self.owner.auth.issue(self.mode,self.origin).replace(self.origin+'/',slot.base)
+        ticket = self.owner.auth.ticket
+        ticket['slot'] = slot
+        slot.card = dict(mode=self.mode,url=url+'&k='+encode(slot.key),expiresAt=ticket['expiresAt'])
+        self.owner.pair_card = None
+
+    def close(self):
+        self.enabled = False
+        self.stop.set()
+        if self.link:
+            self.link.dead.set()
+
+    def lost(self, link, reason):
+        owner = self.owner
+        with owner.lock:
+            if self.link is not link:
+                return
+            self.link = None
+            self.reason = reason
+            if not self.enabled:
+                return
+            if owner.auth.ticket and owner.auth.ticket['mode']==self.mode:
+                owner.auth.cancel()
+                owner.pair_card = None
+            for session in owner.auth.sessions.values():
+                if session['mode']==self.mode:
+                    session['channels'].clear()
+                    session['slot'].challenge = None
+                    if owner.grant and owner.grant.session is session:
+                        owner.stop_window()
+
+    def run(self):
+        delay = 1
+        while self.enabled:
+            link = Link(self)
+            with self.owner.lock:
+                if not self.enabled:
+                    return
+                self.link = link
+            start = time.monotonic()
+            reason = 'relay_offline'
+            try:
+                link.run()
+            except ssl.SSLCertVerificationError:
+                reason = 'relay_certificate'
+            except ConnectionClosed as exc:
+                if exc.rcvd and exc.rcvd.code==1008:
+                    reason = 'relay_denied'
+            except Exception:
+                pass
+            finally:
+                link.dead.set()
+                self.lost(link,reason)
+                link.shutdown()
+            if reason!='relay_offline':
+                return
+            if time.monotonic()-start>60:
+                delay = 1
+            if self.stop.wait(random.uniform(.8,1)*delay):
+                return
+            delay = min(30,delay*2)
+
+
+class Link:
+    def __init__(self, route):
+        self.route = route
+        self.owner = route.owner
+        self.ws = None
+        self.dead = threading.Event()
+        self.out = queue.Queue(32)
+        self.active = {}
+        self.bound = {}
+        self.sent = {}
+        self.waiting = {}
+        self.seq = 0
+
+    def shutdown(self):
+        for task in list(self.active.values()):
+            task.cancel()
+        if self.ws:
+            self.ws.close()
+
+    def current(self):
+        return self.route.enabled and self.route.link is self and not self.dead.is_set()
+
+    def send(self,*fields):
+        if self.current():
+            try:
+                self.out.put_nowait(record(*fields))
+            except queue.Full:
+                self.dead.set()
+
+    def sync(self):
+        with self.owner.lock:
+            if not self.current():
+                return
+            auth = self.owner.auth
+            auth.expire()
+            live = {s['slot']:s['end'] for s in auth.sessions.values() if s['mode']=='relay'}
+            if auth.ticket and auth.ticket['mode']=='relay':
+                live[auth.ticket['slot']] = auth.ticket['expiresAt']
+            for slot in set(self.sent)-live.keys():
+                self.send('unbind',slot.name)
+                del self.sent[slot]
+                self.bound.pop(slot.name,None)
+                self.waiting.pop(slot.name,None)
+            for slot,end in live.items():
+                if self.sent.get(slot)!=end:
+                    self.sent[slot] = end
+                    self.waiting[slot.name] = time.monotonic()+5
+                    self.send('bind',slot.name,max(1,int(end-time.time()+.99)))
+
+    def publish(self,name):
+        from .remote import qr_image
+        slot = next((s for s in self.sent if s.name==name),None)
+        if not slot:
+            return
+        self.bound[name] = slot
+        self.waiting.pop(name,None)
+        if slot.card:
+            card = slot.card
+            try:
+                qr = qr_image(card['url'])
+            except Exception:
+                qr = ''
+            with self.owner.lock:
+                ticket = self.owner.auth.ticket
+                if self.current() and ticket and ticket.get('slot') is slot and time.time()<ticket['expiresAt']:
+                    self.owner.pair_card = dict(card,qr=qr)
+                    slot.card = None
+
+    def run(self):
+        self.ws = dial(self.route.origin,'host')
+        require(self.current())
+        row = self.route.identity
+        self.ws.send(record('auth',row['host'],row['secret']))
+        op,epoch = json.loads(self.ws.recv(timeout=4))
+        require(op=='ready' and len(decode(epoch))==16)
+        self.route.reason = 'ready'
+        while self.current():
+            self.sync()
+            require(all(end>time.monotonic() for end in self.waiting.values()))
+            while not self.out.empty():
+                self.ws.send(self.out.get_nowait())
+            try:
+                packet = self.ws.recv(timeout=.04)
+            except TimeoutError:
+                continue
+            op,ident,*fields = json.loads(packet)
+            if op=='bound':
+                self.publish(ident)
+            elif op in ('http','open'):
+                require(isinstance(ident,int) and ident>self.seq)
+                self.seq = ident
+                slot = self.bound.get(fields[0])
+                if not slot or not self.route.workers.acquire(False):
+                    self.send('close',ident)
+                    continue
+                task = Task(self,ident,slot,'/'+fields[1],fields[2])
+                self.active[ident] = task
+                background(task.run,op,*fields[3:])
+            elif task:=self.active.get(ident):
+                if op=='data':
+                    task.feed(decode(fields[0]))
+                elif op=='close':
+                    task.cancel()
+
+
+class Task:
+    def __init__(self,link,ident,slot,path,cookie):
+        self.link,self.id,self.slot = link,ident,slot
+        self.owner = link.owner
+        self.request = SimpleNamespace(path=path)
+        self.cookie = cookie
+        self.inbox = queue.Queue(8)
+        self.closed = threading.Event()
+        self.frame = None
+        self.rx = self.tx = 0
+        self.expires = float('inf')
+
+    def current(self):
+        return self.link.current() and not self.closed.is_set() and time.monotonic()<self.expires
+
+    def cancel(self):
+        self.closed.set()
+        frame,self.frame = self.frame,None
+        if frame:
+            background(frame.close)
+        if self.inbox.empty():
+            self.feed(None)
+
+    def feed(self,data):
+        try:
+            self.inbox.put_nowait(data)
+        except queue.Full:
+            self.closed.set()
+
+    def run(self,op,*args):
+        try:
+            if op=='http':
+                self.http(*args)
+            else:
+                self.channel(*args)
+        except Exception:
+            pass
+        finally:
+            self.link.send('close',self.id)
+            self.cancel()
+            self.link.active.pop(self.id,None)
+            self.link.route.workers.release()
+
+    def dispatch(self,data=None,csrf=None,ua=''):
+        path = self.request.path
+        require(path in ('/v2/pair','/v2/session','/v2/status','/v2/resume/toggle',
+                         '/v2/accounts/switch','/v2/control','/v2/frames'))
+        post = path in ('/v2/pair','/v2/accounts/switch','/v2/resume/toggle')
+        secret = None if path=='/v2/pair' else self.slot.unseal(self.cookie)
+        # Pairing proof is scoped to the authenticated slot, not a carrier IP.
+        return dispatch(self.owner,'relay',self.link.route.origin,path,post,data,secret,csrf,
+                        self.slot.name,ua,slot=self.slot,current=self.current)
+
+    def http(self,box,ua):
+        raw = decode(box)
+        require(len(raw)>=40)
+        seq = int.from_bytes(raw[:8],'big')
+        path = self.request.path
+        purpose = path+'|'+encode(raw[8:24])
+        slot = self.slot
+        plain = slot.crypt('req|'+purpose,seq,raw[24:],True)
+        require(len(plain)<=8192)
+        data,csrf,challenge = json.loads(plain)
+        require(isinstance(data,dict))
+        with self.owner.lock:
+            require(self.current() and slot.counter<seq<2**53)
+            slot.counter = seq
+        try:
+            unlocked()
+            with self.owner.lock:
+                require(not self.owner.changes)
+                if path in ('/v2/accounts/switch','/v2/resume/toggle'):
+                    expected,end,link = slot.challenge
+                    slot.challenge = None
+                    self.expires = end
+                    require(expected==challenge and time.monotonic()<end and self.link is link)
+            code,body,secret = self.dispatch(data,csrf,ua)
+            if path=='/v2/session':
+                with self.owner.lock:
+                    body['challenge'] = secrets.token_urlsafe(16)
+                    slot.challenge = body['challenge'],time.monotonic()+10,self.link
+        except Exception:
+            code,body,secret = 403,{},None
+        payload = json.dumps(body,ensure_ascii=False,allow_nan=False).encode()
+        if len(payload)>32752:
+            code,payload = 413,b'{}'
+        answer = slot.crypt(f'res|{code}|'+purpose,seq,payload)
+        self.link.send('result',self.id,code,encode(answer),slot.cookie(secret) if secret else None)
+
+    def channel(self,attach):
+        path = self.request.path
+        require(path in ('/v2/control','/v2/frames'))
+        self.session = self.dispatch()
+        if path=='/v2/frames':
+            with self.owner.lock:
+                require('/v2/control' in self.session['channels'] and self.owner.grant
+                        and self.owner.grant.session is self.session)
+            self.frame = dial(self.link.route.origin,'frames')
+            require(self.current())
+            self.frame.send(record('attach',attach))
+        challenge = secrets.token_bytes(16)
+        self.context = path+'|'+encode(challenge)
+        self.transmit(challenge)
+        self.owner.stream(self)
+
+    def transmit(self,raw):
+        require(self.current())
+        if self.request.path=='/v2/frames':
+            self.frame.send(raw)
+        else:
+            require(len(raw)<=32768)
+            self.link.send('data',self.id,encode(raw))
+
+    def send(self,data):
+        self.transmit(self.slot.crypt('down|'+self.context,self.tx,
+                                      data.encode() if isinstance(data,str) else data))
+        self.tx += 1
+
+    def recv(self,timeout):
+        raw = self.frame.recv(timeout=timeout) if self.frame else self.inbox.get(timeout=timeout)
+        require(self.current() and isinstance(raw,bytes) and len(raw)<=8208)
+        plain = self.slot.crypt('up|'+self.context,self.rx,raw,True)
+        self.rx += 1
+        return plain.decode()

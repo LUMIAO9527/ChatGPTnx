@@ -43,7 +43,10 @@ _wip/
 /build/
 /dist/
 /artifacts/
-/node_modules/
+node_modules/
+/tools/nx-relay/hosts.json
+/tools/nx-relay/config.json
+/data/remote/
 .pytest_cache/
 .ruff_cache/
 __pycache__/

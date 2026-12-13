@@ -1,0 +1,14 @@
+{
+  "name": "nx-relay",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "ws": "8.23.2"
+  },
+  "scripts": {
+    "start": "node server.mjs"
+  }
+}

@@ -66,7 +66,8 @@ export function windows(socket,command,note){
     for(const b of document.querySelectorAll('footer button'))b.disabled=!id;
     if(!id){keyboardUI.clear();clearPad()}
   }
-  function leave(){
+  function leave(disconnected=false){
+    if(disconnected){frames?.close();frames=null;leaving=false;choices=[]}
     clearTimeout(watch);
     if(frames){
       const previous=frames;
@@ -87,8 +88,8 @@ export function windows(socket,command,note){
       if(ws!==frames)return;
       leave();$('#hint').textContent='画面中断，请恢复窗口并重新共享';
     };
-    watch=setTimeout(lost,5000);
-    ws.onclose=lost;
+    watch=setTimeout(lost,18000);
+    ws.onerror=ws.onclose=lost;
     ws.onmessage=async e=>{
       try{
         const len=new DataView(e.data).getUint32(0);
@@ -100,7 +101,7 @@ export function windows(socket,command,note){
         canvas.hidden=false;$('#hint').hidden=true;
         if(frame&&frame.epoch!==meta.epoch){setLease(null);reset()}
         frame=meta;control.disabled=!choices[0].control;
-        clearTimeout(watch);watch=setTimeout(lost,4000);
+        clearTimeout(watch);watch=setTimeout(lost,10000);
         ws.send(JSON.stringify({ack:meta.frameId}));
       }catch{lost()}
     };

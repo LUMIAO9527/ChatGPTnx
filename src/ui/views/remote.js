@@ -9,6 +9,13 @@ window.NXRemote = (() => {
     package:['远程组件缺失','重新安装 ChatGPTnx。']
   };
   const routeLabels = {
+    relay_empty:['配置中继地址','使用自己的 HTTPS 服务连接手机和电脑。'],
+    relay_idle:['云中继','连接前请先在服务器登记电脑。'],
+    relay_connecting:['正在连接中继',''],
+    relay_offline:['电脑与中继已断开','请检查网络和服务状态。'],
+    relay_denied:['中继未接受此电脑','请核对服务器登记信息。'],
+    relay_certificate:['无法验证中继证书','请检查中继地址与证书。'],
+    relay_identity:['请重新保存中继地址','本地登记凭据不可用。'],
     tailscale_disabled:['Tailscale 未启用','手机和电脑需加入同一私网。'],
     tailscale_missing:['电脑未安装 Tailscale',''],
     tailscale_offline:['Tailscale 私网未就绪','确认两端已加入同一私网，且 10000 端口空闲。'],
@@ -19,6 +26,7 @@ window.NXRemote = (() => {
     wifi_error:['无法连接局域网','请检查网络和防火墙后重试。']
   };
   const laneNames = {
+    relay:['云中继','自托管'],
     tailscale:['Tailscale','私网'],
     wifi:['Wi-Fi','局域网']
   };
@@ -27,7 +35,8 @@ window.NXRemote = (() => {
   let editing = null, removing = null, running = null, polling = false, generation = 0;
   let error = '', mode = 'tailscale', waitingForRoute = false;
   let freshDevice = '', freshTimer = 0;
-  const methods = [['tailscale','Tailscale'],['wifi','Wi-Fi']];
+  let configuring=false;
+  const methods = [['relay','云中继'],['tailscale','Tailscale'],['wifi','Wi-Fi']];
   const routeActions = {tailscale_disabled:['启用','enable-tailscale']};
 
   function command(label, action, attrs='', options={}) {
@@ -50,8 +59,9 @@ window.NXRemote = (() => {
     return expiredPair?.mode===mode ? expiredPair : null;
   }
   function enter(ctx) {
-    state = {...state, desktop:'connecting', routes:{tailscale:'network',wifi:'network'},pair:null};
-    mode = 'tailscale';
+    state = {...state, desktop:'connecting', routes:{relay:'network',tailscale:'network',wifi:'network'},pair:null};
+    mode = 'relay';
+    configuring=false;
     waitingForRoute = true;
     return perform(ctx,'enter');
   }
@@ -72,7 +82,7 @@ window.NXRemote = (() => {
     if (desktopStatus()==='connecting') return 'checking';
     if (!state.enabled) return 'off';
     if (reason==='ready') return 'ready';
-    if (reason==='network') return 'checking';
+    if (reason==='network'||reason==='relay_connecting') return 'checking';
     return 'off';
   }
   function routeChoices(locked) {
@@ -162,6 +172,21 @@ window.NXRemote = (() => {
     if (desktopStatus()==='connecting' || !state.enabled)
       return '<p class="remote-route-note">'+(running?'正在检查线路…':'点击右上角恢复连接')+'</p>';
     const reason = state.routes?.[mode];
+    if(mode==='relay' && (configuring||reason!=='ready')){
+      const [title,hint]=routeLabels[reason]||['云中继',''];
+      if(configuring||!state.relay_url)return `<div class="remote-route-detail remote-config">
+        <strong>配置中继地址</strong>
+        <input id="relay-url" class="field" type="url" maxlength="265" aria-label="中继地址" placeholder="https://relay.example.com" value="${esc(state.relay_url||'')}">
+        <small>仅使用可信服务。更改地址后需重新登记电脑。</small>
+        <div class="remote-route-actions">${state.relay_url?command('取消','cancel-config',locked):''}
+        ${command('保存地址','configure-relay',locked,{tone:'primary'})}</div></div>`;
+      return `<div class="remote-route-detail remote-config"><strong>${esc(title)}</strong>
+        <small title="${esc(state.relay_url)}">${esc(state.relay_url)}</small>
+        <small>${esc(hint)}</small>
+        <div class="remote-route-actions">
+        ${state.registration?command('复制登记信息','registration',locked):''}
+        ${state.registration&&reason!=='relay_connecting'?command('连接中继','pair',locked,{tone:'primary'}):''}</div></div>`;
+    }
     if (reason==='ready') {
       if (pair) return '';
       if (!canPair()) return '<p class="remote-route-note" role="status">'
@@ -179,7 +204,7 @@ window.NXRemote = (() => {
   }
 
   function pairingPanel(locked) {
-    const pair = currentPair();
+    const pair = configuring?null:currentPair();
     const qr = pair?.qr;
     const secondsLeft = remainingSeconds();
     const expired = Boolean(pair) && secondsLeft<=0;
@@ -209,7 +234,7 @@ window.NXRemote = (() => {
           </div>
         </div>
       </div>
-      <div id="remote-trust" class="remote-route-note">${localHint?'HTTP 明文，仅限可信局域网。':'手机和电脑需加入同一 Tailscale 私网。'}</div>
+      <div id="remote-trust" class="remote-route-note">${mode==='relay'?'仅信任自托管页面，重启后需重扫。<button type="button" data-action="remote-config">中继地址</button>':localHint?'HTTP 明文，仅限可信局域网。':'手机和电脑需加入同一 Tailscale 私网。'}</div>
     </div>`;
   }
 
@@ -253,7 +278,7 @@ window.NXRemote = (() => {
       const duration = root.querySelector('.remote-duration');
       if (duration && duration.dataset.warn!==String(warn)) duration.dataset.warn = String(warn);
     }
-    if (running || polling) return;
+    if (running || polling || configuring || document.activeElement?.id==='relay-url') return;
     const epoch = generation;
     polling = true;
     try {
@@ -272,7 +297,7 @@ window.NXRemote = (() => {
 
   function leave(api) {
     ++generation;
-    const close = state.pair || running;
+    const close = state.pair || running || mode==='relay';
     state={...state,pair:null};
     waitingForRoute=false;
     expiredPair=null;
@@ -296,6 +321,15 @@ window.NXRemote = (() => {
     if (action==='share') return perform(ctx,action,{
       deviceId:root.querySelector('#share-device').value,windowId:root.querySelector('#share-window').value,
       control:root.querySelector('#share-control').checked,autoEnter:root.querySelector('#share-enter').checked});
+    if(action==='config'||action==='cancel-config'){
+      configuring=action==='config';waitingForRoute=false;ctx.render();return;
+    }
+    if(action==='registration')return ctx.copy(button,state.registration);
+    if(action==='configure-relay'){
+      const relay_url=root.querySelector('#relay-url').value.trim();
+      configuring=false;expiredPair=null;waitingForRoute=false;
+      return perform(ctx,action,{relay_url});
+    }
     if (action==='toggle') {
       expiredPair=null;
       if (!state.enabled) return enter(ctx);
@@ -306,17 +340,18 @@ window.NXRemote = (() => {
       const nextMode = button.dataset.value;
       if (!state.enabled || !methods.some(([id])=>id===nextMode)) return;
       if (nextMode===mode && (state.pair?.mode===mode || !canPair())) return;
-      mode=nextMode;
+      const leavingRelay=mode==='relay';
+      configuring=false;mode=nextMode;
       expiredPair=null;
-      waitingForRoute=!canPair();
-      if (!waitingForRoute) return perform(ctx,'pair',{mode});
-      if (state.pair) return perform(ctx,'clear');
+      waitingForRoute=mode!=='relay'&&!canPair();
+      if (canPair()) return perform(ctx,'pair',{mode});
+      if (state.pair||leavingRelay) return perform(ctx,'clear');
       ctx.render();
       return;
     }
     if (action==='pair') {
       expiredPair=null;
-      if (canPair()) return perform(ctx,'pair',{mode});
+      if (canPair()||mode==='relay') return perform(ctx,'pair',{mode});
       return;
     }
     if (action==='check' || action==='enable-tailscale') {
@@ -359,7 +394,10 @@ window.NXRemote = (() => {
       const result = await request;
       if (epoch!==generation || !ctx.active()) return;
       const {error:message,...next} = result;
-      if (action==='enter' && next.routes?.tailscale!=='ready' && next.routes?.wifi==='ready') mode='wifi';
+      if(action==='enter'){
+        mode=methods.find(([id])=>next.routes?.[id]==='ready')?.[0]||'relay';
+        waitingForRoute=mode!=='relay'||next.routes?.relay==='ready';
+      }
       setState(next, ctx);
       error=message||'';
       if (!error) {

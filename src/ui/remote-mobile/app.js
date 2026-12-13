@@ -1,7 +1,8 @@
 import {render} from './control.js';
 import {windows} from './window.js';
-const ticket=new URLSearchParams(location.hash.slice(1)).get('pair');
-history.replaceState(null,'','/');
+import {relay,request,channel} from './relay.js';
+let ticket=new URLSearchParams(location.hash.slice(1)).get('pair');
+history.replaceState(null,'',location.pathname);
 const $=s=>document.querySelector(s), note=t=>$('#notice').textContent=t;
 const theme=matchMedia('(prefers-color-scheme: dark)');
 (theme.onchange=()=>document.documentElement.dataset.appearance=theme.matches?'dark':'light')();
@@ -13,8 +14,15 @@ visualViewport?.addEventListener('resize',resize);
 visualViewport?.addEventListener('scroll',resize);resize();
 let session,ws,online=false,writing=false,retry,ping,last;
 async function api(path,data){
+  if(relay){
+    const epoch=generation;
+    const challenge=data&&path!=='pair'?(await request('session')).challenge:null;
+    if(challenge&&(epoch!==generation||!online))throw Error('已断开连接');
+    return request(path,data,session?.csrf,challenge);
+  }
   const r=await fetch('/v2/'+path,{redirect:'error',cache:'no-store',method:data?'POST':'GET',
     headers:data?{'Content-Type':'application/json','X-NX-CSRF':session?.csrf||''}:{},body:data?JSON.stringify(data):undefined});
+  if(r.status===403)throw Object.assign(Error('连接已失效，请重新扫码'),{terminal:true});
   if(r.headers.get('X-NX')!=='2')throw Error('疑似网络登录门户，请检查 Wi-Fi');
   if(!r.ok)throw Error(r.status===409?'状态已变化，请刷新':'连接已失效或被拒绝，请重新扫码');
   return r.json();
@@ -25,17 +33,21 @@ function status(s){
 }
 async function post(path,data){
   if(writing||!online)return;
+  const epoch=generation;
   writing=true;status(last);
   if(data.id)data.requestId=crypto.getRandomValues(new Uint32Array(4)).join('-');
   try{
     const r=await api(path,data);
+    if(epoch!==generation)throw Error('操作结果待核实');
     note(r.error||(!r.ok?'操作未完成':data.id?r.alreadyCurrent?'已是当前账号':'已受理切换':'接续设置已更新'));
-  }catch(e){note(e.message)}
+  }catch(e){note(relay?'操作结果待核实，请在电脑上确认':e.message)}
   writing=false;
-  try{status(await api('status'))}catch{status(last)}
+  if(epoch!==generation){if(last&&session)status(last);return}
+  try{const next=await api('status');if(epoch===generation)status(next)}
+  catch{if(epoch===generation)status(last)}
 }
 function socket(path,hello={}){
-  const s=new WebSocket((location.protocol==='https:'?'wss':'ws')+'://'+location.host+'/v2/'+path);
+  const s=relay?channel(path):new WebSocket((location.protocol==='https:'?'wss':'ws')+'://'+location.host+'/v2/'+path);
   s.onopen=()=>s.send(JSON.stringify({...hello,csrf:session.csrf}));
   return s;
 }
@@ -47,11 +59,24 @@ function tab(show){
   if(show)win.open();else win.leave();
 }
 $('#home').onclick=()=>tab(false);$('#view').onclick=()=>tab(true);
+let generation=0,received=0;
+function disconnect(s,again){
+  if(s!==ws)return;
+  ++generation;
+  ws=null;online=false;
+  clearInterval(ping);clearTimeout(retry);
+  win.leave(true);s?.close();
+  $('#link').textContent='离线';$('#link').className='';
+  if(last&&session)status(last);
+  if(again&&!document.hidden)retry=setTimeout(recover,400);
+}
 function connect(){
   if(document.hidden||ws)return;
   const s=ws=socket('control');
+  received=Date.now();
   s.onmessage=e=>{
     if(s!==ws)return;
+    received=Date.now();
     const m=JSON.parse(e.data);
     if(m.status){
       online=true;$('#link').textContent=session.write?'在线':'只读';$('#link').className='live';
@@ -59,23 +84,32 @@ function connect(){
     }
     win.message(m);
   };
-  ping=setInterval(()=>command({type:'ping'}),2000);
-  s.onclose=()=>{
+  let sent=0;
+  ping=setInterval(()=>{
     if(s!==ws)return;
-    clearInterval(ping);win.leave();online=false;ws=null;
-    $('#link').textContent='离线';$('#link').className='';
-    if(last)status(last);
-    if(!document.hidden)retry=setTimeout(recover,5000);
-  };
+    if(Date.now()-received>=5000)return disconnect(s,true);
+    if(Date.now()-sent>=2000){sent=Date.now();command({type:'ping'})}
+  },250);
+  s.onerror=s.onclose=()=>disconnect(s,true);
 }
 async function recover(){
   if(document.hidden||ws)return;
-  try{session=await api('session');status(await api('status'));connect()}
-  catch(e){note(e.message);retry=setTimeout(recover,5000)}
+  const epoch=++generation;
+  try{
+    const next=await api('session');
+    if(epoch!==generation||document.hidden)return;
+    session=next;connect();
+  }catch(e){
+    if(epoch!==generation)return;
+    note(e.message);
+    if(!e.terminal)retry=setTimeout(recover,1500);
+    else session=null;
+  }
 }
-function hide(){clearTimeout(retry);win.leave();ws?.close()}
+function hide(){disconnect(ws,false)}
 addEventListener('pagehide',hide);
-document.addEventListener('visibilitychange',()=>{if(document.hidden)hide();else if(session)connect()});
+addEventListener('pageshow',e=>{if(e.persisted&&session)recover()});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)hide();else if(session)recover()});
 async function start(){
   if(ticket){
     const proof=await api('pair',{ticket});
@@ -86,7 +120,7 @@ async function start(){
     }
   }
   try{session=await api('session')}
-  catch(e){throw Error(ticket?'Cookie 被拒，请改用 Tailscale 私网或其他浏览器':e.message)}
-  note('');connect();
+  catch(e){if(relay)throw e;throw Error(ticket?'Cookie 被拒，请改用 Tailscale 私网或其他浏览器':e.message)}
+  ticket=null;note('');connect();
 }
 start().catch(e=>{note(e.message);$('#link').textContent='未连接'});

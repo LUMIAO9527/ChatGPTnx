@@ -9,7 +9,10 @@ from zipfile import ZIP_DEFLATED, ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'src'))
 from nx.version import APP_VERSION
-TOP = ('README.md', 'README.en.md', 'USAGE.md', 'CHANGELOG.md', 'LICENSE', '.gitignore', 'accounts.sample.txt',
+RELAY = tuple('tools/nx-relay/'+name for name in (
+    'server.mjs','package.json','package-lock.json','README.md','install.sh',
+    'nx-relay.service','Caddyfile.example','nginx.example'))
+TOP = RELAY + ('README.md', 'README.en.md', 'USAGE.md', 'CHANGELOG.md', 'LICENSE', '.gitignore', 'accounts.sample.txt',
        'build.cmd', 'setup.cmd', 'start.cmd', 'preview.cmd', 'requirements.txt',
        'requirements-dev.txt', 'requirements-browser.txt', 'docs/DESIGN.md', 'src/ui/vendor/jsQR.LICENSE', f'ChatGPTnx-v{APP_VERSION}.html')
 EXTENSIONS = {'.py', '.js', '.cjs', '.css', '.ps1', '.cs', '.ico', '.svg', '.html', '.png'}
@@ -17,7 +20,9 @@ EXTENSIONS = {'.py', '.js', '.cjs', '.css', '.ps1', '.cs', '.ico', '.svg', '.htm
 def package(output: Path) -> int:
     files = [ROOT/name for name in TOP]
     for folder in ('src','tests','tools','docs/images'):
-        files.extend(p for p in (ROOT/folder).rglob('*') if p.is_file() and p.suffix in EXTENSIONS)
+        files.extend(p for p in (ROOT/folder).rglob('*')
+                     if 'node_modules' not in p.parts and 'nx-relay' not in p.parts
+                     and p.is_file() and p.suffix in EXTENSIONS)
     files = sorted(set(files),key=lambda p:p.relative_to(ROOT).as_posix())
     if any(not p.is_file() for p in files):
         raise RuntimeError('Required source archive inputs are missing')

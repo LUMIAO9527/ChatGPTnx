@@ -4,7 +4,7 @@ window.NXDemo = (() => {
   const clone=v=>JSON.parse(JSON.stringify(v));
   const recordedPasswords=new Map();
   let remote = {enabled:true,reason:'ready',desktop:'connected',pairingReady:true,deviceManagementReady:true,
-    routes:{tailscale:'ready',wifi:'ready'},
+    relay_url:'',registration:'',routes:{relay:'relay_empty',tailscale:'ready',wifi:'ready'},
     devices:[{id:'pad',name:'平板',lastActive:'2 小时前',mode:'tailscale'},
              {id:'phone',name:'手机',lastActive:'昨天',mode:'wifi'}],pair:null};
   let holdExpiredPair = false;
@@ -161,9 +161,16 @@ window.NXDemo = (() => {
       case 'remote_connection':{
         if (email==='toggle' || (email==='enter' && !remote.enabled)) {remote.enabled=!remote.enabled;remote.pairingReady=remote.deviceManagementReady=remote.enabled;remote.reason=remote.enabled?'ready':'paused';remote.desktop=remote.enabled?'connected':'paused';remote.pair=null;}
         if (email==='enable-tailscale') remote.routes={...remote.routes,tailscale:'ready'};
-        if (email==='recheck') remote.routes={tailscale:'ready',wifi:'ready'};
-        if (email==='pair') remote.pair={url:'https://remote.example.invalid/',qr:window.NX_DEMO_IMAGES['batch:phone'],expiresAt:sec()+120,mode:force?.mode||'tailscale'};
-        remote.routes??={tailscale:'ready',wifi:'ready'};
+        if (email==='recheck') remote.routes={...remote.routes,tailscale:'ready',wifi:'ready'};
+        if(email==='configure-relay'){
+          remote.relay_url=force.relay_url;
+          remote.registration=remote.relay_url?'demo':'';
+          remote.routes.relay=remote.relay_url?'relay_idle':'relay_empty';
+          remote.pair=null;
+        }
+        if(email==='pair'&&force.mode==='relay')remote.routes.relay='ready';
+        if (email==='pair') remote.pair={url:force.mode==='relay'?remote.relay_url:'https://remote.example.invalid/',qr:window.NX_DEMO_IMAGES['batch:phone'],expiresAt:sec()+120,mode:force?.mode||'tailscale'};
+        remote.routes??={relay:'relay_empty',tailscale:'ready',wifi:'ready'};
         if (email==='close' || (!holdExpiredPair && remote.pair?.expiresAt<=sec())) remote.pair=null;
         if (email==='rename') remote.devices=remote.devices.map(device=>device.id===force.deviceId?{...device,name:force.name}:device);
         if (email==='revoke') remote.devices=remote.devices.filter(device=>device.id!==force.deviceId);

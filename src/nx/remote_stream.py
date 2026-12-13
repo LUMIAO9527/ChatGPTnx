@@ -11,11 +11,16 @@ from .remote_windows import require, geometry
 
 
 def packet(image, header, edge):
-    image.thumbnail((edge,edge))
-    out = io.BytesIO()
-    image.save(out,'JPEG',quality=75)
-    meta = json.dumps(dict(header,version=2,encoded=image.size)).encode()
-    return struct.pack('!I',len(meta))+meta+out.getvalue()
+    # Leave room for the authentication tag. Never queue a second frame.
+    for size, quality in ((edge,75), (min(edge,960),60), (720,48), (480,40)):
+        image.thumbnail((size,size))
+        out = io.BytesIO()
+        image.save(out,'JPEG',quality=quality)
+        meta = json.dumps(dict(header,version=2,encoded=image.size)).encode()
+        data = struct.pack('!I',len(meta))+meta+out.getvalue()
+        if len(data)+16 <= 256*1024:
+            return data
+    raise ValueError('frame budget')
 
 
 class Streams:
@@ -48,6 +53,7 @@ class Streams:
             hello = json.loads(ws.recv(timeout=4))
             with self.lock:
                 self.live(session)
+                require(getattr(ws,'current',lambda:True)())
                 require(hello['csrf']==session['csrf'] and channel not in session['channels'])
                 session['channels'][channel] = ws
             if channel=='/v2/control':
@@ -71,6 +77,7 @@ class Streams:
         while True:
             with self.lock:
                 self.live(s)
+                require(s['channels'].get('/v2/control') is ws)
                 g = self.grant
                 shared = g and g.session is s
                 state = dict(type='list', windows=[dict(id=g.wid,label=g.item[-1],control=g.control)] if shared else [],
@@ -85,6 +92,7 @@ class Streams:
             msg = json.loads(ws.recv(timeout=6))
             with self.lock:
                 self.live(s)
+                require(s['channels'].get('/v2/control') is ws)
                 try:
                     answer = self.command(s,msg)
                 except Exception:
@@ -175,7 +183,7 @@ class Streams:
                     g.frames[counter] = start
                     g.frames.pop(counter-12,None)
                 ws.send(data)
-                require(json.loads(ws.recv(timeout=3))=={'ack':counter})
+                require(json.loads(ws.recv(timeout=6+len(data)/131072))=={'ack':counter})
                 elapsed = time.monotonic()-start
-                edge = 960 if elapsed>.15 or len(data)>200000 else (1280 if counter>45 else 960)
+                edge = 720 if elapsed>.5 else 960 if elapsed>.15 or len(data)>200000 else (1280 if counter>45 else 960)
                 time.sleep(max(0,(.125 if elapsed>.15 else .065)-elapsed))

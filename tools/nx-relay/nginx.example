@@ -1,0 +1,27 @@
+# Include in a dedicated HTTPS server with a valid certificate.
+access_log off;
+error_log /dev/null emerg;
+client_max_body_size 12k;
+client_body_buffer_size 16k;
+location ~ ^/(h/|_relay/(host|frames)$) {
+    proxy_pass http://127.0.0.1:18767;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-NX-Client-IP $remote_addr;
+    proxy_set_header X-Forwarded-For "";
+    proxy_set_header X-Forwarded-Proto "";
+    proxy_set_header X-Forwarded-Host "";
+    proxy_set_header Forwarded "";
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_cache off;
+    proxy_intercept_errors on;
+    error_page 502 504 =503 @offline;
+}
+location @offline {
+    add_header Cache-Control no-store always;
+    return 503 "电脑暂时离线，请稍后重新扫码。";
+}
+location / { return 404; }

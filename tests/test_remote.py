@@ -28,12 +28,12 @@ class Lifecycle(unittest.TestCase):
         with fixture() as r:
             r.request('close')
             r._tailscale_json = Mock(side_effect=FileNotFoundError)
-            self.assertEqual(r.request('enter')['routes'], dict(tailscale='tailscale_missing',wifi='wifi_unavailable'))
+            self.assertEqual(r.request('enter')['routes'], dict(relay='relay_empty',tailscale='tailscale_missing',wifi='wifi_unavailable'))
             import ipaddress
             wifi.return_value = (ipaddress.IPv4Interface('183.172.21.253/21'), b'if', b'net')
             status = {'BackendState':'Running','Self':{'DNSName':'example.ts.net.'}}
             r._tailscale_json = Mock(side_effect=[status,{'AllowFunnel':{'example:10000':True}}])
-            self.assertEqual(r.request('recheck')['routes'], dict(tailscale='route_busy',wifi='ready'))
+            self.assertEqual(r.request('recheck')['routes'], dict(relay='relay_empty',tailscale='route_busy',wifi='ready'))
             for action in ('close','toggle','pair'):
                 r.enabled = True
                 r._tailscale_json = Mock(side_effect=[status,{'AllowFunnel':{'example:443':True}}])

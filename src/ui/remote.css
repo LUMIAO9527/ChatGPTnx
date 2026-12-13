@@ -30,12 +30,12 @@
 }
 /* One sliding selection with a real-time state dot per route. */
 .remote-routes.segmented {
-  --segment-size:var(--height-icon); --segment-count:2; display:flex; width:100%;
+  --segment-size:var(--height-icon); --segment-count:3; display:flex; width:100%;
   background:var(--surface-2); transition:background 230ms var(--ease);
 }
 .remote-routes.segmented::before { transition:transform 230ms var(--ease),width 230ms var(--ease); }
 .remote-routes.segmented[style*="--segment-x"]::before { transition:none; }
-.remote-routes .control { --control-size:var(--height-icon); gap:var(--space-3); min-width:0; }
+.remote-routes .control { --control-size:var(--height-icon); gap:5px; min-width:0; padding-inline:3px; white-space:nowrap; }
 .remote-routes .control .icon { width:15px; height:15px; opacity:.85; }
 .segment-dot {
   width:6px; height:6px; flex:0 0 6px; border-radius:50%; background:var(--muted);
@@ -47,7 +47,11 @@
 .segment-dot[data-state="off"] { background:var(--muted); opacity:.45; }
 @keyframes remote-dot-pulse { 0%,100% { opacity:1; } 50% { opacity:.35; } }
 
-.remote-route-status { display:flow-root; }
+.remote-route-status { display:flow-root; min-width:0; }
+.remote-config { gap:10px; margin:0 auto; max-width:280px; }
+.remote-config small { color:var(--muted); max-width:100%; overflow:hidden; text-overflow:ellipsis; }
+.remote-config input { width:100%; }
+#remote-trust button { color:var(--ink); font:inherit; text-decoration:underline; cursor:pointer; background:none; border:none; padding:0; }
 .remote-route-detail { margin-top:var(--space-4); min-height:32px; }
 .remote-route-detail > .remote-copy { gap:2px; }
 .remote-route-detail strong { font-size:var(--font-control); }

@@ -218,29 +218,46 @@ class Route:
             data = json.loads(req.body) if post else {}
             if not isinstance(data,dict):
                 return self.reply(400)
-            if post and path=='/v2/pair':
-                ip = ws.remote_address[0] if self.mode=='wifi' else h.get('X-Forwarded-For','tailnet')[:64]
-                result, secret = self.owner.pair(data,self.mode,self.origin,ip,h.get('User-Agent',''))
-                return self.reply(200 if secret else 202, result, secret=secret)
             values = [c.strip().split('=',1)[1] for c in h.get('Cookie','').split(';')
                       if c.strip().startswith(self.name+'=')]
-            if len(values)!=1:
-                raise PermissionError
-            with self.owner.lock:
-                session = self.owner.auth.session(self.mode,values[0])
-                if channel:
-                    ws.session = session
-                    return None
-                if post and (not session['write'] or h.get('X-NX-CSRF') != session['csrf']):
-                    raise PermissionError
-                if path=='/v2/session' and not post:
-                    return self.reply(200,dict(csrf=session['csrf'],write=session['write'],autoEnter=session['autoEnter']))
-            if path=='/v2/status' and not post:
-                return self.reply(200,self.owner.bridge.status())
-            if post and path in ('/v2/accounts/switch','/v2/resume/toggle'):
-                return self.reply(*self.owner.write(session,path,data))
-            return self.reply(404)
+            secret = values[0] if len(values)==1 else None
+            ip = ws.remote_address[0] if self.mode=='wifi' else h.get('X-Forwarded-For','tailnet')[:64]
+            result = dispatch(self.owner,self.mode,self.origin,path,post,data,secret,
+                              h.get('X-NX-CSRF'),ip,h.get('User-Agent',''))
+            if channel:
+                ws.session = result
+                return None
+            code,body,cookie = result
+            return self.reply(code,body,secret=cookie)
         except (PermissionError, KeyError):
             return self.reply(403)
         except Exception:
             return self.reply(400)
+
+
+def dispatch(owner, mode, origin, path, post, data, secret, csrf, ip, ua, *, slot=None, current=None):
+    """One business boundary for listeners and authenticated virtual requests."""
+    with owner.lock:
+        if current and not current():
+            raise PermissionError
+        if post and path=='/v2/pair':
+            if slot and (not owner.auth.ticket or owner.auth.ticket.get('slot') is not slot):
+                raise PermissionError
+            result, cookie = owner.pair(data,mode,origin,ip,ua)
+            return (200 if cookie else 202),result,cookie
+        if not secret:
+            raise PermissionError
+        session = owner.auth.session(mode,secret)
+        if session.get('slot') is not slot:
+            raise PermissionError
+        if path in ('/v2/control','/v2/frames'):
+            return session
+        if post and (not session['write'] or csrf != session['csrf']):
+            raise PermissionError
+        if path=='/v2/session' and not post:
+            return 200,dict(csrf=session['csrf'],write=session['write'],autoEnter=session['autoEnter']),None
+    if path=='/v2/status' and not post:
+        return 200,owner.bridge.status(),None
+    if post and path in ('/v2/accounts/switch','/v2/resume/toggle'):
+        return (*owner.write(session,path,data,current),None)
+    return 404,{},None

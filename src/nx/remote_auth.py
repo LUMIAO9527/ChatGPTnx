@@ -66,6 +66,8 @@ class Auth:
         now = time.time()
         session = dict(device=token(), mode=mode, write=row['write'], seen=now, end=now+28800,
                        csrf=token(), results={}, channels={}, autoEnter=False)
+        if 'slot' in ticket:
+            session['slot'] = ticket['slot']
         self.sessions[digest(secret)] = session
         return session, secret
 
