@@ -85,7 +85,9 @@ def _binding(root, home, item):
             SELECT 1 FROM bot_conversation_acts_for WHERE session_id=?1
             UNION ALL SELECT 1 FROM dispatch_contexts
               WHERE (assignee_orca_session_id=?1 OR creator_orca_session_id=?1)
-                AND status IN ('dispatched','running') AND completed_at IS NULL
+                AND COALESCE(status, '') IN ('pending', 'dispatched')
+                AND completed_at IS NULL
+                AND COALESCE(julianday(dispatched_at), julianday('now')) >= julianday('now', '-1 day')
             UNION ALL SELECT 1 FROM runs WHERE coordinator_orca_session_id=?1
               AND COALESCE(julianday(updated_at), julianday('now')) >= julianday('now','-1 day')
         """ + active, (sid,)).fetchone()

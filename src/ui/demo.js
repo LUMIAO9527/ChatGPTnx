@@ -331,7 +331,7 @@ window.NXDemo = (() => {
       case 'open_resume_task':return {ok:true};
       case 'retry_resume_task':{
         const session=resumeDetails.find(s=>s.id===email);
-        const item=session?.items.find(i=>i.thread_id===args[1]&&i.state==='failed'&&window.NX_RESUME_POLICY.retryable.includes(i.reason));
+        const item=session?.items.find(i=>i.thread_id===args[1]&&!i.is_subagent&&['failed','skipped'].includes(i.state)&&window.NX_RESUME_POLICY.retryable.includes(i.reason));
         if(!item)return {ok:false,error:'该任务不能重试'};
         item.state='waiting';item.reason='';session.phase='resuming';
         state.resume={id:session.id,phase:'resuming',done:0,failed:0,total:session.items.length};

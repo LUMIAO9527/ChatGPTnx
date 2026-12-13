@@ -58,8 +58,14 @@ def relay_idle(home):
     try:
         if path:
             with read_only(path) as db:
-                if db.execute('SELECT 1 FROM thread_turns WHERE completed_at >= ? OR '
-                              'status = ? LIMIT 1', (cutoff, 'inProgress')).fetchone():
+                if db.execute("""
+                    SELECT 1 FROM thread_turns t
+                    JOIN (SELECT thread_id, MAX(rollout_ordinal) ordinal
+                          FROM thread_turns GROUP BY thread_id) l
+                      ON l.thread_id = t.thread_id AND l.ordinal = t.rollout_ordinal
+                    WHERE t.completed_at >= ? OR (t.status = ? AND t.started_at >= ?)
+                    LIMIT 1
+                """, (cutoff, 'inProgress', now - 7 * 86400)).fetchone():
                     return False
         sessions = Path(home) / 'sessions'
         # A resumed thread keeps its original date directory.

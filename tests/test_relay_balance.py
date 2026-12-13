@@ -173,11 +173,25 @@ class RelayBalanceTests(unittest.TestCase):
             self.refresh()
             self.stays()
 
+    def test_stale_and_superseded_turns_allow_balance(self):
+        self.refresh()
+        old = self.now - 30 * 86400
+        with closing(sqlite3.connect(self.paths.home / 'thread_history_1.sqlite')) as db, db:
+            db.execute('CREATE TABLE thread_turns (thread_id, rollout_ordinal, started_at, completed_at, status)')
+            db.executemany('INSERT INTO thread_turns VALUES (?, ?, ?, ?, ?)', [
+                ('orphan', 1, old, None, 'inProgress'),
+                ('task', 1, old, None, 'inProgress'),
+                ('task', 2, self.now - 90000.5, None, 'inProgress'),
+                ('task', 3, self.now - 600, self.now - 300, 'completed'),
+            ])
+        self.assertTrue(relay_idle(self.paths.home))
+        self.switched(B)
+
     def test_active_turn_recent_write_and_activity_during_preflight(self):
         self.refresh()
         with closing(sqlite3.connect(self.paths.home / 'thread_history_1.sqlite')) as db:
-            db.execute('CREATE TABLE thread_turns (started_at, completed_at, status)')
-            db.execute("INSERT INTO thread_turns VALUES (?, NULL, 'inProgress')", (self.now - 90000,))
+            db.execute('CREATE TABLE thread_turns (thread_id, rollout_ordinal, started_at, completed_at, status)')
+            db.execute("INSERT INTO thread_turns VALUES ('task', 1, ?, NULL, 'inProgress')", (self.now - 90000,))
             db.commit()
             self.assertEqual(self.stays(), 'active')
             db.execute("UPDATE thread_turns SET status='completed', completed_at=?", (self.now,))

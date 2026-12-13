@@ -207,7 +207,7 @@ class ResumeCoordinator:
     def _target_identity(self, target):
         try:
             return account_identity_key(self.paths.snapshot(target), target) if target else None
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OSError):
             return None
 
     @staticmethod

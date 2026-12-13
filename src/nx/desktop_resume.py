@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import time
 from pathlib import Path
 
 
@@ -81,8 +82,8 @@ def active_turns(home):
                               'JOIN (SELECT thread_id, MAX(rollout_ordinal) ordinal '
                               'FROM thread_turns GROUP BY thread_id) latest '
                               'ON latest.thread_id=t.thread_id AND latest.ordinal=t.rollout_ordinal '
-                              'WHERE t.status=? ORDER BY t.started_at DESC',
-                              ('inProgress',)).fetchall()
+                              'WHERE t.status=? AND t.started_at >= ? ORDER BY t.started_at DESC',
+                              ('inProgress', time.time() - 7 * 86400)).fetchall()
     except (OSError, sqlite3.Error):
         return []
     return task_events(home, [{'thread_id': thread, 'turn_id': turn, 'was_active': True}

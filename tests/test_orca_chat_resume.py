@@ -144,7 +144,7 @@ class ChatTests(test_core.Fixture):
             db.executescript("""
                 CREATE TABLE runs(coordinator_orca_session_id, updated_at);
                 CREATE TABLE bot_conversation_acts_for(session_id);
-                CREATE TABLE dispatch_contexts(assignee_orca_session_id, creator_orca_session_id, status, completed_at);
+                CREATE TABLE dispatch_contexts(assignee_orca_session_id, creator_orca_session_id, status, completed_at, dispatched_at);
             """)
         self.save_lease()
         self.client.run.side_effect = self.command
@@ -264,7 +264,7 @@ class ChatTests(test_core.Fixture):
                               (self.orch, 'dispatch_contexts'), (self.domain, 'agent_session_background'),
                               (self.domain, 'agent_session_tabs')]:
             with closing(sqlite3.connect(dbpath)) as db:
-                values = {'dispatch_contexts': "(?,NULL,'dispatched',NULL)",
+                values = {'dispatch_contexts': "(?,NULL,'dispatched',NULL,NULL)",
                           'runs': "(?,datetime('now'))"}.get(table, '(?)')
                 with db:
                     db.execute(f'INSERT INTO {table} VALUES {values}', (self.sid,))
@@ -296,12 +296,17 @@ class ChatTests(test_core.Fixture):
 
     def test_history_and_active_ownership(self):
         with closing(sqlite3.connect(self.orch)) as db:
-            for status in ('dispatched', 'running'):
-                with db:
-                    db.execute("INSERT INTO dispatch_contexts VALUES(NULL,?,?,NULL)", (self.sid, status))
-                self.assertEqual(self.resume(), orca.SKIP)
-                with db:
-                    db.execute("UPDATE dispatch_contexts SET status='completed', completed_at=datetime('now')")
+            for status in ('dispatched', 'pending'):
+                for assignee, creator in ((self.sid, None), (None, self.sid)):
+                    with db:
+                        db.execute("INSERT INTO dispatch_contexts VALUES(?,?,?,NULL,datetime('now'))",
+                                   (assignee, creator, status))
+                    self.assertEqual(self.resume(), orca.SKIP)
+                    with db:
+                        db.execute("UPDATE dispatch_contexts SET completed_at=datetime('now')")
+            with db:
+                db.execute("INSERT INTO dispatch_contexts VALUES(?,NULL,'pending',NULL,datetime('now','-2 days'))",
+                           (self.sid,))
             with db:
                 db.execute("INSERT INTO runs VALUES(?,datetime('now','-2 days'))", (self.sid,))
                 db.execute("ALTER TABLE runs ADD COLUMN status")
