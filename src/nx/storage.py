@@ -249,7 +249,7 @@ class State:
         original = copy.deepcopy(existing)
         allowed_state = {'settings', 'cache', 'account_meta', 'usage', 'usage_revision', 'usage_archive',
                          'adding', 'reauth', 'subscriptions', 'hotkeys', 'reset_expiry_notices',
-                         'relay_wait', 'relay_pick'}
+                         'relay_wait', 'relay_pick', 'model_refusals'}
         self.value = {key: value for key, value in existing.items() if key in allowed_state}
         saved_settings = existing.get('settings', {})
         saved_settings = saved_settings if isinstance(saved_settings, dict) else {}

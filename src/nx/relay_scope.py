@@ -172,6 +172,14 @@ class OrcaProfiles:
                 timeout=8, creationflags=0x08000000 if os.name == 'nt' else 0)
             reply = json.loads(result.stdout)
             if result.returncode or not isinstance(reply, dict) or reply.get('ok') is not True:
+                if args[:2] == ('agent', 'send') and isinstance(reply, dict):
+                    error = reply.get('error')
+                    data = error.get('data') if isinstance(error, dict) else None
+                    request = data.get('orchestrationRequestId') if isinstance(data, dict) else None
+                    if isinstance(request, str) and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}', request):
+                        failure = ScopeUnavailable('Orca send outcome unknown')
+                        failure.request_id = request
+                        raise failure
                 raise ValueError('orca response')
             return reply.get('result')
         except (OSError, ValueError, subprocess.SubprocessError):

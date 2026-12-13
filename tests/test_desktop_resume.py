@@ -87,10 +87,9 @@ class DesktopResumeTests(unittest.TestCase):
     def test_only_latest_active_turn_is_snapshotted(self):
         self.add_turn(self.FAILED, 'failed', 1)
         self.add_turn(self.NEW, 'inProgress', 2)
-        with patch('nx.desktop_resume.time.time', return_value=1900000020):
-            self.assertEqual(active_turns(self.home),
-                             [{'thread_id': self.THREAD, 'turn_id': self.NEW,
-                               'was_active': True}])
+        self.assertEqual(active_turns(self.home),
+                         [{'thread_id': self.THREAD, 'turn_id': self.NEW,
+                           'was_active': True}])
         self.assertEqual(title_prefix(self.home, self.THREAD),
                          '测试任务：在原来的 ChatGPT 窗口继续')
 

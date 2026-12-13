@@ -142,8 +142,9 @@ class AvoidanceTests(test_core.Fixture):
         event = self.indexed_limit_event()
         self.switch_for_system_limit([event], window=0)
         resumer = self.service.resumer
-        with patch('nx.cli_resume._run') as run, patch('nx.cli_resume.orca_worktrees') as worktrees:
-            self.assertEqual(resumer._continue(event), ('skipped', 'owned_by_orca_native'))
+        with patch('nx.orca_resume.OrcaProfiles', return_value=OrcaProfiles(root=self.paths.root)), \
+             patch('nx.cli_resume._run') as run, patch('nx.cli_resume.orca_worktrees') as worktrees:
+            self.assertEqual(resumer._continue(event), ('skipped', 'orca_unavailable'))
             worktrees.assert_not_called()
             run.assert_not_called()
 
@@ -153,7 +154,8 @@ class AvoidanceTests(test_core.Fixture):
         desktop_event = self.indexed_limit_event('Codex Desktop')
         self.switch_for_system_limit([orca_event, cli_event, desktop_event], window=1)
         resumer = self.service.resumer
-        with patch('nx.resume_flow.attempt_continuation', return_value=('done', 'native_turn_resumed')) as desktop, \
+        with patch('nx.orca_resume.OrcaProfiles', return_value=OrcaProfiles(root=self.paths.root)), \
+             patch('nx.resume_flow.attempt_continuation', return_value=('done', 'native_turn_resumed')) as desktop, \
              patch('nx.cli_resume.orca_worktrees', return_value=[]) as worktrees, \
              patch('nx.cli_resume._run', return_value=CompletedProcess(
                  [], 0, stdout='{"type":"turn.completed"}\n', stderr='')) as run:
@@ -175,7 +177,7 @@ class AvoidanceTests(test_core.Fixture):
         session, = resumer.details()
         self.assertEqual(session['phase'], 'done')
         self.assertEqual({item['thread_id']: (item['state'], item['reason']) for item in session['items']}, {
-            orca_event['thread_id']: ('skipped', 'owned_by_orca_native'),
+            orca_event['thread_id']: ('skipped', 'orca_unavailable'),
             cli_event['thread_id']: ('done', 'cli_resume_started'),
             desktop_event['thread_id']: ('done', 'native_turn_resumed'),
         })

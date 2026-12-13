@@ -1,6 +1,7 @@
 """Quota validity shared by ranking, persisted cache recovery and automation."""
 from __future__ import annotations
 import math
+import threading
 import time
 
 def number(value):
@@ -192,8 +193,10 @@ def paid_target(account, now):
                for minutes in (300, 10080))
 
 
-def balance_target(origin, target, now):
+def balance_target(origin, target, now, model_relay=None):
     """Both accounts must still have spendable quota, even after preflight."""
+    if model_relay and not model_relay.available(target):
+        return False
     plan = relay_plan(origin)
     if (relay_plan(target) != plan or not paid_target(origin, now) or not paid_target(target, now)
             or quota_window(target, 300)['used'] > 80):
@@ -211,28 +214,73 @@ def balance_target(origin, target, now):
 
 
 class ModelRelay:
-    """Process-local refusal cache and sliding window of committed switches."""
+    """Persistent wall-clock refusals and process-local switch caps."""
 
-    def __init__(self):
+    def __init__(self, state=None):
+        self.state = state
+        self.lock = threading.RLock()
         self.refused_until = {}
+        self.identities = {}
         self.switches = {}
+        self.global_switches = []
+        rows = state.get('model_refusals', []) if state else []
+        for row in rows if isinstance(rows, list) else ():
+            if (isinstance(row, list) and len(row) == 5 and number(row[4])
+                    and all(isinstance(x, str) for x in row[:4])
+                    and time.time() < row[4] <= time.time() + 86400):
+                email, model, plan, workspace, end = row
+                self.identities[email] = (plan, workspace)
+                self.refused_until[email, model] = end
 
-    def reject(self, email, model):
-        now = time.monotonic()
-        self.refused_until = {k: end for k, end in self.refused_until.items() if end > now}
-        self.refused_until[email.casefold(), model] = now + 86400
+    def _save(self):
+        if self.state:
+            self.state.update(model_refusals=[
+                [email, model, *self.identities[email], end]
+                for (email, model), end in self.refused_until.items()])
 
-    def available(self, account, models):
+    def _sync(self, account):
+        email = account['email'].casefold()
+        plan = str(account.get('plan') or '').strip().casefold()
+        workspace = str(account.get('identity_key') or account.get('workspace_id') or '')
+        old_plan, old_workspace = self.identities.get(email, ('', ''))
+        changed = ((plan and old_plan and plan != old_plan)
+                   or (workspace and old_workspace and workspace != old_workspace))
+        self.identities[email] = (plan or old_plan, workspace or old_workspace)
+        now = time.time()
+        before = len(self.refused_until)
+        self.refused_until = {k: end for k, end in self.refused_until.items()
+                              if end > now and not (changed and k[0] == email)}
+        if len(self.refused_until) != before:
+            self._save()
+        return email
+
+    def reject(self, account, model):
+        with self.lock:
+            if isinstance(account, str):
+                account = {'email': account}
+            email = self._sync(account)
+            self.refused_until[email, model] = time.time() + 86400
+            self._save()
+
+    def available(self, account, models=None):
+        with self.lock:
+            email = self._sync(account)
+            return (relay_plan(account) in ('pro', 'plus')
+                    and not any(key == email and (models is None or model in models)
+                                for key, model in self.refused_until))
+
+    def global_capped(self):
         now = time.monotonic()
-        return (relay_plan(account) in ('pro', 'plus')
-                and all(self.refused_until.get((account['email'].casefold(), m), 0) <= now
-                        for m in models))
+        return (sum(t > now - 600 for t in self.global_switches) >= 3
+                or sum(t > now - 3600 for t in self.global_switches) >= 6)
 
     def capped(self, thread):
         return sum(t > time.monotonic() - 600 for t in self.switches.get(thread, ())) >= 2
 
     def switched(self, events):
         now = time.monotonic()
+        if any(e.get('failure_kind') == 'model_not_supported' for e in events):
+            self.global_switches = (self.global_switches + [now])[-6:]
         self.switches = {k: ts for k, ts in self.switches.items() if ts[-1] > now - 600}
         for thread in {e['thread_id'] for e in events if e.get('failure_kind') == 'model_not_supported'}:
             self.switches[thread] = (self.switches.get(thread, []) + [now])[-2:]

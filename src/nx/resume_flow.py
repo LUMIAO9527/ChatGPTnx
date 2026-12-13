@@ -100,7 +100,7 @@ class ResumeCoordinator:
                            (i.get('state') in TERMINAL and i.get('attempts', 0) > 0)
                            or i.get('reason') in ('action_outcome_unknown', 'start_not_observed',
                                                   'new_turn_observed', 'native_turn_resumed',
-                                                  'cli_resume_started', 'orca_chat_resumed', 'orca_unconfirmed'))
+                                                  'cli_resume_started', 'orca_chat_resumed', 'orca_chat_queued', 'orca_unconfirmed'))
         self._committed = copy.deepcopy((self.sessions, self.pending, self.claims))
         if self.blocked:
             self._save()
@@ -816,7 +816,7 @@ class ResumeCoordinator:
         if (info.get('originator') or '').casefold().startswith('orca'):
             from .orca_resume import resume_chat
             return resume_chat(self.paths.home, item, self.settings().get('resume_message') or '继续',
-                               self.stop)
+                               self.stop, self.log)
         if channel == 'desktop':
             return attempt_continuation(self.paths.home, self.paths.desktop_resume_ps1, item,
                                         self.stop, self.log)
@@ -1037,15 +1037,16 @@ class ResumeCoordinator:
             if self.blocked:
                 return {'ok': False, 'error': '接续记录无法验证，请先恢复记录备份'}
             session = next((s for s in self.sessions if s.get('id') == session_id), None)
-            if not session or session.get('phase') != 'failed':
+            if not session or session.get('phase') not in ('done', 'skipped', 'failed'):
                 return {'ok': False, 'error': '这次接续记录已变化'}
             item = next((i for i in session['items'] if i.get('thread_id') == thread_id
-                         and i.get('state') == 'failed'), None)
+                         and i.get('state') in ('failed', 'skipped')), None)
             if not item:
                 return {'ok': False, 'error': '该任务不能重试'}
             if not self.settings().get('task_continuation'):
                 return {'ok': False, 'error': '请先开启自动接续任务'}
-            if self.current_email() != session.get('target'):
+            current_email = self.current_email()
+            if not current_email or (session.get('target') and current_email != session['target']):
                 return {'ok': False, 'error': '请先切回接续时使用的账号'}
             reason = item.get('reason')
             observed = item.get('observed_turn_id')
@@ -1055,6 +1056,28 @@ class ResumeCoordinator:
                 reason = turn_failure_reason(record.get('error'))
             if reason not in RETRYABLE_REASONS:
                 return {'ok': False, 'error': '该任务不能重试'}
+            if reason.startswith(('model_', 'orca_')):
+                latest = latest_turn(self.paths.home, thread_id)
+                expected = observed or item['turn_id']
+                claim = self._claim_key({'turn_id': expected})
+                if ((observed and observed != item['turn_id'] and claim in self.claims)
+                        or any(other is not item and self._claim_key(other) == claim
+                               and other.get('reason') != 'duplicate_attempt'
+                               for prior in self.sessions for other in prior['items'])
+                        or any(self._claim_key(p) == claim for p in self.pending)):
+                    return {'ok': False, 'error': '该回合已有其他接续记录，请查看原任务'}
+                if (not latest or latest.get('turn_id') != expected or
+                        latest.get('status') not in ('failed', 'interrupted') or
+                        (observed and (not record or record.get('status') != 'failed'
+                                       or turn_failure_reason(record.get('error')) != reason))):
+                    return {'ok': False, 'error': '原任务状态已变化，请打开原任务查看'}
+                if not session.get('target'):
+                    identity = self._target_identity(current_email)
+                    if not identity:
+                        return {'ok': False, 'error': '无法确认当前账号'}
+                    session.update(target=current_email, target_identity_key=identity)
+                item['turn_id'] = expected
+                item.pop('observed_turn_id', None)
             if reason in AUTO_RETRY_TURN_FAILURES:
                 current = latest_turn(self.paths.home, thread_id)
                 if (not record or record.get('status') != 'failed' or

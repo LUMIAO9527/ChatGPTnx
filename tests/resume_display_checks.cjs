@@ -29,6 +29,22 @@ fs.mkdirSync(output, {recursive:true});
     for(const appearance of ['light','dark']){
       const name=test=>appearance+'/'+test;
       await load('resume-subagent-history',appearance);
+      await check(name('orca-retry-only-before-dispatch'),async()=>{
+        await page.evaluate(async()=>{
+          const call=NXDemo.call;
+          const [session]=await call('get_resume_details');
+          const items=['orca_cli_missing','owned_by_orca_native','orca_unconfirmed','orca_chat_queued']
+            .map((reason,index)=>({...session.items[0],is_subagent:false,reason,title:reason,
+              state:['skipped','skipped','failed','done'][index]}));
+          NXDemo.call=(method,...args)=>method==='get_resume_details'?[{...session,phase:'failed',items}]:call(method,...args);
+          await NXPreview.refresh();
+        });
+        const enabled=page.locator('[data-action="retry-resume-task"]:enabled');
+        assert.equal(await enabled.count(),1);
+        assert((await enabled.getAttribute('aria-label')).includes('orca_cli_missing'));
+        assert((await page.locator('.resume-inline-list').innerText()).includes('消息正在排队'));
+      });
+      await load('resume-subagent-history',appearance);
       await check(name('compact-progress-and-retained-task-history'),async()=>{
         assert((await page.locator('[data-disclosure="resume-history"] > summary').innerText()).includes('6 条'));
         assert.equal(await page.locator('.resume-session-stats').count(),0);

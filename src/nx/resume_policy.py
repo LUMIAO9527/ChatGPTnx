@@ -58,6 +58,10 @@ def auto_retry_delay(reason, attempts):
 
 
 RETRYABLE_REASONS = AUTO_RETRY_PRE_DISPATCH | AUTO_RETRY_TURN_FAILURES | frozenset({
+    'orca_credentials_unconfirmed', 'orca_cli_missing', 'orca_ambiguous_place',
+    'orca_no_death_evidence', 'orca_unavailable', 'orca_launch_unknown', 'orca_no_binding',
+    'model_no_candidate', 'model_switch_limit', 'model_switch_limit_global',
+    'model_not_supported', 'model_unknown',
     'target_changed',
     'desktop_window_ambiguous', 'desktop_location_unreadable',
     'desktop_bridge_ambiguous', 'resume_source_unconfigured',

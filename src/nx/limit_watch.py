@@ -59,15 +59,12 @@ def relay_idle(home):
         if path:
             with read_only(path) as db:
                 if db.execute('SELECT 1 FROM thread_turns WHERE completed_at >= ? OR '
-                              '(status = ? AND started_at >= ?) LIMIT 1',
-                              (cutoff, 'inProgress', now - 86400)).fetchone():
+                              'status = ? LIMIT 1', (cutoff, 'inProgress')).fetchone():
                     return False
         sessions = Path(home) / 'sessions'
-        # Include yesterday across midnight without walking the full archive.
-        for folder in (sessions, *(sessions / time.strftime('%Y/%m/%d', time.localtime(stamp))
-                                    for stamp in (now, now - 86400))):
-            if any(p.stat().st_mtime >= cutoff for p in folder.glob('rollout-*.jsonl*')):
-                return False
+        # A resumed thread keeps its original date directory.
+        if any(p.stat().st_mtime >= cutoff for p in sessions.rglob('rollout-*.jsonl*')):
+            return False
     except (OSError, sqlite3.Error):
         return False
     return True

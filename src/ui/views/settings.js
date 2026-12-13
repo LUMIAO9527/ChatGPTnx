@@ -78,8 +78,8 @@ window.NXSettingsContent = (()=>{
     const date=new Date(s.updated_at*1000),today=date.toDateString()===new Date().toDateString();
     const time=(today?'今天 ':'')+date.toLocaleString('zh-CN',today?{hour:'2-digit',minute:'2-digit'}:{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
     const compactTime=time;
-    const retry=!i.is_subagent&&i.state==='failed'&&window.NX_RESUME_POLICY.retryable.includes(i.reason);
-    const result=i.state==='failed'&&!subagent?actionButton({content:'重试',action:'retry-resume-task',size:'small',tone:'danger',className:'resume-inline-retry',label:'重试接续：'+title,title:retry?'重试接续':(reason+'；此记录暂不可重试，点击任务查看'),attrs:`data-session="${esc(s.id)}" data-value="${esc(i.thread_id)}" ${retry?'':'disabled'}`}):esc(status);
+    const retry=!i.is_subagent&&['failed','skipped'].includes(i.state)&&window.NX_RESUME_POLICY.retryable.includes(i.reason);
+    const result=(retry||i.state==='failed')&&!subagent?actionButton({content:'重试',action:'retry-resume-task',size:'small',tone:'danger',className:'resume-inline-retry',label:'重试接续：'+title,title:retry?'重试接续':(reason+'；此记录暂不可重试，点击任务查看'),attrs:`data-session="${esc(s.id)}" data-value="${esc(i.thread_id)}" ${retry?'':'disabled'}`}):esc(status);
     // Any recorded outcome explains itself: which channel continued the task,
     // why it was left alone, or why it needs a person. An unknown reason for a
     // finished task stays silent instead of inventing text.

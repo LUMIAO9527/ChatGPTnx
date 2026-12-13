@@ -119,7 +119,7 @@ def location_marker_issue(folder):
         return 'missing_target'
 
 
-def relay_candidates(accounts, current, excluded=()):
+def relay_candidates(accounts, current, excluded=(), model_relay=None):
     """One ordering for both the desktop decision and its UI."""
     now = time.time()
     def remaining(account, minutes):
@@ -135,7 +135,8 @@ def relay_candidates(accounts, current, excluded=()):
 
     excluded = set(excluded)
     candidates = [account for account in accounts if account.get('email') != current
-                  and account.get('email') not in excluded and usable(account)]
+                  and account.get('email') not in excluded and usable(account)
+                  and (not model_relay or model_relay.available(account))]
     def rank(account):
         five, week = remaining(account, 300), remaining(account, 10080)
         windows = account['windows']
@@ -177,14 +178,15 @@ def relay_candidate(accounts, current, picked=None):
                 candidates[0] if candidates else None)
 
 
-def automatic_targets(accounts, current, settings, *, balance=False, ranked=None):
+def automatic_targets(accounts, current, settings, *, balance=False, ranked=None, model_relay=None):
     """Apply source-specific constraints before the pick and one fallback."""
     origin = next((a for a in accounts if a['email'] == current), {})
     if ranked is None:
-        ranked = relay_candidates(accounts, current, settings.get('auto_relay_excluded') or ())
+        ranked = relay_candidates(accounts, current, settings.get('auto_relay_excluded') or (),
+                                  model_relay if balance else None)
     if balance:
         now = time.time()
-        ranked = [a for a in ranked if balance_target(origin, a, now)]
+        ranked = [a for a in ranked if balance_target(origin, a, now, model_relay)]
     picked = settings.get('relay_pick')
     if picked:
         if relay_plan(origin) == 'pro' and ranked and relay_plan(ranked[0]) == 'pro':
@@ -239,7 +241,7 @@ class Service:
         self.recent_results = []
         self._relay_wait_refresh_after = 0.0
         self._relay_wait_attempt_after = 0.0
-        self.model_relay = ModelRelay()
+        self.model_relay = ModelRelay(self.state)
         self.auto_relay_attempt = None
         self._balance_after = {}
         self.auto_relay_retry_after = 0.0
@@ -1387,7 +1389,7 @@ class Service:
                             if automatic:
                                 origin = next((a for a in self.state.get('cache')['accounts']
                                                if a.get('email') == previous), {})
-                                if ((balance and not balance_target(origin, target, time.time()))
+                                if ((balance and not balance_target(origin, target, time.time(), self.model_relay))
                                         or (relay_plan(origin) == 'free' and not paid_target(target, time.time()))
                                         or (relay_plan(origin) == 'pro' and relay_plan(target) not in ('pro', 'plus'))):
                                     raise self._preflight_fault('目标账号已不符合接力条件', target=True)
@@ -1469,7 +1471,8 @@ class Service:
                             raise RuntimeError('切换后账号身份未匹配；没有标记为成功')
                         if automatic and failure_events:
                             self.model_relay.switched(failure_events)
-                        if balance:
+                        if balance or (automatic and any(e.get('failure_kind') == 'model_not_supported'
+                                                        for e in failure_events or ())):
                             self._balance_after['desktop'] = time.monotonic() + 600
                         self._observe_desktop_account()
                         self._record_current()
@@ -1501,11 +1504,11 @@ class Service:
 
     def _relay_still_needed(self, origin, target, balance, events):
         if balance:
-            return balance_target(origin, target, time.time()) and relay_idle(self.paths.home)
+            return balance_target(origin, target, time.time(), self.model_relay) and relay_idle(self.paths.home)
         models = [e.get('rejected_model') for e in events
                   if e.get('failure_kind') == 'model_not_supported']
         if models:
-            return (all(models) and self.model_relay.available(target, models)
+            return (all(models) and not self.model_relay.global_capped() and self.model_relay.available(target, models)
                     and paid_target(target, time.time())
                     and not any(self.model_relay.capped(e['thread_id']) for e in events
                                 if e.get('failure_kind') == 'model_not_supported'))
@@ -1650,7 +1653,8 @@ class Service:
                 return {'ok': True, 'accepted': False, 'reason': 'source_rejected'}
             if time.monotonic() < self._balance_after.get('desktop', 0):
                 return {'ok': True, 'accepted': False, 'reason': 'cooldown'}
-        targets = automatic_targets(data['accounts'], current, settings, balance=balance)
+        targets = automatic_targets(data['accounts'], current, settings, balance=balance,
+                                    model_relay=self.model_relay)
         if not targets:
             return {'ok': True, 'accepted': False, 'reason': 'not_exhausted' if balance else 'no_candidate'}
         if balance and not relay_idle(self.paths.home):
@@ -1742,11 +1746,14 @@ class Service:
                 continue
             model = event.get('rejected_model')
             if isinstance(model, str) and model:
-                self.model_relay.reject(observed_current, model)
-                if not self.model_relay.capped(event['thread_id']):
+                self.model_relay.reject(account or observed_current, model)
+                if self.model_relay.global_capped():
+                    reason = 'model_switch_limit_global'
+                elif not self.model_relay.capped(event['thread_id']):
                     models.add(model)
                     continue
-                reason = 'model_switch_limit'
+                else:
+                    reason = 'model_switch_limit'
             else:
                 reason = 'model_unknown'
             self.resumer.retire_events([event], observed_current, reason)
@@ -2839,16 +2846,19 @@ class Service:
             from .orca_resume import model_refusal_guard
             from .task_metadata import task_metadata
             info = task_metadata(self.paths.home, [e['thread_id'] for e in model_events])
+            batch = {}
             for event in model_events:
                 source = info.get(event['thread_id'], {}).get('originator') or ''
                 if source.casefold().startswith('orca'):
-                    reason = model_refusal_guard(self.paths.home, event)
+                    reason = model_refusal_guard(self.paths.home, event, batch, self.log)
                     if reason:
                         self.resumer.retire_events([event], origin, reason)
                         events.remove(event)
                         continue
                 if origin and event.get('rejected_model') and (event.get('started_at') or 0) >= active_since:
-                    self.model_relay.reject(origin, event['rejected_model'])
+                    source_account = next((a for a in self.state.get('cache')['accounts']
+                                           if a.get('email') == origin), None)
+                    self.model_relay.reject(source_account or origin, event['rejected_model'])
             if not events:
                 return
         account = next((a for a in self.state.get('cache').get('accounts', [])

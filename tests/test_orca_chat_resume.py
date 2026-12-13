@@ -2,6 +2,7 @@
 from contextlib import closing
 import json
 import sqlite3
+import subprocess
 import time
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -11,7 +12,7 @@ from test_limit_watch import database
 from nx import orca_resume as orca
 from nx.limit_watch import UsageLimitWatcher
 from nx.quota_policy import ModelRelay
-from nx.relay_scope import ScopeUnavailable
+from nx.relay_scope import OrcaProfiles, ScopeUnavailable
 
 A, B, C = 'a@example.com', 'b@example.com', 'c@example.com'
 MODEL = 'gpt-6.3-astra'
@@ -51,7 +52,8 @@ class ModelTests(test_core.Fixture):
         policy = ModelRelay()
         e = event()
         a = dict(email=A, plan='plus')
-        with patch('nx.quota_policy.time.monotonic', return_value=1) as clock:
+        with patch('nx.quota_policy.time.monotonic', return_value=1) as clock, \
+                patch('nx.quota_policy.time.time', new=clock):
             policy.reject(A, MODEL)
             policy.switched([e, e])
             self.assertFalse(policy.capped(e['thread_id']))
@@ -140,9 +142,9 @@ class ChatTests(test_core.Fixture):
                        (self.sid, self.item['thread_id'], self.item['turn_id']))
         with closing(sqlite3.connect(self.orch)) as db, db:
             db.executescript("""
-                CREATE TABLE runs(coordinator_orca_session_id);
+                CREATE TABLE runs(coordinator_orca_session_id, updated_at);
                 CREATE TABLE bot_conversation_acts_for(session_id);
-                CREATE TABLE dispatch_contexts(assignee_orca_session_id, creator_orca_session_id);
+                CREATE TABLE dispatch_contexts(assignee_orca_session_id, creator_orca_session_id, status, completed_at);
             """)
         self.save_lease()
         self.client.run.side_effect = self.command
@@ -212,7 +214,7 @@ class ChatTests(test_core.Fixture):
     def test_exact_turn_and_single_send(self):
         self.assertEqual(self.resume(), ('done', 'orca_chat_resumed'))
         self.assertEqual(self.item['observed_turn_id'], self.turn)
-        self.assertEqual(self.resume(), orca.SKIP)
+        self.assertEqual(self.resume(), ('skipped', 'orca_turn_not_latest'))
         self.assertEqual(sum(c.args[1] == 'send' for c in self.client.run.call_args_list), 1)
 
     def test_old_process_not_charged_or_sent(self):
@@ -262,20 +264,22 @@ class ChatTests(test_core.Fixture):
                               (self.orch, 'dispatch_contexts'), (self.domain, 'agent_session_background'),
                               (self.domain, 'agent_session_tabs')]:
             with closing(sqlite3.connect(dbpath)) as db:
-                values = '(?,NULL)' if table == 'dispatch_contexts' else '(?)'
+                values = {'dispatch_contexts': "(?,NULL,'dispatched',NULL)",
+                          'runs': "(?,datetime('now'))"}.get(table, '(?)')
                 with db:
                     db.execute(f'INSERT INTO {table} VALUES {values}', (self.sid,))
-                self.assertEqual(self.resume(), orca.SKIP)
+                expected = 'orca_ambiguous_place' if dbpath == self.domain else orca.SKIP[1]
+                self.assertEqual(self.resume(), ('skipped', expected))
                 with db:
                     db.execute(f'DELETE FROM {table} WHERE rowid=last_insert_rowid()')
         self.client.run.assert_not_called()
 
     def test_cli_unavailable_ambiguous_or_managed(self):
         self.client.executable = None
-        self.assertEqual(self.resume(), orca.SKIP)
+        self.assertEqual(self.resume()[1], 'orca_cli_missing')
         self.client.executable = 'fixture'
         self.places.append(self.place)
-        self.assertEqual(self.resume(), orca.SKIP)
+        self.assertEqual(self.resume()[1], 'orca_ambiguous_place')
         self.places.pop()
         for setting in ('automaticAccountSwitching', 'experimentalSharedCodexServers'):
             self.client.profile_settings.return_value = {setting: True}
@@ -284,8 +288,127 @@ class ChatTests(test_core.Fixture):
         for key, value in [('kind', 'structworker'), ('state', 'working'), ('botId', 'bot')]:
             old = self.place.get(key)
             self.place[key] = value
-            self.assertEqual(self.resume(), orca.SKIP)
+            self.assertEqual(self.resume()[1], 'orca_ambiguous_place')
             self.place[key] = old
         self.client.run.side_effect = ScopeUnavailable()
-        self.assertEqual(self.resume(), orca.SKIP)
+        self.assertEqual(self.resume()[1], 'orca_unavailable')
         self.assertFalse(any(c.args[1] == 'send' for c in self.client.run.call_args_list))
+
+    def test_history_and_active_ownership(self):
+        with closing(sqlite3.connect(self.orch)) as db:
+            for status in ('dispatched', 'running'):
+                with db:
+                    db.execute("INSERT INTO dispatch_contexts VALUES(NULL,?,?,NULL)", (self.sid, status))
+                self.assertEqual(self.resume(), orca.SKIP)
+                with db:
+                    db.execute("UPDATE dispatch_contexts SET status='completed', completed_at=datetime('now')")
+            with db:
+                db.execute("INSERT INTO runs VALUES(?,datetime('now','-2 days'))", (self.sid,))
+                db.execute("ALTER TABLE runs ADD COLUMN status")
+                db.execute("INSERT INTO runs VALUES(?,datetime('now'),'failed')", (self.sid,))
+            self.assertEqual(self.resume()[0], 'done')
+
+    def test_optional_launch_and_multiple_ordinals(self):
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.execute("UPDATE agent_session_records SET record_json=json_remove(record_json,'$.launchedAccount')")
+            db.execute("INSERT INTO journal_submission_attempts SELECT session_id,epoch,1,codex_thread_id,"
+                       "codex_turn_id,current,dispatch_state,0,message_id FROM journal_submission_attempts")
+        batch = {}
+        for _ in range(2):
+            self.assertIsNone(orca.model_refusal_guard(self.home, self.item, batch))
+        self.assertEqual(self.client.run.call_count, 1)
+        self.assertEqual(self.resume()[0], 'done')
+
+    def test_missing_launch_and_death_can_retry_after_reconciliation(self):
+        self.lease.update(claimStatus='released', runtimeFence=3, ownerProcess=None, deathEvidence=None)
+        self.save_lease()
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.execute("UPDATE agent_session_records SET record_json=json_remove(record_json,'$.launchedAccount')")
+        self.assertEqual(self.resume(), ('skipped', 'orca_no_death_evidence'))
+        self.client.run.assert_not_called()
+        self.service.set_preferences(dict(task_continuation=True))
+        flow = self.service.resumer
+        flow.retire_events([self.item], A, orca.model_refusal_guard(self.home, self.item))
+        self.lease.update(deathEvidence=dict(kind='pid-absent', ownerFence=2))
+        self.save_lease()
+        with patch('nx.resume_flow.latest_turn', return_value=dict(
+                turn_id=self.item['turn_id'], status='failed', error=ERROR)):
+            self.assertTrue(flow.retry_task(flow.sessions[-1]['id'], self.item['thread_id'])['ok'])
+            key, item = flow._ready()
+            outcome = orca.resume_chat(self.home, item, '继续工作', self.stop)
+            flow._persist_outcome(key, item, *outcome)
+            self.assertEqual(outcome, ('done', 'orca_chat_resumed'))
+            self.assertFalse(flow.retry_task(key, self.item['thread_id'])['ok'])
+
+    def test_release_evidence(self):
+        self.lease.update(claimStatus='released', runtimeFence=5, ownerProcess=None, deathEvidence=None)
+        self.save_lease()
+        self.assertEqual(self.resume()[1], 'orca_no_death_evidence')
+        for kind in ('exit-observed', 'pid-absent', 'kill-delivered', 'identity-mismatch'):
+            self.lease.update(deathEvidence=dict(kind=kind, ownerFence=4))
+            self.save_lease()
+            self.assertTrue(orca._binding(self.paths.root, self.home, self.item).safe_to_launch)
+        self.lease['deathEvidence']['ownerFence'] = 6
+        self.save_lease()
+        self.assertEqual(self.resume(), orca.STALE)
+
+    def test_unverified_owners(self):
+        self.owner['processStartTimeMs'] = None
+        for status in ('live', 'reserved', 'conflicted'):
+            self.lease.update(claimStatus=status)
+            self.save_lease()
+            self.assertEqual(self.resume(), orca.STALE)
+        self.client.run.assert_not_called()
+
+    def test_cli_recovery_id_only_from_structured_error(self):
+        profile = OrcaProfiles(root=self.paths.root, executable='fixture')
+        with patch('nx.relay_scope.subprocess.run') as run:
+            run.side_effect = subprocess.TimeoutExpired('fixture', 8)
+            with self.assertRaises(ScopeUnavailable) as timeout:
+                profile.run('agent', 'send', 'fixture', 'fixture')
+            self.assertFalse(hasattr(timeout.exception, 'request_id'))
+            run.side_effect = None
+            run.return_value = Mock(returncode=1, stdout=json.dumps(
+                {'ok': False, 'error': {'data': {'orchestrationRequestId': 'req'}}}))
+            with self.assertRaises(ScopeUnavailable) as unknown:
+                profile.run('agent', 'send', 'fixture', 'fixture')
+            self.assertEqual(unknown.exception.request_id, 'req')
+
+    def test_queue_and_replay(self):
+        self.receipt['receipt']['delivery'] = 'admitted_queued'
+        sends = []
+        def run(*args):
+            if args[1] != 'send':
+                return self.command(*args)
+            sends.append(args)
+            if len(sends) == 1:
+                failure = ScopeUnavailable()
+                failure.request_id = 'req'
+                raise failure
+            return self.receipt
+        self.client.run.side_effect = run
+        self.assertEqual(self.resume(), ('done', 'orca_chat_queued'))
+        self.assertEqual(sends, [sends[0], (*sends[0], '--retry-request', 'req')])
+
+    def test_timeout_no_request_and_schema(self):
+        def run(*args):
+            if args[1] == 'send':
+                raise subprocess.TimeoutExpired('orca', 8)
+            return self.command(*args)
+        self.client.run.side_effect = run
+        self.assertEqual(self.resume(), orca.UNKNOWN)
+        self.assertEqual(sum(c.args[1] == 'send' for c in self.client.run.call_args_list), 1)
+        self.client.run.side_effect = lambda *a: {} if a[0] == 'account' else self.command(*a)
+        with self.assertLogs(orca.log, 'WARNING'):
+            self.assertEqual(self.resume()[1], 'orca_schema_drift')
+
+    def test_retry_skipped_only_when_latest(self):
+        self.service.set_preferences(dict(task_continuation=True))
+        flow = self.service.resumer
+        flow.retire_events([self.item], A, 'orca_cli_missing')
+        session = flow.sessions[-1]
+        with patch('nx.resume_flow.latest_turn', return_value=self.after) as latest:
+            self.assertFalse(flow.retry_task(session['id'], self.item['thread_id'])['ok'])
+            latest.return_value = dict(turn_id=self.item['turn_id'], status='failed', error=ERROR)
+            self.assertTrue(flow.retry_task(session['id'], self.item['thread_id'])['ok'])
+            self.assertEqual(flow._ready()[1]['turn_id'], self.item['turn_id'])

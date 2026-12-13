@@ -54,6 +54,51 @@ class RelayBalanceTests(unittest.TestCase):
             self.assertFalse(result.get('accepted'))
             return result['reason']
 
+    def test_model_switch_does_not_balance_back(self):
+        from test_orca_chat_resume import event, MODEL, ModelRelay
+        self.quota(A, 'plus', 100)
+        self.quota(B, 'plus', 40)
+        self.refresh()
+        self.assertTrue(self.service.auto_relay_on_usage_limit(A, [event()])['accepted'])
+        self.wait()
+        self.assertEqual(self.accounts.current(), B)
+        self.assertGreater(self.service._balance_after['desktop'], time.monotonic() + 590)
+        self.stays()
+        self.service._balance_after.clear()
+        self.refresh()
+        self.stays()
+        policy = ModelRelay(self.service.state)
+        self.assertFalse(policy.available(self.reads[A], [MODEL]))
+        self.assertTrue(policy.available(dict(self.reads[A], plan='pro'), [MODEL]))
+        self.assertTrue(policy.available(self.reads[A], [MODEL]))
+
+    def test_global_switch_cap_and_invalid_reset(self):
+        from test_orca_chat_resume import event
+        from nx.quota_policy import balance_target
+        policy = self.service.model_relay
+        with patch('nx.quota_policy.time.monotonic', return_value=1) as clock:
+            for start in (1, 602):
+                clock.return_value = start
+                self.assertFalse(policy.global_capped())
+                for _ in range(3):
+                    policy.switched([event()])
+                self.assertTrue(policy.global_capped())
+            clock.return_value = 1203
+            self.assertTrue(policy.global_capped())
+            clock.return_value = 4203
+            self.assertFalse(policy.global_capped())
+        for reset in (self.now, self.now - 1, None, '123', True, 10**18):
+            self.reads[B]['windows'][1]['resets_at'] = reset
+            self.assertFalse(balance_target(self.reads[A], self.reads[B], self.now))
+
+    def test_exhausted_reservation_does_not_force_a_switch(self):
+        self.quota(C, 'plus', 99)
+        self.refresh()
+        self.service.set_relay_pick(B)
+        self.quota(B, 'plus', 0)
+        self.refresh()
+        self.stays()
+
     def test_free_exit_and_expired_pick(self):
         self.quota(A, 'FrEe', 100)
         self.quota(C, 'PRO', 40)
@@ -132,7 +177,7 @@ class RelayBalanceTests(unittest.TestCase):
         self.refresh()
         with closing(sqlite3.connect(self.paths.home / 'thread_history_1.sqlite')) as db:
             db.execute('CREATE TABLE thread_turns (started_at, completed_at, status)')
-            db.execute("INSERT INTO thread_turns VALUES (?, NULL, 'inProgress')", (self.now - 900,))
+            db.execute("INSERT INTO thread_turns VALUES (?, NULL, 'inProgress')", (self.now - 90000,))
             db.commit()
             self.assertEqual(self.stays(), 'active')
             db.execute("UPDATE thread_turns SET status='completed', completed_at=?", (self.now,))
@@ -145,7 +190,7 @@ class RelayBalanceTests(unittest.TestCase):
             self.service.auto_relay_if_needed()
             self.wait()
             runner.assert_not_called()
-        rollout = self.paths.home / 'sessions' / time.strftime('%Y/%m/%d') / 'rollout-task.jsonl'
+        rollout = self.paths.home / 'sessions' / time.strftime('%Y/%m/%d', time.localtime(self.now - 259200)) / 'rollout-task.jsonl'
         atomic_bytes(rollout, b'{}')
         self.assertFalse(relay_idle(self.paths.home))
 
