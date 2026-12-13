@@ -477,6 +477,12 @@ const sectionRadius=getComputedStyle(document.querySelector('.section-link')).bo
   execute.click();await wait(1800);
   check('switch/confirmation-completes',window.NXDemo.state().current===target&&document.querySelector('#sheet').hidden);
 
+  await scenario('plan-types');
+  await window.NXPreview.open(new URLSearchParams('open=detail&email=plan-2@example.com'));await wait(80);
+  check('detail/free-manual-switch-only',!window.NXDemo.state().relay_order.includes('plan-2@example.com')&&
+        document.querySelector('.detail-actions [data-action="pick"]')?.disabled&&
+        document.querySelector('.detail-actions [data-action="switch"]')?.disabled===false);
+
   const openNextDetail=()=>window.NXPreview.open(new URLSearchParams('open=detail&email=work-02@example.com'));
   await scenario('default');await openNextDetail();await wait(80);
   let pick=document.querySelector('.detail-actions .primary'),switchButton=document.querySelector('.detail-actions .secondary');

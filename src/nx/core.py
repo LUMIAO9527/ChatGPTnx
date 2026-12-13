@@ -28,7 +28,9 @@ from .resume_flow import ResumeCoordinator, stage_timings
 
 from .version import APP_VERSION
 from .quota_policy import (complete_windows, exhausted_windows, fresh_windows, known_windows,
-                           refused, usable_windows, merge_quota)
+                           refused, usable_windows, merge_quota, balance_target, paid_target,
+                           quota_window, relay_plan, relay_exhaustion)
+from .limit_watch import relay_idle
 from .settings import valid_setting
 from .diagnostics import Diagnostics, query_summary
 from .diagnostics_http import safe_code
@@ -121,17 +123,14 @@ def relay_candidates(accounts, current, excluded=()):
     """One ordering for both the desktop decision and its UI."""
     now = time.time()
     def remaining(account, minutes):
-        for window in account.get('windows', []):
-            duration = window.get('duration_mins') or {'5h': 300, '周': 10080}.get(window.get('label'))
-            if duration == minutes:
-                return 100 - window.get('used') if isinstance(window.get('used'), (int, float)) else None
-        return None
+        window = quota_window(account, minutes)
+        return 100 - window['used'] if window else None
 
     def usable(account):
         # One rule for the source and for every target: an explicit backend
         # refusal disqualifies the account, and a window the service still
         # allows or covers with usable credits is not an exhausted window.
-        return (usable_windows(account, now) and not refused(account)
+        return (relay_plan(account) != 'free' and usable_windows(account, now) and not refused(account)
                 and not exhausted_windows(account))
 
     excluded = set(excluded)
@@ -162,13 +161,51 @@ def relay_candidates(accounts, current, excluded=()):
         return (tier, floor, has_five, reset_rank,
                 five if five is not None else -1,
                 week if week is not None else -1, fresh_windows(account, now))
-    return sorted(candidates, key=rank, reverse=True)
+    ranked = sorted(candidates, key=rank, reverse=True)
+    origin = next((a for a in accounts if a.get('email') == current), {})
+    if relay_plan(origin) == 'free':
+        return [a for a in ranked if paid_target(a, now)]
+    if relay_plan(origin) == 'pro':
+        ranked = [a for a in ranked if relay_plan(a) in ('pro', 'plus')]
+        ranked.sort(key=lambda a: relay_plan(a) != 'pro')
+    return ranked
 
 
 def relay_candidate(accounts, current, picked=None):
     candidates = relay_candidates(accounts, current)
     return next((account for account in candidates if account.get('email') == picked),
                 candidates[0] if candidates else None)
+
+
+def automatic_targets(accounts, current, settings, *, balance=False, ranked=None):
+    """Apply source-specific constraints before the pick and one fallback."""
+    origin = next((a for a in accounts if a['email'] == current), {})
+    if ranked is None:
+        ranked = relay_candidates(accounts, current, settings.get('auto_relay_excluded') or ())
+    if balance:
+        now = time.time()
+        ranked = [a for a in ranked if balance_target(origin, a, now)]
+    picked = settings.get('relay_pick')
+    if picked:
+        if relay_plan(origin) == 'pro' and ranked and relay_plan(ranked[0]) == 'pro':
+            # A reserved Plus cannot preempt another usable Pro.
+            if any(a['email'] == picked and relay_plan(a) == 'plus' for a in accounts):
+                return [a['email'] for a in ranked if relay_plan(a) == 'pro'][:2]
+        selected = [a['email'] for a in ranked if a['email'] == picked]
+        if selected or relay_plan(origin) != 'free':
+            return selected
+    return [a['email'] for a in ranked[:2]]
+
+
+def pro_limit(account, events):
+    """An exact, recent usageLimitExceeded turn can precede quota percentages."""
+    if relay_plan(account) != 'pro':
+        return False
+    now = time.time()
+    return any(now - 600 <= (event.get('completed_at') or 0) <= now + 60
+               and (event.get('account_reset_at') or now + 1) > now
+               for event in events)
+
 
 class Service:
     def __init__(self, paths: Paths, query=None, runner=None, executable=None, update_parent_pid=None,
@@ -203,6 +240,7 @@ class Service:
         self._relay_wait_refresh_after = 0.0
         self._relay_wait_attempt_after = 0.0
         self.auto_relay_attempt = None
+        self._balance_after = {}
         self.auto_relay_retry_after = 0.0
         self._desktop_binding = None
         self._desktop_binding_since = time.time()
@@ -446,21 +484,20 @@ class Service:
         add_login_status = self._add_login_status(add_state, emails)
         settings = self.state.get('settings')
         picked = self.relay_pick
-        if picked and (picked not in emails or picked == current_email):
+        if picked and (picked not in emails or picked == current_email or
+                       any(a['email'] == picked and relay_plan(a) == 'free' for a in accounts)):
             self.relay_pick = picked = None
         settings['relay_pick'] = picked
         excluded = set(settings.get('auto_relay_excluded') or [])
         ranked_all = relay_candidates(accounts, None)
         # One exclusion set for both the suggestion and the automatic action.
-        ranked_auto = [a for a in ranked_all if a['email'] != current_email
-                       and a['email'] not in excluded]
+        ranked_auto = relay_candidates(accounts, current_email, excluded)
         # The home page suggestion is an offer to act, so it never names an
         # account the user removed from automatic relay. An explicit pick is a
         # user choice and stays as it is.
         recommended = next((a for a in accounts if a['email'] == picked), None) if picked else (
             ranked_auto[0] if ranked_auto else None)
-        automatic = next((a for a in ranked_auto if a['email'] == picked), None) if picked else (
-            ranked_auto[0] if ranked_auto else None)
+        automatic = automatic_targets(accounts, current_email, settings, ranked=ranked_auto)
         return {'version': APP_VERSION, 'updated': cache.get('updated'), 'accounts': accounts,
                 'monitor_health': self.diagnostics.snapshot()['monitor'],
                 'current': current_email, 'operation': op,
@@ -480,7 +517,7 @@ class Service:
                 'settings': settings, 'relay_wait': self.state.get('relay_wait'),
                 'terminal_relay': {'notice': terminal_notice} if terminal_notice else {},
                 'relay_email': recommended.get('email') if recommended else None,
-                'auto_relay_email': automatic['email'] if automatic and current_email not in excluded else None,
+                'auto_relay_email': automatic[0] if automatic and current_email not in excluded else None,
                 'relay_order': [a['email'] for a in ranked_all],
                 'chatgpt_running': app_running,
                 'pending': pending, 'location': self._location_state(),
@@ -1305,7 +1342,7 @@ class Service:
         return self.external_takeover() is None
 
     def _switch(self, email, source, exhaustion_key=None, failure_events=(), relay_wait_id=None,
-                expected_current=None, expected_auth=None, alternates=(), event_at=None):
+                expected_current=None, expected_auth=None, alternates=(), event_at=None, balance=False):
         if email not in self.accounts.all():
             return {'ok': False, 'error': '账号不在清单中'}
         previous = self.accounts.current()
@@ -1346,6 +1383,13 @@ class Service:
                     for position, candidate in enumerate(queue):
                         try:
                             target = self._preflight_target(previous, candidate, automatic, cancel)
+                            if automatic:
+                                origin = next((a for a in self.state.get('cache')['accounts']
+                                               if a.get('email') == previous), {})
+                                if ((balance and not balance_target(origin, target, time.time()))
+                                        or (relay_plan(origin) == 'free' and not paid_target(target, time.time()))
+                                        or (relay_plan(origin) == 'pro' and relay_plan(target) not in ('pro', 'plus'))):
+                                    raise self._preflight_fault('目标账号已不符合接力条件', target=True)
                         except RuntimeError as error:
                             last = position + 1 >= len(queue)
                             if last or not getattr(error, 'target_scoped', False):
@@ -1374,10 +1418,18 @@ class Service:
                 with self.desktop_gate:
                     if self.accounts.current() != previous:
                         raise RuntimeError('预检期间当前账号已变化；没有切换')
+                    if relay_wait_id and not self._recovery_allowed(previous, target):
+                        raise RuntimeError('当前 Pro 账号仍可用，已推迟接力')
+                    if automatic and self.external_takeover():
+                        raise RuntimeError('外部工具正在管理账号，已暂停接力')
+                    if balance and not relay_idle(self.paths.home):
+                        raise RuntimeError('当前有活跃对话，已推迟均衡')
                     continuation = self.state.get('settings')['task_continuation']
                     if continuation:
                         from .desktop_resume import active_turns
                         interrupted = active_turns(self.paths.home)
+                        if balance and interrupted:
+                            raise RuntimeError('当前有活跃对话，已推迟均衡')
                         session_id = self.resumer.prepare(previous, email, source, interrupted,
                                                           failure_events, marks=dict(marks))
                         with self.lock:
@@ -1400,7 +1452,7 @@ class Service:
                             if (not expected_auth or origin.get('quota_credential') != expected_auth
                                     or fingerprint(self.paths.auth) != expected_auth
                                     or not fresh_windows(origin)
-                                    or not exhausted_windows(origin)):
+                                    or not self._relay_still_needed(origin, target, balance, failure_events)):
                                 raise RuntimeError('当前账号或额度已变化')
                             valid_until = min(
                                 min(account['fetched_at'] + 600,
@@ -1414,6 +1466,8 @@ class Service:
                         self.phase('核验本地凭据')
                         if self.accounts.current() != email:
                             raise RuntimeError('切换后账号身份未匹配；没有标记为成功')
+                        if balance:
+                            self._balance_after['desktop'] = time.monotonic() + 600
                         self._observe_desktop_account()
                         self._record_current()
                         marks['cred_ready_at'] = time.time()
@@ -1442,6 +1496,30 @@ class Service:
                             source=source, previous=previous)
         return result
 
+    def _relay_still_needed(self, origin, target, balance, events):
+        if balance:
+            return balance_target(origin, target, time.time()) and relay_idle(self.paths.home)
+        if relay_plan(origin) == 'free':
+            return paid_target(target, time.time())
+        if relay_plan(origin) == 'pro' and relay_plan(target) != 'pro':
+            if relay_plan(target) != 'plus':
+                return False
+            # A target may have changed plan during its online check.
+            ranked = relay_candidates(self.state.get('cache')['accounts'], origin['email'],
+                                      self.state.get('settings')['auto_relay_excluded'])
+            if any(relay_plan(a) == 'pro' for a in ranked):
+                return False
+        return bool(relay_exhaustion(origin)) or pro_limit(origin, events)
+
+    def _recovery_allowed(self, previous, target):
+        # A deferred request may outlive both the original account and its plan.
+        origin = next((a for a in self.state.get('cache')['accounts']
+                       if a['email'] == previous), {})
+        if relay_plan(origin) != 'pro' or relay_plan(target) == 'pro':
+            return True
+        return (fresh_windows(origin) and origin.get('quota_credential') == fingerprint(self.paths.auth)
+                and self._relay_still_needed(origin, target, False, ()))
+
     def _log_switch_timing(self, source, marks):
         """Two local stage durations; no panel, setting or prompt is involved."""
         timings = stage_timings(marks)
@@ -1469,7 +1547,7 @@ class Service:
             return {'ok': True, 'accepted': False, 'reason': 'no_request'}
         data = self.get_data()
         target = next((a for a in data['accounts'] if a['email'] == waiting['email']), None)
-        if not target or data.get('current') == waiting['email']:
+        if not target or relay_plan(target) == 'free' or data.get('current') == waiting['email']:
             with self.lock:
                 self.state.change('relay_wait', lambda value:
                     None if value and value['id'] == waiting['id'] else value)
@@ -1498,6 +1576,8 @@ class Service:
                 return {'ok': True, 'accepted': False, 'reason':
                         'refreshing' if result.get('accepted') else 'waiting'}
             return {'ok': True, 'accepted': False, 'reason': 'waiting'}
+        if not self._recovery_allowed(data['current'], target):
+            return {'ok': True, 'accepted': False, 'reason': 'waiting'}
         if time.monotonic() < self._relay_wait_attempt_after:
             return {'ok': True, 'accepted': False, 'reason': 'cooldown'}
         self._relay_wait_attempt_after = time.monotonic() + 60
@@ -1524,11 +1604,7 @@ class Service:
         return decision
 
     def auto_relay_if_needed(self):
-        """Start one automatic relay for one exhausted quota window.
-
-        Relay requires complete quota in an unexpired window, and the backend
-        must not still allow the account or hold usable credits.
-        """
+        """Prioritize Free exit and exhaustion over optional idle balancing."""
         event_at = time.time()
         data = self.get_data()
         settings = data.get('settings') or {}
@@ -1542,6 +1618,9 @@ class Service:
             return {'ok': True, 'accepted': False, 'reason': 'current_changed'}
         if current in set(settings.get('auto_relay_excluded') or []):
             return {'ok': True, 'accepted': False, 'reason': 'excluded'}
+        taken = self.external_takeover()
+        if taken:
+            return {'ok': True, 'accepted': False, 'reason': taken.reason}
         if self.refresh_stale_relay_accounts(data):
             return {'ok': True, 'accepted': False, 'reason': 'refreshing_candidates'}
         account = next((a for a in data['accounts'] if a['email'] == current), None)
@@ -1549,47 +1628,31 @@ class Service:
         if (not account or not fresh_windows(account) or not auth_digest
                 or account.get('quota_credential') != auth_digest):
             return {'ok': True, 'accepted': False, 'reason': 'quota_unavailable'}
-        exhausted = exhausted_windows(account)
-        if not exhausted:
+        exhausted = relay_exhaustion(account)
+        balance = not exhausted and relay_plan(account) != 'free'
+        if balance:
             if refused(account):
-                # Structured evidence only: a rejection below full usage is
-                # recorded and never turned into an automatic switch.
                 self._record_rejection(account)
                 return {'ok': True, 'accepted': False, 'reason': 'source_rejected'}
-            return {'ok': True, 'accepted': False, 'reason': 'not_exhausted'}
-        taken = self.external_takeover()
-        if taken:
-            return {'ok': True, 'accepted': False, 'reason': taken.reason}
-        target = data.get('auto_relay_email')
-        if not target:
-            return {'ok': True, 'accepted': False, 'reason': 'no_candidate'}
-        alternates = self._relay_alternates(data, current, target)
-        exhaustion_key = (data['current'], tuple(sorted(
-            (str(w.get('label')), int(w.get('resets_at'))) for w in exhausted)))
-        if exhaustion_key == self.auto_relay_attempt:
-            return {'ok': True, 'accepted': False, 'reason': 'already_attempted'}
-        result = self._switch(target, 'auto', exhaustion_key=exhaustion_key,
-                              expected_current=current, expected_auth=auth_digest,
-                              alternates=alternates, event_at=event_at)
-        if result.get('accepted'):
+            if time.monotonic() < self._balance_after.get('desktop', 0):
+                return {'ok': True, 'accepted': False, 'reason': 'cooldown'}
+        targets = automatic_targets(data['accounts'], current, settings, balance=balance)
+        if not targets:
+            return {'ok': True, 'accepted': False, 'reason': 'not_exhausted' if balance else 'no_candidate'}
+        if balance and not relay_idle(self.paths.home):
+            return {'ok': True, 'accepted': False, 'reason': 'active'}
+        exhaustion_key = None
+        if exhausted and relay_plan(account) != 'free':
+            exhaustion_key = (current, tuple(sorted(
+                (str(w.get('label')), int(w.get('resets_at'))) for w in exhausted)))
+            if exhaustion_key == self.auto_relay_attempt:
+                return {'ok': True, 'accepted': False, 'reason': 'already_attempted'}
+        result = self._switch(targets[0], 'auto', exhaustion_key=exhaustion_key,
+                              expected_current=current, expected_auth=auth_digest, balance=balance,
+                              alternates=tuple(targets[1:]), event_at=event_at)
+        if result.get('accepted') and exhaustion_key:
             result['exhaustion_key'] = exhaustion_key
         return result
-
-    @staticmethod
-    def _relay_alternates(data, current, target):
-        """One more candidate for the same round, never for an explicit pick.
-
-        Only an explicit target is a user decision; the ranked suggestion may
-        fall through to the next eligible account once in the same round.
-        """
-        settings = data.get('settings') or {}
-        if settings.get('relay_pick') or not target:
-            return ()
-        excluded = set(settings.get('auto_relay_excluded') or [])
-        for email in data.get('relay_order') or ():
-            if email and email not in (current, target) and email not in excluded:
-                return (email,)
-        return ()
 
     def _record_rejection(self, account):
         """Keep structured denial evidence locally; it never triggers a switch.
@@ -1658,20 +1721,20 @@ class Service:
         if time.monotonic() < self.auto_relay_retry_after:
             return {'ok': True, 'accepted': False, 'reason': 'cooldown'}
         account = next((a for a in data['accounts'] if a['email'] == observed_current), None)
-        target = data.get('auto_relay_email')
+        targets = automatic_targets(data['accounts'], observed_current, settings)
         observed_at = max((int(event.get('created_at') or 0) for event in events), default=0)
         auth_digest = fingerprint(self.paths.auth)
         confirmed = (account and fresh_windows(account) and auth_digest
                      and account.get('quota_credential') == auth_digest
                      and account['fetched_at'] >= observed_at)
-        # A confirmed window and the backend's own verdict together decide
-        # exhaustion; one 429, a dropped connection or a model capacity error
-        # never reaches this function and never changes the percentage.
-        exhausted = exhausted_windows(account) if confirmed else []
-        if confirmed and not exhausted and refused(account):
+        # The watcher only delivers usageLimitExceeded turns. Ordinary HTTP
+        # failures and model capacity errors never count as a Pro limit.
+        exhausted = relay_exhaustion(account) if confirmed else []
+        limited = confirmed and (exhausted or pro_limit(account, events) or relay_plan(account) == 'free')
+        if confirmed and not limited and refused(account):
             self._record_rejection(account)
             return {'ok': True, 'accepted': False, 'reason': 'source_rejected'}
-        if exhausted and target:
+        if limited and targets:
             taken = self.external_takeover()
             if taken:
                 # Another client already owns selection/credential: record the
@@ -1680,9 +1743,9 @@ class Service:
                 self.resumer.note_external_avoidance(events, observed_current, taken.reason)
                 self.log.info('auto_relay_external_avoided reason=%s', taken.reason)
                 return {'ok': True, 'accepted': False, 'reason': taken.reason}
-            result = self._switch(target, 'auto-limit', failure_events=events,
+            result = self._switch(targets[0], 'auto-limit', failure_events=events,
                                   expected_current=observed_current, expected_auth=auth_digest,
-                                  alternates=self._relay_alternates(data, observed_current, target),
+                                  alternates=tuple(targets[1:]),
                                   event_at=max(observed_at, 0) or None)
             if result.get('accepted'):
                 self.log.info('auto_relay_limit_event')
@@ -1700,7 +1763,7 @@ class Service:
                 return {'ok': True, 'accepted': True, 'recovered_current': True}
             self.resumer.discard_origin(observed_current)
             return {'ok': True, 'accepted': False, 'reason': 'current_recovered'}
-        if not confirmed or not exhausted:
+        if not limited:
             return {'ok': True, 'accepted': False, 'reason': 'confirm_quota' if not confirmed else 'quota_available'}
         return {'ok': True, 'accepted': False, 'reason': 'no_candidate'}
 
@@ -1761,15 +1824,32 @@ class Service:
             return
         cached = self.state.get('cache')['accounts']
         before = next((account for account in cached if account['email'] == origin), {})
-        if fresh_windows(before) and time.time() - before['fetched_at'] < 45 and all(
-                window['used'] < 100 for window in before['windows']):
+
+        def targets_for(source):
+            roster = [a for a in self.state.get('cache')['accounts'] if a['email'] in bindings]
+            balance = relay_plan(source) != 'free' and not relay_exhaustion(source)
+            if balance and time.monotonic() < self._balance_after.get(client, 0):
+                return [], balance
+            return automatic_targets(roster, origin, self.state.get('settings'), balance=balance), balance
+
+        def idle():
+            if not relay_idle(self.paths.home):
+                return False
+            return not isinstance(connector, TerminalProfiles) or relay_idle(
+                connector.root / 'profiles' / selection.current.selector)
+
+        if self.external_takeover():
             return
+        if fresh_windows(before) and time.time() - before['fetched_at'] < 45:
+            targets, balance = targets_for(before)
+            if not targets or (balance and not idle()):
+                return
 
         cancel = threading.Event()
 
         def still_enabled(target=None):
             settings = self.state.get('settings')
-            return (not self.stop.is_set() and not cancel.is_set() and enabled()
+            return (not self.stop.is_set() and not cancel.is_set() and enabled() and settings.get('auto_relay')
                     and origin not in settings['auto_relay_excluded']
                     and target not in settings['auto_relay_excluded'])
 
@@ -1777,19 +1857,20 @@ class Service:
             source = self._refresh(origin, cancel).get(origin, {})
             if not still_enabled() or source.get('identity_verified') is not True or not fresh_windows(source):
                 return
-            if all(window['used'] < 100 for window in source['windows']):
+            targets, balance = targets_for(source)
+            if not targets or (balance and not idle()):
                 return
-            candidates = [account for account in self.state.get('cache')['accounts'] if account['email'] in bindings]
-            eligible = relay_candidates(candidates, origin, self.state.get('settings')['auto_relay_excluded'])
-            if not eligible:
-                return
-            email = eligible[0]['email']
+            email = targets[0]
             target = self._refresh(email, cancel).get(email, {})
             if not still_enabled(email) or target.get('identity_verified') is not True or not fresh_windows(target):
                 return
-            if not relay_candidates([target], origin) or self._terminal_accounts(selection) != bindings:
+            latest, _ = targets_for(source)
+            if (not latest or latest[0] != email or self._terminal_accounts(selection) != bindings
+                    or self.external_takeover() or (balance and not idle())):
                 return
             if choose(connector, selection, bindings[email]):
+                if balance:
+                    self._balance_after[client] = time.monotonic() + 600
                 self.log.info('terminal_account_selected client=%s', client)
 
         result = self.begin('terminal-relay', origin, work, background=True,
@@ -2532,6 +2613,8 @@ class Service:
             if email is not None and (self.operation or self.state.get('adding') or self.state.get('reauth')):
                 return {'ok': False, 'error': '请先完成当前操作'}
             account = next((a for a in self.get_data()['accounts'] if a['email'] == email), None)
+            if account and relay_plan(account) == 'free':
+                return {'ok': False, 'error': '这个账号不能设为下一棒'}
             exhausted = bool(account and known_windows(account)
                              and any(w['used'] >= 100 for w in account['windows']))
             origin = self.accounts.current()

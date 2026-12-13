@@ -6,9 +6,33 @@ covers every client. Nothing here writes to the Codex databases.
 from __future__ import annotations
 import json
 import sqlite3
+import time
 from pathlib import Path
 from .history_store import latest_database, read_only
 from .diagnostics import exception_location
+
+def relay_idle(home):
+    """Check the shared desktop/CLI/Orca projection and recent rollout writes."""
+    now = time.time()
+    cutoff = now - 120
+    path = latest_database(home, 'thread_history_*.sqlite')
+    try:
+        if path:
+            with read_only(path) as db:
+                if db.execute('SELECT 1 FROM thread_turns WHERE completed_at >= ? OR '
+                              '(status = ? AND started_at >= ?) LIMIT 1',
+                              (cutoff, 'inProgress', now - 86400)).fetchone():
+                    return False
+        sessions = Path(home) / 'sessions'
+        # Include yesterday across midnight without walking the full archive.
+        for folder in (sessions, *(sessions / time.strftime('%Y/%m/%d', time.localtime(stamp))
+                                    for stamp in (now, now - 86400))):
+            if any(p.stat().st_mtime >= cutoff for p in folder.glob('rollout-*.jsonl*')):
+                return False
+    except (OSError, sqlite3.Error):
+        return False
+    return True
+
 
 class UsageLimitWatcher:
     def __init__(self, codex_home: Path):

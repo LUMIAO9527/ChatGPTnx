@@ -74,7 +74,7 @@ window.NXDemo = (() => {
   const nextVersion=()=>{const parts=window.NX_CONFIG.version.split('.').map(Number);parts[2]=(parts[2]||0)+1;return parts.join('.');};
   const loginSaved=(kind)=>{state.login_result={id:'demo-login-'+(++serial),kind,email:state.current,message:'登录已验证并保存',quota_ok:true};};
   function demoRelayOrder() {
-    const usable=a=>Number.isFinite(a.fetched_at)&&a.fetched_at>=0&&a.fetched_at<=sec()+60&&window.NXComponents.displayWindows(a).length>0&&window.NXComponents.displayWindows(a).every(w=>w.used<100&&w.resets_at>sec());
+    const usable=a=>window.NXComponents.planLabel(a.plan)!=='Free'&&Number.isFinite(a.fetched_at)&&a.fetched_at>=0&&a.fetched_at<=sec()+60&&window.NXComponents.displayWindows(a).length>0&&window.NXComponents.displayWindows(a).every(w=>w.used<100&&w.resets_at>sec());
     const rank=a=>{
       const five=a.windows.find(w=>w.duration_mins===300),week=a.windows.find(w=>w.duration_mins===10080);
       const floor=Math.min(...a.windows.map(w=>100-w.used));
@@ -179,6 +179,7 @@ window.NXDemo = (() => {
         const known=new Map(state.hotkeys.map(item=>[item.email,item]));
         state.hotkeys=state.accounts.map((a,i)=>known.get(a.email)||{email:a.email,shortcut:i<9?`ctrl+alt+${i+1}`:null,registered:i<9});
         state.relay_order=demoRelayOrder();
+        if(state.accounts.some(a=>a.email===state.settings.relay_pick&&window.NXComponents.planLabel(a.plan)==='Free'))state.settings.relay_pick=null;
         const picked=state.settings.relay_pick;
         state.relay_email=(picked&&picked!==state.current&&state.accounts.some(a=>a.email===picked)?picked:null)
           ||state.relay_order.find(email=>email!==state.current&&!state.settings.auto_relay_excluded.includes(email))||null;
@@ -395,7 +396,7 @@ window.NXDemo = (() => {
         state.settings.early_anchor_accounts=[...selected];return {ok:true};}
       case 'set_relay_pick':{
         const a=state.accounts.find(a=>a.email===email);
-        if(email&&(!a||email===state.current))return {ok:false,error:'这个账号不能设为下一棒'};
+        if(email&&(!a||email===state.current||window.NXComponents.planLabel(a.plan)==='Free'))return {ok:false,error:'这个账号不能设为下一棒'};
         if(email&&(state.operation||state.adding||state.reauth))return {ok:false,error:'请先完成当前操作'};
         const exhausted=a?.ok&&a.windows?.some(w=>Number.isFinite(w.used)&&w.used>=100);
         if(exhausted){

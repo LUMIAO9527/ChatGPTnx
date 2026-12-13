@@ -78,7 +78,7 @@ window.NXComponents = (() => {
     {key:'autostart', label:'开机自启'},
   ];
   const automation = [
-    {key:'auto_relay', label:'额度耗尽时自动接力', scope:'（桌面与终端）'},
+    {key:'auto_relay', label:'自动接力与空闲均衡', scope:'（桌面与终端）'},
     {key:'task_continuation', label:'切号后自动接续任务'},
   ];
   const notifications = [
@@ -111,7 +111,7 @@ window.NXComponents = (() => {
   function notificationSettings(settings) {
     return notifications.map(item=>settingRow(item,settings)).join('');
   }
-  const planLabel = value => ({plus:'Plus',prolite:'Pro',pro:'Pro',free:'Free',go:'Go',team:'Team',business:'Business',enterprise:'Enterprise',edu:'Edu'}[value] || (typeof value==='string'&&value!=='unknown'?'其他':'待查询'));
+  const planLabel = value => ({plus:'Plus',prolite:'Pro',pro:'Pro',free:'Free',go:'Go',team:'Team',business:'Business',enterprise:'Enterprise',edu:'Edu'}[String(value).trim().toLowerCase()] || (typeof value==='string'&&value!=='unknown'?'其他':'待查询'));
   const accountName = account => account?.alias || account?.email?.split('@')[0] || '未选择账号';
   // One glyph and one avatar recipe across all product surfaces.
   const brandMark = (className='') => `<span class="mark ${className}" role="img" aria-label="n×" title="n× · 多个账号，一次接力">${window.NX_BRAND_MARK||''}</span>`;

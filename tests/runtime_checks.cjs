@@ -198,7 +198,7 @@ const patch=(root,next,options)=>{dom.next=next;context.window.NXRuntime.patchHT
   });
   await check('navigation/real-route-renderer-reuses-the-card-and-resets-only-new-route-scroll',()=>{
     const app=fs.readFileSync(path.join(__dirname,'../src/ui/app.js'),'utf8');
-    const start=app.indexOf('  function renderSheet('),end=app.indexOf('  const inlineWrites=',start),renderer=app.slice(start,end);
+    const start=app.indexOf('  function bindUsageRail('),end=app.indexOf('  const inlineWrites=',start),renderer=app.slice(start,end);
     const avatar=node('span',{class:'avatar'},[text('A')]),card=node('section',{'data-motion-identity':'a'},[avatar]);
     const body=node('div',{class:'sheet-body detail-body'},[card]),sheet=node('section',{},[body]);body.scrollTop=57;
     const incoming=()=>node('section',{},[node('div',{class:'sheet-body usage-body'},[node('section',{'data-motion-identity':'a'},[node('span',{class:'avatar'},[text('A')])])])]);

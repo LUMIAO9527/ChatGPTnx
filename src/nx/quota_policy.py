@@ -160,3 +160,51 @@ def sanitize_cached_account(account):
     if isinstance(account.get('reject_reason'), str) and len(account['reject_reason']) > 64:
         account['reject_reason'] = None
     return account
+
+
+def relay_plan(account):
+    plan = str(account.get('plan') or '').strip().casefold()
+    return 'pro' if plan == 'prolite' else plan
+
+
+def quota_window(account, minutes):
+    for window in account.get('windows') or []:
+        duration = window.get('duration_mins') or {'5h': 300, '周': 10080}.get(window.get('label'))
+        if duration == minutes:
+            return window
+
+
+def relay_exhaustion(account):
+    windows = exhausted_windows(account)
+    if relay_plan(account) == 'pro':
+        return [w for w in windows if w in (quota_window(account, 300), quota_window(account, 10080))]
+    return windows
+
+
+def paid_target(account, now):
+    if relay_plan(account) not in ('plus', 'pro') or not fresh_windows(account, now):
+        return False
+    retry = account.get('retry_at')
+    if (refused(account) or account.get('paused') or account.get('locked')
+            or (number(retry) and retry > now)):
+        return False
+    return all((quota_window(account, minutes) or {}).get('used', 100) < 100
+               for minutes in (300, 10080))
+
+
+def balance_target(origin, target, now):
+    """Both accounts must still have spendable quota, even after preflight."""
+    plan = relay_plan(origin)
+    if (relay_plan(target) != plan or not paid_target(origin, now) or not paid_target(target, now)
+            or quota_window(target, 300)['used'] > 80):
+        return False
+    current = quota_window(origin, 10080)
+    other = quota_window(target, 10080)
+    if current['used'] - other['used'] < (10 if plan == 'pro' else 16):
+        return False
+    left = current['resets_at'] - now
+    remaining = other['resets_at'] - now
+    # Keep spending an earlier expiring window in its last day, or whenever
+    # its remaining quota per day already matches or exceeds the alternative.
+    return not (left < remaining and left <= 86400) and (
+        (100 - current['used']) / left < (100 - other['used']) / remaining)
