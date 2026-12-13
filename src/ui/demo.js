@@ -326,14 +326,29 @@ window.NXDemo = (() => {
       }
       case 'dismiss_error':if(state.last_error?.id===email)state.last_error=null;return {ok:true};
       case 'clear_resume_history':resumeDetails=resumeDetails.filter(s=>['switching','resuming','waiting_account'].includes(s.phase));if(state.resume&&!['switching','resuming','waiting_account'].includes(state.resume.phase))state.resume=null;return {ok:true};
-      case 'get_resume_details':return clone(resumeDetails);
+      case 'get_resume_details':return clone(resumeDetails).map(s=>{
+        for(const i of s.items){
+          i.revision=s.id+'-'+i.thread_id+'-'+i.state;
+          i.open_target=i.is_subagent?i.parent_thread_id:i.thread_id;
+          i.retry_action??=null;
+        }
+        s.done=s.items.filter(i=>i.state==='done').length;
+        s.failed=s.items.filter(i=>i.state==='failed').length;
+        s.blocked=s.items.filter(i=>i.state==='blocked').length;
+        s.waiting=s.items.length-s.done-s.failed-s.blocked;
+        return s;
+      });
       case 'mark_resume_seen':if(state.resume?.id===email&&!['switching','resuming','waiting_account'].includes(state.resume.phase))state.resume=null;return {ok:true};
       case 'open_resume_task':return {ok:true};
       case 'retry_resume_task':{
-        const session=resumeDetails.find(s=>s.id===email);
-        const item=session?.items.find(i=>i.thread_id===args[1]&&!i.is_subagent&&['failed','skipped'].includes(i.state)&&window.NX_RESUME_POLICY.retryable.includes(i.reason));
-        if(!item)return {ok:false,error:'该任务不能重试'};
-        item.state='waiting';item.reason='';session.phase='resuming';
+        const session=resumeDetails.find(s=>s.items.some(i=>s.id+'-'+i.thread_id+'-'+i.state===email));
+        const item=session?.items.find(i=>i.thread_id===args[1]);
+        if(args[2]===true&&item?.can_ack){
+          Object.assign(item,{can_ack:false,state:'blocked',note:'已人工核对未发送',retry_action:'retry'});
+          return {ok:true};
+        }
+        if(!item?.retry_action)return {ok:false,error:'该任务不能重试'};
+        Object.assign(item,{state:'queued',note:'等待接续',retry_action:null});session.phase='resuming';
         state.resume={id:session.id,phase:'resuming',done:0,failed:0,total:session.items.length};
         return {ok:true};}
       case 'read_usage_all':if(state.demo_usage_loading)return null;return window.NXMath.aggregate([...state.accounts,...archives.map(x=>({...x.account,archived:true}))],usages,args[0]||30);
@@ -490,8 +505,8 @@ window.NXDemo = (() => {
       const failed=which==='resume-failed';
       state.resume={id:'demo-resume',phase:failed?'failed':'resuming',done:failed?1:1,failed:failed?1:0,total:3};
       resumeDetails=[{id:'demo-resume',target:state.accounts[1].email,phase:state.resume.phase,updated_at:sec(),items:[
-        {thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa21',title:'研究任务 A',state:'done',reason:'new_turn_observed'},
-        {thread_id:'ea10a953-d3a4-53b9-b010-6361794c2a22',title:'研究任务 B',state:failed?'failed':'acting',reason:failed?'title_unavailable_or_ambiguous':''},
+        {thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa21',title:'研究任务 A',state:'done',note:'已在原任务启动新回合'},
+        {thread_id:'ea10a953-d3a4-53b9-b010-6361794c2a22',title:'研究任务 B',state:failed?'failed':'acting',note:failed?'无法确认原任务页面':''},
         {thread_id:'c6145efd-1ac7-5980-869c-909481558def',title:'研究任务 C',state:'waiting',reason:''}
       ]}];
     }
@@ -505,35 +520,35 @@ window.NXDemo = (() => {
       ]}];
     }
     if(which==='resume-history'||which==='resume-history-many'){
-      const item=(thread_id,title,state,reason)=>({thread_id,title,state,reason});
+      const item=(thread_id,title,state,reason)=>({thread_id,title,state,note:reason});
       resumeDetails=[
         {id:'history-today',target:state.accounts[1].email,phase:'done',updated_at:sec(),items:[
-          item('67cc833f-6330-5bae-a638-9232b5ddfa21','今天的任务','done','new_turn_observed'),
-          item('10000000-0000-4000-8000-000000000001','继续整理资料','done','new_turn_observed')]},
+          item('67cc833f-6330-5bae-a638-9232b5ddfa21','今天的任务','done','已在原任务启动新回合'),
+          item('10000000-0000-4000-8000-000000000001','继续整理资料','done','已在原任务启动新回合')]},
         {id:'history-old',target:state.accounts[2].email,phase:'failed',updated_at:sec()-2*86400,items:[
-          item('ea10a953-d3a4-53b9-b010-6361794c2a22','较早的任务','failed','switch_not_completed'),
-          item('10000000-0000-4000-8000-000000000002','补充实验记录','done','new_turn_observed')]},
+          item('ea10a953-d3a4-53b9-b010-6361794c2a22','较早的任务','failed','账号切换未完成'),
+          item('10000000-0000-4000-8000-000000000002','补充实验记录','done','已在原任务启动新回合')]},
         {id:'history-draft',target:state.accounts[1].email,phase:'failed',updated_at:sec()-86400,items:[
-          item('c6145efd-1ac7-5980-869c-909481558def','桥接不可用的任务','failed','desktop_bridge_unavailable'),
-          item('10000000-0000-4000-8000-000000000003','检查未完成部分','done','new_turn_observed'),
-          item('10000000-0000-4000-8000-000000000004','归纳当前结果','done','new_turn_observed')]}
+          item('c6145efd-1ac7-5980-869c-909481558def','桥接不可用的任务','failed','等待桌面连接恢复'),
+          item('10000000-0000-4000-8000-000000000003','检查未完成部分','done','已在原任务启动新回合'),
+          item('10000000-0000-4000-8000-000000000004','归纳当前结果','done','已在原任务启动新回合')]}
       ];
       if(which==='resume-history-many')resumeDetails=Array.from({length:57},(_,index)=>{
         const failed=index%8===2;
         return {id:`history-many-${index}`,target:state.accounts[1].email,phase:failed?'failed':'done',updated_at:sec()-index*1800,
-          items:[item(`20000000-0000-4000-8000-${String(index+1).padStart(12,'0')}`,index%5===0?`核对实验数据并整理本周所有任务的接续结果 ${index+1}`:`任务记录 ${index+1}`,failed?'failed':'done',failed?'desktop_bridge_unavailable':'new_turn_observed')]};
+          items:[item(`20000000-0000-4000-8000-${String(index+1).padStart(12,'0')}`,index%5===0?`核对实验数据并整理本周所有任务的接续结果 ${index+1}`:`任务记录 ${index+1}`,failed?'failed':'done',failed?'等待桌面连接恢复':'已在原任务启动新回合')]};
       });
     }
     if(which==='resume-terminal-channels'){
-      const item=(thread_id,title,state,reason)=>({thread_id,title,state,reason});
+      const item=(thread_id,title,state,reason)=>({thread_id,title,state,note:reason});
       resumeDetails=[
         {id:'terminal-today',target:state.accounts[1].email,phase:'done',updated_at:sec(),items:[
-          item('67cc833f-6330-5bae-a638-9232b5ddfa21','在终端里继续的任务','done','cli_resume_started'),
-          item('10000000-0000-4000-8000-000000000021','外部工具自行选号的任务','skipped','external_managed'),
-          item('10000000-0000-4000-8000-000000000022','系统凭据被占用时的任务','skipped','system_credential_shared')]},
+          item('67cc833f-6330-5bae-a638-9232b5ddfa21','在终端里继续的任务','failed','已调用 CLI，请核对原任务'),
+          item('10000000-0000-4000-8000-000000000021','外部工具自行选号的任务','skipped','外部工具正在自行选号，已避让'),
+          item('10000000-0000-4000-8000-000000000022','系统凭据被占用时的任务','skipped','外部工具正在使用系统凭据，自动接续已暂缓')]},
         {id:'terminal-yesterday',target:state.accounts[1].email,phase:'done',updated_at:sec()-86400,items:[
-          item('10000000-0000-4000-8000-000000000023','原生续跑接管的任务','skipped','owned_by_orca_native'),
-          item('10000000-0000-4000-8000-000000000024','跨账号历史不可解的任务','failed','cli_resume_unsupported')]}
+          item('10000000-0000-4000-8000-000000000023','原生续跑接管的任务','skipped','此会话由 Orca 负责接续'),
+          item('10000000-0000-4000-8000-000000000024','跨账号历史不可解的任务','failed','原会话含跨账号不可解密的历史，请回原账号继续')]}
       ];
     }
     if(which==='stale')state.accounts.forEach(a=>a.fetched_at=sec()-3600);
@@ -572,12 +587,12 @@ window.NXDemo = (() => {
       const waiting=which==='resume-transitioning',reason=waiting?'desktop_transitioning':'';
       state.resume={id:'auto-current',phase:'resuming',done:0,failed:0,total:1};
       resumeDetails=[{id:'auto-current',target:state.current,phase:'resuming',updated_at:sec(),items:[
-        {thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa21',title:'核对尚未完成的步骤',state:waiting?'waiting':'acting',reason}]}];
+        {thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa21',title:'核对尚未完成的步骤',state:waiting?'queued':'sending',note:reason}]}];
     }
     if(which==='resume-auto-blocked'){
       state.resume={id:'automatic-blocked',phase:'failed',done:0,failed:1,attention:0,total:1};
       resumeDetails=[{id:'automatic-blocked',target:state.current,phase:'failed',updated_at:sec(),items:[
-        {thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa21',title:'等待自动接续的任务',state:'failed',reason:'desktop_bridge_unavailable'}]}];
+        {thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa21',title:'等待自动接续的任务',state:'blocked',note:'桌面连接已恢复',retry_action:'retry'}]}];
     }
     if(which==='archived'||which==='archived-history'){
       const account={...clone(state.accounts[1]),email:'archived@example.com',identity_key:'archived-demo'};
@@ -661,31 +676,31 @@ window.NXDemo = (() => {
     if(which==='usage-zero')Object.values(usages).forEach(u=>{if(u.ok){Object.keys(u.summary).forEach(k=>u.summary[k]=0);u.dailyUsageBuckets.forEach(b=>b.tokens=0);}});
     if(which==='usage-refreshing')state.operation={kind:'usage',phase:'正在更新个人用量'};
     const specialResume={
-      'resume-unknown':['action_outcome_unknown','failed'],
-      'resume-bridge-unavailable':['desktop_bridge_unavailable','failed'],
-      'resume-bridge-ambiguous':['desktop_bridge_ambiguous','failed'],
-      'resume-native-missing':['native_continue_unavailable','failed'],
-      'resume-no-window':['desktop_not_running','failed'],
-      'resume-ambiguous':['desktop_window_ambiguous','failed'],
-      'resume-success':['new_turn_observed','done'],
-      'resume-skipped':['task_already_running','skipped'],
+      'resume-unknown':['结果未确认；已停止自动接续，请查看原任务','failed'],
+      'resume-bridge-unavailable':['等待桌面连接恢复','failed'],
+      'resume-bridge-ambiguous':['存在多个桌面桥接，未发送消息','failed'],
+      'resume-native-missing':['未找到原生继续按钮','failed'],
+      'resume-no-window':['桌面端未运行，未执行接续','failed'],
+      'resume-ambiguous':['多个任务入口冲突，无法确定窗口','failed'],
+      'resume-success':['已在原任务启动新回合','done'],
+      'resume-skipped':['任务已在运行','skipped'],
       'resume-switching':['','waiting']
     };
     if(specialResume[which]){
       const [reason,status]=specialResume[which],phase=which==='resume-switching'?'switching':status==='failed'?'failed':'done';
-      resumeDetails=[{id:'single-resume',target:state.accounts[1].email,phase,updated_at:sec(),items:[{thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa21',title:'继续处理项目中的任务',state:status,reason}]}];
+      resumeDetails=[{id:'single-resume',target:state.accounts[1].email,phase,updated_at:sec(),items:[{thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa21',title:'继续处理项目中的任务',state:status,note:reason,can_ack:which==='resume-unknown'}]}];
       state.resume={id:'single-resume',phase,done:status==='done'?1:0,failed:status==='failed'?1:0,attention:0,total:1};
     }
     if(which==='resume-subagent-history'){
       const parents=['67cc833f-6330-5bae-a638-9232b5ddfa21','ea10a953-d3a4-53b9-b010-6361794c2a22'];
-      const child=(suffix,label,state,reason,parent=parents[0])=>({thread_id:`10000000-0000-4000-8000-0000${suffix}`,title:'后台子任务：'+label,is_subagent:true,parent_thread_id:parent,parent_title:parent?'整理研究资料':null,state,reason});
+      const child=(suffix,label,state,reason,parent=parents[0])=>({thread_id:`10000000-0000-4000-8000-0000${suffix}`,title:'后台子任务：'+label,is_subagent:true,parent_thread_id:parent,parent_title:parent?'整理研究资料':null,state,note:reason});
       resumeDetails=[{id:'subagent-history',target:state.accounts[1].email,phase:'failed',updated_at:sec(),items:[
-        child('00000001','资料核对','skipped','duplicate_attempt'),
-        child('00000002','规则检查','skipped','duplicate_attempt'),
-        child('00000003','来源复核','skipped','duplicate_attempt',null),
-        child('00000004','历史检查','failed','action_outcome_unknown'),
-        {thread_id:parents[0],title:'整理研究资料',state:'done',reason:'new_turn_observed'},
-        {thread_id:parents[1],title:'检查桌面应用',state:'done',reason:'new_turn_observed'}
+        child('00000001','资料核对','skipped','该回合已处理，未重复操作'),
+        child('00000002','规则检查','skipped','该回合已处理，未重复操作'),
+        child('00000003','来源复核','skipped','该回合已处理，未重复操作',null),
+        child('00000004','历史检查','failed','结果未确认；已停止自动接续，请查看原任务'),
+        {thread_id:parents[0],title:'整理研究资料',state:'done',note:'已在原任务启动新回合'},
+        {thread_id:parents[1],title:'检查桌面应用',state:'done',note:'已在原任务启动新回合'}
       ]}];
       state.resume={id:'subagent-history',phase:'failed',done:2,failed:1,total:6};
     }
@@ -705,7 +720,7 @@ window.NXDemo = (() => {
       else if(state.reauth){state.reauth.demo_login_complete=true;call('reauth_finish',state.reauth.email);}
       else if(!state.accounts.length)state.pending='first-account@example.com';
     }else if(event==='complete-resume'){
-      for(const session of resumeDetails){session.phase='done';for(const item of session.items){item.state='done';item.reason='new_turn_observed';}}
+      for(const session of resumeDetails){session.phase='done';for(const item of session.items){item.state='done';item.note='已接续';item.retry_action=null;item.can_ack=false;}}
       if(state.resume)Object.assign(state.resume,{phase:'done',done:state.resume.total,failed:0,waiting_reason:null});
     }else if(event==='start-resume'){
       resumeDetails=[{id:'dynamic-resume',target:state.accounts[1]?.email,phase:'resuming',updated_at:sec(),items:[{thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa21',title:'继续检查当前任务',state:'waiting',reason:''}]}];

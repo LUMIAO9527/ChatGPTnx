@@ -223,7 +223,7 @@ def text_result(result):
 
 def dispatch_message(pipe, source, target, prompt, *, call_id):
     """The sole write: the call ID is stable, but not assumed server-idempotent."""
-    from .desktop_resume import THREAD_ID
+    from .turns import THREAD_ID
     result = pipe.request('tools/call', call_params(
         source, call_id, 'send_message_to_thread',
         {'threadId': target, 'hostId': 'local', 'prompt': prompt}, call_id=call_id),
@@ -240,13 +240,13 @@ def dispatch_message(pipe, source, target, prompt, *, call_id):
         raise BridgeUncertain('invalid_dispatch_ack') from error
 
 
-def resume_existing(home, item, stop, log, *, interrupted=False):
+def resume_existing(home, item, stop, log, *, interrupted=False, probe=False):
     """Send once for an eligible failed turn or an interruption before native dispatch."""
     import hashlib
     from pathlib import Path
-    from .desktop_resume import latest_turn, continuation_guard, observe_start, THREAD_ID
+    from .turns import latest_turn, continuation_guard, THREAD_ID
     from .desktop_location import canonical_task, resume_source
-    from .resume_policy import message_resume_eligible
+    from .turns import message_resume_eligible
     from .storage import fingerprint
     from .settings import valid_setting
 
@@ -328,6 +328,8 @@ def resume_existing(home, item, stop, log, *, interrupted=False):
             return 'failed', 'shutting_down'
         if fingerprint(auth) != before:
             return 'failed', 'account_changed'
+        if probe:
+            return 'ready', 'bridge'
         call_id = 'nx-' + hashlib.sha256(
             (item['thread_id'] + '\0' + item['turn_id']).encode('ascii')).hexdigest()
         dispatched = True
@@ -335,8 +337,10 @@ def resume_existing(home, item, stop, log, *, interrupted=False):
         log.info('desktop_bridge_dispatch acknowledged=true')
         if ack.get('turnId') == item['turn_id']:
             return 'failed', 'action_outcome_unknown'
-        return observe_start(home, item, stop, expected_auth=before,
-                             expected_turn=ack.get('turnId'))
+        if not ack.get('turnId'):
+            return 'failed', 'action_outcome_unknown'
+        item['receipt'] = dict(turn=ack['turnId'])
+        return 'sent', '已受理，等待启动'
     except Exception as error:
         if dispatched:
             return 'failed', 'action_outcome_unknown'
@@ -348,61 +352,3 @@ def resume_existing(home, item, stop, log, *, interrupted=False):
     finally:
         if pipe:
             pipe.close()
-
-
-def observe_bridge_start(pipe, home, source, target, item, stop, *, expected_auth,
-                         expected_turn=None, allow_same_turn=False):
-    """Confirm a new started turn from the same desktop that accepted the send."""
-    from pathlib import Path
-    from .desktop_resume import THREAD_ID
-    from .resume_policy import turn_failure_reason
-    from .storage import fingerprint
-    for _ in range(75):
-        if fingerprint(Path(home) / 'auth.json') != expected_auth:
-            return 'failed', 'action_outcome_unknown'
-        try:
-            snapshot = text_result(pipe.request('tools/call', call_params(
-                source, 'nx-observe-' + str(uuid.uuid4()), 'read_thread',
-                {'threadId': target, 'hostId': 'local', 'turnLimit': 1,
-                 'includeOutputs': False, 'maxOutputCharsPerItem': 0})))
-        except Exception:
-            return 'failed', 'action_outcome_unknown'
-        turns = snapshot.get('turns')
-        if snapshot.get('thread', {}).get('id') != target or not isinstance(turns, list):
-            return 'failed', 'action_outcome_unknown'
-        if len(turns) == 1 and isinstance(turns[0], dict):
-            turn = turns[0]
-            new_id = turn.get('id')
-            if THREAD_ID.fullmatch(str(new_id)) and (new_id != item['turn_id'] or allow_same_turn):
-                if expected_turn is not None and new_id != expected_turn:
-                    return 'failed', 'action_outcome_unknown'
-                item['observed_turn_id'] = new_id
-                if turn.get('status') == 'failed':
-                    return 'failed', turn_failure_reason(turn.get('error'))
-                if turn.get('status') in ('inProgress', 'completed') and turn.get('startedAt'):
-                    return 'done', ('new_turn_observed' if new_id != item['turn_id']
-                                    else 'native_turn_resumed')
-        if stop.wait(.2):
-            return 'failed', 'action_outcome_unknown'
-    return 'failed', 'start_not_observed'
-
-
-def observe_native_start(home, item, stop, *, expected_auth):
-    """Observe an interrupted turn after the native Continue button was clicked."""
-    from pathlib import Path
-    from .desktop_location import canonical_task, resume_source
-    try:
-        settings = json.loads(Path(item['settings_file']).read_text(encoding='utf-8-sig'))['settings']
-        target = canonical_task(home, item['thread_id'])
-        if not target:
-            return 'failed', 'action_outcome_unknown'
-        source = resume_source(home, settings.get('resume_source_thread_id', ''), target,
-                               excluded=item.get('context_excluded_threads', ()))
-        pipe = discover_when_ready(stop, Path(home) / 'auth.json', expected_auth)
-    except Exception:
-        return 'failed', 'action_outcome_unknown'
-    try:
-        return observe_bridge_start(pipe, home, source, target, item, stop,
-                                    expected_auth=expected_auth, allow_same_turn=True)
-    finally:
-        pipe.close()

@@ -427,7 +427,7 @@ const sectionRadius=getComputedStyle(document.querySelector('.section-link')).bo
   await NXPreview.open(new URLSearchParams('open=resume'));
   const retry=historyDisclosure().querySelector('[data-action="retry-resume-task"]:not(:disabled)');
   const [beforeRetry]=await NXDemo.call('get_resume_details');
-  check('resume/bridge-preflight-failure-and-explicit-retry',historyDisclosure().textContent.includes('等待桌面连接恢复')&&!!retry);
+  check('resume/bridge-preflight-failure-and-explicit-retry',historyDisclosure().textContent.includes('桌面连接已恢复')&&!!retry);
   retry?.click();await wait(70);
   const [afterRetry]=await NXDemo.call('get_resume_details');
   check('resume/preflight-retry-keeps-original-session',afterRetry?.phase==='resuming'&&afterRetry.id===beforeRetry.id&&afterRetry.items[0].thread_id===beforeRetry.items[0].thread_id);

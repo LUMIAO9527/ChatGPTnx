@@ -47,15 +47,15 @@ class BridgeResumeTests(unittest.TestCase):
 
     def run_resume(self, replies=None, records=None, *, interrupted=False):
         self.pipe.request.side_effect = replies or [self.result(self.snapshot),
-                                                   self.result({'threadId': '11111111-1111-4111-8111-111111111111'})]
+                                                   self.result({'threadId': self.canonical, 'turnId': '55555555-5555-4555-8555-555555555555'})]
         with patch('nx.app_bridge.discover', return_value=self.pipe), \
              patch('nx.desktop_location.canonical_task', side_effect=lambda home, key, **kwargs: self.SOURCE if key == self.SOURCE else self.canonical), \
-             patch('nx.desktop_resume.latest_turn', side_effect=records, return_value=self.record):
+             patch('nx.turns.latest_turn', side_effect=records, return_value=self.record):
             return resume_existing(self.home, self.item, self.stop_mock, Mock(), interrupted=interrupted)
 
     def test_send_never_uses_editor_or_changes_message(self):
         result = self.run_resume(records=[self.record, {'turn_id': '55555555-5555-4555-8555-555555555555', 'status': 'inProgress', 'started_at': 1900000000}])
-        self.assertEqual(result, ('done', 'new_turn_observed'))
+        self.assertEqual(result, ('sent', '已受理，等待启动'))
         call = self.pipe.request.call_args_list[1]
         self.assertEqual(call.args[1]['arguments'], {'threadId': '11111111-1111-4111-8111-111111111111', 'hostId': 'local', 'prompt': '继续'})
         self.assertEqual(call.args[1]['threadId'], self.SOURCE)
@@ -68,7 +68,7 @@ class BridgeResumeTests(unittest.TestCase):
         result = self.run_resume(records=[self.record, {'turn_id': '55555555-5555-4555-8555-555555555555',
                                                        'status': 'inProgress', 'started_at': 1900000000}],
                                  interrupted=True)
-        self.assertEqual(result, ('done', 'new_turn_observed'))
+        self.assertEqual(result, ('sent', '已受理，等待启动'))
         self.assertEqual(self.pipe.request.call_count, 2)
 
     def test_interrupted_fallback_rejects_running_task(self):
@@ -80,7 +80,7 @@ class BridgeResumeTests(unittest.TestCase):
     def test_runtime_thread_id_maps_to_canonical_bridge_target(self):
         self.item['thread_id'] = '22222222-2222-4222-8222-222222222222'
         result = self.run_resume(records=[self.record, {'turn_id': '55555555-5555-4555-8555-555555555555', 'status': 'inProgress', 'started_at': 1900000000}])
-        self.assertEqual(result, ('done', 'new_turn_observed'))
+        self.assertEqual(result, ('sent', '已受理，等待启动'))
         read_call, send_call = self.pipe.request.call_args_list
         self.assertEqual(read_call.args[1]['arguments']['threadId'], '11111111-1111-4111-8111-111111111111')
         self.assertEqual(send_call.args[1]['arguments']['threadId'], '11111111-1111-4111-8111-111111111111')
@@ -121,7 +121,7 @@ class BridgeResumeTests(unittest.TestCase):
     def test_unloaded_failed_task_can_resume_after_restart(self):
         self.snapshot['thread']['status']['type'] = 'notLoaded'
         self.assertEqual(self.run_resume(records=[self.record, {'turn_id': '55555555-5555-4555-8555-555555555555', 'status': 'inProgress', 'started_at': 1900000000}]),
-                         ('done', 'new_turn_observed'))
+                         ('sent', '已受理，等待启动'))
 
     def test_unloaded_active_turn_is_not_sent(self):
         self.snapshot['thread']['status']['type'] = 'notLoaded'
@@ -142,20 +142,10 @@ class BridgeResumeTests(unittest.TestCase):
         self.record['error']['codexErrorInfo'] = 'other'
         self.assertEqual(self.run_resume(), ('failed', 'unrelated_failure'))
 
-    def test_confirmed_server_overload_can_start_a_new_message_turn(self):
-        self.record['error'] = {'codexErrorInfo': 'serverOverloaded'}
-        result = self.run_resume(records=[self.record, {
-            'turn_id': '55555555-5555-4555-8555-555555555555',
-            'status': 'inProgress', 'started_at': 1900000000}])
-        self.assertEqual(result, ('done', 'new_turn_observed'))
-        self.assertEqual(self.pipe.request.call_count, 2)
-
-    def test_confirmed_network_failure_can_start_a_new_message_turn(self):
-        self.record['error'] = {'codexErrorInfo': 'other', 'message': 'network error'}
-        result = self.run_resume(records=[self.record, {
-            'turn_id': '55555555-5555-4555-8555-555555555555',
-            'status': 'inProgress', 'started_at': 1900000000}])
-        self.assertEqual(result, ('done', 'new_turn_observed'))
+    def test_transient_failures_are_not_replayed(self):
+        for code in ('serverOverloaded','other'):
+            self.record['error'] = dict(codexErrorInfo=code,message='network')
+            self.assertEqual(self.run_resume(), ('failed','unrelated_failure'))
 
     def test_invalid_message_is_not_sent(self):
         self.settings.write_text(json.dumps({'settings': {'resume_source_thread_id': self.SOURCE, 'task_continuation': True, 'resume_message': ''}}))
@@ -167,7 +157,7 @@ class BridgeResumeTests(unittest.TestCase):
         self.pipe.request.assert_not_called()
 
     def test_ack_without_observed_turn_is_not_replayed(self):
-        self.assertEqual(self.run_resume(), ('failed', 'start_not_observed'))
+        self.assertEqual(self.run_resume([self.result(self.snapshot),self.result({'threadId':self.canonical})]), ('failed','action_outcome_unknown'))
 
     def test_invalid_result_is_rejected(self):
         for value in [{}, {'success': True}, {'success': True, 'contentItems': []}]:

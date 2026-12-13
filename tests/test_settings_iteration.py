@@ -3,21 +3,10 @@ from pathlib import Path
 import sys,json,shutil,subprocess,threading,unittest
 from unittest.mock import Mock,patch
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'src'));sys.path.insert(0,str(ROOT/'tools'))
-from nx.desktop_resume import attempt_continuation
-from nx.resume_flow import ATTENTION_REASONS
 from build import panel
 from screen_catalog import CASES
 
 class ContinuationEvidenceTests(unittest.TestCase):
- def attempt(self,stdout):
-  log=Mock();record={'turn_id':'44444444-4444-4444-8444-444444444444','status':'interrupted','error':None}
-  with patch('nx.desktop_resume.continuation_guard',return_value=('mock-hash','')),patch('nx.desktop_resume.latest_turn',return_value=record),patch('nx.desktop_resume.title_prefix',return_value='synthetic title'),patch('nx.desktop_resume._desktop_command',return_value=['mock']),patch('nx.desktop_resume._invoke',return_value=Mock(stdout=stdout,returncode=2 if stdout.startswith('skip:') else 0)):
-   result=attempt_continuation(Path('synthetic'),Path('helper.ps1'),{'thread_id':'67cc833f-6330-5bae-a638-9232b5ddfa21','turn_id':'44444444-4444-4444-8444-444444444444'},threading.Event(),log)
-  return result,log
- def test_missing_native_button_is_a_visible_failure(self):
-  result,_=self.attempt('skip:native_continue_unavailable\n');self.assertEqual(result,('failed','native_continue_unavailable'))
- def test_unrecognized_stdout_cannot_leak_into_logs(self):
-  result,log=self.attempt('secret draft content');self.assertEqual(result,('failed','action_outcome_unknown'));self.assertNotIn('secret draft content',str(log.mock_calls))
  def test_native_helper_has_no_message_or_editor_write_path(self):
   s=(ROOT/'src/continue_in_desktop.ps1').read_text(encoding='utf-8-sig')
   self.assertNotIn('KEYBDINPUT',s)

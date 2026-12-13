@@ -77,7 +77,7 @@ fs.mkdirSync(output, {recursive:true});
         assert.equal(await rows.count(),5);
         const reasons=await page.locator('.resume-inline-reason').allTextContents();
         assert.deepEqual(reasons,[
-          '已在 Codex 终端接续原会话',
+          '已调用 CLI，请核对原任务',
           '外部工具正在自行选号，已避让',
           '外部工具正在使用系统凭据，自动接续已暂缓',
           '此会话由 Orca 负责接续',

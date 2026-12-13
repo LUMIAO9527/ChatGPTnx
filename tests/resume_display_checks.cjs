@@ -35,11 +35,11 @@ fs.mkdirSync(output, {recursive:true});
           const [session]=await call('get_resume_details');
           const items=['orca_cli_missing','owned_by_orca_native','orca_unconfirmed','orca_chat_queued']
             .map((reason,index)=>({...session.items[0],is_subagent:false,reason,title:reason,
-              state:['skipped','skipped','failed','done'][index]}));
+              state:['blocked','blocked','failed','sent'][index],note:index===3?'消息正在排队':reason,retry_action:index===0?'retry':null}));
           NXDemo.call=(method,...args)=>method==='get_resume_details'?[{...session,phase:'failed',items}]:call(method,...args);
           await NXPreview.refresh();
         });
-        const enabled=page.locator('[data-action="retry-resume-task"]:enabled');
+        const enabled=page.locator('[data-action="retry-resume-task"]');
         assert.equal(await enabled.count(),1);
         assert((await enabled.getAttribute('aria-label')).includes('orca_cli_missing'));
         assert((await page.locator('.resume-inline-list').innerText()).includes('消息正在排队'));
@@ -111,7 +111,7 @@ fs.mkdirSync(output, {recursive:true});
       await check(name('child-cannot-inherit-manual-retry'),async()=>{
         await page.evaluate(async()=>{
           const call=NXDemo.call,details=await call('get_resume_details');
-          details[0].items[0].state='failed';details[0].items[0].reason='desktop_bridge_unavailable';
+          details[0].items[0].state='failed';details[0].items[0].note='等待桌面连接恢复';
           NXDemo.call=(method,...args)=>method==='get_resume_details'?structuredClone(details):call(method,...args);
           await NXPreview.refresh();
         });
@@ -121,7 +121,7 @@ fs.mkdirSync(output, {recursive:true});
       await check(name('newly-skipped-child-has-specific-reason'),async()=>{
         await page.evaluate(async()=>{
           const call=NXDemo.call,details=await call('get_resume_details');
-          details[0].items[0].state='skipped';details[0].items[0].reason='subagent_task';
+          details[0].items[0].state='skipped';details[0].items[0].note='后台子任务，不单独接续';
           NXDemo.call=(method,...args)=>method==='get_resume_details'?structuredClone(details):call(method,...args);
           await NXPreview.refresh();
         });
@@ -129,15 +129,15 @@ fs.mkdirSync(output, {recursive:true});
         assert.equal(await page.locator('.is-subagent [data-action="retry-resume-task"]').count(),0);
       });
       await load('resume-bridge-unavailable',appearance);
-      await check(name('ordinary-task-retains-manual-retry'),async()=>{
-        assert.equal(await page.locator('[data-action="retry-resume-task"]').count(),1);
+      await check(name('unavailable-bridge-has-no-retry'),async()=>{
+        assert.equal(await page.locator('[data-action="retry-resume-task"]').count(),0);
         assert.equal(await page.locator('.resume-subagent-note').count(),0);
       });
       await check(name('waiting-reason-visible-without-opening-tooltip'),async()=>{
         await page.evaluate(async()=>{
           const call=NXDemo.call,details=await call('get_resume_details');
           details[0].items[0].state='waiting';
-          details[0].items[0].reason='desktop_bridge_unavailable';
+          details[0].items[0].note='等待桌面连接恢复';
           NXDemo.call=(method,...args)=>method==='get_resume_details'?structuredClone(details):call(method,...args);
           await NXPreview.refresh();
         });

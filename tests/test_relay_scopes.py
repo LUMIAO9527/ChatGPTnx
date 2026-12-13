@@ -74,7 +74,7 @@ class RelayScopeTests(test_core.Fixture):
         self.assertEqual(terminal.read().current.selector, 'second')
         self.assertEqual(original_profile.read_bytes(), before)
         self.assertEqual(self.paths.auth.read_bytes(), before)
-        self.assertEqual(self.service.resumer.sessions, [])
+        self.assertEqual(self.service.resumer.rows(), [])
 
     def test_orca_selects_once_and_verifies_the_active_host_account(self):
         connector, selected, calls = self.orca_fixture()
@@ -253,13 +253,8 @@ class RelayScopeTests(test_core.Fixture):
         db.close()
         with patch('nx.core.native_continuation', return_value=False):
             self.service._record_usage_limit_events(events)
-        queued = self.service.resumer.limit_groups()['a@example.com']['events']
-        # One queue for desktop, Orca and any other top-level Codex client.
-        self.assertEqual([event['turn_id'] for event in queued],
-                         [event['turn_id'] for event in events[:-2]])
-        # A guardian review and a row without an owner never become work here.
-        self.assertEqual(len(queued), 14)
-        self.assertEqual(self.service.resumer.sessions, [])
+        self.assertFalse(self.service.resumer.has_limit_origin('a@example.com'))
+        self.assertTrue(all(row['state']=='blocked' for row in self.service.resumer.rows()))
 
     def test_late_desktop_error_cannot_join_new_account_queue(self):
         self.service.set_preferences({'auto_relay': True})
@@ -272,7 +267,7 @@ class RelayScopeTests(test_core.Fixture):
         db.close()
         atomic_bytes(self.paths.auth, test_core.auth('b@example.com'))
         self.service._record_usage_limit_events([event])
-        self.assertEqual(self.service.resumer.limit_groups(), {})
+        self.assertFalse(self.service.resumer.has_limit_origin('b@example.com'))
 
 
 if __name__ == '__main__':

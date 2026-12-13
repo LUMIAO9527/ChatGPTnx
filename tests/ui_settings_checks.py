@@ -38,7 +38,7 @@ CASES = [
       await new Promise(r=>setTimeout(r,60));
       const body=document.querySelector(section),text=document.querySelector('.settings-body').textContent;
       const field=body.querySelector('#terminal-profiles');
-      return !document.querySelector('[data-disclosure="terminal-relay"]')&&!text.includes('终端接力')&&!text.includes('Orca')
+      return !document.querySelector('[data-disclosure="terminal-relay"]')&&!text.includes('终端接力')&&!body.textContent.includes('Orca')
         &&!!field&&field.value===''&&field.placeholder==='留空使用默认目录'
         &&body.querySelector('.relay-terminal-head span').textContent==='自定义 Codex 配置目录'
         &&body.querySelector('.toggle-line > span').textContent.includes('桌面与终端')
@@ -125,8 +125,7 @@ CASES = [
       return NXPreview.info().page==='settings'&&history.open
         &&reason.textContent.includes('存在多个桌面桥接')
         &&row.querySelector('.resume-inline-dot').classList.contains('state-failed')
-        &&retry.getAttribute('aria-label').includes('继续处理项目中的任务')
-        &&retry.disabled===!window.NX_RESUME_POLICY.retryable.includes('desktop_bridge_ambiguous');
+        &&!retry;
     }'''),
 ('resume/bridge-ambiguity-home-error', 'scenario=resume-bridge-ambiguous', r'''()=>document.querySelector('.resume-notice').textContent.includes('失败')&&document.querySelector('.resume-notice').classList.contains('error')'''),
 ]

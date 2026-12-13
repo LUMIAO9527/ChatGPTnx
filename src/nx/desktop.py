@@ -368,10 +368,10 @@ class Bridge:
     def get_resume_details(self): return self._service.get_resume_details()
     def clear_resume_history(self): return self._service.clear_resume_history()
     def mark_resume_seen(self, session_id): return self._service.mark_resume_seen(session_id)
-    def retry_resume_task(self, session_id, thread_id):
-        return self._service.retry_resume_task(session_id, thread_id)
+    def retry_resume_task(self, revision, thread_id, confirm=False):
+        return self._service.retry_resume_task(revision, thread_id, confirm)
     def open_resume_task(self, thread_id):
-        from .desktop_resume import THREAD_ID, navigate_existing_task
+        from .adapters.desktop import THREAD_ID, navigate_existing_task
         if not THREAD_ID.fullmatch(str(thread_id)):
             return {'ok': False, 'error': '任务编号不合法'}
         items = [item for session in self._service.get_resume_details() for item in session['items']]
@@ -746,10 +746,9 @@ class Desktop:
             if not session_id:
                 self.hide(reason='complete')
                 return
-            with self.service.resumer.lock:
-                session = next((item for item in self.service.resumer.sessions
-                                if item['id'] == session_id), None)
-                phase = session.get('phase') if session else None
+            session = next((item for item in self.service.resumer.groups()
+                            if item['id'] == session_id), None)
+            phase = session.get('phase') if session else None
             if phase == 'done' or session is None:
                 self.hide(reason='complete')
                 return

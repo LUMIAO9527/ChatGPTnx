@@ -2,7 +2,7 @@
    Uses synthetic data only and keeps profiles/reports under the supplied _wip. */
 'use strict';
 const fs=require('node:fs'),path=require('node:path'),{pathToFileURL}=require('node:url');
-const {chromium}=require('playwright');
+const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
 const [html,output,kind='motion']=process.argv.slice(2);
 if(!html||!output||!['motion','layout'].includes(kind))throw new Error('HTML, _wip output directory and motion/layout are required');
 (async()=>{

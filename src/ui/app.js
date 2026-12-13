@@ -195,8 +195,8 @@
   function resumeNotice() {
     const r=data.resume;if(!r)return '';
     const active=['switching','resuming'].includes(r.phase),waiting=r.phase==='waiting_account';
-    const text=waiting?`等待可用接力账号 ${r.done}/${r.total}`:active?`任务接续中 ${r.done}/${r.total}`:r.failed?`任务接续失败 ${r.failed}/${r.total}`:`任务接续完成 ${r.done}/${r.total}`;
-    return statusBar({text,tone:waiting?'neutral':active?'progress':r.failed?'error':'success',symbol:waiting?'clock':'',action:'resume-details',className:'resume-notice'});
+    const text=waiting?`等待可用接力账号 ${r.done}/${r.total}`:active?`任务接续中 ${r.done}/${r.total}`:r.blocked?`未发送 ${r.blocked}/${r.total}`:r.failed?`任务接续失败 ${r.failed}/${r.total}`:`任务接续完成 ${r.done}/${r.total}`;
+    return statusBar({text,tone:waiting?'neutral':active?'progress':r.failed||r.blocked?'error':'success',symbol:waiting?'clock':'',action:'resume-details',className:'resume-notice'});
   }
   function notice() {
     if(bridgeError)return statusBar({text:'本地连接中断 · 点击重新连接',tone:'warning',action:'refresh-state'});
@@ -1043,7 +1043,11 @@
         if(!session)break;
         disclose(()=>{const set=ui.resumeExpanded;if(set.has(val))set.clear();else {set.clear();set.add(val);}renderSheet();});break;}
       case 'open-resume-task':await run('open_resume_task',val);break;
-      case 'retry-resume-task':await run('retry_resume_task',b.dataset.session,val);break;
+      case 'ack-resume-task':
+        if(window.confirm('请先核对原任务和排队消息。确认这条接续从未发送？确认将记入日志，之后仍需手动重试。'))
+          await run('retry_resume_task',b.dataset.revision,val,true);
+        break;
+      case 'retry-resume-task':await run('retry_resume_task',b.dataset.revision,val);break;
       case 'home':closeSheet();break;
       case 'detail':show('detail',target);break;
       case 'toggle-reset-credits':disclose(()=>{resetConfirmation=null;if(ui.resetExpanded.has(target))ui.resetExpanded.delete(target);else {ui.resetExpanded.add(target);ui.vaultExpanded.delete(target);clearCredentialForms();ui.disclosures.delete('meta:'+target);}renderSheet();});break;

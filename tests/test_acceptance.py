@@ -19,7 +19,7 @@ class AcceptanceTests(unittest.TestCase):
         self.service=Mock()
         self.service.state.get.return_value={'task_continuation':True}
         self.service.get_data.return_value={'relay_email':'synthetic-target'}
-        self.service.resumer.sessions=[]
+        self.service.resumer.details.return_value=[]
 
     def tearDown(self):
         self.temp.cleanup()

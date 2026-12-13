@@ -214,7 +214,7 @@ def balance_target(origin, target, now, model_relay=None):
 
 
 class ModelRelay:
-    """Persistent wall-clock refusals and process-local switch caps."""
+    """Persistent wall-clock refusals and wall-clock switch caps restored from committed operations."""
 
     def __init__(self, state=None):
         self.state = state
@@ -223,6 +223,7 @@ class ModelRelay:
         self.identities = {}
         self.switches = {}
         self.global_switches = []
+        self.rejections = set()
         rows = state.get('model_refusals', []) if state else []
         for row in rows if isinstance(rows, list) else ():
             if (isinstance(row, list) and len(row) == 5 and number(row[4])
@@ -254,11 +255,16 @@ class ModelRelay:
             self._save()
         return email
 
-    def reject(self, account, model):
+    def reject(self, account, model, turn=None):
         with self.lock:
             if isinstance(account, str):
                 account = {'email': account}
             email = self._sync(account)
+            if turn:
+                key = (email, self.identities[email], model, turn)
+                if key in self.rejections:
+                    return
+                self.rejections.add(key)
             self.refused_until[email, model] = time.time() + 86400
             self._save()
 
@@ -270,15 +276,15 @@ class ModelRelay:
                                 for key, model in self.refused_until))
 
     def global_capped(self):
-        now = time.monotonic()
+        now = time.time()
         return (sum(t > now - 600 for t in self.global_switches) >= 3
                 or sum(t > now - 3600 for t in self.global_switches) >= 6)
 
     def capped(self, thread):
-        return sum(t > time.monotonic() - 600 for t in self.switches.get(thread, ())) >= 2
+        return sum(t > time.time() - 600 for t in self.switches.get(thread, ())) >= 2
 
-    def switched(self, events):
-        now = time.monotonic()
+    def switched(self, events, at=None):
+        now = time.time() if at is None else at
         if any(e.get('failure_kind') == 'model_not_supported' for e in events):
             self.global_switches = (self.global_switches + [now])[-6:]
         self.switches = {k: ts for k, ts in self.switches.items() if ts[-1] > now - 600}

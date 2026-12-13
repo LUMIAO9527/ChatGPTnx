@@ -97,11 +97,14 @@ class SelectionTests(unittest.TestCase):
         self.service.set_relay_pick('b@example.com')
         entered, release = threading.Event(), threading.Event()
 
+        preflight = self.service._preflight_target
         def prepare(*args, **kwargs):
+            result = preflight(*args, **kwargs)
             entered.set()
             release.wait(3)
+            return result
 
-        with patch.object(self.service.resumer, 'prepare', side_effect=prepare), \
+        with patch.object(self.service, '_preflight_target', side_effect=prepare), \
                 patch.object(self.service, 'runner', wraps=self.runner) as runner:
             self.assertTrue(start()['accepted'])
             try:

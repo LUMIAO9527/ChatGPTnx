@@ -9,8 +9,8 @@ from uuid import uuid4
 
 import test_core
 from test_limit_watch import database
-from nx import orca_resume as orca
-from nx.limit_watch import UsageLimitWatcher
+from nx.adapters import orca
+from nx.turns import UsageLimitWatcher
 from nx.quota_policy import ModelRelay
 from nx.relay_scope import OrcaProfiles, ScopeUnavailable
 
@@ -22,6 +22,19 @@ ERROR = {'codexErrorInfo': 'modelNotFound', 'message': f"The '{MODEL}' model is 
 def event():
     return dict(thread_id=str(uuid4()), turn_id=str(uuid4()), failure_kind='model_not_supported',
                 rejected_model=MODEL, completed_at=int(time.time()))
+
+
+
+def register(svc, e, *, originator='codex_cli_rs'):
+    with closing(sqlite3.connect(svc.paths.home/'state_5.sqlite')) as db, db:
+        db.execute('CREATE TABLE threads (id,source,originator,archived)')
+        db.execute("INSERT INTO threads VALUES (?, 'cli', ?,0)",(e['thread_id'], originator))
+    with database(svc.paths.home/'thread_history_1.sqlite') as db:
+        error = ERROR if e['failure_kind']=='model_not_supported' else dict(codexErrorInfo='usageLimitExceeded')
+        db.execute("INSERT INTO thread_turns VALUES (?,?,1,'failed',?,?,?)",
+                   (e['thread_id'],e['turn_id'],json.dumps(error),time.time()-5,e['completed_at']))
+    svc.resumer.note_limit_events([e],A,True)
+    return svc.resumer.rows()[0]
 
 
 class ModelTests(test_core.Fixture):
@@ -70,13 +83,12 @@ class ModelTests(test_core.Fixture):
     def test_switch_and_enqueue_despite_remaining_quota(self):
         self.refresh()
         self.service.set_preferences(dict(auto_relay=True, task_continuation=True))
-        e = event()
+        e = register(self.service,event())
         self.assertTrue(self.service.auto_relay_on_usage_limit(A, [e])['accepted'])
         self.wait()
         self.assertEqual(self.accounts.current(), B)
-        session = self.service.resumer.sessions[-1]
-        self.assertEqual(session['items'][0]['turn_id'], e['turn_id'])
-        self.assertEqual(session['phase'], 'resuming')
+        self.assertEqual(self.service.resumer.rows()[0]['target'], B)
+        self.assertEqual(self.service.resumer.summary()['phase'], 'resuming')
         self.assertFalse(self.service.model_relay.available(dict(email=A, plan='plus'), [MODEL]))
 
     def test_rank_exclude_stop_and_retire(self):
@@ -102,7 +114,7 @@ class ModelTests(test_core.Fixture):
             e = event()
             self.service.resumer.note_limit_events([e], A, True)
             self.assertEqual(relay(A, [e])['reason'], 'model_no_candidate')
-            self.assertFalse(self.service.resumer.pending)
+            self.assertFalse(self.service.resumer.has_limit_origin(A))
             self.assertEqual(switch.call_count, 2)
 
 
@@ -149,14 +161,16 @@ class ChatTests(test_core.Fixture):
                 CREATE TABLE bot_conversation_acts_for(session_id);
                 CREATE TABLE dispatch_contexts(assignee_orca_session_id, creator_orca_session_id, status, completed_at, dispatched_at);
             """)
+            db.execute("SELECT 1")
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.execute("INSERT INTO journal_items VALUES (?, 'ep','user1',1,'user',0)", (self.sid,))
         self.save_lease()
         self.client.run.side_effect = self.command
         self.stop = Mock()
         self.stop.is_set.return_value = False
         self.stop.wait.return_value = True
         for p in (patch.object(orca, 'OrcaProfiles', return_value=self.client),
-                  patch.object(orca, 'continuation_guard', return_value=('digest', '')),
-                  patch.object(orca, 'fingerprint', return_value='digest'),
+                  patch.object(orca.subprocess, 'run', return_value=Mock(stdout=b'1.4.308')),
                   patch.object(orca, 'latest_turn', side_effect=lambda h, t, u=None:
                       self.after if u else dict(turn_id=self.item['turn_id'], status='failed', error=self.error))):
             p.start()
@@ -189,30 +203,22 @@ class ChatTests(test_core.Fixture):
                        (self.sid, self.lease['runtimeFence'], self.item['thread_id'], self.turn))
         return self.receipt
 
-    def resume(self):
-        return orca.resume_chat(self.home, self.item, '继续工作', self.stop)
 
-    def test_coordinator_claim_and_late_refusal(self):
-        svc = self.service
-        svc.set_preferences(dict(task_continuation=True, resume_message='继续工作'))
-        flow = svc.resumer
-        with closing(sqlite3.connect(self.home / 'state_5.sqlite')) as db, db:
-            db.execute('CREATE TABLE threads (id, source, originator, archived)')
-            db.execute("INSERT INTO threads VALUES (?, 'vscode', 'orca_desktop', 0)",
-                       (self.item['thread_id'],))
-        session = flow.prepare(B, A, 'auto-limit', [], [self.item])
-        flow.switched(session)
-        key, item = flow._ready()
-        self.assertIn(flow._claim_key(item), json.loads(flow.path.read_bytes())['claims'])
-        with patch('nx.resume_flow.attempt_terminal_continuation') as cli:
-            state, reason = flow._continue(item)
-            cli.assert_not_called()
-        self.assertEqual((state, reason), ('done', 'orca_chat_resumed'))
-        flow._persist_outcome(key, item, state, reason)
-        self.after.update(status='failed', error=ERROR)
-        with patch('nx.resume_flow.latest_turn', return_value=self.after):
-            self.assertIsNone(flow._ready())
-        self.assertEqual(flow.sessions[-1]['items'][0]['reason'], 'model_not_supported')
+    def resume(self):
+        try:
+            action = orca.inspect(self.home, self.item, evict=getattr(self,'evict',False)
+                                  and self.error.get('codexErrorInfo')=='usageLimitExceeded')
+        except Exception as exc:
+            return 'skipped', orca._reason(exc, orca.log)
+        try:
+            receipt = orca.send_once(*action, '继续工作')
+            outcome = orca.observe(self.home, self.item, receipt)
+            if outcome:
+                state,note,self.item['observed_turn_id'] = outcome
+                return state, 'orca_chat_resumed' if state=='done' else note
+        except (orca.Excluded,ScopeUnavailable,subprocess.TimeoutExpired):
+            pass
+        return orca.UNKNOWN
 
     def test_exact_turn_and_single_send(self):
         self.assertEqual(self.resume(), ('done', 'orca_chat_resumed'))
@@ -231,14 +237,8 @@ class ChatTests(test_core.Fixture):
         self.error = {'codexErrorInfo': 'usageLimitExceeded'}
         self.owner['processStartTimeMs'] = 1
         self.save_lease()
-        with closing(sqlite3.connect(self.domain)) as db, db:
-            db.execute("INSERT INTO journal_items VALUES (?, 'ep', 'user1', 1, 'user', 0)", (self.sid,))
-        self.service.set_preferences(dict(task_continuation=True))
-        flow = self.service.resumer
+        self.evict = source == 'auto-limit'
         self.item.update(failure_kind='usage_limit')
-        session = flow.prepare(B, A, source, [], [self.item])
-        flow.switched(session)
-        self.key, self.item = flow._ready()
 
     def sends(self):
         return sum(c.args[1] == 'send' for c in self.client.run.call_args_list)
@@ -263,7 +263,8 @@ class ChatTests(test_core.Fixture):
 
     def test_old_owner_rejects_model_guard_and_changed_failure(self):
         self.old_limit()
-        self.assertEqual(orca.model_refusal_guard(self.home, self.item), orca.STALE[1])
+        with self.assertRaises(orca.Excluded):
+            orca.inspect(self.home, self.item, source=True)
         self.error = ERROR
         self.assertEqual(self.resume(), orca.STALE)
         self.item['failure_kind'] = 'model_not_supported'
@@ -289,7 +290,7 @@ class ChatTests(test_core.Fixture):
                 with db:
                     db.execute("DELETE FROM journal_items WHERE ordinal=2")
                     db.execute("INSERT INTO journal_items VALUES (?, 'ep', 'other', 2, ?, ?)", (self.sid, role, live))
-                self.assertEqual(self.resume(), orca.STALE)
+                self.assertEqual(self.resume()[1], "orca_not_idle")
         self.assertEqual(self.sends(), 0)
 
     def test_limit_unchanged_generation_is_terminal_even_with_new_timestamp(self):
@@ -302,10 +303,6 @@ class ChatTests(test_core.Fixture):
         self.client.run.side_effect = same_generation
         result = self.resume()
         self.assertEqual(result, orca.UNKNOWN)
-        flow = self.service.resumer
-        flow._persist_outcome(self.key, self.item, *result)
-        self.assertIsNone(flow._ready())
-        self.assertFalse(flow.retry_task(self.key, self.item['thread_id'])['ok'])
         self.assertEqual(self.sends(), 1)
 
     def test_limit_new_generation_still_requires_fresh_start(self):
@@ -357,7 +354,8 @@ class ChatTests(test_core.Fixture):
     def test_old_process_not_charged_or_sent(self):
         self.owner['processStartTimeMs'] = 1
         self.save_lease()
-        self.assertEqual(orca.model_refusal_guard(self.home, self.item), orca.STALE[1])
+        with self.assertRaises(orca.Excluded):
+            orca.inspect(self.home, self.item, source=True)
         self.assertEqual(self.resume(), orca.STALE)
         self.lease.update(claimStatus='released', ownerProcess=None, runtimeFence=3,
                           deathEvidence=dict(kind='exit-observed', ownerFence=2))
@@ -377,20 +375,6 @@ class ChatTests(test_core.Fixture):
             return result
         self.client.run.side_effect = race
         self.assertEqual(self.resume(), orca.UNKNOWN)
-
-    def test_stale_event_is_not_assigned_to_current_account(self):
-        self.owner['processStartTimeMs'] = 1
-        self.save_lease()
-        self.service.set_preferences(dict(auto_relay=True))
-        with closing(sqlite3.connect(self.home / 'state_5.sqlite')) as db, db:
-            db.execute('CREATE TABLE threads (id, source, originator, archived)')
-            db.execute("INSERT INTO threads VALUES (?, 'vscode', 'orca_desktop', 0)",
-                       (self.item['thread_id'],))
-        with patch('nx.core.native_continuation', return_value=False):
-            self.service._record_usage_limit_events([self.item])
-        self.assertFalse(self.service.model_relay.refused_until)
-        self.assertFalse(self.service.resumer.pending)
-        self.assertEqual(self.service.resumer.sessions[-1]['items'][0]['reason'], orca.STALE[1])
 
     def test_wrong_receipt(self):
         self.receipt['receipt']['orcaSessionId'] = 'other'
@@ -448,6 +432,9 @@ class ChatTests(test_core.Fixture):
                 db.execute("INSERT INTO runs VALUES(?,datetime('now','-2 days'))", (self.sid,))
                 db.execute("ALTER TABLE runs ADD COLUMN status")
                 db.execute("INSERT INTO runs VALUES(?,datetime('now'),'failed')", (self.sid,))
+            self.assertEqual(self.resume(), orca.SKIP)
+            with db:
+                db.execute("DELETE FROM dispatch_contexts")
             self.assertEqual(self.resume()[0], 'done')
 
     def test_optional_launch_and_multiple_ordinals(self):
@@ -456,31 +443,7 @@ class ChatTests(test_core.Fixture):
             db.execute("INSERT INTO journal_submission_attempts SELECT session_id,epoch,1,codex_thread_id,"
                        "codex_turn_id,current,dispatch_state,0,message_id,item_id FROM journal_submission_attempts")
         batch = {}
-        for _ in range(2):
-            self.assertIsNone(orca.model_refusal_guard(self.home, self.item, batch))
-        self.assertEqual(self.client.run.call_count, 1)
         self.assertEqual(self.resume()[0], 'done')
-
-    def test_missing_launch_and_death_can_retry_after_reconciliation(self):
-        self.lease.update(claimStatus='released', runtimeFence=3, ownerProcess=None, deathEvidence=None)
-        self.save_lease()
-        with closing(sqlite3.connect(self.domain)) as db, db:
-            db.execute("UPDATE agent_session_records SET record_json=json_remove(record_json,'$.launchedAccount')")
-        self.assertEqual(self.resume(), ('skipped', 'orca_no_death_evidence'))
-        self.client.run.assert_not_called()
-        self.service.set_preferences(dict(task_continuation=True))
-        flow = self.service.resumer
-        flow.retire_events([self.item], A, orca.model_refusal_guard(self.home, self.item))
-        self.lease.update(deathEvidence=dict(kind='pid-absent', ownerFence=2))
-        self.save_lease()
-        with patch('nx.resume_flow.latest_turn', return_value=dict(
-                turn_id=self.item['turn_id'], status='failed', error=ERROR)):
-            self.assertTrue(flow.retry_task(flow.sessions[-1]['id'], self.item['thread_id'])['ok'])
-            key, item = flow._ready()
-            outcome = orca.resume_chat(self.home, item, '继续工作', self.stop)
-            flow._persist_outcome(key, item, *outcome)
-            self.assertEqual(outcome, ('done', 'orca_chat_resumed'))
-            self.assertFalse(flow.retry_task(key, self.item['thread_id'])['ok'])
 
     def test_release_evidence(self):
         self.lease.update(claimStatus='released', runtimeFence=5, ownerProcess=None, deathEvidence=None)
@@ -509,28 +472,17 @@ class ChatTests(test_core.Fixture):
             with self.assertRaises(ScopeUnavailable) as timeout:
                 profile.run('agent', 'send', 'fixture', 'fixture')
             self.assertFalse(hasattr(timeout.exception, 'request_id'))
+            run.side_effect = subprocess.TimeoutExpired('fixture', 8, output=json.dumps(
+                {'ok': False, 'error': {'data': {'orchestrationRequestId': 'id-from-timeout'}}}).encode())
+            with self.assertRaises(ScopeUnavailable) as recovered:
+                profile.run('agent', 'send', 'fixture', 'fixture')
+            self.assertEqual(recovered.exception.request_id, 'id-from-timeout')
             run.side_effect = None
             run.return_value = Mock(returncode=1, stdout=json.dumps(
                 {'ok': False, 'error': {'data': {'orchestrationRequestId': 'req'}}}))
             with self.assertRaises(ScopeUnavailable) as unknown:
                 profile.run('agent', 'send', 'fixture', 'fixture')
             self.assertEqual(unknown.exception.request_id, 'req')
-
-    def test_queue_and_replay(self):
-        self.receipt['receipt']['delivery'] = 'admitted_queued'
-        sends = []
-        def run(*args):
-            if args[1] != 'send':
-                return self.command(*args)
-            sends.append(args)
-            if len(sends) == 1:
-                failure = ScopeUnavailable()
-                failure.request_id = 'req'
-                raise failure
-            return self.receipt
-        self.client.run.side_effect = run
-        self.assertEqual(self.resume(), ('done', 'orca_chat_queued'))
-        self.assertEqual(sends, [sends[0], (*sends[0], '--retry-request', 'req')])
 
     def test_timeout_no_request_and_schema(self):
         def run(*args):
@@ -544,13 +496,161 @@ class ChatTests(test_core.Fixture):
         with self.assertLogs(orca.log, 'WARNING'):
             self.assertEqual(self.resume()[1], 'orca_schema_drift')
 
-    def test_retry_skipped_only_when_latest(self):
-        self.service.set_preferences(dict(task_continuation=True))
-        flow = self.service.resumer
-        flow.retire_events([self.item], A, 'orca_cli_missing')
-        session = flow.sessions[-1]
-        with patch('nx.resume_flow.latest_turn', return_value=self.after) as latest:
-            self.assertFalse(flow.retry_task(session['id'], self.item['thread_id'])['ok'])
-            latest.return_value = dict(turn_id=self.item['turn_id'], status='failed', error=ERROR)
-            self.assertTrue(flow.retry_task(session['id'], self.item['thread_id'])['ok'])
-            self.assertEqual(flow._ready()[1]['turn_id'], self.item['turn_id'])
+
+    def test_stops_closed_and_unknown_status(self):
+        with closing(sqlite3.connect(self.domain)) as db:
+            with db:
+                db.execute('ALTER TABLE journal_chat_state ADD COLUMN queue_manual_stop_json')
+                db.execute('ALTER TABLE journal_chat_state ADD COLUMN queue_latest_stop_json')
+                db.execute('ALTER TABLE journal_submission_attempts ADD COLUMN accepted_sequence')
+                db.execute('UPDATE journal_submission_attempts SET accepted_sequence=7')
+                db.execute('DELETE FROM agent_session_tabs')
+            self.assertEqual(self.resume()[1], 'orca_closed')
+            with db:
+                db.execute('INSERT INTO agent_session_tabs VALUES (?)', (self.sid,))
+                db.execute('UPDATE journal_chat_state SET queue_manual_stop_json=?',
+                           (json.dumps(dict(sequence=6,event=dict(turnId=self.item['turn_id']))),))
+            self.assertEqual(self.resume()[1], 'user_stop')
+            with db:
+                db.execute('UPDATE journal_chat_state SET queue_manual_stop_json=NULL,queue_latest_stop_json=?',
+                           (json.dumps(dict(sequence=8,event=dict(reason='user-stop'))),))
+            self.assertEqual(self.resume()[1], 'user_stop')
+            with db:
+                db.execute('UPDATE journal_chat_state SET queue_latest_stop_json=NULL')
+        with closing(sqlite3.connect(self.orch)) as db:
+            for status in ('pending','dispatched','circuit_broken','unexpected'):
+                with db:
+                    db.execute('DELETE FROM dispatch_contexts')
+                    db.execute("INSERT INTO dispatch_contexts VALUES(?,NULL,?,NULL,datetime('now','-3 days'))",
+                               (self.sid,status))
+                self.assertEqual(self.resume(),orca.SKIP)
+        self.assertEqual(self.sends(),0)
+
+    def test_generations_paths_and_attempts(self):
+        with closing(sqlite3.connect(self.domain)) as db,db:
+            db.execute("UPDATE agent_session_records SET record_json=json_set(record_json,"
+                       "'$.accountHome.path',?,'$.launchedAccount',NULL)",(str(self.home).swapcase().replace(chr(92),'/'),))
+            db.execute("ALTER TABLE journal_submission_attempts ADD COLUMN attempt_sequence DEFAULT 5")
+            db.execute("INSERT INTO journal_submission_attempts SELECT session_id,epoch,1,codex_thread_id,"
+                       "codex_turn_id,current,dispatch_state,ordinal,message_id,item_id,4 FROM journal_submission_attempts")
+        with closing(sqlite3.connect(self.orch)) as db:
+            with db:
+                db.execute('ALTER TABLE runs ADD COLUMN coordinator_orca_session_id_generation')
+                db.execute('ALTER TABLE runs ADD COLUMN consumer_generation')
+                db.execute("INSERT INTO runs VALUES (?,datetime('now'),2,2)",(self.sid,))
+            self.assertEqual(self.resume(),orca.SKIP)
+            with db:
+                db.execute('UPDATE runs SET consumer_generation=3')
+            self.assertEqual(orca.inspect(self.home,self.item)[1].runtime,2)
+            with db:
+                db.execute("UPDATE runs SET consumer_generation=2,updated_at=datetime('now','-2 days')")
+            self.assertTrue(orca.inspect(self.home,self.item)[1].current_account_turn)
+
+    def prepare_flow(self, crossed=False):
+        from nx.storage import fingerprint
+        self.service.set_preferences(dict(task_continuation=True,resume_message='继续工作'))
+        self.flow = self.service.resumer
+        self.home = self.paths.home
+        self.native = patch('nx.core.native_continuation', return_value=False)
+        self.native.start()
+        self.addCleanup(self.native.stop)
+        with closing(sqlite3.connect(self.home/'state_5.sqlite')) as db,db:
+            db.execute('CREATE TABLE threads (id,source,originator,archived)')
+            db.execute("INSERT INTO threads VALUES (?,'vscode','orca_desktop',0)",(self.item['thread_id'],))
+        self.hist = self.home/'thread_history_1.sqlite'
+        self.item.update(failure_kind='usage_limit',started_at=time.time()-10,completed_at=time.time())
+        self.error = dict(codexErrorInfo='usageLimitExceeded')
+        with database(self.hist) as db:
+            db.execute("INSERT INTO thread_turns VALUES (?,?,1,?,?,?,?)",
+                       (self.item['thread_id'],self.item['turn_id'],'inProgress' if crossed else 'failed',
+                        json.dumps(self.error),self.item['started_at'],None if crossed else self.item['completed_at']))
+        self.watch = UsageLimitWatcher(self.home,self.flow.store)
+        self.assertTrue(self.watch.prime())
+        if not crossed:
+            self.flow.note_limit_events([self.item],A,True)
+            self.assertEqual(self.flow.rows()[0]['state'],'queued')
+        before = fingerprint(self.paths.auth)
+        self.runner('-To',B)
+        self.flow.committed(A,B,'auto-limit',before,fingerprint(self.paths.auth),[self.item],False)
+        if not crossed:
+            self.lease['runtimeFence']=3
+            self.owner['processStartTimeMs']=time.time()*1000+100
+            self.save_lease()
+
+    def test_withdrawn_after_idempotent_recovery(self):
+        from nx.continuation import Continuation
+        self.prepare_flow()
+        self.receipt['receipt']['delivery']='admitted_queued'
+        calls=[]
+        def lost(*args):
+            if args[1]!='send':
+                return self.command(*args)
+            calls.append(args)
+            if len(calls)==1:
+                self.assertTrue(self.service.desktop_gate.locked())
+                exc=ScopeUnavailable()
+                exc.request_id='req'
+                raise exc
+            self.assertFalse(self.service.desktop_gate.locked())
+            self.assertEqual(args,(*calls[0],'--retry-request','req'))
+            return self.receipt
+        self.client.run.side_effect=lost
+        self.flow.tick()
+        flow=Continuation(self.service)
+        flow.tick()
+        self.assertEqual(len(calls),2)
+        self.assertEqual(flow.rows()[0]['note'],'排队中')
+        self.assertEqual(flow.summary()['done'],0)
+        with closing(sqlite3.connect(self.domain)) as db,db:
+            db.execute('ALTER TABLE journal_queue_cards ADD COLUMN message_id')
+            db.execute("INSERT INTO journal_queue_cards VALUES (?,'ep','withdrawn','op')",(self.sid,))
+        flow.tick()
+        item=flow.details()[0]['items'][0]
+        self.assertEqual(item['note'],'已撤回')
+        self.assertTrue(item['can_ack'])
+        self.assertIsNone(item['retry_action'])
+        self.assertEqual(len(calls),2)
+
+    def test_no_request_timeout_releases_gate(self):
+        self.prepare_flow()
+        self.client.run.side_effect=lambda *args: (_ for _ in ()).throw(
+            subprocess.TimeoutExpired('fixture',8)) if args[1]=='send' else self.command(*args)
+        self.flow.tick()
+        self.assertFalse(self.service.desktop_gate.locked())
+        self.assertTrue(self.flow.rows()[0]['unresolved'])
+        self.flow.tick()
+        self.assertEqual(self.sends(),1)
+
+    def cross(self,delay):
+        from nx.continuation import Continuation
+        self.old_limit()
+        self.prepare_flow(True)
+        flow=self.service.resumer=Continuation(self.service)
+        watcher=UsageLimitWatcher(self.home,flow.store)
+        watcher.prime()
+        flow.tick()
+        self.assertEqual(self.sends(),0)
+        self.assertFalse(flow.rows())
+        switch=flow.store.data['switches'][-1]
+        with closing(sqlite3.connect(self.hist)) as db,db:
+            db.execute("UPDATE thread_turns SET status='failed', completed_at=?",(switch['switch_at']+delay,))
+        def evict(*args):
+            if args[1]=='send':
+                self.lease['runtimeFence']+=1
+                self.owner['processStartTimeMs']=time.time()*1000+100
+                self.save_lease()
+            return self.command(*args)
+        self.client.run.side_effect=evict
+        watcher.poll(self.service._record_usage_limit_events)
+        self.assertTrue(flow.rows()[0]['crossed'])
+        flow.tick()
+        self.assertEqual(flow.rows()[0]['state'],'sent',flow.rows()[0]['note'])
+        flow.tick()
+        watcher.poll(self.service._record_usage_limit_events)
+        flow.tick()
+        self.assertEqual(self.sends(),1)
+        self.assertEqual(flow.rows()[0]['state'],'done')
+
+
+for delay_ms in (0,1,64,65,66,1000,600000,1800000):
+    setattr(ChatTests, f'test_cross_switch_{delay_ms}ms', lambda self,ms=delay_ms:self.cross(ms/1000))

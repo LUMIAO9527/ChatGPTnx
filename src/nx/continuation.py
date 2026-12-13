@@ -1,0 +1,549 @@
+"""Reconcile one canonical task at a time against current turn and account evidence."""
+import copy
+import threading
+import time
+import uuid
+
+from .adapters import cli, desktop, orca
+from .continuation_store import LOCK, Store, stamp
+from .quota_policy import number
+from .storage import account_identity_key, fingerprint
+from .task_metadata import task_metadata
+from .turns import THREAD_ID, classify, continuation_guard, latest_turn, route
+
+NOTES = {
+    'orca_closed': '未在 Orca 中打开，请先打开该会话',
+    'orca_not_idle': 'Orca 会话有新输入或尚未空闲',
+    'orca_schema_drift': 'Orca 版本不兼容',
+    'orca_credentials_unconfirmed': '未确认 Orca 进程使用的账号',
+    'orca_cli_missing': '未找到 Orca CLI',
+    'user_stop': '用户已停止任务',
+    'model_unknown': '未确认被拒绝的模型',
+    'model_no_candidate': '暂无可用的模型接力账号',
+    'model_switch_limit': '任务已达模型接力次数上限',
+    'model_switch_limit_global': '已达模型接力次数上限',
+    'owned_by_orca_native': '由 Orca 管理',
+    'external_managed': '由外部工具管理',
+    'system_credential_shared': '系统凭据由其他工具管理',
+    'resumed_turn_limit': '接续后额度不足',
+    'model_not_supported': '接续后模型不可用',
+    'desktop_bridge_unavailable': '桌面连接不可用',
+}
+ACTIVE = ('sending', 'sent', 'queued')
+
+
+def explain(exc):
+    if isinstance(exc, orca.Excluded):
+        return NOTES.get(exc.args[0], '未确认 Orca 会话归属')
+    if isinstance(exc, orca.sqlite3.Error) and 'no such' in str(exc):
+        return NOTES['orca_schema_drift']
+    if isinstance(exc, Blocked):
+        return str(exc)
+    return NOTES.get(str(exc), '未确认接续条件')
+
+
+class Blocked(Exception):
+    pass
+
+
+class Continuation:
+    def __init__(self, service):
+        self.service = service
+        self.paths, self.stop, self.log = service.paths, service.stop, service.log
+        self.store = Store(self.paths.data)
+        self.recovery_path = self.store.recovery_path
+        self.wake = threading.Event()
+        self.worker = None
+        for fact in self.store.data['switches']:
+            service.model_relay.switched(fact['models'], fact['switch_at'])
+            if fact['balance'] or fact['models']:
+                remaining = fact['switch_at'] + 600 - time.time()
+                if remaining > 0:
+                    service._balance_after['desktop'] = time.monotonic() + remaining
+
+    def rows(self):
+        with LOCK:
+            return copy.deepcopy(list(self.store.data['work'].values()))
+
+    def settings(self):
+        return self.service.state.get('settings')
+
+    def committed(self, origin, target, source, before, expected, events, balance):
+        auth = fingerprint(self.paths.auth)
+        identity = account_identity_key(self.paths.auth, target)
+        if (not before or not auth or expected != auth or not identity or
+                not continuation_guard(self.paths.home, dict(expected_account_key=identity))[0]):
+            raise RuntimeError('切换后未确认目标凭据')
+        fence = self.paths.auth.stat().st_mtime_ns // 1000000
+        models = [dict(thread_id=e['thread_id'], failure_kind=e['failure_kind']) for e in events
+                  if e.get('failure_kind') == 'model_not_supported']
+        fact = dict(operation_id=uuid.uuid4().hex, origin=origin, target=target, source=source,
+                    origin_auth_sha=before, target_auth_sha=auth, switch_at=fence / 1000,
+                    commit_fence=fence, expected_account_key=identity, balance=balance, models=models,
+                    enabled=self.settings()['task_continuation'])
+        with self.store.transaction() as data:
+            data['switches'].append(fact)
+            for row in data['work'].values():
+                if (row['state'] == 'queued' and not row.get('target') and row['origin'] == origin
+                        and row['origin_auth_sha'] == before):
+                    self._ready_account(row, fact)
+        self.wake.set()
+        return fact['operation_id']
+
+    def _ready_account(self, row, fact):
+        if not fact['enabled'] or fact['balance']:
+            stamp(row, state='blocked', note='未启用本次接续')
+            return
+        row.update({k: v for k, v in fact.items() if k not in ('models','balance','enabled')})
+        stamp(row, state='queued', note='等待接续', wake_at=0)
+
+    def recover_current(self, origin):
+        with self.store.transaction() as data:
+            for row in data['work'].values():
+                if self.waiting(row, origin) and fingerprint(self.paths.auth) == row['origin_auth_sha']:
+                    stamp(row, target=origin, source='reset', target_auth_sha=row['origin_auth_sha'],
+                          expected_account_key=account_identity_key(self.paths.auth, origin),
+                          note='额度已恢复', wake_at=0)
+        self.wake.set()
+        return True
+
+    def _current(self, row):
+        home = self.paths.home
+        thread = row.get('history_id', row['thread_id'])
+        info = task_metadata(home, [thread])[thread]
+        channel = route(home, info)
+        if row.get('route') and row['route'] != channel:
+            raise Blocked('任务所属客户端已变化')
+        if not channel or info['canonical_id'] != row['thread_id']:
+            raise Blocked('未确认任务来源')
+        record = latest_turn(home, thread)
+        if thread != row['thread_id']:
+            canonical = latest_turn(home, row['thread_id'])
+            if canonical and canonical['turn_id'] != row['turn_id']:
+                raise Blocked('任务别名存在不同回合')
+        if not record or record['turn_id'] != row['turn_id']:
+            raise Blocked('未确认原回合仍为最新')
+        cause = classify(home, thread, record)
+        if not cause or any(row.get(k) != v for k, v in cause.items()):
+            raise Blocked('回合状态已变化')
+        return channel, info
+
+    def _source(self, row):
+        channel, _ = self._current(row)
+        if not row['origin_auth_sha'] or self.store.consumed(row) or row['origin_auth_sha'] != fingerprint(self.paths.auth):
+            raise Blocked('原凭据或发送权已变化')
+        if channel == 'orca':
+            item = dict(row, thread_id=row['history_id'])
+            if row['failure_kind'] == 'usage_limit' and self.service._client_owned_events([item])[0]:
+                raise Blocked('由 Orca 管理')
+            orca.inspect(self.paths.home, item, source=True)
+        return channel
+
+    def validate_sources(self, events):
+        for event in events:
+            if not event.get('revision'):
+                return False
+            with LOCK:
+                live = self.store.data['work'].get(event['thread_id'])
+                if not live or live['revision'] != event['revision'] or not self.waiting(live, event['origin']):
+                    return False
+            self._source(event)
+        return True
+
+    def note_limit_events(self, events, origin, auto_enabled, *, active_since=0, obstacle=None):
+        home = self.paths.home
+        metadata = task_metadata(home, [e['thread_id'] for e in events])
+        for event in events:
+            raw = event['thread_id']
+            info = metadata.get(raw, {})
+            thread = info.get('canonical_id') or raw
+            if not all(THREAD_ID.fullmatch(str(v)) for v in (thread, event['turn_id'])):
+                continue
+            with LOCK:
+                previous = self.store.data['work'].get(thread, {})
+                if previous.get('turn_id') == event['turn_id'] or self.store.consumed(dict(event,thread_id=thread)):
+                    continue
+                if previous.get('state') in ('sending','sent'):
+                    self.wake.set()
+                    continue
+                if previous.get('unresolved'):
+                    continue
+                switches = self.store.data['switches']
+                last = switches[-1] if switches else {}
+            chain = previous.get('chain', []) if previous.get('linked') == event['turn_id'] else []
+            now = time.time()
+            row = dict(event, thread_id=thread, history_id=raw, route=route(home, info), origin=origin,
+                       origin_auth_sha=fingerprint(self.paths.auth), chain=chain,
+                       created_at=event.get('completed_at') or now, wake_at=0)
+            stamp(row, state='queued', note='等待可用账号')
+            try:
+                if obstacle:
+                    raise Blocked(NOTES.get(obstacle, '由其他工具管理'))
+                if len(chain) >= 3 or len(chain) >= 2 and chain[-1] == chain[-2] == row['failure_kind']:
+                    raise Blocked('已达接力次数上限')
+                kind = row['failure_kind']
+                if kind == 'model_not_supported' and not row.get('rejected_model'):
+                    raise Blocked(NOTES['model_unknown'])
+                start = row.get('started_at') or 0
+                if last and start <= last['switch_at'] and row['origin_auth_sha'] == last['target_auth_sha']:
+                    if len(switches) > 1 and start <= switches[-2]['switch_at']:
+                        raise Blocked('跨多次切换，未确认原账号')
+                    if kind == 'interrupted' and row.get('operation') != last['operation_id']:
+                        raise Blocked('未确认中断原因')
+                    if kind != 'interrupted' and (route(home, info) != 'orca' or not start or
+                            row['created_at'] < int(last['switch_at'])):
+                        raise Blocked('未确认跨切换任务归属')
+                    self._ready_account(row, last)
+                    row['crossed'] = True
+                elif kind == 'interrupted' or not origin or start < int(active_since):
+                    raise Blocked('未确认原账号')
+                else:
+                    self._source(row)
+                    if kind == 'model_not_supported':
+                        account = next((a for a in self.service.state.get('cache')['accounts']
+                                        if a.get('email') == origin), origin)
+                        self.service.model_relay.reject(account, row['rejected_model'], row['turn_id'])
+                    if not auto_enabled:
+                        row['paused'] = True
+                        row['note'] = '自动接力未启用，等待切换账号'
+            except Exception as exc:
+                stamp(row, state='blocked', note=explain(exc))
+            with self.store.transaction() as data:
+                if data['work'].get(thread, {}) != previous:
+                    raise RuntimeError('stale revision')
+                if previous and not previous.get('hidden'):
+                    history = previous.copy()
+                    if history.get('linked') == event['turn_id']:
+                        history.update(state='failed', note='接续后再次失败')
+                    data['history'].append(history)
+                data['work'][thread] = row
+        self.wake.set()
+
+    def retire_events(self, events, origin, reason):
+        with self.store.transaction() as data:
+            for event in events:
+                row = data['work'].get(event['thread_id'])
+                if row and self.waiting(row, origin) and event.get('turn_id') == row['turn_id']:
+                    stamp(row, state='blocked', note=NOTES.get(reason, '未发送'))
+
+    def note_external_avoidance(self, events, origin, reason):
+        self.note_limit_events(events, origin, False, obstacle=reason)
+        self.retire_events(events, origin, reason)
+
+    @staticmethod
+    def waiting(row, origin):
+        return row['state'] == 'queued' and row['origin'] == origin and not row.get('target')
+
+    def has_limit_origin(self, origin):
+        return any(self.waiting(r, origin) for r in self.rows())
+
+    def has_model_failure(self, origin):
+        return any(self.waiting(r, origin) and r['failure_kind'] == 'model_not_supported' for r in self.rows())
+
+    def update_wait(self, origin, **changes):
+        with self.store.transaction() as data:
+            for row in data['work'].values():
+                if self.waiting(row, origin):
+                    stamp(row, **changes)
+
+    def set_limit_enabled(self, origin, enabled):
+        self.update_wait(origin, paused=not enabled, wake_at=0)
+
+    def set_auto_enabled(self, enabled, excluded=()):
+        for origin in {r['origin'] for r in self.rows()}:
+            self.set_limit_enabled(origin, enabled and origin not in excluded)
+
+    def discard_origin(self, origin):
+        self.update_wait(origin, state='blocked', note='原账号已变化')
+
+    def cancel_active(self):
+        with self.store.transaction() as data:
+            for row in data['work'].values():
+                if row['state'] == 'queued' and row.get('target'):
+                    stamp(row, state='blocked', note='已关闭接续')
+
+    def relay_due(self):
+        svc = self.service
+        origin = svc.accounts.current()
+        events = []
+        for row in self.rows():
+            if self.waiting(row, row['origin']) and origin != row['origin']:
+                self._change(row, state='blocked', note='原账号已变化')
+                continue
+            if not self.waiting(row, origin) or row.get('paused') or row['wake_at'] > time.time():
+                continue
+            try:
+                self._source(row)
+                events.append(row)
+            except Exception as error:
+                self.retire_events([row], origin, error.args[0] if isinstance(error, orca.Excluded) else '')
+        if not events:
+            return
+        result = svc.auto_relay_on_usage_limit(origin, events)
+        reason = result.get('reason')
+        changes = {}
+        delay = 5
+        if reason == 'confirm_quota':
+            delay = 15 if svc.refresh(origin, background=True).get('accepted') else 5
+        elif reason == 'no_candidate':
+            if not all(e.get('refreshed') for e in events):
+                changes['refreshed'] = bool(svc.refresh(background=True).get('accepted'))
+            else:
+                reset = svc._next_relay_reset_at(svc.get_data()['accounts'], self.settings()['auto_relay_excluded'])
+                changes.update(refreshed=not reset, scheduled_at=reset)
+                delay = max(2, reset-time.time()+2) if reset else self.settings()['poll_minutes']*60
+        elif reason in ('disabled', 'excluded'):
+            changes['paused'] = True
+        elif reason in ('quota_available', 'source_rejected'):
+            delay = 60
+        if not result.get('accepted'):
+            self.update_wait(origin, wake_at=time.time()+delay, **changes)
+
+    def inspect(self, row):
+        svc = self.service
+        home = self.paths.home
+        if (self.stop.is_set() or self.store.blocked or self.store.consumed(row)
+                or not row.get('target_auth_sha') or not row.get('target') or svc.accounts.current() != row['target']
+                or not self.settings()['task_continuation'] or svc.desktop_transitioning()):
+            raise Blocked('账号或接续设置已变化')
+        if svc.external_takeover():
+            raise Blocked('由外部工具管理')
+        channel, info = self._current(row)
+        message = self.settings()['resume_message']
+        if not cli.valid_message(message) or message.startswith(('-', '/')):
+            raise Blocked('请检查接续消息')
+        item = dict(row, thread_id=row['history_id'], settings_file=str(self.paths.data/'state.json'),
+                    context_excluded_threads=[r['thread_id'] for r in self.rows()])
+        if continuation_guard(home, item)[0] != row['target_auth_sha']:
+            raise Blocked('未确认目标身份')
+        if row['failure_kind'] == 'model_not_supported':
+            target = next((a for a in svc.state.get('cache')['accounts'] if a['email'] == row['target']), None)
+            if not target or not svc.model_relay.available(target, [row['rejected_model']]):
+                raise Blocked('当前账号不支持该模型')
+        if channel == 'orca':
+            limited = row['failure_kind'] == 'usage_limit'
+            if limited and svc._client_owned_events([item])[0]:
+                raise Blocked('由 Orca 管理')
+            action = orca.inspect(home, item, evict=limited and row['source'] in ('auto','auto-limit'))
+            if row.get('crossed') and not action[1].expect_evict:
+                raise Blocked('未确认旧进程归属')
+        elif channel == 'desktop':
+            action = desktop.inspect(self.paths, item, self.stop, self.log)
+        else:
+            action = cli.inspect(home, info, item['thread_id'], message)
+        if (self._current(row)[0] != channel or fingerprint(self.paths.auth) != row['target_auth_sha']
+                or self.stop.is_set() or self.settings()['resume_message'] != message
+                or not self.settings()['task_continuation']):
+            raise Blocked('发送条件已变化')
+        return channel, item, action, message
+
+    def _change(self, row, **changes):
+        with self.store.transaction() as data:
+            live = data['work'].get(row['thread_id'])
+            if live and live['revision'] == row['revision']:
+                stamp(live, **changes)
+                return True
+        return False
+
+    def retry_task(self, revision, thread, confirm=False):
+        with self.service.desktop_gate:
+            with LOCK:
+                row = self.store.data['work'].get(thread, {}).copy()
+            if row.get('revision') == revision and revision and not row.get('hidden'):
+                if confirm is True and row.get('unresolved'):
+                    with self.store.transaction() as data:
+                        live = data['work'][thread]
+                        if live['revision'] == revision and self.store.append(live, ack=True):
+                            stamp(live, state='blocked', note='已人工核对未发送', unresolved=False,
+                                  receipt=None, manual=True)
+                            self.log.info('continuation manual_ack claim=%s', live['claim'])
+                            return {'ok': True}
+                if row['state'] == 'blocked' and row.get('target') and not confirm:
+                    try:
+                        self.inspect(row)
+                    except Exception:
+                        pass
+                    else:
+                        if self._change(row, state='queued', note='等待接续', wake_at=0):
+                            self.wake.set()
+                            return {'ok': True}
+        return {'ok': False, 'error': '接续条件已变化，请刷新记录'}
+
+    def dispatch(self, row):
+        home = self.paths.home
+        with self.service.desktop_gate:
+            try:
+                channel, item, action, message = self.inspect(row)
+            except Exception as exc:
+                if not self.service.desktop_transitioning():
+                    self._change(row, state='blocked', note=explain(exc))
+                return
+            with self.store.transaction() as data:
+                live = data['work'][row['thread_id']]
+                if (live['revision'] != row['revision'] or live['state'] != 'queued'
+                        or not self.store.append(live)):
+                    return
+                stamp(live, state='sending', channel=channel, occupied_at=time.time(),
+                      chain=live['chain'] + [live['failure_kind']], note='正在发送')
+                row = live.copy()
+            state, note = 'failed', '发送结果待核实'
+            request = None
+            try:
+                if channel == 'orca':
+                    item['receipt'] = orca.send_once(*action, message)
+                elif channel == 'desktop':
+                    state, note = desktop.send_once(home, item, action, self.stop, self.log)
+                else:
+                    state, note = cli.send_once(home, action)
+            except Exception as error:
+                request = getattr(error, 'request_id', None)
+        # Replay is only a lookup on the same caller/host, outside the switch gate.
+        if request and channel == 'orca' and not action[1].expect_evict and not self.stop.is_set():
+            try:
+                item['receipt'] = orca.send_once(*action, message, request=request)
+            except Exception:
+                pass
+        receipt = item.get('receipt')
+        if receipt:
+            state, note = 'sent', '排队中' if receipt.get('queued') else '已受理，等待启动'
+        self._change(row, state=state, note=note, receipt=receipt, unresolved=not receipt)
+
+    def observe(self, row):
+        receipt = row['receipt']
+        home = self.paths.home
+        if fingerprint(self.paths.auth) == row['target_auth_sha']:
+            adapter = orca if row['channel'] == 'orca' else desktop
+            try:
+                outcome = adapter.observe(home, dict(row, thread_id=row['history_id']), receipt)
+            except Exception:
+                outcome = None
+            if outcome and fingerprint(self.paths.auth) == row['target_auth_sha']:
+                state, note, turn = outcome
+                self._change(row, state=state, linked=turn, unresolved=not turn,
+                             note=NOTES.get(note, '接续后失败' if turn and state == 'failed' else note))
+                if turn and state == 'failed':
+                    self.follow_up(row, turn)
+                return
+        if time.time() - row['occupied_at'] >= (7200 if receipt.get('queued') else 120):
+            self._change(row, state='failed', note='观察超时，请核对原任务', unresolved=True)
+        elif time.time() - row['occupied_at'] > 15:
+            self._change(row, next_check=time.time()+30)
+
+    def follow_up(self, row, turn):
+        current = latest_turn(self.paths.home, row['history_id'])
+        if current and current['turn_id'] == turn and current['status'] == 'failed':
+            cause = classify(self.paths.home, row['history_id'], current)
+            if cause:
+                self.service._record_usage_limit_events([dict(thread_id=row['history_id'], turn_id=turn,
+                    started_at=current['started_at'], completed_at=current['completed_at'], **cause)])
+
+    def tick(self):
+        for row in self.rows():
+            if row['state'] == 'sent':
+                if time.time() < row.get('next_check', 0):
+                    continue
+                self.observe(row)
+            elif row['state'] == 'sending':
+                self._change(row, state='failed', note='发送结果待核实', unresolved=True)
+            elif row['state'] == 'queued' and row.get('target'):
+                if self.service.desktop_transitioning():
+                    continue
+                self.dispatch(row)
+            else:
+                continue
+            self.service.notify()
+
+    def start(self):
+        if self.worker or self.store.blocked:
+            return
+        def run():
+            while not self.stop.is_set():
+                self.wake.wait(1)
+                self.wake.clear()
+                try:
+                    self.tick()
+                except Exception as error:
+                    self.log.warning('continuation paused type=%s', type(error).__name__)
+        self.worker = threading.Thread(target=run, daemon=True)
+        self.worker.start()
+
+    def _display(self, row, info):
+        state = row['state']
+        thread = row['thread_id']
+        sub = info.get('kind') == 'subagent'
+        target = info.get('parent_id') if sub else thread
+        retry = None
+        if state == 'blocked' and row.get('target') and not sub:
+            try:
+                self.inspect(row)
+                retry = 'retry'
+            except Exception:
+                pass
+        return dict(thread_id=thread, revision=row['revision'], state=state, note=row['note'],
+                    title=info.get('title'), is_subagent=sub, parent_thread_id=info.get('parent_id'),
+                    open_target=target, retry_action=retry, can_ack=bool(row.get('unresolved')),
+                    remaining=max(0, 3-len(row.get('chain', []))))
+
+    def groups(self, details=False):
+        rows = [r for r in self.rows() if not r.get('hidden')]
+        if details:
+            with LOCK:
+                rows += copy.deepcopy(self.store.data['history'])
+        meta = task_metadata(self.paths.home, [r['thread_id'] for r in rows]) if details else {}
+        groups = {}
+        for r in sorted(rows, key=lambda r: r['updated_at'], reverse=True):
+            key = r.get('operation_id', r['revision'])
+            group = groups.setdefault(key, dict(id=key, origin=r.get('origin'), target=r.get('target'),
+                scheduled_at=r.get('scheduled_at'), updated_at=r['updated_at'], total=0, done=0,
+                failed=0, blocked=0, waiting=0, items=[], seen=r.get('seen')))
+            group['total'] += 1
+            group['waiting' if r['state'] in ACTIVE else r['state']] += 1
+            if details:
+                group['items'].append(self._display(r, meta.get(r['thread_id'], {})))
+        for g in groups.values():
+            g['phase'] = (('resuming' if g['target'] else 'waiting_account') if g['waiting'] else
+                          'failed' if g['failed'] or g['blocked'] else 'done')
+        return list(groups.values())
+
+    def details(self):
+        return self.groups(True)
+
+    def summary(self):
+        groups = self.groups()
+        for g in groups:
+            if g['waiting']:
+                return g
+        if groups and not groups[0]['seen'] and time.time()-groups[0]['updated_at'] < 300:
+            return groups[0]
+
+    def mark_seen(self, key):
+        with self.store.transaction() as data:
+            for r in data['work'].values():
+                if r.get('operation_id', r['revision']) == key:
+                    r['seen'] = True
+        return {'ok': True}
+
+    def clear_history(self):
+        with self.store.transaction() as data:
+            data['history'].clear()
+            for r in data['work'].values():
+                if r['state'] not in ACTIVE and not r.get('unresolved'):
+                    stamp(r, hidden=True)
+        return {'ok': True}
+
+
+TIMING_STAGES = (('event_at', 'preflight_at', 'event_to_preflight_ms'),
+                 ('preflight_at', 'cred_ready_at', 'preflight_to_cred_ms'),
+                 ('cred_ready_at', 'client_ready_at', 'cred_to_ready_ms'),
+                 ('client_ready_at', 'turn_started_at', 'ready_to_turn_ms'))
+
+
+def stage_timings(marks):
+    """Four whole-millisecond stage durations; unknown stages stay absent."""
+    marks = marks if isinstance(marks, dict) else {}
+    timings = {}
+    for earlier, later, key in TIMING_STAGES:
+        start, end = marks.get(earlier), marks.get(later)
+        if number(start) and number(end) and end >= start:
+            timings[key] = int(round((end - start) * 1000))
+    return timings

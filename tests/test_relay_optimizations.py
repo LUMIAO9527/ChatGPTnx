@@ -12,7 +12,6 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import test_core
 from nx.quota import normalize_limits
-from nx.resume_flow import ResumeCoordinator
 from nx.storage import Paths, atomic_bytes
 
 THREAD = '67cc833f-6330-5bae-a638-9232b5ddfa21'
@@ -427,108 +426,13 @@ class RelayOptimizationTests(unittest.TestCase):
     def test_switch_writes_both_stage_durations_locally(self):
         self.exhaust()
         self.service.set_preferences({'auto_relay': True})
-        with patch('nx.desktop_resume.active_turns', return_value=[]):
+        with patch('nx.continuation.latest_turn', return_value=[]):
             self.assertTrue(self.service.auto_relay_if_needed()['accepted'])
             self.wait()
         self.assertEqual(self.accounts.current(), 'b@example.com')
-        session = self.service.resumer.sessions[-1]
-        self.assertIn('event_at', session['marks'])
-        self.assertIn('preflight_at', session['marks'])
-        self.assertIn('cred_ready_at', session['marks'])
-        timings = session['timings']
-        for key in ('event_to_preflight_ms', 'preflight_to_cred_ms'):
-            self.assertIsInstance(timings[key], int)
-            self.assertGreaterEqual(timings[key], 0)
         log = (self.paths.data / 'run.log').read_text(encoding='utf-8')
         self.assertIn('switch_timing source=auto event_to_preflight_ms=', log)
         self.assertIn('preflight_to_cred_ms=', log)
         for session in self.service.resumer.details():
             self.assertNotIn('timings', session)
             self.assertNotIn('marks', session)
-
-
-class StageTimingTests(unittest.TestCase):
-    """Four local stage durations are journalled; no panel field is added."""
-
-    def setUp(self):
-        temp_root = Path(__file__).resolve().parents[1] / '_wip' / 'temp'
-        temp_root.mkdir(parents=True, exist_ok=True)
-        self.temp = tempfile.TemporaryDirectory(dir=temp_root)
-        self.addCleanup(self.temp.cleanup)
-        self.paths = Paths(Path(self.temp.name), Path(self.temp.name) / 'codex')
-        self.current = 'a@example.com'
-        self.stop = threading.Event()
-        self.settings = {'task_continuation': True, 'resume_message': '继续'}
-        self.log = Mock()
-        self.coordinator = ResumeCoordinator(self.paths, lambda: self.current, self.stop,
-                                             self.log, Mock(), threading.Lock(),
-                                             lambda: self.settings)
-
-    def tearDown(self):
-        self.stop.set()
-        self.coordinator.wake.set()
-        if self.coordinator.worker:
-            self.coordinator.worker.join(timeout=3)
-
-    def event(self, **extra):
-        return {'thread_id': THREAD, 'turn_id': TURN, **extra}
-
-    def test_four_stage_timings_reach_the_journal_and_the_log(self):
-        c = self.coordinator
-        now = time.time()
-        marks = {'event_at': now - .5, 'preflight_at': now - .25}
-        ident = c.prepare('a@example.com', 'b@example.com', 'auto', [self.event()], marks=marks)
-        self.current = 'b@example.com'
-        c.switched(ident)
-        session = c.sessions[-1]
-        self.assertIn('cred_ready_at', session['marks'])
-        self.assertGreaterEqual(session['timings']['event_to_preflight_ms'], 200)
-        self.assertGreaterEqual(session['timings']['preflight_to_cred_ms'], 200)
-        self.assertNotIn('cred_to_ready_ms', session['timings'])
-
-        def continue_(home, script, item, stop, log):
-            item['observed_turn_id'] = OTHER
-            return 'done', 'new_turn_observed'
-
-        with patch('nx.resume_flow.attempt_continuation', side_effect=continue_):
-            c.start()
-            deadline = time.monotonic() + 3
-            while c.sessions[-1]['phase'] != 'done' and time.monotonic() < deadline:
-                time.sleep(.02)
-        session = c.sessions[-1]
-        self.assertEqual(session['phase'], 'done')
-        timings = session['timings']
-        for key in ('event_to_preflight_ms', 'preflight_to_cred_ms',
-                    'cred_to_ready_ms', 'ready_to_turn_ms'):
-            self.assertIsInstance(timings[key], int)
-            self.assertGreaterEqual(timings[key], 0)
-        self.assertIn('client_ready_at', session['marks'])
-        self.assertIn('turn_started_at', session['marks'])
-        saved = json.loads((self.paths.data / 'resume.json').read_text(encoding='utf-8'))
-        self.assertEqual(saved['sessions'][-1]['timings'], timings)
-        self.assertTrue(any('resume_timing' in str(call.args[0]) for call in
-                            self.log.info.call_args_list))
-        for session in c.details():
-            self.assertNotIn('timings', session)
-            self.assertNotIn('marks', session)
-
-    def test_damaged_marks_are_dropped_instead_of_breaking_a_switch(self):
-        c = self.coordinator
-        ident = c.prepare('a@example.com', 'b@example.com', 'manual', [],
-                          marks={'event_at': 'yesterday', 'preflight_at': float('nan'),
-                                 'cred_ready_at': -5, 'client_ready_at': 9e99})
-        session = c.sessions[-1]
-        self.assertEqual(session['marks'], {})
-        self.assertEqual(session['timings'], {})
-        self.current = 'b@example.com'
-        c.switched(ident)
-        self.assertIn('cred_ready_at', c.sessions[-1]['marks'])
-        replacement = ResumeCoordinator(self.paths, lambda: self.current, self.stop,
-                                        Mock(), Mock(), threading.Lock(),
-                                        lambda: self.settings)
-        self.assertEqual(replacement.sessions[-1]['timings'].get('event_to_preflight_ms'),
-                         None)
-
-
-if __name__ == '__main__':
-    unittest.main()

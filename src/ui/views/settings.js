@@ -71,20 +71,18 @@ window.NXSettingsContent = (()=>{
     const target=window.NXResumeDisplay.target(i),subagent=!!i.is_subagent;
     const rawTitle=i.title||'未命名任务';
     const title=subagent&&!rawTitle.startsWith('后台子任务：')?'后台子任务：'+rawTitle:rawTitle;
-    const status=({done:'已接续',failed:subagent?'失败':'重试',skipped:'已跳过',acting:'接续中',waiting:'等待中'})[i.state]||'处理中';
+    const status=({done:'已接续',failed:'需查看',blocked:'未发送',queued:'等待中',sending:'发送中',sent:'已受理',skipped:'已跳过',acting:'接续中',waiting:'等待中'})[i.state]||'处理中';
     const reason=window.NXResumeDisplay.reason(i);
     const navigation=subagent?(target?'打开所属主任务'+(i.parent_title?'：'+i.parent_title:''):'所属主任务未确认，不能独立打开'):target?'打开原任务':'任务编号未确认';
-    const stateClass=({done:'done',failed:'failed',skipped:'skipped',acting:'active',waiting:'waiting'})[i.state]||'pending';
+    const stateClass=({done:'done',failed:'failed',blocked:'skipped',queued:'waiting',sent:'active',sending:'active',skipped:'skipped',acting:'active',waiting:'waiting'})[i.state]||'pending';
     const date=new Date(s.updated_at*1000),today=date.toDateString()===new Date().toDateString();
     const time=(today?'今天 ':'')+date.toLocaleString('zh-CN',today?{hour:'2-digit',minute:'2-digit'}:{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
     const compactTime=time;
-    const retry=!i.is_subagent&&['failed','skipped'].includes(i.state)&&window.NX_RESUME_POLICY.retryable.includes(i.reason);
-    const result=(retry||i.state==='failed')&&!subagent?actionButton({content:'重试',action:'retry-resume-task',size:'small',tone:'danger',className:'resume-inline-retry',label:'重试接续：'+title,title:retry?'重试接续':(reason+'；此记录暂不可重试，点击任务查看'),attrs:`data-session="${esc(s.id)}" data-value="${esc(i.thread_id)}" ${retry?'':'disabled'}`}):esc(status);
-    // Any recorded outcome explains itself: which channel continued the task,
-    // why it was left alone, or why it needs a person. An unknown reason for a
-    // finished task stays silent instead of inventing text.
-    const detail=reason&&['done','waiting','failed','skipped'].includes(i.state)?`<small class="resume-inline-reason">${esc(reason)}</small>`:'';
-    const hint=[title,i.state==='failed'?'接续失败':status,reason,compactTime,navigation].filter(Boolean).join(' · ');
+    const retry=!subagent&&i.retry_action==='retry'&&i.revision;
+    const ack=!subagent&&i.can_ack&&i.revision;
+    const result=retry||ack?actionButton({content:ack?'核对':'重试',action:ack?'ack-resume-task':'retry-resume-task',size:'small',tone:'danger',className:'resume-inline-retry',label:(ack?'核对未发送：':'重试接续：')+title,title:ack?'核对未发送':'重试接续',attrs:`data-revision="${esc(i.revision)}" data-value="${esc(i.thread_id)}"`}):esc(status);
+    const detail=reason?`<small class="resume-inline-reason">${esc(reason)}</small>`:'';
+    const hint=[title,i.state==='failed'?'接续失败':status,reason,i.remaining!=null?'剩余 '+i.remaining+' 次':'',compactTime,navigation].filter(Boolean).join(' · ');
     return `<div class="resume-inline-row interaction-row${collection?' collection-row':''}${subagent?' is-subagent':''}"><button class="resume-inline-task control--embedded" ${target?`data-action="open-resume-task" data-value="${esc(target)}"`:'disabled'} aria-label="${esc(hint)}" title="${esc(hint)}"><i class="resume-inline-dot state-${stateClass}" aria-hidden="true"></i><span class="resume-inline-copy"><span class="resume-inline-title">${esc(title)}</span>${detail}</span><span class="resume-inline-time">${esc(compactTime)}</span></button><span class="resume-inline-result ${i.state==='failed'?'is-failed':''}">${result}</span></div>`;
   }
 

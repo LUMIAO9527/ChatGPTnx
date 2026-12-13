@@ -11,7 +11,6 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from nx.app_bridge import BridgeUncertain
 from nx.desktop_location import canonical_task, locate_task
-from nx.desktop_resume import attempt_continuation
 
 
 class LocationTests(unittest.TestCase):
@@ -50,7 +49,7 @@ class LocationTests(unittest.TestCase):
         self.pipe.request.side_effect = [self.reply(self.snapshot),
             ack if isinstance(ack, Exception) else self.reply({'navigated': True} if ack is None else ack)]
         with patch('nx.desktop_location.discover_when_ready', return_value=self.pipe), \
-             patch('nx.desktop_resume.latest_turn', return_value=self.record):
+             patch('nx.turns.latest_turn', return_value=self.record):
             return locate_task(self.home, self.RUNTIME, self.settings, expected_turn=expected)
 
     def test_explicit_runtime_mapping_and_archived_rejection(self):
@@ -105,48 +104,3 @@ class LocationTests(unittest.TestCase):
             'task_continuation': False, 'resume_source_thread_id': self.SOURCE}}))
         self.assertEqual(self.locate(), ('failed', 'continuation_disabled'))
         self.assertEqual(self.pipe.request.call_count, 1)
-
-    def native_attempt(self, output, records=None):
-        turn = '44444444-4444-4444-8444-444444444444'
-        item = {'thread_id': self.TARGET, 'turn_id': turn, 'settings_file': str(self.settings)}
-        interrupted = {'turn_id': turn, 'status': 'interrupted', 'error': None}
-        with patch('nx.desktop_resume.latest_turn', side_effect=records, return_value=interrupted), \
-             patch('nx.desktop_resume.continuation_guard', return_value=('mock-hash', '')), \
-             patch('nx.storage.fingerprint', return_value='mock-hash'), \
-             patch('nx.desktop_resume.title_prefix', return_value='Unique task'), \
-             patch('nx.desktop_resume._invoke', return_value=output) as invoke, \
-             patch('nx.desktop_location.locate_task', return_value=('located', 'task_opened_by_id')) as locate, \
-             patch('nx.app_bridge.resume_existing') as send:
-            result = attempt_continuation(self.home, self.home/'helper.ps1', item,
-                                          threading.Event(), Mock())
-        locate.assert_called_once()
-        send.assert_not_called()
-        return result, invoke
-
-    def test_native_route_locates_then_clicks_continue(self):
-        before = {'turn_id': '44444444-4444-4444-8444-444444444444', 'status': 'interrupted'}
-        after = {'turn_id': '55555555-5555-4555-8555-555555555555', 'status': 'inProgress', 'started_at': 1900000000}
-        result, invoke = self.native_attempt(Mock(stdout='clicked:native_continue', returncode=0), [before, before, after])
-        self.assertEqual(result, ('done', 'new_turn_observed'))
-        invoke.assert_called_once()
-        self.assertIn('-WaitForTarget', invoke.call_args.args[0])
-
-    def test_ambiguous_native_target_is_terminal(self):
-        result, invoke = self.native_attempt(Mock(stdout='skip:desktop_window_ambiguous', returncode=2))
-        self.assertEqual(result, ('failed', 'desktop_window_ambiguous'))
-        invoke.assert_called_once()
-
-    def test_uncertain_native_click_never_repeats_or_uses_bridge(self):
-        result, invoke = self.native_attempt(Mock(stdout='uncertain:native_continue', returncode=2))
-        self.assertEqual(result, ('failed', 'action_outcome_unknown'))
-        invoke.assert_called_once()
-
-    def test_new_turn_before_native_action_prevents_click(self):
-        before = {'turn_id': '44444444-4444-4444-8444-444444444444', 'status': 'interrupted'}
-        result, invoke = self.native_attempt(Mock(), [before, {'turn_id': '55555555-5555-4555-8555-555555555555'}])
-        self.assertEqual(result, ('skipped', 'newer_turn'))
-        invoke.assert_not_called()
-
-
-if __name__ == '__main__':
-    unittest.main()

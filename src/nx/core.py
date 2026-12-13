@@ -24,13 +24,13 @@ from .credentials import (CredentialProtectionError, read_credential_bytes, writ
                           credential_store_lock)
 from .quota import Query
 NO_WINDOW = 0x08000000 if os.name == 'nt' else 0
-from .resume_flow import ResumeCoordinator, stage_timings
+from .continuation import Continuation, stage_timings
 
 from .version import APP_VERSION
 from .quota_policy import (complete_windows, exhausted_windows, fresh_windows, known_windows,
                            refused, usable_windows, merge_quota, balance_target, paid_target,
                            quota_window, relay_plan, relay_exhaustion, ModelRelay)
-from .limit_watch import relay_idle
+from .turns import relay_idle
 from .settings import valid_setting
 from .diagnostics import Diagnostics, query_summary
 from .diagnostics_http import safe_code
@@ -183,7 +183,7 @@ def automatic_targets(accounts, current, settings, *, balance=False, ranked=None
     origin = next((a for a in accounts if a['email'] == current), {})
     if ranked is None:
         ranked = relay_candidates(accounts, current, settings.get('auto_relay_excluded') or (),
-                                  model_relay if balance else None)
+                                  model_relay)
     if balance:
         now = time.time()
         ranked = [a for a in ranked if balance_target(origin, a, now, model_relay)]
@@ -278,10 +278,7 @@ class Service:
             removed, failed = self.query.cleanup_orphans()
             if removed or failed:
                 self.log.info('query_orphan_cleanup removed=%d failed=%d', removed, failed)
-        self.resumer = ResumeCoordinator(paths, self.accounts.current, self.stop, self.log,
-                                         self.notify, self.desktop_gate,
-                                         lambda: self.state.get('settings'),
-                                         self.desktop_transitioning)
+        self.resumer = Continuation(self)
         from .early_anchor import EarlyAnchor
         self.early_anchor = EarlyAnchor(paths, self.accounts.current, self._record_anchor_limits,
                                        self._anchor_allowed, dispatch=self._anchor_dispatch,
@@ -495,7 +492,7 @@ class Service:
         excluded = set(settings.get('auto_relay_excluded') or [])
         ranked_all = relay_candidates(accounts, None)
         # One exclusion set for both the suggestion and the automatic action.
-        ranked_auto = relay_candidates(accounts, current_email, excluded)
+        ranked_auto = relay_candidates(accounts, current_email, excluded, self.model_relay)
         # The home page suggestion is an offer to act, so it never names an
         # account the user removed from automatic relay. An explicit pick is a
         # user choice and stays as it is.
@@ -941,10 +938,10 @@ class Service:
     def mark_resume_seen(self, session_id):
         return self.resumer.mark_seen(session_id)
 
-    def retry_resume_task(self, session_id, thread_id):
+    def retry_resume_task(self, revision, thread_id, confirm=False):
         if self.desktop_transitioning():
             return {'ok': False, 'error': '账号操作尚未完成，请稍后重试'}
-        return self.resumer.retry_task(session_id, thread_id)
+        return self.resumer.retry_task(revision, thread_id, confirm)
 
     def desktop_transitioning(self):
         operation = self.operation
@@ -1232,7 +1229,7 @@ class Service:
             'updated': int(time.time()) if full and any(a.get('ok') for a in results.values())
                        else cache.get('updated')})
         if current in targets and self.resumer.has_limit_origin(current):
-            self.resumer.defer_limit(current, 0, refreshed=True)
+            self.resumer.update_wait(current, wake_at=0, refreshed=True)
         return results
 
     def refresh(self, email=None, background=False):
@@ -1418,7 +1415,6 @@ class Service:
                 if self.stop.is_set() or cancel.is_set():
                     raise RuntimeError('操作已取消；当前账号没有切换')
                 # One gate serializes desktop continuation and account replacement.
-                # Snapshot after preflight, as close to stopping ChatGPT as possible.
                 with self.desktop_gate:
                     if self.accounts.current() != previous:
                         raise RuntimeError('预检期间当前账号已变化；没有切换')
@@ -1428,73 +1424,59 @@ class Service:
                         raise RuntimeError('外部工具正在管理账号，已暂停接力')
                     if balance and not relay_idle(self.paths.home):
                         raise RuntimeError('当前有活跃对话，已推迟均衡')
-                    continuation = self.state.get('settings')['task_continuation']
-                    if continuation:
-                        from .desktop_resume import active_turns
-                        interrupted = active_turns(self.paths.home)
-                        if balance and interrupted:
-                            raise RuntimeError('当前有活跃对话，已推迟均衡')
-                        session_id = self.resumer.prepare(previous, email, source, interrupted,
-                                                          failure_events, marks=dict(marks))
+                    before = fingerprint(self.paths.auth)
+                    expected = fingerprint(self.paths.snapshot(email))
+                    if automatic and failure_events and not self.resumer.validate_sources(failure_events):
+                        raise RuntimeError('任务来源已变化')
+                    if relay_wait_id:
+                        # Cancellation remains effective during online preflight.
                         with self.lock:
-                            self.operation['resume_session_id'] = session_id
+                            waiting = self.state.get('relay_wait')
+                            if (not waiting or waiting['id'] != relay_wait_id
+                                    or waiting['email'] != email or waiting['origin'] != previous):
+                                raise RuntimeError('恢复后接力已取消；当前账号没有切换')
+                    if self.stop.is_set() or cancel.is_set():
+                        raise RuntimeError('操作已取消；当前账号没有切换')
+                    self.phase('保存当前账号 · 本地切换')
+                    if automatic:
+                        self._verify_automatic_relay(previous, email)
+                        origin = next((a for a in self.state.get('cache')['accounts']
+                                       if a.get('email') == previous), {})
+                        if (not expected_auth or origin.get('quota_credential') != expected_auth
+                                or fingerprint(self.paths.auth) != expected_auth
+                                or not fresh_windows(origin)
+                                or not self._relay_still_needed(origin, target, balance, failure_events)):
+                            raise RuntimeError('当前账号或额度已变化')
+                        valid_until = min(
+                            min(account['fetched_at'] + 600,
+                                *(w['resets_at'] for w in account['windows']))
+                            for account in (origin, target))
+                        self.runner('-AutomaticFrom', previous, '-ExpectedAuth', expected_auth,
+                                    '-ExpectedTarget', target['quota_credential'],
+                                    '-QuotaValidUntil', str(int(valid_until)), '-To', email)
                     else:
-                        session_id = None
-                    try:
-                        if relay_wait_id:
-                            # Cancellation remains effective during online preflight.
-                            with self.lock:
-                                waiting = self.state.get('relay_wait')
-                                if (not waiting or waiting['id'] != relay_wait_id
-                                        or waiting['email'] != email or waiting['origin'] != previous):
-                                    raise RuntimeError('恢复后接力已取消；当前账号没有切换')
-                        self.phase('保存当前账号 · 本地切换')
-                        if automatic:
-                            self._verify_automatic_relay(previous, email)
-                            origin = next((a for a in self.state.get('cache')['accounts']
-                                           if a.get('email') == previous), {})
-                            if (not expected_auth or origin.get('quota_credential') != expected_auth
-                                    or fingerprint(self.paths.auth) != expected_auth
-                                    or not fresh_windows(origin)
-                                    or not self._relay_still_needed(origin, target, balance, failure_events)):
-                                raise RuntimeError('当前账号或额度已变化')
-                            valid_until = min(
-                                min(account['fetched_at'] + 600,
-                                    *(w['resets_at'] for w in account['windows']))
-                                for account in (origin, target))
-                            self.runner('-AutomaticFrom', previous, '-ExpectedAuth', expected_auth,
-                                        '-ExpectedTarget', target['quota_credential'],
-                                        '-QuotaValidUntil', str(int(valid_until)), '-To', email)
-                        else:
-                            self.runner('-To', email)
-                        self.phase('核验本地凭据')
-                        if self.accounts.current() != email:
-                            raise RuntimeError('切换后账号身份未匹配；没有标记为成功')
-                        if automatic and failure_events:
-                            self.model_relay.switched(failure_events)
-                        if balance or (automatic and any(e.get('failure_kind') == 'model_not_supported'
-                                                        for e in failure_events or ())):
-                            self._balance_after['desktop'] = time.monotonic() + 600
-                        self._observe_desktop_account()
-                        self._record_current()
-                        marks['cred_ready_at'] = time.time()
-                        with self.lock:
-                            if self.relay_pick == email:
-                                self.relay_pick = None
-                            self.state.change('relay_wait', lambda value:
-                                None if value and value['email'] == email else
-                                {**value, 'origin': email} if value else None)
-                    except Exception:
-                        if session_id:
-                            if self.accounts.current() == email:
-                                self.resumer.switched(session_id)
-                            else:
-                                self.resumer.switch_failed(session_id)
-                        raise
-                    if session_id:
-                        self.resumer.switched(session_id)
-                    else:
-                        self.resumer.discard_origin(previous)
+                        self.runner('-To', email)
+                    self.phase('核验本地凭据')
+                    if self.accounts.current() != email:
+                        raise RuntimeError('切换后账号身份未匹配；没有标记为成功')
+                    operation = self.resumer.committed(previous, email, source, before, expected,
+                                                       failure_events, balance)
+                    if self.state.get('settings')['task_continuation']:
+                        self.operation['resume_session_id'] = operation
+                    if automatic and failure_events:
+                        self.model_relay.switched(failure_events)
+                    if balance or (automatic and any(e.get('failure_kind') == 'model_not_supported'
+                                                    for e in failure_events or ())):
+                        self._balance_after['desktop'] = time.monotonic() + 600
+                    self._observe_desktop_account()
+                    self._record_current()
+                    marks['cred_ready_at'] = time.time()
+                    with self.lock:
+                        if self.relay_pick == email:
+                            self.relay_pick = None
+                        self.state.change('relay_wait', lambda value:
+                            None if value and value['email'] == email else
+                            {**value, 'origin': email} if value else None)
                 if source == 'auto' and exhaustion_key:
                     self.auto_relay_attempt = exhaustion_key
             finally:
@@ -1513,6 +1495,8 @@ class Service:
                     and paid_target(target, time.time())
                     and not any(self.model_relay.capped(e['thread_id']) for e in events
                                 if e.get('failure_kind') == 'model_not_supported'))
+        if not self.model_relay.available(target):
+            return False
         if relay_plan(origin) == 'free':
             return paid_target(target, time.time())
         if relay_plan(origin) == 'pro' and relay_plan(target) != 'pro':
@@ -1526,6 +1510,8 @@ class Service:
         return bool(relay_exhaustion(origin)) or pro_limit(origin, events)
 
     def _recovery_allowed(self, previous, target):
+        if not self.model_relay.available(target):
+            return False
         # A deferred request may outlive both the original account and its plan.
         origin = next((a for a in self.state.get('cache')['accounts']
                        if a['email'] == previous), {})
@@ -1747,7 +1733,6 @@ class Service:
                 continue
             model = event.get('rejected_model')
             if isinstance(model, str) and model:
-                self.model_relay.reject(account or observed_current, model)
                 if self.model_relay.global_capped():
                     reason = 'model_switch_limit_global'
                 elif not self.model_relay.capped(event['thread_id']):
@@ -1783,7 +1768,7 @@ class Service:
                                            observed_current, 'model_no_candidate')
                 return {'ok': True, 'accepted': False, 'reason': 'model_no_candidate'}
         else:
-            targets = automatic_targets(data['accounts'], observed_current, settings)
+            targets = automatic_targets(data['accounts'], observed_current, settings, model_relay=self.model_relay)
         observed_at = max((int(event.get('created_at') or 0) for event in events), default=0)
         auth_digest = fingerprint(self.paths.auth)
         confirmed = (account and fresh_windows(account) and auth_digest
@@ -1892,7 +1877,7 @@ class Service:
             balance = relay_plan(source) != 'free' and not relay_exhaustion(source)
             if balance and time.monotonic() < self._balance_after.get(client, 0):
                 return [], balance
-            return automatic_targets(roster, origin, self.state.get('settings'), balance=balance), balance
+            return automatic_targets(roster, origin, self.state.get('settings'), balance=balance, model_relay=self.model_relay), balance
 
         def idle():
             if not relay_idle(self.paths.home):
@@ -2651,7 +2636,7 @@ class Service:
                     return {'ok': False, 'error': '请选择桌面端登录目录以外的终端配置目录'}
             except (OSError, ValueError):
                 return {'ok': False, 'error': '终端配置目录无效'}
-        with self.lock:
+        with self.desktop_gate, self.lock:
             self.state.setting(**allowed)
             # A changed directory or a disabled switch invalidates the hint at once.
             if 'terminal_profiles' in allowed or allowed.get('auto_relay') is False:
@@ -2825,15 +2810,18 @@ class Service:
         key = account_identity_key(self.paths.auth, origin) if origin else None
         with self.lock:
             if key != self._desktop_binding:
+                first = self._desktop_binding is None
                 self._desktop_binding = key
                 self._desktop_binding_since = time.time()
+                if first and origin and self.paths.auth.exists():
+                    self._desktop_binding_since = self.paths.auth.stat().st_mtime
             return origin, self._desktop_binding_since
 
     def _record_usage_limit_events(self, events):
-        from .desktop_resume import task_events
-        events = task_events(self.paths.home, events, require_origin=True)
-        if not events:
-            return
+        with self.desktop_gate:
+            self._record_current_events(events)
+
+    def _record_current_events(self, events):
         settings = self.state.get('settings')
         origin, active_since = self._observe_desktop_account()
         owned, events = self._client_owned_events(events)
@@ -2842,26 +2830,6 @@ class Service:
             self.resumer.note_external_avoidance(owned, origin, 'owned_by_orca_native')
         if not events:
             return
-        model_events = [e for e in events if e.get('failure_kind') == 'model_not_supported']
-        if model_events:
-            from .orca_resume import model_refusal_guard
-            from .task_metadata import task_metadata
-            info = task_metadata(self.paths.home, [e['thread_id'] for e in model_events])
-            batch = {}
-            for event in model_events:
-                source = info.get(event['thread_id'], {}).get('originator') or ''
-                if source.casefold().startswith('orca'):
-                    reason = model_refusal_guard(self.paths.home, event, batch, self.log)
-                    if reason:
-                        self.resumer.retire_events([event], origin, reason)
-                        events.remove(event)
-                        continue
-                if origin and event.get('rejected_model') and (event.get('started_at') or 0) >= active_since:
-                    source_account = next((a for a in self.state.get('cache')['accounts']
-                                           if a.get('email') == origin), None)
-                    self.model_relay.reject(source_account or origin, event['rejected_model'])
-            if not events:
-                return
         account = next((a for a in self.state.get('cache').get('accounts', [])
                         if a.get('email') == origin), None)
         exhausted = [w.get('resets_at') for w in (account or {}).get('windows') or []
@@ -2884,7 +2852,7 @@ class Service:
         from .task_metadata import task_metadata
         info = task_metadata(self.paths.home, [event['thread_id'] for event in events])
         owned = [event for event in events
-                 if (info.get(event['thread_id'], {}).get('originator') or '').casefold()
+                 if event.get('failure_kind') == 'usage_limit' and (info.get(event['thread_id'], {}).get('originator') or '').casefold()
                  .startswith('orca')]
         if not owned:
             return [], events
@@ -2921,8 +2889,8 @@ class Service:
         threading.Thread(target=watch_login, name='nx-login-watch', daemon=True).start()
 
         def watch_usage_limit():
-            from .limit_watch import UsageLimitWatcher
-            watcher = UsageLimitWatcher(self.paths.home)
+            from .turns import UsageLimitWatcher
+            watcher = UsageLimitWatcher(self.paths.home, self.resumer.store)
             if not watcher.prime():
                 self.log.info('usage_limit_watch_unavailable')
             delay = 1
@@ -2932,50 +2900,7 @@ class Service:
                     watcher.poll(self._record_usage_limit_events)
                     if not watcher.available:
                         raise RuntimeError('history_unavailable')
-                    for origin, group in self.resumer.limit_groups().items():
-                        if origin != self.accounts.current():
-                            self.resumer.defer_limit(origin, 5)
-                            continue
-                        result = self.auto_relay_on_usage_limit(origin, group['events'])
-                        if result.get('accepted'):
-                            self.resumer.defer_limit(origin, 5)
-                        elif result.get('reason') == 'confirm_quota':
-                            refresh = self.refresh(origin, background=True)
-                            self.resumer.defer_limit(origin, 15 if refresh.get('accepted') else 5)
-                        elif result.get('reason') == 'quota_available':
-                            self.resumer.defer_limit(origin, 60)
-                        elif result.get('reason') == 'source_rejected':
-                            # Recorded evidence only: recheck later, never switch
-                            # on a rejection that the percentage does not back.
-                            self.resumer.defer_limit(origin, 60)
-                        elif result.get('reason') == 'no_candidate' and not group['refreshed']:
-                            refresh = self.refresh(background=True)
-                            accepted = bool(refresh.get('accepted'))
-                            self.resumer.defer_limit(origin, 3 if accepted else 10,
-                                                     refreshed=accepted)
-                        elif result.get('reason') == 'no_candidate':
-                            data = self.get_data()
-                            reset_at = self._next_relay_reset_at(
-                                data['accounts'], data['settings'].get('auto_relay_excluded') or [])
-                            if reset_at is not None:
-                                self.resumer.defer_limit(origin, max(2, reset_at - time.time() + 2),
-                                                         refreshed=False, scheduled_at=reset_at)
-                            else:
-                                interval = max(60, int(data['settings']['poll_minutes']) * 60)
-                                self.resumer.defer_limit(origin, interval, refreshed=True)
-                        elif result.get('reason') in ('busy', 'cooldown'):
-                            self.resumer.defer_limit(origin, 5)
-                        elif result.get('reason') in ('external_managed', 'system_credential_shared',
-                                                      'owned_by_orca_native'):
-                            # The event was already retired with a trace; a long
-                            # defer keeps a stale queue from re-polling it.
-                            self.resumer.defer_limit(origin, 300)
-                        elif result.get('reason') in ('disabled', 'excluded'):
-                            self.resumer.disable_limit(origin)
-                        elif result.get('reason') in ('current_changed', 'current_recovered'):
-                            self.resumer.discard_origin(origin)
-                        else:
-                            self.resumer.defer_limit(origin, 30)
+                    self.resumer.relay_due()
                     self.diagnostics.monitor_ok()
                     delay = 1
                 except Exception as error:

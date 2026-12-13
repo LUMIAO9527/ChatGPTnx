@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import test_core
 import test_relay_scopes
-from nx.limit_watch import relay_idle
+from nx.turns import relay_idle
 from nx.relay_scope import OrcaProfiles, Takeover
 from nx.storage import atomic_bytes
 
@@ -59,7 +59,8 @@ class RelayBalanceTests(unittest.TestCase):
         self.quota(A, 'plus', 100)
         self.quota(B, 'plus', 40)
         self.refresh()
-        self.assertTrue(self.service.auto_relay_on_usage_limit(A, [event()])['accepted'])
+        from test_orca_chat_resume import register
+        self.assertTrue(self.service.auto_relay_on_usage_limit(A, [register(self.service,event())])['accepted'])
         self.wait()
         self.assertEqual(self.accounts.current(), B)
         self.assertGreater(self.service._balance_after['desktop'], time.monotonic() + 590)
@@ -76,7 +77,7 @@ class RelayBalanceTests(unittest.TestCase):
         from test_orca_chat_resume import event
         from nx.quota_policy import balance_target
         policy = self.service.model_relay
-        with patch('nx.quota_policy.time.monotonic', return_value=1) as clock:
+        with patch('nx.quota_policy.time.time', return_value=1) as clock:
             for start in (1, 602):
                 clock.return_value = start
                 self.assertFalse(policy.global_capped())
@@ -252,7 +253,9 @@ class RelayBalanceTests(unittest.TestCase):
         event = {'thread_id': '67cc833f-6330-5bae-a638-9232b5ddfa21',
                  'turn_id': '42d1e863-8084-556e-a03c-d7c800c7055b', 'completed_at': self.now - 900}
         self.assertFalse(self.service.auto_relay_on_usage_limit(A, [event])['accepted'])
-        event['completed_at'] = self.now
+        from test_orca_chat_resume import register
+        event.update(completed_at=self.now, failure_kind='usage_limit')
+        event = register(self.service,event)
         self.assertTrue(self.service.auto_relay_on_usage_limit(A, [event])['accepted'])
         self.wait()
         self.assertEqual(self.accounts.current(), B)

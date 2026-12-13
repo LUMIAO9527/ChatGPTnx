@@ -1,8 +1,31 @@
 """Explicit one-relay acceptance entry using the real Service and queue."""
 import json
+import sqlite3
 import time
 
-from .desktop_resume import active_turns
+from .history_store import latest_database, read_only
+
+
+def active_turns(home):
+    """Safety guard for the explicit acceptance tool only."""
+    path = latest_database(home, 'thread_history_*.sqlite')
+    if not path:
+        return []
+    try:
+        with read_only(path) as db:
+            rows = db.execute('SELECT t.thread_id, t.turn_id FROM thread_turns t '
+                              'JOIN (SELECT thread_id, MAX(rollout_ordinal) ordinal '
+                              'FROM thread_turns GROUP BY thread_id) latest '
+                              'ON latest.thread_id=t.thread_id AND latest.ordinal=t.rollout_ordinal '
+                              'WHERE t.status=? AND t.started_at >= ? ORDER BY t.started_at DESC',
+                              ('inProgress', time.time() - 7 * 86400)).fetchall()
+    except (OSError, sqlite3.Error):
+        return []
+    return [{'thread_id': thread, 'turn_id': turn}
+            for thread, turn in rows]
+
+
+
 from .storage import atomic_bytes
 
 
@@ -22,7 +45,7 @@ def relay_once(service, thread_id, report):
         if not service.state.get('settings').get('task_continuation'):
             record('blocked', reason='continuation_disabled')
             return
-        previous = {s['id'] for s in service.resumer.sessions}
+        previous = {s['id'] for s in service.resumer.details()}
         # Use the same current candidate and account preflight as the Relay UI.
         if not service.get_data().get('relay_email'):
             refresh = service.refresh()
@@ -52,13 +75,7 @@ def relay_once(service, thread_id, report):
             return
         deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
-            with service.resumer.lock:
-                sessions = [s for s in service.resumer.sessions if s['id'] not in previous]
-                summary = [{'id': s['id'], 'phase': s['phase'],
-                    'switched': bool(s.get('switched_at')), 'items': [
-                        {k: i.get(k) for k in ('thread_id', 'turn_id', 'state', 'reason',
-                                              'attempts', 'observed_turn_id')}
-                        for i in s['items']]} for s in sessions]
+            summary = [s for s in service.resumer.groups() if s['id'] not in previous]
             if summary and all(s['phase'] in ('done', 'failed', 'cancelled') for s in summary):
                 record('finished', switch_requested=True, sessions=summary)
                 return

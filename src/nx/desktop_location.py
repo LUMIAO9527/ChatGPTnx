@@ -95,7 +95,7 @@ def locate_task(home, runtime_id, settings_file, *, expected_turn=None, stop=Non
     Automatic callers supply the interrupted turn. A newer or running turn is
     left alone. Resolve a real local caller and never impersonate the target.
     """
-    from .desktop_resume import latest_turn
+    from .turns import latest_turn
 
     def settings():
         return json.loads(Path(settings_file).read_text(encoding='utf-8-sig')).get('settings', {})

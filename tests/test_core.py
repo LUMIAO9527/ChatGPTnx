@@ -36,8 +36,7 @@ def tearDownModule():
 
 def auth(email, extra=None, *, subject=None):
     payload={'email':email, 'exp':1900000000, 'https://api.openai.com/auth':extra or {}}
-    if subject:
-        payload['sub'] = subject
+    payload['sub'] = subject or 'fixture-' + email
     middle=base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip('=')
     return json.dumps({'tokens':{'id_token':'fixture.'+middle+'.not-signed','account_id':'fixture-'+email,
                                  'access_token':'synthetic-test-only',
@@ -812,40 +811,14 @@ class TransactionTests(Fixture):
         self.assertEqual(self.service.get_data()['relay_email'],'b@example.com')
         result=self.service.relay('b@example.com');self.assertTrue(result['accepted']);self.assertEqual(result['source'],'relay');self.wait()
         self.assertEqual(self.accounts.current(),'b@example.com')
-    def test_next_baton_switch_queues_exact_task_after_preflight(self):
-        self.refresh()
-        candidate={'thread_id':'67cc833f-6330-5bae-a638-9232b5ddfa21',
-                   'turn_id':'42d1e863-8084-556e-a03c-d7c800c7055b','was_active':True}
-        with patch('nx.desktop_resume.active_turns',return_value=[candidate]) as snapshot:
-            result=self.service.relay('b@example.com')
-            self.assertTrue(result['accepted'])
-            self.wait()
-        snapshot.assert_called_once_with(self.paths.home)
-        session=self.service.resumer.sessions[-1]
-        self.assertEqual(self.service.last_result['resume_session_id'],session['id'])
-        self.assertEqual(self.service.last_result['id'],result['operation_id'])
-        self.assertEqual(session['phase'],'resuming')
-        self.assertEqual(session['target'],'b@example.com')
-        self.assertEqual(session['items'][0]['thread_id'],candidate['thread_id'])
-        self.assertTrue((self.paths.data/'resume.json').exists())
-    def test_direct_switch_queues_task_in_same_desktop_session(self):
-        candidate={'thread_id':'ea10a953-d3a4-53b9-b010-6361794c2a22',
-                   'turn_id':'db166421-27b4-561d-8583-670c674e9cad','was_active':True}
-        with patch('nx.desktop_resume.active_turns',return_value=[candidate]) as snapshot:
-            result=self.service.switch('b@example.com')
-            self.assertTrue(result['accepted'])
-            self.wait()
-        snapshot.assert_called_once_with(self.paths.home)
-        self.assertEqual(self.service.resumer.sessions[-1]['source'],'manual')
-        self.assertEqual(self.service.resumer.sessions[-1]['items'][0]['thread_id'],candidate['thread_id'])
     def test_continuation_switch_off_skips_task_snapshot_but_keeps_relay(self):
         self.service.set_preferences({'task_continuation':False})
-        with patch('nx.desktop_resume.active_turns') as snapshot:
+        with patch('nx.continuation.latest_turn') as snapshot:
             result=self.service.switch('b@example.com')
             self.assertTrue(result['accepted']);self.wait()
         snapshot.assert_not_called()
         self.assertEqual(self.accounts.current(),'b@example.com')
-        self.assertEqual(self.service.resumer.sessions,[])
+        self.assertEqual(self.service.resumer.rows(),[])
         self.assertIsNone(self.service.last_result['resume_session_id'])
     def test_auto_relay_still_switches_when_task_continuation_is_off(self):
         self.refresh();cache=self.service.state.get('cache');now=int(time.time())
@@ -853,12 +826,12 @@ class TransactionTests(Fixture):
         current['fetched_at']=now;current['windows'][1]['used']=100
         self.service.state.update(cache=cache)
         self.service.set_preferences({'auto_relay':True,'task_continuation':False})
-        with patch('nx.desktop_resume.active_turns') as snapshot:
+        with patch('nx.continuation.latest_turn') as snapshot:
             result=self.service.auto_relay_if_needed()
             self.assertTrue(result['accepted']);self.wait()
         snapshot.assert_not_called()
         self.assertEqual(self.accounts.current(),'b@example.com')
-        self.assertEqual(self.service.resumer.sessions,[])
+        self.assertEqual(self.service.resumer.rows(),[])
     @unittest.skipUnless(os.name == 'nt', 'Windows credential transaction')
     def test_background_quota_relay_updates_codex_auth_with_desktop_closed(self):
         origin, target = self.accounts.all()
@@ -1012,36 +985,6 @@ function Start-App { Add-Content -LiteralPath (Join-Path $SnapshotDir 'started.t
         self.assertTrue(self.service.set_auto_relay_account('a@example.com',False)['ok'])
         self.assertEqual(self.service.auto_relay_if_needed()['reason'],'excluded')
         self.assertIsNone(self.service.get_data()['auto_relay_email'])
-    def test_no_candidate_waits_then_relay_resumes_original_task(self):
-        self.refresh();self.service.set_preferences({'auto_relay':True})
-        cache=self.service.state.get('cache')
-        next_account=next(a for a in cache['accounts'] if a['email']=='b@example.com')
-        next_account['windows'][1]['used']=100
-        next(a for a in cache['accounts'] if a['email']=='a@example.com')['windows'][0]['used']=100
-        self.service.state.update(cache=cache)
-        event={'thread_id':'67cc833f-6330-5bae-a638-9232b5ddfa21',
-               'turn_id':'42d1e863-8084-556e-a03c-d7c800c7055b'}
-        self.service.resumer.note_limit_events([event],'a@example.com',True)
-        pending=self.service.resumer.pending[0]
-        next(a for a in cache['accounts'] if a['email']=='a@example.com')['fetched_at']=int(pending['created_at'])
-        self.service.state.update(cache=cache)
-        self.assertIsNone(pending['expires_at'])
-        self.assertEqual(self.service.auto_relay_on_usage_limit('a@example.com',
-            self.service.resumer.limit_groups()['a@example.com']['events'])['reason'],'no_candidate')
-        self.service.resumer.defer_limit('a@example.com',60,refreshed=False)
-        self.assertNotIn('a@example.com',self.service.resumer.limit_groups())
-        self.refresh()
-        cache=self.service.state.get('cache')
-        next(a for a in cache['accounts'] if a['email']=='a@example.com')['windows'][0]['used']=100
-        self.service.state.update(cache=cache)
-        self.assertIn('a@example.com',self.service.resumer.limit_groups())
-        with patch('nx.desktop_resume.active_turns',return_value=[]):
-            result=self.service.auto_relay_on_usage_limit('a@example.com',
-                self.service.resumer.limit_groups()['a@example.com']['events'])
-            self.assertTrue(result['accepted']);self.wait()
-        self.assertEqual(self.accounts.current(),'b@example.com')
-        self.assertEqual(self.service.resumer.pending,[])
-        self.assertEqual(self.service.resumer.sessions[-1]['items'][0]['thread_id'],event['thread_id'])
     def test_waiting_uses_earliest_eligible_reset_without_short_poll(self):
         now=time.time()
         accounts=[
@@ -1060,47 +1003,10 @@ function Start-App { Add-Content -LiteralPath (Join-Path $SnapshotDir 'started.t
         self.assertEqual(Service._next_relay_reset_at(accounts,now=now),now+18000)
         accounts[0]['attempted_at']='invalid'
         self.assertEqual(Service._next_relay_reset_at(accounts,now=now),now+18000)
-    def test_unconfirmed_current_quota_does_not_steal_waiting_task(self):
-        self.refresh();self.service.set_preferences({'auto_relay':True})
-        cache=self.service.state.get('cache')
-        next(a for a in cache['accounts'] if a['email']=='b@example.com')['windows'][1]['used']=100
-        self.service.state.update(cache=cache)
-        event={'thread_id':'67cc833f-6330-5bae-a638-9232b5ddfa21',
-               'turn_id':'42d1e863-8084-556e-a03c-d7c800c7055b'}
-        self.service.resumer.note_limit_events([event],'a@example.com',True)
-        self.service.resumer.defer_limit('a@example.com',0,refreshed=True)
-        events=self.service.resumer.limit_groups()['a@example.com']['events']
-        current=next(a for a in cache['accounts'] if a['email']=='a@example.com')
-        current['fetched_at']=int(events[0]['created_at'])-1
-        self.service.state.update(cache=cache)
-        self.assertEqual(self.service.auto_relay_on_usage_limit('a@example.com',events)['reason'],'confirm_quota')
-        current['fetched_at']=int(events[0]['created_at'])
-        self.service.state.update(cache=cache)
-        result=self.service.auto_relay_on_usage_limit('a@example.com',events)
-        self.assertEqual(result['reason'],'quota_available')
-        self.assertEqual(len(self.service.resumer.pending),1)
     def test_limit_event_never_switches_a_different_current_account(self):
         self.refresh();self.service.set_preferences({'auto_relay':True})
         result=self.service.auto_relay_on_usage_limit('old@example.com')
         self.assertFalse(result['accepted']);self.assertEqual(result['reason'],'current_changed')
-    def test_late_limit_event_is_attributed_to_original_switch_session(self):
-        self.refresh();cache=self.service.state.get('cache');now=int(time.time())
-        current=next(a for a in cache['accounts'] if a['email']=='a@example.com')
-        current['fetched_at']=now;current['windows'][0]['used']=100
-        current['windows'][0]['resets_at']=now+3600
-        self.service.state.update(cache=cache)
-        self.service.set_preferences({'auto_relay':True})
-        result=self.service.auto_relay_if_needed();self.assertTrue(result['accepted']);self.wait()
-        event={'thread_id':'67cc833f-6330-5bae-a638-9232b5ddfa21',
-               'turn_id':'42d1e863-8084-556e-a03c-d7c800c7055b',
-               'started_at':int(self.service.last_result['started_at'])-10,
-               'completed_at':int(self.service.last_result['started_at'])}
-        self.service.resumer.note_limit_events([event],'b@example.com',True)
-        related=self.service.resumer.sessions[-1]
-        self.assertEqual(related['source'],'auto')
-        self.assertEqual(related['items'][0]['thread_id'],event['thread_id'])
-        self.assertEqual(self.accounts.current(),'b@example.com')
-        self.assertEqual(self.service.resumer.pending,[])
     def test_relay_ranking_uses_bottleneck_instead_of_week_alone(self):
         now=int(time.time())+3600
         accounts=[
@@ -1317,7 +1223,7 @@ class ProtocolTests(unittest.TestCase):
         session={'id':'session','phase':'resuming'}
         panel.service=SimpleNamespace(
             operation={'id':'switch','kind':'switch'}, last_result=None,
-            resumer=SimpleNamespace(lock=threading.RLock(),sessions=[session]),log=Mock())
+            resumer=SimpleNamespace(groups=lambda:[session]),log=Mock())
         panel.visible=True;panel._relay_restore=None;panel.changed=threading.Event()
         with patch.object(panel,'hide') as hide, patch('nx.desktop.threading.Timer') as timer:
             panel._on_service_change()

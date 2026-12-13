@@ -23,11 +23,10 @@ from unittest.mock import MagicMock, Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from nx.core import Service, relay_candidates
 from nx.desktop import Bridge, system_prefers_dark
-from nx.desktop_resume import attempt_continuation, navigate_existing_task, title_prefix
+from nx.adapters.desktop import navigate_existing_task, title_prefix
 from nx.history_store import read_only
-from nx.limit_watch import UsageLimitWatcher
+from nx.turns import UsageLimitWatcher
 from nx.quota_policy import complete_windows, fresh_windows, sanitize_cached_account
-from nx.resume_flow import ResumeCoordinator
 from nx.settings import normalize_settings, valid_setting
 from nx.storage import Accounts, Paths, State, atomic_bytes, identity
 
@@ -60,11 +59,6 @@ class TemporaryCase(unittest.TestCase):
         self.stop = threading.Event()
         self.addCleanup(self.stop.set)
 
-    def coordinator(self):
-        return ResumeCoordinator(self.paths, lambda: 'b@example.com', self.stop,
-                                 Mock(), Mock(), threading.Lock(),
-                                 settings=lambda: {'auto_relay': True, 'task_continuation': True,
-                                                   'resume_message': '继续'})
 
     @staticmethod
     def event(**extras):
@@ -223,104 +217,17 @@ class StorageRecoveryTests(TemporaryCase):
         self.assertEqual(identity(self.paths.auth)[1], 'another-workspace')
 
 
-class ResumeDurabilityTests(TemporaryCase):
-    def ready_session(self, c):
-        ident = c.prepare('a@example.com', 'b@example.com', 'manual', [self.event()])
-        c.switched(ident)
-        return ident
-
-    def test_ready_is_not_returned_before_durable_intent(self):
-        c = self.coordinator(); self.ready_session(c)
-        with patch('nx.resume_flow.atomic_bytes', side_effect=PermissionError('disk full')):
-            with self.assertRaises(PermissionError): c._ready()
-        self.assertEqual(c.sessions[0]['items'][0]['state'], 'waiting')
-        self.assertEqual(json.loads(c.path.read_bytes())['sessions'][0]['items'][0]['state'], 'waiting')
-
-    def test_result_commit_retries_disk_not_desktop_effect(self):
-        c = self.coordinator(); ident = self.ready_session(c)
-        actual = atomic_bytes
-        failures, writes = [], []
-        def flaky(path, raw):
-            document = json.loads(raw)
-            status = document['sessions'][-1]['items'][0]['state']
-            writes.append(status)
-            if status == 'done' and not failures:
-                failures.append(True)
-                raise PermissionError('transient reader lock')
-            actual(path, raw)
-        with patch('nx.resume_flow.atomic_bytes', side_effect=flaky), \
-             patch('nx.resume_flow.attempt_continuation', return_value=('done', 'new_turn_observed')) as effect:
-            c.start()
-            end = time.monotonic() + 4
-            while c.sessions[0]['phase'] != 'done' and time.monotonic() < end: time.sleep(.01)
-            self.stop.set(); c.wake.set(); c.worker.join(3)
-        self.assertEqual(effect.call_count, 1)
-        self.assertEqual(writes.count('done'), 2)
-        self.assertEqual(c.sessions[0]['phase'], 'done')
-        self.assertEqual(json.loads(c.path.read_bytes())['sessions'][0]['items'][0]['attempts'], 1)
-
-    def test_restart_of_acting_item_is_uncertain_never_queued(self):
-        c = self.coordinator(); self.ready_session(c); c._ready()
-        recovered = self.coordinator()
-        self.assertEqual(recovered.sessions[0]['items'][0]['reason'], 'action_outcome_unknown')
-        self.assertIsNone(recovered._ready())
-        self.assertFalse(recovered.retry_task(recovered.sessions[0]['id'], THREAD)['ok'])
-
-    def test_clear_history_preserves_active_and_pending_items(self):
-        c = self.coordinator()
-        ident = self.ready_session(c)
-        c.note_limit_events([self.event(thread_id='ea10a953-d3a4-53b9-b010-6361794c2a22')],
-                            'b@example.com', True)
-        old = copy.deepcopy(c.sessions[0]); old.update(id='old', phase='failed')
-        old['items'][0].update(state='failed', reason='unrelated_failure')
-        c.sessions.append(old); c._save()
-        self.assertEqual(c.clear_history()['removed'], 1)
-        self.assertEqual([s['id'] for s in c.sessions], [ident])
-        self.assertEqual(len(c.pending), 1)
-        self.assertEqual(self.coordinator().sessions[0]['id'], ident)
-
-    def test_terminal_retention_remains_bounded_with_more_than_twenty_active(self):
-        c = self.coordinator(); stamp = time.time()
-        def session(n, active):
-            return {'id': f'{active}-{n}', 'created_at': stamp, 'updated_at': stamp-n,
-                    'phase': 'resuming' if active else 'done', 'target': 'b@example.com',
-                    'items': [{**c._item(self.event()), 'state': 'waiting' if active else 'done'}]}
-        c.sessions = [session(n, active) for active, count in ((True, 25), (False, 32)) for n in range(count)]
-        c._save()
-        self.assertEqual(sum(s['phase']=='resuming' for s in c.sessions), 25)
-        self.assertEqual(sum(s['phase']=='done' for s in c.sessions), 20)
-        self.assertIn('False-0', {s['id'] for s in c.sessions})
-        self.assertNotIn('False-31', {s['id'] for s in c.sessions})
-        detail = c.details()
-        self.assertEqual([s['updated_at'] for s in detail], sorted((s['updated_at'] for s in detail), reverse=True))
-
-    def test_corrupt_resume_journal_kept_for_diagnostics(self):
-        path = self.paths.data/'resume.json'; path.write_bytes(b'broken resume metadata')
-        c = self.coordinator()
-        self.assertEqual(c.recovery_path.read_bytes(), b'broken resume metadata')
-        self.assertEqual(c.details(), [])
-        self.assertIsNone(c._ready())
-
-    def test_malformed_persisted_tasks_are_not_executable(self):
-        path = self.paths.data/'resume.json'
-        path.write_text(json.dumps({'sessions': [None, {'id': 'broken', 'items': [True,
-            {'thread_id': '../../bad', 'turn_id': TURN}], 'phase': 'resuming'}], 'pending': [True, {}]}))
-        c = self.coordinator()
-        self.assertEqual(c.pending, [])
-        self.assertIsNone(c._ready())
-
-
 class WatcherTransactionTests(TemporaryCase):
     def database(self):
         self.paths.home.mkdir()
         self.path = self.paths.home/'thread_history_1.sqlite'
         with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute('CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,status TEXT,error_json TEXT,started_at INTEGER,completed_at INTEGER)')
+            db.execute('CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,status TEXT,error_json TEXT,started_at INTEGER,completed_at INTEGER,rollout_ordinal INTEGER)')
         self.watcher = UsageLimitWatcher(self.paths.home); self.assertTrue(self.watcher.prime())
 
     def insert(self, count=1, stamp=100):
         with closing(sqlite3.connect(self.path)) as db, db:
-            db.executemany('INSERT INTO thread_turns VALUES(?,?,?,?,?,?)', [
+            db.executemany('INSERT INTO thread_turns VALUES(?,?,?,?,?,?,1)', [
                 (f'task-{i}', f'turn-{i}', 'failed', '{"codexErrorInfo":"usageLimitExceeded"}', 1, stamp)
                 for i in range(count)])
 
@@ -341,7 +248,7 @@ class WatcherTransactionTests(TemporaryCase):
 
     def test_database_failure_is_recoverable_next_poll(self):
         self.database(); self.insert()
-        with patch('nx.limit_watch.read_only', side_effect=sqlite3.OperationalError('locked')):
+        with patch('nx.turns.read_only', side_effect=sqlite3.OperationalError('locked')):
             self.assertEqual(self.watcher.poll(), [])
         self.assertEqual(len(self.watcher.poll()), 1)
 
@@ -358,46 +265,9 @@ class ExistingDesktopSafetyTests(TemporaryCase):
         atomic_bytes(self.paths.auth, credential('b@example.com'))
         self.record = {'turn_id': TURN, 'status': 'interrupted', 'error': None}
 
-    def attempt(self, output=None, error=None, stop=None):
-        with patch('nx.desktop_resume.latest_turn', return_value=self.record), \
-             patch('nx.desktop_resume.title_prefix', return_value='A unique task'), \
-             patch('nx.desktop_resume.subprocess.run', return_value=output, side_effect=error) as run:
-            result = attempt_continuation(self.paths.home, self.paths.desktop_resume_ps1,
-                                          self.event(expected_account_key=__import__('nx.storage',fromlist=['account_identity_key']).account_identity_key(self.paths.auth, 'b@example.com')), stop or self.stop, Mock())
-        return result, run
-
-    def test_timeout_is_uncertain_and_cannot_be_retried(self):
-        result, _ = self.attempt(error=subprocess.TimeoutExpired('powershell', 28))
-        self.assertEqual(result, ('failed', 'action_outcome_unknown'))
-
-    def test_missing_native_action_is_terminal_without_input(self):
-        for reason in ('native_continue_unavailable', 'native_continue_not_ready',
-                       'native_continue_ambiguous', 'account_changed', 'continuation_disabled'):
-            with self.subTest(reason=reason):
-                result, run = self.attempt(output=Mock(stdout='skip:'+reason, returncode=2))
-                self.assertEqual(result, ('failed', reason))
-                self.assertNotIn('-Message', run.call_args.args[0])
-                self.assertIn('-ExpectedAuthHash', run.call_args.args[0])
-
-    def test_helper_start_failure_is_terminal_without_duplicate_effect(self):
-        result, _ = self.attempt(error=FileNotFoundError('powershell'))
-        self.assertEqual(result, ('failed', 'desktop_not_running'))
-
-    def test_unknown_helper_output_does_not_claim_success_or_retry(self):
-        for label in ('', 'invoked:unexpected', 'uncertain:desktop_error'):
-            with self.subTest(label=label):
-                result, _ = self.attempt(output=Mock(stdout=label, returncode=0))
-                self.assertEqual(result, ('failed', 'action_outcome_unknown'))
-
-    def test_native_invocation_without_observed_turn_is_not_reissued(self):
-        stop = Mock(); stop.is_set.return_value=False; stop.wait.return_value=False
-        result, run = self.attempt(output=Mock(stdout='clicked:native_continue', returncode=0), stop=stop)
-        self.assertEqual(result, ('failed', 'start_not_observed'))
-        run.assert_called_once()
-
     def test_open_task_uses_pinned_navigation_helper_not_protocol_handler(self):
-        with patch('nx.desktop_resume.title_prefix', return_value='Unique task'), \
-             patch('nx.desktop_resume.subprocess.run', return_value=Mock(stdout='opened:existing_task',returncode=0)) as run:
+        with patch('nx.adapters.desktop.title_prefix', return_value='Unique task'), \
+             patch('nx.adapters.desktop.subprocess.run', return_value=Mock(stdout='opened:existing_task',returncode=0)) as run:
             self.assertTrue(navigate_existing_task(self.paths.home,self.paths.desktop_resume_ps1,THREAD)['ok'])
         self.assertIn('-NavigateOnly', run.call_args.args[0])
         self.assertNotIn('-SettingsFile', run.call_args.args[0])
@@ -406,7 +276,7 @@ class ExistingDesktopSafetyTests(TemporaryCase):
         service = SimpleNamespace(get_resume_details=lambda:[{'items':[self.event()]}],
                                   desktop_gate=threading.Lock(),paths=self.paths)
         bridge = Bridge(service, None)
-        with patch('nx.desktop_resume.navigate_existing_task') as navigate:
+        with patch('nx.adapters.desktop.navigate_existing_task') as navigate:
             self.assertFalse(bridge.open_resume_task('bad-id')['ok'])
             self.assertFalse(bridge.open_resume_task(TURN)['ok'])
             service.desktop_gate.acquire()

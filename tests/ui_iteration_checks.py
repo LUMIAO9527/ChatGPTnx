@@ -23,7 +23,7 @@ CASES = [
 ('credits/precision-kept', 'open=detail&scenario=credits-precise', r'''()=>document.querySelector('.detail-compact').textContent.includes('123456789012345.6789')'''),
 ('credits/malformed-does-not-spoil-detail', 'open=detail&scenario=credits-invalid', r'''()=>document.querySelector('.reset-summary .right strong').textContent.endsWith(' · 数据异常')&&document.querySelectorAll('#sheet .quota-bars .track').length===2'''),
 ('credits/current-detail-fits-normal-frame', 'open=detail&scenario=detail-dense', r'''()=>{const b=document.querySelector('.sheet-body');return b.scrollHeight<=b.clientHeight+1;}'''),
-('usage/single-account-fits', 'open=usage&email=work-01%40example.com', r'''()=>{const b=document.querySelector('.sheet-body');return b.scrollHeight<=b.clientHeight+1;}'''),
+('usage/single-account-scrolls-to-back', 'open=usage&email=work-01%40example.com', r'''()=>{const b=document.querySelector('.sheet-body');b.scrollTop=b.scrollHeight;const r=b.querySelector('.usage-bottom-back').getBoundingClientRect();return r.bottom<=b.getBoundingClientRect().bottom+1&&r.top>=b.getBoundingClientRect().top&&b.scrollWidth<=b.clientWidth+1;}'''),
 ('demo/reset-invalidates-late-operations', '', r'''async()=>{await NXDemo.call('switch','work-02@example.com');NXDemo.scenario('first-run');await new Promise(r=>setTimeout(r,1650));return NXDemo.state().accounts.length===0&&NXDemo.state().current===null;}'''),
 ('demo/add-login-auto-save-roundtrip', 'open=add', r'''async()=>{
  document.querySelector('[data-action="start-add"]').click();await new Promise(r=>setTimeout(r,1100));NXDemo.simulate('login');await NXPreview.refresh();

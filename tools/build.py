@@ -19,7 +19,6 @@ sys.path.insert(0, str(ROOT / 'src'))
 from nx.design import PANEL_CONFIG as CONFIG
 from nx.version import APP_VERSION
 from nx.account_meta import ALIAS_LIMIT
-from nx.resume_policy import ATTENTION_REASONS, RETRYABLE_REASONS
 from screen_catalog import CASES
 
 STYLES = ('tokens.css', 'common.css', 'feedback.css', 'material.css', 'remote.css')
@@ -30,7 +29,7 @@ def ui_source_digest():
     """One fingerprint for capture and gallery, including injected native policy."""
     sources = sorted((ROOT / 'src/ui').rglob('*')) + [
         ROOT/'tools/screen_catalog.py', ROOT/'src/nx/design.py',
-        ROOT/'src/nx/version.py', ROOT/'src/nx/resume_policy.py', ROOT/'src/nx/account_meta.py',
+        ROOT/'src/nx/version.py', ROOT/'src/nx/account_meta.py',
         ROOT/'src/assets/nx-mark.svg', ROOT/'src/assets/support-alipay.png', ROOT/'tools/build.py']
     return hashlib.sha256(b''.join(p.read_bytes() for p in sources if p.is_file())).hexdigest()
 
@@ -48,12 +47,11 @@ def panel(*, demo=False, proposal=None):
         raise RuntimeError('demonstration data leaked into production panel')
     brand = 'window.NX_BRAND_MARK='+json.dumps((ROOT/'src/assets/nx-mark.svg').read_text(encoding='utf-8').strip())+';\n'
     brand += 'window.NX_SUPPORT_QR='+json.dumps('data:image/png;base64,' + base64.b64encode((ROOT/'src/assets/support-alipay.png').read_bytes()).decode('ascii'))+';\n'
-    policy='window.NX_RESUME_POLICY='+json.dumps({'attention':sorted(ATTENTION_REASONS),'retryable':sorted(RETRYABLE_REASONS)})+';\n'
     catalog = 'window.NX_CATALOG='+json.dumps(CASES,ensure_ascii=False)+';\n' if demo else ''
     body_class = 'demo' if demo else 'live'
     return f'''<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>n× · ChatGPTnx</title><style>{css}</style></head>
-<body class="{body_class}"><div id="app"></div><script>window.NX_CONFIG=Object.freeze({json.dumps(cfg, ensure_ascii=False)});\n{brand}{policy}{catalog}{js}</script></body></html>'''
+<body class="{body_class}"><div id="app"></div><script>window.NX_CONFIG=Object.freeze({json.dumps(cfg, ensure_ascii=False)});\n{brand}{catalog}{js}</script></body></html>'''
 
 
 def windows_version():

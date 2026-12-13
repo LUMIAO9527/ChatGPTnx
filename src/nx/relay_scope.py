@@ -167,11 +167,18 @@ class OrcaProfiles:
         env = {key: value for key, value in os.environ.items()
                if key not in ('ORCA_ENVIRONMENT', 'ORCA_PAIRING_CODE')}
         try:
-            result = subprocess.run([str(self.executable), *args, '--json'],
-                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                timeout=8, creationflags=0x08000000 if os.name == 'nt' else 0)
-            reply = json.loads(result.stdout)
-            if result.returncode or not isinstance(reply, dict) or reply.get('ok') is not True:
+            try:
+                result = subprocess.run([str(self.executable), *args, '--json'],
+                    env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    timeout=8, creationflags=0x08000000 if os.name == 'nt' else 0)
+                reply = json.loads(result.stdout)
+                failed = result.returncode != 0
+            except subprocess.TimeoutExpired as timeout:
+                # A timed-out CLI may already have flushed its structured error.
+                # Never infer an ID from a partial frame or free-form diagnostics.
+                reply = json.loads(timeout.stdout or b'{}')
+                failed = True
+            if failed or not isinstance(reply, dict) or reply.get('ok') is not True:
                 if args[:2] == ('agent', 'send') and isinstance(reply, dict):
                     error = reply.get('error')
                     data = error.get('data') if isinstance(error, dict) else None

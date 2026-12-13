@@ -56,7 +56,7 @@ fs.mkdirSync(output,{recursive:true});
         await page.waitForFunction(email=>NXDemo.state().hotkeys.find(item=>item.email===email).shortcut===null,email);
         assert((await keycap.innerText()).includes('设置'));
       });
-      await load('open=settings&scenario=resume-history&expand=resume-history');
+      await load('open=settings&scenario=resume-auto-blocked&expand=resume-history');
       await check('full-width-history-hover-and-single-retry',async()=>{
         const retry=page.locator('.resume-inline-retry').first(),row=retry.locator('..').locator('..');
         await retry.scrollIntoViewIfNeeded();await page.mouse.move(0,0);

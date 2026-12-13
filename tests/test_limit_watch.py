@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from nx.limit_watch import UsageLimitWatcher
+from nx.turns import UsageLimitWatcher
 
 
 @contextmanager
@@ -64,7 +64,7 @@ class LimitWatcherTests(unittest.TestCase):
                                     writer.commit()
                             return result
                     yield Connection()
-            with patch('nx.limit_watch.read_only', concurrent_read):
+            with patch('nx.turns.read_only', concurrent_read):
                 self.assertEqual(watcher.poll(), [])
             self.assertEqual([e['turn_id'] for e in watcher.poll()], ['new'])
             self.assertEqual(watcher.poll(), [])
