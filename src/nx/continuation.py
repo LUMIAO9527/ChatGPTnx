@@ -54,6 +54,8 @@ class Continuation:
         self.recovery_path = self.store.recovery_path
         self.wake = threading.Event()
         self.worker = None
+        self.retry_pending = {}
+        self.retry_cache = {}
         for fact in self.store.data['switches']:
             service.model_relay.switched(fact['models'], fact['switch_at'])
             if fact['balance'] or fact['models']:
@@ -123,7 +125,14 @@ class Continuation:
                 raise Blocked('任务别名存在不同回合')
         if not record or record['turn_id'] != row['turn_id']:
             raise Blocked('未确认原回合仍为最新')
-        cause = classify(home, thread, record)
+        with LOCK:
+            switches = self.store.data['switches']
+            last = switches[-1] if switches else {}
+        cause = classify(home, thread, record, switch=last, channel=channel)
+        if row.get('failure_kind') == 'interrupted' and any(
+                not last.get(k) or last[k] != row.get(k)
+                for k in ('operation_id', 'origin_auth_sha', 'target_auth_sha', 'switch_at')):
+            raise Blocked('未确认中断原因')
         if not cause or any(row.get(k) != v for k, v in cause.items()):
             raise Blocked('回合状态已变化')
         return channel, info
@@ -170,6 +179,13 @@ class Continuation:
                     continue
                 switches = self.store.data['switches']
                 last = switches[-1] if switches else {}
+            if event.get('failure_kind') == 'interrupted':
+                record = latest_turn(home, raw)
+                cause = classify(home, raw, record, switch=last, channel=route(home, info))
+                if (cause.get('failure_kind') != 'interrupted' or record['turn_id'] != event['turn_id']
+                        or origin != last['target'] or fingerprint(self.paths.auth) != last['target_auth_sha']):
+                    continue
+                event = dict(event, **cause)
             chain = previous.get('chain', []) if previous.get('linked') == event['turn_id'] else []
             now = time.time()
             row = dict(event, thread_id=thread, history_id=raw, route=route(home, info), origin=origin,
@@ -348,6 +364,7 @@ class Continuation:
     def retry_task(self, revision, thread, confirm=False):
         with self.service.desktop_gate:
             with LOCK:
+                self.retry_cache.pop(revision, None)
                 row = self.store.data['work'].get(thread, {}).copy()
             if row.get('revision') == revision and revision and not row.get('hidden'):
                 if confirm is True and row.get('unresolved'):
@@ -452,6 +469,48 @@ class Continuation:
             else:
                 continue
             self.service.notify()
+        self._probe_retry()
+
+    def _probe_retry(self):
+        # One requested probe per worker tick, after queued sends.
+        with LOCK:
+            if not self.retry_pending:
+                return
+            revision = next(iter(self.retry_pending))
+            thread = self.retry_pending[revision]
+        with self.service.desktop_gate:
+            with LOCK:
+                self.retry_pending.pop(revision, None)
+                row = self.store.data['work'].get(thread, {}).copy()
+            if row.get('revision') != revision or row['state'] != 'blocked':
+                return
+            try:
+                self.inspect(row)
+                ready = True
+            except Exception:
+                ready = False
+            with LOCK:
+                now = time.monotonic()
+                self.retry_cache = {k:v for k,v in self.retry_cache.items() if v[0] > now}
+                self.retry_cache[revision] = (now + 10, ready)
+
+    def _retry_ready(self, row):
+        revision = row['revision']
+        with LOCK:
+            if self.store.data['work'].get(row['thread_id'], {}).get('revision') != revision:
+                return False
+            if row.get('route') != 'cli':
+                expiry, ready = self.retry_cache.get(revision, (0, False))
+                if expiry <= time.monotonic():
+                    if revision not in self.retry_pending:
+                        self.retry_pending[revision] = row['thread_id']
+                        self.wake.set()
+                    return False
+                return (ready and not self.stop.is_set() and not self.service.desktop_transitioning()
+                        and self.settings()['task_continuation']
+                        and fingerprint(self.paths.auth) == row['target_auth_sha'])
+        self.inspect(row)
+        return True
 
     def start(self):
         if self.worker or self.store.blocked:
@@ -475,8 +534,8 @@ class Continuation:
         retry = None
         if state == 'blocked' and row.get('target') and not sub:
             try:
-                self.inspect(row)
-                retry = 'retry'
+                if self._retry_ready(row):
+                    retry = 'retry'
             except Exception:
                 pass
         return dict(thread_id=thread, revision=row['revision'], state=state, note=row['note'],

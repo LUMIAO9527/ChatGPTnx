@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from .history_store import latest_database, read_only
 from .diagnostics import exception_location
+from .quota_policy import number
 from .task_metadata import continuation_channel, task_exclusion, task_metadata
 
 MODEL = r'[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}'
@@ -129,9 +130,9 @@ def latest_turn(home, thread_id, turn_id=None):
     if not row:
         return None
     try:
-        error = json.loads(row[2]) if row[2] else None
+        error = json.loads(row[2]) if row[2] is not None else None
     except (TypeError, ValueError):
-        error = None
+        return None
     return {'turn_id': row[0], 'status': row[1], 'error': error,
             'started_at': row[3], 'completed_at': row[4]}
 
@@ -175,14 +176,53 @@ def message_resume_eligible(error):
     return turn_failure_reason(error) in ('resumed_turn_limit', 'model_not_supported')
 
 
-def classify(home, thread, record):
+def _stop_or_unreadable(home, thread, turn):
+    """A turn_aborted event may be the only stop evidence in desktop history."""
+    try:
+        with read_only(latest_database(home, 'state_*.sqlite')) as db:
+            if 'rollout_path' not in {r[1] for r in db.execute('PRAGMA table_info(threads)')}:
+                return False
+            row = db.execute('SELECT rollout_path FROM threads WHERE id=?', (thread,)).fetchone()
+        if not row or not row[0]:
+            return False
+        path = Path(row[0]).resolve()
+        if not path.is_relative_to((Path(home) / 'sessions').resolve()) or path.suffix != '.jsonl':
+            return True
+        with path.open('rb') as stream:
+            stream.seek(max(0, path.stat().st_size - 1024 * 1024))
+            for line in stream:
+                if b'turn_aborted' not in line:
+                    continue
+                entry = json.loads(line)
+                payload = entry.get('payload') or {}
+                if (entry.get('type') == 'event_msg' and payload.get('type') == 'turn_aborted'
+                        and payload.get('turn_id') in (None, turn)):
+                    return True
+    except (OSError, sqlite3.Error, AttributeError, TypeError, ValueError):
+        return True
+    return False
+
+
+def classify(home, thread, record, *, switch=None, channel=None):
     if not record:
         return {}
     error = record.get('error')
     if record['status'] == 'interrupted':
-        # Interruptions need an explicit causal link, never just temporal overlap.
-        operation = error.get('switchOperationId') if isinstance(error, dict) else None
-        return dict(failure_kind='interrupted', operation=operation) if operation else {}
+        if channel != 'desktop' or not switch or not switch.get('operation_id'):
+            return {}
+        # Reject explicit stops and unknown diagnostics alike. Allow only a
+        # short projection delay after the committed credential replacement.
+        start, at, end = record.get('started_at'), switch.get('switch_at'), record.get('completed_at')
+        if (error not in (None, {}, {'switchOperationId': switch['operation_id']})
+                or not all(number(t) for t in (start, at, end))
+                or not 0 < start <= at <= end <= at + 10
+                or not switch.get('origin_auth_sha') or not switch.get('target_auth_sha')
+                or switch['origin_auth_sha'] == switch['target_auth_sha']
+                or not switch.get('origin') or switch['origin'] == switch.get('target')
+                or _stop_or_unreadable(home, thread, record['turn_id'])):
+            return {}
+        return dict(failure_kind='interrupted', operation=switch['operation_id'],
+                    started_at=start, completed_at=end)
     if record['status'] != 'failed' or not message_resume_eligible(error):
         return {}
     if turn_failure_reason(error) == 'model_not_supported':
@@ -264,10 +304,13 @@ class UsageLimitWatcher:
                 seen.add(key)
                 continue
             try:
-                error = json.loads(raw)
+                error = json.loads(raw) if raw is not None else None
             except (TypeError, ValueError):
                 continue
-            cause = classify(self.codex_home, thread, dict(turn_id=turn, status=status, error=error))
+            # Consumption takes the desktop gate. The commit may still be
+            # in flight here, so defer attribution until inside that gate.
+            cause = (dict(failure_kind='interrupted') if status == 'interrupted' and self.store
+                     else classify(self.codex_home, thread, dict(turn_id=turn, status=status, error=error)))
             if cause:
                 events.append(dict(thread_id=thread, turn_id=turn, started_at=start or 0,
                                    completed_at=end, **cause))

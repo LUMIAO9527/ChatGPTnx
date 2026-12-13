@@ -97,6 +97,35 @@ class FlowFixture(unittest.TestCase):
 
 
 class Flow(FlowFixture):
+    def advance_chain(self, kinds, next_kind):
+        for index, kind in enumerate(kinds):
+            row = self.flow.rows()[0]
+            self.assertEqual((row['state'], row['chain']), ('queued', kinds[:index]))
+            self.assertEqual(row['failure_kind'], kind)
+            self.flow.recover_current(A)
+            with patch.object(self.flow, 'inspect', return_value=('cli', {}, None, 'continue')):
+                self.flow.tick()
+            self.assertEqual(self.send.call_count, index + 1)
+            follow = dict(event(), thread_id=self.thread,
+                          failure_kind=(kinds + [next_kind])[index+1])
+            self.flow._change(self.flow.rows()[0], linked=follow['turn_id'], unresolved=False)
+            self.flow = Continuation(self.service)
+            self.assertEqual(self.flow.rows()[0]['chain'], kinds[:index+1])
+            self.assertEqual(self.flow.details()[0]['items'][0]['remaining'], 2-index)
+            with patch.object(self.flow, '_source', return_value='cli'):
+                self.flow.note_limit_events([follow], A, True)
+        row = self.flow.rows()[0]
+        self.assertEqual((row['state'], row['note']), ('blocked', '已达接力次数上限'))
+        self.flow.recover_current(A)
+        self.flow.tick()
+        self.assertEqual(self.send.call_count, len(kinds))
+
+    def test_three_sends_then_fourth_blocked_across_restart(self):
+        self.advance_chain(['usage_limit','model_not_supported','usage_limit'], 'model_not_supported')
+
+    def test_two_same_failures_stop_early_across_restart(self):
+        self.advance_chain(['usage_limit'] * 2, 'usage_limit')
+
     def test_no_ready_on_unverified_target(self):
         with self.assertRaises(RuntimeError):
             self.flow.committed(A,B,'auto-limit','source','wrong',[self.e],False)
@@ -209,6 +238,82 @@ class Flow(FlowFixture):
 
 class DesktopFlow(FlowFixture):
     originator = 'Codex Desktop'
+
+    def interrupt(self, delay=1, error=None):
+        watcher = UsageLimitWatcher(self.paths.home, self.flow.store)
+        self.assertTrue(watcher.prime())
+        self.switch()
+        at = self.flow.store.data['switches'][-1]['switch_at']
+        turn = str(uuid4())
+        with closing(sqlite3.connect(self.history)) as db, db:
+            db.execute("INSERT INTO thread_turns VALUES (?,?,2,'interrupted',?,?,?)",
+                       (self.thread, turn, error, at-5, at+delay))
+        watcher.audit = 0
+        watcher.poll(self.service._record_usage_limit_events)
+        return turn
+
+    def test_interrupted_native_once(self):
+        turn = self.interrupt()
+        row = self.flow.rows()[0]
+        self.assertEqual(row['turn_id'], turn)
+        self.assertEqual(row['operation'], self.flow.store.data['switches'][-1]['operation_id'])
+        with patch.object(desktop, 'title_prefix', return_value='unique'), patch.object(
+                desktop, '_invoke', side_effect=[Mock(returncode=0, stdout='ready:native_continue'),
+                                                Mock(returncode=0, stdout='clicked:native_continue')]) as run, patch.object(
+                desktop.app_bridge, 'resume_existing') as bridge:
+            self.flow.tick()
+            self.flow.dispatch(row)
+            self.assertEqual(['-DryRun' in c.args[0] for c in run.call_args_list], [True, False])
+            self.assertTrue(Store(self.paths.data).consumed(row))
+            bridge.assert_not_called()
+            self.send.assert_not_called()
+
+    def test_stop_before_switch(self):
+        self.assert_no_continue(-1)
+
+    def test_stop_after_window(self):
+        self.assert_no_continue(11)
+
+    def test_explicit_stop_in_window(self):
+        self.assert_no_continue(1, '{"reason":"user_stop"}')
+
+    def test_late_rollout_stop_vetoes_click(self):
+        turn = self.interrupt()
+        path = self.paths.home / 'sessions' / 'stop.jsonl'
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(dict(type='event_msg', payload=dict(
+            type='turn_aborted', turn_id=turn, reason='interrupted'))))
+        with closing(sqlite3.connect(self.paths.home/'state_5.sqlite')) as db, db:
+            db.execute('ALTER TABLE threads ADD COLUMN rollout_path')
+            db.execute('UPDATE threads SET rollout_path=?', (str(path),))
+        with patch.object(desktop, '_invoke') as run:
+            self.flow.tick()
+            run.assert_not_called()
+            self.assertEqual(self.flow.rows()[0]['state'], 'blocked')
+
+    def assert_no_continue(self, delay, error=None):
+        turn = self.interrupt(delay, error)
+        self.assertNotEqual(self.flow.rows()[0]['turn_id'], turn)
+        with patch.object(desktop, '_invoke') as run:
+            self.flow.tick()
+            run.assert_not_called()
+
+    def test_details_only_reads_background_retry_probe(self):
+        self.interrupt()
+        self.flow._change(self.flow.rows()[0], state='blocked')
+        def item():
+            return self.service.get_resume_details()[0]['items'][0]
+        with patch.object(desktop, 'title_prefix', return_value='unique'), patch.object(
+                desktop, '_invoke', return_value=Mock(returncode=0, stdout='ready:native_continue')) as run:
+            self.assertIsNone(item()['retry_action'])
+            run.assert_not_called()
+            self.flow.tick()
+            self.assertEqual(item()['retry_action'], 'retry')
+            self.assertEqual(run.call_count, 1)
+            run.return_value = Mock(returncode=1, stdout='')
+            self.assertFalse(self.flow.retry_task(item()['revision'], self.thread)['ok'])
+            self.assertIsNone(item()['retry_action'])
+            self.assertEqual(run.call_count, 2)
 
     def test_desktop_dry_run_pins_one_native_action(self):
         self.switch()
