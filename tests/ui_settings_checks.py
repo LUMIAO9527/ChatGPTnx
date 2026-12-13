@@ -32,31 +32,15 @@ CASES = [
     }'''),
 ('expiry/plain-text-and-stable-actions', 'open=detail&scenario=member-none', r'''async()=>{const n=document.querySelector('.detail-expiry-note'),y=document.querySelector('.danger-row').getBoundingClientRect().top;n.click();if(NXPreview.info().page!=='detail'||n.tagName!=='DIV')return false;document.querySelector('.account-editor summary').click();document.querySelector('#manual-date').value='2027-01-11';document.querySelector('[data-action="save-expiry"]').click();await new Promise(r=>setTimeout(r,80));document.querySelector('.account-editor summary').click();return document.querySelector('.detail-expiry-note').textContent.includes('2027/01/11')&&document.querySelector('.danger-row').getBoundingClientRect().top===y;}'''),
 ('inline/relay-opens-without-third-level', 'open=automation', r'''async()=>{const s='[data-disclosure="relay"]';document.querySelector(s+' > summary').click();await new Promise(r=>setTimeout(r,60));const good=NXPreview.info().page==='settings'&&document.querySelector(s).open&&document.querySelector(s+' [data-key="auto_relay"]')&&document.querySelector(s+' > summary span').textContent==='自动接力';document.querySelector(s+' > summary').click();await new Promise(r=>setTimeout(r,20));return good&&!document.querySelector(s).open;}'''),
-('relay/terminal-options-live-inside-auto-relay', 'open=automation', r'''async()=>{
-      const section='[data-disclosure="relay"]';
-      document.querySelector(section+' > summary').click();
+('relay/switch-label-and-no-directory-control', 'open=automation', r'''async()=>{
+      const section=document.querySelector('[data-disclosure="relay"]');
+      section.querySelector('summary').click();
       await new Promise(r=>setTimeout(r,60));
-      const body=document.querySelector(section),text=document.querySelector('.settings-body').textContent;
-      const field=body.querySelector('#terminal-profiles');
-      return !document.querySelector('[data-disclosure="terminal-relay"]')&&!text.includes('终端接力')&&!body.textContent.includes('Orca')
-        &&!!field&&field.value===''&&field.placeholder==='留空使用默认目录'
-        &&body.querySelector('.relay-terminal-head span').textContent==='自定义 Codex 配置目录'
-        &&body.querySelector('.toggle-line > span').textContent.includes('桌面与终端')
-        &&!body.querySelector('.relay-terminal-notice')&&NXPreview.info().page==='settings';
-    }'''),
-('relay/custom-directory-saves-in-place', 'open=automation', r'''async()=>{
-      const section='[data-disclosure="relay"]';
-      document.querySelector(section+' > summary').click();
-      await new Promise(r=>setTimeout(r,40));
-      const field=document.querySelector('#terminal-profiles');
-      field.value='D:\\Codex-Profiles';
-      field.dispatchEvent(new Event('input',{bubbles:true}));
-      document.querySelector('[data-action="save-terminal-profiles"]').click();
-      await new Promise(r=>setTimeout(r,120));
-      return NXDemo.state().settings.terminal_profiles==='D:\\Codex-Profiles'
-        &&NXPreview.info().page==='settings'&&document.querySelector(section).open
-        &&document.querySelector('#terminal-profiles').value==='D:\\Codex-Profiles'
-        &&!document.querySelector('#terminal-profile-error').textContent;
+      const label='自动接力';
+      return section.open&&section.querySelector('.toggle-line > span').textContent===label
+        &&section.querySelector('[data-key="auto_relay"]').getAttribute('aria-label')===label
+        &&!section.querySelector('input, [data-action="save-terminal-profiles"]')
+        &&!section.querySelector('.relay-terminal-notice')&&NXPreview.info().page==='settings';
     }'''),
 ('relay/avoided-notice-is-one-line-and-generic', 'open=automation&scenario=terminal-avoided', r'''async()=>{
       const section='[data-disclosure="relay"]';

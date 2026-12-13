@@ -9,22 +9,13 @@ window.NXSettingsContent = (()=>{
   function collection(c,key,items,render) {
     return window.NXComponents.pagedList(c,key,items,render);
   }
-  function terminalConfig(c) {
-    const {data,ui}=c;
-    return `<div class="relay-terminal-config"><div class="relay-terminal-head"><span>自定义 Codex 配置目录</span><span class="toggle-note">可选</span></div>`
-      +window.NXEditors.row({id:'terminal-profiles',label:'自定义 Codex 配置目录',placeholder:'留空使用默认目录',
-        value:ui.terminalProfilesDraft??data.settings.terminal_profiles,action:'save-terminal-profiles',
-        max:2048,errorId:'terminal-profile-error'})
-      +'<span id="terminal-profile-error" class="field-feedback" role="alert"></span></div>';
-  }
   function relayNotice(c) {
     const text=c.data.terminal_relay?.notice;
     return text?`<p class="relay-terminal-notice" role="status">${c.esc(text)}</p>`:'';
   }
   function relay(c) {
     const {data,esc,name,plan,icon}=c,excluded=new Set(data.settings.auto_relay_excluded||[]);
-    return `<div class="relay-account-list">${collection(c,'relay',data.accounts,a=>`<div class="relay-account-row collection-row"><span class="relay-account-identity"><span class="relay-account-name" title="${esc(name(a))} · ${esc(a.email)}">${esc(name(a))}</span><span class="badge">${esc(plan(a.plan))}</span></span>${c.selectionButton({label:name(a)+'参与自动接力',checked:!excluded.has(a.email),action:'auto-relay-account',email:a.email})}</div>`)}</div>`
-      +terminalConfig(c);
+    return `<div class="relay-account-list">${collection(c,'relay',data.accounts,a=>`<div class="relay-account-row collection-row"><span class="relay-account-identity"><span class="relay-account-name" title="${esc(name(a))} · ${esc(a.email)}">${esc(name(a))}</span><span class="badge">${esc(plan(a.plan))}</span></span>${c.selectionButton({label:name(a)+'参与自动接力',checked:!excluded.has(a.email),action:'auto-relay-account',email:a.email})}</div>`)}</div>`;
   }
   function hotkeys(c) {
     const {data,ui,esc,name,hotkeyLabel}=c;

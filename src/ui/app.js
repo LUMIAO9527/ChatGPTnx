@@ -17,13 +17,12 @@
          notificationSettings, quotaSummary, quotaColumns, remaining, displayWindows, readableQuota, planLabel, accountName, accountChoice, creditValue, brandMark, avatar, accountIdentity} = window.NXComponents;
   const defaults = {appearance:'system', window_material:'glass', autostart:false,
     auto_relay:false, auto_relay_excluded:[], early_anchor:false, early_anchor_accounts:[], task_continuation:true, resume_message:'继续',
-    terminal_profiles:'',
     notify_credential:true, notify_low:false, notify_reset_expiry:true, relay_pick:null};
   let data = {accounts:[], current:null, updated:null, settings:{...defaults}, hotkeys:[], location:window.NX_SETUP||null};
   let workflowResume = false;
   let lastLoginResult = '';
   const ui = {page:null, email:null, locationTarget:null, history:[], scope:'all', usagePlatform:'all', agentUsage:null, agentUsageDays:null, agentRefreshing:false, days:30, usage:null, usageRevision:-1, submitted:null, recording:null, switchKind:'manual', quotaMetric:'quota', quotaScope:'relay', resumeDetails:[], resumePage:1, resumeClearConfirm:false, resumeClearPending:false, settingsScrollFloor:0, resumeExpanded:new Set(), resumeCollapsed:new Set(), resetExpanded:new Set(), vaultExpanded:new Set(), vaultReveal:null, vaultDraft:'', vaultEditor:null, disclosures:new Set(), collectionPages:{}, inlineLoading:{archives:'idle'}, inlineRequests:{}, messageDraft:null, metaDrafts:new Map(), fieldRevisions:new Map(),
-    binding:null,terminalProfilesDraft:null};
+    binding:null};
   let connected = false, bridgeError = '', acting = false, nativeDialog = false, previousFocus = null, previousFocusKey = null, freshSignature = '', lastErrorId = '', pollTimer = null, panelVisible = !!config.demo;
   let addAccountOpen = false, credentialsExpanded = false, focusGuardRevision = 0;
   const app = $('#app');
@@ -636,7 +635,7 @@
       }
     }
     sheet.dataset.page=ui.page;
-    const oldErrors=preserve?[...sheet.querySelectorAll('#form-error,#credential-error,#terminal-profile-error')].map(node=>[node.id,node.textContent]):[];
+    const oldErrors=preserve?[...sheet.querySelectorAll('#form-error,#credential-error')].map(node=>[node.id,node.textContent]):[];
     const oldFields=[...sheet.querySelectorAll('.field')].map(n=>({node:n,id:n.id,value:n.value,invalid:n.getAttribute('aria-invalid'),focused:n===document.activeElement,start:n.selectionStart,end:n.selectionEnd}));
     const bodyClass=foot&&ui.page!=='update'?`${cls} flow-body`:cls;
     const markup=pageHead(title,headActions)+`<div class="sheet-body ${bodyClass}">${statusRegion()}${body}</div>`+(foot?`<footer class="sheet-foot ${footClass}">${foot}</footer>`:'');
@@ -1024,12 +1023,6 @@
       case 'relay-accounts':show('relay-accounts');break;
       case 'resume-details':await openResumeDetails();break;
       case 'resume-message':show('resume-message');break;
-      case 'save-terminal-profiles':{
-        const path=$('#terminal-profiles').value.trim();
-        await saveInline(b,{id:'terminal-profiles',key:'terminal-profiles',method:'set_preferences',
-          args:[{terminal_profiles:path}],value:path,errorId:'terminal-profile-error',
-          commit:()=>{data.settings.terminal_profiles=path;},clear:()=>{ui.terminalProfilesDraft=null;}});
-        break;}
       case 'save-resume-message':{
         const message=$('#resume-message').value.trim();
         if(!message||[...message].length>200||!/^\P{C}+$/u.test(message)){
@@ -1315,14 +1308,13 @@
       return;
     }
     if(id==='resume-message')ui.messageDraft=event.target.value;
-    if(id==='terminal-profiles')ui.terminalProfilesDraft=event.target.value;
     if(ui.page==='detail'&&['alias','manual-date'].includes(id)){
       const field=id==='alias'?'alias':'subscription_date',draft=ui.metaDrafts.get(ui.email)||{};
       ui.metaDrafts.set(ui.email,{...draft,[field]:event.target.value});
     }
-    const key=id==='resume-message'?'message':id==='terminal-profiles'?id:ui.email+':'+id;
+    const key=id==='resume-message'?'message':ui.email+':'+id;
     ui.fieldRevisions.set(key,(ui.fieldRevisions.get(key)||0)+1);
-    event.target.removeAttribute('aria-invalid');const error=$(id==='terminal-profiles'?'#terminal-profile-error':'#form-error');if(error)error.textContent='';
+    event.target.removeAttribute('aria-invalid');const error=$('#form-error');if(error)error.textContent='';
   });
   function floatTip(el){
     const tip=$('#float-tip');if(!tip||!el?.dataset.floatTip)return;
