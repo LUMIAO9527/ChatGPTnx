@@ -10,10 +10,10 @@
   min-width:0; border:1px solid var(--line); border-radius:var(--radius-card);
   background:var(--surface); color:var(--ink);
 }
-.remote-desktop, .remote-route-detail, .remote-device, .remote-device-copy, .remote-wifi-trust {
+.remote-desktop, .remote-route-detail, .remote-device, .remote-device-copy {
   display:flex; align-items:center; gap:var(--space-4); min-width:0;
 }
-.remote-desktop { padding:var(--space-5) var(--space-6); min-height:54px; }
+.remote-desktop { padding:var(--space-5) var(--space-6); height:54px; }
 .remote-mark {
   display:grid; place-items:center; flex:0 0 var(--height-icon); height:var(--height-icon);
   background:var(--surface-2); border-radius:var(--radius-control); color:var(--muted);
@@ -24,19 +24,10 @@
 .remote-copy { flex:1; display:grid; gap:3px; min-width:0; }
 .remote-copy strong { font-size:var(--font-title); font-weight:650; line-height:var(--line-tight); }
 .remote-copy small { color:var(--muted); font-size:var(--font-small); line-height:1.35; }
-.remote-start.control { --control-size:var(--height-small); width:86px; }
-.remote-up { transform:rotate(-90deg); }
 .remote-picker-content {
-  margin-inline:var(--space-6); border-top:1px solid var(--line);
-  padding-block:var(--space-4) var(--space-5);
+  margin-inline:var(--space-6);
+  padding-block:0 var(--space-4);
 }
-.remote-choice-head {
-  display:flex; align-items:baseline; justify-content:space-between; gap:var(--space-2);
-  margin-bottom:var(--space-3); color:var(--muted); font-size:var(--font-small);
-}
-.remote-choice-head h3 { margin:0; font:inherit; font-weight:550; }
-.remote-choice-head span { font-size:var(--font-caption); }
-
 /* One sliding selection with a real-time state dot per route. */
 .remote-routes.segmented {
   --segment-size:var(--height-icon); --segment-count:2; display:flex; width:100%;
@@ -68,27 +59,28 @@
 .remote-retry { justify-content:center; }
 .remote-desktop > .control, .remote-route-detail > .control, .remote-route-actions > .control { flex:none; }
 
-.remote-expand {
-  display:grid; grid-template-rows:0fr; opacity:0;
-  transition:grid-template-rows 230ms var(--ease), opacity 230ms var(--ease);
-}
-.remote-expand[data-expanded="true"] { grid-template-rows:1fr; opacity:1; }
-.remote-clip { min-height:0; overflow:hidden; }
-.remote-clip > .remote-picker-content { padding-inline:var(--space-1); }
+.remote-stage { display:grid; grid-template-rows:274px; align-items:center; }
+.remote-stage > * { grid-area:1/1; }
+.remote-pair-content[aria-hidden] { visibility:hidden; }
+#remote-trust { height:16px; font-size:var(--font-caption); }
+.remote-address { height:16px; line-height:16px; font-size:var(--font-small); text-align:center;
+  color:var(--muted); white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
+.remote-sharing { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.remote-sharing .control { flex:none; }
+.remote-access + .remote-session { margin-top:8px; }
+.remote-route-detail { flex-direction:column; text-align:center; }
+
 
 /* QR card: route badge, 10px white quiet zone, 14px radius and a dark frame. */
 .remote-pair-content {
   display:grid; grid-template-columns:minmax(0,1fr); width:min(100%,188px);
-  gap:var(--space-3); margin-inline:auto; padding-top:var(--space-4);
+  gap:4px; margin-inline:auto; padding-top:6px;
 }
 .remote-qr-card {
   position:relative; display:grid; justify-items:center; gap:var(--space-3);
   padding:var(--space-5); border:1px solid var(--remote-qr-frame);
   border-radius:14px; background:var(--remote-quiet);
-  transform:translateY(-8px) scale(.94); transform-origin:center top;
-  transition:transform 230ms var(--ease);
 }
-.remote-expand[data-expanded="true"] > .remote-clip > .remote-pair-content > .remote-qr-card { transform:none; }
 .remote-qr-badge {
   display:inline-flex; align-items:center; gap:var(--space-2); max-width:100%;
   padding:2px 8px; border-radius:var(--radius-pill); background:#eceef2; color:#3a3f4b;
@@ -97,7 +89,7 @@
 }
 .remote-qr-badge .segment-dot { background:#3a3f4b; opacity:.8; }
 .remote-qr-slot {
-  width:100%; aspect-ratio:1; display:grid; padding:0; border-radius:4px;
+  width:152px; aspect-ratio:1; display:grid; padding:0; border-radius:4px;
   background:var(--remote-quiet); overflow:hidden;
 }
 .remote-qr-image {
@@ -128,14 +120,12 @@
 /* A labelled action keeps the text + check confirmation, so it stays regular. */
 .remote-pair-tools > .control { --control-size:var(--height-icon); }
 
-/* The certificate stays one quiet line instead of a second card. */
-.remote-wifi-trust {
-  margin-top:var(--space-3); padding-top:var(--space-3);
-  border-top:1px solid var(--line); gap:var(--space-3);
-}
-.remote-wifi-trust small { flex:1; min-width:0; color:var(--muted); font-size:var(--font-caption); line-height:1.4; }
-.remote-wifi-trust .control { --control-size:var(--height-small); }
-
+.remote-note { color:var(--muted); font-size:var(--font-body); line-height:1.55; margin:6px 0; }
+.remote-access { padding:10px 12px; margin-top:8px; overflow-wrap:anywhere; font-size:12px; }
+.remote-access label,.remote-access select {display:block; margin:6px 0; color:var(--ink);}
+.remote-access select {background:var(--surface);}
+.remote-access select { width:100%; border:1px solid var(--line); padding:6px; border-radius:8px;}
+.remote-access .control {margin-right:6px;}
 .remote-devices { margin-top:var(--space-6); }
 .remote-devices .section-head { margin-bottom:var(--space-3); padding:0 var(--space-2); }
 .remote-devices .section-head h3 { margin:0; color:var(--ink); font-size:var(--font-control); font-weight:600; }
@@ -173,7 +163,7 @@
 .remote-error { margin:var(--space-4) var(--space-2); color:var(--danger); font-size:var(--font-body); }
 
 @media (prefers-reduced-motion: reduce) {
-  .remote-expand, .remote-qr-card, .remote-qr-image, .remote-routes.segmented::before,
+  .remote-qr-card, .remote-qr-image, .remote-routes.segmented::before,
   .segment-dot, .remote-device, .remote-device-actions, .remote-routes.segmented { transition:none !important; animation:none !important; }
   .segment-dot[data-state="checking"] { animation:none !important; }
 }

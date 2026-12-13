@@ -1,46 +1,96 @@
-"""Assemble an offline copy of the Remote mobile page plus the ChatGPTnx layer.
-
-The pairing proxy injects one stylesheet and one deferred script into the page
-the Remote runtime serves. This tool produces the same document on disk, so
-browser regressions and review screenshots can run without the runtime, without
-a phone and without any network.
-"""
-from __future__ import annotations
-
-import argparse
+"""Local-only browser fixture. Uses the production HTTP parser, auth and WS transport."""
+from contextlib import contextmanager
 from pathlib import Path
+import ipaddress
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import json
+from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parents[1]
-LINK = '<link rel="stylesheet" href="nx-enhance.css">'
-SCRIPT = '<script src="nx-enhance.js" defer></script>'
+sys.path.insert(0,str(ROOT/'src'))
+from nx.remote import Remote
+from nx.remote_routes import Listener, Route
+from nx.remote_stream import packet
 
 
-def stage(output: Path, resources: Path) -> dict:
-    web = resources / 'remote' / '_internal' / 'web'
-    required = {'native.html': web / 'native.html', 'native.js': web / 'native.js',
-                'mobile.css': web / 'mobile.css', 'nx-enhance.css': resources / 'remote-mobile.css',
-                'nx-enhance.js': resources / 'remote-mobile.js'}
-    missing = [name for name, path in required.items() if not path.is_file()]
-    if missing:
-        raise RuntimeError('stage the build resources first; missing: ' + ', '.join(sorted(missing)))
-    output.mkdir(parents=True, exist_ok=True)
-    for name, path in required.items():
-        (output / name).write_bytes(path.read_bytes())
-    page = (web / 'native.html').read_text(encoding='utf-8')
-    # The broker serves these from the origin root; on disk they sit beside the page.
-    for name in ('mobile.css', 'native.js'):
-        page = page.replace(f'href="/{name}', f'href="{name}').replace(f'src="/{name}', f'src="{name}')
-    if LINK not in page:
-        page = page.replace('</head>', LINK + '</head>', 1)
-        page = page.replace('</body>', SCRIPT + '</body>', 1)
-    (output / 'native.html').write_text(page, encoding='utf-8')
-    return {'directory': str(output), 'page': str(output / 'native.html')}
+class Demo(Remote):
+    def save(self):
+        pass
+
+    def status(self):
+        now = self.now
+        accounts = [dict(name=name,id=str(i),current=i==0,plan='Plus',available=True,windows=[
+            dict(label=label,remaining=remaining,resetsAt=now+delay)
+            for label,remaining,delay in [('5h',quota,7200),('周',quota-10,86400)]])
+            for i,(name,quota) in enumerate([('研究',62),('日常',88),('备用',41)])]
+        return dict(revision=1,quotaUpdatedAt=now,accounts=accounts,current=accounts[0],nextId='1',
+                    switching={'active':False},resume=dict(enabled=True,autoRelay=True,
+                    latest=dict(label='正在接续',updatedAt=now,done=2,failed=1,blocked=1,waiting=1,total=5)))
+
+    def control(self,ws):
+        ws.send(json.dumps(dict(type='list',status=self.status(),supported=True,
+                                windows=[dict(id='fixture',label='Terminal · 1',control=True)])))
+        while True:
+            m = json.loads(ws.recv(timeout=6))
+            self.messages.append(m)
+            if m['type']=='acquire':
+                response = dict(type='acquired',leaseId='demo')
+            elif m['type']=='leave':
+                with self.lock:
+                    old=ws.session['channels'].pop('/v2/frames',None)
+                response = dict(type='released',left=True)
+                if old:
+                    old.close()
+            else:
+                response = dict(type='ack',seq=m.get('seq'))
+            ws.send(json.dumps(response))
+
+    def frames(self,ws,hello):
+        image = Image.new('RGB',(800,520),'#17191d')
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((0,0,800,52),fill='#313438')
+        font = ImageFont.truetype('consola.ttf',26)
+        for y,t,color in [(10,'  >_  Terminal                              +   ×','#ffffff'),
+                          (90,'  C:\\Projects> python check.py','#f1f1f1'),
+                          (152,'  Running local checks...','#c0c4cf'),
+                          (214,'  [OK]  Desktop preview','#74dba1'),
+                          (264,'  [OK]  Mobile preview','#74dba1'),
+                          (352,'  C:\\Projects> _','#f1f1f1')]:
+            draw.text((4,y),t,fill=color,font=font)
+        draw.polygon([(420,270),(420,306),(430,296),(441,315),(448,311),(437,292),(452,292)],fill='white')
+        i=0
+        while True:
+            i+=1
+            ws.send(packet(image,dict(epoch='demo',frameId=i),960))
+            assert json.loads(ws.recv(timeout=3))=={'ack':i}
+            time.sleep(.1)
 
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--output', type=Path, default=ROOT / '_wip' / 'mobile-harness')
-    parser.add_argument('--resources', type=Path,
-                        default=Path(ROOT / '_wip/build/resources'))
-    arguments = parser.parse_args()
-    print(stage(arguments.output.resolve(), arguments.resources.resolve())['page'])
+@contextmanager
+def fixture(approve=False):
+    with tempfile.TemporaryDirectory() as folder:
+        r = Demo(SimpleNamespace(data=Path(folder),resources=ROOT/'_wip/build/resources'))
+        r.bridge,r.messages,r.now = r,[],int(time.time())
+        sock = Listener('127.0.0.1',0,ipaddress.ip_network('127.0.0.1/32'))
+        origin = 'http://127.0.0.1:'+str(sock.getsockname()[1])
+        route = Route(r,'wifi',sock,origin)
+        route.enabled = r.enabled = True
+        r.routes['wifi']=route
+        r.url = r.auth.issue('wifi',origin)
+        r.origin = origin
+        def confirm():
+            while not r.stop.wait(.05):
+                with r.lock:
+                    if r.auth.pending:
+                        r.auth.decide(next(iter(r.auth.pending)),True,True)
+                        return
+        if approve:
+            threading.Thread(target=confirm,daemon=True).start()
+        try:
+            yield r
+        finally:
+            r.close()

@@ -626,14 +626,7 @@ class Bridge:
                 self._service.notify()
         return result
     def remote_connection(self, action='status', payload=None):
-        remote = self._service.remote
-        if action == 'export-wifi-certificate':
-            selected = self._host.choose_wifi_certificate()
-            if not selected.get('path'):
-                return {**remote.request(desktop_running=chatgpt_running()),
-                        **({'error': selected['error']} if selected.get('error') else {})}
-            payload = selected
-        return remote.request(action, payload, desktop_running=chatgpt_running())
+        return self._service.remote.request(action, payload)
 
     def launch_chatgpt(self):
         return launch_chatgpt()
@@ -812,19 +805,6 @@ class Desktop:
             return {'ok': True, 'paths': [result] if isinstance(result, str) else list(result)}
         except Exception:
             return {'ok': False, 'error': error}
-        finally:
-            self.native_dialog = False
-
-    def choose_wifi_certificate(self):
-        self.native_dialog = True
-        try:
-            import webview
-            result = self.window.create_file_dialog(webview.SAVE_DIALOG, save_filename='ChatGPTnx-WiFi.cer',
-                                                    file_types=('Wi-Fi 证书 (*.cer)',))
-            path = result if isinstance(result,str) else result[0] if result else None
-            return {'path':str(path)} if path else {}
-        except Exception:
-            return {'error':'无法保存 Wi-Fi 证书'}
         finally:
             self.native_dialog = False
 

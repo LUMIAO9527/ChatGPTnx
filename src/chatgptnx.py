@@ -6,6 +6,8 @@ import json
 import os
 import sys
 import time
+if __name__ == '__main__' and os.name == 'nt':
+    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 from nx.storage import Paths
 from nx.core import Service
 
@@ -132,20 +134,25 @@ def main():
             result['compressed_usage_ready'] = True
             required = ('panel.html', 'nx.ico', 'nx-light.ico', 'nx-dark.ico', 'switch_account.ps1',
                         'continue_in_desktop.ps1', 'ChatGPTnx.Update.exe', 'uninstall.ps1',
-                        'remote-mobile.css', 'remote-mobile.js')
-            if not all((resources / name).is_file() for name in required):
+                        )
+            from nx.remote_assets import FILES
+            from nx.remote_capture import supported
+            from nx.remote import qr_image
+            import websockets.sync.server
+            import websockets.speedups
+            if not all((resources / name).is_file() for name in required) or not all(
+                    (resources / 'remote-mobile' / name).is_file() for name in FILES):
                 raise RuntimeError('runtime resources missing')
-            from nx.remote import qr_image, system_dll_search
-            import subprocess
-            adapter = resources / 'remote' / 'ChatGPTRemote.Native.exe'
-            if not adapter.is_file():
-                raise RuntimeError('remote resources missing')
-            with system_dll_search():
-                version = subprocess.check_output([str(adapter), '--version'], timeout=20,
-                                                  creationflags=0x08000000).decode().strip()
-            if not version or not qr_image('https://example.invalid/nx').startswith('data:image/png;base64,'):
-                raise RuntimeError('remote package selfcheck failed')
-            result['remote_version'] = version
+            if not qr_image('https://example.invalid/nx').startswith('data:image/png;base64,'):
+                raise RuntimeError('QR selfcheck failed')
+            result['remote_version'] = websockets.__version__
+            result['wgc'] = supported(resources)
+            ctypes.windll.user32.GetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+            result['pmv2'] = bool(ctypes.windll.user32.AreDpiAwarenessContextsEqual(
+                ctypes.c_void_p(ctypes.windll.user32.GetThreadDpiAwarenessContext()),ctypes.c_void_p(-4)))
+            awareness = ctypes.c_int()
+            ctypes.windll.shcore.GetProcessDpiAwareness(None,ctypes.byref(awareness))
+            result['dpi_awareness'] = awareness.value
             result['dependencies_ready'] = True
         except Exception as error:
             result.update(error_type=type(error).__name__, error=str(error))

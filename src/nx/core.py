@@ -291,8 +291,7 @@ class Service:
         self.backups = Backups(self)
         self.backup_lock = threading.RLock()
         self.update_parent_pid = update_parent_pid
-        # A paired phone reaches these three endpoints through the Remote proxy;
-        # the proxy proves the device token before calling in.
+        # Remote exposes only the paired phone projection.
         from .remote_bridge import MobileBridge
         self.remote.bridge = MobileBridge(self)
         if self.state.recovery_path or self.resumer.recovery_path:
@@ -351,6 +350,10 @@ class Service:
         if self.stop.is_set() or (self.state.get('adding') and not allow_adding) or (self.state.get('reauth') and not allow_reauth):
             self.gate.release()
             return {'ok': False, 'error': '状态已变化，请重新打开操作页'}
+        changing = kind in ('switch','add_start','add_cancel','add_finish','adopt',
+                            'reauth_start','reauth_cancel','reauth_finish','restore','remove')
+        if changing:
+            self.remote.begin_change()
         ident = uuid.uuid4().hex
         cancel_event = cancel_event or threading.Event()
         started_at = time.time()
@@ -415,6 +418,8 @@ class Service:
                 with self.lock:
                     if self.last_result and self.last_result['id'] == ident:
                         self.recent_results = (self.recent_results + [copy.deepcopy(self.last_result)])[-8:]
+                    if changing:
+                        self.remote.end_change()
                     self.operation = None
                     self._cancel_event = None
                 self.gate.release()
@@ -492,13 +497,7 @@ class Service:
         excluded = set(settings.get('auto_relay_excluded') or [])
         ranked_all = relay_candidates(accounts, None)
         # One exclusion set for both the suggestion and the automatic action.
-        ranked_auto = relay_candidates(accounts, current_email, excluded, self.model_relay)
-        # The home page suggestion is an offer to act, so it never names an
-        # account the user removed from automatic relay. An explicit pick is a
-        # user choice and stays as it is.
-        recommended = next((a for a in accounts if a['email'] == picked), None) if picked else (
-            ranked_auto[0] if ranked_auto else None)
-        automatic = automatic_targets(accounts, current_email, settings, ranked=ranked_auto)
+        recommended, automatic = relay_choices(accounts, current_email, settings, self.model_relay)
         return {'version': APP_VERSION, 'updated': cache.get('updated'), 'accounts': accounts,
                 'monitor_health': self.diagnostics.snapshot()['monitor'],
                 'current': current_email, 'operation': op,
@@ -2659,7 +2658,8 @@ class Service:
         with self.lock:
             if email is not None and (email not in self.accounts.all() or email == self.accounts.current()):
                 return {'ok': False, 'error': '这个账号不能设为下一棒'}
-            if email is not None and (self.operation or self.state.get('adding') or self.state.get('reauth')):
+            busy = self.operation and not (self.operation.get('background') or self.operation.get('kind') == 'refresh')
+            if email is not None and (busy or self.state.get('adding') or self.state.get('reauth')):
                 return {'ok': False, 'error': '请先完成当前操作'}
             account = next((a for a in self.get_data()['accounts'] if a['email'] == email), None)
             if account and relay_plan(account) == 'free':
@@ -2947,3 +2947,17 @@ class Service:
                 if self.stop.wait(15):
                     return
         threading.Thread(target=loop, name='nx-poll', daemon=True).start()
+
+
+
+def relay_choices(accounts, current_email, settings, model_relay):
+    picked = settings.get('relay_pick')
+    excluded = set(settings.get('auto_relay_excluded') or [])
+    ranked_auto = relay_candidates(accounts, current_email, excluded, model_relay)
+    # The home page suggestion is an offer to act, so it never names an
+    # account the user removed from automatic relay. An explicit pick is a
+    # user choice and stays as it is.
+    recommended = next((a for a in accounts if a['email'] == picked), None) if picked else (
+        ranked_auto[0] if ranked_auto else None)
+    automatic = automatic_targets(accounts, current_email, settings, ranked=ranked_auto)
+    return recommended, automatic
