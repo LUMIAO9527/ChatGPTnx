@@ -65,8 +65,8 @@ def check(browser, quota):
       };
     }""", quota)
     page.evaluate("""()=>document.querySelector('#home [data-action=usage-all]').click()""")
-    tabs = page.locator('.usage-platforms button')
-    assert tabs.evaluate_all('els=>els.map(e=>e.dataset.value)') == ['all','codex','antigravity','dsh','claude']
+    tabs = page.locator('.usage-platforms [data-action=usage-platform]')
+    assert tabs.evaluate_all('els=>els.map(e=>e.dataset.value)') == ['all','codex','antigravity','dsh','zcode','claude','opencode','copilot','gemini']
     page.wait_for_timeout(750)
     assert origin() == header
     snap('light-usage-cold-open')
@@ -100,7 +100,8 @@ def check(browser, quota):
     click(back)
     click('[data-action=usage-platform][data-value=dsh]')
     click('.usage-account')
-    assert '自定义路由 · 无在线余额接口' in page.locator('.usage-source-note').inner_text()
+    assert '默认推理 · 清华' in page.locator('.usage-context').inner_text()
+    assert '充值 CNY 12.80' in page.locator('.usage-source-note').inner_text()
     snap('light-detail-dsh-balance')
     page.evaluate('window.official=true')
     click('[data-action=usage-refresh]')

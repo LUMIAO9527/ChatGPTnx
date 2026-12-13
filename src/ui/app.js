@@ -494,7 +494,33 @@
     copy:(node,value)=>copyValue(node,value,{duration:1500}),
     notify:(message,options)=>notify(message,options)};}
   let composingField=null, deferredSheet=false;
+  let usageOffset=0;
+  function bindUsageRail(rail){
+    if(!rail)return;
+    rail.scrollLeft=usageOffset;
+    const sync=()=>{
+      usageOffset=rail.scrollLeft;
+      rail.toggleAttribute('data-fade-left',usageOffset>0);
+      rail.toggleAttribute('data-fade-right',usageOffset+rail.clientWidth<rail.scrollWidth-.5);
+    };
+    rail.onscroll=sync;
+    rail.onwheel=e=>{
+      if(!e.shiftKey||!e.deltaY||rail.scrollWidth<=rail.clientWidth)return;
+      e.preventDefault();
+      rail.scrollLeft+=e.deltaY*(e.deltaMode?30:1);
+      sync();
+    };
+    const reveal=e=>{
+      const box=e.target.getBoundingClientRect(),view=rail.getBoundingClientRect();
+      rail.scrollLeft+=Math.min(0,box.left-view.left)+Math.max(0,box.right-view.right);
+      sync();
+    };
+    for(const button of rail.children)button.onfocus=reveal;
+    sync();
+  }
   function renderSheet(preserve=true,usageTransition=false) {
+    const oldRail=sheet.querySelector('.usage-platform-rail');
+    if(oldRail)usageOffset=oldRail.scrollLeft;
     if(preserve&&composingField?.isConnected&&sheet.contains(composingField)){deferredSheet=true;return;}
     const rangePose=preserve&&ui.page==='usage'?window.NXUsageMotion?.beforePatch(sheet,true):null;
     const position=preserve?captureScroll(sheet):null;
@@ -627,6 +653,7 @@
     }
     for(const [id,text] of oldErrors){const node=sheet.querySelector('#'+id);if(node)node.textContent=text;}
     paintNotifications();restoreScroll(sheet,position);restoreFocus(sheet,key);feedback.paint();
+    bindUsageRail(sheet.querySelector('.usage-platform-rail'));
     if(preserve)window.NXMotion?.paint(sheet);
     window.NXUsageMotion?.afterPatch(sheet,rangePose);
   }

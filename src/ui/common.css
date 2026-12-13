@@ -1086,7 +1086,8 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 
 /* Usage overview and account reports share the panel's existing surfaces. */
 .usage-report .usage-context.usage-hero { height: 68px; min-height: 68px; padding: 7px 12px; }
-.usage-platform-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.usage-platform-line { margin-inline: -10px; height: 30px; display: grid; grid-template-columns: 30px minmax(0, 1fr) 30px; align-items: center; column-gap: 8px; }
+.wallet-line { display: flex; justify-content: space-between; gap: 4px; flex-wrap: wrap; overflow-wrap: anywhere; }
 .usage-platform-line > .tool { --control-size: 30px; }
 .usage-scope-line { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-top: 4px; line-height: 18px; }
 .usage-scope-line strong { color: var(--ink); font-size: 13px; font-weight: 600; white-space: nowrap; }
@@ -1097,9 +1098,18 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .agent-mark { display: grid; place-items: center; color: inherit; background: transparent; }
 .agent-mark > svg { width: 20px; height: 20px; display: block; }
 .usage-report .agent-mark:is(.usage-platform-mark,.avatar) { color: var(--ink); opacity: .85; border: 0; }
-.usage-platforms { height: 30px; display: flex; align-items: center; gap: 6px; }
-.usage-platforms .control { --control-size: 30px; --control-ink: var(--muted); --interaction-shadow: none; padding: 0; }
-.usage-platforms .control[aria-pressed="true"] { --control-ink: var(--ink); --control-surface: var(--surface-2); --control-edge: var(--line); --interaction-opacity: 0; }
+.usage-platform-rail {
+  display: flex; gap: 6px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
+  overscroll-behavior-x: contain;
+  mask-image: linear-gradient(to right, var(--left,black), black 20px, black calc(100% - 20px), var(--right,black));
+}
+.usage-platform-rail[data-fade-left] { --left: transparent; }
+.usage-platform-rail[data-fade-right] { --right: transparent; }
+.usage-platform-rail:has(:focus-visible) { mask-image: none; }
+.usage-platform-rail button:focus-visible { outline-offset: -2px; }
+.usage-platform-rail button { flex: 0 0 30px; }
+.usage-platforms [data-action="usage-platform"] { --control-size: 30px; --control-ink: var(--muted); --interaction-shadow: none; padding: 0; }
+.usage-platforms [data-action="usage-platform"][aria-pressed="true"] { --control-ink: var(--ink); --control-surface: var(--surface-2); --control-edge: var(--line); --interaction-opacity: 0; }
 .usage-report .usage-platforms .usage-brand { width: 28px; height: 28px; min-width: 28px; max-width: 28px; flex: 0 0 28px; color: inherit; }
 .usage-platforms .usage-brand rect { display: none; }
 .usage-platforms .usage-brand g { stroke: currentColor; }

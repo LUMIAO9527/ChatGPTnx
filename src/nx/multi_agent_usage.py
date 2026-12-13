@@ -1,7 +1,7 @@
 """Read local token counters and expose aggregate-only usage data."""
 from collections import defaultdict
 from contextlib import contextmanager
-from dataclasses import dataclass
+import sqlite3
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 import hashlib
@@ -14,7 +14,9 @@ from time import monotonic
 
 from .agent_quota import AgentQuota, BackgroundSnapshot
 from .dsh_balance import DshBalance
-from .pricing import estimate, model_name
+from .local_agents import ADAPTERS, Usage, collect
+from .zcode_quota import ZcodeQuota
+from .pricing import DEEPSEEK, estimate, model_name
 from .storage import timestamp
 
 try:
@@ -23,25 +25,9 @@ except ImportError:
     zstandard = None
 
 LOG_ERRORS = (OSError, ValueError, EOFError) + ((zstandard.ZstdError,) if zstandard else ())
-AGENTS = ('codex', 'antigravity', 'dsh', 'claude')
-LOCAL_NAMES = {'antigravity': '本机订阅账号', 'dsh': '本机账号', 'claude': '本机账号'}
-
-
-@dataclass(frozen=True, slots=True)
-class Usage:
-    stamp: int | None
-    model: str
-    input: int
-    cached: int
-    output: int
-    provider: str = ''
-    cache_write: int = 0
-    cache_write_hour: int = 0
-    owner: str = ''
-
-    @property
-    def total(self):
-        return self.input + self.cached + self.output + self.cache_write + self.cache_write_hour
+LOG_AGENTS = ('codex', 'antigravity', 'dsh', 'claude')
+AGENTS = (*LOG_AGENTS, *ADAPTERS)
+LOCAL_NAMES = {**dict.fromkeys(ADAPTERS, '本机用量'), 'antigravity': '本机订阅账号', 'dsh': '本机账号', 'claude': '本机账号'}
 
 
 def obj(value):
@@ -242,6 +228,22 @@ def local_window(records, start, end):
     return [row for row in records if eligible(row)]
 
 
+def estimates(agent, records):
+    if agent not in ADAPTERS:
+        return [estimate(agent, records)] if records else []
+    # DeepSeek prices use CNY. Keep those separate from USD reference rates.
+    cny, usd = [], []
+    for row in records:
+        (cny if row.model in DEEPSEEK else usd).append(row)
+    return [estimate(agent, group, currency=currency)
+            for currency, group in (('USD', usd), ('CNY', cny)) if group]
+
+
+def top_models(models):
+    return [{'name': name, 'tokens': str(value)}
+            for name, value in sorted(models.items(), key=lambda entry: (-entry[1], entry[0]))[:5]]
+
+
 def summarize(agent, records):
     models, daily = defaultdict(int), defaultdict(int)
     inp = cached = out = undated = 0
@@ -256,12 +258,11 @@ def summarize(agent, records):
             daily[datetime.fromtimestamp(row.stamp).date().isoformat()] += row.total
     return {
         'tokens': str(inp + cached + out) if records else None,
-        'input': str(inp), 'cached': str(cached), 'output': str(out), 'undated': str(undated),
+        'reasoning': str(sum(r.reasoning for r in records)), 'input': str(inp), 'cached': str(cached), 'output': str(out), 'undated': str(undated),
         'cache_rate': cached / (inp + cached) if inp + cached else None,
-        'models': [{'name': name, 'tokens': str(value)}
-                   for name, value in sorted(models.items(), key=lambda entry: (-entry[1], entry[0]))[:5]],
+        'models': top_models(models),
         'daily': [{'date': day, 'tokens': str(value), 'complete': True} for day, value in sorted(daily.items())],
-        'costs': [estimate(agent, records)] if records else [],
+        'costs': estimates(agent, records),
     }
 
 
@@ -351,10 +352,11 @@ class UsageCache(BackgroundSnapshot):
         self.publish(reports)
 
 
-def with_sources(report, quota, balance, platform='all', account=None):
-    available = dict(report['available'])
+def with_sources(report, quota, balance, platform='all', account=None, plan=None):
+    available = {**dict.fromkeys(AGENTS, False), **report['available']}
+    available['zcode'] |= bool(plan)
     available['antigravity'] |= bool(quota)
-    available['dsh'] |= bool(balance and balance.get('route') in ('custom', 'official'))
+    available['dsh'] |= bool(balance and (balance.get('route') in ('custom', 'official', 'tsinghua') or balance.get('wallet_id')))
     rows = []
     for agent in LOCAL_NAMES:
         if platform not in ('all', agent) or not available[agent]:
@@ -376,8 +378,11 @@ def with_sources(report, quota, balance, platform='all', account=None):
                 continue
             if quota.get('groups'):
                 row = dict(row, quota={k: quota[k] for k in ('groups', 'updated_at')})
+        elif agent == 'zcode' and plan:
+            row = dict(row, quota=plan)
         elif agent == 'dsh' and balance:
-            row = dict(row, **{k: balance[k] for k in ('route', 'balances', 'updated_at') if k in balance})
+            fields = ('route', 'balances', 'updated_at', 'wallets', 'wallet_status', 'wallet_at')
+            row = dict(row, **{k: balance[k] for k in fields if k in balance})
         if account in (None, agent):
             rows.append(row)
     return {**report, 'available': available, 'rows': rows}
@@ -393,11 +398,15 @@ class MultiAgentUsage:
         self.roots = roots if roots is not None else {
             'codex': [p / n for p in sorted(homes) for n in ('sessions', 'archived_sessions')] + ([orca] if orca else []),
             'antigravity': [home / '.gemini' / 'antigravity' / 'brain'] + ([orca / 'agy-sessions'] if orca else []),
+            **{name: [home / path] for name, (path, _) in ADAPTERS.items()},
             'dsh': [home / '.dsh' / 'sessions'], 'claude': [home / '.claude' / 'projects'],
         }
         self.lock = Lock()
         self.quota = quota if quota is not None else AgentQuota(path=data and data / 'agent-quota.json', log=log)
-        self.balance = DshBalance(path=data / 'dsh-balance.json', log=log) if data else None
+        self.plan = ZcodeQuota((home if roots is None else data) / '.zcode/v2/coding-plan-cache.json',
+                               path=data / 'zcode-quota.json', log=log) if data and 'zcode' in self.roots else None
+        self.balance = DshBalance(home=None if roots is None else data / '.dsh',
+                                  path=data / 'dsh-balance.json', log=log) if data else None
         self.reports = UsageCache(self, data / 'agent-usage.json', log) if data else None
         self.cache = {}
         self.records = {}
@@ -412,7 +421,7 @@ class MultiAgentUsage:
             return path.suffix == '.jsonl' or agent == 'dsh' and path.suffix in ('.zst', '.zstd')
 
         updated, records = {}, {}
-        for agent, parse in zip(AGENTS, (codex_usage, antigravity_usage, dsh_usage, claude_usage)):
+        for agent, parse in zip(LOG_AGENTS, (codex_usage, antigravity_usage, dsh_usage, claude_usage)):
             def files():
                 for key, path in log_files(self.roots.get(agent, ()), lambda p: accepts(agent, p)):
                     key = agent, key
@@ -431,6 +440,11 @@ class MultiAgentUsage:
                     updated[key] = cached
                     yield from cached[1]
             records[agent] = tuple(deduplicate(files()))
+        for agent in ADAPTERS:
+            try:
+                records[agent] = collect(agent, self.roots.get(agent, ()))
+            except (sqlite3.Error, OSError):
+                records[agent] = self.records.get(agent, ())
         self.cache, self.records = updated, records
 
     def cached_report(self, days=30, platform='all', force=False):
@@ -440,10 +454,11 @@ class MultiAgentUsage:
         report = reports.get(str(days))
         if not report:
             # First install: cheap directory checks while transcripts are scanned.
-            available = {a: any(p.is_dir() for p in self.roots.get(a, ())) for a in AGENTS}
+            available = {a: a not in ADAPTERS and any(p.is_dir() for p in self.roots.get(a, ())) for a in AGENTS}
             report = dict(available=available, rows=[], stats={}, costs=[])
-        snapshot = with_sources(report, quota, balance)
-        snapshot['pending'] = any(source.pending for source in (self.reports, self.quota, self.balance))
+        plan = self.plan.read(force and platform in ('all', 'zcode')) if self.plan else None
+        snapshot = with_sources(report, quota, balance, plan=plan)
+        snapshot['pending'] = any(source.pending for source in (self.reports, self.quota, self.balance, self.plan) if source)
         return snapshot
 
     def report(self, days=30, platform='all', account=None, *, force=False, today=None):
@@ -459,17 +474,21 @@ class MultiAgentUsage:
             records = self.records
         balance = self.balance.read(force and platform in ('all', 'dsh')) if self.balance else None
         report = self.aggregate(records, days, end, platform, account)
-        return with_sources(report, quota, balance, platform, account)
+        plan = self.plan.read(force and platform in ('all', 'zcode')) if self.plan else None
+        return with_sources(report, quota, balance, platform, account, plan)
 
     @staticmethod
     def aggregate(records, days, end, platform, account):
         start = None if days == 'all' else end - timedelta(days=days - 1)
         availability = {a: bool(records[a]) for a in AGENTS}
-        rows, stats = [], {}
+        rows, stats, models = [], {}, defaultdict(int)
         for agent in AGENTS:
             if platform not in ('all', agent):
                 continue
             selected = local_window(records[agent], start, end)
+            if platform == 'all' and account is None:
+                for row in selected:
+                    models[row.model] += row.total
             if agent == 'codex':
                 stats[agent] = summarize(agent, selected if account is None else [r for r in selected if r.owner == account])
                 if account is None:
@@ -487,5 +506,7 @@ class MultiAgentUsage:
                 if cumulative_only and not selected:
                     row['cumulative'] = summarize(agent, records[agent])
                 rows.append(row)
+        if models:
+            stats['models'] = top_models(models)
         return {'available': availability, 'rows': rows, 'stats': stats,
                 'costs': combine_costs([cost for row in [*rows, stats.get('codex', {})] for cost in row.get('costs', [])])}

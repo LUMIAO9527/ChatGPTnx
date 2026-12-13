@@ -15,6 +15,10 @@ window.NXDemo = (() => {
     const config={
       antigravity:['本机订阅账号',26000,['gemini-3.1-flash-lite','claude-sonnet-4-6'],'USD'],
       dsh:['本机账号',17000,['deepseek-v4-pro','deepseek-v4-flash'],'CNY'],
+      zcode:['本机用量',21300,['glm-5','glm-4.7'],'USD'],
+      opencode:['本机用量',13300,['gpt-5.4','claude-sonnet-4-6'],'USD'],
+      copilot:['本机用量',9100,['gpt-5.4','gpt-5.3-codex'],'USD'],
+      gemini:['本机用量',8400,['gemini-3.1-flash-lite','gemini-3-pro'],'USD'],
       claude:['本机账号',11500,['claude-sonnet-4-6','claude-haiku-4-5'],'USD'],
     };
     const format=(tokens,models,currency)=>{
@@ -45,7 +49,12 @@ window.NXDemo = (() => {
       name,id:'antigravity:'+i,platform:'antigravity',active:!i,quota:i?null:quota,
       tokens:null,daily:[],costs:[],models:[],
     })));
-    rows.find(r=>r.platform==='dsh').route='custom';
+    Object.assign(rows.find(r=>r.platform==='dsh'),{route:'tsinghua',wallet_status:'ready',wallet_at:sec(),
+      wallets:[{kind:'normal',currency:'CNY',amount:'12.80'},{kind:'bonus',currency:'CNY',amount:'2.00'}]});
+    Object.assign(rows.find(r=>r.platform==='zcode'),{
+      costs:[{currency:'USD',amount:null,unpriced_models:['glm-5','glm-4.7']}],
+      quota:{updated_at:sec(),groups:[{name:'',buckets:[bucket('5h',.73,2),bucket('weekly',.46,71),bucket('mcp',.88,100)]}]}
+    });
     const codex_accounts={};
     for(const a of state.accounts){
       const item=aggregate([a],usages,days);
@@ -54,9 +63,9 @@ window.NXDemo = (() => {
     }
     const entries=Object.values(codex_accounts),total=entries.reduce((sum,a)=>sum+Number(a.tokens),0);
     const codex=format(total,['gpt-5.4','gpt-5.3-codex'],'USD');
-    const costs=['USD','CNY'].map(currency=>({currency,unpriced_models:[],
+    const costs=['USD','CNY'].map(currency=>({currency,unpriced_models:currency==='USD'?['glm-5','glm-4.7']:[],
       amount:[...rows,device_usage,codex].flatMap(r=>r.costs).filter(c=>c.currency===currency).reduce((n,c)=>n+Number(c.amount),0).toFixed(2)}));
-    return {rows,device_usage,available:{codex:true,antigravity:true,dsh:true,claude:true},stats:{codex,codex_accounts},costs};
+    return {rows,device_usage,available:{codex:true,...Object.fromEntries(Object.keys(config).map(k=>[k,true]))},stats:{codex,codex_accounts},costs};
   }
   function demoCode(moment,offset=0) {
     const remain=30-moment%30;

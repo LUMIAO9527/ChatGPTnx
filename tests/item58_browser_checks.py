@@ -8,7 +8,7 @@ from PIL import Image, ImageChops
 from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
-PLATFORMS = ('codex', 'antigravity', 'dsh', 'claude')
+PLATFORMS = ('codex', 'antigravity', 'dsh', 'zcode', 'claude', 'opencode', 'copilot', 'gemini')
 
 
 def capture(panel, output=None):
@@ -101,18 +101,18 @@ def run(browser, baseline, output):
             expect(frame.locator('#home .current-card')).to_be_visible()
             assert ImageChops.difference(previous_home, capture(panel)).getbbox() is None, theme
             frame.locator('#home [data-action="usage-all"]').click()
-            tabs = frame.locator('.usage-platforms button')
-            expect(tabs).to_have_count(5)
+            tabs = frame.locator('.usage-platforms [data-action=usage-platform]')
+            expect(tabs).to_have_count(9)
             assert tabs.evaluate_all('(buttons) => buttons.map(b => b.dataset.value)') == ['all', *PLATFORMS]
             tiles = tabs.evaluate_all(
                 '(nodes) => nodes.map(n => {const r=n.getBoundingClientRect(); return [r.top,r.width,r.height]})')
             assert all(tile == [tiles[0][0], 30, 30] for tile in tiles), tiles
-            expect(tabs.locator('svg')).to_have_count(5)
+            expect(tabs.locator('svg')).to_have_count(9)
             expect(tabs.first.locator('rect')).to_have_css('display', 'none')
             header = frame.locator('.sheet-body > .usage-hero')
             header_alignment = header.evaluate("""card => {
                 const [row, labels] = card.children;
-                const [tabs, refresh] = row.children;
+                const [tabs, rail, refresh] = row.children;
                 const [title, detail] = labels.children;
                 const box = el => el.getBoundingClientRect();
                 return [box(tabs).y === box(refresh).y, box(refresh).right === box(row).right,
@@ -157,7 +157,7 @@ def run(browser, baseline, output):
                 expect_quiet_icons(frame.locator('.usage-platform-mark'))
                 expect(frame.locator('.usage-breakdown .metric')).to_have_count(3)
                 expect(frame.locator('.usage-models h3')).to_have_text('模型分布')
-                expect(frame.locator('.agent-quota')).to_have_count(1 if platform in ('antigravity', 'codex') else 0)
+                expect(frame.locator('.agent-quota')).to_have_count(1 if platform in ('antigravity', 'codex', 'zcode') else 0)
                 if platform == 'antigravity':
                     expect(frame.locator('.agent-quota-window')).to_have_count(4)
                     expect(frame.locator('.agent-quota-window.danger')).to_have_count(1)

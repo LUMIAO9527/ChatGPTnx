@@ -51,7 +51,7 @@ def rates(agent, event):
         model = re.sub(r'-(?:low|medium|high|max)$', '', model)
     reference = ANTHROPIC.get(model) if agent == 'claude' else (
         GOOGLE.get(model) or ANTHROPIC.get(model) or OPENAI.get(model)
-        if agent == 'antigravity' else OPENAI.get(model))
+        if agent != 'codex' else OPENAI.get(model))
     context = event.input + event.cached + event.cache_write + event.cache_write_hour
     if model == 'claude-haiku-5-5' and reference and context > 100_000:
         return '.50', '.05', '2.50'
@@ -61,12 +61,12 @@ def rates(agent, event):
     return reference
 
 
-def estimate(agent, events):
+def estimate(agent, events, *, currency=None):
     micro = Decimal(0)
     priced = False
     unpriced = set()
     for event in events:
-        reference = rates(agent, event)
+        reference = DEEPSEEK.get(event.model) if currency == 'CNY' else rates(agent, event)
         if reference is None:
             unpriced.add(event.model)
             continue
@@ -76,7 +76,7 @@ def estimate(agent, events):
         micro += event.cache_write * base * Decimal('1.25')
         micro += event.cache_write_hour * base * Decimal('2')
     return {
-        'currency': 'CNY' if agent == 'dsh' else 'USD',
+        'currency': currency or ('CNY' if agent == 'dsh' else 'USD'),
         'millionth_amount': str(micro) if priced else None,
         'amount': str((micro / 1_000_000).quantize(Decimal('.01'), ROUND_HALF_UP)) if priced else None,
         'pricing_status': ('partial' if priced else 'unpriced') if unpriced else 'priced',

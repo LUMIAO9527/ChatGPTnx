@@ -96,7 +96,7 @@ class UsageParserTests(unittest.TestCase):
             report = second.cached_report('all')
             self.assertEqual(thread.call_count, 3)
             self.assertEqual(second.records, {})
-        self.assertTrue(all(report['available'].values()))
+        self.assertTrue(all(report['available'][agent] for agent in self.roots))
         self.assertEqual(report['stats']['codex']['tokens'], '100')
         self.assertEqual(report['device_usage']['tokens'], '110')
         self.assertEqual([r['tokens'] for r in report['rows']], [None, None, '60', '17'])
@@ -132,13 +132,13 @@ class UsageParserTests(unittest.TestCase):
             config.write_text('- name: "@deepseek-ai/dsh-agent-default-model"\n  config: {provider: campus}')
             with patch('nx.dsh_balance.route', return_value=route(self.root)):
                 balance.refresh()
-            self.assertEqual(balance.result, {'route': 'custom'})
+            self.assertEqual(balance.result, {'route': 'custom', 'wallet_status': 'signed-out'})
             self.assertEqual(connection.call_count, 2)
 
     def test_all_agent_parsers_and_deduplication(self):
         self.fixture()
         result = self.collector.report(7, today=TODAY)
-        self.assertEqual(result['available'], dict.fromkeys(self.roots, True))
+        self.assertEqual({a for a,v in result['available'].items() if v}, set(self.roots))
         stats = result['stats']['codex']
         self.assertEqual([stats[k] for k in ('tokens', 'input', 'cached', 'output')], ['100', '30', '50', '20'])
         self.assertEqual(stats['cache_rate'], .625)
