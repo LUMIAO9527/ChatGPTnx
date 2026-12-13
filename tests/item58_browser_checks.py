@@ -106,20 +106,23 @@ def run(browser, baseline, output):
             assert tabs.evaluate_all('(buttons) => buttons.map(b => b.dataset.value)') == ['all', *PLATFORMS]
             tiles = tabs.evaluate_all(
                 '(nodes) => nodes.map(n => {const r=n.getBoundingClientRect(); return [r.top,r.width,r.height]})')
-            assert all(tile == [tiles[0][0], 30, 30] for tile in tiles), tiles
+            assert all(tile == [tiles[0][0], 28, 28] for tile in tiles), tiles
             expect(tabs.locator('svg')).to_have_count(9)
             expect(tabs.first.locator('rect')).to_have_css('display', 'none')
             header = frame.locator('.sheet-body > .usage-hero')
             header_alignment = header.evaluate("""card => {
                 const [row, labels] = card.children;
-                const [tabs, rail, refresh] = row.children;
+                const [tabs, , refresh] = row.children;
                 const [title, detail] = labels.children;
                 const box = el => el.getBoundingClientRect();
                 return [box(tabs).y === box(refresh).y, box(refresh).right === box(row).right,
                         box(title).bottom > box(detail).top, box(title).right < box(detail).left,
-                        box(detail).right === box(labels).right, box(card).height];
+                        box(tabs).left === box(title).left, box(refresh).right === box(detail).right,
+                        box(row).top - box(card).top, box(row).left - box(card).left,
+                        box(card).right - box(row).right, box(labels).top - box(row).bottom,
+                        box(card).bottom - box(labels).bottom, box(card).height];
             }""")
-            assert header_alignment == [True, True, True, True, True, 68], header_alignment
+            assert header_alignment == [True, True, True, True, True, True, 12, 14, 14, 8, 12, 79], header_alignment
             expect(header.locator('.usage-scope-line strong')).to_have_css('font-size', '13px')
             expect(header.locator('.usage-scope-line small')).to_have_css('font-size', '11px')
             rows = frame.locator('.account-usage-row')
