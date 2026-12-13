@@ -35,7 +35,7 @@ The app and demo use a Chinese interface.
 
 <p align="center"><img src="docs/images/remote-pairing.png" width="205" alt="Pair a phone over Tailscale or the local Wi-Fi"></p>
 
-With ChatGPT open on Windows, **Remote** shows the desktop session state. Select **Start pairing**, choose Tailscale or the local Wi-Fi network, and scan the code with the phone. The web page groups chats by desktop project and keeps model and permissions next to the input box; a paired phone can read account quotas, switch accounts, and turn automatic continuation on or off. [User guide (Chinese)](USAGE.md#远程连接)
+Pair over trusted Wi-Fi (unencrypted HTTP) or a private Tailscale network. Verify the code and approve the phone on the computer. Quotas and continuation results are read-only by default. Switching and window control require separate approval. [User guide (Chinese)](USAGE.md#远程连接)
 
 ## Data and source
 

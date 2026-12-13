@@ -222,8 +222,7 @@
     const bridge=window.pywebview?.api;
     if (typeof bridge?.[method]!=='function') throw new Error('本地接口尚未就绪或版本不匹配');
     const opensDialog=['backup_choose','backup_export','authenticator_choose','mfa_choose','credential_import_choose',
-      'account_export_credential','account_save_login','account_import_credential'].includes(method)
-      ||method==='remote_connection'&&args[0]==='export-wifi-certificate';
+      'account_export_credential','account_save_login','account_import_credential'].includes(method);
     if(opensDialog)nativeDialog=true;
     try{return await bridge[method](...args);}finally{if(opensDialog)nativeDialog=false;}
   }

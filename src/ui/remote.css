@@ -10,7 +10,7 @@
   min-width:0; border:1px solid var(--line); border-radius:var(--radius-card);
   background:var(--surface); color:var(--ink);
 }
-.remote-desktop, .remote-route-detail, .remote-device, .remote-device-copy, .remote-wifi-trust {
+.remote-desktop, .remote-route-detail, .remote-device, .remote-device-copy {
   display:flex; align-items:center; gap:var(--space-4); min-width:0;
 }
 .remote-desktop { padding:var(--space-5) var(--space-6); min-height:54px; }
@@ -128,14 +128,12 @@
 /* A labelled action keeps the text + check confirmation, so it stays regular. */
 .remote-pair-tools > .control { --control-size:var(--height-icon); }
 
-/* The certificate stays one quiet line instead of a second card. */
-.remote-wifi-trust {
-  margin-top:var(--space-3); padding-top:var(--space-3);
-  border-top:1px solid var(--line); gap:var(--space-3);
-}
-.remote-wifi-trust small { flex:1; min-width:0; color:var(--muted); font-size:var(--font-caption); line-height:1.4; }
-.remote-wifi-trust .control { --control-size:var(--height-small); }
-
+.remote-note { color:var(--muted); font-size:var(--font-body); line-height:1.55; margin:6px 0; }
+.remote-access { padding:10px 12px; margin-top:8px; overflow-wrap:anywhere; font-size:12px; }
+.remote-access label,.remote-access select {display:block; margin:6px 0; color:var(--ink);}
+.remote-access select {background:var(--surface);}
+.remote-access select { width:100%; border:1px solid var(--line); padding:6px; border-radius:8px;}
+.remote-access .control {margin-right:6px;}
 .remote-devices { margin-top:var(--space-6); }
 .remote-devices .section-head { margin-bottom:var(--space-3); padding:0 var(--space-2); }
 .remote-devices .section-head h3 { margin:0; color:var(--ink); font-size:var(--font-control); font-weight:600; }

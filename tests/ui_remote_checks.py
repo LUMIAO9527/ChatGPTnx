@@ -7,6 +7,7 @@ success feedback, and inline device renaming and removal.
 from __future__ import annotations
 
 import argparse
+import os
 import json
 import sys
 from pathlib import Path
@@ -57,16 +58,12 @@ CASES = [
       NXDemo.call = real;
       return dots.every(state => state === 'off') && visible && enable;
     }'''),
-    ('remote/wifi-certificate-is-one-quiet-line', 'open=remote', r'''async () => {
+    ('remote/wifi-explains-trust', 'open=remote', r'''async () => {
       document.querySelector('[data-action="remote-picker"]').click();
       await new Promise(r => setTimeout(r, 60));
       document.querySelector('[data-action="remote-mode"][data-value="wifi"]').click();
       await new Promise(r => setTimeout(r, 80));
-      const trust = document.querySelector('.remote-wifi-trust');
-      const box = trust.getBoundingClientRect();
-      const exportButton = trust.querySelector('[data-action="remote-export-wifi-certificate"]');
-      return trust.querySelectorAll('.control').length === 1 && !!exportButton
-        && box.height <= 40 && box.top < document.querySelector('.remote-qr-card').getBoundingClientRect().top;
+      return document.querySelector('#remote-trust').textContent.includes('HTTP 明文');
     }'''),
     ('remote/qr-card-has-badge-quiet-zone-and-frame', 'open=remote',
      SELECT_PICKER + ';' + SELECT_TAILSCALE, r'''async () => {
@@ -205,6 +202,25 @@ def main(browser_path: Path, output: Path) -> int:
              for name, query, *rest in CASES]
     with browser_session(browser_path) as engine:
         for palette in ('light', 'dark'):
+            if os.getenv('NX_SCREENSHOTS'):
+                page = engine.new_page(viewport={'width': 360, 'height': 560}, device_scale_factor=1.75,
+                                       color_scheme=palette, reduced_motion='reduce')
+                page.set_content(demo_html('open=remote&appearance=' + palette))
+                page.wait_for_function('window.NX_CASE_READY')
+                page.evaluate("""async()=>{
+                  const call=NXDemo.call;
+                  NXDemo.call=async(method,...args)=>{
+                    const result=await call(method,...args);
+                    if(method==='remote_connection')Object.assign(result,{
+                      pending:[{id:'a23c957b',ip:'192.168.1.12',ua:'Safari · iPhone'}],
+                      sharing:{name:'平板',window:'Terminal',control:true}});
+                    return result;
+                  };
+                  await NXPreview.refresh();
+                }""")
+                page.wait_for_selector('[data-action="remote-allow"]',timeout=4000)
+                page.screenshot(path=Path(os.environ['NX_SCREENSHOTS'])/f'desktop-{palette}.png')
+                page.close()
             for name, query, setup, script in cases:
                 reduced = 'reduce' if 'motion-is-quiet' in name else 'no-preference'
                 context = engine.new_context(viewport={'width': 520, 'height': 700},

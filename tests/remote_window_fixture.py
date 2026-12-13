@@ -1,0 +1,95 @@
+"""WGC smoke on two synthetic windows only."""
+import ctypes
+import sys
+import subprocess
+import time
+from pathlib import Path
+import threading
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'src'))
+from nx.remote_capture import capture
+from nx.remote_windows import geometry, unlocked
+
+
+def probe(hwnd, result):
+    start = time.perf_counter()
+    with capture(ROOT / '_wip/build/resources', hwnd) as latest:
+        while time.perf_counter() - start < 3:
+            frame = latest()
+            if frame:
+                image, ticks = frame
+                elapsed = time.perf_counter()-start
+                count = sum(n for n, (r,g,b) in image.getcolors(1<<20) if g>150 and r<100 and b<150)
+                unlocked()
+                bounds = geometry(hwnd,image.size)
+                print('Client', bounds[1], 'DPI', bounds[2])
+                print(image.size, round(elapsed*1000), 'ms', count, 'green pixels')
+                result.append(count > 30000)
+                break
+            time.sleep(.005)
+
+
+def compare_printwindow(hwnd, parent):
+    """Synchronous API, child process only, accept only the fixture parent's window."""
+    import win32gui
+    import win32process
+    import win32ui
+    from PIL import Image
+    assert win32process.GetWindowThreadProcessId(hwnd)[1] == parent
+    assert win32gui.GetWindowText(hwnd) == 'NX WGC fixture'
+    l,t,r,b = win32gui.GetWindowRect(hwnd)
+    dc = win32gui.GetWindowDC(hwnd)
+    src = win32ui.CreateDCFromHandle(dc)
+    dst = src.CreateCompatibleDC()
+    bmp = win32ui.CreateBitmap()
+    try:
+        bmp.CreateCompatibleBitmap(src,r-l,b-t)
+        dst.SelectObject(bmp)
+        ok = ctypes.windll.user32.PrintWindow(hwnd,dst.GetSafeHdc(),2)
+        image = Image.frombytes('RGB',(r-l,b-t),bmp.GetBitmapBits(True),'raw','BGRX')
+        count = sum(n for n,(red,g,blue) in image.getcolors(1<<20) if g>150 and red<100 and blue<150)
+        print('PrintWindow',ok,image.size,count,'green pixels')
+    finally:
+        dst.DeleteDC()
+        src.DeleteDC()
+        win32gui.ReleaseDC(hwnd,dc)
+        win32gui.DeleteObject(bmp.GetHandle())
+
+
+if __name__ == '__main__':
+    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    if len(sys.argv)==3:
+        compare_printwindow(int(sys.argv[1]),int(sys.argv[2]))
+        sys.exit()
+    import os
+    import tkinter as tk
+    root = tk.Tk()
+    root.geometry('400x260+120+120')
+    root.configure(bg='#00bb44')
+    root.title('NX WGC fixture')
+    root.update()
+    hwnd = ctypes.windll.user32.GetAncestor(root.winfo_id(), 2)
+    results = []
+    for covered in (False, True):
+        if covered:
+            blocker = tk.Toplevel(root, bg='red')
+            blocker.geometry('520x380+60+60')
+            blocker.attributes('-topmost',True)
+            root.update()
+        thread = threading.Thread(target=probe,args=(hwnd,results))
+        thread.start()
+        while thread.is_alive():
+            root.update()
+            time.sleep(.01)
+    child = subprocess.Popen([sys.executable,'-B',__file__,str(hwnd),str(os.getpid())])
+    deadline = time.monotonic()+4
+    while child.poll() is None and time.monotonic()<deadline:
+        root.update()
+        time.sleep(.01)
+    if child.poll() is None:
+        child.kill()
+        child.wait()
+        print('PrintWindow timed out')
+    root.destroy()
+    assert results == [True, True]

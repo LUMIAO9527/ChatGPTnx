@@ -20,6 +20,14 @@ class SelectionTests(unittest.TestCase):
         atomic_bytes(self.paths.snapshot('c@example.com'), test_core.auth('c@example.com'))
         self.refresh()
 
+    def test_refresh_does_not_block_pick_but_write_does(self):
+        for op in (dict(kind='refresh'), dict(kind='monitor', background=True)):
+            self.service.operation = op
+            self.assertTrue(self.service.set_relay_pick('b@example.com')['ok'])
+        self.service.operation = dict(kind='switch')
+        self.assertFalse(self.service.set_relay_pick('c@example.com')['ok'])
+        self.service.operation = None
+
     def exhaust(self, email='c@example.com'):
         cache = self.service.state.get('cache')
         next(a for a in cache['accounts'] if a['email'] == email)['windows'][0]['used'] = 100

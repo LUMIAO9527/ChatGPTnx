@@ -33,7 +33,7 @@
 
 <p align="center"><img src="docs/images/remote-pairing.png" width="205" alt="选择 Tailscale 或局域网 Wi-Fi 后扫码配对"></p>
 
-在 Windows 正常打开 ChatGPT，在 NX 的「远程连接」查看桌面会话接入状态。点「开始配对」，选 Tailscale 或同一局域网 Wi-Fi，用手机扫码接入。网页按桌面项目分组，模型与权限位于输入框旁；配对后的手机可查看各账号额度、远程切号和开关自动续跑。[使用说明](USAGE.md#远程连接)
+电脑上点「开始配对」，选择可信 Wi-Fi（HTTP 明文）或 Tailscale 私网。扫码后在电脑核对确认码并允许连接。默认只读额度和接续结果，切号和窗口操控需另授权。[使用说明](USAGE.md#远程连接)
 
 ## 数据与源码
 

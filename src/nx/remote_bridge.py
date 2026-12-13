@@ -9,26 +9,32 @@ a phone can never start a switch the desktop itself would refuse.
 from __future__ import annotations
 
 import copy
-import hashlib
+import hmac
+import secrets
+import threading
+import json
 import math
 import re
 import time
 
+from .quota_policy import fresh_windows, number
+
+_DEFAULT_KEY = secrets.token_bytes(32)
 ACCOUNT_ID = re.compile(r'[0-9a-f]{16}')
 # Any address-shaped token in a label is masked before it leaves the process:
 # aliases are free text, so they can carry the account's own mailbox. The local
 # part accepts every RFC-legal character (including '/', '+', '=' and quotes),
 # so an address is never skipped just for its spelling.
 ADDRESS = re.compile(r'[^\s@]{1,64}@[^\s@,;:<>()\[\]{}"]{1,255}')
-RESUME_STATES = {'switching': '正在切号', 'resuming': '正在接续', 'waiting_account': '等待账号',
-                 'failed': '接续失败', 'done': '接续完成', 'cancelled': '已取消'}
+RESUME_STATES = {'resuming': '正在接续', 'waiting_account': '等待账号',
+                 'failed': '接续失败', 'done': '接续完成'}
 PLAN_LABELS = {'plus': 'Plus', 'pro': 'Pro', 'prolite': 'Pro', 'free': 'Free', 'go': 'Go',
                'team': 'Team', 'business': 'Business', 'enterprise': 'Enterprise', 'edu': 'Edu'}
 
 
-def account_id(email):
+def account_id(email, key=_DEFAULT_KEY):
     """Stable, non-reversible per-account id; not a credential of any kind."""
-    return hashlib.sha256(('nx-mobile\0' + str(email)).encode('utf-8')).hexdigest()[:16]
+    return hmac.digest(key, str(email).encode(), 'sha256').hex()[:16]
 
 
 def masked_name(email):
@@ -46,6 +52,8 @@ def redact(text):
 def display_name(alias, email):
     """Aliases are free text: an alias holding a mailbox is still a mailbox."""
     label = redact(str(alias or '').strip())
+    if any(mark in label for mark in ('\\','://','Bearer ','sk-')) or len(label)>48:
+        return masked_name(email)
     return label or masked_name(email)
 
 
@@ -77,9 +85,13 @@ def resume_activity(summary):
     state = str(summary.get('phase') or '')
     if state not in RESUME_STATES:
         return None
-    return {'state': state, 'label': RESUME_STATES[state],
-            'done': count(summary.get('done')), 'failed': count(summary.get('failed')),
-            'attention': count(summary.get('attention')), 'total': count(summary.get('total'))}
+    counts = {k: count(summary.get(k)) for k in ('done','failed','blocked','waiting')}
+    if sum(counts.values()) != summary.get('total') or state not in ('done','failed','resuming','waiting_account'):
+        return None
+    stamp = summary.get('updated_at')
+    return dict(counts, total=sum(counts.values()), phase=state,
+                label='需处理' if counts['blocked'] and not counts['failed'] and not counts['waiting'] else RESUME_STATES[state],
+                updatedAt=int(stamp) if isinstance(stamp,(int,float)) else 0)
 
 
 def windows(account, now):
@@ -90,9 +102,9 @@ def windows(account, now):
         used, resets = percent(window.get('used')), window.get('resets_at')
         if used is None or isinstance(resets, bool) or not isinstance(resets, (int, float)):
             continue
-        if not math.isfinite(resets) or not 0 < resets < 253402300800:
+        if not math.isfinite(resets) or not now < resets < 253402300800:
             continue
-        rows.append({'label': str(window.get('label') or ''),
+        rows.append({'label': {300:'5h',10080:'周'}.get(window.get('duration_mins'),'额度'),
                      'durationMins': int(window.get('duration_mins') or 0),
                      'remaining': round(100.0 - used, 1), 'used': used,
                      'resetsAt': int(resets), 'resetIn': max(0, int(resets - now))})
@@ -104,6 +116,14 @@ class MobileBridge:
 
     def __init__(self, service):
         self.service = service
+        self.lock = threading.RLock()
+        self.key = _DEFAULT_KEY
+        self.current = None
+        self.previous = None
+        self.revision = 0
+
+    def opaque(self, email):
+        return account_id(email, self.key) if email else ''
 
     # ---- reading -------------------------------------------------------
     def _cache(self):
@@ -115,17 +135,13 @@ class MobileBridge:
         with self.service.lock:
             return copy.deepcopy(self.service.operation)
 
-    def _resume_activity(self):
-        try:
-            return self.service.resumer.summary()
-        except (OSError, ValueError, KeyError, TypeError):
-            return None
-
     def _identity(self, email, alias, current, item, now):
-        return {'id': account_id(email), 'name': display_name(alias, email),
+        return {'id': self.opaque(email), 'name': display_name(alias, email),
                 'plan': plan_label(item.get('plan') if isinstance(item, dict) else None),
                 'current': email == current,
-                'windows': windows(item, now)}
+                'windows': windows(item, now) if fresh_windows(item, now) else [],
+                'available': fresh_windows(item, now),
+                'updatedAt': int(item['fetched_at']) if number(item.get('fetched_at')) else 0}
 
     def _listening(self):
         """Whether the desktop currently listens on a LAN address."""
@@ -138,31 +154,65 @@ class MobileBridge:
             return False
 
     def status(self):
+        with self.lock:
+            data = self._snapshot()
+            if self.current is not None and self.current != data['currentId']:
+                remote = self.service.remote
+                with remote.lock:
+                    remote.stop_window()
+            self.current = data['currentId']
+            fingerprint = json.dumps(data, sort_keys=True, default=str)
+            fingerprint = re.sub(r'"(readAt|resetIn)": [0-9]+', '', fingerprint)
+            if self.previous != fingerprint:
+                self.previous = fingerprint
+                self.revision += 1
+            return dict(data, revision=self.revision)
+
+    def _snapshot(self):
         now = time.time()
         current = self.service.accounts.current()
         meta = self.service.state.get('account_meta') or {}
         cache = {row['email']: row for row in self._cache()}
         order = list(self.service.accounts.all())
+        for email in order:
+            cache.setdefault(email, {'email': email, 'ok': False, 'windows': []})
         accounts = [self._identity(email, (meta.get(email) or {}).get('alias') or '',
                                    current, cache.get(email) or {}, now) for email in order]
         operation = self._operation()
         switching = bool(operation and operation.get('kind') == 'switch')
         target = None
         if switching and operation.get('target'):
-            wanted = account_id(operation['target'])
+            wanted = self.opaque(operation['target'])
             target = next((row['name'] for row in accounts if row['id'] == wanted), None) \
                 or masked_name(operation['target'])
         settings = self.service.state.get('settings') or {}
+        from .core import relay_choices
+        picked = self.service.state.get('relay_pick')
+        settings = dict(settings, relay_pick=picked if picked in order and picked!=current else None)
+        recommended, automatic = relay_choices([cache[e] for e in order], current, settings,
+                                                getattr(self.service, 'model_relay', None))
+        failed = False
+        try:
+            groups = [resume_activity(g) for g in self.service.resumer.groups(False)]
+        except Exception:
+            groups, failed = [], True
+        last = next((r for r in reversed(getattr(self.service,'recent_results',())) if r.get('kind')=='switch'), {})
         return {'ok': True, 'readAt': int(now),
-                'currentId': account_id(current) if current else '',
+                'lastSwitch': {'ok':last.get('ok') is True and current == last.get('target'),
+                               'target':self.opaque(last.get('target')), 'at':int(last.get('finished_at',0))} if last else None,
+                'quotaUpdatedAt': max((a['updatedAt'] for a in accounts),default=0),
+                'nextId': self.opaque((recommended or {}).get('email')),
+                'autoNextId': self.opaque(automatic[0]) if automatic and current not in (settings.get('auto_relay_excluded') or []) else '',
+                'currentId': self.opaque(current) if current else '',
                 'accounts': accounts,
                 'current': next((row for row in accounts if row['current']), None),
-                'switching': {'active': switching, 'phase': redact(operation.get('phase') or ''),
+                'switching': {'active': switching, 'phase': '正在切号',
                               'target': target} if switching else {'active': False, 'phase': '', 'target': None},
                 'wifiListening': self._listening(),
                 'resume': {'enabled': settings.get('task_continuation') is True,
                            'autoRelay': settings.get('auto_relay') is True,
-                           'activity': resume_activity(self._resume_activity())}}
+                           'latest': groups[0] if groups else None, 'unavailable': failed,
+                           'active': next((g for g in groups[1:] if g and g['waiting']), None)}}
 
     # ---- writing -------------------------------------------------------
     def _target(self, payload):
@@ -170,7 +220,7 @@ class MobileBridge:
         if not isinstance(wanted, str) or not ACCOUNT_ID.fullmatch(wanted):
             return None
         return next((email for email in self.service.accounts.all()
-                     if account_id(email) == wanted), None)
+                     if self.opaque(email) == wanted), None)
 
     def switch(self, payload):
         if not isinstance(payload, dict):
@@ -180,10 +230,10 @@ class MobileBridge:
             return {'ok': False, 'error': '账号不存在，请刷新列表'}
         result = self.service.switch(email)
         if not isinstance(result, dict):
-            result = {}
+            result = {'ok': False}
         if result.get('ok') is False:
             return {'ok': True, 'accepted': False, 'reason': 'refused',
-                    'error': self.scrub(result.get('error') or '切换未完成，请重试'),
+                    'error': '切换未完成，请重试',
                     'switching': self.status()['switching']}
         return {'ok': True, 'accepted': result.get('accepted') is not False,
                 'alreadyCurrent': result.get('already_current') is True,
@@ -196,11 +246,3 @@ class MobileBridge:
         if not isinstance(result, dict) or result.get('ok') is not True:
             return {'ok': False, 'error': '续跑状态未保存，请重试'}
         return {'ok': True, 'enabled': payload['enabled']}
-
-    def scrub(self, message):
-        """Never let an address reach the phone through an error sentence."""
-        text = str(message or '')
-        for email in self.service.accounts.all():
-            if email and email in text:
-                text = text.replace(email, masked_name(email))
-        return redact(text)

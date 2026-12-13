@@ -3,26 +3,22 @@ window.NXRemote = (() => {
   const {esc, icon, tool, actionButton, segmented} = window.NXComponents;
   const desktopLabels = {
     paused:['远程连接已暂停',''],
-    closed:['ChatGPT 未打开',''],
-    unshared:['ChatGPT 会话未接入',''],
-    connecting:['正在连接 ChatGPT',''],
-    account:['等待桌面账号','请在 ChatGPT 中确认登录。'],
-    connected:['ChatGPT 已连接',''],
+    connecting:['正在读取设备',''],
+    connected:['允许手机配对','连接需在此确认，默认只读控台。'],
     switching:['正在切换账号',''],
     package:['远程组件缺失','重新安装 ChatGPTnx。']
   };
   const routeLabels = {
-    tailscale_disabled:['Tailscale 未启用','手机浏览器可通过 Funnel 访问。'],
+    tailscale_disabled:['Tailscale 未启用','手机和电脑需加入同一私网。'],
     tailscale_missing:['电脑未安装 Tailscale',''],
-    tailscale_offline:['Tailscale 未登录','请在电脑上连接 Tailscale。'],
-    funnel_unavailable:['公网入口不可用','检查 Tailscale 的 Funnel 设置。'],
+    tailscale_offline:['Tailscale 私网未就绪','确认两端已加入同一私网，且 10000 端口空闲。'],
     route_busy:['远程端口被占用','Tailscale 的 10000 端口正在使用。'],
     network:['正在连接 Tailscale',''],
     wifi_unavailable:['局域网未就绪','手机与电脑需在同一局域网。'],
-    wifi_error:['局域网连接失败','检查电脑的局域网连接。']
+    wifi_error:['局域网连接失败','需有私网 IPv4 和可用的 8767 端口，请检查防火墙及热点隔离。']
   };
   const laneNames = {
-    tailscale:['Tailscale','公网'],
+    tailscale:['Tailscale','私网'],
     wifi:['Wi-Fi','局域网']
   };
   let state = {enabled:false, reason:'starting', devices:[], pair:null};
@@ -113,6 +109,28 @@ window.NXRemote = (() => {
       +icon('phone')+'</span>'+copy+'</div><div class="remote-device-actions" data-motion-identity="remote-actions:'
       +id+':'+stateName+'">'+buttons+'</div></li>';
   }
+  function access() {
+    const g=state.sharing;
+    const online=state.devices.filter(d=>d.live);
+    const options=rows=>rows.map(r=>'<option value="'+esc(r.id)+'">'+esc(r.label||r.name)+'</option>').join('');
+    return (state.alert?'<p class="remote-error">出现多次配对请求，请核对手机确认码。</p>':'')
+      +(state.pending||[]).map(r=>`<section class="remote-card remote-access">
+        <strong>核对手机确认码 · ${esc(r.id)}</strong>
+        <p class="remote-note">${esc(r.ip)} · ${esc(r.ua)}</p>
+        <label><input type="checkbox"> 允许切号和修改接续设置</label>
+        ${command('允许连接','allow','data-device="'+esc(r.id)+'"',{tone:'primary'})}
+        ${command('拒绝','deny','data-device="'+esc(r.id)+'"')}</section>`).join('')
+      +(g?`<section class="remote-card remote-access">${esc(g.name)} 正在${g.control?'操控':'查看'} ${esc(g.window)}
+        ${command('立即停止','stop','',{tone:'danger'})}</section>`:'')
+      +(online.length&&state.windows?.length?`<section class="remote-card remote-access">
+        <strong>共享单个窗口 · 30 分钟</strong>
+        <select id="share-device" aria-label="设备">${options(online)}</select>
+        <select id="share-window" aria-label="窗口">${options(state.windows)}</select>
+        <label><input id="share-control" type="checkbox"> 允许操控前台窗口（终端可执行命令）</label>
+        <label><input id="share-enter" type="checkbox"> 允许「继续」自动回车</label>
+        ${command('确认共享','share')}</section>`:'');
+  }
+
   function view() {
     const {enabled, devices} = state;
     const desktop = desktopStatus();
@@ -145,7 +163,7 @@ window.NXRemote = (() => {
       ? tool('pause','remote-toggle','暂停远程连接',
         `${locked} data-state="${esc(desktop)}"`)
       : '';
-    return {title:'远程连接', body:desktopCard
+    return {title:'远程连接', body:access()+desktopCard
       +(error?'<p class="remote-error" role="alert">'+esc(error)+'</p>':'')+list, cls:'remote-body', headActions};
   }
 
@@ -177,8 +195,7 @@ window.NXRemote = (() => {
     const localHint = mode==='wifi' && state.routes?.wifi==='ready'
       ? '<span>手机与电脑需在同一局域网</span>' : '';
     const wifiOpen = Boolean(localHint);
-    const wifiTrust = '<div class="remote-wifi-trust"><small>手机首次连接需先信任导出的证书</small>'
-        +command('导出证书','export-wifi-certificate',locked,{className:'secondary'})+'</div>';
+    const wifiTrust = '<p class="remote-note">HTTP 明文，仅限可信网络。公用 Wi-Fi 可能拦截 8767 端口。遇到 HTTPS-Only 请改用 Tailscale 私网。</p>';
     const choicesLocked = pickerOpen ? locked : 'disabled';
     const refreshLocked = pair ? locked : 'disabled';
     const copyLocked = pair && !expired ? locked : 'disabled';
@@ -318,6 +335,10 @@ window.NXRemote = (() => {
     const action = button.dataset.action.slice(7), id = button.dataset.device;
     if (running) return;
     error = '';
+    if (action==='allow'||action==='deny') return perform(ctx,action,{id,write:button.closest('section').querySelector('input').checked});
+    if (action==='share') return perform(ctx,action,{
+      deviceId:root.querySelector('#share-device').value,windowId:root.querySelector('#share-window').value,
+      control:root.querySelector('#share-control').checked,autoEnter:root.querySelector('#share-enter').checked});
     if (action==='picker') {
       if (pickerOpen && state.pair) return perform(ctx,'close');
       if (pickerOpen) resetPicker();

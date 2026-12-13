@@ -1,0 +1,97 @@
+// One owner (the frames thread) per capture. No desktop fallback.
+#include <windows.h>
+#include <roapi.h>
+#include <d3d11.h>
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+#include <memory>
+#include <atomic>
+using namespace winrt;
+using namespace winrt::Windows::Graphics::Capture;
+using namespace winrt::Windows::Graphics::DirectX;
+using namespace winrt::Windows::Graphics::DirectX::Direct3D11;
+
+struct Capture {
+    com_ptr<ID3D11Device> device;
+    com_ptr<ID3D11DeviceContext> context;
+    com_ptr<ID3D11Texture2D> staging;
+    GraphicsCaptureItem item{nullptr};
+    Direct3D11CaptureFramePool pool{nullptr};
+    GraphicsCaptureSession session{nullptr};
+    std::shared_ptr<std::atomic_bool> closed = std::make_shared<std::atomic_bool>(false);
+    event_token token{};
+    int width{}, height{};
+    ~Capture() noexcept {
+        try { if (token.value) item.Closed(token); } catch (...) {}
+        try { if (session) session.Close(); } catch (...) {}
+        try { if (pool) pool.Close(); } catch (...) {}
+    }
+};
+#define API extern "C" __declspec(dllexport)
+static_assert(sizeof(void*) == 8);
+API int abi_version() { return 2; }
+API int capability() {
+    try {
+        init_apartment(apartment_type::multi_threaded);
+        bool ok = GraphicsCaptureSession::IsSupported();
+        uninit_apartment();
+        return ok;
+    } catch (...) { return 0; }
+}
+API Capture* open(HWND hwnd) {
+    if (FAILED(RoInitialize(RO_INIT_MULTITHREADED))) return nullptr;
+    try {
+        auto c = std::make_unique<Capture>();
+        check_hresult(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,
+            c->device.put(),nullptr,c->context.put()));
+        com_ptr<::IInspectable> inspect;
+        check_hresult(CreateDirect3D11DeviceFromDXGIDevice(c->device.as<IDXGIDevice>().get(),inspect.put()));
+        auto factory = get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
+        check_hresult(factory->CreateForWindow(hwnd,guid_of<GraphicsCaptureItem>(),put_abi(c->item)));
+        c->token = c->item.Closed([flag=c->closed](auto const&,auto const&) { flag->store(true); });
+        auto size = c->item.Size();
+        c->width=size.Width; c->height=size.Height;
+        c->pool = Direct3D11CaptureFramePool::CreateFreeThreaded(inspect.as<IDirect3DDevice>(),
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size);
+        c->session=c->pool.CreateCaptureSession(c->item);
+        c->session.IsCursorCaptureEnabled(true);
+        c->session.StartCapture();
+        return c.release();
+    } catch (...) { RoUninitialize(); return nullptr; }
+}
+// 0 = no new surface, -1 = stop and discard (including size change).
+API int read_latest(Capture* c, BYTE* buffer, size_t bytes, int* w, int* h, int64_t* ticks) {
+    try {
+        if (*c->closed || FAILED(c->device->GetDeviceRemovedReason())) return -1;
+        auto frame = c->pool.TryGetNextFrame();
+        if (!frame) return 0;
+        if (auto newer = c->pool.TryGetNextFrame()) frame = newer;
+        auto size = frame.ContentSize();
+        *w=size.Width; *h=size.Height;
+        if (*w!=c->width || *h!=c->height || *w<=0 || *h<=0 || size_t(*w)*4*(*h)>bytes) return -1;
+        *ticks=frame.SystemRelativeTime().count();
+        auto access=frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+        com_ptr<ID3D11Texture2D> texture;
+        check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D),texture.put_void()));
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        if (desc.Width<UINT(*w) || desc.Height<UINT(*h)) return -1;
+        if (!c->staging) {
+            desc.Usage=D3D11_USAGE_STAGING; desc.BindFlags=0; desc.MiscFlags=0;
+            desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            check_hresult(c->device->CreateTexture2D(&desc,nullptr,c->staging.put()));
+        }
+        c->context->CopyResource(c->staging.get(),texture.get());
+        D3D11_MAPPED_SUBRESOURCE map{};
+        check_hresult(c->context->Map(c->staging.get(),0,D3D11_MAP_READ,0,&map));
+        for(int y=0;y<*h;++y)
+            memcpy(buffer+size_t(y)*(*w)*4,static_cast<BYTE*>(map.pData)+size_t(y)*map.RowPitch,*w*4);
+        c->context->Unmap(c->staging.get(),0);
+        return *c->closed ? -1 : 1;
+    } catch (...) { return -1; }
+}
+API void close(Capture* c) { delete c; RoUninitialize(); }

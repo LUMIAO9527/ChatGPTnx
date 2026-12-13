@@ -44,7 +44,7 @@ class Service:
         self.lock = threading.RLock()
         self.operation = operation
         self.resumer = Mock()
-        self.resumer.summary.return_value = resume
+        self.resumer.groups.return_value = [resume] if resume else []
         self.switch = Mock(return_value=switch_result if switch_result is not None else {'ok': True, 'accepted': True})
         self.set_preferences = Mock(return_value=preferences_result if preferences_result is not None else {'ok': True})
         self.listening = listening
@@ -70,7 +70,7 @@ class StatusTests(unittest.TestCase):
                                                               account('backup@example.com', 79, 10080)],
                           meta={'work-01@example.com': {'alias': '工作 01'}},
                           settings={'task_continuation': True, 'auto_relay': False},
-                          resume={'id': 'r1', 'phase': 'resuming', 'done': 1, 'failed': 0, 'total': 2})
+                          resume={'id': 'r1', 'phase': 'resuming', 'done': 1, 'failed': 0, 'blocked': 0, 'waiting': 1, 'total': 2})
         status = MobileBridge(service).status()
         self.assertTrue(status['ok'])
         self.assertEqual(status['current']['name'], '工作 01')
@@ -80,7 +80,7 @@ class StatusTests(unittest.TestCase):
         self.assertGreater(status['current']['windows'][0]['resetIn'], 3000)
         self.assertTrue(status['resume']['enabled'])
         self.assertFalse(status['resume']['autoRelay'])
-        self.assertEqual(status['resume']['activity']['total'], 2)
+        self.assertEqual(status['resume']['latest']['total'], 2)
         self.assertEqual(len(status['accounts']), 2)
         self.assertFalse(status['switching']['active'])
         text = json.dumps(status, ensure_ascii=False)
@@ -108,15 +108,26 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(status['current']['windows'], [])
         self.assertEqual(status['current']['plan'], '待查询')
 
+    def test_stale_and_reset_quota_is_never_current(self):
+        for field in ('stale','reset'):
+            row = account('work-01@example.com')
+            if field=='stale':
+                row['fetched_at'] -= 900
+            else:
+                row['windows'][0]['resets_at'] -= 7200
+            status = MobileBridge(Service(cache=[row])).status()
+            self.assertFalse(status['current']['available'])
+            self.assertEqual(status['current']['windows'], [])
+
     def test_switching_state_names_the_target_once(self):
         service = Service(others=['backup@example.com'],
                           cache=[account('work-01@example.com'), account('backup@example.com')],
                           operation={'kind': 'switch', 'target': 'backup@example.com',
-                                     'phase': '正在保存当前快照'})
+                                     'phase': '正在切号'})
         status = MobileBridge(service).status()
         self.assertTrue(status['switching']['active'])
         self.assertEqual(status['switching']['target'], 'b***@example.com')
-        self.assertEqual(status['switching']['phase'], '正在保存当前快照')
+        self.assertEqual(status['switching']['phase'], '正在切号')
         self.assertNotIn('backup@example.com', json.dumps(status, ensure_ascii=False))
 
     def test_account_ids_are_stable_and_opaque(self):
@@ -163,21 +174,31 @@ class StatusTests(unittest.TestCase):
         service = Service(others=['backup@example.com'],
                           cache=[account('work-01@example.com'), account('backup@example.com')],
                           resume={'id': 'waiting:backup@example.com', 'phase': 'waiting_account',
-                                  'done': 0, 'failed': 0, 'total': 2})
+                                  'done': 0, 'failed': 0, 'blocked': 0, 'waiting': 2, 'total': 2})
         status = MobileBridge(service).status()
-        activity = status['resume']['activity']
-        self.assertEqual(activity, {'state': 'waiting_account', 'label': '等待账号',
-                                    'done': 0, 'failed': 0, 'attention': 0, 'total': 2})
+        activity = status['resume']['latest']
+        self.assertEqual(activity, {'phase': 'waiting_account', 'label': '等待账号',
+                                    'done': 0, 'failed': 0, 'blocked': 0, 'waiting': 2, 'updatedAt': 0, 'total': 2})
         text = json.dumps(status, ensure_ascii=False)
         self.assertNotIn('backup@example.com', text)
         self.assertNotIn('waiting:', text)
         self.assertEqual(resume_activity({'id': 'r1', 'phase': 'resuming', 'done': 3,
-                                          'failed': 1, 'attention': 1, 'total': 5}),
-                         {'state': 'resuming', 'label': '正在接续', 'done': 3, 'failed': 1,
-                          'attention': 1, 'total': 5})
+                                          'failed': 1, 'blocked': 1, 'waiting': 0, 'updatedAt': 0, 'total': 5}),
+                         {'phase': 'resuming', 'label': '正在接续', 'done': 3, 'failed': 1,
+                          'blocked': 1, 'waiting': 0, 'updatedAt': 0, 'total': 5})
         self.assertIsNone(resume_activity({'phase': 'unknown_phase'}))
         self.assertIsNone(resume_activity(None))
         self.assertIsNone(resume_activity('waiting:backup@example.com'))
+
+    def test_latest_blocked_and_older_active_are_distinct(self):
+        service = Service()
+        service.resumer.groups.return_value = [
+            dict(phase='failed', blocked=2, waiting=0, done=0, failed=0, total=2, updated_at=1),
+            dict(phase='resuming', blocked=1, waiting=1, done=1, failed=1, total=4)]
+        resume = MobileBridge(service).status()['resume']
+        service.resumer.groups.assert_called_once_with(False)
+        self.assertEqual(resume['latest']['label'], '需处理')
+        self.assertEqual(resume['active']['waiting'], 1)
 
     def test_status_reports_whether_a_lan_listener_is_open(self):
         for listening in (True, False):

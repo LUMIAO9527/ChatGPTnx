@@ -5,7 +5,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 from browser_session import browser_session, demo_html
-from build_mobile_harness import stage
+from ui_remote_mobile_checks import mobile
 
 OUT = ROOT / '_wip/item63-screenshots'
 
@@ -73,7 +73,7 @@ def desktop(browser, theme):
     if theme == 'dark':
         snap('remote-active')
     page.locator('[data-action=remote-mode][data-value=wifi]').click()
-    page.wait_for_selector('.remote-wifi-trust')
+    page.wait_for_selector('#remote-trust .remote-note')
     page.locator('[data-action=remote-picker]').click()
     page.locator('[data-action=remote-revoke]').first.click()
     page.locator('[data-action=remote-confirm]').click()
@@ -82,57 +82,10 @@ def desktop(browser, theme):
     page.close()
 
 
-def mobile(browser, theme, harness):
-    page = browser.new_page(viewport={'width': 390, 'height': 844}, device_scale_factor=1,
-                            color_scheme=theme, is_mobile=True, has_touch=True)
-    errors = []
-    page.on('pageerror', lambda error: errors.append(str(error)))
-    page.goto((harness / 'native.html').as_uri() + '?preview=1')
-    page.wait_for_selector('.nx-entry')
-    page.evaluate("document.getElementById('nativePreview').hidden=true")
-    page.wait_for_timeout(420)
-    page.screenshot(path=OUT / f'web-mobile-{theme}-entry.png')
-    page.locator('.nx-entry').tap()
-    page.wait_for_selector('.nx-switch')
-    page.wait_for_timeout(400)
-    page.screenshot(path=OUT / f'web-mobile-{theme}.png')
-    assert page.evaluate('''() => {
-      const body=document.querySelector('#nativeSheetBody');
-      return body.scrollWidth<=body.clientWidth && body.scrollHeight<=body.clientHeight+1 &&
-        [...document.querySelectorAll('.nx-entry,.nx-switch,.nx-account-row')].every(el=>{
-          const b=el.getBoundingClientRect();
-          return b.width>=44 && b.height>=44 && b.x>=0 && b.right<=390 && b.bottom<=844;
-        });
-    }''')
-    # Simulate delayed responses from a previous sheet and a refused toggle.
-    page.evaluate('''() => {
-        const app=window.nativeRemoteApp;
-        app.api=async path=>({ok:false});
-    }''')
-    page.locator('.nx-switch').tap()
-    assert page.locator('.nx-switch').get_attribute('aria-checked') == 'true'
-    page.evaluate('''() => {
-        const app=window.nativeRemoteApp;
-        app.closePanel(false,false);
-        app.api=()=>new Promise(resolve=>window.finishRead=resolve);
-        document.querySelector('.nx-entry').click();
-        app.closePanel(false,false);
-        app.settingsSheet();
-        window.finishRead({ok:true,accounts:[],resume:{enabled:false}});
-    }''')
-    page.wait_for_timeout(300)
-    assert page.locator('#nativeSheetTitle').inner_text() == '设置'
-    assert page.locator('.nx-switch').count() == 0
-    assert not errors, errors
-    page.close()
-
-
 if __name__ == '__main__':
     OUT.mkdir(exist_ok=True, parents=True)
-    harness = ROOT / '_wip/mobile-harness'
-    stage(harness, ROOT / '_wip/build/resources')
     with browser_session(Path(sys.argv[1])) as browser:
         for appearance in ('dark', 'light'):
-            mobile(browser, appearance, harness)
+            mobile(browser, appearance, OUT)
             desktop(browser, appearance)
             print(appearance, 'passed')

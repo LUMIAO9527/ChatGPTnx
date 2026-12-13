@@ -1,0 +1,134 @@
+import {keyboard} from './keyboard.js';
+const $=s=>document.querySelector(s);
+function gestures(area,canvas,send){
+  let fingers=new Map(),hold,expiry,multi,moved,start,zoom=1,x=0,y=0,scroll=0,tap=0;
+  const draw=()=>{area.querySelector('canvas').style.transform='translate('+x+'px,'+y+'px) scale('+zoom+')'};
+  function clear(){clearTimeout(hold);clearTimeout(expiry);fingers.clear();scroll=0}
+  const points=()=>{
+    const [a,b=a]=[...fingers.values()];
+    return [(a.clientX+b.clientX)/2,(a.clientY+b.clientY)/2,Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)];
+  };
+  area.oncontextmenu=e=>e.preventDefault();
+  area.onpointerdown=e=>{
+    area.setPointerCapture(e.pointerId);
+    fingers.set(e.pointerId,e);
+    clearTimeout(hold);clearTimeout(expiry);expiry=setTimeout(clear,8000);
+    if(fingers.size>1){multi=true;return}
+    start=e;moved=multi=false;
+    if(!canvas)hold=setTimeout(()=>{moved=true;send('tap','right')},550);
+  };
+  area.onpointermove=e=>{
+    if(!fingers.has(e.pointerId))return;
+    const [a,b,d]=points();fingers.set(e.pointerId,e);
+    const [c,f,r]=points(),dx=c-a,dy=f-b;
+    if(multi&&fingers.size<2)return;
+    if(Math.hypot(e.clientX-start.clientX,e.clientY-start.clientY)>=6){moved=true;clearTimeout(hold)}
+    if(canvas){
+      const box=area.getBoundingClientRect();
+      const z=d?Math.min(4,Math.max(1,zoom*r/d)):zoom;
+      x=z===1?0:x+dx+(a-box.left-box.width/2-x)*(1-z/zoom);
+      y=z===1?0:y+dy+(b-box.top-box.height/2-y)*(1-z/zoom);
+      zoom=z;draw();
+    }else if(multi){
+      scroll+=dy;
+      if(Math.abs(scroll)>20){send('wheel',Math.sign(scroll));scroll=0}
+    }else if(moved)send('move',null,{dx:Math.round(dx*2),dy:Math.round(dy*2)});
+  };
+  area.onpointerup=e=>{
+    if(!fingers.delete(e.pointerId))return;
+    clearTimeout(hold);
+    if(!multi&&!moved&&e.timeStamp-start.timeStamp<=220){
+      if(!canvas)send('tap','left');
+      else if(Date.now()-tap<320){zoom=1;x=y=0;draw()}
+      tap=Date.now();
+    }
+    if(!fingers.size)clear();
+  };
+  area.onpointercancel=clear;
+  addEventListener('blur',clear);
+  return ()=>{clear();if(canvas){zoom=1;x=y=0;draw()}};
+}
+
+export function windows(socket,command,note){
+  const page=$('#screen'),selector=$('#windows'),canvas=$('canvas'),control=$('#control');
+  let leaving=false,frames,frame,lease,seq=0,choices=[],active='',ack,watch;
+  function send(type,value,extras={}){
+    if(!lease||!frame)return;
+    const {follow,...args}=extras;
+    if(type==='move'&&!args.dx&&!args.dy)return;
+    if(value==='继续')ack={seq:seq+1,follow};
+    command({type,value,...args,leaseId:lease,seq:++seq,windowId:active,epoch:frame.epoch,frameId:frame.frameId});
+  }
+  const keyboardUI=keyboard(send,()=>lease),clearPad=gestures($('#pad'),false,send),reset=gestures($('#stage'),true,send);
+  function setLease(id){
+    lease=id;seq=0;ack=null;
+    control.textContent=id?'停止控制':choices[0]?.control?'申请控制':'只读';
+    for(const b of document.querySelectorAll('footer button'))b.disabled=!id;
+    if(!id){keyboardUI.clear();clearPad()}
+  }
+  function leave(){
+    clearTimeout(watch);
+    if(frames){
+      const previous=frames;
+      leaving=true;command({type:'leave'});
+      // Let the server detach this stream before the close reaches it.
+      // Otherwise a normal tab change can look like a broken video link.
+      setTimeout(()=>previous.close(),3500);
+    }
+    frames=frame=null;active='';setLease(null);reset();
+    canvas.hidden=true;canvas.width=0;control.disabled=true;$('#hint').hidden=false;
+  }
+  function open(){
+    if(leaving||page.hidden||!selector.value||active)return;
+    active=selector.value;
+    const ws=frames=socket('frames',{windowId:active});
+    ws.binaryType='arraybuffer';
+    const lost=()=>{
+      if(ws!==frames)return;
+      leave();$('#hint').textContent='画面中断，请恢复窗口并重新共享';
+    };
+    watch=setTimeout(lost,5000);
+    ws.onclose=lost;
+    ws.onmessage=async e=>{
+      try{
+        const len=new DataView(e.data).getUint32(0);
+        const meta=JSON.parse(new TextDecoder().decode(new Uint8Array(e.data,4,len)));
+        const image=await createImageBitmap(new Blob([e.data.slice(4+len)],{type:'image/jpeg'}));
+        if(ws!==frames){image.close();return}
+        canvas.width=image.width;canvas.height=image.height;
+        canvas.getContext('2d').drawImage(image,0,0);image.close();
+        canvas.hidden=false;$('#hint').hidden=true;
+        frame=meta;control.disabled=!choices[0].control;
+        clearTimeout(watch);watch=setTimeout(lost,4000);
+        ws.send(JSON.stringify({ack:meta.frameId}));
+      }catch{lost()}
+    };
+  }
+  selector.onchange=()=>{leave();open()};
+  control.onclick=()=>{
+    command({type:lease?'release':'acquire',windowId:active});
+    if(lease)setLease(null);
+  };
+  setLease(null);
+  return {open,leave,message(m){
+    if(m.type==='list'){
+      if(!m.windows.length)leaving=false;
+      if(active&&active!==m.windows[0]?.id)leave();
+      choices=m.windows;
+      keyboardUI.option(m.autoEnter);
+      selector.replaceChildren(...(choices.length?choices.map(w=>new Option(w.label,w.id)):[new Option('暂无共享窗口','')]));
+      $('#hint').textContent=m.supported?'请在电脑的远程连接页共享窗口':'此电脑仅支持控台';
+      if(!lease)setLease(null);
+      open();
+    }
+    if(m.type==='released'&&m.left){leaving=false;open()}
+    if(m.type==='acquired'&&active)setLease(m.leaseId);
+    if(m.type==='focus')note('请在电脑上激活窗口，将光标移入内容区');
+    if(m.type==='revoked'||m.type==='busy'){leave();leaving=false;note('控制已停止，请检查前台、光标和本机操作')}
+    if(m.type==='ack'&&ack?.seq===m.seq){
+      if(ack.follow)send('key','Enter');
+      else note('已输入「继续」，未提交。可点 Enter 提交');
+      ack=null;
+    }
+  }};
+}
