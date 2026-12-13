@@ -70,7 +70,7 @@ class Continuation:
     def settings(self):
         return self.service.state.get('settings')
 
-    def committed(self, origin, target, source, before, expected, events, balance):
+    def committed(self, origin, target, source, before, expected, events, balance, *, switch_started_at=None):
         auth = fingerprint(self.paths.auth)
         identity = account_identity_key(self.paths.auth, target)
         if (not before or not auth or expected != auth or not identity or
@@ -83,6 +83,8 @@ class Continuation:
                     origin_auth_sha=before, target_auth_sha=auth, switch_at=fence / 1000,
                     commit_fence=fence, expected_account_key=identity, balance=balance, models=models,
                     enabled=self.settings()['task_continuation'])
+        if switch_started_at is not None:
+            fact['switch_started_at'] = switch_started_at
         with self.store.transaction() as data:
             data['switches'].append(fact)
             for row in data['work'].values():

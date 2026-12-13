@@ -1451,16 +1451,18 @@ class Service:
                             min(account['fetched_at'] + 600,
                                 *(w['resets_at'] for w in account['windows']))
                             for account in (origin, target))
+                        switch_started_at = time.time()
                         self.runner('-AutomaticFrom', previous, '-ExpectedAuth', expected_auth,
                                     '-ExpectedTarget', target['quota_credential'],
                                     '-QuotaValidUntil', str(int(valid_until)), '-To', email)
                     else:
+                        switch_started_at = time.time()
                         self.runner('-To', email)
                     self.phase('核验本地凭据')
                     if self.accounts.current() != email:
                         raise RuntimeError('切换后账号身份未匹配；没有标记为成功')
                     operation = self.resumer.committed(previous, email, source, before, expected,
-                                                       failure_events, balance)
+                                                       failure_events, balance, switch_started_at=switch_started_at)
                     if self.state.get('settings')['task_continuation']:
                         self.operation['resume_session_id'] = operation
                     if automatic and failure_events:

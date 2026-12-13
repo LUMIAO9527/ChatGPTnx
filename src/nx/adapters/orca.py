@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from ..turns import THREAD_ID, latest_turn, turn_failure_reason
-from ..history_store import read_only
+from ..history_store import normalized_path, read_only
 from ..relay_scope import OrcaProfiles, ScopeUnavailable
 
 SKIP = ('skipped', 'owned_by_orca_native')
@@ -49,13 +49,7 @@ class Binding(NamedTuple):
 def _same_home(value, home):
     if not isinstance(value, str) or not value:
         return False
-    def normalized(path):
-        # Resolve 8.3 names on Windows, then normalize extended DOS and UNC forms.
-        name = str(Path(path).resolve())
-        if name.casefold().startswith('\\\\?\\unc\\'):
-            name = '\\\\' + name[8:]
-        return Path(name.removeprefix('\\\\?\\'))
-    return normalized(value) == normalized(home)
+    return normalized_path(value) == normalized_path(home)
 
 
 def _columns(db, table):

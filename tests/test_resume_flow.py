@@ -14,6 +14,7 @@ import test_core
 from test_orca_chat_resume import register, event, A, B
 from nx.continuation import Continuation
 from nx.continuation_store import Store, digest
+from nx.history_store import normalized_path
 from nx.storage import atomic_bytes, fingerprint
 from nx.turns import UsageLimitWatcher
 from nx.adapters import desktop, cli
@@ -90,10 +91,11 @@ class FlowFixture(unittest.TestCase):
         self.send = send.start()
         self.addCleanup(send.stop)
 
-    def switch(self):
+    def switch(self, switch_started_at=None):
         before = fingerprint(self.paths.auth)
         self.runner('-To',B)
-        self.flow.committed(A,B,'auto-limit',before,fingerprint(self.paths.auth),[self.e],False)
+        self.flow.committed(A,B,'auto-limit',before,fingerprint(self.paths.auth),[self.e],False,
+                            switch_started_at=switch_started_at)
 
 
 class Flow(FlowFixture):
@@ -239,21 +241,29 @@ class Flow(FlowFixture):
 class DesktopFlow(FlowFixture):
     originator = 'Codex Desktop'
 
-    def interrupt(self, delay=1, error=None):
+    def interrupt(self, delay=1, error=None, *, legacy=False):
         watcher = UsageLimitWatcher(self.paths.home, self.flow.store)
         self.assertTrue(watcher.prime())
-        self.switch()
+        self.switch(None if legacy else time.time()-4)
         at = self.flow.store.data['switches'][-1]['switch_at']
         turn = str(uuid4())
         with closing(sqlite3.connect(self.history)) as db, db:
             db.execute("INSERT INTO thread_turns VALUES (?,?,2,'interrupted',?,?,?)",
-                       (self.thread, turn, error, at-5, at+delay))
+                       (self.thread, turn, error, at-30, at+delay))
         watcher.audit = 0
         watcher.poll(self.service._record_usage_limit_events)
         return turn
 
     def test_interrupted_native_once(self):
-        turn = self.interrupt()
+        path = self.paths.home / 'sessions' / 'active.jsonl'
+        path.parent.mkdir(exist_ok=True)
+        path.write_text('{}\n')
+        with closing(sqlite3.connect(self.paths.home/'state_5.sqlite')) as db, db:
+            db.execute('ALTER TABLE threads ADD COLUMN rollout_path')
+            db.execute('UPDATE threads SET rollout_path=?', ('\\\\?\\' + str(path.resolve()),))
+        turn = self.interrupt(-3)
+        fact = Store(self.paths.data).data['switches'][-1]
+        self.assertLess(fact['switch_started_at'], fact['switch_at']-3)
         row = self.flow.rows()[0]
         self.assertEqual(row['turn_id'], turn)
         self.assertEqual(row['operation'], self.flow.store.data['switches'][-1]['operation_id'])
@@ -269,7 +279,43 @@ class DesktopFlow(FlowFixture):
             self.send.assert_not_called()
 
     def test_stop_before_switch(self):
-        self.assert_no_continue(-1)
+        self.assert_no_continue(-9)
+
+    def test_legacy_window(self):
+        turn = self.interrupt(-15, legacy=True)
+        self.assertEqual(self.flow.rows()[0]['turn_id'], turn)
+
+    def test_legacy_outside_window(self):
+        turn = self.interrupt(-16, legacy=True)
+        self.assertNotEqual(self.flow.rows()[0]['turn_id'], turn)
+
+    def test_unc_normalization_without_network(self):
+        with patch.object(Path, 'resolve', return_value=Path(r'\\?\UNC\server\share\folder')):
+            self.assertEqual(normalized_path('unused'), Path(r'\\server\share\folder'))
+
+    def test_native_observe(self):
+        turn = self.interrupt()
+        now = int(time.time())
+        item = dict(self.flow.rows()[0], occupied_at=now + .3)
+        receipt = dict(native=True, turn=turn)
+        def observe():
+            return desktop.observe(self.paths.home, item, receipt)
+        self.assertIsNone(observe())
+        with closing(sqlite3.connect(self.history)) as db:
+            for status in ('inProgress', 'completed'):
+                with db:
+                    db.execute('UPDATE thread_turns SET status=? WHERE turn_id=?', (status, turn))
+                self.assertEqual(observe(), ('done', '已在桌面端接续', turn))
+            newer = str(uuid4())
+            with db:
+                db.execute("UPDATE thread_turns SET status='interrupted' WHERE turn_id=?", (turn,))
+                db.execute("INSERT INTO thread_turns VALUES (?,?,3,'inProgress',NULL,?,NULL)",
+                           (self.thread, newer, now-1))
+            self.assertIsNone(observe())
+            with db:
+                db.execute('UPDATE thread_turns SET started_at=? WHERE turn_id=?', (now, newer))
+            self.assertEqual(observe(), ('done', '已在桌面端接续', newer))
+            self.assertIsNone(desktop.observe(self.paths.home, item, dict(turn=turn)))
 
     def test_stop_after_window(self):
         self.assert_no_continue(11)

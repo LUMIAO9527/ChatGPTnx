@@ -4,6 +4,14 @@ from pathlib import Path
 import sqlite3
 from urllib.parse import quote
 
+def normalized_path(path):
+    """Resolve aliases before comparing ordinary and extended DOS/UNC paths."""
+    name = str(Path(path).resolve())
+    if name.casefold().startswith('\\\\?\\unc\\'):
+        name = '\\\\' + name[8:]
+    return Path(name.removeprefix('\\\\?\\'))
+
+
 def latest_database(home, pattern):
     candidates = []
     for path in Path(home).glob(pattern):

@@ -9,7 +9,7 @@ import re
 import sqlite3
 import time
 from pathlib import Path
-from .history_store import latest_database, read_only
+from .history_store import latest_database, normalized_path, read_only
 from .diagnostics import exception_location
 from .quota_policy import number
 from .task_metadata import continuation_channel, task_exclusion, task_metadata
@@ -185,8 +185,8 @@ def _stop_or_unreadable(home, thread, turn):
             row = db.execute('SELECT rollout_path FROM threads WHERE id=?', (thread,)).fetchone()
         if not row or not row[0]:
             return False
-        path = Path(row[0]).resolve()
-        if not path.is_relative_to((Path(home) / 'sessions').resolve()) or path.suffix != '.jsonl':
+        path = normalized_path(row[0])
+        if not path.is_relative_to(normalized_path(Path(home) / 'sessions')) or path.suffix != '.jsonl':
             return True
         with path.open('rb') as stream:
             stream.seek(max(0, path.stat().st_size - 1024 * 1024))
@@ -210,12 +210,16 @@ def classify(home, thread, record, *, switch=None, channel=None):
     if record['status'] == 'interrupted':
         if channel != 'desktop' or not switch or not switch.get('operation_id'):
             return {}
-        # Reject explicit stops and unknown diagnostics alike. Allow only a
-        # short projection delay after the committed credential replacement.
+        # Stop-App precedes the auth write. Older facts only have its mtime.
         start, at, end = record.get('started_at'), switch.get('switch_at'), record.get('completed_at')
+        began = switch.get('switch_started_at')
+        if not all(number(t) for t in (start, at, end)):
+            return {}
+        if began is not None and (not number(began) or not 0 < began <= at + .001):
+            return {}
+        window_start = began - 2 if began is not None else at - 15
         if (error not in (None, {}, {'switchOperationId': switch['operation_id']})
-                or not all(number(t) for t in (start, at, end))
-                or not 0 < start <= at <= end <= at + 10
+                or not 0 < start <= at or not max(start, window_start) <= end <= at + 10
                 or not switch.get('origin_auth_sha') or not switch.get('target_auth_sha')
                 or switch['origin_auth_sha'] == switch['target_auth_sha']
                 or not switch.get('origin') or switch['origin'] == switch.get('target')
