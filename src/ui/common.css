@@ -1125,11 +1125,11 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .usage-headline small,.usage-cost,.usage-model small { color: var(--muted); font-size: 10px; }
 .usage-headline b,.usage-cost b { color: var(--ink); }
 .usage-cost { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-height: 16px; }
-.all-usage .usage-cost { height: 16px; flex-wrap: nowrap; white-space: nowrap; }
-.personal-usage .usage-headline .usage-cost { margin-left: auto; justify-content: flex-end; }
+.usage-cost > span { white-space: nowrap; }
+.usage-cost { row-gap: 2px; }
 .usage-unpriced { border: 1px solid var(--line); border-radius: 4px; padding: 0 3px; }
 .usage-breakdown { flex: none; margin-inline: 12px; border-top: 1px solid var(--line); }
-.usage-breakdown .metrics-row { margin: 0; padding: 9px 0 0; background: transparent; }
+.usage-breakdown .metrics-row { margin: 0; padding: 9px 0 5px; background: transparent; }
 .usage-breakdown .metric small { font-size: 11px; margin-bottom: 5px; }
 .usage-breakdown .metric strong { font-size: 16px; line-height: 20px; }
 .usage-breakdown .metric .count-unit { font-size: 10px; }

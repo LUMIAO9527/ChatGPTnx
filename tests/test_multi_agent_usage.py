@@ -205,12 +205,29 @@ Managed Antigravity accounts (2):
 
 
 class PricingAndQuotaTests(unittest.TestCase):
+    def test_mixed_routes_keep_currency_and_round_after_merge(self):
+        from nx.multi_agent_usage import estimates
+        one = Usage(0, 'deepseek-v4.1-flash', 3000, 0, 0, provider='tsinghua')
+        two = Usage(0, 'deepseek-v4.1-flash', 3000, 0, 0, provider='third-party')
+        gpt = Usage(0, 'gpt-6.3-astra', 1_000_000, 0, 0, provider='tsinghua')
+        costs = combine_costs(estimates('dsh', [one, gpt]) + estimates('zcode', [two]))
+        self.assertEqual([(c['currency'], c['amount_min'], c['amount_max']) for c in costs],
+                         [('USD', '8.00', '8.00'), ('CNY', '0.01', '0.01')])
+        with self.assertRaises(ValueError):
+            estimate('dsh', [one, gpt])
+
     def test_currency_cache_and_unpriced_routing(self):
         amounts = 1_000_000, 1_000_000, 1_000_000
         usd = estimate('codex', [Usage(0, 'gpt-5.4', *amounts)])
-        unknown = Usage(0, 'deepseek-v4-flash', *amounts, provider='third-party')
-        cny = estimate('dsh', [Usage(0, 'deepseek-v4-flash', *amounts, provider='deepseek'), unknown])
+        unknown = Usage(0, 'deepseek-unknown', *amounts, provider='third-party')
+        cny = estimate('dsh', [Usage(0, 'deepseek-v4-flash', *amounts, provider='tsinghua'), unknown])
         self.assertEqual((usd['amount'], cny['amount'], cny['pricing_status']), ('17.75', '10.04', 'partial'))
+        self.assertEqual((usd['amount_min'], usd['amount_max']), ('17.75', '17.75'))
+        self.assertEqual((cny['amount_min'], cny['amount_max']), ('5.02', '10.04'))
+        r1 = estimate('zcode', [Usage(0, 'deepseek-r1-w8a8', *amounts)])
+        self.assertEqual(combine_costs([r1, cny])[0]['amount_min'], '10.27')
+        for model in ('glm-5.3-flash', 'gemini-4-neon-high', 'qwen3.8-27b', 'gpt-6.3-astra'):
+            self.assertEqual(estimate('dsh', [Usage(0, model, *amounts)])['pricing_status'], 'priced')
         self.assertEqual(estimate('dsh', [unknown])['pricing_status'], 'unpriced')
         self.assertEqual([v['amount'] for v in combine_costs([usd, cny])], ['17.75', '10.04'])
         claude = Usage(0, 'claude-sonnet-4-6', 0, 0, 0, cache_write=1_000_000, cache_write_hour=1_000_000)

@@ -67,9 +67,16 @@ window.NXViews.usage = c => {
   const u={daily,period:{start,end,span_days:start?Math.round((endMs-Date.parse(start+'T00:00:00Z'))/86400000)+1:0}};
   const filters=segmented({label:'用量时间范围',action:'usage-period',options:[[7,'7天'],[30,'30天'],[180,'180天'],['all','全部']],value:period,className:'usage-filter quota-slot'});
   const accountCount=ui.usage?.unique_accounts??data.accounts.length;
-  const title=all?platforms[platform][0]:withCodex?name(account):detail?.name||platforms[platform][1];
+  const formal={dsh:'DeepSeek Harness',claude:'Claude Code',copilot:'GitHub Copilot'};
+  const row=selected[0];
+  const balance=row?.balances?.find(b=>b.currency==='CNY')?.amount;
+  const wallet=row?.wallets?.filter(b=>b.currency==='CNY');
+  const funds=balance??(wallet?.length&&row.wallet_status==='ready'?wallet.reduce((n,b)=>n+Number(b.amount),0):null);
+  const route={tsinghua:'清华',official:'官方',custom:'自定义'}[row?.route];
+  const extra=platform==='dsh'?(funds!=null&&Number.isFinite(Number(funds))?'余额 ¥'+Number(funds).toFixed(2):route):'';
+  const title=all?formal[platform]||platforms[platform][0]:withCodex?name(account):detail?.name||platforms[platform][1];
   const sub=all ? platform==='all'?`${accountCount+localRows.length} 个账号 · ${available.length-1} 个平台` :
-    platform==='codex'?`${accountCount} 个账号`:device?`${selected.length} 个账号 · 本机合计`:platforms[platform][1] :
+    `${withCodex?accountCount:selected.length} 个账号${extra?' · '+extra:''}` :
     withCodex?`${plan(account?.plan)} · Codex${account?.archived?' · 已归档':''}`:device?`Antigravity${detail?.active?' · 当前':''}`:platforms[platform][1]===title?platforms[platform][0]:platforms[platform][1];
   const refresh=account?.archived||!all&&withCodex&&!account?'':tool('refresh','usage-refresh','刷新用量与实时额度',disabled()||ui.agentRefreshing?'disabled':'',
     data.operation?.kind==='usage'||ui.agentRefreshing?'spinner':'');
@@ -82,21 +89,25 @@ window.NXViews.usage = c => {
   const personalCard=!all&&withCodex&&account&&!account.archived&&!overviewEntry;
 
   const entries=all&&platform==='all'?local?.costs:cumulative&&all?cumulative.costs:stats.flatMap(r=>r.costs);
-  const costs=(entries||[]).map(cost=>`<span>${cost.amount==null?'':`${cost.currency==='USD'?'订阅折合':'按量估算'} <b class="mono">${cost.currency==='USD'?'$':'¥'}${esc(cost.amount)}</b>`}</span>`).filter(s=>s!=='<span></span>');
+  const costs=(entries||[]).filter(c=>c.amount!=null).map((c,i)=>{
+    const unit=c.currency==='USD'?'$':'¥',low=c.amount_min??c.amount,high=c.amount_max??c.amount;
+    const value=unit+low+(Number(low)<Number(high)?'–'+unit+high:'');
+    return `<span>${i?'':'API 折合 '}<b class="mono">${esc(value)}</b></span>`;
+  });
   const unpriced=[...new Set((entries||[]).flatMap(r=>r.unpriced_models))];
   if(unpriced.length)costs.push(`<span class="usage-unpriced" title="${esc(unpriced.join('、'))}">${costs.length?'含未定价':'未定价'}</span>`);
   const cached=sum(stats.filter(r=>r.tokens!=null).map(r=>r.cached)),input=sum(stats.filter(r=>r.tokens!=null).map(r=>r.input));
   const rate=cached!==null&&input+cached>0n?Number(cached*1000n/(cached+input))/10:null;
   const decimals=rate===null?'':`${rate.toFixed(1)}%`;
   const output=sum(stats.filter(r=>r.tokens!=null).map(r=>r.output));
-  const breakdown=(all?output!==null:detailStats?.tokens!=null)?`<div class="usage-breakdown">${metricsRow([
+  const breakdown=(all||detailStats?.tokens!=null)?`<div class="usage-breakdown">${metricsRow([
     ['输入','',{value:input,format:'tokens'}],
     [`缓存命中${decimals?' '+decimals:''}`,'',{value:cached,format:'tokens'}],
     ['输出','',{value:output,format:'tokens'}],
   ])}</div>`:'';
   const costLine=all||costs.length?`<div class="usage-cost">${costs.join('')}</div>`:'';
-  const hint=cumulative?'<small>本机累计</small>':all&&decimals?`<small>缓存命中 <b>${decimals}</b></small>`:'';
-  const hero=`<div class="usage-hero"><div class="usage-headline"><div class="eyebrow">${fallback?fallback.note+(fallback.value!=null?' Tokens':''):device&&platform==='antigravity'?'本机合计 Tokens':'累计 Tokens'}</div>${hint}${all?'':costLine}</div><div class="usage-total mono" data-count-key="usage-total" data-count-value="${math.count(totalValue)??''}" data-count-format="tokens" aria-label="${math.exact(totalValue)} Tokens">${countMarkup(totalValue)}</div>${all?costLine:''}</div>`;
+  const hint=cumulative?'<small>本机累计</small>':decimals?`<small>缓存命中 <b>${decimals}</b></small>`:'';
+  const hero=`<div class="usage-hero"><div class="usage-headline"><div class="eyebrow">${fallback?fallback.note+(fallback.value!=null?' Tokens':''):device&&platform==='antigravity'?'本机合计 Tokens':'累计 Tokens'}</div>${hint}</div><div class="usage-total mono" data-count-key="usage-total" data-count-value="${math.count(totalValue)??''}" data-count-format="tokens" aria-label="${math.exact(totalValue)} Tokens">${countMarkup(totalValue)}</div>${costLine}</div>`;
   const noTimeline=platform==='antigravity'&&(device?[device]:selected).some(r=>r.cumulative_only||r.lifetime_tokens==null&&r.quota);
   const {groups,groupLabel,chartStartLabel,chartEndLabel}=math.trendGroups(u,lifetime);
   const max=groups.reduce((m,g)=>g.tokens>m?g.tokens:m,1n);
@@ -191,5 +202,5 @@ window.NXViews.usage = c => {
     lower=(modelBlock||legacy?`<section class="usage-account-details">${modelBlock}${legacy}</section>`:'')+
       (overviewEntry?'':`<button class="control usage-bottom-back" data-action="usage-all"><span class="usage-bottom-back-label">全部账号</span>${icon('chevron')}</button>`);
   }
-  return header+filters+`<section class="usage-summary" aria-label="用量统计">${hero}${chart}</section>`+(all?lower+breakdown+modelBlock:breakdown+lower)+'<div id="float-tip" class="float-tip" hidden></div>';
+  return header+filters+`<section class="usage-summary" aria-label="用量统计">${hero}${chart}</section>`+(breakdown+lower+(all?modelBlock:""))+'<div id="float-tip" class="float-tip" hidden></div>';
 };

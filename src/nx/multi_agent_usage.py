@@ -3,7 +3,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 import sqlite3
 from datetime import date, datetime, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 import hashlib
 import io
 import json
@@ -16,7 +16,7 @@ from .agent_quota import AgentQuota, BackgroundSnapshot
 from .dsh_balance import DshBalance
 from .local_agents import ADAPTERS, Usage, collect
 from .zcode_quota import ZcodeQuota
-from .pricing import DEEPSEEK, estimate, model_name
+from .pricing import cost_summary, currency_for, estimate, model_name
 from .storage import timestamp
 
 try:
@@ -229,12 +229,11 @@ def local_window(records, start, end):
 
 
 def estimates(agent, records):
-    if agent not in ADAPTERS:
-        return [estimate(agent, records)] if records else []
-    # DeepSeek prices use CNY. Keep those separate from USD reference rates.
-    cny, usd = [], []
+    cny, usd, unknown = [], [], []
     for row in records:
-        (cny if row.model in DEEPSEEK else usd).append(row)
+        currency = currency_for(row.model)
+        (cny if currency == 'CNY' else usd if currency else unknown).append(row)
+    (cny if cny and not usd else usd).extend(unknown)
     return [estimate(agent, group, currency=currency)
             for currency, group in (('USD', usd), ('CNY', cny)) if group]
 
@@ -274,12 +273,10 @@ def combine_costs(costs):
             continue
         amounts = [Decimal(c['millionth_amount']) for c in entries if c['millionth_amount'] is not None]
         missing = sorted({m for c in entries for m in c['unpriced_models']})
-        merged.append({
-            'currency': currency,
-            'amount': str((sum(amounts) / 1_000_000).quantize(Decimal('.01'), ROUND_HALF_UP)) if amounts else None,
-            'pricing_status': ('partial' if amounts else 'unpriced') if missing else 'priced',
-            'unpriced_models': missing,
-        })
+        minima = [Decimal(c.get('millionth_min', c['millionth_amount']))
+                  for c in entries if c['millionth_amount'] is not None]
+        merged.append(cost_summary(currency, sum(minima) if amounts else None,
+                                   sum(amounts) if amounts else None, missing))
     return merged
 
 

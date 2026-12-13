@@ -1,5 +1,6 @@
 """Public reference rates per million tokens, in each provider's currency."""
 from decimal import Decimal, ROUND_HALF_UP
+from functools import lru_cache
 import re
 
 # https://developers.openai.com/api/docs/pricing
@@ -42,16 +43,43 @@ def model_name(value):
     return '未知模型'
 
 
+# V4.1 Flash effective 2026-09-10 12:00 Beijing time.
+# https://api-docs.deepseek.com/zh-cn/news/news260910/
+PRICE_VERSION = '2026-12-13'
+# Historical R1 (2025-02-26 night discount)
+DEEPSEEK['deepseek-r1'] = ('4', '1', '16')
+# https://help.aliyun.com/zh/model-studio/qwen3-8-27b
+CNY = {
+    **DEEPSEEK, 'qwen3.8-27b': ('3', '.6', '12'),
+    # https://platform.kimi.com/
+    'kimi-k3': ('20', '2', '100'),
+}
+USD = {
+    **OPENAI, **ANTHROPIC, **GOOGLE,
+    'gemini-4-hydrogen': ('1.5', '.075', '7.5'),
+    'gemini-4-neon': ('3', '.15', '15'), 'gemini-4-carbon': ('4', '.2', '20'),
+    # https://docs.z.ai/guides/overview/pricing
+    'glm-4.7': ('.6', '.11', '2.2'), 'glm-5': ('1', '.2', '3.2'),
+    'glm-5.3-flash': ('.15', '.03', '.5'), 'glm-5.3-flashx': ('.37', '.075', '1.25'),
+    **{f'glm-5.{n}': ('1.4', '.26', '4.4') for n in range(1, 5)},
+}
+
+
+@lru_cache(maxsize=512)
+def canonical(model):
+    model = re.sub(r'-[0-9]{8}$', '', model.lower())
+    model = re.sub(r'-(?:tiered-)?(?:low|medium|high|max)$', '', model)
+    return 'deepseek-r1' if model in ('deepseek-r1-w8a8', 'deepseek-r1-0528') else model
+
+
+def currency_for(model):
+    key = canonical(model)
+    return 'CNY' if key in CNY else 'USD' if key in USD else None
+
+
 def rates(agent, event):
-    model = re.sub(r'-\d{8}$', '', event.model)
-    if agent == 'dsh':
-        return DEEPSEEK.get(model) if event.provider in ('deepseek', 'deepseek-official') else None
-    if agent == 'antigravity' and model.startswith('claude-'):
-        # The transcript appends the reasoning effort to some known model IDs.
-        model = re.sub(r'-(?:low|medium|high|max)$', '', model)
-    reference = ANTHROPIC.get(model) if agent == 'claude' else (
-        GOOGLE.get(model) or ANTHROPIC.get(model) or OPENAI.get(model)
-        if agent != 'codex' else OPENAI.get(model))
+    model = canonical(event.model)
+    reference = USD.get(model) or CNY.get(model)
     context = event.input + event.cached + event.cache_write + event.cache_write_hour
     if model == 'claude-haiku-5-5' and reference and context > 100_000:
         return '.50', '.05', '2.50'
@@ -63,22 +91,40 @@ def rates(agent, event):
 
 def estimate(agent, events, *, currency=None):
     micro = Decimal(0)
+    minimum = Decimal(0)
     priced = False
     unpriced = set()
     for event in events:
-        reference = DEEPSEEK.get(event.model) if currency == 'CNY' else rates(agent, event)
+        model = canonical(event.model)
+        reference = rates(agent, event)
         if reference is None:
             unpriced.add(event.model)
             continue
+        unit = currency_for(model)
+        currency = currency or unit
+        if currency != unit:
+            raise ValueError('Group events by currency before estimating')
         priced = True
         base, cache, output = map(Decimal, reference)
-        micro += event.input * base + event.cached * cache + event.output * output
-        micro += event.cache_write * base * Decimal('1.25')
-        micro += event.cache_write_hour * base * Decimal('2')
+        value = event.input * base + event.cached * cache + event.output * output
+        value += event.cache_write * base * Decimal('1.25')
+        value += event.cache_write_hour * base * Decimal('2')
+        micro += value
+        divisor = 4 if model == 'deepseek-r1' else 2 if model in DEEPSEEK else 1
+        minimum += value / divisor
+    return cost_summary(currency or 'USD', minimum if priced else None, micro if priced else None, unpriced)
+
+
+def cost_summary(currency, minimum, maximum, unpriced):
+    def money(value):
+        return str((value / 1_000_000).quantize(Decimal('.01'), ROUND_HALF_UP)) if value is not None else None
+
+    priced = maximum is not None
     return {
-        'currency': currency or ('CNY' if agent == 'dsh' else 'USD'),
-        'millionth_amount': str(micro) if priced else None,
-        'amount': str((micro / 1_000_000).quantize(Decimal('.01'), ROUND_HALF_UP)) if priced else None,
+        'currency': currency, 'price_version': PRICE_VERSION,
+        'millionth_amount': str(maximum) if priced else None,
+        'millionth_min': str(minimum) if priced else None,
+        'amount': money(maximum), 'amount_min': money(minimum), 'amount_max': money(maximum),
         'pricing_status': ('partial' if priced else 'unpriced') if unpriced else 'priced',
         'unpriced_models': sorted(unpriced),
     }

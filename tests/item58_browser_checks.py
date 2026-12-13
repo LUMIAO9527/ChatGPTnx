@@ -26,7 +26,7 @@ def expect_detail_layout(frame):
             '.usage-context, .usage-filter, .usage-summary, .usage-breakdown, .usage-account-details'));
         const [head, , summary] = sections;
         const headline = summary.querySelector('.usage-headline');
-        const costs = headline.querySelector('.usage-cost');
+        const costs = summary.querySelector('.usage-cost');
         const total = summary.querySelector('.usage-total');
         return {
             overflow: body.scrollWidth - body.clientWidth,
@@ -34,7 +34,7 @@ def expect_detail_layout(frame):
             header: [box(head).x, box(head).y + body.scrollTop, box(head).width, box(head).height],
             plotHeight: box(summary.querySelector('.trend')).height,
             totalBelowLabel: box(total).top >= box(headline).bottom,
-            costOnRight: !costs || box(costs).right === box(headline).right,
+            costBelowTotal: !costs || box(costs).top >= box(total).bottom,
             quotaInside: !body.querySelector('.agent-quota') || !!head.querySelector('.agent-quota'),
             quotaGaps: [...head.querySelectorAll('.agent-quota-group')].map(group => {
                 const windows = [...group.querySelectorAll('.agent-quota-window')];
@@ -49,7 +49,7 @@ def expect_detail_layout(frame):
     assert layout['overflow'] == 0, layout
     assert all(12 <= gap <= 14 for gap in layout['gaps']), layout
     assert 56 <= layout['plotHeight'] <= 68, layout
-    assert layout['totalBelowLabel'] and layout['costOnRight'] and layout['quotaInside'], layout
+    assert layout['totalBelowLabel'] and layout['costBelowTotal'] and layout['quotaInside'], layout
     for track_gaps, window_gap in layout['quotaGaps']:
         assert all(gap >= 4 for gap in track_gaps), layout
         assert window_gap is None or 6 <= window_gap <= 8, layout
@@ -62,7 +62,7 @@ def overview_geometry(frame):
         '.usage-trend', '.trend', '.usage-accounts .section-title', '.account-usage-row'
     ].map(sel => {
         const rect = body.querySelector(sel).getBoundingClientRect();
-        return [rect.x, rect.y, rect.width, rect.height];
+        return [rect.x, rect.y + body.scrollTop, rect.width, rect.height];
     })""")
 
 
@@ -131,8 +131,8 @@ def run(browser, baseline, output):
             expect_quiet_icons(rows.locator('.agent-mark.avatar'))
             counts = rows.locator('.usage-number').evaluate_all('(rows) => rows.map(r => Number(r.dataset.countValue || -1))')
             assert counts == sorted(counts, reverse=True)
-            expect(frame.locator('.usage-cost')).to_contain_text('订阅折合 $')
-            expect(frame.locator('.usage-cost')).to_contain_text('按量估算 ¥')
+            expect(frame.locator('.usage-cost')).to_contain_text('API 折合 $')
+            expect(frame.locator('.usage-cost')).to_contain_text('¥')
             geometry = overview_geometry(frame)
             capture(panel, output / f'{theme}-overview-nx.png')
             trend = frame.locator('.trend .trend-bar:not(.missing)')

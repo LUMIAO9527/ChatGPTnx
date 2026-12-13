@@ -101,7 +101,7 @@ class LocalUsage(unittest.TestCase):
         self.assertEqual([row[k] for k in ('tokens','input','cached','output','reasoning')], ['100','20','70','10','5'])
         self.assertEqual(row['daily'][0]['tokens'], '100')
         self.assertNotIn('fixture-only', service.reports.path.read_text())
-        self.assertEqual(row['costs'][0]['pricing_status'], 'unpriced')
+        self.assertEqual(row['costs'][0]['pricing_status'], 'priced')
 
     def test_mixed_currency_and_retry(self):
         records = [dict(requestId='same', attempt=2, completedAt=self.stamp, model=dict(modelId='deepseek-v4-flash'),
