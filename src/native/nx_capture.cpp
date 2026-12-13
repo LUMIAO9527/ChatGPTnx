@@ -18,6 +18,7 @@ struct Capture {
     com_ptr<ID3D11Device> device;
     com_ptr<ID3D11DeviceContext> context;
     com_ptr<ID3D11Texture2D> staging;
+    IDirect3DDevice renderer{nullptr};
     GraphicsCaptureItem item{nullptr};
     Direct3D11CaptureFramePool pool{nullptr};
     GraphicsCaptureSession session{nullptr};
@@ -34,12 +35,12 @@ struct Capture {
 static_assert(sizeof(void*) == 8);
 API int abi_version() { return 2; }
 API int capability() {
-    try {
-        init_apartment(apartment_type::multi_threaded);
-        bool ok = GraphicsCaptureSession::IsSupported();
-        uninit_apartment();
-        return ok;
-    } catch (...) { return 0; }
+    HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return 0;
+    bool ok = false;
+    try { ok = GraphicsCaptureSession::IsSupported(); } catch (...) {}
+    if (SUCCEEDED(hr)) RoUninitialize();
+    return ok;
 }
 API Capture* open(HWND hwnd) {
     if (FAILED(RoInitialize(RO_INIT_MULTITHREADED))) return nullptr;
@@ -55,7 +56,8 @@ API Capture* open(HWND hwnd) {
         c->token = c->item.Closed([flag=c->closed](auto const&,auto const&) { flag->store(true); });
         auto size = c->item.Size();
         c->width=size.Width; c->height=size.Height;
-        c->pool = Direct3D11CaptureFramePool::CreateFreeThreaded(inspect.as<IDirect3DDevice>(),
+        c->renderer = inspect.as<IDirect3DDevice>();
+        c->pool = Direct3D11CaptureFramePool::CreateFreeThreaded(c->renderer,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size);
         c->session=c->pool.CreateCaptureSession(c->item);
         c->session.IsCursorCaptureEnabled(true);
@@ -63,7 +65,7 @@ API Capture* open(HWND hwnd) {
         return c.release();
     } catch (...) { RoUninitialize(); return nullptr; }
 }
-// 0 = no new surface, -1 = stop and discard (including size change).
+// 0 = no new surface or resizing, -1 = stop and discard.
 API int read_latest(Capture* c, BYTE* buffer, size_t bytes, int* w, int* h, int64_t* ticks) {
     try {
         if (*c->closed || FAILED(c->device->GetDeviceRemovedReason())) return -1;
@@ -72,7 +74,16 @@ API int read_latest(Capture* c, BYTE* buffer, size_t bytes, int* w, int* h, int6
         if (auto newer = c->pool.TryGetNextFrame()) frame = newer;
         auto size = frame.ContentSize();
         *w=size.Width; *h=size.Height;
-        if (*w!=c->width || *h!=c->height || *w<=0 || *h<=0 || size_t(*w)*4*(*h)>bytes) return -1;
+        if (*w<=0 || *h<=0) return 0;
+        if (size_t(*w)*4*(*h)>bytes) return -1;
+        if (*w!=c->width || *h!=c->height) {
+            frame.Close();
+            frame = nullptr;
+            c->staging = nullptr;
+            c->pool.Recreate(c->renderer, DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size);
+            c->width=*w; c->height=*h;
+            return 0;
+        }
         *ticks=frame.SystemRelativeTime().count();
         auto access=frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
         com_ptr<ID3D11Texture2D> texture;

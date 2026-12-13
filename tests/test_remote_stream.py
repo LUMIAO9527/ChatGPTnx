@@ -1,12 +1,47 @@
 import unittest
 import json
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from PIL import Image
 from test_remote_routes import fixture
-from nx.remote_stream import packet
+from nx.remote_stream import Streams, packet
 
 
 class StreamTests(unittest.TestCase):
+    def test_resize_continues_same_stream(self):
+        from contextlib import nullcontext
+        from nx.remote_windows import Grant
+        r = Mock(lock=nullcontext(), changes=False)
+        g = r.grant = Grant.__new__(Grant)
+        ws = Mock()
+        g.session = ws.session = {'channels':{'/v2/control':object()}}
+        g.item, g.wid, g.frames = (1,), 'w', {}
+        g.check_identity = Mock()
+        g.bounds = g.stream = g.lease = None
+        r.live = Mock()
+        sizes = [(300,200),(400,300)]
+        def geometry(hwnd,size):
+            if size!=sizes[ws.send.call_count]:
+                raise PermissionError
+            return ((0,0,*size),(0,0,*size),96)
+        def ack(timeout):
+            n = ws.send.call_count
+            if n==1:
+                g.lease = 'active'
+            else:
+                g.stream = None
+            return json.dumps({'ack':n})
+        ws.recv.side_effect = ack
+        latest = Mock(side_effect=[(Image.new('RGB',size),1) for size in sizes])
+        with patch('nx.remote_stream.capture',return_value=nullcontext(latest)), \
+             patch('nx.remote_stream.geometry',geometry), patch('nx.remote_windows.geometry',geometry):
+            Streams.frames(r,ws,{'windowId':'w'})
+        packets = [call.args[0] for call in ws.send.call_args_list]
+        headers = [json.loads(p[4:4+int.from_bytes(p[:4],'big')]) for p in packets]
+        self.assertNotEqual(headers[0]['epoch'],headers[1]['epoch'])
+        self.assertEqual(list(g.frames),[2])
+        self.assertIsNone(g.lease)
+        self.assertIs(r.grant,g)
+
     def test_frame_contract(self):
         frame=packet(Image.new('RGB',(1920,1080)),dict(epoch='a',frameId=4),960)
         end=4+int.from_bytes(frame[:4],'big')
@@ -47,7 +82,6 @@ class StreamTests(unittest.TestCase):
 
     def test_physical_input_timeout_and_dead_session(self):
         import time
-        from unittest.mock import patch
         for reason in ('physical','expired','revoked'):
             with fixture() as r:
                 g=r.grant=Mock()

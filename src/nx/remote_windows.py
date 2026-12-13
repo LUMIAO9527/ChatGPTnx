@@ -19,7 +19,10 @@ u.GetAncestor.restype = w.HWND
 u.WindowFromPoint.restype = w.HWND
 APPS = {'orca.exe':'Orca','codex.exe':'Codex','windowsterminal.exe':'Terminal',
         'notepad.exe':'记事本','code.exe':'VS Code','chatgpt.exe':'ChatGPT',
-        'msedgewebview2.exe':'WebView2'}
+        'cursor.exe':'Cursor','powershell.exe':'PowerShell','pwsh.exe':'PowerShell',
+        'cmd.exe':'CMD','msedge.exe':'Edge','chrome.exe':'Chrome'}
+AUTH_WORDS = ('sign in','sign-in','signin','log in','login','authentication','verification',
+              'password','oauth','登录','验证','认证','密码')
 
 
 def require(ok):
@@ -55,6 +58,9 @@ def identity(hwnd):
         name = c.create_unicode_buffer(32768)
         require(c.windll.kernel32.QueryFullProcessImageNameW(w.HANDLE(int(process)),0,name,c.byref(w.DWORD(len(name)))))
         app = APPS[Path(name.value).name.lower()]
+        caption = gui.GetWindowText(hwnd).casefold()
+        require(caption and gui.GetClassName(hwnd) != '#32770')
+        require(not any(word in caption for word in AUTH_WORDS))
         with closing(win32security.OpenProcessToken(process,8)) as token:
             require(not win32security.GetTokenInformation(token,win32security.TokenElevation))
             require(win32security.GetTokenInformation(token,win32security.TokenUser)[0] == win32security.LookupAccountName(None,win32api.GetUserName())[0])
@@ -100,9 +106,27 @@ class Grant:
         require(identity(item[0])==item)
         require(u.SetPropW(w.HWND(item[0]),self.marker,1))
 
-    def check(self):
+    def reset_geometry(self):
+        self.epoch = secrets.token_hex(12)
+        self.lease = self.bounds = self.size = None
+        self.frames.clear()
+
+    def refresh(self):
+        self.check_identity()
+        if self.bounds:
+            try:
+                if geometry(self.item[0],self.size)==self.bounds:
+                    return
+            except PermissionError:
+                pass
+            self.reset_geometry()
+
+    def check_identity(self):
         unlocked()
         require(u.GetPropW(w.HWND(self.item[0]),self.marker)==1 and identity(self.item[0])==self.item)
+
+    def check(self):
+        self.check_identity()
         if self.bounds:
             require(geometry(self.item[0],self.size)==self.bounds)
 

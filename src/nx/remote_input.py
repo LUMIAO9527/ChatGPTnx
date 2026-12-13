@@ -53,7 +53,17 @@ def check(grant):
     for target in (info.active,info.focus,info.capture or hwnd):
         require(target and u.GetAncestor(w.HWND(target),2)==hwnd)
     require(not any(u.GetAsyncKeyState(k)&0x8000 for k in (1,2,4,16,17,18,91,92,67,8,9,13,27)))
-    require(grant.baseline==win32api.GetLastInputInfo())
+    check_input_tick(grant)
+
+
+def check_input_tick(grant):
+    tick = win32api.GetLastInputInfo() & 0xffffffff
+    if tick != grant.baseline:
+        # Windows may publish our explicit INPUT.time after SendInput returns.
+        pending = grant.pending_ticks
+        require(tick in pending)
+        del pending[:pending.index(tick)+1]
+        grant.baseline = tick
 
 
 def send(events):
@@ -102,8 +112,9 @@ def execute(grant,msg):
     kind = msg['type']
     if kind=='move':
         dx,dy = msg['dx'],msg['dy']
-        require(type(dx)==type(dy)==int and max(abs(dx),abs(dy))<4096)
-        pos = pos[0]+dx,pos[1]+dy
+        require(type(dx)==type(dy)==int)
+        x,y,width,height = client
+        pos = (max(x,min(x+width-1,pos[0]+dx)), max(y,min(y+height-1,pos[1]+dy)))
         ax,ay = absolute(*pos,[u.GetSystemMetrics(i) for i in range(76,80)])
         events = [Input(0,Data(mouse=Mouse(ax,ay,0,0xc001)))]
     elif kind=='tap':
@@ -118,8 +129,13 @@ def execute(grant,msg):
     hit(hwnd,pos,client)
     if kind!='move':
         require(win32gui.GetCursorPos()==pos)
+    tick = win32api.GetTickCount() & 0xffffffff or 1
+    for event in events:
+        (event.data.key if event.kind else event.data.mouse).time = tick
     dispatch(events)
-    grant.baseline = win32api.GetLastInputInfo()
+    if tick != grant.baseline and tick not in grant.pending_ticks:
+        grant.pending_ticks.append(tick)
+    check_input_tick(grant)
     grant.seq += 1
     grant.used = now
     require(win32gui.GetForegroundWindow()==hwnd and win32gui.GetCursorPos()==pos)

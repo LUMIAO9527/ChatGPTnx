@@ -12,13 +12,17 @@ from nx.remote_capture import capture
 from nx.remote_windows import geometry, unlocked
 
 
-def probe(hwnd, result):
+def probe(hwnd, result, resize):
     start = time.perf_counter()
+    first_size = None
     with capture(ROOT / '_wip/build/resources', hwnd) as latest:
         while time.perf_counter() - start < 3:
             frame = latest()
             if frame:
                 image, ticks = frame
+                if image.size == first_size:
+                    time.sleep(.005)
+                    continue
                 elapsed = time.perf_counter()-start
                 count = sum(n for n, (r,g,b) in image.getcolors(1<<20) if g>150 and r<100 and b<150)
                 unlocked()
@@ -26,7 +30,11 @@ def probe(hwnd, result):
                 print('Client', bounds[1], 'DPI', bounds[2])
                 print(image.size, round(elapsed*1000), 'ms', count, 'green pixels')
                 result.append(count > 30000)
-                break
+                if not resize or first_size:
+                    break
+                first_size = image.size
+                resize.set()
+                start = time.perf_counter()
             time.sleep(.005)
 
 
@@ -74,12 +82,16 @@ if __name__ == '__main__':
     for covered in (False, True):
         if covered:
             blocker = tk.Toplevel(root, bg='red')
-            blocker.geometry('520x380+60+60')
+            blocker.geometry('640x480+60+60')
             blocker.attributes('-topmost',True)
             root.update()
-        thread = threading.Thread(target=probe,args=(hwnd,results))
+        resize = None if covered else threading.Event()
+        thread = threading.Thread(target=probe,args=(hwnd,results,resize))
         thread.start()
         while thread.is_alive():
+            if resize and resize.is_set():
+                root.geometry('480x300+120+120')
+                resize.clear()
             root.update()
             time.sleep(.01)
     child = subprocess.Popen([sys.executable,'-B',__file__,str(hwnd),str(os.getpid())])
@@ -92,4 +104,4 @@ if __name__ == '__main__':
         child.wait()
         print('PrintWindow timed out')
     root.destroy()
-    assert results == [True, True]
+    assert results == [True, True, True]

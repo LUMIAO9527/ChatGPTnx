@@ -136,7 +136,7 @@ def main():
                         'continue_in_desktop.ps1', 'ChatGPTnx.Update.exe', 'uninstall.ps1',
                         )
             from nx.remote_assets import FILES
-            from nx.remote_capture import library
+            from nx.remote_capture import supported
             from nx.remote import qr_image
             import websockets.sync.server
             import websockets.speedups
@@ -146,7 +146,7 @@ def main():
             if not qr_image('https://example.invalid/nx').startswith('data:image/png;base64,'):
                 raise RuntimeError('QR selfcheck failed')
             result['remote_version'] = websockets.__version__
-            result['wgc'] = bool((resources/'nx_capture.dll').exists() and library(resources).capability())
+            result['wgc'] = supported(resources)
             ctypes.windll.user32.GetThreadDpiAwarenessContext.restype = ctypes.c_void_p
             result['pmv2'] = bool(ctypes.windll.user32.AreDpiAwarenessContextsEqual(
                 ctypes.c_void_p(ctypes.windll.user32.GetThreadDpiAwarenessContext()),ctypes.c_void_p(-4)))

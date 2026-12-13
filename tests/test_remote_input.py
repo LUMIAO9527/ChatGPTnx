@@ -35,3 +35,37 @@ class InputTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 execute(g,msg)
             inject.assert_not_called()
+
+    def test_own_ticks_and_local_takeover(self):
+        now = time.monotonic()
+        g = SimpleNamespace(item=(1,2),bounds=((10,20,100,80),),lease='l',wid='w',epoch=1,
+                            frames={2:now},used=now,seq=0,baseline=50,pending_ticks=[],check=Mock())
+        msg = dict(windowId='w',leaseId='l',frameId=2,epoch=1,value='left')
+        def gui_info(tid, ptr):
+            ptr._obj.active = ptr._obj.focus = 1
+            return True
+        with (patch('nx.remote_input.u') as user,
+              patch('nx.remote_input.win32gui.GetForegroundWindow',return_value=1),
+              patch('nx.remote_input.win32gui.GetCursorPos',side_effect=[
+                  (50,50),(51,51),(51,51),(109,99),(109,99),(10,20),
+                  (10,20),(10,20),(10,20),(10,20)]),
+              patch('nx.remote_input.win32api.GetTickCount',side_effect=[60,70,80,90]),
+              patch('nx.remote_input.win32api.GetLastInputInfo',
+                    side_effect=[50,50,60,70,70,70,80,90,91])):
+            user.GetThreadDpiAwarenessContext.return_value = -4
+            user.WindowFromPoint.return_value = 1
+            user.GetGUIThreadInfo.side_effect = gui_info
+            user.GetAncestor.return_value = 1
+            user.GetAsyncKeyState.return_value = 0
+            user.GetSystemMetrics.side_effect = lambda i:(0,0,800,600)[i-76]
+            user.SendInput.side_effect = lambda n,batch,size:n
+            for seq,delta in enumerate((1,9000,-9000),1):
+                execute(g,dict(msg,type='move',seq=seq,dx=delta,dy=delta))
+            execute(g,dict(msg,type='tap',seq=4))
+            self.assertEqual(g.seq,4)
+            self.assertEqual(g.lease,'l')
+            with self.assertRaises(PermissionError):
+                execute(g,dict(msg,type='move',seq=5,dx=1,dy=1))
+            self.assertEqual(user.SendInput.call_count,4)
+            self.assertEqual([call.args[1][0].data.mouse.time for call in user.SendInput.call_args_list],
+                             [60,70,80,90])

@@ -20,7 +20,7 @@ from .remote_routes import Route, Listener, wifi_interface, WIFI_PORT
 from .remote_auth import Auth, token
 from .remote_stream import Streams
 from .remote_windows import Grant, catalogue, require
-from .remote_capture import library
+from .remote_capture import supported
 
 NO_WINDOW = 0x08000000
 def private_json(path, value):
@@ -152,10 +152,7 @@ class Remote(Streams):
         threading.Thread(target=self.watch,daemon=True).start()
 
     def watch(self):
-        try:
-            self.supported = bool(library(self.paths.resources).capability())
-        except Exception:
-            self.supported = False
+        self.supported = supported(self.paths.resources)
         threading.Thread(target=self.check_grant,daemon=True).start()
         while not self.stop.wait(1):
             if self.routes and self.actions.acquire(False):

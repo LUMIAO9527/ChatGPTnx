@@ -34,7 +34,7 @@ class Streams:
             try:
                 self.live(g.session)
                 require(not self.changes and time.monotonic()<g.deadline)
-                g.check()
+                g.refresh()
                 if g.lease:
                     require(time.monotonic()-g.used<60)
                     inputs.check(g)
@@ -113,7 +113,8 @@ class Streams:
         require(not self.changes and time.monotonic()<g.deadline and g.control and g.stream)
         if kind=='acquire':
             require(not g.lease and g.frames and msg['windowId']==g.wid)
-            g.baseline = win32api.GetLastInputInfo()
+            g.baseline = win32api.GetLastInputInfo() & 0xffffffff
+            g.pending_ticks = []
             try:
                 inputs.check(g)
             except Exception:
@@ -129,7 +130,7 @@ class Streams:
             g = self.grant
             require(g and g.session is ws.session and hello['windowId']==g.wid
                     and '/v2/control' in ws.session['channels'] and not g.stream)
-            g.check()
+            g.refresh()
             g.stream = ws
             g.epoch = token()
         start = time.monotonic()
@@ -140,25 +141,37 @@ class Streams:
                     if self.grant is not g or g.stream is not ws:
                         return
                     self.live(ws.session)
-                    g.check()
+                    g.refresh()
                 frame = latest()
                 if not frame:
                     require(time.monotonic()-start<3)
                     time.sleep(.015)
                     continue
                 image,ticks = frame
-                start = time.monotonic()
-                counter += 1
                 size = image.size
-                bounds = geometry(g.item[0],size)
-                data = packet(image,dict(epoch=g.epoch,frameId=counter,size=image.size,
+                with self.lock:
+                    require(self.grant is g and g.stream is ws)
+                    try:
+                        bounds = geometry(g.item[0],size)
+                    except PermissionError:
+                        # A queued frame may still have the pre-resize dimensions.
+                        require(time.monotonic()-start<3)
+                        continue
+                    if g.bounds and (g.size != size or g.bounds != bounds):
+                        g.reset_geometry()
+                    g.bounds,g.size = bounds,size
+                    epoch = g.epoch
+                counter += 1
+                data = packet(image,dict(epoch=epoch,frameId=counter,size=image.size,
                                         client=bounds[1],timestamp=ticks),edge)
                 with self.lock:
                     require(self.grant is g and g.stream is ws and not self.changes)
                     self.live(ws.session)
-                    if not g.bounds:
-                        g.bounds,g.size = bounds,size
-                    g.check()
+                    g.refresh()
+                    if epoch != g.epoch:
+                        require(time.monotonic()-start<3)
+                        continue
+                    start = time.monotonic()
                     g.frames[counter] = start
                     g.frames.pop(counter-12,None)
                 ws.send(data)

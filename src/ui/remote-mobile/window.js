@@ -98,6 +98,7 @@ export function windows(socket,command,note){
         canvas.width=image.width;canvas.height=image.height;
         canvas.getContext('2d').drawImage(image,0,0);image.close();
         canvas.hidden=false;$('#hint').hidden=true;
+        if(frame&&frame.epoch!==meta.epoch){setLease(null);reset()}
         frame=meta;control.disabled=!choices[0].control;
         clearTimeout(watch);watch=setTimeout(lost,4000);
         ws.send(JSON.stringify({ack:meta.frameId}));

@@ -16,6 +16,14 @@ def library(resources):
     return lib
 
 
+def supported(resources):
+    try:
+        return bool(library(resources).capability())
+    except (OSError, AttributeError):
+        # Optional DLL missing, incompatible, or missing an export.
+        return False
+
+
 @contextmanager
 def capture(resources, hwnd):
     lib = library(resources)
