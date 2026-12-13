@@ -114,11 +114,11 @@ def check(browser, quota):
             click('.sheet-head [data-action=remote-toggle]')
             assert not page.locator('.remote-guide').count()
             snap('light-remote-paused')
-            click('.sheet-head [data-action=remote-toggle]')
+            click('.remote-desktop [data-action=remote-toggle]')
         page.evaluate("""()=>{
           window.samples=[];
           const fixed=['.sheet-head','.sheet-head h2','.remote-desktop','.remote-mark',
-                       '.remote-desktop strong','.remote-routes'];
+                       '.remote-desktop strong','.remote-start'];
           function sample(){
             const boxes=fixed.map(s=>document.querySelector(s).getBoundingClientRect());
             const card=document.querySelector('.remote-session').getBoundingClientRect();
@@ -127,13 +127,15 @@ def check(browser, quota):
           }
           sample();
         }""")
-        for step in ('[data-action=remote-mode][data-value=wifi]',
-                     '[data-action=remote-mode][data-value=tailscale]'):
+        picker = '[data-action=remote-picker]'
+        for step in (picker, '[data-action=remote-mode][data-value=tailscale]',
+                     '[data-action=remote-mode][data-value=wifi]',
+                     '[data-action=remote-mode][data-value=tailscale]', picker):
             click(step)
             samples = page.evaluate('()=>{const a=samples;samples=[a.at(-1)];return a}')
             assert len(samples) >= 3
             assert all(frame[:-1] == samples[0][:-1] for frame in samples), (step, samples[0], samples[-1])
-            assert len(set(frame[-1] for frame in samples)) == 1, step
+            assert len(set(frame[-1] for frame in samples)) > 2, step
             if 'tailscale' in step and theme == 'dark':
                 assert page.locator('.remote-qr-image').is_visible()
                 snap('dark-remote-pairing')

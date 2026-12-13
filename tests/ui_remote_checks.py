@@ -7,7 +7,6 @@ success feedback, and inline device renaming and removal.
 from __future__ import annotations
 
 import argparse
-import os
 import json
 import sys
 from pathlib import Path
@@ -16,86 +15,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 from browser_session import browser_session, demo_html
 
+SELECT_PICKER = "document.querySelector('[data-action=\"remote-picker\"]').click()"
+SELECT_TAILSCALE = "document.querySelector('[data-action=\"remote-mode\"][data-value=\"tailscale\"]').click()"
+SELECT_WIFI = "document.querySelector('[data-action=\"remote-mode\"][data-value=\"wifi\"]').click()"
+
 CASES = [
-    ('remote/disabled-entry-falls-back-on-serve-failure', 'open=remote', r'''async () => {
-      const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-      document.querySelector('.sheet-head [data-action="remote-toggle"]').click();
-      await wait(150);
-      document.querySelector('.sheet-head [data-action="back"]').click();
-      const real=NXDemo.call, modes=[];
-      NXDemo.call=async(method,action,payload)=>{
-        const result=await real(method,action,payload);
-        if(method!=='remote_connection' || action!=='pair') return result;
-        modes.push(payload.mode);
-        if(payload.mode==='tailscale') return {...result,pair:null,routes:{tailscale:'tailscale_offline',wifi:'ready'}};
-        return result;
-      };
-      document.querySelector('#home [data-action="remote"]').click();
-      await wait(500);
-      NXDemo.call=real;
-      return modes.join(',')==='tailscale,wifi' && !!document.querySelector('.remote-qr-image')
-        && document.querySelector('.remote-qr-badge').textContent.includes('Wi-Fi');
-    }'''),
-    ('remote/slow-switch-close-reopen-prefers-available-lane', 'open=remote', r'''async () => {
-      const real=NXDemo.call, calls=[];
-      const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-      NXDemo.call=async(method,action,...args)=>{
-        if(method!=='remote_connection') return real(method,action,...args);
-        calls.push(action);
-        if(action==='pair') await wait(120);
-        const state=await real(method,action,...args);
-        return {...state,routes:{tailscale:'tailscale_missing',wifi:'ready'}};
-      };
-      document.querySelector('[data-action="remote-mode"][data-value="wifi"]').click();
-      document.querySelector('.sheet-head [data-action="back"]').click();
-      document.querySelector('#home [data-action="remote"]').click();
-      await wait(600);
-      NXDemo.call=real;
-      return calls.filter(x=>x!=='status').join(',')==='pair,close,enter,pair'
-        && document.querySelector('.remote-qr-badge').textContent.includes('Wi-Fi')
-        && document.querySelector('.remote-address').textContent==='remote.example.invalid'
-        && !!document.querySelector('.remote-qr-image');
-    }'''),
-    ('remote/error-retry-stable-every-frame', 'open=remote', r'''async () => {
-      const real=NXDemo.call, heights=[];
-      const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-      let failed=false, done=false, first=true;
-      function sample(){
-        const card=document.querySelector('.remote-session');
-        const pixels=Math.round(card.getBoundingClientRect().height * devicePixelRatio);
-        heights.push([card.offsetHeight,pixels].join('/'));
-        if(!done) requestAnimationFrame(sample);
-      }
-      NXDemo.call=async(method,action,...args)=>{
-        const state=await real(method,action,...args);
-        if(method!=='remote_connection') return state;
-        if(action==='pair' && first){first=false;await wait(160);failed=true;}
-        if(action==='recheck') {await wait(120);failed=false;}
-        return failed?{...state,pair:null,routes:{wifi:'wifi_busy',tailscale:'ready'}}:state;
-      };
-      sample();
-      document.querySelector('[data-action="remote-mode"][data-value="wifi"]').click();
-      await wait(320);
-      const reason=document.querySelector('.remote-route-status').innerText.includes('8767');
-      document.querySelector('[data-action="remote-check"]').click();
-      await wait(360);
-      done=true;
-      NXDemo.call=real;
-      if(new Set(heights).size!==1) throw Error('Layout/device heights: '+[...new Set(heights)]);
-      return reason && heights.length>3 && !!document.querySelector('.remote-qr-image');
-    }'''),
-    ('remote/direct-pair-and-pause', 'open=remote', r'''async () => {
-      const qr = () => document.querySelector('.remote-qr-image')?.offsetHeight > 0;
-      const toggle = () => document.querySelector('.sheet-head [data-action="remote-toggle"]').click();
-      if (!qr() || /开始配对|启用|收起/.test(document.querySelector('#sheet').innerText)) return false;
-      toggle();
-      await new Promise(r => setTimeout(r, 1200));
-      if (qr() || !document.querySelector('[aria-label="恢复远程连接"]')) return false;
-      toggle();
-      await new Promise(r => setTimeout(r, 150));
-      return qr();
-    }'''),
-    ('remote/routes-are-one-sliding-chooser', 'open=remote', r'''async () => {
+    ('remote/routes-are-one-sliding-chooser', 'open=remote', SELECT_PICKER, r'''async () => {
       const group = document.querySelector('.remote-routes');
       const buttons = [...group.querySelectorAll('[data-action="remote-mode"]')];
       const style = getComputedStyle(group);
@@ -108,8 +33,8 @@ CASES = [
         && buttons[0].getAttribute('aria-pressed') === 'true'
         && getComputedStyle(group, '::before').transitionDuration.includes('0.23s');
     }'''),
-    ('remote/route-dot-reflects-each-lane', 'open=remote&scenario=no-relay', r'''async () => {
-      const dots = [...document.querySelectorAll('.remote-routes .segment-dot')].map(dot => dot.dataset.state);
+    ('remote/route-dot-reflects-each-lane', 'open=remote&scenario=no-relay', SELECT_PICKER, r'''async () => {
+      const dots = [...document.querySelectorAll('.segment-dot')].map(dot => dot.dataset.state);
       return dots.length === 2 && dots.every(state => ['ready', 'checking', 'off'].includes(state));
     }'''),
     ('remote/abnormal-route-can-be-rechecked', 'open=remote', r'''async () => {
@@ -119,10 +44,11 @@ CASES = [
             ({...state, routes: {tailscale: 'tailscale_disabled', wifi: 'wifi_error'}}))
         : real(method, action, ...rest);
       await new Promise(r => setTimeout(r, 1300));
+      document.querySelector('[data-action="remote-picker"]').click();
       await new Promise(r => setTimeout(r, 80));
       document.querySelector('[data-action="remote-mode"][data-value="tailscale"]').click();
       await new Promise(r => setTimeout(r, 120));
-      const dots = [...document.querySelectorAll('.remote-routes .segment-dot')].map(dot => dot.dataset.state);
+      const dots = [...document.querySelectorAll('.segment-dot')].map(dot => dot.dataset.state);
       const retry = document.querySelector('[data-action="remote-check"]');
       const visible = retry && retry.offsetParent !== null;
       const enable = !!document.querySelector('[data-action="remote-enable-tailscale"]');
@@ -131,17 +57,19 @@ CASES = [
       NXDemo.call = real;
       return dots.every(state => state === 'off') && visible && enable;
     }'''),
-    ('remote/wifi-explains-trust', 'open=remote', r'''async () => {
+    ('remote/wifi-certificate-is-one-quiet-line', 'open=remote', r'''async () => {
+      document.querySelector('[data-action="remote-picker"]').click();
       await new Promise(r => setTimeout(r, 60));
-      const height = () => document.querySelector('.remote-session').offsetHeight;
-      const before = height();
       document.querySelector('[data-action="remote-mode"][data-value="wifi"]').click();
-      const loading = height();
       await new Promise(r => setTimeout(r, 80));
-      return before === loading && loading === height() && document.querySelector('.remote-qr-badge').textContent.includes('Wi-Fi') && document.querySelector('#remote-trust').textContent.includes('HTTP 明文');
+      const trust = document.querySelector('.remote-wifi-trust');
+      const box = trust.getBoundingClientRect();
+      const exportButton = trust.querySelector('[data-action="remote-export-wifi-certificate"]');
+      return trust.querySelectorAll('.control').length === 1 && !!exportButton
+        && box.height <= 40 && box.top < document.querySelector('.remote-qr-card').getBoundingClientRect().top;
     }'''),
     ('remote/qr-card-has-badge-quiet-zone-and-frame', 'open=remote',
-     r'''async () => {
+     SELECT_PICKER + ';' + SELECT_TAILSCALE, r'''async () => {
       const card = document.querySelector('.remote-qr-card');
       const slot = card.querySelector('.remote-qr-slot');
       const style = getComputedStyle(card);
@@ -154,7 +82,7 @@ CASES = [
         && getComputedStyle(card.querySelector('.remote-qr-image')).animationDuration === '0.2s';
     }'''),
     ('remote/countdown-turns-amber-under-30s', 'open=remote',
-     r'''async () => {
+     SELECT_PICKER + ';' + SELECT_TAILSCALE, r'''async () => {
       const real = NXDemo.call;
       NXDemo.call = (method, action, payload) => {
         if (method !== 'remote_connection') return real(method, action, payload);
@@ -171,7 +99,7 @@ CASES = [
         && getComputedStyle(duration).fontVariantNumeric === 'tabular-nums';
     }'''),
     ('remote/expired-code-shows-frosted-overlay-then-survives-clear', 'open=remote',
-     r'''async () => {
+     SELECT_PICKER + ';' + SELECT_TAILSCALE, r'''async () => {
       await new Promise(r => setTimeout(r, 60));
       NXDemo.simulate('expire-pair');
       await NXPreview.refresh();
@@ -192,7 +120,8 @@ CASES = [
         && copy.disabled && kept && refreshable && document.querySelector('[data-remote-seconds]').textContent === '00:00';
     }'''),
     ('remote/copy-reports-copied-with-a-check', 'open=remote',
-     'Object.defineProperty(navigator, "clipboard", {value: {writeText: async () => {}}, configurable: true});', r'''async () => {
+     'Object.defineProperty(navigator, "clipboard", {value: {writeText: async () => {}}, configurable: true});'
+     + SELECT_PICKER + ';' + SELECT_TAILSCALE, r'''async () => {
       await new Promise(r => setTimeout(r, 60));
       const button = document.querySelector('[data-action="remote-copy"]');
       button.click();
@@ -204,8 +133,8 @@ CASES = [
       const cleared = !document.querySelector('[data-action="remote-copy"]').classList.contains('has-feedback');
       return showed && cleared;
     }'''),
-    ('remote/pairing-stays-open-and-names-the-new-device', 'open=remote',
-     r'''async () => {
+    ('remote/pairing-collapses-and-names-the-new-device', 'open=remote',
+     SELECT_PICKER + ';' + SELECT_TAILSCALE, r'''async () => {
       await new Promise(r => setTimeout(r, 60));
       const real = NXDemo.call;
       NXDemo.call = (method, action, payload) => real(method, action, payload).then(state => {
@@ -214,7 +143,7 @@ CASES = [
                 devices: [...state.devices, {id: 'watch', name: '手表', lastActive: '刚刚', mode: 'tailscale'}]};
       });
       await new Promise(r => setTimeout(r, 1200));
-      const open = document.querySelector('#remote-picker').offsetHeight > 200;
+      const collapsed = document.querySelector('#remote-picker').dataset.expanded === 'false';
       const dock = document.querySelector('.status-dock:not([hidden]) .status-text');
       const notice = dock ? dock.textContent : '';
       const row = document.querySelector('.remote-device[data-key="watch"]');
@@ -222,7 +151,7 @@ CASES = [
       await new Promise(r => setTimeout(r, 2100));
       const cleared = document.querySelector('.remote-device[data-key="watch"]')?.dataset.new !== 'true';
       NXDemo.call = real;
-      return open && notice === '已配对：手表' && highlighted && cleared
+      return collapsed && notice === '已配对：手表' && highlighted && cleared
         && row.querySelector('.remote-identity small').textContent.includes('最近活跃 刚刚');
     }'''),
     ('remote/rename-and-remove-swap-inline', 'open=remote', r'''async () => {
@@ -259,7 +188,7 @@ CASES = [
       NXDemo.call = real;
       return small.length === 0 && height <= 46;
     }'''),
-    ('remote/motion-is-quiet-when-reduced', 'open=remote', r'''async () => {
+    ('remote/motion-is-quiet-when-reduced', 'open=remote', SELECT_PICKER, r'''async () => {
       const expand = document.querySelector('#remote-picker');
       const dot = document.querySelector('.segment-dot');
       const actions = document.querySelector('.remote-device-actions');
@@ -276,30 +205,6 @@ def main(browser_path: Path, output: Path) -> int:
              for name, query, *rest in CASES]
     with browser_session(browser_path) as engine:
         for palette in ('light', 'dark'):
-            if os.getenv('NX_SCREENSHOTS'):
-                page = engine.new_page(viewport={'width': 360, 'height': 560}, device_scale_factor=1.75,
-                                       color_scheme=palette, reduced_motion='reduce')
-                page.set_content(demo_html('open=remote&appearance=' + palette))
-                page.wait_for_function('window.NX_CASE_READY')
-                page.wait_for_selector('.remote-qr-image')
-                page.screenshot(path=Path(os.environ['NX_SCREENSHOTS'])/f'remote-{palette}.png')
-                page.evaluate("""async()=>{
-                  const call=NXDemo.call;
-                  NXDemo.call=async(method,...args)=>{
-                    const result=await call(method,...args);
-                    if(method==='remote_connection')Object.assign(result,{
-                      pending:[{id:'a23c957b',ip:'192.168.1.12',ua:'Safari · iPhone'}],
-                      sharing:{name:'平板',window:'Terminal',control:true}});
-                    return result;
-                  };
-                  await NXPreview.refresh();
-                }""")
-                page.wait_for_selector('[data-action="remote-allow"]',timeout=4000)
-                assert page.locator('[data-action="remote-deny"]').is_visible()
-                assert page.locator('.remote-sharing [data-action="remote-stop"]').is_visible()
-                assert not page.locator('.remote-access input').first.is_checked()
-                page.screenshot(path=Path(os.environ['NX_SCREENSHOTS'])/f'remote-pending-{palette}.png')
-                page.close()
             for name, query, setup, script in cases:
                 reduced = 'reduce' if 'motion-is-quiet' in name else 'no-preference'
                 context = engine.new_context(viewport={'width': 520, 'height': 700},
@@ -313,7 +218,6 @@ def main(browser_path: Path, output: Path) -> int:
                     page.set_content(demo_html(query + '&appearance=' + palette))
                     page.wait_for_function('window.NX_CASE_READY', timeout=6000)
                     page.evaluate('async () => { await NXPreview.refresh(); }')
-                    page.wait_for_selector('.remote-qr-image', timeout=3000)
                     if setup:
                         page.evaluate('async () => { ' + setup + '; }')
                         page.wait_for_timeout(220)

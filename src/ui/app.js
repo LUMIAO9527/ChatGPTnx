@@ -222,7 +222,8 @@
     const bridge=window.pywebview?.api;
     if (typeof bridge?.[method]!=='function') throw new Error('本地接口尚未就绪或版本不匹配');
     const opensDialog=['backup_choose','backup_export','authenticator_choose','mfa_choose','credential_import_choose',
-      'account_export_credential','account_save_login','account_import_credential'].includes(method);
+      'account_export_credential','account_save_login','account_import_credential'].includes(method)
+      ||method==='remote_connection'&&args[0]==='export-wifi-certificate';
     if(opensDialog)nativeDialog=true;
     try{return await bridge[method](...args);}finally{if(opensDialog)nativeDialog=false;}
   }
@@ -409,7 +410,7 @@
     if(saved){restoreScroll(sheet,saved.scroll);restoreFocus(sheet,saved.focus);}
     if(!saved?.focus) $('#sheet-title')?.focus({preventScroll:true});
     window.NXMotion?.paint(sheet);
-    if(ui.page==='remote')window.NXRemote.enter(remoteContext());
+    if(ui.page==='remote')window.NXRemote.tick(remoteContext(),sheet);
   }
   function closeSheet(animate=true) {
     if(window.NXDataTransfer?.busy(ui.page))return;
@@ -641,6 +642,7 @@
     // Keep shared identity nodes alive across routes. New routes reset input
     // nodes and scroll; passive state refreshes preserve both.
     patchHTML(sheet,markup,{preserveFields:preserve});
+    if(ui.page==='remote')window.NXRemote.after(sheet);
     syncPanelFocusGuard();
     if(window.NXDataTransfer?.busy(ui.page))sheet.querySelector('.sheet-head [data-action="back"]').disabled=true;
     if(!preserve){const body=sheet.querySelector('.sheet-body');if(body)body.scrollTop=0;}
