@@ -1,15 +1,54 @@
-"""Read-only, transactional detection of newly quota-rejected top-level turns.
+"""Read-only, transactional detection of top-level quota and model refusals.
 
 The same projection holds desktop, Codex CLI and Orca sessions, so one query
 covers every client. Nothing here writes to the Codex databases.
 """
 from __future__ import annotations
 import json
+import re
 import sqlite3
 import time
 from pathlib import Path
 from .history_store import latest_database, read_only
 from .diagnostics import exception_location
+
+MODEL = r'[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}'
+
+
+def rejected_model(home, thread, turn, error):
+    match = re.search(r"'(" + MODEL + r")'", str(error.get('message') or ''))
+    if match:
+        return match[1]
+    # Only the rejected turn's context can identify the model. Never infer
+    # it from the current default or another turn in the same conversation.
+    try:
+        index = latest_database(home, 'state_*.sqlite')
+        if not index:
+            return None
+        with read_only(index) as db:
+            row = db.execute('SELECT rollout_path FROM threads WHERE id=?', (thread,)).fetchone()
+        if not row or not row[0]:
+            return None
+        path = Path(row[0]).resolve()
+        if not path.is_relative_to((home / 'sessions').resolve()) or path.suffix != '.jsonl':
+            return None
+        with path.open('rb') as stream:
+            stream.seek(max(0, path.stat().st_size - 4 * 1024 * 1024))
+            for line in stream:
+                if b'turn_context' not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                payload = entry.get('payload') or {}
+                if entry.get('type') == 'turn_context' and payload.get('turn_id') == turn:
+                    model = payload.get('model')
+                    return model if isinstance(model, str) and re.fullmatch(MODEL, model) else None
+    except (OSError, sqlite3.Error, AttributeError, TypeError, ValueError):
+        pass
+    return None
+
 
 def relay_idle(home):
     """Check the shared desktop/CLI/Orca projection and recent rollout writes."""
@@ -96,9 +135,13 @@ class UsageLimitWatcher:
             next_seen.add(key)
             try:
                 error = json.loads(raw)
-                if isinstance(error,dict) and error.get('codexErrorInfo') == 'usageLimitExceeded':
+                code = error.get('codexErrorInfo') if isinstance(error, dict) else None
+                if code in ('usageLimitExceeded', 'modelNotFound'):
                     events.append({'thread_id':key[0],'turn_id':key[1],
                                    'started_at':int(started or 0),'completed_at':int(completed or 0)})
+                    if code == 'modelNotFound':
+                        events[-1].update(failure_kind='model_not_supported',
+                                          rejected_model=rejected_model(self.codex_home, *key, error))
             except (TypeError, ValueError, OverflowError):
                 continue
         from .desktop_resume import task_events

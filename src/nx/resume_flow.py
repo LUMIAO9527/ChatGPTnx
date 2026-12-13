@@ -100,7 +100,7 @@ class ResumeCoordinator:
                            (i.get('state') in TERMINAL and i.get('attempts', 0) > 0)
                            or i.get('reason') in ('action_outcome_unknown', 'start_not_observed',
                                                   'new_turn_observed', 'native_turn_resumed',
-                                                  'cli_resume_started'))
+                                                  'cli_resume_started', 'orca_chat_resumed', 'orca_unconfirmed'))
         self._committed = copy.deepcopy((self.sessions, self.pending, self.claims))
         if self.blocked:
             self._save()
@@ -481,12 +481,17 @@ class ResumeCoordinator:
         self.wake.set()
 
     def note_external_avoidance(self, events, origin, reason):
-        """Record once, without any action, that another client owns this turn.
+        if reason not in EXTERNAL_REASONS:
+            return False
+        return self.retire_events(events, origin, reason)
+
+    def retire_events(self, events, origin, reason):
+        """Record once that the turn cannot be relayed safely.
 
         The claim and the trace land together, so a repeated poll of the same
         turn can never produce a second record or a second attempt.
         """
-        if not events or reason not in EXTERNAL_REASONS:
+        if not events:
             return False
         now = time.time()
         with self.lock:
@@ -509,8 +514,8 @@ class ResumeCoordinator:
     def _skip_external_work(self):
         """Recheck saved work against the current thread index before dispatch.
 
-        Only hidden work is dropped. A task owned by another client (Codex CLI,
-        Orca) is a real continuation target and reaches its terminal channel.
+        Only hidden work is dropped. Explicit client routing is checked again
+        at dispatch, including the Orca ownership and credential checks.
         """
         waiting = [(session, item) for session in self.sessions
                    if session.get('phase') in ('switching', 'resuming')
@@ -550,6 +555,11 @@ class ResumeCoordinator:
                 group['next_try'] = min(group['next_try'], item.get('next_try', 0))
             return {origin: group for origin, group in groups.items()
                     if group['next_try'] <= now}
+
+    def has_model_failure(self, origin):
+        with self.lock:
+            return any(item.get('origin') == origin and item.get('auto_enabled')
+                       and item.get('failure_kind') == 'model_not_supported' for item in self.pending)
 
     def has_limit_origin(self, origin):
         with self.lock:
@@ -690,7 +700,7 @@ class ResumeCoordinator:
                 for item in session['items']:
                     observed = item.get('observed_turn_id')
                     if item.get('reason') not in ('new_turn_observed', 'native_turn_resumed',
-                                                  'cli_resume_started') or not observed:
+                                                  'cli_resume_started', 'orca_chat_resumed') or not observed:
                         continue
                     record = latest_turn(self.paths.home, item['thread_id'], observed)
                     if not record or record['turn_id'] != observed:
@@ -804,7 +814,9 @@ class ResumeCoordinator:
         if channel is None:
             return 'skipped', task_exclusion(info)
         if (info.get('originator') or '').casefold().startswith('orca'):
-            return 'skipped', 'owned_by_orca_native'
+            from .orca_resume import resume_chat
+            return resume_chat(self.paths.home, item, self.settings().get('resume_message') or '继续',
+                               self.stop)
         if channel == 'desktop':
             return attempt_continuation(self.paths.home, self.paths.desktop_resume_ps1, item,
                                         self.stop, self.log)

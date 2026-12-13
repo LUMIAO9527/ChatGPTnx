@@ -26,6 +26,8 @@ def turn_failure_reason(error):
         return 'resumed_turn_failed'
     code = str(error.get('codexErrorInfo') or '')
     message = str(error.get('message') or '').lower()
+    if code == 'modelNotFound':
+        return 'model_not_supported'
     if '401' in message or 'unauthorized' in message:
         return 'resume_auth_failed'
     if code == 'usageLimitExceeded':
@@ -44,7 +46,7 @@ def message_resume_eligible(error):
     reason = turn_failure_reason(error)
     if reason == 'resume_auth_failed':
         return False
-    return (error.get('codexErrorInfo') == 'usageLimitExceeded' or
+    return (error.get('codexErrorInfo') in ('usageLimitExceeded', 'modelNotFound') or
             reason in AUTO_RETRY_TURN_FAILURES)
 
 

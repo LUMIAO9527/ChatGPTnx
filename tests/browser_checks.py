@@ -337,7 +337,7 @@ const sectionRadius=getComputedStyle(document.querySelector('.section-link')).bo
   check('settings/auto-relay',!!document.querySelector('[data-disclosure="relay"] [data-key="auto_relay"]')&&document.querySelector('[data-disclosure="relay"] > summary span')?.textContent==='自动接力');
   check('settings/continuation-switch-and-message',!!document.querySelector('[data-disclosure="message"] [data-key="task_continuation"]')&&!!document.querySelector('[data-disclosure="message"] #resume-message')&&!!document.querySelector('[data-disclosure="resume-history"]')&&document.querySelector('[data-disclosure="message"] > summary span')?.textContent==='任务接续');
   check('settings/auto-relay-account-entry',!!document.querySelector('[data-disclosure="relay"]'));
-  check('settings/terminal-relay-card-removed',!document.querySelector('[data-disclosure="terminal-relay"]')&&!settingsText.includes('终端接力')&&!settingsText.includes('Orca'));
+  check('settings/terminal-relay-card-removed',!document.querySelector('[data-disclosure="terminal-relay"]')&&!settingsText.includes('终端接力')&&document.querySelector('.resume-scope-note')?.textContent==='支持桌面端、Codex 终端与 Orca 对话');
   check('settings/auto-relay-covers-terminal',document.querySelector('[data-disclosure="relay"] .toggle-line > span')?.textContent.includes('桌面与终端'),
         document.querySelector('[data-disclosure="relay"] .toggle-line > span')?.textContent);
   check('settings/automation-keeps-width',document.querySelector('.settings-body').scrollWidth===document.querySelector('.settings-body').clientWidth);

@@ -29,7 +29,7 @@ from .resume_flow import ResumeCoordinator, stage_timings
 from .version import APP_VERSION
 from .quota_policy import (complete_windows, exhausted_windows, fresh_windows, known_windows,
                            refused, usable_windows, merge_quota, balance_target, paid_target,
-                           quota_window, relay_plan, relay_exhaustion)
+                           quota_window, relay_plan, relay_exhaustion, ModelRelay)
 from .limit_watch import relay_idle
 from .settings import valid_setting
 from .diagnostics import Diagnostics, query_summary
@@ -202,7 +202,7 @@ def pro_limit(account, events):
     if relay_plan(account) != 'pro':
         return False
     now = time.time()
-    return any(now - 600 <= (event.get('completed_at') or 0) <= now + 60
+    return any(not event.get('failure_kind') and now - 600 <= (event.get('completed_at') or 0) <= now + 60
                and (event.get('account_reset_at') or now + 1) > now
                for event in events)
 
@@ -239,6 +239,7 @@ class Service:
         self.recent_results = []
         self._relay_wait_refresh_after = 0.0
         self._relay_wait_attempt_after = 0.0
+        self.model_relay = ModelRelay()
         self.auto_relay_attempt = None
         self._balance_after = {}
         self.auto_relay_retry_after = 0.0
@@ -1466,6 +1467,8 @@ class Service:
                         self.phase('核验本地凭据')
                         if self.accounts.current() != email:
                             raise RuntimeError('切换后账号身份未匹配；没有标记为成功')
+                        if automatic and failure_events:
+                            self.model_relay.switched(failure_events)
                         if balance:
                             self._balance_after['desktop'] = time.monotonic() + 600
                         self._observe_desktop_account()
@@ -1499,6 +1502,13 @@ class Service:
     def _relay_still_needed(self, origin, target, balance, events):
         if balance:
             return balance_target(origin, target, time.time()) and relay_idle(self.paths.home)
+        models = [e.get('rejected_model') for e in events
+                  if e.get('failure_kind') == 'model_not_supported']
+        if models:
+            return (all(models) and self.model_relay.available(target, models)
+                    and paid_target(target, time.time())
+                    and not any(self.model_relay.capped(e['thread_id']) for e in events
+                                if e.get('failure_kind') == 'model_not_supported'))
         if relay_plan(origin) == 'free':
             return paid_target(target, time.time())
         if relay_plan(origin) == 'pro' and relay_plan(target) != 'pro':
@@ -1621,6 +1631,10 @@ class Service:
         taken = self.external_takeover()
         if taken:
             return {'ok': True, 'accepted': False, 'reason': taken.reason}
+        # Leave the choice to the limit watcher while it verifies a model
+        # failure. The periodic balance check has no per-model evidence.
+        if self.resumer.has_model_failure(current):
+            return {'ok': True, 'accepted': False, 'reason': 'model_pending'}
         if self.refresh_stale_relay_accounts(data):
             return {'ok': True, 'accepted': False, 'reason': 'refreshing_candidates'}
         account = next((a for a in data['accounts'] if a['email'] == current), None)
@@ -1707,7 +1721,7 @@ class Service:
         return bool(result.get('accepted'))
 
     def auto_relay_on_usage_limit(self, observed_current, events=()):
-        """Use a task failure to prompt an account-specific quota read."""
+        """Verify the current account, then relay a quota or model refusal."""
         data = self.get_data()
         settings = data.get('settings') or {}
         if not settings.get('auto_relay'):
@@ -1721,21 +1735,61 @@ class Service:
         if time.monotonic() < self.auto_relay_retry_after:
             return {'ok': True, 'accepted': False, 'reason': 'cooldown'}
         account = next((a for a in data['accounts'] if a['email'] == observed_current), None)
-        targets = automatic_targets(data['accounts'], observed_current, settings)
+        events = list(events)
+        models = set()
+        for event in list(events):
+            if event.get('failure_kind') != 'model_not_supported':
+                continue
+            model = event.get('rejected_model')
+            if isinstance(model, str) and model:
+                self.model_relay.reject(observed_current, model)
+                if not self.model_relay.capped(event['thread_id']):
+                    models.add(model)
+                    continue
+                reason = 'model_switch_limit'
+            else:
+                reason = 'model_unknown'
+            self.resumer.retire_events([event], observed_current, reason)
+            events.remove(event)
+            if not events:
+                return {'ok': True, 'accepted': False, 'reason': reason}
+        if models:
+            taken = self.external_takeover()
+            if taken:
+                self.resumer.note_external_avoidance(events, observed_current, taken.reason)
+                return {'ok': True, 'accepted': False, 'reason': taken.reason}
+            ranked = relay_candidates(data['accounts'], observed_current,
+                                      settings.get('auto_relay_excluded') or ())
+            compatible = [a for a in ranked if self.model_relay.available(a, models)
+                          and paid_target(a, time.time())]
+            compatible.sort(key=lambda a: (relay_plan(a) != 'pro', a['email'] != settings.get('relay_pick')))
+            targets = [a['email'] for a in compatible[:2]]
+            if not targets:
+                stale = any(a['email'] != observed_current
+                            and a['email'] not in (settings.get('auto_relay_excluded') or ())
+                            and self.model_relay.available(a, models) and not fresh_windows(a)
+                            for a in data['accounts'])
+                if stale and not all(e.get('refreshed') for e in events):
+                    return {'ok': True, 'accepted': False, 'reason': 'no_candidate'}
+                self.resumer.retire_events([e for e in events if e.get('failure_kind')],
+                                           observed_current, 'model_no_candidate')
+                return {'ok': True, 'accepted': False, 'reason': 'model_no_candidate'}
+        else:
+            targets = automatic_targets(data['accounts'], observed_current, settings)
         observed_at = max((int(event.get('created_at') or 0) for event in events), default=0)
         auth_digest = fingerprint(self.paths.auth)
         confirmed = (account and fresh_windows(account) and auth_digest
                      and account.get('quota_credential') == auth_digest
                      and account['fetched_at'] >= observed_at)
-        # The watcher only delivers usageLimitExceeded turns. Ordinary HTTP
-        # failures and model capacity errors never count as a Pro limit.
+        # A model refusal is independent of the source quota percentage.
+        # Keep credential identity and quota freshness guards for every switch.
         exhausted = relay_exhaustion(account) if confirmed else []
-        limited = confirmed and (exhausted or pro_limit(account, events) or relay_plan(account) == 'free')
+        limited = confirmed and (bool(models) or exhausted or pro_limit(account, events) or relay_plan(account) == 'free')
         if confirmed and not limited and refused(account):
             self._record_rejection(account)
             return {'ok': True, 'accepted': False, 'reason': 'source_rejected'}
         if limited and targets:
-            taken = self.external_takeover()
+            taken = None if models else self.external_takeover()
             if taken:
                 # Another client already owns selection/credential: record the
                 # avoidance once per turn and stop polling this origin. Never
@@ -1750,7 +1804,7 @@ class Service:
             if result.get('accepted'):
                 self.log.info('auto_relay_limit_event')
             return result
-        reset_confirmed = bool(events and all(
+        reset_confirmed = bool(not models and events and all(
             event.get('refreshed') and
             isinstance(event.get('account_reset_at'), (int, float)) and
             event['account_reset_at'] <= time.time() and
@@ -2780,6 +2834,23 @@ class Service:
             self.resumer.note_external_avoidance(owned, origin, 'owned_by_orca_native')
         if not events:
             return
+        model_events = [e for e in events if e.get('failure_kind') == 'model_not_supported']
+        if model_events:
+            from .orca_resume import model_refusal_guard
+            from .task_metadata import task_metadata
+            info = task_metadata(self.paths.home, [e['thread_id'] for e in model_events])
+            for event in model_events:
+                source = info.get(event['thread_id'], {}).get('originator') or ''
+                if source.casefold().startswith('orca'):
+                    reason = model_refusal_guard(self.paths.home, event)
+                    if reason:
+                        self.resumer.retire_events([event], origin, reason)
+                        events.remove(event)
+                        continue
+                if origin and event.get('rejected_model') and (event.get('started_at') or 0) >= active_since:
+                    self.model_relay.reject(origin, event['rejected_model'])
+            if not events:
+                return
         account = next((a for a in self.state.get('cache').get('accounts', [])
                         if a.get('email') == origin), None)
         exhausted = [w.get('resets_at') for w in (account or {}).get('windows') or []

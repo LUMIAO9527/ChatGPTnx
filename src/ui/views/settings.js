@@ -49,7 +49,7 @@ window.NXSettingsContent = (()=>{
     return `<div class="archive-list">${collection(c,'archives',ui.archives||[],x=>`<div class="archive-row collection-row"><strong class="collection-name" title="${esc(x.email)} · ${dt(x.archived_at)}">${esc(x.email)}</strong><button class="control secondary small-action control--small" data-action="restore" data-value="${esc(x.key)}">恢复</button></div>`)}</div>`;
   }
   function message(c) {
-    return '<p class="resume-scope-note">支持桌面端与 Codex 终端</p>'
+    return '<p class="resume-scope-note">支持桌面端、Codex 终端与 Orca 对话</p>'
       +window.NXEditors.row({id:'resume-message',label:'接续消息',value:String(c.ui.messageDraft??c.data.settings.resume_message).replace(/\r\n?|\n/g,' '),action:'save-resume-message',max:200,visibleLabel:true})
       +'<span id="form-error" class="field-feedback" role="alert"></span>';
   }

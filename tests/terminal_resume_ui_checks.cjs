@@ -62,7 +62,7 @@ fs.mkdirSync(output, {recursive:true});
         const body=page.locator('[data-disclosure="message"] .disclosure-body');
         const note=body.locator('p.resume-scope-note');
         assert.equal(await note.count(),1);
-        assert.equal(await note.innerText(),'支持桌面端与 Codex 终端');
+        assert.equal(await note.innerText(),'支持桌面端、Codex 终端与 Orca 对话');
         assert.equal(await body.locator('[data-key="resume_transport"]').count(),0);  // no mode switch
         assert.equal(await body.locator('[data-key="task_continuation"]').count(),1);
         assert.equal(await body.locator('#resume-message').count(),1);

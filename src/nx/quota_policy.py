@@ -208,3 +208,31 @@ def balance_target(origin, target, now):
     # its remaining quota per day already matches or exceeds the alternative.
     return not (left < remaining and left <= 86400) and (
         (100 - current['used']) / left < (100 - other['used']) / remaining)
+
+
+class ModelRelay:
+    """Process-local refusal cache and sliding window of committed switches."""
+
+    def __init__(self):
+        self.refused_until = {}
+        self.switches = {}
+
+    def reject(self, email, model):
+        now = time.monotonic()
+        self.refused_until = {k: end for k, end in self.refused_until.items() if end > now}
+        self.refused_until[email.casefold(), model] = now + 86400
+
+    def available(self, account, models):
+        now = time.monotonic()
+        return (relay_plan(account) in ('pro', 'plus')
+                and all(self.refused_until.get((account['email'].casefold(), m), 0) <= now
+                        for m in models))
+
+    def capped(self, thread):
+        return sum(t > time.monotonic() - 600 for t in self.switches.get(thread, ())) >= 2
+
+    def switched(self, events):
+        now = time.monotonic()
+        self.switches = {k: ts for k, ts in self.switches.items() if ts[-1] > now - 600}
+        for thread in {e['thread_id'] for e in events if e.get('failure_kind') == 'model_not_supported'}:
+            self.switches[thread] = (self.switches.get(thread, []) + [now])[-2:]
