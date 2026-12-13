@@ -44,9 +44,29 @@ class Binding(NamedTuple):
     epoch: str
     current_account_turn: bool
     safe_to_launch: bool
+    runtime: int
+    expect_evict: bool = False
+    released_turn_fence: int = 0
 
 
-def _binding(root, home, item):
+def _idle_journal(root, sid, epoch, item, runtime):
+    # A queued message may not yet have an accepted Codex turn.
+    with read_only(root / 'agent-session-domain.db') as db:
+        return db.execute("""
+            SELECT 1 FROM journal_submission_attempts a
+            JOIN journal_items original USING(session_id, epoch, item_id)
+            WHERE a.session_id=?1 AND a.epoch=?2 AND a.codex_thread_id=?3
+              AND a.codex_turn_id=?4 AND a.dispatch_fence=?5
+              AND a.current=1 AND a.dispatch_state='accepted' AND original.message_role='user'
+              AND NOT EXISTS (SELECT 1 FROM journal_items i WHERE i.session_id=?1 AND i.epoch=?2
+                  AND (i.live_work OR (i.message_role='user' AND i.ordinal>original.ordinal)))
+              AND NOT EXISTS (SELECT 1 FROM journal_queue_cards q WHERE q.session_id=?1 AND q.epoch=?2
+                  AND COALESCE(q.state,'') NOT IN ('dispatched','withdrawn'))
+            LIMIT 1
+        """, (sid, epoch, item['thread_id'], item['turn_id'], runtime)).fetchone() is not None
+
+
+def _binding(root, home, item, *, automatic_limit=False):
     # list/show lack Codex IDs and even a dispatched worker can be kind=chat.
     # Require the exact submission in the current epoch, never a title or cwd.
     with read_only(root / 'agent-session-domain.db') as db:
@@ -120,18 +140,26 @@ def _binding(root, home, item):
             raise Excluded('orca_no_death_evidence')
         if (death['kind'] in ('exit-observed', 'pid-absent', 'kill-delivered', 'identity-mismatch')
                 and type(death['ownerFence']) is int and 0 < death['ownerFence'] <= runtime):
-            return Binding(sid, epoch, False, True)
+            released = fence if type(fence) is int and fence == death['ownerFence'] else 0
+            return Binding(sid, epoch, False, True, runtime, released_turn_fence=released)
     if lease['claimStatus'] != 'live' or not owner or owner['hostId'] != 'local':
         raise Excluded(STALE[1])
     start = owner['processStartTimeMs']
-    if (type(start) not in (int, float) or not start > (home / 'auth.json').stat().st_mtime_ns // 1000000
-            or (launched is not None and launched['fence'] != runtime)):
+    if (type(start) not in (int, float) or not start > 0
+            or (launched is not None and (type(launched['fence']) is not int or launched['fence'] != runtime))):
         raise Excluded(STALE[1])
+    if start <= (home / 'auth.json').stat().st_mtime_ns // 1000000:
+        # Only Orca can retire a usage-limited owner on the next ordinary send.
+        if (not automatic_limit or type(fence) is not int or fence != runtime
+                or home != (Path.home() / '.codex').resolve()
+                or not _idle_journal(root, sid, epoch, item, runtime)):
+            raise Excluded(STALE[1])
+        return Binding(sid, epoch, False, True, runtime, expect_evict=True)
     # Older records omit launchedAccount. Require the current submission fence
     # as well as a fresh local owner and the verified system account in this case.
     if launched is None and fence != runtime:
         raise Excluded('orca_launch_unknown')
-    return Binding(sid, epoch, fence == runtime, True)
+    return Binding(sid, epoch, fence == runtime, True, runtime)
 
 
 def model_refusal_guard(home, item, batch=None, logger=log):
@@ -160,7 +188,7 @@ def _idle(place, sid):
     return (place.get('orcaSessionId') == sid and place.get('hostId') == 'local'
             and place.get('kind') == 'chat' and place.get('agent') == 'codex'
             and place.get('state') == 'done' and not any(place.get(key) for key in
-                ('botId', 'isBot', 'background', 'worker', 'dispatchId', 'runId')))
+                ('botId', 'isBot', 'background', 'worker', 'subagent', 'subagents', 'dispatchId', 'runId')))
 
 
 def _system_account(client):
@@ -196,27 +224,43 @@ def _observe(root, home, item, stop, binding, result, auth):
         if len(rows) == 1 and THREAD_ID.fullmatch(rows[0][0] or ''):
             turn = rows[0][0]
             record = latest_turn(home, item['thread_id'], turn)
-            if record and record['status'] == 'failed':
+            if record and record['status'] == 'failed' and not binding.expect_evict:
                 item['observed_turn_id'] = turn
                 return 'failed', turn_failure_reason(record.get('error'))
             if (turn != item['turn_id'] and record and record['started_at']
-                    and record['status'] in ('inProgress', 'completed')):
-                item['observed_turn_id'] = turn
-                owner = _binding(root, home, item | {'turn_id': turn})
-                if (owner and owner.session == sid and owner.epoch == epoch
-                        and owner.current_account_turn):
-                    return 'done', 'orca_chat_resumed'
-                return UNKNOWN
+                    and record['status'] in ('inProgress', 'completed', 'failed')):
+                # Journal admission can precede publication of the new lease.
+                # Poll only the read side. Never replay an eviction-triggering send.
+                try:
+                    owner = _binding(root, home, item | {'turn_id': turn})
+                except Excluded as error:
+                    if not binding.expect_evict or error.args[0] != STALE[1]:
+                        raise
+                else:
+                    if owner.session != sid or owner.epoch != epoch:
+                        return UNKNOWN
+                    confirmed = owner.current_account_turn
+                    if binding.expect_evict:
+                        confirmed = owner.runtime > binding.runtime and (
+                            confirmed or owner.released_turn_fence > binding.runtime)
+                    if confirmed:
+                        item['observed_turn_id'] = turn
+                        if record['status'] == 'failed':
+                            return 'failed', turn_failure_reason(record.get('error'))
+                        return 'done', 'orca_chat_resumed'
+                    if not binding.expect_evict:
+                        return UNKNOWN
         if stop.wait(.25):
             break
-    return ('done', 'orca_chat_queued') if queued else UNKNOWN
+    return ('done', 'orca_chat_queued') if queued and not binding.expect_evict else UNKNOWN
 
 
 def resume_chat(home, item, message, stop, logger=log):
     # The coordinator has durably claimed this turn before reaching here.
     client = OrcaProfiles()
     try:
-        binding = _binding(client.root, home, item)
+        automatic_limit = item.get('automatic_limit') is True and item.get('failure_kind') == 'usage_limit'
+        binding = _binding(client.root, home, item, automatic_limit=automatic_limit)
         if not client.executable:
             raise Excluded('orca_cli_missing')
         sid = binding.session
@@ -231,11 +275,14 @@ def resume_chat(home, item, message, stop, logger=log):
         places = show['places']
         if (show['orcaSessionId'] != sid or show['kind'] != 'chat' or len(places) != 1
                 or not _idle(places[0], sid) or places[0]['paneKey'] != matches[0]['paneKey']
-                or _binding(client.root, home, item) != binding):
+                or _binding(client.root, home, item, automatic_limit=automatic_limit) != binding):
             raise Excluded('orca_ambiguous_place')
         record = latest_turn(home, item['thread_id'])
         if not record or record['turn_id'] != item['turn_id']:
             raise Excluded('orca_turn_not_latest')
+        if binding.expect_evict and (record['status'] != 'failed'
+                or turn_failure_reason(record.get('error')) != 'resumed_turn_limit'):
+            raise Excluded(STALE[1])
         if not (record['status'] == 'interrupted' or
                 record['status'] == 'failed' and message_resume_eligible(record['error'])):
             raise Excluded('orca_turn_ineligible')
@@ -252,7 +299,7 @@ def resume_chat(home, item, message, stop, logger=log):
             result = client.run(*args)
         except ScopeUnavailable as error:
             request = getattr(error, 'request_id', None)
-            if not request or stop.is_set():
+            if binding.expect_evict or not request or stop.is_set():
                 raise
             result = client.run(*args, '--retry-request', request)
             if result['receipt']['requestId'] != request:

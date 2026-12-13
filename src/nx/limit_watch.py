@@ -142,7 +142,9 @@ class UsageLimitWatcher:
                 if code in ('usageLimitExceeded', 'modelNotFound'):
                     events.append({'thread_id':key[0],'turn_id':key[1],
                                    'started_at':int(started or 0),'completed_at':int(completed or 0)})
-                    if code == 'modelNotFound':
+                    if code == 'usageLimitExceeded':
+                        events[-1]['failure_kind'] = 'usage_limit'
+                    else:
                         events[-1].update(failure_kind='model_not_supported',
                                           rejected_model=rejected_model(self.codex_home, *key, error))
             except (TypeError, ValueError, OverflowError):

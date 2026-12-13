@@ -213,6 +213,7 @@ class ResumeCoordinator:
     @staticmethod
     def _item(event):
         return {'thread_id': event['thread_id'], 'turn_id': event['turn_id'],
+                'failure_kind': event.get('failure_kind'),
                 'was_active': bool(event.get('was_active')), 'state': 'waiting',
                 'attempts': 0, 'next_try': 0, 'reason': ''}
 
@@ -244,6 +245,7 @@ class ResumeCoordinator:
                 keys.add(key)
                 created = session.get('created_at', now)
                 self.pending.append({'thread_id': key[0], 'turn_id': key[1],
+                                     'failure_kind': item.get('failure_kind'),
                                      'was_active': bool(item.get('was_active')),
                                      'origin': origin, 'created_at': created,
                                      'expires_at': None,
@@ -381,6 +383,8 @@ class ResumeCoordinator:
                     unique[key] = self._item(event)
                 else:
                     unique[key]['was_active'] |= bool(event.get('was_active'))
+                    if event.get('failure_kind'):
+                        unique[key]['failure_kind'] = event['failure_kind']
             session = {'id': uuid.uuid4().hex, 'source': source, 'origin': origin,
                        'target': target, 'target_identity_key': self._target_identity(target),
                        'phase': 'switching', 'created_at': now,
@@ -447,6 +451,8 @@ class ResumeCoordinator:
                     if session.get('phase') == 'cancelled':
                         continue
                     existing = next((i for i in session['items'] if self._key(i) == key), None)
+                    if existing and event.get('failure_kind') and not existing.get('attempts'):
+                        existing['failure_kind'] = event['failure_kind']
                     if not existing and self._claim_key(event) not in self.claims:
                         session['items'].append(self._item(event))
                     if session['phase'] in TERMINAL and any(
@@ -754,6 +760,8 @@ class ResumeCoordinator:
                             'context_excluded_threads': [i['thread_id'] for s in self.sessions
                                 if s.get('phase') in ('switching', 'resuming')
                                 for i in s['items']],
+                            'automatic_limit': session.get('source') in ('auto', 'auto-limit')
+                                and item.get('failure_kind') == 'usage_limit' and not item.get('attempts'),
                             'expected_account_key': expected}
                 if session['items'] and all(i['state'] in TERMINAL for i in session['items']):
                     session['phase'] = ('failed' if any(i['state'] == 'failed'
@@ -1090,6 +1098,7 @@ class ResumeCoordinator:
                 item['attempts'] = 0
             else:
                 item['retry_authorized'] = True
+            item.pop('failure_kind', None)  # Manual retries cannot request an Orca owner change.
             item.pop('deferred_since', None)
             item.update(state='waiting', next_try=0, reason='')
             session.update(phase='resuming', updated_at=time.time(), seen_at=None)

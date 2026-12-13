@@ -82,6 +82,7 @@ class LimitWatcherTests(unittest.TestCase):
                            ('new','turn-new',1,'failed',error('usageLimitExceeded'),2,100))
                 db.commit()
             events = watcher.poll()
+            self.assertEqual(events[0]['failure_kind'], 'usage_limit')
             self.assertEqual([(e['thread_id'],e['turn_id']) for e in events],[('new','turn-new')])
             self.assertEqual(watcher.poll(),[])
 

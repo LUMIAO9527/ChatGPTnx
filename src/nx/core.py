@@ -204,7 +204,8 @@ def pro_limit(account, events):
     if relay_plan(account) != 'pro':
         return False
     now = time.time()
-    return any(not event.get('failure_kind') and now - 600 <= (event.get('completed_at') or 0) <= now + 60
+    return any(event.get('failure_kind') in (None, 'usage_limit')
+               and now - 600 <= (event.get('completed_at') or 0) <= now + 60
                and (event.get('account_reset_at') or now + 1) > now
                for event in events)
 
@@ -1778,7 +1779,7 @@ class Service:
                             for a in data['accounts'])
                 if stale and not all(e.get('refreshed') for e in events):
                     return {'ok': True, 'accepted': False, 'reason': 'no_candidate'}
-                self.resumer.retire_events([e for e in events if e.get('failure_kind')],
+                self.resumer.retire_events([e for e in events if e.get('failure_kind') == 'model_not_supported'],
                                            observed_current, 'model_no_candidate')
                 return {'ok': True, 'accepted': False, 'reason': 'model_no_candidate'}
         else:

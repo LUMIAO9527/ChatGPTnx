@@ -118,6 +118,7 @@ class ChatTests(test_core.Fixture):
         self.place = dict(kind='chat', orcaSessionId=self.sid, hostId='local', state='done',
                           agent='codex', paneKey='tab')
         self.places = [self.place]
+        self.error = ERROR
         self.after = dict(turn_id=self.turn, status='inProgress', started_at=1)
         self.receipt = dict(status='accepted', receipt=dict(kind='chat', orcaSessionId=self.sid,
                             chat=dict(sessionId=self.sid, epoch='ep', operationId='op'),
@@ -134,11 +135,13 @@ class ChatTests(test_core.Fixture):
             CREATE TABLE agent_session_background(session_id);
             CREATE TABLE agent_session_tabs(session_id);
             CREATE TABLE journal_submission_attempts(session_id, epoch, dispatch_fence,
-                codex_thread_id, codex_turn_id, current, dispatch_state, ordinal, message_id);
+                codex_thread_id, codex_turn_id, current, dispatch_state, ordinal, message_id, item_id);
+            CREATE TABLE journal_items(session_id, epoch, item_id, ordinal, message_role, live_work);
+            CREATE TABLE journal_queue_cards(session_id, epoch, state);
             """)
             db.execute("INSERT INTO journal_chat_state VALUES (?, 'ep')", (self.sid,))
             db.execute('INSERT INTO agent_session_tabs VALUES (?)', (self.sid,))
-            db.execute("INSERT INTO journal_submission_attempts VALUES (?, 'ep', 2, ?, ?, 1, 'accepted', 1, 'original')",
+            db.execute("INSERT INTO journal_submission_attempts VALUES (?, 'ep', 2, ?, ?, 1, 'accepted', 1, 'original', 'user1')",
                        (self.sid, self.item['thread_id'], self.item['turn_id']))
         with closing(sqlite3.connect(self.orch)) as db, db:
             db.executescript("""
@@ -155,7 +158,7 @@ class ChatTests(test_core.Fixture):
                   patch.object(orca, 'continuation_guard', return_value=('digest', '')),
                   patch.object(orca, 'fingerprint', return_value='digest'),
                   patch.object(orca, 'latest_turn', side_effect=lambda h, t, u=None:
-                      self.after if u else dict(turn_id=self.item['turn_id'], status='failed', error=ERROR))):
+                      self.after if u else dict(turn_id=self.item['turn_id'], status='failed', error=self.error))):
             p.start()
             self.addCleanup(p.stop)
 
@@ -182,7 +185,7 @@ class ChatTests(test_core.Fixture):
                               processStartTimeMs=int(time.time()*1000)))
             self.save_lease()
         with closing(sqlite3.connect(self.domain)) as db, db:
-            db.execute("INSERT INTO journal_submission_attempts VALUES (?, 'ep', ?, ?, ?, 1, 'accepted', 2, 'op')",
+            db.execute("INSERT INTO journal_submission_attempts VALUES (?, 'ep', ?, ?, ?, 1, 'accepted', 2, 'op', 'user2')",
                        (self.sid, self.lease['runtimeFence'], self.item['thread_id'], self.turn))
         return self.receipt
 
@@ -216,6 +219,140 @@ class ChatTests(test_core.Fixture):
         self.assertEqual(self.item['observed_turn_id'], self.turn)
         self.assertEqual(self.resume(), ('skipped', 'orca_turn_not_latest'))
         self.assertEqual(sum(c.args[1] == 'send' for c in self.client.run.call_args_list), 1)
+
+    def old_limit(self, source='auto-limit'):
+        profile = patch.object(orca.Path, 'home', return_value=self.paths.root)
+        profile.start()
+        self.addCleanup(profile.stop)
+        self.home = self.paths.home = self.paths.root / '.codex'
+        self.home.mkdir()
+        (self.home / 'auth.json').write_bytes(self.paths.auth.read_bytes())
+        self.paths.auth = self.home / 'auth.json'
+        self.error = {'codexErrorInfo': 'usageLimitExceeded'}
+        self.owner['processStartTimeMs'] = 1
+        self.save_lease()
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.execute("INSERT INTO journal_items VALUES (?, 'ep', 'user1', 1, 'user', 0)", (self.sid,))
+        self.service.set_preferences(dict(task_continuation=True))
+        flow = self.service.resumer
+        self.item.update(failure_kind='usage_limit')
+        session = flow.prepare(B, A, source, [], [self.item])
+        flow.switched(session)
+        self.key, self.item = flow._ready()
+
+    def sends(self):
+        return sum(c.args[1] == 'send' for c in self.client.run.call_args_list)
+
+    def test_limit_send_retires_old_owner(self):
+        self.old_limit()
+        def retire(*args):
+            if args[1] == 'send':
+                self.lease['runtimeFence'] += 2
+                self.owner['processStartTimeMs'] = self.paths.auth.stat().st_mtime_ns // 1000000 + 1
+                self.save_lease()
+            return self.command(*args)
+        self.client.run.side_effect = retire
+        self.assertEqual(self.resume(), ('done', 'orca_chat_resumed'))
+        self.assertEqual(self.item['observed_turn_id'], self.turn)
+        self.assertEqual(self.sends(), 1)
+
+    def test_limit_requires_automatic_source(self):
+        self.old_limit('manual')
+        self.assertEqual(self.resume(), orca.STALE)
+        self.assertEqual(self.sends(), 0)
+
+    def test_old_owner_rejects_model_guard_and_changed_failure(self):
+        self.old_limit()
+        self.assertEqual(orca.model_refusal_guard(self.home, self.item), orca.STALE[1])
+        self.error = ERROR
+        self.assertEqual(self.resume(), orca.STALE)
+        self.item['failure_kind'] = 'model_not_supported'
+        self.assertEqual(self.resume(), orca.STALE)
+        self.assertEqual(self.sends(), 0)
+
+    def test_old_owner_requires_matching_submission_and_launch(self):
+        self.old_limit()
+        with closing(sqlite3.connect(self.domain)) as db:
+            with db:
+                db.execute('UPDATE journal_submission_attempts SET dispatch_fence=1')
+            self.assertEqual(self.resume(), orca.STALE)
+            with db:
+                db.execute('UPDATE journal_submission_attempts SET dispatch_fence=2')
+                db.execute("UPDATE agent_session_records SET record_json=json_set(record_json,'$.launchedAccount.fence',1)")
+            self.assertEqual(self.resume(), orca.STALE)
+        self.assertEqual(self.sends(), 0)
+
+    def test_limit_excludes_concurrent_work_and_new_user_input(self):
+        self.old_limit()
+        with closing(sqlite3.connect(self.domain)) as db:
+            for role, live in [('assistant', 1), ('user', 0)]:
+                with db:
+                    db.execute("DELETE FROM journal_items WHERE ordinal=2")
+                    db.execute("INSERT INTO journal_items VALUES (?, 'ep', 'other', 2, ?, ?)", (self.sid, role, live))
+                self.assertEqual(self.resume(), orca.STALE)
+        self.assertEqual(self.sends(), 0)
+
+    def test_limit_unchanged_generation_is_terminal_even_with_new_timestamp(self):
+        self.old_limit()
+        def same_generation(*args):
+            if args[1] == 'send':
+                self.owner['processStartTimeMs'] = self.paths.auth.stat().st_mtime_ns // 1000000 + 1
+                self.save_lease()
+            return self.command(*args)
+        self.client.run.side_effect = same_generation
+        result = self.resume()
+        self.assertEqual(result, orca.UNKNOWN)
+        flow = self.service.resumer
+        flow._persist_outcome(self.key, self.item, *result)
+        self.assertIsNone(flow._ready())
+        self.assertFalse(flow.retry_task(self.key, self.item['thread_id'])['ok'])
+        self.assertEqual(self.sends(), 1)
+
+    def test_limit_new_generation_still_requires_fresh_start(self):
+        self.old_limit()
+        def stale(*args):
+            if args[1] == 'send':
+                self.lease['runtimeFence'] += 2
+                self.save_lease()
+            return self.command(*args)
+        self.client.run.side_effect = stale
+        self.assertEqual(self.resume(), orca.UNKNOWN)
+        self.assertEqual(self.sends(), 1)
+
+    def test_limit_completed_turn_with_released_new_owner(self):
+        self.old_limit()
+        self.after['status'] = 'completed'
+        def released(*args):
+            if args[1] != 'send':
+                return self.command(*args)
+            self.lease['runtimeFence'] = 4
+            result = self.command(*args)
+            self.lease.update(claimStatus='released', runtimeFence=5, ownerProcess=None,
+                              deathEvidence=dict(kind='exit-observed', ownerFence=4))
+            self.save_lease()
+            return result
+        self.client.run.side_effect = released
+        self.assertEqual(self.resume(), ('done', 'orca_chat_resumed'))
+        self.assertEqual(self.sends(), 1)
+
+    def test_limit_queue_without_turn_is_not_success(self):
+        self.old_limit()
+        self.receipt['receipt']['delivery'] = 'admitted_queued'
+        self.client.run.side_effect = lambda *a: self.receipt if a[1] == 'send' else self.command(*a)
+        self.assertEqual(self.resume(), orca.UNKNOWN)
+        self.assertEqual(self.sends(), 1)
+
+    def test_limit_no_retry_request_after_lost_receipt(self):
+        self.old_limit()
+        def lost(*args):
+            if args[1] == 'send':
+                error = ScopeUnavailable()
+                error.request_id = 'req'
+                raise error
+            return self.command(*args)
+        self.client.run.side_effect = lost
+        self.assertEqual(self.resume(), orca.UNKNOWN)
+        self.assertEqual(self.sends(), 1)
 
     def test_old_process_not_charged_or_sent(self):
         self.owner['processStartTimeMs'] = 1
@@ -317,7 +454,7 @@ class ChatTests(test_core.Fixture):
         with closing(sqlite3.connect(self.domain)) as db, db:
             db.execute("UPDATE agent_session_records SET record_json=json_remove(record_json,'$.launchedAccount')")
             db.execute("INSERT INTO journal_submission_attempts SELECT session_id,epoch,1,codex_thread_id,"
-                       "codex_turn_id,current,dispatch_state,0,message_id FROM journal_submission_attempts")
+                       "codex_turn_id,current,dispatch_state,0,message_id,item_id FROM journal_submission_attempts")
         batch = {}
         for _ in range(2):
             self.assertIsNone(orca.model_refusal_guard(self.home, self.item, batch))
