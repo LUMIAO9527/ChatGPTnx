@@ -90,7 +90,8 @@ def serve_config(config, host, target):
     if not isinstance(config,dict):
         return False
     maps = [config,*((config.get('Foreground') or {}).values())]
-    if any(any((m.get('AllowFunnel') or {}).values()) for m in maps):
+    if any(enabled and key.endswith(':10000') for m in maps
+           for key, enabled in (m.get('AllowFunnel') or {}).items()):
         return False
     matching = [m for m in maps if '10000' in (m.get('TCP') or {})]
     if not target:
@@ -114,7 +115,7 @@ class Remote(Streams):
         self.changes = 0
         self.pair_card = self.child = self.grant = None
         self.stop = threading.Event()
-        self.reasons = dict(wifi='ready',tailscale='ready')
+        self.reasons = dict(wifi='network',tailscale='network')
         self.key = token()
 
     def begin_change(self):
@@ -166,6 +167,7 @@ class Remote(Streams):
                                 require(self.child[0].poll() is None and self.verified(route))
                         except Exception:
                             self.drop(mode)
+                            self.reasons[mode] = 'wifi_unavailable' if mode=='wifi' else 'tailscale_offline'
                 finally:
                     self.actions.release()
 
@@ -219,6 +221,31 @@ class Remote(Streams):
     def verified(self,route):
         return serve_config(self._tailscale_json('serve','status','--json'),route.origin[8:],route.target)
 
+    def tailscale_host(self):
+        status = self._tailscale_json('status','--json')
+        host = status['Self']['DNSName'].rstrip('.').lower()
+        require(status['BackendState']=='Running' and re.fullmatch(r'[a-z0-9.-]+\.ts\.net',host))
+        return host
+
+    def probe_routes(self):
+        try:
+            wifi = 'ready' if wifi_interface() else 'wifi_unavailable'
+        except (OSError, ValueError):
+            wifi = 'wifi_error'
+        try:
+            if 'tailscale' in self.routes:
+                ready = self.child[0].poll() is None and self.verified(self.routes['tailscale'])
+                tail = 'ready' if ready else 'tailscale_offline'
+            else:
+                host = self.tailscale_host()
+                config = self._tailscale_json('serve','status','--json')
+                tail = 'ready' if serve_config(config,host,None) else 'route_busy'
+        except FileNotFoundError:
+            tail = 'tailscale_missing'
+        except Exception:
+            tail = 'tailscale_offline'
+        return dict(wifi=wifi,tailscale=tail)
+
     def open_route(self,mode):
         if mode=='wifi':
             interface = wifi_interface()
@@ -229,9 +256,7 @@ class Remote(Streams):
             route = Route(self,mode,sock,f'http://{address.ip}:{WIFI_PORT}')
             route.interface = interface
         else:
-            status = self._tailscale_json('status','--json')
-            host = status['Self']['DNSName'].rstrip('.').lower()
-            require(status['BackendState']=='Running' and re.fullmatch(r'[a-z0-9.-]+\.ts\.net',host))
+            host = self.tailscale_host()
             require(serve_config(self._tailscale_json('serve','status','--json'),host,None))
             sock = Listener('127.0.0.1',0,ipaddress.ip_network('127.0.0.1/32'))
             route = Route(self,mode,sock,'https://'+host+':10000')
@@ -306,6 +331,8 @@ class Remote(Streams):
         with self.actions:
             data = payload or {}
             error = ''
+            if action in ('enter','recheck'):
+                self.reasons = self.probe_routes()
             if action=='pair' and self.enabled:
                 with self.lock:
                     self.auth.cancel()
@@ -315,6 +342,7 @@ class Remote(Streams):
                 try:
                     route = self.routes.get(mode) or self.open_route(mode)
                     with self.lock:
+                        self.reasons[mode] = 'ready'
                         url = self.auth.issue(mode,route.origin)
                         try:
                             qr = qr_image(url)
@@ -322,12 +350,15 @@ class Remote(Streams):
                             qr = ''
                         self.pair_card = dict(mode=mode,url=url,qr=qr,expiresAt=self.auth.ticket['expiresAt'])
                 except Exception as exc:
-                    self.reasons[mode] = ('wifi_error' if mode=='wifi' else 'tailscale_offline')
-                    error = '端口 8767 已占用' if getattr(exc,'winerror',0) in (10048,10013) else '无法建立连接，请检查网络和端口'
+                    if mode=='wifi':
+                        self.reasons[mode] = 'wifi_busy' if getattr(exc,'winerror',0) in (10048,10013) else 'wifi_error'
+                    else:
+                        self.reasons[mode] = 'tailscale_offline'
             with self.lock:
                 self.auth.expire()
-                if action=='recheck':
-                    self.reasons = dict(wifi='ready',tailscale='ready')
+                if action=='enter' and not self.enabled:
+                    self.enabled = True
+                    self.save()
                 if action in ('close','clear','toggle'):
                     self.auth.cancel()
                 if action=='toggle':

@@ -60,8 +60,8 @@ def _select_wifi_interface(routes, addresses):
     for address, interface, netmask, *_ in addresses:
         entry = ipaddress.IPv4Interface(f'{decode(address)}/{decode(netmask)}')
         if (8 <= entry.network.prefixlen <= 30 and not entry.ip.is_loopback
-                and any(entry.ip in ipaddress.ip_network(net) for net in
-                        ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16'))
+                and not entry.ip.is_reserved and entry.ip.packed[0] != 0
+                and entry.ip not in (entry.network.network_address, entry.network.broadcast_address)
                 and not entry.ip.is_multicast and not entry.ip.is_link_local
                 and not any(entry.ip in ipaddress.IPv4Network(network)
                             for network in ('100.64.0.0/10', '198.18.0.0/15'))):

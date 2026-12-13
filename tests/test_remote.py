@@ -1,11 +1,45 @@
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from test_remote_routes import fixture
 from nx.remote import serve_config
 
 
 class Lifecycle(unittest.TestCase):
-    def test_close_pause_expiry_and_recheck(self):
+    @patch('nx.remote.wifi_interface', return_value=None)
+    def test_line_probes_and_child_cleanup(self, wifi):
+        import sys
+        from nx.remote import start_child
+        with fixture() as r:
+            r.request('close')
+            r._tailscale_json = Mock(side_effect=FileNotFoundError)
+            self.assertEqual(r.request('enter')['routes'], dict(tailscale='tailscale_missing',wifi='wifi_unavailable'))
+            import ipaddress
+            wifi.return_value = (ipaddress.IPv4Interface('183.172.21.253/21'), b'if', b'net')
+            status = {'BackendState':'Running','Self':{'DNSName':'example.ts.net.'}}
+            r._tailscale_json = Mock(side_effect=[status,{'AllowFunnel':{'example:10000':True}}])
+            self.assertEqual(r.request('recheck')['routes'], dict(tailscale='route_busy',wifi='ready'))
+            for action in ('close','toggle','pair'):
+                r.enabled = True
+                r._tailscale_json = Mock(side_effect=[status,{'AllowFunnel':{'example:443':True}}])
+                with patch('nx.remote.Listener') as listener, patch('nx.remote.Route') as route, \
+                     patch('nx.remote.start_child') as start, patch.object(r,'verified',return_value=True):
+                    listener.return_value.getsockname.return_value = ('127.0.0.1',12345)
+                    route.return_value.origin = 'https://example.ts.net:10000'
+                    start.side_effect = lambda args: start_child([sys.executable,'-B','-c','import time; time.sleep(30)'])
+                    self.assertTrue(r.request('pair',{'mode':'tailscale'})['pair'])
+                    child = r.child[0]
+                    if action=='pair':
+                        self.assertEqual(r.request(action,{'mode':'wifi'})['pair']['mode'],'wifi')
+                        r.request('close')
+                    else:
+                        r.request(action)
+                    self.assertFalse(r.routes)
+                    self.assertIsNotNone(child.poll())
+                    self.assertIsNone(r.child)
+                    self.assertNotIn('tailscale',r.routes)
+
+    @patch('nx.remote.Remote.probe_routes', return_value={})
+    def test_close_pause_expiry_and_recheck(self, probe):
         for action in ('close','toggle','expire'):
             with fixture() as r:
                 self.assertTrue(r.wifi_listening())
@@ -42,7 +76,21 @@ class Lifecycle(unittest.TestCase):
         self.assertTrue(serve_config(cfg,'host','target'))
         self.assertFalse(serve_config(cfg,'host',None))
         self.assertFalse(serve_config(cfg,'host','other'))
-        self.assertFalse(serve_config(dict(cfg,AllowFunnel={'host':True}),'host','target'))
+        other = {'host:443': True, 'host:8443': True, 'host:10000': False}
+        self.assertTrue(serve_config({'AllowFunnel': other}, 'host', None))
+        self.assertTrue(serve_config(dict(cfg, AllowFunnel=other), 'host', 'target'))
+        exposed = {'AllowFunnel': {'other:10000': True}}
+        for config in (exposed, {'Foreground': {'id': exposed}}):
+            self.assertFalse(serve_config(config, 'host', None))
+            self.assertFalse(serve_config(dict(cfg, **config), 'host', 'target'))
+
+    @patch('nx.remote.Remote.probe_routes', return_value={'wifi':'ready','tailscale':'tailscale_missing'})
+    def test_enter_enables_once_and_status_respects_pause(self, probe):
+        with fixture() as r:
+            r.request('toggle')
+            self.assertFalse(r.request()['enabled'])
+            self.assertTrue(r.request('enter')['enabled'])
+            self.assertTrue(r.request('enter')['enabled'])
 
     def test_idempotent_switch_stale_revision_and_strict_scope(self):
         with fixture() as r:

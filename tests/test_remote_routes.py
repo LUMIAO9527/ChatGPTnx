@@ -11,6 +11,18 @@ from nx.remote_routes import _select_wifi_interface
 
 
 class WifiInterfaceTests(unittest.TestCase):
+    def test_campus_and_excluded_ranges(self):
+        def select(ip):
+            entry = ipaddress.IPv4Interface(ip + '/21')
+            def wire(addr):
+                return int.from_bytes(addr.packed, 'little')
+            route = (0, 0, 0, wire(entry.network[1]), 25, 0, 0, 0, 0, 10)
+            return _select_wifi_interface([route], [(wire(entry.ip), 25, wire(entry.netmask))])
+
+        self.assertEqual(select('183.172.21.253'), ipaddress.IPv4Interface('183.172.21.253/21'))
+        for ip in ('100.64.0.2', '198.19.0.2', '127.0.0.2', '169.254.1.2', '224.1.2.3', '240.0.0.2'):
+            self.assertIsNone(select(ip), ip)
+
     def test_prefers_the_shared_lan_over_a_hotspot_or_virtual_tunnel(self):
         def wire(address):
             return int.from_bytes(ipaddress.IPv4Address(address).packed, 'little')

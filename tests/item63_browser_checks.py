@@ -67,14 +67,12 @@ def desktop(browser, theme):
     if theme == 'light':
         snap('remote-paused')
     page.locator('[data-action=remote-toggle]').click()
-    page.locator('[data-action=remote-picker]').click()
     page.locator('[data-action=remote-mode][data-value=tailscale]').click()
     page.wait_for_selector('.remote-qr-image')
     if theme == 'dark':
         snap('remote-active')
     page.locator('[data-action=remote-mode][data-value=wifi]').click()
-    page.wait_for_selector('#remote-trust .remote-note')
-    page.locator('[data-action=remote-picker]').click()
+    page.wait_for_selector('#remote-trust')
     page.locator('[data-action=remote-revoke]').first.click()
     page.locator('[data-action=remote-confirm]').click()
     page.wait_for_function("document.querySelectorAll('.remote-device').length===1")
