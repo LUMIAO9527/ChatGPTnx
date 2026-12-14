@@ -12,6 +12,16 @@ def token():
     return secrets.token_urlsafe(32)
 
 
+def device_name(ua):
+    agent = ua.casefold()
+    for marker, name in (('openharmony','鸿蒙手机'),('harmonyos','鸿蒙手机'),
+                         ('iphone','iPhone'),('ipad','iPad'),('android','安卓手机'),
+                         ('macintosh','Mac'),('windows','Windows')):
+        if marker in agent:
+            return name
+    return '手机'
+
+
 class Auth:
     def __init__(self):
         self.sessions = {}
@@ -52,7 +62,7 @@ class Auth:
             proof = token()
             ident = secrets.token_hex(4)
             self.alert |= bool(self.pending)
-            self.pending[ident] = dict(id=ident, ip=ip, ua=ua[:96], proof=digest(proof))
+            self.pending[ident] = dict(id=ident, ip=ip, ua=device_name(ua), proof=digest(proof))
             return dict(id=ident, proof=proof), None
         if set(data) != {'id','proof'}:
             raise PermissionError
@@ -64,7 +74,7 @@ class Auth:
         self.cancel()
         secret = token()
         now = time.time()
-        session = dict(device=token(), mode=mode, write=row['write'], seen=now, end=now+28800,
+        session = dict(device=token(), name=row["ua"], mode=mode, write=row['write'], seen=now, end=now+28800,
                        csrf=token(), results={}, channels={}, autoEnter=False)
         if 'slot' in ticket:
             session['slot'] = ticket['slot']

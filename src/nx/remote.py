@@ -19,7 +19,7 @@ from .storage import atomic_bytes
 from .remote_routes import Route, Listener, wifi_interface, WIFI_PORT
 from .remote_auth import Auth, token
 from .remote_stream import Streams
-from .remote_windows import Grant, catalogue, require, unlocked
+from .remote_windows import require, unlocked
 from .remote_relay import RelayRoute, background
 from .remote_relay_crypto import canonical, identity, registration
 from .remote_capture import supported
@@ -122,7 +122,7 @@ class Remote(Streams):
         self.enabled = self.supported = False
         self.routes = {}
         self.devices = {}
-        self.windows = {}
+        self.preferred_mode = ''
         self.changes = 0
         self.pair_card = self.child = self.grant = None
         self.stop = threading.Event()
@@ -152,7 +152,7 @@ class Remote(Streams):
     def save(self):
         self.root.mkdir(parents=True,exist_ok=True)
         secure_path(self.root)
-        private_json(self.root/'devices.json', dict(id_scheme=3, relay_url=self.relay_url, key=self.key, devices=self.devices, enabled=self.enabled))
+        private_json(self.root/'devices.json', dict(id_scheme=3, preferred_mode=self.preferred_mode, relay_url=self.relay_url, key=self.key, devices=self.devices, enabled=self.enabled))
 
     def start(self):
         path = self.root/'devices.json'
@@ -161,6 +161,8 @@ class Remote(Streams):
                 data = json.loads(assert_safe_path(path).read_bytes())
                 require(data['id_scheme'] in (2,3) and isinstance(data['key'],str) and isinstance(data['devices'],dict))
                 self.key,self.devices,self.enabled = data['key'],data['devices'],data['enabled'] is True
+                if data.get('preferred_mode') in ('relay','wifi','tailscale'):
+                    self.preferred_mode = data['preferred_mode']
                 if data['id_scheme']==2:
                     self.save()
                 elif data['id_scheme']==3:
@@ -363,7 +365,7 @@ class Remote(Streams):
             if secret:
                 ident = result['device']
                 self.pair_card = None
-                self.devices[ident] = dict(id=ident,mode=mode,name='手机 '+data['id'][:4])
+                self.devices[ident] = dict(id=ident,mode=mode,name=result['name'])
                 try:
                     self.save()
                 except Exception:
@@ -404,6 +406,8 @@ class Remote(Streams):
     def request(self,action='status',payload=None):
         if action=='stop':
             with self.lock:
+                if self.grant:
+                    self.grant.session['windowsStopped'] = True
                 self.stop_window()
                 return self.snapshot('')
         with self.actions:
@@ -417,6 +421,12 @@ class Remote(Streams):
                         self.configure_relay(data['relay_url'])
                 except Exception:
                     error = '请填写有效的 HTTPS 中继地址，并检查本地凭据存储。'
+            if action in ('pair','clear') and self.enabled and 'mode' in data and not data.get('automatic'):
+                with self.lock:
+                    require(data['mode'] in ('relay','wifi','tailscale'))
+                    if self.preferred_mode != data['mode']:
+                        self.preferred_mode = data['mode']
+                        self.save()
             if action=='pair' and self.enabled:
                 mode = data['mode']
                 require(mode in ('wifi','tailscale','relay'))
@@ -466,10 +476,10 @@ class Remote(Streams):
                     if self.auth.ticket and self.auth.ticket['mode']=='relay':
                         unlocked()
                         require(not self.changes)
-                    self.auth.decide(data['id'],action=='allow',data.get('write'))
+                    self.auth.decide(data['id'],action=='allow',write=True)
                     if action=='deny' and self.auth.ticket and self.auth.ticket['mode']=='relay':
                         self.auth.cancel()
-                if action in ('rename','revoke','share'):
+                if action in ('rename','revoke'):
                     ident = data['deviceId']
                     row = self.devices[ident]
                     if action=='rename':
@@ -478,21 +488,10 @@ class Remote(Streams):
                         self.devices.pop(ident)
                         self.auth.sessions = {k:v for k,v in self.auth.sessions.items() if v['device']!=ident}
                         self.monitor()
-                    else:
-                        require(self.supported and not self.changes)
-                        session = next(s for s in self.auth.sessions.values() if s['device']==ident)
-                        require(session['mode']!='relay' or '/v2/control' in session['channels'])
-                        self.stop_window()
-                        wid = data['windowId']
-                        self.grant = Grant(ident,wid,self.windows[wid],data.get('control') is True,time.monotonic()+1800)
-                        self.grant.session = session
-                        session['autoEnter'] = data.get('autoEnter') is True
                     self.save()
                 if not self.auth.ticket:
                     self.pair_card = None
             self.collect()
-            if self.supported and self.auth.sessions:
-                self.windows = catalogue(self.windows)
             return self.snapshot(error)
 
     def issue_local(self,mode,route):
@@ -511,11 +510,12 @@ class Remote(Streams):
             g = self.grant
             live = {s['device'] for s in self.auth.sessions.values()
                     if s['mode']!='relay' or '/v2/control' in s['channels']}
-            return dict(relay_url=self.relay_url,registration=registration(self.relay_identity),
+            return dict(preferred_mode=self.preferred_mode,
+                issuing=bool(self.auth.ticket and not self.pair_card),
+                relay_url=self.relay_url,registration=registration(self.relay_identity),
                 enabled=self.enabled, desktop='paused' if not self.enabled else 'connected',
                 pairingReady=self.enabled,deviceManagementReady=True,error=error,routes=self.reasons.copy(),
                 pair=self.pair_card if self.auth.ticket else None,alert=self.auth.alert,
                 pending=[dict(id=r['id'],ip='云中继' if self.auth.ticket['mode']=='relay' else r['ip'],ua=r['ua']) for r in self.auth.pending.values() if 'write' not in r],
                 devices=[dict(r,live=r['id'] in live) for r in self.devices.values()],
-                windows=[dict(id=k,label=v[-1]+' · '+str(i+1)) for i,(k,v) in enumerate(self.windows.items())],
                 sharing=dict(name=self.devices[g.device]['name'],window=g.item[-1],control=bool(g.lease)) if g else None)

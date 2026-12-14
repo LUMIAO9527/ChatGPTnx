@@ -171,7 +171,8 @@ window.NXDemo = (() => {
         if(email==='pair'&&force.mode==='relay')remote.routes.relay='ready';
         if (email==='pair') remote.pair={url:force.mode==='relay'?remote.relay_url:'https://remote.example.invalid/',qr:window.NX_DEMO_IMAGES['batch:phone'],expiresAt:sec()+120,mode:force?.mode||'tailscale'};
         remote.routes??={relay:'relay_empty',tailscale:'ready',wifi:'ready'};
-        if (email==='close' || (!holdExpiredPair && remote.pair?.expiresAt<=sec())) remote.pair=null;
+        if(email==='clear'||(email==='pair'&&!force.automatic))remote.preferred_mode=force.mode;
+        if (email==='close' || email==='clear' || (!holdExpiredPair && remote.pair?.expiresAt<=sec())) remote.pair=null;
         if (email==='rename') remote.devices=remote.devices.map(device=>device.id===force.deviceId?{...device,name:force.name}:device);
         if (email==='revoke') remote.devices=remote.devices.filter(device=>device.id!==force.deviceId);
         return clone(remote);

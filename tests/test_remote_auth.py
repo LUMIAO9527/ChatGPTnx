@@ -9,6 +9,12 @@ class AuthTests(unittest.TestCase):
         self.data={'ticket':self.a.issue('wifi','http://test').split('=')[1]}
         self.args=('wifi','http://test','ip','ua')
 
+    def test_device_names(self):
+        from nx.remote_auth import device_name
+        for ua,name in [('OpenHarmony 7.0','鸿蒙手机'),('iPhone','iPhone'),('iPad','iPad'),
+                        ('Android','安卓手机'),('Macintosh','Mac'),('Windows NT','Windows'),('foo','手机')]:
+            self.assertEqual(device_name('Mozilla/5.0 ('+ua+')'),name)
+
     def test_two_claimants_only_approved_proof_wins(self):
         first,_=self.a.pair(self.data,*self.args)
         second,_=self.a.pair(self.data,*self.args)

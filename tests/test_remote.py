@@ -5,6 +5,18 @@ from nx.remote import serve_config
 
 
 class Lifecycle(unittest.TestCase):
+    def test_saved_route(self):
+        from nx.remote import Remote
+        with fixture() as r:
+            r.save = Remote.save.__get__(r)
+            for mode in ('wifi','relay','tailscale'):
+                r.request('clear',{'mode':mode})
+                restored = Remote(r.paths)
+                restored.bridge = Mock()
+                with patch('nx.remote.threading.Thread'):
+                    restored.start()
+                self.assertEqual(restored.request()['preferred_mode'],mode)
+
     def test_route_failures(self):
         import ipaddress
         for value in (None, [], True, 'invalid'):

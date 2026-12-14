@@ -17,6 +17,45 @@ sys.path.insert(0, str(ROOT / 'tools'))
 from browser_session import browser_session, demo_html
 
 CASES = [
+    ('remote/approval-in-place-and-stop', 'open=remote', r'''async () => {
+      const real=NXDemo.call, sizes=new Set(), wait=ms=>new Promise(r=>setTimeout(r,ms));
+      let phase='pending',done=false;
+      function sample(){
+        const box=document.querySelector('.remote-qr-card').getBoundingClientRect();
+        sizes.add([box.top,box.height,document.querySelector('.remote-session').offsetHeight].join('/'));
+        if(!done)requestAnimationFrame(sample);
+      }
+      // Start at a stationary QR, after the initial page slide has finished.
+      await wait(500);
+      sample();
+      NXDemo.call=async(method,action,payload)=>{
+        const result=await real(method,action,payload);
+        if(method!=='remote_connection')return result;
+        if(action==='allow'&&payload.id==='12345678')phase='paired';
+        if(action==='stop')phase='stopped';
+        if(phase==='pending')result.pending=[{id:'12345678',ua:'iPhone'}];
+        else {
+          result.devices.push({id:'test',name:'iPhone'});
+          result.pair=null;
+          if(phase==='sharing')result.sharing={name:'iPhone',control:true,window:'Orca'};
+        }
+        return result;
+      };
+      await wait(1250);
+      document.querySelector('[data-action="remote-allow"]').click();await wait(400);
+      done=true;
+      if(phase!=='paired'||sizes.size!==1)throw Error([...sizes].join(','));
+      phase='sharing';await wait(1250);
+      document.querySelector('.remote-sharing [data-action="remote-stop"]').click();await wait(250);
+      return phase==='stopped'&&!document.querySelector('.remote-sharing');
+    }'''),
+    ('remote/remember-explicit-route', 'open=remote', r'''async () => {
+      const wait=()=>new Promise(resolve=>setTimeout(resolve,250));
+      document.querySelector('[data-value="wifi"]').click();await wait();
+      document.querySelector('.sheet-head [data-action="back"]').click();
+      document.querySelector('#home [data-action="remote"]').click();await wait();
+      return document.querySelector('.remote-qr-badge').textContent.includes('Wi-Fi');
+    }'''),
     ('remote/retries-offline-relay-on-entry', 'open=remote', r'''async () => {
       const real=NXDemo.call, attempts=[];
       const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -28,7 +67,7 @@ CASES = [
           await wait(200);
         }
         const result=await real(method,action,payload);
-        return {...result,pair:null,relay_url:'https://relay.example.com',registration:'demo',routes:offline};
+        return {...result,preferred_mode:'relay',pair:null,relay_url:'https://relay.example.com',registration:'demo',routes:offline};
       };
       document.querySelector('.sheet-head [data-action="back"]').click();
       document.querySelector('#home [data-action="remote"]').click();
@@ -53,7 +92,7 @@ CASES = [
       document.querySelector('[data-value="relay"]').click();await wait();
       document.querySelector('#relay-url').value='https://relay.example.com';
       document.querySelector('[data-action="remote-configure-relay"]').click();await wait();
-      document.querySelector('.remote-route-actions [data-action="remote-pair"]').click();await wait();
+
       const relay=document.querySelector('.remote-address').textContent==='relay.example.com';
       document.querySelector('[data-value="wifi"]').click();await wait();
       done=true;
@@ -328,7 +367,7 @@ def main(browser_path: Path, output: Path) -> int:
                 page.click('[data-value="relay"]')
                 page.fill('#relay-url','https://relay.example.com')
                 page.click('[data-action="remote-configure-relay"]')
-                page.click('.remote-route-actions [data-action="remote-pair"]')
+
                 page.wait_for_selector('.remote-qr-image')
                 page.wait_for_timeout(350)
                 widths=page.locator('.remote-routes button').evaluate_all(
@@ -342,23 +381,36 @@ def main(browser_path: Path, output: Path) -> int:
                 page.set_content(demo_html('open=remote&appearance=' + palette))
                 page.wait_for_function('window.NX_CASE_READY')
                 page.wait_for_selector('.remote-qr-image')
-                page.screenshot(path=Path(os.environ['NX_SCREENSHOTS'])/f'remote-{palette}.png')
+                page.click('[data-value="relay"]')
+                page.fill('#relay-url','https://relay.example.com')
+                page.click('[data-action="remote-configure-relay"]')
+                page.wait_for_selector('.remote-qr-image')
+                page.wait_for_timeout(350)
+                bounds = lambda: [page.locator(sel).bounding_box() for sel in
+                                  ('.remote-session','.remote-qr-card','.remote-qr-slot')]
+                before = bounds()
+                page.screenshot(path=Path(os.environ['NX_SCREENSHOTS'])/f'desktop-qr-{palette}.png')
                 page.evaluate("""async()=>{
                   const call=NXDemo.call;
                   NXDemo.call=async(method,...args)=>{
                     const result=await call(method,...args);
                     if(method==='remote_connection')Object.assign(result,{
-                      pending:[{id:'a23c957b',ip:'192.168.1.12',ua:'Safari · iPhone'}],
-                      sharing:{name:'平板',window:'Terminal',control:true}});
+                      pending:args[0]==='deny'?[]:[{id:'a23c957b',ip:'云中继',ua:'鸿蒙手机'}]});
+                    if(args[0]==='deny')NXDemo.call=call;
                     return result;
                   };
                   await NXPreview.refresh();
                 }""")
                 page.wait_for_selector('[data-action="remote-allow"]',timeout=4000)
                 assert page.locator('[data-action="remote-deny"]').is_visible()
-                assert page.locator('.remote-sharing [data-action="remote-stop"]').is_visible()
-                assert not page.locator('.remote-access input').first.is_checked()
-                page.screenshot(path=Path(os.environ['NX_SCREENSHOTS'])/f'remote-pending-{palette}.png')
+                assert '云中继 · 鸿蒙手机' in page.locator('.remote-confirm').inner_text()
+                assert not page.locator('.remote-body input[type=checkbox]').count()
+                assert before==bounds(),(before,bounds())
+                page.screenshot(path=Path(os.environ['NX_SCREENSHOTS'])/f'desktop-pending-inplace-{palette}.png')
+                page.click('[data-action="remote-deny"]')
+                page.wait_for_selector('.remote-qr-image')
+                assert before==bounds()
+                print(palette,'QR/pending/QR delta 0px')
                 page.close()
             for name, query, setup, script in cases:
                 reduced = 'reduce' if 'motion-is-quiet' in name else 'no-preference'

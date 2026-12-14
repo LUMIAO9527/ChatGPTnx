@@ -45,7 +45,7 @@ class Relay(unittest.TestCase):
         path.write_text(json.dumps(old))
         with patch('nx.remote.threading.Thread'):
             r.start()
-        self.assertEqual(json.loads(path.read_text()),dict(old,id_scheme=3,relay_url=''))
+        self.assertEqual(json.loads(path.read_text()),dict(old,id_scheme=3,preferred_mode='',relay_url=''))
         self.assertFalse(r.routes)
         self.assertTrue(r.enabled)
 

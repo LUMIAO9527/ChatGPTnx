@@ -7,7 +7,7 @@ import win32api
 from . import remote_input as inputs
 from .remote_capture import capture
 from .remote_auth import token
-from .remote_windows import require, geometry
+from .remote_windows import require, geometry, catalogue, Grant, unlocked
 
 
 def packet(image, header, edge):
@@ -74,14 +74,22 @@ class Streams:
         s = ws.session
         last = None
         refresh = 0
+        with self.lock:
+            s.pop('choices',None)
         while True:
             with self.lock:
                 self.live(s)
                 require(s['channels'].get('/v2/control') is ws)
                 g = self.grant
                 shared = g and g.session is s
-                state = dict(type='list', windows=[dict(id=g.wid,label=g.item[-1],control=g.control)] if shared else [],
-                             autoEnter=s['autoEnter'], supported=self.supported, controlled=bool(shared and g.lease))
+                choices = s.get('choices',{})
+                if 'choices' in s and time.monotonic() >= refresh:
+                    choices = self.window_choices(s)
+                rows = [dict(id=k,label=v[-1]+' · '+str(i+1),control=True)
+                        for i,(k,v) in enumerate(choices.items())]
+                state = dict(type='list', windows=rows, autoEnter=s['autoEnter'],
+                             supported=self.supported, controlled=bool(shared and g.lease),
+                             stopped=bool(s.get('windowsStopped')))
             if time.monotonic() >= refresh:
                 status = self.bridge.status()
                 refresh = time.monotonic()+1
@@ -101,11 +109,27 @@ class Streams:
                     answer = dict(type='revoked')
             ws.send(json.dumps(answer))
 
+    def window_choices(self,s):
+        choices = {}
+        if self.supported and s['write'] and not self.changes and not s.get('windowsStopped'):
+            unlocked()
+            choices = catalogue(s.get('choices',{}))
+        s['choices'] = choices
+        return choices
+
     def command(self,s,msg):
         kind = msg['type']
+        if kind=='hideWindows':
+            s.pop('choices',None)
+            return dict(type='pong')
+        if kind=='windows':
+            self.window_choices(s)
+            return dict(type='pong')
         if kind=='ping':
             return dict(type='pong')
         g = self.grant
+        if kind=='leave' and (not g or g.session is not s):
+            return dict(type='released',left=True)
         if not g or g.session is not s:
             return dict(type='busy')
         if kind in ('release','leave'):
@@ -117,6 +141,7 @@ class Streams:
                     s.get('channels',{}).pop('/v2/frames',None)
                 g.stream = None
                 g.frames.clear()
+                self.stop_window()
             return dict(type='released',left=kind=='leave')
         require(not self.changes and time.monotonic()<g.deadline and g.control and g.stream)
         if kind=='acquire':
@@ -136,8 +161,17 @@ class Streams:
     def frames(self,ws,hello):
         with self.lock:
             g = self.grant
-            require(g and g.session is ws.session and hello['windowId']==g.wid
-                    and '/v2/control' in ws.session['channels'] and not g.stream)
+            if not g:
+                s, wid = ws.session, hello['windowId']
+                self.live(s)
+                require(self.supported and s['write'] and not self.changes and not s.get('windowsStopped')
+                        and '/v2/control' in s['channels'] and s['channels'].get('/v2/frames') is ws)
+                unlocked()
+                g = Grant(s['device'],wid,s['choices'][wid],True,float('inf'))
+                g.session, g.stream = s, ws
+                self.grant = g
+            require(g.session is ws.session and hello['windowId']==g.wid
+                    and '/v2/control' in ws.session['channels'] and (not g.stream or g.stream is ws))
             g.refresh()
             g.stream = ws
             g.epoch = token()
@@ -180,6 +214,7 @@ class Streams:
                         require(time.monotonic()-start<3)
                         continue
                     start = time.monotonic()
+                    ws.session["seen"] = time.time()
                     g.frames[counter] = start
                     g.frames.pop(counter-12,None)
                 ws.send(data)

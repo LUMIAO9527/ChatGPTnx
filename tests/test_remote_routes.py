@@ -81,7 +81,7 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(self.call(path,proof)[0],403)
         session=self.call('/v2/session',Cookie=cookie.split(';')[0])
         self.assertEqual(session[0],200)
-        self.assertFalse(session[2]['write'])
+        self.assertTrue(session[2]['write'])
         self.assertEqual(self.call('/v2/resume/toggle',{'enabled':True},Cookie=cookie)[0],403)
 
     def test_origin_host_size_auth_and_legacy(self):

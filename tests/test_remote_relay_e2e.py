@@ -140,15 +140,18 @@ class Loopback(unittest.TestCase):
         control = session['channels']['/v2/control']
         wait(lambda:control.rx>=2)
         self.assertTrue(r.request()['devices'][0]['live'])
-        grant = Mock(session=session,wid='fixture',item=(0,'Demo'),lease=None,stream=None,
+        r.supported = True
+        grant = Mock(wid='fixture',item=(0,'Demo'),lease=None,stream=None,
                      control=True,deadline=time.monotonic()+60,frames={},bounds=None)
-        r.grant = grant
+        self.enterContext(patch('nx.remote_stream.catalogue',return_value={'fixture':grant.item}))
+        self.enterContext(patch('nx.remote_stream.Grant',return_value=grant))
         from PIL import Image
         from contextlib import nullcontext
         frame = lambda:(Image.new('RGB',(400,300),'navy'),1)
         with patch('nx.remote_stream.geometry',return_value=((),(0,0,400,300))), patch(
                 'nx.remote_stream.capture',return_value=nullcontext(frame)):
             page.click('#view')
+            page.select_option('#windows','fixture')
             page.wait_for_selector('canvas')
             wait(lambda:grant.stream and grant.stream.rx>=2)
             old = r.routes['relay'].link

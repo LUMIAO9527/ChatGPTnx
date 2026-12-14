@@ -42,6 +42,31 @@ class StreamTests(unittest.TestCase):
         self.assertIsNone(g.lease)
         self.assertIs(r.grant,g)
 
+    def test_phone_selection_is_bound_to_session_and_stop(self):
+        from contextlib import nullcontext
+        import time
+        with fixture() as r, patch('nx.remote_stream.unlocked'), patch(
+                'nx.remote_stream.catalogue',return_value={'w':(1,'Terminal')}), patch(
+                'nx.remote_stream.Grant') as grant, patch(
+                'nx.remote_stream.capture',return_value=nullcontext(lambda:None)):
+            ws = Mock()
+            r.supported = True
+            s = ws.session = dict(device='p',write=True,seen=time.time(),end=time.time()+100,
+                                  mode='wifi',channels={'/v2/control':object(),'/v2/frames':ws})
+            r.devices['p'] = dict(id='p',name='手机')
+            r.auth.sessions[b'x'] = s
+            r.command(s,dict(type='windows'))
+            with self.assertRaises(KeyError):
+                Streams.frames(r,ws,dict(windowId='unknown'))
+            grant.return_value.refresh.side_effect = PermissionError
+            with self.assertRaises(PermissionError):
+                Streams.frames(r,ws,dict(windowId='w'))
+            grant.assert_called_once_with('p','w',(1,'Terminal'),True,float('inf'))
+            r.request('stop')
+            self.assertIsNone(r.grant)
+            with self.assertRaises(PermissionError):
+                Streams.frames(r,ws,dict(windowId='w'))
+
     def test_frame_contract(self):
         frame=packet(Image.new('RGB',(1920,1080)),dict(epoch='a',frameId=4),960)
         end=4+int.from_bytes(frame[:4],'big')

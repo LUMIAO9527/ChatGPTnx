@@ -126,9 +126,15 @@
 
 .remote-note { color:var(--muted); font-size:var(--font-body); line-height:1.55; margin:6px 0; }
 .remote-access { padding:10px 12px; margin-top:8px; overflow-wrap:anywhere; font-size:12px; }
-.remote-access label,.remote-access select {display:block; margin:6px 0; color:var(--ink);}
-.remote-access select {background:var(--surface);}
-.remote-access select { width:100%; border:1px solid var(--line); padding:6px; border-radius:8px;}
+.remote-confirm {
+  display:grid; place-content:center; justify-items:center; gap:6px;
+  color:#303441; font-size:12px; line-height:1.4;
+}
+.remote-confirm strong { font:600 23px/1.25 Consolas,monospace; letter-spacing:1px; }
+.remote-confirm > div { display:flex; gap:6px; margin-top:5px; }
+.remote-confirm .control { padding-inline:10px; }
+.remote-confirm .control.primary { background:#202125; color:white; }
+.remote-confirm .control:not(.primary) { background:#eceef2; color:#303441; }
 .remote-access .control {margin-right:6px;}
 .remote-devices { margin-top:var(--space-6); }
 .remote-devices .section-head { margin-bottom:var(--space-3); padding:0 var(--space-2); }

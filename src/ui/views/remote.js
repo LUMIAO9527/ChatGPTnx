@@ -4,13 +4,13 @@ window.NXRemote = (() => {
   const desktopLabels = {
     paused:['远程连接已暂停',''],
     connecting:['正在读取设备',''],
-    connected:['手机扫码连接','在电脑上确认，默认只读。'],
+    connected:['手机扫码连接','允许后可切号、修改接续设置和操控窗口。'],
     switching:['正在切换账号',''],
     package:['远程组件缺失','重新安装 ChatGPTnx。']
   };
   const routeLabels = {
     relay_empty:['配置中继地址','使用自己的 HTTPS 服务连接手机和电脑。'],
-    relay_idle:['云中继','连接前请先在服务器登记电脑。'],
+    relay_idle:['正在连接中继',''],
     relay_connecting:['正在连接中继',''],
     relay_offline:['电脑与中继已断开','请检查网络和服务状态。'],
     relay_denied:['中继未接受此电脑','请核对服务器登记信息。'],
@@ -60,7 +60,7 @@ window.NXRemote = (() => {
   }
   function enter(ctx) {
     state = {...state, desktop:'connecting', routes:{relay:'network',tailscale:'network',wifi:'network'},pair:null};
-    mode = 'relay';
+    mode = state.preferred_mode || mode;
     configuring=false;
     waitingForRoute = true;
     return perform(ctx,'enter');
@@ -123,24 +123,18 @@ window.NXRemote = (() => {
   }
   function access() {
     const g=state.sharing;
-    const online=state.devices.filter(d=>d.live);
-    const options=rows=>rows.map(r=>'<option value="'+esc(r.id)+'">'+esc(r.label||r.name)+'</option>').join('');
-    return (state.alert?'<p class="remote-error">出现多次配对请求，请核对手机确认码。</p>':'')
-      +(state.pending||[]).map(r=>`<section class="remote-card remote-access">
-        <strong>核对手机确认码 · ${esc(r.id)}</strong>
-        <p class="remote-note">${esc(r.ip)} · ${esc(r.ua)}</p>
-        <label><input type="checkbox"> 允许切号和修改接续设置</label>
-        ${command('允许连接','allow','data-device="'+esc(r.id)+'"',{tone:'primary'})}
-        ${command('拒绝','deny','data-device="'+esc(r.id)+'"')}</section>`).join('')
-      +(g?`<section class="remote-card remote-access remote-sharing"><strong>${esc(g.name)} 正在${g.control?'操控':'查看'} ${esc(g.window)}</strong>
-        ${command('立即停止','stop','',{tone:'danger'})}</section>`:'')
-      +(online.length&&state.windows?.length?`<section class="remote-card remote-access">
-        <strong>共享单个窗口 · 30 分钟</strong>
-        <select id="share-device" aria-label="设备">${options(online)}</select>
-        <select id="share-window" aria-label="窗口">${options(state.windows)}</select>
-        <label><input id="share-control" type="checkbox"> 允许操控前台窗口（终端可执行命令）</label>
-        <label><input id="share-enter" type="checkbox"> 允许「继续」自动回车</label>
-        ${command('确认共享','share')}</section>`:'');
+    return g?`<section class="remote-card remote-access remote-sharing"><strong>${esc(g.name)} 正在${g.control?'操控':'查看'} ${esc(g.window)}</strong>
+      ${command('立即停止','stop','',{tone:'danger'})}</section>`:'';
+  }
+
+  function confirmation(r,locked) {
+    const attr='data-device="'+esc(r.id)+'" '+locked;
+    return `<div class="remote-confirm">
+      <span>${state.alert?'多次请求，请核对确认码':'核对手机确认码'}</span>
+      <strong>${esc(r.id)}</strong>
+      <span>${esc(laneNames[mode][0])} · ${esc(r.ua)}</span>
+      <div>${command('允许连接','allow',attr,{tone:'primary'})}${command('拒绝','deny',attr)}</div>
+    </div>`;
   }
 
   function view() {
@@ -180,6 +174,7 @@ window.NXRemote = (() => {
         <small>仅使用可信服务。更改地址后需重新登记电脑。</small>
         <div class="remote-route-actions">${state.relay_url?command('取消','cancel-config',locked):''}
         ${command('保存地址','configure-relay',locked,{tone:'primary'})}</div></div>`;
+      if(reason==='relay_connecting'||(locked&&!error))return '<p class="remote-route-note">正在连接中继…</p>';
       return `<div class="remote-route-detail remote-config"><strong>${esc(title)}</strong>
         <small title="${esc(state.relay_url)}">${esc(state.relay_url)}</small>
         <small>${esc(hint)}</small>
@@ -191,7 +186,7 @@ window.NXRemote = (() => {
       if (pair) return '';
       if (!canPair()) return '<p class="remote-route-note" role="status">'
         +(state.deviceManagementReady?'配对服务暂不可用':'正在连接配对服务…')+'</p>';
-      if (locked) return '<p class="remote-route-note" role="status">正在生成二维码…</p>';
+      if (locked || state.issuing) return '<p class="remote-route-note" role="status">正在生成二维码…</p>';
       return '<div class="remote-route-detail remote-retry">'+command('生成二维码','pair','',{className:'secondary'})+'</div>';
     }
     const [label, hint] = routeLabels[reason] || ['正在检查线路',''];
@@ -205,7 +200,7 @@ window.NXRemote = (() => {
 
   function pairingPanel(locked) {
     const pair = configuring?null:currentPair();
-    const qr = pair?.qr;
+    const qr = pair?.qr, pending=state.pending?.[0];
     const secondsLeft = remainingSeconds();
     const expired = Boolean(pair) && secondsLeft<=0;
     const warn = Boolean(pair) && !expired && secondsLeft<=30;
@@ -220,9 +215,9 @@ window.NXRemote = (() => {
         <div id="remote-pair" class="remote-pair-content"${pair?'':' inert aria-hidden="true"'}>
           <div class="remote-qr-card" data-expired="${expired}" data-warn="${warn}">
             ${laneBadge()}
-            <div class="remote-qr-slot">${qr?`<img class="remote-qr-image" alt="配对二维码" src="${esc(qr)}">`:'二维码生成失败，请复制链接或刷新'}</div>
+            <div class="remote-qr-slot">${pending?confirmation(pending,locked):qr?`<img class="remote-qr-image" alt="配对二维码" src="${esc(qr)}">`:'二维码生成失败，请复制链接或刷新'}</div>
             <div class="remote-qr-expired" data-action="remote-pair">
-              <strong>配对码已过期</strong>
+              <strong>${pair?.paired?'已配对':'配对码已过期'}</strong>
               ${actionButton({content:'点击刷新',action:'remote-pair',className:'remote-qr-refresh secondary'})}
             </div>
           </div>
@@ -246,6 +241,7 @@ window.NXRemote = (() => {
 
   function setState(next, ctx) {
     const fresh = newlyPaired(state, next);
+    const previousPair = state.pair;
     if (next.pair || !next.enabled) expiredPair = null;
     else if (state.pair?.expiresAt && state.pair.expiresAt<=Date.now()/1000) expiredPair = state.pair;
     state = next;
@@ -253,7 +249,7 @@ window.NXRemote = (() => {
       editing=removing=null;
     }
     if (!fresh) return;
-    expiredPair = null;
+    expiredPair = {...previousPair,expiresAt:0,paired:true};
     freshDevice = fresh.id;
     editing = removing = null;
     if (ctx) ctx.notify('已配对：' + fresh.name, {tone:'success'});
@@ -317,10 +313,7 @@ window.NXRemote = (() => {
     const action = button.dataset.action.slice(7), id = button.dataset.device;
     if (running) return;
     error = '';
-    if (action==='allow'||action==='deny') return perform(ctx,action,{id,write:button.closest('section').querySelector('input').checked});
-    if (action==='share') return perform(ctx,action,{
-      deviceId:root.querySelector('#share-device').value,windowId:root.querySelector('#share-window').value,
-      control:root.querySelector('#share-control').checked,autoEnter:root.querySelector('#share-enter').checked});
+    if (action==='allow'||action==='deny') return perform(ctx,action,{id});
     if(action==='config'||action==='cancel-config'){
       configuring=action==='config';waitingForRoute=false;ctx.render();return;
     }
@@ -340,14 +333,12 @@ window.NXRemote = (() => {
       const nextMode = button.dataset.value;
       if (!state.enabled || !methods.some(([id])=>id===nextMode)) return;
       if (nextMode===mode && (state.pair?.mode===mode || !canPair())) return;
-      const leavingRelay=mode==='relay';
+
       configuring=false;mode=nextMode;
       expiredPair=null;
       waitingForRoute=mode!=='relay'&&!canPair();
-      if (canPair()) return perform(ctx,'pair',{mode});
-      if (state.pair||leavingRelay) return perform(ctx,'clear');
-      ctx.render();
-      return;
+      if (canPair() || (mode==='relay' && state.relay_url)) return perform(ctx,'pair',{mode});
+      return perform(ctx,'clear',{mode});
     }
     if (action==='pair') {
       expiredPair=null;
@@ -383,10 +374,9 @@ window.NXRemote = (() => {
 
   async function perform(ctx, action, payload=null, autoSelect=false) {
     const epoch = ++generation;
-    const operation = action==='clear'?'close':action;
     const request = running
-      ? running.then(()=>epoch===generation && ctx.active() ? ctx.api('remote_connection',operation,payload) : null)
-      : ctx.api('remote_connection',operation,payload);
+      ? running.then(()=>epoch===generation && ctx.active() ? ctx.api('remote_connection',action,payload) : null)
+      : ctx.api('remote_connection',action,payload);
     running = request;
     let reconnectRelay = false;
     if (action==='pair') waitingForRoute=false;
@@ -396,11 +386,11 @@ window.NXRemote = (() => {
       if (epoch!==generation || !ctx.active()) return;
       const {error:message,...next} = result;
       if(action==='enter'){
-        reconnectRelay=!!next.relay_url && next.routes?.relay==='relay_offline';
-        mode=reconnectRelay?'relay':methods.find(([id])=>next.routes?.[id]==='ready')?.[0]||'relay';
-        if(reconnectRelay)next.routes={...next.routes,relay:'relay_connecting'};
-        waitingForRoute=mode!=='relay'||next.routes?.relay==='ready';
+        mode=next.preferred_mode || (next.relay_url?'relay':methods.find(([id])=>next.routes?.[id]==='ready')?.[0]||'relay');
+        waitingForRoute=mode!=='relay';
       }
+      reconnectRelay=mode==='relay' && !!next.relay_url && (['enter','configure-relay'].includes(action) || (action==='deny'&&!next.pair));
+      if(reconnectRelay && !message)next.routes={...next.routes,relay:'relay_connecting'};
       setState(next, ctx);
       error=message||'';
       if (!error) {
@@ -414,13 +404,13 @@ window.NXRemote = (() => {
       if (running===request) running=null;
     }
     if (epoch!==generation || !ctx.active()) return;
-    if (!error && reconnectRelay) return perform(ctx,'pair',{mode:'relay'});
+    if (!error && reconnectRelay) return perform(ctx,'pair',{mode:'relay',automatic:action==='enter'});
     // Only initial setup may fall back. Keep an explicit route choice on errors.
     if (autoSelect && !error && !state.pair && mode==='tailscale' && state.routes?.wifi==='ready') {
       mode='wifi';
       waitingForRoute=true;
     }
-    if (!error && waitingForRoute && canPair()) return perform(ctx,'pair',{mode},action==='enter');
+    if (!error && waitingForRoute && canPair()) return perform(ctx,'pair',{mode,automatic:true},action==='enter'&&!state.preferred_mode);
     ctx.render();
   }
 

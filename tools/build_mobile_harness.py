@@ -33,7 +33,9 @@ class Demo(Remote):
 
     def control(self,ws):
         ws.send(json.dumps(dict(type='list',status=self.status(),supported=True,
-                                windows=[dict(id='fixture',label='Terminal · 1',control=True)])))
+                                windows=[dict(id='orca',label='Orca · 1',control=True),
+                                         dict(id='fixture',label='Terminal · 2',control=True),
+                                         dict(id='chrome',label='Chrome · 3',control=True)])))
         while True:
             m = json.loads(ws.recv(timeout=6))
             self.messages.append(m)

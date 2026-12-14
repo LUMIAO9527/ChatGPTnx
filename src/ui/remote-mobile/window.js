@@ -62,12 +62,16 @@ export function windows(socket,command,note){
   const keyboardUI=keyboard(send,()=>lease),clearPad=gestures($('#pad'),false,send),reset=gestures($('#stage'),true,send);
   function setLease(id){
     lease=id;seq=0;ack=null;
-    control.textContent=id?'停止控制':choices[0]?.control?'申请控制':'只读';
+    control.textContent=id?'停止控制':'开始控制';
     for(const b of document.querySelectorAll('footer button'))b.disabled=!id;
     if(!id){keyboardUI.clear();clearPad()}
   }
   function leave(disconnected=false){
-    if(disconnected){frames?.close();frames=null;leaving=false;choices=[]}
+    if(page.hidden&&!disconnected){
+      selector.value='';
+      command({type:'hideWindows'});
+    }
+    if(disconnected){frames?.close();frames=null;leaving=false;choices=[];selector.replaceChildren()}
     clearTimeout(watch);
     if(frames){
       const previous=frames;
@@ -86,7 +90,7 @@ export function windows(socket,command,note){
     ws.binaryType='arraybuffer';
     const lost=()=>{
       if(ws!==frames)return;
-      leave();$('#hint').textContent='画面中断，请恢复窗口并重新共享';
+      selector.value='';leave();$('#hint').textContent='画面中断或窗口被占用，请重新选择';
     };
     watch=setTimeout(lost,18000);
     ws.onerror=ws.onclose=lost;
@@ -100,33 +104,37 @@ export function windows(socket,command,note){
         canvas.getContext('2d').drawImage(image,0,0);image.close();
         canvas.hidden=false;$('#hint').hidden=true;
         if(frame&&frame.epoch!==meta.epoch){setLease(null);reset()}
-        frame=meta;control.disabled=!choices[0].control;
+        frame=meta;control.disabled=!choices.find(w=>w.id===active)?.control;
         clearTimeout(watch);watch=setTimeout(lost,10000);
         ws.send(JSON.stringify({ack:meta.frameId}));
       }catch{lost()}
     };
   }
-  selector.onchange=()=>{leave();open()};
+  selector.onchange=()=>{if(selector.value!==active){leave();open()}};
   control.onclick=()=>{
     command({type:lease?'release':'acquire',windowId:active});
     if(lease)setLease(null);
   };
   setLease(null);
-  return {open,leave,message(m){
+  return {open(){command({type:'windows'});open()},leave,message(m){
     if(m.type==='list'){
-      if(!m.windows.length)leaving=false;
-      if(active&&active!==m.windows[0]?.id)leave();
-      choices=m.windows;
+      if(!page.hidden&&!selector.options.length)command({type:'windows'});
+      const selected=selector.value;
+      if(active&&!m.windows.some(w=>w.id===active)){selector.value='';leave()}
+      if(JSON.stringify(choices)!==JSON.stringify(m.windows)||!selector.options.length){
+        choices=m.windows;
+        selector.replaceChildren(new Option(choices.length?'选择窗口':'暂无可用窗口',''),
+          ...choices.map(w=>new Option(w.label,w.id)));
+        if(choices.some(w=>w.id===selected))selector.value=selected;
+      }
       keyboardUI.option(m.autoEnter);
-      selector.replaceChildren(...(choices.length?choices.map(w=>new Option(w.label,w.id)):[new Option('暂无共享窗口','')]));
-      $('#hint').textContent=m.supported?'请在电脑的远程连接页共享窗口':'此电脑仅支持控台';
+      $('#hint').textContent=m.stopped?'电脑已停止共享，请重新配对':m.supported?'请选择窗口':'此电脑仅支持控台';
       if(!lease)setLease(null);
-      open();
     }
     if(m.type==='released'&&m.left){leaving=false;open()}
     if(m.type==='acquired'&&active)setLease(m.leaseId);
     if(m.type==='focus')note('请在电脑上激活窗口，将光标移入内容区');
-    if(m.type==='revoked'||m.type==='busy'){leave();leaving=false;note('控制已停止，请检查前台、光标和本机操作')}
+    if(m.type==='revoked'||m.type==='busy'){selector.value='';leave();note('控制已停止，请检查前台、光标和本机操作')}
     if(m.type==='ack'&&ack?.seq===m.seq){
       if(ack.follow)send('key','Enter');
       else note('已输入「继续」，未提交。可点 Enter 提交');

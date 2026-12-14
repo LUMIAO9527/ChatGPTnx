@@ -47,6 +47,17 @@ def mobile(browser,theme,out):
             assert page.locator('.stats strong').all_text_contents()==['2','1','1','1']
             page.screenshot(path=out/f'mobile-console-{theme}.png')
             page.click('#view')
+            page.select_option('#windows','fixture')
+            page.wait_for_selector('canvas')
+            assert page.locator('#windows option').count()==4
+            if theme=='light':
+                page.click('#windows')
+                page.wait_for_selector('#windows:open')
+                page.screenshot(path=out/'mobile-window-picker-light.png')
+                page.keyboard.press('Escape')
+            page.select_option('#windows','orca')
+            page.wait_for_selector('canvas')
+            page.select_option('#windows','fixture')
             page.wait_for_selector('canvas')
             page.click('#control')
             page.wait_for_selector('text=停止控制')
@@ -81,8 +92,9 @@ def mobile(browser,theme,out):
             page.wait_for_timeout(100)
             assert any(m['type']=='leave' for m in remote.messages)
             page.click('#view')
+            page.select_option('#windows','fixture')
             page.wait_for_selector('canvas')
-            assert page.locator('#control').inner_text()=='申请控制'
+            assert page.locator('#control').inner_text()=='开始控制'
             assert not errors,errors
         except Exception:
             print(errors,page.locator('body').inner_text()[:250])

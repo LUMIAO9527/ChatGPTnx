@@ -323,8 +323,9 @@ class Task:
         self.session = self.dispatch()
         if path=='/v2/frames':
             with self.owner.lock:
-                require('/v2/control' in self.session['channels'] and self.owner.grant
-                        and self.owner.grant.session is self.session)
+                require('/v2/control' in self.session['channels'] and self.session['write']
+                        and self.session.get('choices') and not self.session.get('windowsStopped')
+                        and not self.owner.grant)
             self.frame = dial(self.link.route.origin,'frames')
             require(self.current())
             self.frame.send(record('attach',attach))
