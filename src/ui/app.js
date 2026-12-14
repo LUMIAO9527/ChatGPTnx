@@ -7,9 +7,43 @@
   const navigation = readEpoch();
   const poll = coalescedRefresh(performPoll);
   const modeKey='nx.home.'+(config.demo?'demo':'desktop');
-  let multi=false;
+  let multi=false,homeTransition;
   try { multi=localStorage.getItem(modeKey)==='multi'; } catch {}
 
+  const scanKey=modeKey+'.scanned';
+  let scanned=false,scanning=false;
+  try { scanned=localStorage.getItem(scanKey)==='1'; } catch {}
+
+  async function scanHome() {
+    if(scanning)return;
+    scanning=true;
+    renderHome();
+    try {
+      // A forced read starts the collectors. Subsequent reads only check their cache.
+      let report=await api('read_agent_usage',30,'all',null,true,false);
+      for(let i=0;report?.pending&&i<60;i++){
+        await new Promise(resolve=>setTimeout(resolve,1000));
+        report=await api('read_agent_usage',30,'all',null,false,false);
+      }
+      if(!Array.isArray(report?.rows)||report.pending)throw new Error('暂未取得扫描结果，请稍后刷新');
+      if(!ui.page){ui.agentUsage=report;ui.agentUsageDays=30;}
+      scanned=true;
+      try { localStorage.setItem(scanKey,'1'); } catch {}
+    } catch(error) {
+      notify(error.message||'扫描失败，请重试');
+    } finally {
+      scanning=false;
+      renderHome();
+    }
+  }
+  function scanGuide() {
+    const label=scanning?'正在扫描…':'一键扫描本机 Agent';
+    return `<section class="card mq-card mq-guide" aria-busy="${scanning}">
+      <strong>发现更多 Agent</strong>
+      <p>自动发现本机已登录 Agent 的额度和余额。</p>
+      ${actionButton({action:'home-scan',content:icon('refresh',scanning?'spinner':'')+label,tone:'primary',attrs:scanning?'disabled':''})}
+    </section>`;
+  }
   function meter(label,value,time) {
     const pct=Math.max(0,Math.min(100,Math.round(value)));
     return `<span class="mq-meter ${pct<=20?'low danger':''}" title="${esc(label)} · ${time?'重置 '+compactReset(time):'重置时间未知'}"><em>${esc(label)}</em><span class="track"><span style="width:${pct}%"></span></span><b>${pct}%</b></span>`;
@@ -66,11 +100,12 @@
         <button class="mq-line" ${detail(a)}><strong>${esc(name(a))}</strong>${chatMeters(a)}</button>
         <button data-action="switch" data-email="${esc(a.email)}" aria-label="切换到${esc(name(a))}" ${disabled()}>${icon('arrow')}</button></div>`).join('');
     const all=`<button data-action="quota-overview">查看全部 ${icon('chevron')}</button>`;
+    const guide=!scanned&&(config.demo||!cards.size);
     const order=[...Object.keys(homeLabels),...cards.keys()];
     const platforms=[...cards.keys()].sort((a,b)=>order.indexOf(a)-order.indexOf(b));
     return header()+statusRegion(notice())+`<section class="mq-list">
-      ${platformCard('codex',chat,all)}${platforms.map(p=>platformCard(p,cards.get(p))).join('')}
-      ${!cards.size&&ui.agentUsage?.pending?'正在读取额度…':''}</section>`+footer();
+      ${platformCard('codex',chat,all)}${guide?scanGuide():platforms.map(p=>platformCard(p,cards.get(p))).join('')}
+      ${!guide&&!cards.size?`<p class="mq-empty">${scanning||ui.agentUsage?.pending?'正在扫描…':'暂未发现其他 Agent，可点击下方刷新重试'}</p>`:''}</section>`+footer(true);
   }
   function homeContent() {
     const c=current()||(data.adding?data.accounts.find(a=>a.email===data.add_state?.previous):null);
@@ -236,7 +271,9 @@
     return `<section class="card current-card${detail?' detail-overview':''}" data-motion-surface="account-context" data-motion-identity="${esc(a?.email||'')}">${top}${bars(a,detail&&!a.archived)}</section>`;
   }
   function header() {
-    return `<header class="header"><div class="brand pywebview-drag-region">${brandMark()}${multi?'全平台 ⌄':'ChatGPTnx'}<button class="mq-mode" aria-label="切换到${multi?'ChatGPT':'全平台'}首页" data-action="home-mode" title="切换到${multi?'ChatGPT':'全平台'}首页"></button>${config.demo?'<span class="demo-tag">演示</span>':''}</div>${tool('phone','remote','远程连接')}${tool('chart','usage-all','用量总览与分账号')}${tool('settings','settings','设置')}</header>`;
+    const label=multi?'返回 ChatGPT 首页':'多 Agent 额度';
+    const mode=tool('grid','home-mode',label,`aria-pressed="${multi}" title="${label}"`);
+    return `<header class="header"><div class="brand pywebview-drag-region">${brandMark()}ChatGPTnx${config.demo?'<span class="demo-tag">演示</span>':''}</div>${mode}${tool('phone','remote','远程连接')}${tool('chart','usage-all','用量总览与分账号')}${tool('settings','settings','设置')}</header>`;
   }
   function relayButton(a=relay()) {
     if (!data.accounts.length) return '';
@@ -251,9 +288,10 @@
   function accountRow(a) {
     return `<button class="row" data-action="detail" data-email="${esc(a.email)}">${avatar(a)}<span class="meta"><strong class="account-name" title="${esc(name(a))}">${esc(name(a))}</strong><small>${esc(plan(a.plan))}</small></span>${quotaColumns(a)}</button>`;
   }
-  function footer() {
-    const refreshing=data.operation?.kind==='refresh';
-    return `<footer class="footer slim">${actionButton({content:icon('refresh',refreshing?'spinner':'')+`<span>${refreshing?esc(data.operation.phase):age(data.updated)}</span>`,action:'refresh',label:'刷新全部额度',className:'refresh-status',attrs:disabled()})}${actionButton({content:icon('plus')+'添加账号',action:'add',className:'add',attrs:disabled()})}</footer>`;
+  function footer(agents=false) {
+    const checking=agents&&scanning;
+    const refreshing=checking||data.operation?.kind==='refresh';
+    return `<footer class="footer slim">${actionButton({content:icon('refresh',refreshing?'spinner':'')+`<span>${checking?'正在扫描…':refreshing?esc(data.operation.phase):age(data.updated)}</span>`,action:'refresh',label:'刷新全部额度',className:'refresh-status',attrs:checking?'disabled':disabled()})}${actionButton({content:icon('plus')+'添加账号',action:'add',className:'add',attrs:disabled()})}</footer>`;
   }
   const quotaValue=(a,minutes)=>remainingFor(a,minutes) ?? -1;
   const resetValue=(a,minutes)=>displayWindows(a).find(w=>duration(w)===minutes)?.resets_at ?? Number.MAX_SAFE_INTEGER;
@@ -1027,7 +1065,10 @@
     if(ui.page==='remote'&&b.dataset.action.startsWith('remote-')){await window.NXRemote.handle(b,remoteContext(),sheet);return;}
     try { switch(b.dataset.action){
       case 'refresh-state':{const token=feedback.begin(b,'正在检测…');await poll(true);feedback.finish(token,{text:bridgeError?'':'已重新检测'});break;}
-      case 'refresh':if(data.accounts.length)await run('refresh');else show('add');break;
+      case 'home-scan':await scanHome();break;
+      case 'refresh':
+        if(multi&&!ui.page&&current()&&!data.adding)void scanHome();
+        if(data.accounts.length)await run('refresh');else show('add');break;
       case 'refresh-one':await run('refresh_one',target);break;
       case 'retry-query':await run('retry_query',target);break;
       case 'reauth':show('reauth',target);break;
@@ -1112,7 +1153,13 @@
       case 'home-mode':
         multi=!multi;
         try { localStorage.setItem(modeKey,multi?'multi':'chat'); } catch {}
-        renderHome();if(multi)poll();break;
+        renderHome();
+        if(document.documentElement.dataset.motion==='on'){
+          home.dataset.enter=multi?'agents':'chat';
+          clearTimeout(homeTransition);
+          homeTransition=setTimeout(()=>delete home.dataset.enter,220);
+        }
+        if(multi)poll();break;
       case 'home':closeSheet();break;
       case 'detail':show('detail',target);break;
       case 'toggle-reset-credits':disclose(()=>{resetConfirmation=null;if(ui.resetExpanded.has(target))ui.resetExpanded.delete(target);else {ui.resetExpanded.add(target);ui.vaultExpanded.delete(target);clearCredentialForms();ui.disclosures.delete('meta:'+target);}renderSheet();});break;

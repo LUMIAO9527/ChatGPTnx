@@ -1159,10 +1159,11 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .usage-source-note b { color: var(--ink); font-variant-numeric: tabular-nums; }
 
 /* Compact quota home */
-.mq-mode,.mq-list button { border:0; background:none; padding:0; text-align:left; }
-.header .brand { position:relative; }
-.mq-mode { position:absolute; left:36px; width:75px; height:26px; border-radius:6px; }
-.mq-mode:hover { background:color-mix(in srgb,var(--ink) 6%,transparent); }
+.header [data-action="home-mode"][aria-pressed="true"] {
+  --control-surface:color-mix(in srgb,var(--ink) 10%,transparent);
+  --control-radius:var(--radius-pill);
+}
+.mq-list button:where(:not(.control)) { border:0; background:none; padding:0; text-align:left; }
 .mq-list { flex:1; min-height:0; overflow:auto; scrollbar-width:none; }
 .mq-list .mq-card { padding:6px 12px; }
 .mq-card+.mq-card { margin-top:8px; }
@@ -1187,3 +1188,18 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .mq-list .mq-agent { width:100%; display:block; border-radius:0; }
 .mq-agent+.mq-agent { border-top:1px solid var(--line); margin-top:4px; padding-top:4px; }
 .mq-list button:hover { opacity:.68; }
+
+.mq-list .mq-guide { padding:13px 14px; font-size:var(--font-title); }
+.mq-guide p,.mq-empty { margin:5px 0 10px; font-size:var(--font-body); color:var(--muted); line-height:1.55; }
+.mq-guide .control { width:100%; }
+.mq-empty { padding:12px; text-align:center; }
+@media (prefers-reduced-motion:no-preference) {
+  :root[data-motion="on"] #home[data-enter] > :is(.mq-list,.current-card,.relay,.roster) {
+    animation:home-enter 200ms cubic-bezier(.22,1,.36,1);
+  }
+  #home[data-enter="chat"] { --home-shift:-5px; }
+}
+@keyframes home-enter {
+  from { opacity:.35; translate:0 var(--home-shift,5px); }
+  to { opacity:1; translate:0 0; }
+}
