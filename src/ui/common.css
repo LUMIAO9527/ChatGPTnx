@@ -326,9 +326,7 @@ h3 { font-size: var(--font-page-title); font-weight: 620; }
 .link-row { width: 100%; min-height: 46px; display: flex; align-items: center; gap: 10px; padding: 10px; text-align: left; margin-top: 4px; }
 .link-row > .icon:last-child { margin-left: auto; width: 16px; }
 .label { display: block; font-size: var(--font-control); color: var(--muted); margin: 16px 0 8px; }
-.settings-body { padding:4px 16px 8px; }
 /* Data management uses the same row, disclosure, field and footer geometry. */
-.sheet-body.transfer-body { padding: 8px 16px 12px; }
 .transfer-intro { margin: 0 0 12px; color: var(--muted); font-size: var(--font-control); line-height: 1.7; }
 .transfer-section-title { margin: 0 var(--space-6) var(--space-4); font-size: var(--font-title); font-weight: 620; }
 .transfer-card { background: var(--surface); border-radius: var(--radius-card); margin-top: 8px; padding: 0 12px; }
@@ -372,15 +370,19 @@ h3 { font-size: var(--font-page-title); font-weight: 620; }
 .transfer-facts span { color: var(--muted); }
 .transfer-facts strong { font-weight: 400; }
 .uninstall-identity { margin-block: 12px 20px; }
-.settings-section + .settings-section { margin-top:14px; }
-.settings-heading { margin:0 12px 6px; height:16px; line-height:16px; color:var(--muted); font-size:var(--font-small); font-weight:550; }
-.settings-list { display:grid; gap:var(--row-gap); background:transparent; border-radius:var(--radius-control); }
-.settings-list + .settings-list { margin-top:4px; }
+.sheet-body:is(.settings-body,.transfer-body) { padding:var(--content-top) var(--panel-edge) var(--space-4); }
+.settings-section + .settings-section { margin-top:var(--space-5); }
+.settings-heading { margin:0 var(--space-6) var(--space-3); height:16px; line-height:16px; color:var(--muted); font-size:var(--font-small); font-weight:550; }
+.settings-list { display:grid; grid-template-columns:minmax(0,1fr); gap:var(--row-gap); background:transparent; border-radius:var(--radius-control); }
 .settings-list > .toggle-line, .settings-list > .setting-choice, .settings-list > .link-row,
 .settings-disclosure { background:var(--surface); border-radius:calc(var(--height-row) * var(--control-radius-ratio)); }
 .settings-list .toggle-line, .settings-list .setting-choice, .settings-list .link-row {
-  height:var(--height-row); min-height:var(--height-row); margin:0; padding:10px 12px; font-size:var(--font-body); }
-.settings-list .link-row > .icon:last-child { color:var(--muted); }
+  height:var(--height-row); min-height:var(--height-row); margin:0; padding:var(--space-5) var(--space-6); font-size:var(--font-body); }
+.settings-list > .link-row { border:0; }
+.settings-list > .link-row:disabled { opacity:1; color:var(--muted); cursor:not-allowed; }
+.settings-list > .link-row > .icon:last-child,
+.settings-disclosure > summary > .icon { flex:none; width:14px; height:14px; color:var(--muted); }
+.settings-list > .link-row:focus-visible, .settings-disclosure > summary:focus-visible { outline-offset:-2px; }
 .settings-list .segmented { background:var(--surface-2); }
 .settings-list .toggle-line.sub { padding:3px 2px; }
 .field { width: 100%; border: 1px solid var(--line); background: var(--surface); color: var(--ink); min-height: 44px; padding: 11px 13px; outline: none; }
@@ -706,11 +708,11 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 /* In-place disclosure rows share the same surface language as detail rows. */
 .settings-disclosure { margin:0; min-width:0; width:100%; overflow:visible; }
 .settings-disclosure > summary { list-style:none; display:flex; align-items:center; gap:8px; height:var(--height-row); min-height:var(--height-row);
-  padding:10px 12px; font-size:var(--font-body); border:0; cursor:pointer; }
+  padding:var(--space-5) var(--space-6); font-size:var(--font-body); border:0; cursor:pointer; }
 .settings-disclosure > summary::-webkit-details-marker { display:none; }
 
 .disclosure-meta { min-width:0; margin-left:auto; color:var(--muted); font-size:var(--font-small); font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.settings-disclosure > summary > .icon { width:14px; height:14px; color:var(--muted); transition:transform 120ms var(--ease); }
+.settings-disclosure > summary > .icon { transition:transform 120ms var(--ease); }
 .settings-disclosure > summary[aria-expanded="true"] > .icon { transform:rotate(90deg); }
 .disclosure-body { padding:0 12px; border-top:1px solid var(--line); }
 .disclosure-body .relay-account-list,.disclosure-body .hotkey-list { background:transparent; border-radius:0; }
@@ -806,9 +808,6 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .sheet-body { padding: var(--content-top) var(--panel-edge) 14px; }
 .link-row { min-height: 42px; padding: 8px; }
 .detail-line { padding: 12px 0; }
-.settings-body { padding: var(--content-top) var(--panel-edge) 7px; }
-.settings-section + .settings-section { margin-top: 10px; }
-.settings-heading { margin: 0 10px 5px; }
 
 .sheet-body.detail-body,
 .sheet-body.usage-report {
@@ -1005,26 +1004,7 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 #app .status-dismiss { --nx-rest-transform: translateY(-50%); }
 
 /* Account credentials use the panel's existing scroll body and controls. */
-.settings-link-copy { display:grid; gap:1px; line-height:15px; }
-.settings-link-copy small { color:var(--muted); font-size:var(--font-small); line-height:12px; }
-/* Settings and transfer rows share their section card. */
-.panel-list {
-  display:grid; gap:0; min-width:0; background:var(--surface);
-  border-radius:var(--radius-card); box-shadow:inset 0 0 0 1px var(--line);
-}
-.panel-list > :is(.link-row,.settings-disclosure,.toggle-line,.setting-choice) { background-color:transparent; }
-.panel-list > :not(:first-child) {
-  background-image:linear-gradient(var(--line),var(--line));
-  background-position:center top;
-  background-size:calc(100% - 2 * var(--space-6)) 1px;
-  background-repeat:no-repeat;
-}
-.panel-list > .link-row, .panel-list > .settings-disclosure > summary,
-.panel-list > .toggle-line, .panel-list > .setting-choice { padding-inline:var(--space-6); }
-.panel-list > .link-row, .panel-list > .settings-disclosure > summary { font-size:var(--font-control); }
-.panel-list > .link-row:focus-visible, .panel-list > .settings-disclosure > summary:focus-visible { outline-offset:-2px; }
 .transfer-body .settings-disclosure > .disclosure-body { padding:var(--space-4) var(--space-6) var(--space-6); }
-.sheet-body.transfer-body { padding:var(--content-top) var(--panel-edge) var(--space-4); }
 .sheet-body.flow-body { padding: var(--content-top) var(--flow-edge) var(--space-4); }
 
 .authenticator-import > :is(.credential-hint,.transfer-error) { margin:0; }
@@ -1046,7 +1026,6 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .vault-line .vault-code { font-size:var(--font-title); letter-spacing:.4px; }
 .binding-inline { border-top:1px solid var(--line); padding:var(--space-3) 0 var(--space-1); }
 .credential-field .field::placeholder,.vault-import .field::placeholder { color:var(--muted); opacity:1; }
-.sheet[data-page="data-transfer"] .sheet-head { padding-inline:var(--panel-edge); gap:var(--space-4); }
 :root[data-motion="on"] #app :is(.sheet-head,.detail-compact,.vault-form) button {
   --nx-press-scale:1;
 }
@@ -1079,13 +1058,10 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .add-fields pre { white-space:pre-wrap; overflow-wrap:anywhere; }
 
 /* One account: its own import and export page, same rows as the shared one. */
-.sheet[data-page="account-transfer"] .sheet-head { padding-inline:var(--panel-edge); gap:var(--space-4); }
-.account-target { display:flex; align-items:center; gap:8px; min-height:52px; margin:0 0 10px; padding:6px 12px; }
-.account-target .transfer-copy strong { font-weight:500; }
-.account-target > .current-chip { flex:none; }
+.account-target { margin:0; display:flex; align-items:center; gap:var(--space-4); padding:var(--space-5) var(--space-6); }
+.account-target .identity { flex:1; }
+.account-target + .settings-content { margin-top:var(--space-6); }
 .account-notice { margin:8px 2px 0; color:var(--muted); font-size:var(--font-small); line-height:var(--line-relaxed); }
-.transfer-action:disabled { opacity:1; color:var(--muted); cursor:not-allowed; }
-.transfer-action > .transfer-state { margin-left:auto; }
 .sheet-body.account-fill-body { display:flex; flex-direction:column; overflow:hidden; gap:8px; }
 .account-fill-body > .transfer-card { margin-top:0; }
 .account-fill-body > .account-target { flex:none; }

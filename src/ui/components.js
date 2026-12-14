@@ -49,6 +49,13 @@ window.NXComponents = (() => {
     return `<button type="button" class="${classes}" data-action="${esc(action)}"${label?` aria-label="${esc(label)}"`:''}${title?` title="${esc(title)}"`:''} ${attrs}>${content}</button>`;
   }
   const listPageSize=window.NX_CONFIG.list_page_size;
+  function settingsGroup(label,content) {
+    return `<section class="settings-section"><h3 class="settings-heading">${esc(label)}</h3><div class="settings-list">${content}</div></section>`;
+  }
+  function link(label,action,{className='',disabled=false,note=''}={}) {
+    const trail=disabled?`<span class="disclosure-meta">${esc(note||'暂不可用')}</span>`:icon('chevron');
+    return `<button type="button" class="link-row${className?' '+className:''}" data-action="${esc(action)}"${disabled?' disabled aria-disabled="true"':''}><span>${esc(label)}</span>${trail}</button>`;
+  }
   function pagination({page,totalPages,key='',label='列表',action='collection-page'}) {
     if(totalPages<=1)return '';
     const attrs=`data-key="${esc(key)}"`;
@@ -118,7 +125,7 @@ window.NXComponents = (() => {
   const avatar = (account,className='') => `<span class="avatar ${className}" aria-hidden="true">${esc(Array.from(accountName(account))[0]||'·')}</span>`;
   function accountIdentity(account,extra='') {
     const label=accountName(account);
-    return `<div class="identity">${avatar(account)}<div class="identity-copy"><span class="identity-title"><strong title="${esc(label)}">${esc(label)}</strong><span class="badge">${account?.archived?'已归档':esc(planLabel(account?.plan))}</span></span><small>${esc(extra||account?.email||'')}</small></div></div>`;
+    return `<div class="identity">${avatar(account)}<div class="identity-copy"><span class="identity-title"><strong title="${esc(label)}">${esc(label)}</strong><span class="badge">${account?.archived?'已归档':esc(planLabel(account?.plan))}</span></span><small title="${esc(extra||account?.email||'')}">${esc(extra||account?.email||'')}</small></div></div>`;
   }
   // A missing balance is not zero. Keep legacy snapshots readable and never format objects/NaN.
   function creditValue(account) {
@@ -155,6 +162,6 @@ window.NXComponents = (() => {
     }).join('');
     return `<span class="roster-quotas" style="--quota-count:${Math.max(1,windows.length)}" aria-label="${esc(windows.length?'剩余额度':'额度暂不可用')}" title="${esc(windows.length?'剩余额度':'额度暂不可用')}">${cells||'<span class="unavailable">额度暂不可用</span>'}</span>`;
   }
-  return {esc, icon, tool, actionButton, pagination, pagedList, listPageSize, selectionButton, switchButton, segmented, systemSettings, autoRelaySetting, taskContinuationSetting,
+  return {esc, icon, tool, link, settingsGroup, actionButton, pagination, pagedList, listPageSize, selectionButton, switchButton, segmented, systemSettings, autoRelaySetting, taskContinuationSetting,
           notificationSettings, quotaSummary, quotaColumns, remaining, displayWindows, readableQuota, planLabel, accountName, accountChoice, creditValue, brandMark, avatar, accountIdentity};
 })();

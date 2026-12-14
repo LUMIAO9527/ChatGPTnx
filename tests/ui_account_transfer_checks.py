@@ -59,7 +59,7 @@ async def rows(page):
     return await page.locator(ROW_SELECTOR).evaluate_all('''rows => rows.map(row => ({
         action: row.dataset.action,
         label: row.querySelector('span').textContent.trim(),
-        state: row.querySelector('.transfer-state')?.textContent.trim() || '',
+        state: row.querySelector('.disclosure-meta')?.textContent.trim() || '',
         disabled: !!row.disabled,
         height: row.getBoundingClientRect().height,
         radius: getComputedStyle(row).borderTopLeftRadius,

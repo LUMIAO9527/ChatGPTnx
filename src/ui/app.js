@@ -13,7 +13,7 @@
     return header()+statusRegion(notice())+main+(data.adding?'':relayButton())+`<section class="roster"><button class="section-head control section-link" data-action="quota-overview" aria-label="查看全部账号额度"><span>全部账号</span><span>${data.accounts.length} 个 · 查看全部 ${icon('chevron')}</span></button><div class="account-list">${accounts.map(accountRow).join('')||'<div class="roster-empty" role="status"><span>没有其他账号</span></div>'}</div></section>`+footer();
   }
   const $ = (q, root = document) => root.querySelector(q);
-  const {esc, icon, tool, actionButton, selectionButton, switchButton, segmented, systemSettings, autoRelaySetting, taskContinuationSetting,
+  const {esc, icon, tool, link, settingsGroup, actionButton, selectionButton, switchButton, segmented, systemSettings, autoRelaySetting, taskContinuationSetting,
          notificationSettings, quotaSummary, quotaColumns, remaining, displayWindows, readableQuota, planLabel, accountName, accountChoice, creditValue, brandMark, avatar, accountIdentity} = window.NXComponents;
   const defaults = {appearance:'system', window_material:'glass', autostart:false,
     auto_relay:false, auto_relay_excluded:[], early_anchor:false, early_anchor_accounts:[], task_continuation:true, resume_message:'继续',
@@ -435,9 +435,6 @@
     const saved=ui.history.pop();if(!saved){closeSheet();return;}
     ui.scope=saved.scope;ui.usagePlatform=saved.usagePlatform||'all';show(saved.page,saved.email,false,saved);
   }
-  const link=(i,label,action,attrs='',description='')=>`<button class="link-row" data-action="${action}" ${attrs}>${i?icon(i):''}<span${description?' class="settings-link-copy"':''}>${esc(label)}${description?`<small>${esc(description)}</small>`:''}</span>${icon('chevron')}</button>`;
-  const dataTransferPages=['data-transfer','account-transfer'];
-  const settingsGroup=(label,...groups)=>`<section class="settings-section"><h3 class="settings-heading">${esc(label)}</h3>${groups.map(content=>`<div class="settings-list${dataTransferPages.includes(ui.page)?' panel-list':''}">${content}</div>`).join('')}</section>`;
   const detail=(label,value,hint='')=>`<div class="detail-line detail-item detail-value-row"><span>${esc(label)}</span><span class="right"><strong>${esc(value)}</strong>${hint?`<small>${esc(hint)}</small>`:''}</span></div>`;
   function resetCredits(a) {
     const bank=readableQuota(a)?a.banked_resets:null;

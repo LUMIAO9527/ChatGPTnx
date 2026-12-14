@@ -109,10 +109,10 @@ window.NXViews.settings = c => {
       +x.disclosure(c,'resume-history','任务接续记录',x.resumeHistory(c),(()=>{const count=(ui.resumeDetails||[]).reduce((n,s)=>n+(s.items?.length||0),0);return count?`${count} 条`:''})()))
     +settingsGroup(window.NXDataTransfer?'账号与数据':'账号',x.disclosure(c,'hotkeys','账号快捷键',x.hotkeys(c),`${(data.hotkeys||[]).filter(h=>h.shortcut).length} 个`)
       +x.disclosure(c,'archives','已归档账号',x.archives(c),ui.archives?`${ui.archives.length} 个`:'')
-      +(window.NXDataTransfer?link('','导入与导出','transfer-open'):''))
-    +settingsGroup('关于',link('','版本更新','open-update')
-      +link('','联系与支持','purchase-account')
-      +(window.NXDataTransfer?link('','卸载 ChatGPTnx','uninstall-open'):''));
+      +(window.NXDataTransfer?link('导入与导出','transfer-open'):''))
+    +settingsGroup('关于',link('版本更新','open-update')
+      +link('联系与支持','purchase-account')
+      +(window.NXDataTransfer?link('卸载 ChatGPTnx','uninstall-open'):''));
   return {title:'设置',body:`<div class="settings-content" style="min-height:${ui.settingsScrollFloor||0}px">${body}</div>`,cls:'settings-body'};
 };
 window.NXViews.purchase = c => ({

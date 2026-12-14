@@ -408,10 +408,10 @@ window.NXDataTransfer = (() => {
     return (c.data.accounts||[]).find(item=>item.email===c.ui.email)||null;
   }
   function accountTarget(c,a){
-    return `<section class="transfer-card account-target">${c.avatar(a)}<span class="transfer-copy"><strong title="${c.esc(c.name(a))}">${c.esc(c.name(a))}</strong><small title="${c.esc(a.email)}">${c.esc(a.email)}</small></span>${a.email===c.data.current?'<span class="current-chip">当前</span>':''}</section>`;
+    return `<section class="card transfer-card account-target">${c.accountIdentity(a)}${a.email===c.data.current?'<span class="current-chip">当前</span>':''}</section>`;
   }
-  function accountRow(c,action,label,{note='',disabled=false}={}){
-    return `<button class="link-row transfer-action" data-action="${action}"${disabled?' disabled aria-disabled="true"':''}><span>${c.esc(label)}</span>${disabled?`<span class="transfer-state">${c.esc(note||'暂不可用')}</span>`:c.icon('chevron')}</button>`;
+  function accountRow(c,action,label,options){
+    return c.link(label,action,{className:'transfer-action',...options});
   }
   function accountNotice(c){
     const draft=accountDraft(c);
@@ -424,7 +424,7 @@ window.NXDataTransfer = (() => {
     const entry=window.NXVault.find(c.data,a.email);
     const material=!!(entry&&(entry.has_password||entry.has_secret));
     const credential=!!a.credential_ready;
-    const body=`${accountTarget(c,a)}<div class="transfer-overview">
+    const body=`${accountTarget(c,a)}<div class="settings-content">
       ${c.settingsGroup('导出',
         accountRow(c,'account-transfer-credential','导出登录凭据',{note:'未保存',disabled:!credential})+
         accountRow(c,'account-transfer-copy','复制账密与 2FA',{note:'未录入',disabled:!material})+
@@ -510,8 +510,8 @@ window.NXDataTransfer = (() => {
     if(page==='account-transfer')return accountTransferView(c);
     if(page==='account-fill')return accountFillView(c);
     if(page==='uninstall')return uninstallView(c);
-    return {title:'导入与导出',cls:'transfer-body',body:`<div class="transfer-overview">
-      ${c.settingsGroup('备份',c.link('','导出备份','transfer-export')+c.link('','导入备份','transfer-import'))}
+    return {title:'导入与导出',cls:'transfer-body',body:`<div class="settings-content">
+      ${c.settingsGroup('备份',c.link('导出备份','transfer-export')+c.link('导入备份','transfer-import'))}
       ${c.settingsGroup('账号资料',window.NXVault.imports(c)+authenticatorView(c))}
     </div>`};
   }
