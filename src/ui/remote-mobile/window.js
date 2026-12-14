@@ -1,57 +1,18 @@
 import {keyboard} from './keyboard.js?v=__NXV__';
 const $=s=>document.querySelector(s);
-function gestures(area,canvas,send){
-  let fingers=new Map(),hold,expiry,multi,moved,start,zoom=1,x=0,y=0,scroll=0,tap=0;
-  const draw=()=>{area.querySelector('canvas').style.transform='translate('+x+'px,'+y+'px) scale('+zoom+')'};
-  function clear(){clearTimeout(hold);clearTimeout(expiry);fingers.clear();scroll=0}
-  const points=()=>{
-    const [a,b=a]=[...fingers.values()];
-    return [(a.clientX+b.clientX)/2,(a.clientY+b.clientY)/2,Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)];
-  };
-  area.oncontextmenu=e=>e.preventDefault();
-  area.onpointerdown=e=>{
-    area.setPointerCapture(e.pointerId);
-    fingers.set(e.pointerId,e);
-    clearTimeout(hold);clearTimeout(expiry);expiry=setTimeout(clear,8000);
-    if(fingers.size>1){multi=true;return}
-    start=e;moved=multi=false;
-    if(!canvas)hold=setTimeout(()=>{moved=true;send('tap','right')},550);
-  };
-  area.onpointermove=e=>{
-    if(!fingers.has(e.pointerId))return;
-    const [a,b,d]=points();fingers.set(e.pointerId,e);
-    const [c,f,r]=points(),dx=c-a,dy=f-b;
-    if(multi&&fingers.size<2)return;
-    if(Math.hypot(e.clientX-start.clientX,e.clientY-start.clientY)>=6){moved=true;clearTimeout(hold)}
-    if(canvas){
-      const box=area.getBoundingClientRect();
-      const z=d?Math.min(4,Math.max(1,zoom*r/d)):zoom;
-      x=z===1?0:x+dx+(a-box.left-box.width/2-x)*(1-z/zoom);
-      y=z===1?0:y+dy+(b-box.top-box.height/2-y)*(1-z/zoom);
-      zoom=z;draw();
-    }else if(multi){
-      scroll+=dy;
-      if(Math.abs(scroll)>20){send('wheel',Math.sign(scroll));scroll=0}
-    }else if(moved)send('move',null,{dx:Math.round(dx*2),dy:Math.round(dy*2)});
-  };
-  area.onpointerup=e=>{
-    if(!fingers.delete(e.pointerId))return;
-    clearTimeout(hold);
-    if(!multi&&!moved&&e.timeStamp-start.timeStamp<=220){
-      if(!canvas)send('tap','left');
-      else if(Date.now()-tap<320){zoom=1;x=y=0;draw()}
-      tap=Date.now();
-    }
-    if(!fingers.size)clear();
-  };
-  area.onpointercancel=clear;
-  addEventListener('blur',clear);
-  return ()=>{clear();if(canvas){zoom=1;x=y=0;draw()}};
-}
+import {viewport,tools} from './viewport.js?v=__NXV__';
+import {playback} from './rtc.js?v=__NXV__';
 
 export function windows(socket,command,note){
   const page=$('#screen'),selector=$('#windows'),canvas=$('canvas'),stop=$('#control'),refresh=$('#refresh');
   let closing,leaving=false,frames,frame,lease,seq=0,choices=[],active='',ack,watch;
+  const video=$('video'),show=tools();
+  let moving=0,rtcLive=false;
+  const player=playback(video,command,m=>present(m,true),m=>api.message(m),()=>{
+    if(rtcLive){frame=null;setLease(null)}
+    rtcLive=false;
+    note('已切换到兼容画面');
+  });
   // Why the list is empty has to be visible: the phone cannot inspect the PC.
   const reasons={console_only:'此电脑缺少窗口采集组件，仅支持控台',
     readonly:'这台手机没有控制权限，请在电脑上重新允许',
@@ -99,7 +60,7 @@ export function windows(socket,command,note){
         movement={dx:0,dy:0};
         moveTimer=setTimeout(flushMove,25);
       }
-      movement.dx+=extras.dx;movement.dy+=extras.dy;
+      movement=extras;
       return;
     }
     flushMove();transmit(type,value,extras);
@@ -107,14 +68,15 @@ export function windows(socket,command,note){
   function transmit(type,value,extras){
     if(masked||!lease||!frame)return;
     const {follow,...args}=extras;
-    if(type==='move'&&!args.dx&&!args.dy)return;
+    if(type==='move')moving++;
     if(value==='继续')ack={seq:seq+1,follow};
-    command({type,value,...args,leaseId:lease,seq:++seq,generation:control?.generation,protection:frame.protection,windowId:active,epoch:frame.epoch,frameId:frame.frameId});
+    player.send({type,value,...args,leaseId:lease,moveId:moving,seq:rtcLive&&type==='move'?undefined:++seq,generation:control?.generation,protection:frame.protection,windowId:active,epoch:frame.epoch,frameId:frame.frameId});
   }
-  const keyboardUI=keyboard(send,()=>lease),clearPad=gestures($('#pad'),false,send),reset=gestures($('#stage'),true,send);
+  const keyboardUI=keyboard(send,()=>lease&&!masked),view=viewport(send),clearPad=view.clear,reset=view.reset;
   function setLease(id){
     clearTimeout(moveTimer);movement=null;
-    lease=id;seq=0;ack=null;
+    lease=id;seq=moving=0;ack=null;
+    $('#keyboard').disabled=!id;
     for(const b of document.querySelectorAll('footer button'))b.disabled=!id;
     if(!id){keyboardUI.clear();clearPad()}
   }
@@ -124,6 +86,7 @@ export function windows(socket,command,note){
     if(!active||m.windowId!==active||!m.state||m.revision<control?.revision)return;
     control=m;
     clearInterval(countdown);
+    if(masked!==m.masked)player.mask(m.masked);
     masked=m.masked;
     if(masked){
       clearTimeout(moveTimer);movement=null;ack=null;clearPad();keyboardUI.clear();
@@ -150,10 +113,12 @@ export function windows(socket,command,note){
     resume.onclick=()=>{
       if(m!==control||!frame||m.epoch!==frame.epoch)return;
       resume.disabled=true;
-      command({type:ready?'resume':'acquire',windowId:active,epoch:m.epoch,generation:m.generation});
+      player.send({type:ready?'resume':'acquire',windowId:active,epoch:m.epoch,generation:m.generation});
     };
   }
   function leave(disconnected=false){
+    player.close();rtcLive=false;$('#bar').hidden=true;page.classList.remove('keys','immersive','choosing');
+    if(document.fullscreenElement===page)document.exitFullscreen().catch(()=>{});
     control=null;masked=false;capsule.hidden=true;clearInterval(countdown);
     if(page.hidden&&!disconnected){
       selector.value='';
@@ -177,10 +142,28 @@ export function windows(socket,command,note){
     frames=frame=null;active='';setLease(null);reset();
     canvas.hidden=true;stop.disabled=true;$('#hint').hidden=false;
   }
+  function present(meta,rtc){
+    if(!active||masked||meta.protection<control?.protection)return;
+    if(rtc){
+      clearTimeout(watch);
+      const [w,h]=meta.encoded,[l,t,cw,ch]=meta.contentRect;
+      Object.assign(video.style,{left:-100*l/cw+'%',top:-100*t/ch+'%',width:100*w/cw+'%',height:100*h/ch+'%'});
+    }
+    rtcLive=rtc;
+    canvas.hidden=rtc;video.hidden=!rtc;$('#hint').hidden=true;
+    const first=!frame||frame.epoch!==meta.epoch;
+    if(first){
+      setLease(null);reset();show();$('#bar').hidden=false;
+      page.classList.remove('choosing');
+    }
+    frame=meta;view.frame(meta);
+    if(first&&!meta.confirm&&!control?.state?.startsWith('LOCAL_'))
+      player.send({type:'acquire',windowId:active,epoch:meta.epoch});
+  }
   function open(){
     if(closing||leaving||page.hidden||!selector.value||active)return;
     active=selector.value;stop.disabled=false;
-    const ws=frames=socket('frames',{windowId:active});
+    const ws=frames=socket('frames',{windowId:active,rtc:window.RTCPeerConnection?'rtc-v1':undefined});
     ws.binaryType='arraybuffer';
     const lost=()=>{
       if(ws!==frames)return;
@@ -200,14 +183,8 @@ export function windows(socket,command,note){
         if(canvas.width!==image.width||canvas.height!==image.height){
           canvas.width=image.width;canvas.height=image.height;
         }
-        const [width,height]=meta.size||meta.encoded;
-        $('#stage').style.aspectRatio=width+' / '+height;
         canvas.getContext('2d').drawImage(image,0,0);image.close();
-        canvas.hidden=false;$('#hint').hidden=true;
-        if(frame&&frame.epoch!==meta.epoch){setLease(null);reset()}
-        const first=!frame||frame.epoch!==meta.epoch;
-        frame=meta;
-        if(first&&!meta.confirm&&!control?.state?.startsWith('LOCAL_'))command({type:'acquire',windowId:active,epoch:meta.epoch});
+        present({...meta,size:meta.size||meta.encoded},false);
         clearTimeout(watch);watch=setTimeout(lost,10000);
         ws.send(JSON.stringify({ack:meta.frameId}));
       }catch{lost()}
@@ -215,9 +192,14 @@ export function windows(socket,command,note){
   }
   selector.onchange=()=>{if(selector.value!==active){leave();open()}};
   refresh.onclick=requestList;
+  $('#end').onclick=()=>stop.click();
   stop.onclick=()=>{selector.value='';leave();listHint('请选择窗口')};
   setLease(null);
-  return {open(){requestList();open()},leave,message(m){
+  const api={open(){requestList();open()},leave,message(m){
+    if(m.type==='rtc-v1'){
+      if(active&&m.windowId===active)player.signal(m);
+      return;
+    }
     if(m.state&&m.windowId===active){
       if(m.type==='acquired'&&m.generation===control?.generation&&control.state==='CONTROLLING'
          &&m.epoch===frame?.epoch&&!lease)setLease(m.leaseId);
@@ -254,4 +236,5 @@ export function windows(socket,command,note){
       ack=null;
     }
   }};
+  return api;
 }

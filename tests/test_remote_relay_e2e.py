@@ -2,6 +2,8 @@
 import base64
 import datetime
 import hashlib
+import hmac
+import secrets
 import http.client
 import ipaddress
 import os
@@ -93,7 +95,8 @@ class Loopback(unittest.TestCase):
         import(process.env.SERVER)
         """
         server = Path(os.getenv('NX_SERVER',ROOT/'tools/nx-relay/server.mjs')).resolve()
-        proc = subprocess.Popen(['node','-e',script],cwd=root,env=dict(os.environ,SERVER=server.as_uri(),
+        turn_key = secrets.token_hex(32)
+        proc = subprocess.Popen(['node','-e',script],cwd=root,env=dict(os.environ,SERVER=server.as_uri(), NX_TURN_SECRET=turn_key,
                                 NX_PORT=str(backend),NX_ORIGIN=origin,FRONT=str(front),NX_PUBLIC=str(public),
                                 NX_HOSTS=str(root/'hosts.json')))
         self.addCleanup(proc.wait)
@@ -140,6 +143,15 @@ class Loopback(unittest.TestCase):
         session, = r.auth.sessions.values()
         control = session['channels']['/v2/control']
         wait(lambda:control.rx>=2)
+        desktop,phone = control.link.turn(session['slot'])
+        self.assertEqual((len(desktop),len(phone)),(1,1))
+        self.assertNotEqual(desktop[0]['username'],phone[0]['username'])
+        for server in (desktop[0],phone[0]):
+            username = server['username']
+            self.assertAlmostEqual(int(username.split(':')[0]),time.time()+600,delta=5)
+            mac = hmac.digest(turn_key.encode(),username.encode(),'sha1')
+            self.assertTrue(hmac.compare_digest(server['credential'],base64.b64encode(mac).decode()))
+            self.assertIn('turn:127.0.0.1:3478?transport=tcp',server['urls'])
         self.assertTrue(r.request()['devices'][0]['live'])
         r.supported = True
         from nx.remote_control import Authority

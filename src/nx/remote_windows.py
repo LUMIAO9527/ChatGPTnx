@@ -319,6 +319,7 @@ def geometry(hwnd,size):
 
 
 class Grant:
+    peer = None
     pause = 0
 
     def sync_pause(self):

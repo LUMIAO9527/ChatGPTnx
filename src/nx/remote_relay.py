@@ -143,6 +143,22 @@ class Link:
         self.sent = {}
         self.waiting = {}
         self.seq = 0
+        self.ice_requests = {}
+
+    def turn(self,slot):
+        if not self.current() or self.bound.get(slot.name) is not slot:
+            return [],[]
+        nonce = secrets.token_urlsafe(16)
+        result = self.ice_requests[nonce] = queue.Queue(1)
+        try:
+            self.send('turn',nonce,slot.name,int(time.time()))
+            pair = result.get(timeout=1.5)
+            require(len(pair)==2 and all(isinstance(side,list) for side in pair))
+            return pair
+        except (queue.Empty,PermissionError):
+            return [],[]
+        finally:
+            self.ice_requests.pop(nonce,None)
 
     def shutdown(self):
         for task in list(self.active.values()):
@@ -225,7 +241,11 @@ class Link:
             except TimeoutError:
                 continue
             op,ident,*fields = json.loads(packet)
-            if op=='bound':
+            if op=='turn':
+                pending = self.ice_requests.pop(ident,None)
+                if pending:
+                    pending.put_nowait(fields[0])
+            elif op=='bound':
                 self.publish(ident)
             elif op in ('http','open'):
                 require(isinstance(ident,int) and ident>self.seq)

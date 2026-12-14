@@ -1,0 +1,299 @@
+"""One optional peer per grant. The JPEG thread owns all media transitions."""
+import json
+import os
+import queue
+import secrets
+import struct
+import subprocess
+import threading
+import time
+
+import win32api
+import win32job
+
+from .remote_control import State
+from .remote_h264 import encoder
+from .remote_windows import Display, require, geometry
+
+LOW = (1056,704)
+HIGH = (1280,854)
+
+
+def worker(target):
+    threading.Thread(target=target,daemon=True,name='nx-rtc').start()
+
+
+def record(row, au=None):
+    raw = json.dumps(row,separators=(',',':')).encode()
+    require(0<len(raw)<=65536)
+    data = struct.pack('!I',len(raw))+raw
+    if au is not None:
+        require(0<len(au)<=2<<20)
+        data += struct.pack('!I',len(au))+au
+    return data
+
+
+def launch(exe):
+    job = win32job.CreateJobObject(None,'')
+    kind = win32job.JobObjectExtendedLimitInformation
+    info = win32job.QueryInformationJobObject(job,kind)
+    info['BasicLimitInformation']['LimitFlags'] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    win32job.SetInformationJobObject(job,kind,info)
+    # Before assignment the helper can only wait on stdin. No offer, ICE
+    # secret or media is written until the job is armed.
+    proc = subprocess.Popen([str(exe.resolve())],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        win32job.AssignProcessToJobObject(job,int(proc._handle))
+    except Exception:
+        proc.kill()
+        proc.wait()
+        raise
+    return job,proc
+
+
+class Peer:
+    def __init__(self,owner,g):
+        self.owner,self.g = owner,g
+        self.id = secrets.token_urlsafe(18)
+        self.binding = dict(type='rtc-v1',peer=self.id,windowId=g.wid,
+                            epoch=g.epoch,generation=g.authority.generation)
+        self.dead = threading.Event()
+        self.connected = threading.Event()
+        self.key = threading.Event()
+        self.queue = queue.Queue(8)
+        self.active = False
+        self.channels = set()
+        self.started = time.monotonic()
+        self.parts = []
+        self.seq = self.move = 0
+        self.offered = False
+        self.size = LOW
+        self.mode = g.session["mode"]
+        self.address = ""
+        self.ice = []
+        self.slot = g.session.get('slot')
+        self.exe = owner.paths.resources/'nx-webrtc.exe'
+
+    def notify(self,op,**fields):
+        if not self.dead.is_set():
+            self.g.session['notify'](dict(self.binding,op=op,**fields))
+
+    def close(self):
+        self.dead.set()
+
+    def send(self,row,au=None,stamp=None):
+        try:
+            self.queue.put_nowait((record(row,au),stamp))
+        except queue.Full:
+            self.close()
+
+    def run(self):
+        try:
+            control = self.g.session['channels']['/v2/control']
+            servers = json.loads(os.getenv('NX_ICE_SERVERS','[]'))
+            require(isinstance(servers,list))
+            phone = []
+            if self.mode=='relay':
+                require(self.slot is not None)
+                self.ice,phone = control.link.turn(self.slot)
+                self.ice = servers+self.ice
+                phone = servers+phone
+                require(self.ice and phone)
+            elif self.mode=='wifi':
+                self.address = str(self.owner.routes['wifi'].interface[0].ip)
+                if self.address=='127.0.0.1':
+                    self.mode = 'loopback'
+            else:
+                return
+            if self.dead.is_set():
+                return
+            job,proc = launch(self.exe)
+            try:
+                worker(lambda:self.read(proc))
+                self.notify('ready',ice=phone,relay=self.mode=='relay')
+                while not self.dead.is_set():
+                    if not self.active and time.monotonic()-self.started>12:
+                        break
+                    try:
+                        data,stamp = self.queue.get(timeout=.1)
+                    except queue.Empty:
+                        continue
+                    if stamp and stamp!=self.g.authority.protection:
+                        self.key.set()
+                        continue
+                    proc.stdin.write(data)
+                    proc.stdin.flush()
+            finally:
+                job.Close()
+                proc.wait(timeout=2)
+                proc.stdin.close()
+                proc.stdout.close()
+        except Exception:
+            pass
+        finally:
+            self.close()
+
+    def signal(self,msg):
+        require(self.g.session.get('slot') is self.slot and not self.dead.is_set()
+                and all(msg.get(k)==v for k,v in self.binding.items())
+                and msg.get('serial')==self.seq+1)
+        self.seq += 1
+        op = msg['op']
+        if op in ('end','restart'):
+            self.restart = op=='restart'
+            self.close()
+        elif op=='offer':
+            require(not self.offered and time.monotonic()-self.started<12
+                    and len(self.parts)<10 and isinstance(msg['part'],str) and len(msg['part'])<=5000)
+            self.parts.append(msg['part'])
+            if msg.get('last'):
+                self.offered = True
+                self.size = HIGH if msg.get('high') else LOW
+                self.send(dict(op='offer',mode=self.mode,address=self.address,sdp=''.join(self.parts),ice=self.ice,high=self.size==HIGH))
+                self.parts.clear()
+        elif op=='trickle':
+            require(self.offered and isinstance(msg['candidate'],dict))
+            self.send(dict(op='trickle',candidate=msg['candidate']))
+        else:
+            raise ValueError
+
+    def read(self,proc):
+        try:
+            while not self.dead.is_set():
+                row = json.loads(proc.stdout.readline(65536))
+                op = row['op']
+                if op=='answer':
+                    self.notify('answer',sdp=row['sdp'])
+                elif op=='trickle':
+                    self.notify('trickle',candidate=row['candidate'])
+                elif op=='open':
+                    self.channels.add(row['channel'])
+                    if self.channels=={'ctl','move'}:
+                        self.connected.set()
+                elif op=='idr':
+                    self.key.set()
+                elif op=='input':
+                    self.input(row['channel'],row['data'])
+                else:
+                    break
+        except Exception:
+            pass
+        finally:
+            self.close()
+
+    def input(self,channel,msg):
+        r,g = self.owner,self.g
+        if not isinstance(msg,dict) or msg.get('type') not in ('move','tap','wheel','text','key','resume','acquire'):
+            return
+        with r.lock:
+            if r.grant is not g or g.peer is not self or not self.active or self.dead.is_set():
+                return
+            try:
+                r.live(g.session)
+                if channel=='move':
+                    # Unordered moves carry absolute coordinates. They never
+                    # consume the reliable sequence, even if a datagram is lost.
+                    if (msg['type']!='move' or type(msg.get('moveId'))!=int or
+                            msg['moveId']<=self.move or msg.get('leaseId')!=g.lease or not g.lease
+                            or 'x' not in msg or 'y' not in msg):
+                        return
+                    self.move = msg['moveId']
+                    msg['seq'] = g.seq+1
+                elif channel!='ctl' or msg['type']=='move':
+                    return
+                elif type(msg.get('moveId'))==int and g.lease and msg.get('leaseId')==g.lease:
+                    self.move = max(self.move,msg['moveId'])
+                saved = getattr(g,'seq',0)
+                answer = r.command(g.session,msg,peer=self)
+                if channel=='move':
+                    g.seq = saved
+                else:
+                    if answer['type']=='acquired':
+                        self.move = 0
+                    self.send(dict(op='reply',data=answer))
+            except Exception:
+                r.stop_window()
+
+    def video(self):
+        r,g = self.owner,self.g
+        a = g.authority
+        target = g.item[0]
+        screen = isinstance(target,Display)
+        count = 0
+        with r.lock:
+            require(r.grant is g and g.bounds and g.frames and g.epoch==self.binding['epoch'])
+            size,bounds = g.size,g.bounds
+            g.reset_geometry()
+            g.size,g.bounds = size,bounds
+            self.active = True
+        while not self.dead.is_set():
+            gate = a.protection
+            if not gate.safe:
+                self.dead.wait(.03)
+                continue
+            with encoder(r.paths.resources,target.handle if screen else target,screen,self.size) as (read,rect):
+                next_frame = start = time.monotonic()
+                while not self.dead.is_set() and gate==a.protection:
+                    if self.dead.wait(max(0,next_frame-time.monotonic())):
+                        return
+                    force = self.key.is_set()
+                    self.key.clear()
+                    frame = read(force)
+                    if not frame:
+                        require(time.monotonic()-start<2)
+                        self.dead.wait(.005)
+                        continue
+                    data,us = frame
+                    next_frame = max(next_frame+1/30,time.monotonic())
+                    with r.lock:
+                        require(r.grant is g and not r.changes and time.monotonic()<g.deadline
+                                and a.state!=State.TERMINATED)
+                        r.live(g.session)
+                        g.check_identity()
+                        if gate!=a.protection:
+                            break
+                        if screen and not g.current_focus(gate):
+                            a.block()
+                            break
+                        require(geometry(target,size)==bounds)
+                        g.sync_pause()
+                        g.bounds,g.size = bounds,size
+                        count += 1
+                        g.session['seen'] = time.time()
+                        g.frames[count] = time.monotonic()
+                        g.frames.pop(count-60,None)
+                        meta = dict(epoch=g.epoch,frameId=count,size=size,client=bounds[1],
+                                    encoded=self.size,contentRect=rect,encodeUs=us,
+                                    protection=gate.version,confirm=a.confirm)
+                    self.send(dict(op='frame',data=meta),data,gate)
+
+
+def upgrade(owner,g,requested):
+    if not requested or g.session.get("mode") not in ("relay","wifi") or not (owner.paths.resources/'nx-webrtc.exe').is_file():
+        return
+    g.peer = Peer(owner,g)
+    worker(g.peer.run)
+
+
+def transition(owner,g):
+    peer = g.peer
+    if not peer or not (peer.connected.is_set() or peer.dead.is_set()):
+        return False
+    try:
+        if not peer.dead.is_set():
+            peer.video()
+    except Exception:
+        pass
+    finally:
+        peer.close()
+    with owner.lock:
+        if owner.grant is not g:
+            return True
+        g.peer = None
+        if peer.active:
+            g.reset_geometry()
+    g.session['notify'](dict(peer.binding,op='end'))
+    if getattr(peer,'restart',False):
+        upgrade(owner,g,True)
+    return True

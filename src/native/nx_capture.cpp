@@ -131,3 +131,5 @@ API int read_latest(Capture* c, BYTE* buffer, size_t bytes, int* w, int* h, int6
     } catch (...) { return -1; }
 }
 API void close(Capture* c) { CaptureDpi dpi; delete c; RoUninitialize(); }
+
+#include "nx_h264.cpp"

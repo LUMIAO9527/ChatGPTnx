@@ -1,7 +1,7 @@
 // Single-process relay. Only the operator's allowlist and fixed mobile assets are read.
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
-import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
+import { randomBytes, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { WebSocketServer } from 'ws';
 
@@ -22,6 +22,8 @@ const assets = new Map(
     'control.js',
     'keyboard.js',
     'window.js',
+    'rtc.js',
+    'viewport.js',
     'mobile.css',
   ].map((n) => [n, readFileSync(NX_PUBLIC + '/' + n)]),
 );
@@ -250,8 +252,35 @@ async function request(req, res) {
     reply(res, 403, '');
   }
 }
+function issueTurn() {
+  const host = new URL(origin).hostname;
+  let secret = process.env.NX_TURN_SECRET;
+  if (!secret) {
+    try { secret = readFileSync('/etc/turnserver/secret', 'utf8').trim(); }
+    catch { return []; }
+  }
+  if (!secret) return [];
+  const username = Math.floor(Date.now()/1000) + 600 + ':' + random(16);
+  const credential = createHmac('sha1', secret).update(username).digest('base64');
+  const urls = ['turn:'+host+':3478?transport=udp', 'turn:'+host+':3478?transport=tcp'];
+  if (process.env.NX_TURN_TLS === '1') urls.push('turns:'+host+':5349?transport=tcp');
+  return [{urls, username, credential}];
+}
+
 function hostMessage(h, b) {
   const [op, id, value, data, cookie] = JSON.parse(b);
+  if (op === 'turn') {
+    try {
+      bytes(id, 16);
+      rate('turn:'+h.id, 12/60, 6);
+      check(h.slots.get(value) > Date.now() && Number.isInteger(data) &&
+            Math.abs(data-Date.now()/1000)<30 && !h.nonces.has(id));
+      for (const [nonce,until] of h.nonces) if (until<Date.now()) h.nonces.delete(nonce);
+      h.nonces.set(id, Date.now()+61000);
+      record(h.ws, 'turn', id, [issueTurn(), issueTurn()]);
+    } catch { record(h.ws, 'turn', id, [[], []]); }
+    return;
+  }
   if (op === 'bind') {
     bytes(id, 16);
     check(
@@ -341,7 +370,7 @@ function authenticate(ws, req, key) {
       const bucket = rates.get('login' + key);
       if (bucket) bucket.left = Math.min(5, bucket.left + 1);
       if (hosts.has(id) || hosts.size >= 16) return ws.close(1013);
-      const h = { ws, slots: new Map(), streams: new Map(), seq: 0, http: 0 };
+      const h = { ws, id, nonces: new Map(), slots: new Map(), streams: new Map(), seq: 0, http: 0 };
       hosts.set(id, h);
       ws.on('message', (b, bin) => {
         try {

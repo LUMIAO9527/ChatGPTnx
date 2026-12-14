@@ -56,6 +56,7 @@ def mobile(browser,theme,out):
                 page.click('#refresh')
                 page.wait_for_selector('#notice:has-text("读取超时")',timeout=7500)
                 remote.silent=False
+                page.wait_for_selector("#notice",state="hidden")
             page.click('#refresh')
             page.wait_for_selector('#hint:has-text("请选择窗口")')
             page.wait_for_timeout(150)
@@ -81,6 +82,7 @@ def mobile(browser,theme,out):
             page.tap('#pad')
             page.wait_for_timeout(150)
             assert [m['value'] for m in remote.messages if m['type']=='tap']==['left']
+            page.click('#keys')
             page.click('#copy')
             page.wait_for_timeout(750)
             assert not any(m.get('value')=='Ctrl+C' for m in remote.messages)
@@ -88,6 +90,13 @@ def mobile(browser,theme,out):
                 page.set_viewport_size(dict(width=w,height=h))
                 page.wait_for_timeout(100)
                 assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+            page.click('#keys')
+            page.click('#full')
+            page.wait_for_selector('#screen:is(:fullscreen,.immersive)')
+            page.wait_for_timeout(250)
+            page.screenshot(path=out/f'mobile-immersive-{theme}.png')
+            page.click('#full')
+            page.wait_for_selector('#picker')
             page.click('#keyboard')
             assert page.evaluate("document.activeElement.tagName==='TEXTAREA'&&!document.querySelector('#pad').offsetHeight")
             page.evaluate("""()=>{
@@ -109,6 +118,7 @@ def mobile(browser,theme,out):
                 })""")
             page.wait_for_timeout(350)
             before=layout()
+            page.click('#keys')
             page.click('#more')
             page.wait_for_selector('#notice:has-text("未提交")')
             assert page.eval_on_selector('#notice','e=>getComputedStyle(e).position')=='fixed'

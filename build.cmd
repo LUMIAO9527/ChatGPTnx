@@ -21,6 +21,8 @@ if errorlevel 1 exit /b 1
 if errorlevel 1 exit /b 1
 "%NX_PYTHON%" -B tools\build_explorer.py
 if errorlevel 1 exit /b 1
+set RTC=
+if exist "%BUILD_ROOT%\resources\nx-webrtc.exe" set RTC=--add-data "%BUILD_ROOT%\resources\nx-webrtc.exe;."
 set CAPTURE=
 if exist "%BUILD_ROOT%\resources\nx_capture.dll" set CAPTURE=--add-binary "%BUILD_ROOT%\resources\nx_capture.dll;."
 "%NX_PYTHON%" -B -c "import PyInstaller" 1>%SystemRoot%\System32\NUL 2>&1
@@ -43,7 +45,7 @@ if errorlevel 1 (
   --add-data "%BUILD_ROOT%\resources\uninstall.ps1;." ^
   --add-data "%BUILD_ROOT%\resources\ChatGPTnx.Update.exe;." ^
   --add-data "%BUILD_ROOT%\resources\ChatGPTnx.Backdrop.dll;." ^
-  %CAPTURE% --hidden-import websockets.speedups ^
+  %CAPTURE% %RTC% --hidden-import websockets.speedups ^
   --distpath "%BUILD_ROOT%\dist" --workpath "%BUILD_ROOT%\work" ^
   --specpath "%BUILD_ROOT%\spec" src\chatgptnx.py
 if errorlevel 1 exit /b 1

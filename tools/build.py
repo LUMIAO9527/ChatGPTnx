@@ -112,6 +112,8 @@ def build():
         folder = ROOT/'src/ui' if name=='tokens.css' else ROOT/'src/ui/remote-mobile'
         (mobile/name).write_bytes((folder/name).read_bytes())
     build_capture(RESOURCES)
+    from build_webrtc import build_webrtc
+    build_webrtc(RESOURCES)
     for theme in ('light', 'dark'):
         (RESOURCES / f'nx-{theme}.ico').write_bytes((ROOT/'src/assets'/f'nx-{theme}.ico').read_bytes())
     (RESOURCES / 'switch_account.ps1').write_bytes((ROOT / 'src' / 'switch_account.ps1').read_bytes())

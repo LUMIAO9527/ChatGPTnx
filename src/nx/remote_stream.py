@@ -7,7 +7,7 @@ from .remote_observer import observe
 import json
 import struct
 import time
-from . import remote_input as inputs
+from . import remote_input as inputs, remote_rtc as rtc
 from .remote_capture import capture
 from .remote_auth import token
 from .remote_windows import require, geometry, catalogue, Grant, unlocked, Display
@@ -47,6 +47,9 @@ class Streams:
     def stop_window(self):
         grant,self.grant = self.grant,None
         if grant:
+            if grant.peer:
+                grant.peer.close()
+                grant.peer = None
             grant.close()
 
     def monitor(self):
@@ -211,7 +214,7 @@ class Streams:
         s['choices'], s['windowsNote'] = choices, note
         return choices
 
-    def command(self,s,msg):
+    def command(self,s,msg,peer=None):
         if not isinstance(msg,dict) or not isinstance(msg.get('type'),str):
             return dict(type='rejected')
         kind = msg['type']
@@ -241,6 +244,16 @@ class Streams:
                 g.frames.clear()
                 self.stop_window()
             return dict(type='released',left=kind=='leave')
+        if kind=='rtc-v1':
+            if g.peer:
+                try:
+                    g.peer.signal(msg)
+                    return dict(type='pong')
+                except (ValueError,KeyError,TypeError,PermissionError):
+                    pass
+            return dict(type='rejected')
+        if g.peer and g.peer.active and g.peer is not peer:
+            return dict(type='rejected')
         a = g.authority
         def reject(reason):
             return dict(type='rejected',windowId=g.wid,epoch=g.epoch,
@@ -316,8 +329,16 @@ class Streams:
         observe(a,screen)
         threading.Thread(target=self.notify_control,args=(g,),daemon=True,name='nx-notify').start()
         version = None
+        attempt = hello.get('rtc')=='rtc-v1'
         with ExitStack() as stack:
             while True:
+                peer = g.peer
+                if isinstance(peer,rtc.Peer) and (peer.dead.is_set() or peer.connected.is_set()):
+                    stack.close()
+                    rtc.transition(self,g)
+                    version = cached = None
+                    start = time.monotonic()
+                    continue
                 with self.lock:
                     if self.grant is not g or g.stream is not ws:
                         return
@@ -391,6 +412,11 @@ class Streams:
                     continue
                 ws.send(data)
                 require(json.loads(ws.recv(timeout=6+len(data)/131072))=={'ack':counter})
+                if attempt:
+                    attempt = False
+                    with self.lock:
+                        if self.grant is g:
+                            rtc.upgrade(self,g,True)
                 elapsed = time.monotonic()-start
                 edge = 720 if elapsed>.5 else 960 if elapsed>.15 or len(data)>200000 else (1280 if counter>45 else 960)
                 time.sleep(max(0,(.125 if elapsed>.15 else .065)-elapsed))
