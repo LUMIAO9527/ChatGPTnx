@@ -229,7 +229,7 @@ window.NXRemote = (() => {
           </div>
         </div>
       </div>
-      <div id="remote-trust" class="remote-route-note">${mode==='relay'?'仅信任自托管页面，重启后需重扫。<button type="button" data-action="remote-config">中继地址</button>':localHint?'HTTP 明文，仅限可信局域网。':'手机和电脑需加入同一 Tailscale 私网。'}</div>
+      <div id="remote-trust" class="remote-route-note">${mode==='relay'?'扫一次即长期有效，电脑重启后手机会自动恢复；移除设备后立即失效。<button type="button" data-action="remote-config">中继地址</button>':localHint?'HTTP 明文，仅限可信局域网。':'手机和电脑需加入同一 Tailscale 私网。'}</div>
     </div>`;
   }
 

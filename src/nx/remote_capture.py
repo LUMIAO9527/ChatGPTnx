@@ -1,6 +1,7 @@
 import threading
 import ctypes as c
 from contextlib import contextmanager
+from pathlib import Path
 from PIL import Image
 
 
@@ -17,12 +18,25 @@ def library(resources):
     return lib
 
 
+_probe = {}
+_probe_lock = threading.Lock()
+
+
 def supported(resources):
-    try:
-        return bool(library(resources).capability())
-    except (OSError, AttributeError):
-        # Optional DLL missing, incompatible, or missing an export.
-        return False
+    """Probe once per payload directory.
+
+    The WinRT check initialises and tears down an apartment around a cached
+    activation factory, so it is not safe to repeat in one process.
+    """
+    key = str(resources) if resources is not None else ''
+    with _probe_lock:
+        if key not in _probe:
+            try:
+                _probe[key] = bool(library(resources).capability())
+            except (OSError, AttributeError):
+                # Optional DLL missing, incompatible, or missing an export.
+                _probe[key] = False
+        return _probe[key]
 
 
 @contextmanager

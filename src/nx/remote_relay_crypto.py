@@ -1,4 +1,4 @@
-"""Relay v1. Slot keys live only as long as the ticket or approved session."""
+"""Relay v1. Slot keys live as long as the approved session they belong to."""
 import base64
 import hashlib
 import json
@@ -55,14 +55,38 @@ def registration(row):
 
 
 class Slot:
+    """One phone-facing relay slot. Everything here is E2E key material."""
+
     def __init__(self, origin, host):
         self.name = secrets.token_urlsafe(16)
         self.base = origin+'/h/'+host+'/'+self.name+'/'
         self.key = secrets.token_bytes(32)
-        self.seal = AESGCM(secrets.token_bytes(32))
+        self.seal_key = secrets.token_bytes(32)
+        self.seal = AESGCM(self.seal_key)
         self.counter = 0
         self.challenge = None
         self.card = None
+
+    @classmethod
+    def restore(cls, origin, host, row):
+        require(isinstance(row,dict) and len(decode(row['name']))==16)
+        slot = cls.__new__(cls)
+        slot.name = row['name']
+        slot.base = origin+'/h/'+host+'/'+slot.name+'/'
+        slot.key = decode(row['key'])
+        slot.seal_key = decode(row['seal'])
+        require(len(slot.key)==32 and len(slot.seal_key)==32)
+        slot.seal = AESGCM(slot.seal_key)
+        counter = row.get('counter',0)
+        require(isinstance(counter,int) and 0<=counter<2**53)
+        slot.counter = counter
+        slot.challenge = None
+        slot.card = None
+        return slot
+
+    def dump(self):
+        return dict(name=self.name, key=encode(self.key), seal=encode(self.seal_key),
+                    counter=self.counter)
 
     def cookie(self, secret):
         nonce = secrets.token_bytes(12)

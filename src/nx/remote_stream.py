@@ -73,9 +73,10 @@ class Streams:
     def control(self, ws):
         s = ws.session
         last = None
-        refresh = 0
+        refresh = scan = 0
         with self.lock:
             s.pop('choices',None)
+            s.pop('windowsNote',None)
         while True:
             with self.lock:
                 self.live(s)
@@ -83,13 +84,19 @@ class Streams:
                 g = self.grant
                 shared = g and g.session is s
                 choices = s.get('choices',{})
-                if 'choices' in s and time.monotonic() >= refresh:
+                # Enumeration is cheap enough for a phone list but not free:
+                # refresh it while the list is open and never mid-stream.
+                if 'choices' in s and not (shared and g.stream) and time.monotonic() >= scan:
                     choices = self.window_choices(s)
+                    scan = time.monotonic()+3
                 rows = [dict(id=k,label=v[-1]+' · '+str(i+1),control=True)
                         for i,(k,v) in enumerate(choices.items())]
                 state = dict(type='list', windows=rows, autoEnter=s['autoEnter'],
                              supported=self.supported, controlled=bool(shared and g.lease),
-                             stopped=bool(s.get('windowsStopped')))
+                             stopped=bool(s.get('windowsStopped')),
+                             note='' if rows else s.get('windowsNote') or 'unknown')
+                if s.pop('refresh',False):
+                    last = None
             if time.monotonic() >= refresh:
                 status = self.bridge.status()
                 refresh = time.monotonic()+1
@@ -110,20 +117,41 @@ class Streams:
             ws.send(json.dumps(answer))
 
     def window_choices(self,s):
-        choices = {}
-        if self.supported and s['write'] and not self.changes and not s.get('windowsStopped'):
-            unlocked()
-            choices = catalogue(s.get('choices',{}))
-        s['choices'] = choices
+        """Refresh the phone's window list. Never raise: the phone must see why.
+
+        Every gate is reported as a short code so an empty list is explainable
+        instead of an unexplained "no windows".
+        """
+        choices, note = {}, ''
+        try:
+            if not self.supported:
+                note = 'console_only'
+            elif not s.get('write'):
+                note = 'readonly'
+            elif self.changes:
+                note = 'busy'
+            elif s.get('windowsStopped'):
+                note = 'stopped'
+            else:
+                unlocked()
+                choices = catalogue(s.get('choices',{}))
+                note = '' if choices else 'empty'
+        except PermissionError:
+            choices, note = {}, 'locked'
+        except Exception:
+            choices, note = {}, 'error'
+        s['choices'], s['windowsNote'] = choices, note
         return choices
 
     def command(self,s,msg):
         kind = msg['type']
         if kind=='hideWindows':
             s.pop('choices',None)
+            s.pop('windowsNote',None)
             return dict(type='pong')
         if kind=='windows':
             self.window_choices(s)
+            s['refresh'] = True
             return dict(type='pong')
         if kind=='ping':
             return dict(type='pong')

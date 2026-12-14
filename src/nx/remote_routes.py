@@ -1,6 +1,8 @@
 import ipaddress
 import json
 import logging
+import hashlib
+import re
 import socket
 import threading
 from http import HTTPStatus
@@ -9,8 +11,14 @@ from websockets.http11 import Request, Response, parse_headers, parse_line
 from websockets.datastructures import Headers
 from websockets.protocol import Protocol
 from .remote_assets import FILES
+from .remote_auth import COOKIE_MAX_AGE
 
 WIFI_PORT = 8767
+# The page and its modules carry this token; every server replaces it with a
+# digest of the assets it is actually serving, so a phone cannot keep running
+# a cached script from an older build.
+VERSION_TOKEN = b'__NXV__'
+ASSET_QUERY = re.compile(r'v=[\w.-]{1,32}')
 
 
 def wifi_interface():
@@ -156,6 +164,7 @@ class Route:
         self.owner, self.mode, self.origin = owner, mode, origin
         self.enabled = False
         self.name = 'nx_lan' if mode=='wifi' else '__Secure-nx_tail'
+        self.assets = None
         logger = logging.Logger('nx-private')
         logger.disabled = True
         self.server = serve(owner.stream, sock=sock, create_connection=connection,
@@ -176,16 +185,27 @@ class Route:
         self.enabled = False
         self.server.shutdown()
 
+    def static(self):
+        """Serve one asset generation with a digest inside every reference."""
+        if self.assets is None:
+            folder = self.owner.paths.resources/'remote-mobile'
+            files = {name:(folder/name).read_bytes() for name in FILES}
+            revision = hashlib.sha256(b''.join(files[name] for name in FILES)).hexdigest()[:12].encode()
+            self.assets = {name:data.replace(VERSION_TOKEN,revision) for name,data in files.items()}
+        return self.assets
+
     def reply(self, code, data=None, mime='application/json', secret=None):
         body = data if isinstance(data,bytes) else json.dumps(data or {},allow_nan=False).encode()
         ws = self.origin.replace('http','ws',1)
         headers = Headers({'Content-Type':mime+'; charset=utf-8', 'Content-Length':str(len(body)),
-                           'Connection':'close','Cache-Control':'no-store','X-NX':'2',
+                           'Connection':'close','Cache-Control':'no-store, no-cache, must-revalidate',
+                           'Pragma':'no-cache','Expires':'0','X-NX':'2',
                            'Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff',
                            'Content-Security-Policy':"default-src 'self'; style-src 'self' 'unsafe-inline'; "
                            "frame-ancestors 'none'; form-action 'none'; base-uri 'none'; connect-src 'self' "+ws})
         if secret:
-            headers['Set-Cookie'] = (self.name+'='+secret+'; Path=/v2; Max-Age=28800; HttpOnly; SameSite=Strict'
+            headers['Set-Cookie'] = (self.name+'='+secret+'; Path=/v2; Max-Age='+str(COOKIE_MAX_AGE)
+                                     +'; HttpOnly; SameSite=Strict'
                                      + ('; Secure' if self.mode!='wifi' else ''))
         return Response(code, HTTPStatus(code).phrase, headers, body)
 
@@ -193,9 +213,12 @@ class Route:
         try:
             if req.error:
                 return self.reply(req.error)
-            h, path = req.headers, req.path
+            h, requested = req.headers, req.path
+            path, _, query = requested.partition('?')
             post = req.method == 'POST'
             channel = path in ('/v2/control','/v2/frames')
+            if query and (post or path.startswith('/v2/') or not ASSET_QUERY.fullmatch(query)):
+                raise PermissionError
             if not self.enabled or h['Host'] != self.origin.split('//')[1]:
                 raise PermissionError
             if self.mode=='wifi' and any(k.lower().startswith(('forwarded','x-forwarded','tailscale-')) for k in h):
@@ -212,7 +235,11 @@ class Route:
             name = 'index.html' if path=='/' else path[1:]
             if not post and path.startswith('/') and name in FILES:
                 mime = {'html':'text/html','js':'text/javascript','css':'text/css'}[name.split('.')[-1]]
-                return self.reply(200,(self.owner.paths.resources/'remote-mobile'/name).read_bytes(),mime)
+                try:
+                    body = self.static()[name]
+                except (OSError, KeyError):
+                    return self.reply(404)
+                return self.reply(200,body,mime)
             if not path.startswith('/v2/'):
                 return self.reply(404)
             data = json.loads(req.body) if post else {}

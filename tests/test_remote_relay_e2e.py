@@ -165,5 +165,13 @@ class Loopback(unittest.TestCase):
             r.bridge.switch.assert_called_once()
         r.request('toggle')
         wait(lambda:get(session['slot'].base[len(origin):])==503)
-        self.assertFalse(r.auth.sessions)
+        # Pausing closes the tunnel but keeps the pairing: resuming must not
+        # cost the phone another scan.
+        self.assertTrue(r.auth.sessions)
         self.assertFalse(r.routes)
+        r.request('toggle')
+        r.resume_relay()
+        wait(lambda:r.routes.get('relay') and r.routes['relay'].link and r.routes['relay'].link.bound)
+        wait(lambda:get(session['slot'].base[len(origin):])==200)
+        page.reload()
+        page.wait_for_selector('#link.live')

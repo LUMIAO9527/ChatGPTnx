@@ -47,6 +47,9 @@ def mobile(browser,theme,out):
             assert page.locator('.stats strong').all_text_contents()==['2','1','1','1']
             page.screenshot(path=out/f'mobile-console-{theme}.png')
             page.click('#view')
+            page.click('#refresh')
+            page.wait_for_timeout(150)
+            assert any(m['type']=='windows' for m in remote.messages), 'refresh must re-read the desktop list'
             page.select_option('#windows','fixture')
             page.wait_for_selector('canvas')
             assert page.locator('#windows option').count()==4

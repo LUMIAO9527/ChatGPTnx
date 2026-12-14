@@ -7,6 +7,52 @@ from nx.remote_stream import Streams, packet
 
 
 class StreamTests(unittest.TestCase):
+    def test_empty_window_list_always_explains_itself(self):
+        import time
+        with fixture() as r:
+            s = dict(device='p',write=True,seen=time.time(),end=time.time()+100,channels={})
+            r.supported = True
+            with patch('nx.remote_stream.unlocked'), patch('nx.remote_stream.catalogue',return_value={}):
+                self.assertEqual(r.window_choices(s),{})
+                self.assertEqual(s['windowsNote'],'empty')
+            with patch('nx.remote_stream.unlocked',side_effect=PermissionError):
+                self.assertEqual(r.window_choices(s),{})
+                self.assertEqual(s['windowsNote'],'locked')
+            with patch('nx.remote_stream.unlocked'), patch('nx.remote_stream.catalogue',side_effect=OSError):
+                self.assertEqual(r.window_choices(s),{})
+                self.assertEqual(s['windowsNote'],'error')
+            r.supported = False
+            r.window_choices(s)
+            self.assertEqual(s['windowsNote'],'console_only')
+            r.supported = True
+            s['write'] = False
+            r.window_choices(s)
+            self.assertEqual(s['windowsNote'],'readonly')
+            s['write'] = True
+            s['windowsStopped'] = True
+            r.window_choices(s)
+            self.assertEqual(s['windowsNote'],'stopped')
+            s.pop('windowsStopped')
+            r.changes = 2
+            with patch('nx.remote_stream.unlocked',side_effect=PermissionError):
+                r.window_choices(s)
+            self.assertEqual(s['windowsNote'],'busy')
+            r.changes = 0
+
+    def test_refresh_command_recomputes_and_forces_a_new_list(self):
+        import time
+        with fixture() as r:
+            r.supported = True
+            s = dict(device='p',write=True,seen=time.time(),end=time.time()+100,channels={})
+            with patch('nx.remote_stream.unlocked'), patch('nx.remote_stream.catalogue',return_value={'w':(1,'Terminal')}) as found:
+                self.assertEqual(r.command(s,dict(type='windows'))['type'],'pong')
+                self.assertTrue(s.pop('refresh'))
+                self.assertEqual(found.call_count,1)
+                self.assertEqual(s['windowsNote'],'')
+                r.command(s,dict(type='hideWindows'))
+                self.assertNotIn('choices',s)
+                self.assertNotIn('windowsNote',s)
+
     def test_resize_continues_same_stream(self):
         from contextlib import nullcontext
         from nx.remote_windows import Grant

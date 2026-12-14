@@ -1,7 +1,15 @@
-"""Guarded by Remote.lock. Only device metadata survives process exit."""
+"""Guarded by Remote.lock. Device rows, sessions and slot keys can persist."""
 from hashlib import sha256
 import secrets
 import time
+
+from .remote_windows import require
+
+# A phone is paired once. The session outlives restarts; only an explicit
+# removal, the absolute deadline or a long absence ends it.
+SESSION_TTL = 400 * 86400
+SESSION_IDLE = 30 * 86400
+COOKIE_MAX_AGE = 400 * 86400
 
 
 def digest(value):
@@ -29,6 +37,7 @@ class Auth:
         self.failures = {}
         self.ticket = None
         self.alert = False
+        self.touched = False
 
     def issue(self, mode, origin):
         self.cancel()
@@ -47,7 +56,7 @@ class Auth:
         if self.ticket and self.ticket['expiresAt'] <= now:
             self.cancel()
         for key, session in list(self.sessions.items()):
-            if session['end'] <= now or now-session['seen'] >= 1800:
+            if session['end'] <= now or now-session['seen'] >= SESSION_IDLE:
                 del self.sessions[key]
 
     def pair(self, data, mode, origin, ip, ua):
@@ -74,11 +83,12 @@ class Auth:
         self.cancel()
         secret = token()
         now = time.time()
-        session = dict(device=token(), name=row["ua"], mode=mode, write=row['write'], seen=now, end=now+28800,
-                       csrf=token(), results={}, channels={}, autoEnter=False)
+        session = dict(device=token(), name=row["ua"], mode=mode, write=row['write'], seen=now,
+                       end=now+SESSION_TTL, csrf=token(), results={}, channels={}, autoEnter=False)
         if 'slot' in ticket:
             session['slot'] = ticket['slot']
         self.sessions[digest(secret)] = session
+        self.touched = True
         return session, secret
 
     def decide(self, ident, allow, write=False):
@@ -95,4 +105,45 @@ class Auth:
         session = self.sessions.get(digest(secret))
         if not session or session['mode'] != mode:
             raise PermissionError
+        now = time.time()
+        if now-session['seen'] > 60:
+            session['seen'] = now
+            self.touched = True
         return session
+
+    def dump(self):
+        """Only the session digest is written; the phone holds the secret."""
+        rows, slots = [], {}
+        for key, session in self.sessions.items():
+            row = {k: v for k, v in session.items() if k not in ('channels','results','slot')}
+            row['key'] = key.hex()
+            slot = session.get('slot')
+            row['slot'] = slot.name if slot else ''
+            rows.append(row)
+            if slot:
+                slots[slot.name] = slot.dump()
+        return dict(version=1, sessions=rows, slots=slots)
+
+    def restore(self, rows, slots):
+        """Reattach persisted sessions; malformed rows are dropped silently."""
+        now = time.time()
+        for row in rows:
+            try:
+                row = dict(row)
+                key = bytes.fromhex(row.pop('key'))
+                require(len(key)==32 and row['mode'] in ('wifi','tailscale','relay'))
+                require(isinstance(row['csrf'],str) and row['csrf'])
+                require(float(row['end'])>now and now-float(row['seen'])<SESSION_IDLE)
+                slot = slots.get(row.pop('slot')) if row.get('slot') else None
+                if row['mode']=='relay':
+                    require(slot is not None)
+                    row['slot'] = slot
+                else:
+                    row.pop('slot',None)
+                row['channels'], row['results'] = {}, {}
+                row['write'] = row.get('write') is True
+                row['autoEnter'] = row.get('autoEnter') is True
+                self.sessions[key] = row
+            except Exception:
+                continue
+        return len(self.sessions)

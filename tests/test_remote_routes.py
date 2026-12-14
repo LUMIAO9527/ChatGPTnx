@@ -8,6 +8,7 @@ import unittest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1] / 'src'))
 from nx.remote_routes import _select_wifi_interface
+from nx.remote_auth import COOKIE_MAX_AGE
 
 
 class WifiInterfaceTests(unittest.TestCase):
@@ -48,6 +49,52 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
 from build_mobile_harness import fixture
 
 
+class AssetTests(unittest.TestCase):
+    """The phone must never keep running a cached build of the page."""
+
+    def setUp(self):
+        import ipaddress, shutil, tempfile
+        from types import SimpleNamespace
+        from nx.remote_routes import Listener, Route
+        from nx.remote_assets import FILES
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        mobile = root/'remote-mobile'
+        mobile.mkdir()
+        for name in FILES:
+            source = Path(__file__).resolve().parents[1]/'src/ui'/('' if name=='tokens.css' else 'remote-mobile')/name
+            shutil.copy(source,mobile/name)
+        owner = SimpleNamespace(paths=SimpleNamespace(resources=root),stream=lambda ws: None)
+        sock = Listener('127.0.0.1',0,ipaddress.ip_network('127.0.0.1/32'))
+        self.origin = 'http://127.0.0.1:'+str(sock.getsockname()[1])
+        self.route = Route(owner,'wifi',sock,self.origin)
+        self.route.enabled = True
+        self.addCleanup(self.route.close)
+
+    def get(self,path):
+        c = http.client.HTTPConnection(self.origin[7:],timeout=3)
+        try:
+            c.request('GET',path,headers={'Origin':self.origin})
+            response = c.getresponse()
+            return response.status,dict(response.getheaders()),response.read()
+        finally:
+            c.close()
+
+    def test_assets_are_uncacheable_and_versioned_by_content(self):
+        code,headers,body = self.get('/')
+        self.assertEqual(code,200)
+        self.assertIn('no-store',headers['Cache-Control'])
+        self.assertEqual(headers['Pragma'],'no-cache')
+        self.assertNotIn(b'__NXV__',body)
+        self.assertRegex(body.decode(),r'\./app\.js\?v=[0-9a-f]{12}')
+        code,_,script = self.get('/app.js?v=0123456789ab')
+        self.assertEqual(code,200)
+        self.assertNotIn(b'__NXV__',script)
+        self.assertIn(b"from './window.js?v=",script)
+        code,_,_ = self.get('/app.js?v=unknown%20thing')
+        self.assertEqual(code,403)
+        self.assertEqual(self.get('/v2/session?v=0123456789ab')[0],403)
+
+
 class RouteTests(unittest.TestCase):
     def setUp(self):
         self.r = self.enterContext(fixture())
@@ -76,7 +123,7 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(code,200)
         self.assertNotIn('Strict-Transport-Security',h)
         cookie=h['Set-Cookie']
-        for flag in ['HttpOnly','SameSite=Strict','Path=/v2','Max-Age=28800']:
+        for flag in ['HttpOnly','SameSite=Strict','Path=/v2','Max-Age='+str(COOKIE_MAX_AGE)]:
             self.assertIn(flag,cookie)
         self.assertEqual(self.call(path,proof)[0],403)
         session=self.call('/v2/session',Cookie=cookie.split(';')[0])

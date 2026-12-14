@@ -47,6 +47,7 @@ class RelayRoute:
         self.enabled = True
         self.reason = 'relay_connecting'
         self.link = None
+        self.alive = False
         self.wake = threading.Event()
         self.workers = threading.BoundedSemaphore(16)
 
@@ -91,6 +92,13 @@ class RelayRoute:
 
     def run(self):
         delay = 1
+        self.alive = True
+        try:
+            self.retry_forever(delay)
+        finally:
+            self.alive = False
+
+    def retry_forever(self, delay):
         while self.enabled:
             link = Link(self)
             with self.owner.lock:
@@ -158,19 +166,27 @@ class Link:
                 return
             auth = self.owner.auth
             auth.expire()
-            live = {s['slot']:s['end'] for s in auth.sessions.values() if s['mode']=='relay'}
+            now = time.time()
+            # The relay caps one binding at eight hours; a long-lived paired
+            # session is re-bound shortly before the server-side slot expires.
+            live = {s['slot']:min(s['end'],now+28800) for s in auth.sessions.values()
+                    if s['mode']=='relay'}
             if auth.ticket and auth.ticket['mode']=='relay':
-                live[auth.ticket['slot']] = auth.ticket['expiresAt']
+                live[auth.ticket['slot']] = min(auth.ticket['expiresAt'],now+28800)
             for slot in set(self.sent)-live.keys():
                 self.send('unbind',slot.name)
                 del self.sent[slot]
                 self.bound.pop(slot.name,None)
                 self.waiting.pop(slot.name,None)
             for slot,end in live.items():
-                if self.sent.get(slot)!=end:
-                    self.sent[slot] = end
-                    self.waiting[slot.name] = time.monotonic()+5
-                    self.send('bind',slot.name,max(1,int(end-time.time()+.99)))
+                # Re-bind shortly before the server-side slot lapses. A short
+                # pairing ticket re-binds on its own scale, so the guard is
+                # derived from the remaining lifetime, never a fixed flood.
+                if self.sent.get(slot,0)-now > min(600,(end-now)/2):
+                    continue
+                self.sent[slot] = end
+                self.waiting[slot.name] = time.monotonic()+5
+                self.send('bind',slot.name,max(1,int(end-now+.99)))
 
     def publish(self,name):
         from .remote import qr_image
@@ -295,6 +311,7 @@ class Task:
         with self.owner.lock:
             require(self.current() and slot.counter<seq<2**53)
             slot.counter = seq
+            self.owner.auth.touched = True
         try:
             unlocked()
             with self.owner.lock:

@@ -21,10 +21,40 @@ u.SetThreadDpiAwarenessContext.restype = w.HANDLE
 u.GetPropW.restype = w.HANDLE
 u.GetAncestor.restype = w.HWND
 u.WindowFromPoint.restype = w.HWND
+# Friendly labels for the apps people control most. Anything outside this map
+# still appears, named after its executable: the allowlist is a denylist of
+# apps that must never be exposed, not a shortlist of apps we support.
 APPS = {'orca.exe':'Orca','codex.exe':'Codex','windowsterminal.exe':'Terminal',
         'notepad.exe':'记事本','code.exe':'VS Code','chatgpt.exe':'ChatGPT',
         'cursor.exe':'Cursor','powershell.exe':'PowerShell','pwsh.exe':'PowerShell',
         'cmd.exe':'CMD','msedge.exe':'Edge','chrome.exe':'Chrome'}
+ALIASES = {'explorer.exe':'文件资源管理器','wps.exe':'WPS','weixin.exe':'微信','wechat.exe':'微信',
+           'qq.exe':'QQ','electron.exe':'Electron','idea64.exe':'IntelliJ IDEA',
+           'pycharm64.exe':'PyCharm','devenv.exe':'Visual Studio','notion.exe':'Notion',
+           'obsidian.exe':'Obsidian','telegram.exe':'Telegram','discord.exe':'Discord',
+           'spotify.exe':'Spotify','figma.exe':'Figma','slack.exe':'Slack','zoom.exe':'Zoom',
+           'typora.exe':'Typora','wpp.exe':'WPS 演示','et.exe':'WPS 表格','foxitreader.exe':'Foxit',
+           'acrobat.exe':'Acrobat','photoshop.exe':'Photoshop','excel.exe':'Excel',
+           'winword.exe':'Word','powerpnt.exe':'PowerPoint','outlook.exe':'Outlook'}
+# Never share these: security prompts, credential surfaces, the input host and
+# the shell chrome that has no capturable content. Matching is by executable
+# name, so a renamed browser helper stays excluded too.
+EXCLUDED = frozenset({
+    'chatgptnx.exe','chatgptnx.core.exe','chatgptnx.update.exe','msedgewebview2.exe',
+    'winlogon.exe','logonui.exe','consent.exe','credentialuibroker.exe','lockapp.exe',
+    'userinit.exe','wininit.exe','csrss.exe','dwm.exe','smss.exe','lsass.exe',
+    'searchhost.exe','shellexperiencehost.exe','startmenuexperiencehost.exe',
+    'textinputhost.exe','tabtip.exe','inputapp.exe','applicationframehost.exe',
+    '1password.exe','agilebits.exe','bitwarden.exe','keepass.exe','keepassxc.exe',
+    'lastpass.exe','dashlane.exe','nordpass.exe','roboform.exe','keeper.exe',
+    'securityhealthsystray.exe','securityhealthservice.exe','runtimebroker.exe',
+    'sihost.exe','taskhostw.exe','ctfmon.exe','widgets.exe','widgetservice.exe',
+})
+# Window classes that carry no capturable surface or belong to the desktop.
+SKIP_CLASSES = frozenset({'IME','MSCTFIME UI','#32770','Progman','WorkerW','Shell_TrayWnd',
+                          'Windows.UI.Core.CoreWindow','ApplicationFrameInputSinkWindow'})
+UWP_HOST = 'applicationframehost.exe'
+UWP_CHILD = ('Windows.UI.Core.CoreWindow','ApplicationFrameInputSinkWindow')
 AUTH_WORDS = ('sign in','sign-in','signin','log in','login','authentication','verification',
               'password','oauth','登录','验证','认证','密码')
 
@@ -52,24 +82,68 @@ def dwm(hwnd, key, obj):
     return obj
 
 
+def executable(pid):
+    with closing(win32api.OpenProcess(0x1000,False,pid)) as process:
+        name = c.create_unicode_buffer(32768)
+        require(c.windll.kernel32.QueryFullProcessImageNameW(w.HANDLE(int(process)),0,name,
+                                                             c.byref(w.DWORD(len(name)))))
+        return Path(name.value).name.lower()
+
+
+def hosted(hwnd):
+    """Resolve the app inside a shell-hosted (UWP) frame, or 0 when not one."""
+    found = []
+
+    def visit(child,_):
+        if gui.GetClassName(child) in UWP_CHILD:
+            found.append(win32process.GetWindowThreadProcessId(child)[1])
+            return False
+        return True
+    try:
+        gui.EnumChildWindows(hwnd,visit,None)
+    except Exception:
+        return 0
+    for pid in found:
+        if pid:
+            return pid
+    return 0
+
+
+def label(name):
+    if name in APPS:
+        return APPS[name]
+    if name in ALIASES:
+        return ALIASES[name]
+    stem = Path(name).stem.replace('_',' ').replace('-',' ').strip()
+    return ' '.join(part if not part.isascii() else part[:1].upper()+part[1:]
+                    for part in stem.split()) or '窗口'
+
+
 def identity(hwnd):
     require(gui.IsWindowVisible(hwnd) and not gui.IsIconic(hwnd) and gui.IsWindowEnabled(hwnd))
     require(not gui.GetWindowLong(hwnd,-20)&0x80 and not gui.GetWindow(hwnd,4))
     require(not dwm(hwnd,14,w.DWORD()).value)
+    require(gui.GetClassName(hwnd) not in SKIP_CLASSES)
     tid,pid = win32process.GetWindowThreadProcessId(hwnd)
-    require(pid != os.getpid() and win32ts.ProcessIdToSessionId(pid)==win32ts.ProcessIdToSessionId(os.getpid()))
+    name = executable(pid)
+    if name == UWP_HOST:
+        # The frame host owns the HWND; the security checks must follow the
+        # packaged app behind it, and the frame host itself is never shared.
+        pid = hosted(hwnd)
+        require(pid)
+        name = executable(pid)
+    require(pid != os.getpid() and name not in EXCLUDED)
+    require(win32ts.ProcessIdToSessionId(pid)==win32ts.ProcessIdToSessionId(os.getpid()))
     with closing(win32api.OpenProcess(0x1000,False,pid)) as process:
-        name = c.create_unicode_buffer(32768)
-        require(c.windll.kernel32.QueryFullProcessImageNameW(w.HANDLE(int(process)),0,name,c.byref(w.DWORD(len(name)))))
-        app = APPS[Path(name.value).name.lower()]
         caption = gui.GetWindowText(hwnd).casefold()
         require(caption and gui.GetClassName(hwnd) != '#32770')
         require(not any(word in caption for word in AUTH_WORDS))
         with closing(win32security.OpenProcessToken(process,8)) as token:
             require(not win32security.GetTokenInformation(token,win32security.TokenElevation))
-            require(win32security.GetTokenInformation(token,win32security.TokenUser)[0] == win32security.LookupAccountName(None,win32api.GetUserName())[0])
+            require(win32security.GetTokenInformation(token,win32security.TokenUser)[0]
+                    == win32security.LookupAccountName(None,win32api.GetUserName())[0])
         created = win32process.GetProcessTimes(process)['CreationTime']
-    return hwnd,tid,pid,created,app
+    return hwnd,tid,pid,created,label(name)
 
 
 def physical_pixels(func):

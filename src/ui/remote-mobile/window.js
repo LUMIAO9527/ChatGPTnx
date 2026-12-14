@@ -1,4 +1,4 @@
-import {keyboard} from './keyboard.js';
+import {keyboard} from './keyboard.js?v=__NXV__';
 const $=s=>document.querySelector(s);
 function gestures(area,canvas,send){
   let fingers=new Map(),hold,expiry,multi,moved,start,zoom=1,x=0,y=0,scroll=0,tap=0;
@@ -50,8 +50,17 @@ function gestures(area,canvas,send){
 }
 
 export function windows(socket,command,note){
-  const page=$('#screen'),selector=$('#windows'),canvas=$('canvas'),control=$('#control');
+  const page=$('#screen'),selector=$('#windows'),canvas=$('canvas'),control=$('#control'),refresh=$('#refresh');
   let leaving=false,frames,frame,lease,seq=0,choices=[],active='',ack,watch;
+  // Why the list is empty has to be visible: the phone cannot inspect the PC.
+  const reasons={console_only:'此电脑缺少窗口采集组件，仅支持控台',
+    readonly:'这台手机没有控制权限，请在电脑上重新允许',
+    locked:'电脑已锁屏，解锁后会自动恢复',
+    busy:'电脑正在切换账号，稍后再试',
+    stopped:'电脑已停止共享，请重新配对',
+    empty:'电脑当前没有可控制的窗口',
+    error:'读取窗口失败，点刷新重试',
+    unknown:'正在读取电脑窗口…'};
   function send(type,value,extras={}){
     if(!lease||!frame)return;
     const {follow,...args}=extras;
@@ -111,6 +120,7 @@ export function windows(socket,command,note){
     };
   }
   selector.onchange=()=>{if(selector.value!==active){leave();open()}};
+  refresh.onclick=()=>{note(reasons.unknown);command({type:'windows'})};
   control.onclick=()=>{
     command({type:lease?'release':'acquire',windowId:active});
     if(lease)setLease(null);
@@ -118,17 +128,20 @@ export function windows(socket,command,note){
   setLease(null);
   return {open(){command({type:'windows'});open()},leave,message(m){
     if(m.type==='list'){
-      if(!page.hidden&&!selector.options.length)command({type:'windows'});
+      const empty=!selector.options.length;
+      // The first reply only says "nothing asked yet"; ask once, then let the
+      // desktop refresh on its own or wait for the refresh button.
+      if(!page.hidden&&empty&&(m.note==='unknown'||!m.note))command({type:'windows'});
       const selected=selector.value;
       if(active&&!m.windows.some(w=>w.id===active)){selector.value='';leave()}
-      if(JSON.stringify(choices)!==JSON.stringify(m.windows)||!selector.options.length){
+      if(JSON.stringify(choices)!==JSON.stringify(m.windows)||empty){
         choices=m.windows;
-        selector.replaceChildren(new Option(choices.length?'选择窗口':'暂无可用窗口',''),
+        selector.replaceChildren(new Option(choices.length?'选择窗口':reasons[m.note]||'暂无可用窗口',''),
           ...choices.map(w=>new Option(w.label,w.id)));
         if(choices.some(w=>w.id===selected))selector.value=selected;
       }
       keyboardUI.option(m.autoEnter);
-      $('#hint').textContent=m.stopped?'电脑已停止共享，请重新配对':m.supported?'请选择窗口':'此电脑仅支持控台';
+      $('#hint').textContent=m.stopped?reasons.stopped:m.supported?'请选择窗口':reasons.console_only;
       if(!lease)setLease(null);
     }
     if(m.type==='released'&&m.left){leaving=false;open()}

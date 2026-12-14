@@ -1,4 +1,5 @@
-// Relay keys are per scan. A reload cannot reconstruct the key from cookies.
+// The scan delivers the slot key once. It is kept on this device so reopening
+// the same address reconnects without a new code, even after the PC restarts.
 const route = /^\/h\/([\w-]{22})\/([\w-]{22})\/$/.exec(location.pathname);
 export const relay = Boolean(route);
 const utf = new TextEncoder(),
@@ -14,9 +15,33 @@ const pack = (b) =>
     .replaceAll('/', '_')
     .replaceAll('=', '');
 const base = location.origin + location.pathname;
-const key = new URLSearchParams(location.hash.slice(1)).get('k');
+const store = {
+  get(k) {
+    try {
+      return localStorage.getItem(k);
+    } catch {
+      return null;
+    }
+  },
+  set(k, v) {
+    try {
+      localStorage.setItem(k, v);
+    } catch {
+      /* private mode keeps working for this page only */
+    }
+  },
+};
+const key = new URLSearchParams(location.hash.slice(1)).get('k') || store.get('nx-key:' + base);
 const master = relay && key && crypto.subtle.importKey('raw', unpack(key), 'HKDF', false, ['deriveKey']);
-let count = 0;
+// Request numbers must never repeat, across reloads and PC restarts alike.
+const floor = Number(store.get('nx-seq:' + base)) || 0;
+let count = Math.max(floor, Math.floor(Date.now() / 1000) * 1000);
+// 64-bit big-endian, matching the desktop's raw[:8] field and AES-GCM nonce.
+const bigEndian = (view, at, value) => {
+  if (view.setBigUint64) return view.setBigUint64(at, BigInt(value));
+  view.setUint32(at, Math.floor(value / 4294967296));
+  view.setUint32(at + 4, value >>> 0);
+};
 async function crypt(purpose, seq, data, op) {
   const additionalData = utf.encode(['nx1', base, purpose, seq].join('|'));
   const k = await crypto.subtle.deriveKey(
@@ -27,15 +52,17 @@ async function crypt(purpose, seq, data, op) {
     [op],
   );
   const iv = new Uint8Array(12);
-  new DataView(iv.buffer).setUint32(8, seq);
+  // Same 96-bit big-endian nonce the desktop builds from `seq`; a 32-bit
+  // write would truncate the monotonic request number.
+  bigEndian(new DataView(iv.buffer), 4, seq);
   return crypto.subtle[op]({ name: 'AES-GCM', iv, additionalData }, k, data);
 }
 export async function request(path, data, csrf, challenge) {
   if (!master) throw Object.assign(Error('请重新扫码连接'), { terminal: true });
   const seq = ++count;
+  store.set('nx-seq:' + base, String(seq));
   const head = crypto.getRandomValues(new Uint8Array(24));
-  head.fill(0, 0, 4);
-  new DataView(head.buffer).setUint32(4, seq);
+  bigEndian(new DataView(head.buffer), 0, seq);
   const purpose = '/v2/' + path + '|' + pack(head.slice(8));
   const box = new Uint8Array(
     await crypt(
@@ -61,7 +88,11 @@ export async function request(path, data, csrf, challenge) {
     if (r.status === 403) throw Object.assign(Error('连接已失效，请重新扫码'), { terminal: true });
     const raw = await crypt('res|' + r.status + '|' + purpose, seq, await r.arrayBuffer(), 'decrypt');
     if (!r.ok) throw Error(r.status === 409 ? '状态已变化，请刷新' : '请求未完成');
-    return JSON.parse(text.decode(raw));
+    const value = JSON.parse(text.decode(raw));
+    // An answered request proves this key belongs to this address; remember it
+    // so the next visit needs no scan.
+    if (key) store.set('nx-key:' + base, key);
+    return value;
   } finally {
     clearTimeout(timer);
   }

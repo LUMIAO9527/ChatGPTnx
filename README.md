@@ -33,7 +33,7 @@
 
 <p align="center"><img src="docs/images/remote-pairing.png" width="205" alt="选择 Tailscale 或局域网 Wi-Fi 后扫码配对"></p>
 
-电脑上打开「远程连接」，选择[自托管云中继](tools/nx-relay/README.md)、可信 Wi-Fi（HTTP 明文）或 Tailscale 私网。扫码后在电脑核对确认码并允许连接。允许后，手机可查看额度、切号、调整接续设置，并在「窗口」页选择和操控窗口。[使用说明](USAGE.md#远程连接)
+电脑上打开「远程连接」，选择[自托管云中继](tools/nx-relay/README.md)、可信 Wi-Fi（HTTP 明文）或 Tailscale 私网。扫码后在电脑核对确认码并允许连接。允许后，手机可查看额度、切号、调整接续设置，并在「窗口」页选择和操控窗口；配对一次长期有效，电脑重启或升级后手机打开原网址即可继续使用。[使用说明](USAGE.md#远程连接)
 
 ## 数据与源码
 

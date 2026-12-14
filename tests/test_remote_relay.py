@@ -58,6 +58,8 @@ class Relay(unittest.TestCase):
         self.assertEqual(origin,'https://example.com')
         r = self.r
         r.configure_relay(origin)
+        # Changing the relay address invalidates the stored slot, so a phone
+        # paired against the previous address is released here.
         self.assertFalse(r.auth.sessions)
         self.assertEqual(identity(r.root,origin),r.relay_identity)
         (r.root/'relay.dat').write_text(json.dumps(r.relay_identity))
@@ -75,9 +77,15 @@ class Relay(unittest.TestCase):
         self.assertIsNone(self.r.auth.ticket)
         self.assertIs(self.r.auth.session('relay',self.secret),self.session)
         self.assertIn('relay',self.r.routes)
+        # An account switch recycles the tunnel but must not cost the phone a
+        # new scan: the paired session survives and is resumed afterwards.
         self.r.begin_change()
-        self.assertFalse(self.r.auth.sessions)
         self.assertFalse(self.r.routes)
+        self.assertIs(self.r.auth.session('relay',self.secret),self.session)
+        self.r.end_change()
+        with patch.object(self.r,'open_route') as open_route:
+            self.r.resume_relay()
+            open_route.assert_called_once_with('relay')
 
     @patch('nx.remote.unlocked')
     def test_pair_wakes_offline_relay_without_dropping_approved_session(self, unlocked):

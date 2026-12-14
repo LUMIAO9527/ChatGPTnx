@@ -25,6 +25,16 @@ const assets = new Map(
     'mobile.css',
   ].map((n) => [n, readFileSync(NX_PUBLIC + '/' + n)]),
 );
+// One digest per asset generation. The page asks for `?v=` and gets its own
+// build injected here, so a phone cannot keep executing stale modules.
+const version = createHash('sha256')
+  .update(Buffer.concat([...assets.keys()].sort().map((n) => assets.get(n))))
+  .digest('hex')
+  .slice(0, 12);
+for (const [name, body] of assets) {
+  const text = body.toString('latin1').replaceAll('__NXV__', version);
+  assets.set(name, Buffer.from(text, 'latin1'));
+}
 const hosts = new Map(),
   attachments = new Map(),
   rates = new Map(),
@@ -102,7 +112,9 @@ function verify(req, upgrade = false) {
   }
   check(['none', 'same-origin'].includes(h['sec-fetch-site'] ?? 'none'));
   check(h.origin === origin || (!upgrade && req.method === 'GET' && h.origin === undefined));
-  const m = /^\/h\/([\w-]{22})\/([\w-]{22})\/(.*)$/.exec(req.url);
+  const [url, asset] = req.url.split('?');
+  if (asset !== undefined && !/^v=[\w.-]{1,32}$/.test(asset)) throw Error('invalid');
+  const m = /^\/h\/([\w-]{22})\/([\w-]{22})\/(.*)$/.exec(url);
   check(m);
   const [, id, p, path] = m;
   bytes(id, 16);
@@ -122,12 +134,23 @@ function verify(req, upgrade = false) {
   rate('host' + id, 12, 24);
   return { hst, p, path, cookie, name };
 }
-const offline = '电脑暂时离线，请在电脑上开启远程连接。换浏览器或重新打开页面后请重新扫码。';
+const offline = '电脑暂时离线，请在电脑上开启远程连接。电脑恢复后本页会自动重连。';
+// Pages wait for the PC instead of dead-ending: the phone keeps the same URL
+// and reconnects on its own once the desktop relay is back.
+const waiting = `<!doctype html><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="3">
+<title>ChatGPTnx</title>
+<body style="font:14px/1.7 system-ui,sans-serif;padding:24px;background:#14161a;color:#eceff4">
+<strong>电脑暂时离线</strong>
+<p>正在等待电脑上线，本页每 3 秒自动重试；电脑开机后无需重新扫码。</p>`;
 function reply(res, status = 503, data = offline, type = 'text/plain', extra = {}) {
   if (res.destroyed || res.writableEnded) return;
   res.writeHead(status, {
     'Content-Type': type + '; charset=utf-8',
-    'Cache-Control': 'no-store',
+    'Cache-Control': 'no-store, no-cache, must-revalidate',
+    Pragma: 'no-cache',
+    Expires: '0',
     'Referrer-Policy': 'no-referrer',
     'X-Content-Type-Options': 'nosniff',
     'X-NX': '2',
@@ -182,7 +205,7 @@ async function request(req, res) {
   try {
     if (req.url === '/healthz' && req.method === 'GET') return reply(res, 200, 'ok');
     const info = verify(req);
-    if (!info) return reply(res);
+    if (!info) return req.url.includes('/v2/') ? reply(res) : reply(res, 503, waiting, 'text/html');
     const { hst, p, path, cookie } = info;
     const file = path || 'index.html';
     if (assets.has(file) && req.method === 'GET')
@@ -250,7 +273,7 @@ function hostMessage(h, b) {
       check(s.path === 'v2/pair' && value === 200);
       bytes(cookie, 71);
       headers['Set-Cookie'] =
-        s.name + '=' + cookie + '; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=28800';
+        s.name + '=' + cookie + '; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=34560000';
     }
     reply(s.res, value, bytes(data), 'application/octet-stream', headers);
     finish(s, false);

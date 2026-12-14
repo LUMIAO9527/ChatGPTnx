@@ -1,6 +1,6 @@
-import {render} from './control.js';
-import {windows} from './window.js';
-import {relay,request,channel} from './relay.js';
+import {render} from './control.js?v=__NXV__';
+import {windows} from './window.js?v=__NXV__';
+import {relay,request,channel} from './relay.js?v=__NXV__';
 let ticket=new URLSearchParams(location.hash.slice(1)).get('pair');
 history.replaceState(null,'',location.pathname);
 const $=s=>document.querySelector(s), note=t=>$('#notice').textContent=t;

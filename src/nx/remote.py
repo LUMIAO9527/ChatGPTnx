@@ -16,12 +16,13 @@ import time
 
 from .credentials import assert_safe_path, secure_path
 from .storage import atomic_bytes
+from . import credentials
 from .remote_routes import Route, Listener, wifi_interface, WIFI_PORT
 from .remote_auth import Auth, token
 from .remote_stream import Streams
 from .remote_windows import require, unlocked
 from .remote_relay import RelayRoute, background
-from .remote_relay_crypto import canonical, identity, registration
+from .remote_relay_crypto import Slot, canonical, identity, registration
 from .remote_capture import supported
 
 NO_WINDOW = 0x08000000
@@ -128,6 +129,8 @@ class Remote(Streams):
         self.stop = threading.Event()
         self.relay_url = ''
         self.relay_identity = None
+        self.relay_retry = 0.0
+        self.saved = 0.0
         self.reasons = dict(relay='relay_empty',wifi='network',tailscale='network')
         self.key = token()
 
@@ -153,6 +156,42 @@ class Remote(Streams):
         self.root.mkdir(parents=True,exist_ok=True)
         secure_path(self.root)
         private_json(self.root/'devices.json', dict(id_scheme=3, preferred_mode=self.preferred_mode, relay_url=self.relay_url, key=self.key, devices=self.devices, enabled=self.enabled))
+        self.save_paired()
+
+    def save_paired(self):
+        """Sessions and slot keys are DPAPI-protected, never plaintext."""
+        self.saved = time.time()
+        self.auth.touched = False
+        payload = self.auth.dump()
+        path = self.root/'paired.dat'
+        if not payload['sessions']:
+            try:
+                assert_safe_path(path).unlink(missing_ok=True)
+            except (FileNotFoundError, OSError):
+                pass
+            return
+        credentials.write_credential_bytes(path, json.dumps(payload).encode())
+
+    def load_paired(self):
+        """Reattach the paired phones and their E2E keys after a restart."""
+        try:
+            raw = assert_safe_path(self.root/'paired.dat').read_bytes()
+            payload = json.loads(credentials.decode_credential_bytes(raw))
+            require(payload.get('version')==1 and isinstance(payload.get('sessions'),list))
+            slots = {}
+            if self.relay_url and self.relay_identity:
+                host = self.relay_identity['host']
+                for row in (payload.get('slots') or {}).values():
+                    try:
+                        slot = Slot.restore(self.relay_url,host,row)
+                        slots[slot.name] = slot
+                    except Exception:
+                        continue
+            return self.auth.restore(payload['sessions'],slots)
+        except FileNotFoundError:
+            return 0
+        except Exception:
+            return 0
 
     def start(self):
         path = self.root/'devices.json'
@@ -172,6 +211,7 @@ class Remote(Streams):
             except Exception:
                 self.relay_identity = None
                 self.enabled = False
+        self.load_paired()
         self.bridge.key = self.key.encode()
         threading.Thread(target=self.watch,daemon=True).start()
 
@@ -179,9 +219,10 @@ class Remote(Streams):
         self.supported = supported(self.paths.resources)
         threading.Thread(target=self.check_grant,daemon=True).start()
         while not self.stop.wait(1):
-            if self.routes and self.actions.acquire(False):
+            if self.actions.acquire(False):
                 try:
                     self.collect()
+                    self.resume_relay()
                     for mode,route in list(self.routes.items()):
                         try:
                             if mode=='relay':
@@ -196,9 +237,40 @@ class Remote(Streams):
                 finally:
                     self.actions.release()
 
+    def resume_relay(self):
+        """Keep a paired phone reachable without anyone opening the panel.
+
+        A paired device means the phone already holds a slot key, so the tunnel
+        is re-established silently at startup, after an unlock, and after the
+        relay drops. Nothing is opened when no phone is paired.
+        """
+        if not (self.enabled and self.relay_identity and not self.changes):
+            return
+        if not any(s['mode']=='relay' for s in self.auth.sessions.values()):
+            return
+        route = self.routes.get('relay')
+        if route is None:
+            if self.relay_retry > time.monotonic():
+                return
+            try:
+                self.open_route('relay')
+            except Exception:
+                self.relay_retry = time.monotonic()+15
+            return
+        if route.link is not None or route.alive:
+            return
+        if route.reason not in ('relay_denied','relay_certificate','relay_offline'):
+            return
+        if self.relay_retry > time.monotonic():
+            return
+        self.relay_retry = time.monotonic()+(60 if route.reason!='relay_offline' else 10)
+        # Replace the dead generation but keep the paired sessions: dropping
+        # them here is what used to force a fresh scan.
+        self.drop('relay',keep=True)
+
     def revoke_relay(self):
         if 'relay' in self.routes:
-            self.drop('relay')
+            self.drop('relay',keep=True)
 
     def relay_status(self):
         route = self.routes.get('relay')
@@ -214,28 +286,31 @@ class Remote(Streams):
     def configure_relay(self,url):
         origin = canonical(url.strip())
         if origin!=self.relay_url or (origin and not self.relay_identity):
+            # A phone is bound to one relay address: moving the relay makes the
+            # stored slot unusable, so those sessions cannot be resumed.
+            self.auth.sessions = {k:v for k,v in self.auth.sessions.items() if v['mode']!='relay'}
             self.revoke_relay()
             self.root.mkdir(parents=True,exist_ok=True)
             secure_path(self.root)
             self.relay_identity = identity(self.root,origin,True) if origin else None
             self.relay_url = origin
             self.reasons['relay'] = 'relay_idle'
+            self.relay_retry = 0.0
             self.save()
 
     def check_grant(self):
-        previous = time.time()
         while not self.stop.wait(.25):
             with self.lock:
                 self.auth.expire()
                 now = time.time()
-                if 'relay' in self.routes:
-                    try:
-                        unlocked()
-                        require(0<=now-previous<6)
-                    except Exception:
-                        self.revoke_relay()
-                previous = now
+                # A locked desktop cannot be controlled, but the tunnel and the
+                # paired session stay: unlocking resumes the same phone.
                 self.monitor()
+                if self.auth.touched and now-self.saved>300:
+                    try:
+                        self.save_paired()
+                    except Exception:
+                        self.auth.touched = True
 
     def close(self):
         self.stop.set()
@@ -246,7 +321,7 @@ class Remote(Streams):
     def wifi_listening(self):
         return 'wifi' in self.routes
 
-    def drop(self,mode):
+    def drop(self,mode,keep=False):
         with self.lock:
             route = self.routes.pop(mode,None)
             if route and mode=='relay':
@@ -255,7 +330,8 @@ class Remote(Streams):
                 route.enabled = False
             if self.auth.ticket and self.auth.ticket['mode']==mode:
                 self.auth.cancel()
-            self.auth.sessions = {k:v for k,v in self.auth.sessions.items() if v['mode']!=mode}
+            if not keep:
+                self.auth.sessions = {k:v for k,v in self.auth.sessions.items() if v['mode']!=mode}
             self.monitor()
         if route:
             route.close()
@@ -469,8 +545,14 @@ class Remote(Streams):
                     self.auth.cancel()
                 if action=='toggle':
                     self.enabled = not self.enabled
-                    self.auth.sessions.clear()
                     self.stop_window()
+                    if not self.enabled:
+                        # Pausing closes the tunnel but keeps the paired phones
+                        # valid, so resuming needs no new scan.
+                        self.auth.cancel()
+                        for mode in list(self.routes):
+                            self.drop(mode,keep=True)
+                        self.relay_retry = 0.0
                     self.save()
                 if action in ('allow','deny'):
                     if self.auth.ticket and self.auth.ticket['mode']=='relay':
