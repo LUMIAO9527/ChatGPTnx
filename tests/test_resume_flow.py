@@ -1,5 +1,6 @@
 """Black-box continuation, restart and failure-injection tests. No live clients."""
 import json
+import os
 import sqlite3
 import tempfile
 import time
@@ -137,24 +138,32 @@ class Flow(FlowFixture):
         self.send.assert_not_called()
 
     def test_confirmation_reads_the_live_credential_once(self):
-        # Digest and identity must come from one read; two reads can describe
-        # two different files.
+        # Digest, identity and mtime must come from one read; two reads can
+        # describe two different files.
         before = fingerprint(self.paths.auth)
         self.runner('-To', B)
         expected = fingerprint(self.paths.auth)
         reads = []
-        original = Path.read_bytes
-        def counting(path):
+        real_open, real_read = open, Path.read_bytes
+        def counted(path):
+            reads.append(path)
+        def counting_open(file, *args, **kwargs):
+            if Path(file) == self.paths.auth:
+                counted(file)
+            return real_open(file, *args, **kwargs)
+        def counting_read(path):
             if Path(path) == self.paths.auth:
-                reads.append(path)
-            return original(path)
-        with patch.object(Path, 'read_bytes', counting):
+                counted(path)
+            return real_read(path)
+        with patch('builtins.open', side_effect=counting_open), \
+                patch.object(Path, 'read_bytes', counting_read):
             self.flow.committed(A, B, 'auto-limit', before, expected, [self.e], False)
         self.assertEqual(len(reads), 1)
         fact = self.flow.store.data['switches'][0]
         self.assertEqual(fact['target_auth_sha'], expected)
         self.assertEqual(fact['expected_account_key'],
                          account_identity_key(self.paths.snapshot(B), B))
+        self.assertEqual(fact['commit_fence'], self.paths.auth.stat().st_mtime_ns // 1000000)
 
     def test_atomic_replacement_inside_the_confirmation_window_is_rejected(self):
         # The live file is replaced between the digest and the identity check of
@@ -172,6 +181,27 @@ class Flow(FlowFixture):
                 self.flow.committed(A, B, 'auto-limit', before, expected, [self.e], False)
         self.assertEqual(self.flow.store.data['switches'], [])
         self.assertNotEqual(fingerprint(self.paths.auth), expected)
+
+    def test_confirmation_records_the_mtime_of_the_read_it_verified(self):
+        # Freshness must come from the same open as the digest: a file touched
+        # after that read may not lend its newer mtime to the older digest.
+        before = fingerprint(self.paths.auth)
+        self.runner('-To', B)
+        expected = fingerprint(self.paths.auth)
+        read_ns = 1600000000_000_000_000
+        os.utime(self.paths.auth, ns=(read_ns, read_ns))
+        real = continuation_module.live_credential
+        def touch_after_read(home, expected_key):
+            facts, reason = real(home, expected_key)
+            later = read_ns + 5_000_000_000
+            os.utime(self.paths.auth, ns=(later, later))
+            return facts, reason
+        with patch.object(continuation_module, 'live_credential', side_effect=touch_after_read):
+            self.flow.committed(A, B, 'auto-limit', before, expected, [self.e], False)
+        fact = self.flow.store.data['switches'][0]
+        self.assertEqual(fact['commit_fence'], read_ns // 1000000)
+        self.assertEqual(fact['switch_at'], read_ns // 1000000 / 1000)
+        self.assertEqual(fact['target_auth_sha'], expected)
 
     def test_disabled_and_account_change(self):
         self.switch()

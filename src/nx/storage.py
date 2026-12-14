@@ -232,11 +232,22 @@ def parse_credential(raw: bytes) -> dict | None:
             'account_key': _account_identity_key(data, payload, email) if email else None}
 
 def credential_facts(path: Path) -> dict | None:
-    """One read of a credential file; missing or unusable input is None."""
+    """One open of a credential file: bytes, identity and that handle's mtime.
+
+    The mtime is taken from the same handle as the bytes, so freshness and
+    digest can never describe two different files. Missing or unusable input
+    is None.
+    """
     try:
-        return parse_credential(assert_safe_path(path).read_bytes())
+        with open(assert_safe_path(path), 'rb') as stream:
+            raw = stream.read()
+            mtime_ns = os.fstat(stream.fileno()).st_mtime_ns
     except OSError:
         return None
+    facts = parse_credential(raw)
+    if facts is not None:
+        facts['mtime_ns'] = mtime_ns
+    return facts
 
 def credential_identity_key(raw: bytes, email: str) -> str:
     """The same identity binding for already-decrypted portable credentials."""

@@ -71,9 +71,10 @@ class Continuation:
         return self.service.state.get('settings')
 
     def committed(self, origin, target, source, before, expected, events, balance, *, switch_started_at=None):
-        # The live credential is read exactly once, and that read decides both the
-        # digest recorded and the account it names: two reads can describe two
-        # different files. `expected` is the target document's content digest.
+        # The live credential is opened exactly once, and that open decides the
+        # digest recorded, the account it names and its freshness: two reads can
+        # describe two different files. `expected` is the target document's
+        # content digest.
         try:
             wanted = credential_facts(self.paths.snapshot(target)) if target else None
         except ValueError:
@@ -86,7 +87,8 @@ class Continuation:
                           bool(before), bool(auth), bool(content) and expected == content, reason or 'ok')
             raise RuntimeError('切换后未确认目标凭据')
         identity = facts['account_key']
-        fence = self.paths.auth.stat().st_mtime_ns // 1000000
+        # Freshness comes from the same handle as the digest and the identity.
+        fence = facts['mtime_ns'] // 1000000
         models = [dict(thread_id=e['thread_id'], failure_kind=e['failure_kind']) for e in events
                   if e.get('failure_kind') == 'model_not_supported']
         fact = dict(operation_id=uuid.uuid4().hex, origin=origin, target=target, source=source,
