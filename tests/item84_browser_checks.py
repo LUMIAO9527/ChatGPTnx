@@ -42,6 +42,15 @@ def check(browser, explorer):
     check_header(False)
     toggle(True)
     frame.locator('.mq-top').wait_for()
+    # The mode reaches the backend settings, so a desktop restart keeps it.
+    assert frame.locator('body').evaluate('''async () => {
+        for (let i = 0; i < 20; i++) {
+            const state = await NXDemo.call('get_data');
+            if (state.settings.home_mode === 'multi') return 'multi';
+            await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        return (await NXDemo.call('get_data')).settings.home_mode;
+    }''') == 'multi'
     assert frame.locator('.mq-card[data-platform]').count() == 1
     scan = frame.locator('[data-action=home-scan]')
     # A failed read must keep the guide. Pending collectors must not be forced twice.
@@ -62,6 +71,15 @@ def check(browser, explorer):
     scan.click()
     assert scan.is_disabled()
     frame.locator('[data-platform=antigravity]').wait_for()
+    # A finished first scan is persisted too, so the guide never returns.
+    assert frame.locator('body').evaluate('''async () => {
+        for (let i = 0; i < 20; i++) {
+            const state = await NXDemo.call('get_data');
+            if (state.settings.home_scanned === true) return true;
+            await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        return (await NXDemo.call('get_data')).settings.home_scanned;
+    }''') is True
     assert mode.evaluate('()=>window.scanCalls') == [
         [30, 'all', None, True, False],
         [30, 'all', None, True, False],
