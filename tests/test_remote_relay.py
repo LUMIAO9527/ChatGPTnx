@@ -79,6 +79,15 @@ class Relay(unittest.TestCase):
         self.assertFalse(self.r.auth.sessions)
         self.assertFalse(self.r.routes)
 
+    @patch('nx.remote.unlocked')
+    def test_pair_wakes_offline_relay_without_dropping_approved_session(self, unlocked):
+        self.route.lost(self.link, 'relay_offline')
+        result = self.r.request('pair', {'mode': 'relay'})
+        self.assertEqual(result['routes']['relay'], 'relay_connecting')
+        self.assertTrue(self.route.wake.is_set())
+        self.assertIs(self.r.routes['relay'], self.route)
+        self.assertIs(self.r.auth.session('relay', self.secret), self.session)
+
     def test_slots_directions_and_cookie_are_not_interchangeable(self):
         slot = self.slot
         other = Slot(self.r.relay_url,'h')

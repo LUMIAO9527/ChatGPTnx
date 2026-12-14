@@ -17,6 +17,27 @@ sys.path.insert(0, str(ROOT / 'tools'))
 from browser_session import browser_session, demo_html
 
 CASES = [
+    ('remote/retries-offline-relay-on-entry', 'open=remote', r'''async () => {
+      const real=NXDemo.call, attempts=[];
+      const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+      const offline={relay:'relay_offline',tailscale:'ready',wifi:'ready'};
+      NXDemo.call=async(method,action,payload)=>{
+        if(method!=='remote_connection') return real(method,action,payload);
+        if(action==='pair'){
+          attempts.push(payload.mode);
+          await wait(200);
+        }
+        const result=await real(method,action,payload);
+        return {...result,pair:null,relay_url:'https://relay.example.com',registration:'demo',routes:offline};
+      };
+      document.querySelector('.sheet-head [data-action="back"]').click();
+      document.querySelector('#home [data-action="remote"]').click();
+      await wait(100);
+      const connecting=document.querySelector('.remote-route-status').textContent.includes('正在连接中继');
+      await wait(1500);
+      return connecting && attempts.join(',')==='relay'
+        && !!document.querySelector('.remote-route-actions [data-action="remote-pair"]');
+    }'''),
     ('remote/relay-configuration-stable-every-frame','open=remote', r"""async () => {
       const heights=new Set(), wait=()=>new Promise(resolve=>setTimeout(resolve,180));
       let done=false;

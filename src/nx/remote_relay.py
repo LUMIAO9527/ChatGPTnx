@@ -47,7 +47,7 @@ class RelayRoute:
         self.enabled = True
         self.reason = 'relay_connecting'
         self.link = None
-        self.stop = threading.Event()
+        self.wake = threading.Event()
         self.workers = threading.BoundedSemaphore(16)
 
     def issue(self):
@@ -60,9 +60,15 @@ class RelayRoute:
 
     def close(self):
         self.enabled = False
-        self.stop.set()
+        self.wake.set()
         if self.link:
             self.link.dead.set()
+
+    def retry(self):
+        if self.reason == 'relay_offline':
+            self.reason = 'relay_connecting'
+            if self.link is None:
+                self.wake.set()
 
     def lost(self, link, reason):
         owner = self.owner
@@ -90,6 +96,7 @@ class RelayRoute:
             with self.owner.lock:
                 if not self.enabled:
                     return
+                self.wake.clear()
                 self.link = link
             start = time.monotonic()
             reason = 'relay_offline'
@@ -110,9 +117,10 @@ class RelayRoute:
                 return
             if time.monotonic()-start>60:
                 delay = 1
-            if self.stop.wait(random.uniform(.8,1)*delay):
-                return
-            delay = min(30,delay*2)
+            if self.wake.wait(random.uniform(.8,1)*delay):
+                delay = 1
+            else:
+                delay = min(30,delay*2)
 
 
 class Link:

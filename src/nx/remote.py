@@ -435,7 +435,9 @@ class Remote(Streams):
                             if route and route.reason in ('relay_denied','relay_certificate'):
                                 self.drop(mode)
                                 route = None
-                            (route or self.open_route(mode)).issue()
+                            route = route or self.open_route(mode)
+                            route.issue()
+                            route.retry()
                     else:
                         route = self.routes.get(mode) or self.open_route(mode)
                         self.issue_local(mode,route)

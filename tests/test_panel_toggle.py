@@ -56,6 +56,37 @@ class PanelToggleTests(unittest.TestCase):
         self.assertFalse(self.panel.visible)
         self.form.Hide.assert_called_once()
 
+    def test_remote_focus_guard_blocks_old_and_new_hides_until_return(self):
+        self.panel.show()
+        self.cursor = (200, 200)
+        self.panel.hide(reason='blur')
+        confirm = self.timer.call_args.args[1]
+        self.timer.reset_mock()
+        bridge = Bridge(self.service, self.panel)
+        self.assertTrue(bridge.set_panel_focus_guard(False, False, 1, True)['ok'])
+        confirm()
+        for reason in ('blur', 'focus', 'outside'):
+            self.panel.hide(reason=reason)
+        self.timer.assert_not_called()
+        self.assertTrue(self.panel.visible)
+
+        bridge.set_panel_focus_guard(False, False, 2, False)
+        self.panel.hide(reason='focus')
+        self.timer.call_args.args[1]()
+        self.assertFalse(self.panel.visible)
+        self.form.Hide.assert_called_once()
+
+    def test_tray_can_hide_remote_and_next_open_auto_hides(self):
+        self.panel.toggle()
+        Bridge(self.service, self.panel).set_panel_focus_guard(False, False, 1, True)
+        self.panel.toggle()
+        self.assertFalse(self.panel.visible)
+        self.panel.toggle()
+        self.cursor = (200, 200)
+        self.panel.hide(reason='focus')
+        self.timer.call_args.args[1]()
+        self.assertFalse(self.panel.visible)
+
     def test_returned_panel_focus_cancels_blur_close(self):
         self.panel.show()
         self.cursor = (200, 200)

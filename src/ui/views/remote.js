@@ -388,6 +388,7 @@ window.NXRemote = (() => {
       ? running.then(()=>epoch===generation && ctx.active() ? ctx.api('remote_connection',operation,payload) : null)
       : ctx.api('remote_connection',operation,payload);
     running = request;
+    let reconnectRelay = false;
     if (action==='pair') waitingForRoute=false;
     ctx.render();
     try {
@@ -395,7 +396,9 @@ window.NXRemote = (() => {
       if (epoch!==generation || !ctx.active()) return;
       const {error:message,...next} = result;
       if(action==='enter'){
-        mode=methods.find(([id])=>next.routes?.[id]==='ready')?.[0]||'relay';
+        reconnectRelay=!!next.relay_url && next.routes?.relay==='relay_offline';
+        mode=reconnectRelay?'relay':methods.find(([id])=>next.routes?.[id]==='ready')?.[0]||'relay';
+        if(reconnectRelay)next.routes={...next.routes,relay:'relay_connecting'};
         waitingForRoute=mode!=='relay'||next.routes?.relay==='ready';
       }
       setState(next, ctx);
@@ -411,6 +414,7 @@ window.NXRemote = (() => {
       if (running===request) running=null;
     }
     if (epoch!==generation || !ctx.active()) return;
+    if (!error && reconnectRelay) return perform(ctx,'pair',{mode:'relay'});
     // Only initial setup may fall back. Keep an explicit route choice on errors.
     if (autoSelect && !error && !state.pair && mode==='tailscale' && state.routes?.wifi==='ready') {
       mode='wifi';

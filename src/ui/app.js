@@ -24,7 +24,7 @@
   const ui = {page:null, email:null, locationTarget:null, history:[], scope:'all', usagePlatform:'all', agentUsage:null, agentUsageDays:null, agentRefreshing:false, days:30, usage:null, usageRevision:-1, submitted:null, recording:null, switchKind:'manual', quotaMetric:'quota', quotaScope:'relay', resumeDetails:[], resumePage:1, resumeClearConfirm:false, resumeClearPending:false, settingsScrollFloor:0, resumeExpanded:new Set(), resumeCollapsed:new Set(), resetExpanded:new Set(), vaultExpanded:new Set(), vaultReveal:null, vaultDraft:'', vaultEditor:null, disclosures:new Set(), collectionPages:{}, inlineLoading:{archives:'idle'}, inlineRequests:{}, messageDraft:null, metaDrafts:new Map(), fieldRevisions:new Map(),
     binding:null};
   let connected = false, bridgeError = '', acting = false, nativeDialog = false, previousFocus = null, previousFocusKey = null, freshSignature = '', lastErrorId = '', pollTimer = null, panelVisible = !!config.demo;
-  let addAccountOpen = false, credentialsExpanded = false, focusGuardRevision = 0;
+  let addAccountOpen = false, credentialsExpanded = false, remoteOpen = false, focusGuardRevision = 0;
   const app = $('#app');
   app.innerHTML = '<main id="home"></main><section id="sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden></section><div id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>';
   const home = $('#home'), sheet = $('#sheet');
@@ -323,11 +323,13 @@
     const sheetVisible=panelVisible&&!sheet.hidden;
     const addOpen=sheetVisible&&ui.page==='add';
     const expanded=sheetVisible&&!!details&&!details.closest('[hidden]');
-    if(addOpen===addAccountOpen&&expanded===credentialsExpanded)return;
+    const remote=sheetVisible&&ui.page==='remote';
+    if(addOpen===addAccountOpen&&expanded===credentialsExpanded&&remote===remoteOpen)return;
     const newlyExpanded=expanded&&!credentialsExpanded;
     addAccountOpen=addOpen;
     credentialsExpanded=expanded;
-    if(!config.demo)api('set_panel_focus_guard',addOpen,expanded,++focusGuardRevision).catch(()=>{});
+    remoteOpen=remote;
+    if(!config.demo)api('set_panel_focus_guard',addOpen,expanded,++focusGuardRevision,remote).catch(()=>{});
     if(newlyExpanded)poll(true);
   }
   function revealCredentialActions(selector,isActive) {
@@ -1359,7 +1361,7 @@
     if(e.key==='Escape'){e.preventDefault();if(ui.page)back();else api('hide').catch(()=>{});}
     if(e.key==='Tab'&&ui.page&&sheet.getAttribute('aria-modal')==='true'){const items=[...sheet.querySelectorAll('button:not(:disabled),input,textarea,summary,[tabindex="0"]')].filter(n=>n.offsetParent!==null);if(!items.length)return;const first=items[0],last=items.at(-1);if(e.shiftKey&&(document.activeElement===first||document.activeElement.id==='sheet-title')){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}
   });
-  window.addEventListener('blur',()=>{if(!config.demo&&ui.page!=='add'&&!credentialsExpanded&&!nativeDialog&&!data.adding&&!data.reauth&&!data.operation&&!document.hasFocus())api('hide','blur').catch(()=>{});});
+  window.addEventListener('blur',()=>{if(!config.demo&&ui.page!=='add'&&!remoteOpen&&!credentialsExpanded&&!nativeDialog&&!data.adding&&!data.reauth&&!data.operation&&!document.hasFocus())api('hide','blur').catch(()=>{});});
   function refreshVerifierCountdown() {
     if(panelVisible&&!window.NXVault.updateCountdown(sheet))poll(true);
   }
