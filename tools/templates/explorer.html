@@ -25,13 +25,13 @@ body .control{--control-size:36px;--control-font-size:12px}.stage-top{padding:4p
 const sourceDigest="__SOURCE_DIGEST__";
 const catalog=__CATALOG__,native=__NATIVE__,demo=__DEMO__;
 let runtimeInfo={},runtimeErrors=[],displayedScale=1;
-let selected=catalog.find(c=>c.id===decodeURIComponent(location.hash.slice(1)))||catalog.find(c=>c.id==='resume-history'),theme='light';
+let selected=catalog.find(c=>c.id===decodeURIComponent(location.hash.slice(1)))||catalog.find(c=>c.id==='home'),theme='light';
 const $=s=>document.querySelector(s),frame=$('#frame');
 let auditResult=null,auditReady=null,auditResponse=null,auditBusy=false;
 function esc(value){return String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 document.getElementById('nx-shared-controls').textContent=demo.match(/\/\* NX-CONTROLS-BEGIN[\s\S]*?\/\* NX-CONTROLS-END \*\//)[0];
 function nav(){const q=$('#search').value.trim().toLowerCase();let group='';$('#nav').innerHTML=catalog.filter(c=>[c.group,c.label,c.id,c.route].join(' ').toLowerCase().includes(q)).map(c=>{const heading=c.group!==group?`<h2>${esc(c.group)}</h2>`:'';group=c.group;return heading+`<button class="control--navigation ${selected.id===c.id?'primary':''}" data-case="${c.id}" aria-current="${selected.id===c.id}">${esc(c.label)}<small>${esc(c.id)}</small></button>`;}).join('');}
-function load(item){selected=item;runtimeInfo={};runtimeErrors=[];try{history.replaceState(null,'','#'+item.id);}catch{}nav();$('#label').textContent=item.label;$('#group').textContent=item.group;$('#id').textContent=item.id+' · route: '+item.route;$('#note').textContent=item.note||'共享正式 UI 组件与交互处理，仅数据和桌面操作使用演示适配器。';$('#status').classList.remove('error');$('#status').textContent='正在载入…';$('#position').textContent=(catalog.indexOf(item)+1)+' / '+catalog.length;
+function load(item){selected=item;runtimeInfo={};runtimeErrors=[];try{history.replaceState(null,'','#'+item.id);}catch{}nav();$('#label').textContent=item.label;$('#group').textContent=item.group;$('#id').textContent=item.id+' · route: '+item.route;$('#note').textContent=item.id==='home'?'点击左上角的 ChatGPTnx 或全平台切换首页。点击账号查看详情，点击箭头切换演示账号。':item.note||'共享正式 UI 组件与交互处理，仅数据和桌面操作使用演示适配器。';$('#status').classList.remove('error');$('#status').textContent='正在载入…';$('#position').textContent=(catalog.indexOf(item)+1)+' / '+catalog.length;
 const query='?'+item.query+'&case='+encodeURIComponent(item.id)+'&appearance='+theme;
 const init='window.NX_PREVIEW_QUERY='+JSON.stringify(query)+';window.NX_PREVIEW_CASE='+JSON.stringify(item.id)+';window.NX_CONFIG=';
 frame.srcdoc=demo.replace('window.NX_CONFIG=',init).replace('</style>','body.demo{padding:0;min-height:0;background:transparent}#app{width:__PANEL_WIDTH__px!important;box-shadow:none}</style>');renderDebug();fitPreview();}

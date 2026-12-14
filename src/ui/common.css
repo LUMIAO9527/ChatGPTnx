@@ -1157,3 +1157,38 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .usage-account-report .usage-model > .mono { white-space: nowrap; text-align: right; }
 .usage-source-note { margin: 5px 0 0; color: var(--muted); font-size: 10.5px; line-height: 1.5; }
 .usage-source-note b { color: var(--ink); font-variant-numeric: tabular-nums; }
+
+/* Compact quota home */
+.mq-mode,.mq-top button,.mq-list button { border:0; background:none; padding:0; text-align:left; }
+.header .brand { position:relative; }
+.mq-mode { position:absolute; left:36px; width:75px; height:26px; border-radius:6px; }
+.mq-mode:hover { background:color-mix(in srgb,var(--ink) 6%,transparent); }
+.mq-list { flex:1; min-height:0; overflow:auto; scrollbar-width:none; }
+.mq-list .card,.mq-top { background:var(--surface); padding:3px 11px; }
+.mq-top,.mq-head,.mq-line,.mq-chat>div,.mq-meter,.mq-next { display:flex; align-items:center; gap:8px; }
+.mq-top { flex:none; height:60px; }
+.mq-top button:first-child,.mq-chat .mq-line,.mq-meter,.mq-meter .track { flex:1; min-width:0; }
+.mq-top .mq-next { background:var(--action); color:var(--action-ink); border-radius:12px; padding:6px 10px; font-size:10px; }
+.mq-next strong { display:block; font-size:12px; max-width:58px; }
+.mq-top svg,.mq-chat svg { width:15px; height:15px; vertical-align:middle; }
+.mq-head { width:100%; height:24px; font-size:12px; }
+.mq-head small,.mq-line>span:first-child:not(.mq-meter),.mq-meter em { color:var(--muted); font-size:10px; font-style:normal; }
+.mq-head small:first-of-type { flex:1; text-align:right; }
+.mq-head strong,.mq-head small,.mq-next strong,.mq-line strong { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.mq-head .agent-mark { width:16px; height:16px; }
+.mq-agent { width:100%; display:block; }
+.mq-agents .mq-agent { padding:0; border-radius:0; }
+.mq-agent+.mq-agent { border-top:1px solid var(--line); }
+.mq-line { height:19px; font-size:11px; }
+.mq-line>span:first-child:not(.mq-meter) { width:74px; text-align:left; }
+.mq-meter { gap:4px; font-variant-numeric:tabular-nums; }
+.mq-meter .track { margin:0; height:4px; }
+.mq-meter b { min-width:27px; text-align:right; font-weight:600; }
+.mq-chat { margin-top:8px; }
+.mq-chat>div { height:24px; }
+.mq-chat .mq-line strong { width:56px; }
+.mq-chat button:last-child { min-width:24px; height:26px; text-align:center; }
+.mq-list button:hover,.mq-top button:hover { opacity:.68; }
+
+
+.mq-line:has(>.mq-meter:nth-child(4))>span:first-child { width:30px; }

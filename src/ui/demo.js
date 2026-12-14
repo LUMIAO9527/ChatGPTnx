@@ -46,7 +46,11 @@ window.NXDemo = (() => {
     const {quota}=device_usage;
     delete device_usage.quota;
     rows.unshift(...['river***@example.com','sky***@example.com'].map((name,i)=>({
-      name,id:'antigravity:'+i,platform:'antigravity',active:!i,quota:i?null:quota,
+      name,id:'antigravity:'+i,platform:'antigravity',active:!i,quota:i?{
+        updated_at:sec()-3600,stale:true,groups:[
+          {name:'Gemini',buckets:[bucket('5h',.68,3),bucket('weekly',.51,54)]},
+          {name:'Claude & GPT',buckets:[bucket('5h',.39,1),bucket('weekly',.74,62)]},
+        ]}:quota,
       tokens:null,daily:[],costs:[],models:[],
     })));
     Object.assign(rows.find(r=>r.platform==='dsh'),{route:'tsinghua',wallet_status:'ready',wallet_at:sec(),

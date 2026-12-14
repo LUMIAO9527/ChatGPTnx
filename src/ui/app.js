@@ -6,9 +6,54 @@
   const {readEpoch, coalescedRefresh, focusKey, restoreFocus, captureScroll, restoreScroll, patchHTML} = window.NXRuntime;
   const navigation = readEpoch();
   const poll = coalescedRefresh(performPoll);
+  const modeKey='nx.home.'+(config.demo?'demo':'desktop');
+  let multi=false;
+  try { multi=localStorage.getItem(modeKey)==='multi'; } catch {}
+
+  function meter(label,value,time) {
+    const pct=Math.max(0,Math.min(100,Math.round(value)));
+    return `<span class="mq-meter ${pct<=20?'low danger':''}" title="${esc(label)} · ${time?'重置 '+compactReset(time):'重置时间未知'}"><em>${esc(label)}</em><span class="track"><span style="width:${pct}%"></span></span><b>${pct}%</b></span>`;
+  }
+  function chatMeters(a) {
+    return displayWindows(a).slice(0,2).map(w=>meter(w.label,remaining(w),w.resets_at)).join('')||'暂无额度';
+  }
+  function agentRow(r) {
+    const groups=r.quota?.groups||[];
+    const label=({antigravity:'Antigravity',dsh:'DSH',zcode:'ZCode'})[r.platform]||r.platform;
+    const mark=Object.hasOwn(window.NXAgentMarks||{},r.platform)?window.NXAgentMarks[r.platform]:'';
+    let note=r.platform==='zcode'?'':r.name;
+    let amount='';
+    if(r.platform==='dsh'){
+      note=({tsinghua:'清华',official:'官方',custom:'自定义'})[r.route]||'未知';
+      const funds=(r.wallets||[]).filter(w=>w.currency==='CNY');
+      amount=r.wallet_status==='ready'&&funds.length?'¥'+funds.reduce((n,w)=>n+Number(w.amount),0).toFixed(2):
+        r.wallet_status==='failed'?'读取失败':r.wallet_status==='signed-out'?'未登录':'暂无余额';
+    }
+    const lines=groups.map(g=>`<span class="mq-line"><span>${esc(g.name||'额度')}</span>${g.buckets.map(w=>meter(w.window==='weekly'?'周':w.window==='mcp'?'MCP':w.window,w.remaining_fraction*100,Date.parse(w.reset_time)/1000)).join('')}</span>`).join('');
+    const status=r.quota?.stale||r.active===false&&lines?'上次查询':!lines&&!amount?'未查询':'';
+    return `<button class="mq-agent" data-action="usage-account" data-email="agent:${esc(r.id)}">
+      <span class="mq-head"><span class="agent-mark" aria-hidden="true">${mark}</span><strong>${esc(label)}</strong><small>${esc(note)}</small><small>${status}</small><b>${amount}</b></span>${lines}</button>`;
+  }
+  function multiHome(c,accounts) {
+    const next=relay();
+    const others=accounts.slice().sort((a,b)=>Number(b===next)-Number(a===next)).slice(0,2);
+    const rows=(ui.agentUsage?.rows||[]).filter(r=>r.quota?.groups?.length||['dsh','antigravity','zcode'].includes(r.platform));
+    const detail=a=>`data-action="detail" data-email="${esc(a.email)}"`;
+    return header()+statusRegion(notice())+`
+      <section class="card mq-top">
+        <button ${detail(c)}><span class="mq-head"><strong>${esc(name(c))}</strong><small>ChatGPT · 当前</small></span><span class="mq-line">${chatMeters(c)}</span></button>
+        <button class="mq-next" data-action="${next?'relay':'refresh'}" ${disabled()}><span>${next?'下一棒':'刷新'}<strong>${next?esc(name(next)):''}</strong></span>${icon(next?'arrow':'refresh')}</button>
+      </section>
+      <section class="mq-list">
+        ${rows.length?`<section class="card mq-agents">${rows.map(agentRow).join('')}</section>`:ui.agentUsage?.pending?'正在读取额度…':''}
+        ${accounts.length?`<section class="card mq-chat"><button class="mq-head" data-action="quota-overview"><strong>ChatGPT</strong><small>查看全部 ${icon('chevron')}</small></button>
+        ${others.map(a=>`<div><button class="mq-line" ${detail(a)}><strong>${esc(name(a))}</strong>${chatMeters(a)}</button><button data-action="switch" data-email="${esc(a.email)}" aria-label="切换到${esc(name(a))}" ${disabled()}>${icon('arrow')}</button></div>`).join('')}</section>`:''}
+      </section>`+footer();
+  }
   function homeContent() {
     const c=current()||(data.adding?data.accounts.find(a=>a.email===data.add_state?.previous):null);
     const accounts=data.accounts.filter(a=>a.email!==c?.email);
+    if(multi&&c&&!data.adding)return multiHome(c,accounts);
     const main=c?accountCard(c,false,data.adding?'添加前账号':'正在使用'):'';
     return header()+statusRegion(notice())+main+(data.adding?'':relayButton())+`<section class="roster"><button class="section-head control section-link" data-action="quota-overview" aria-label="查看全部账号额度"><span>全部账号</span><span>${data.accounts.length} 个 · 查看全部 ${icon('chevron')}</span></button><div class="account-list">${accounts.map(accountRow).join('')||'<div class="roster-empty" role="status"><span>没有其他账号</span></div>'}</div></section>`+footer();
   }
@@ -169,7 +214,7 @@
     return `<section class="card current-card${detail?' detail-overview':''}" data-motion-surface="account-context" data-motion-identity="${esc(a?.email||'')}">${top}${bars(a,detail&&!a.archived)}</section>`;
   }
   function header() {
-    return `<header class="header"><div class="brand pywebview-drag-region">${brandMark()}ChatGPTnx${config.demo?'<span class="demo-tag">演示</span>':''}</div>${tool('phone','remote','远程连接')}${tool('chart','usage-all','用量总览与分账号')}${tool('settings','settings','设置')}</header>`;
+    return `<header class="header"><div class="brand pywebview-drag-region">${brandMark()}${multi?'全平台 ⌄':'ChatGPTnx'}<button class="mq-mode" aria-label="切换到${multi?'ChatGPT':'全平台'}首页" data-action="home-mode" title="切换到${multi?'ChatGPT':'全平台'}首页"></button>${config.demo?'<span class="demo-tag">演示</span>':''}</div>${tool('phone','remote','远程连接')}${tool('chart','usage-all','用量总览与分账号')}${tool('settings','settings','设置')}</header>`;
   }
   function relayButton(a=relay()) {
     if (!data.accounts.length) return '';
@@ -732,16 +777,17 @@
   async function performPoll() {
     try{
       const settingsTicket=preferences.readTicket();
-      const preload=!ui.agentUsage||(!ui.page&&ui.days===30&&ui.agentUsage.pending);
+      const preload=(multi&&!ui.page)||!ui.agentUsage||(!ui.page&&ui.days===30&&ui.agentUsage.pending);
       const value=await api('get_data',Boolean(preload));if(!value||!Array.isArray(value.accounts))throw new Error('状态格式不正确');
+      const homeChanged=multi&&!ui.page&&value.agent_usage&&JSON.stringify(ui.agentUsage)!==JSON.stringify(value.agent_usage);
       if(value.agent_usage){
-        if(ui.days===30&&!ui.page){ui.agentUsage=value.agent_usage;ui.agentUsageDays=30;}
+        if((multi||ui.days===30)&&!ui.page){ui.agentUsage=value.agent_usage;ui.agentUsageDays=30;}
         delete value.agent_usage;
       }
       const previousAddStatus=data.add_login_status,revealAdd=workflowResume,recovered=!!bridgeError;
       const prev=JSON.stringify(data);data={...value,settings:{...defaults,...value.settings}};preferences.reconcile(data,settingsTicket);connected=true;bridgeError='';workflowResume=false;
       applyAppearance(data.settings.appearance);
-      let extraChanged=false;
+      let extraChanged=homeChanged;
       const ticket=navigation.ticket(),period=ui.days;
       const usageRevision=Number(value.usage_revision||0);
       if(ui.page?.startsWith('usage') && (ui.usage==null || usageRevision!==ui.usageRevision)) {
@@ -1041,6 +1087,10 @@
           await run('retry_resume_task',b.dataset.revision,val,true);
         break;
       case 'retry-resume-task':await run('retry_resume_task',b.dataset.revision,val);break;
+      case 'home-mode':
+        multi=!multi;
+        try { localStorage.setItem(modeKey,multi?'multi':'chat'); } catch {}
+        renderHome();if(multi)poll();break;
       case 'home':closeSheet();break;
       case 'detail':show('detail',target);break;
       case 'toggle-reset-credits':disclose(()=>{resetConfirmation=null;if(ui.resetExpanded.has(target))ui.resetExpanded.delete(target);else {ui.resetExpanded.add(target);ui.vaultExpanded.delete(target);clearCredentialForms();ui.disclosures.delete('meta:'+target);}renderSheet();});break;
@@ -1188,9 +1238,13 @@
         if(result?.accepted){resetSubmission=result.operation_id;await poll(true);}
         break;}
       case 'back':back();break;
-      case 'relay':await requestSwitch(relay()?.email,'relay');break;
+      case 'relay':
+        if(config.demo&&b.closest('.mq-top')){await run('relay',relay()?.email);break;}
+        await requestSwitch(relay()?.email,'relay');break;
       case 'launch-chatgpt':await run('launch_chatgpt');break;
-      case 'switch':await requestSwitch(target);break;
+      case 'switch':
+        if(config.demo&&b.closest('.mq-chat')){await run('switch',target);break;}
+        await requestSwitch(target);break;
       case 'execute-switch':await executeSwitch(target,b);break;
       case 'toggle':preferences.set(b.dataset.key,!data.settings[b.dataset.key]);break;
       case 'auto-relay-account':preferences.set('account:'+target,b.getAttribute('aria-checked')!=='true');break;
