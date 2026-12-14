@@ -70,10 +70,13 @@
       ${actionButton({action:'home-scan',content:icon('refresh',scanning?'spinner':'')+label,tone:'primary',attrs:scanning?'disabled':''})}
     </section>`;
   }
+  // Cached agent reports are untrusted: only a number or a non-blank numeric
+  // string carries a quota. null, whitespace, arrays, objects and booleans are
+  // unknown, so a real 0 stays 0% while everything else renders as —.
+  const quotaNumber=value=>typeof value==='number'?value:
+    typeof value==='string'&&value.trim()!==''?Number(value):NaN;
   function meter(label,value,time) {
-    // Cached agent reports are untrusted: a missing, blank or boolean fraction is
-    // unknown, never 0%, and only a finite number is drawn as a percentage.
-    const number=value==null||value===''||typeof value==='boolean'?NaN:Number(value);
+    const number=quotaNumber(value);
     const pct=Number.isFinite(number)?Math.max(0,Math.min(100,Math.round(number))):null;
     return `<span class="mq-meter ${pct!==null&&pct<=20?'low danger':''}" title="${esc(label)} · ${time?'重置 '+compactReset(time):'重置时间未知'}"><em>${esc(label)}</em><span class="track"><span style="width:${pct||0}%"></span></span><b>${pct===null?'—':pct+'%'}</b></span>`;
   }
@@ -105,10 +108,10 @@
     const groups=Array.isArray(r.quota?.groups)?r.quota.groups.filter(element):[];
     const stale=r.quota?.stale||r.active===false&&groups.length>0;
     const buckets=g=>Array.isArray(g.buckets)?g.buckets.filter(element):[];
-    // Scale only a real fraction: null must stay unknown instead of becoming 0%.
+    // Scale only a real fraction; anything else stays unknown instead of 0%.
     const percent=w=>{
-      const fraction=w.remaining_fraction;
-      return fraction==null||fraction===''||typeof fraction==='boolean'?fraction:Number(fraction)*100;
+      const fraction=quotaNumber(w.remaining_fraction);
+      return Number.isFinite(fraction)?fraction*100:NaN;
     };
     let lines=groups.map(g=>`<span class="mq-line">${g.name?`<span class="mq-model">${esc(g.name)}</span>`:''}${buckets(g).map(w=>
       meter(w.window==='weekly'?'周':w.window==='mcp'?'MCP':w.window,percent(w),Date.parse(w.reset_time)/1000)).join('')}</span>`).join('');

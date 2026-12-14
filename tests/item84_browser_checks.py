@@ -123,8 +123,9 @@ def check(browser, explorer):
     frame.locator('#home .current-card').wait_for()
     toggle(False)
     frame.locator('[data-platform=dsh]').wait_for()
-    # A cached report is untrusted input: null or blank fractions stay unknown
-    # (never 0%), and null members inside groups/buckets must not break the panel.
+    # A cached report is untrusted input: only a number or a non-blank numeric
+    # string is a quota, null members inside groups/buckets must not break the
+    # panel, and a real 0 still renders 0%.
     frame.locator('body').evaluate('''() => {
         const call = NXDemo.call;
         NXDemo.call = async (method, ...args) => {
@@ -137,7 +138,15 @@ def check(browser, explorer):
                         {window: '5h', remaining_fraction: null, reset_time: null},
                         {window: 'weekly', remaining_fraction: undefined},
                         {window: 'mcp', remaining_fraction: ''},
+                        {window: '5h', remaining_fraction: '   '},
+                        {window: '5h', remaining_fraction: []},
+                        {window: '5h', remaining_fraction: [0]},
+                        {window: '5h', remaining_fraction: {}},
+                        {window: '5h', remaining_fraction: true},
+                        {window: '5h', remaining_fraction: 0, reset_time: null},
+                        {window: '5h', remaining_fraction: '0'},
                         {window: '5h', remaining_fraction: 0.5, reset_time: null},
+                        {window: '5h', remaining_fraction: '0.5'},
                     ]}]},
                 }]};
             }
@@ -148,7 +157,8 @@ def check(browser, explorer):
     guard = frame.locator('[data-platform=claude]')
     guard.wait_for()
     assert guard.locator('.mq-agent .mq-line').count() == 2
-    assert guard.locator('.mq-meter b').evaluate_all('es=>es.map(e=>e.textContent)') == ['—', '—', '—', '50%']
+    assert guard.locator('.mq-meter b').evaluate_all('es=>es.map(e=>e.textContent)') == [
+        '—', '—', '—', '—', '—', '—', '—', '—', '0%', '0%', '50%', '50%']
     assert 'NaN' not in guard.inner_text()
     assert '本地连接中断' not in frame.locator('#home').inner_text()
     page.close()
