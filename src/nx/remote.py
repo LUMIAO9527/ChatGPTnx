@@ -126,6 +126,10 @@ class Remote(Streams):
         self.windows_allowed = set()
         self.window_pending = {}
         self.devices_retry = set()
+        # Device ids the owner removed. Written to devices.json (independent of
+        # paired.dat) before anything else, so a session can never be restored
+        # for a revoked device, whatever happened to the authorization store.
+        self.revoked_ids = []
         self.preferred_mode = ''
         self.changes = 0
         self.pair_card = self.child = self.grant = None
@@ -166,7 +170,44 @@ class Remote(Streams):
         self.save_meta()
 
     def save_meta(self):
-        private_json(self.root/'devices.json', dict(id_scheme=3, preferred_mode=self.preferred_mode, relay_url=self.relay_url, key=self.key, devices=self.devices, enabled=self.enabled, windowApps=sorted(self.windows_allowed)))
+        private_json(self.root/'devices.json', dict(id_scheme=3, preferred_mode=self.preferred_mode, relay_url=self.relay_url, key=self.key, devices=self.devices, enabled=self.enabled, windowApps=sorted(self.windows_allowed), revoked=list(self.revoked_ids)))
+
+    def revoke_device(self, ident):
+        """Remove one device durably, refusing to hide a failure.
+
+        1. tombstones the id in devices.json (independent of paired.dat),
+        2. revokes the live sessions so the phone is dead right now,
+        3. commits the authorization store, and only then
+        4. drops the device row.
+        A failure keeps the state consistent with what is on disk and returns a
+        message the owner can act on; the tombstone alone already stops a
+        restore, so no retry is needed for security, only for tidiness.
+        """
+        require(isinstance(ident,str) and ident)
+        if ident not in self.revoked_ids:
+            self.revoked_ids.append(ident)
+            del self.revoked_ids[:-64]
+        try:
+            self.save_meta()
+        except OSError:
+            self.revoked_ids = [value for value in self.revoked_ids if value!=ident]
+            self.devices_retry.add(ident)
+            return '移除失败：无法写入设备列表，请再次点移除重试'
+        self.auth.sessions = {k:v for k,v in self.auth.sessions.items() if v['device']!=ident}
+        self.devices_retry.discard(ident)
+        self.monitor()
+        try:
+            self.save_paired()
+        except OSError:
+            self.devices_retry.add(ident)
+            return '已吊销该设备，但无法写入已配对设备记录，请再次点移除重试'
+        if ident in self.devices:
+            self.devices.pop(ident)
+            try:
+                self.save_meta()
+            except OSError:
+                return '已移除设备，但设备列表保存失败，请重启后再次移除'
+        return ''
 
     def persist(self):
         """Commit sessions and slot keys now; callers must see a failure."""
@@ -191,11 +232,16 @@ class Remote(Streams):
                     and envelope.get('protection')=='dpapi-current-user')
             payload = json.loads(credentials.decode_credential_bytes(raw))
             require(payload.get('version')==1 and isinstance(payload.get('sessions'),list))
-            rows = []
+            rows, stale = [], False
             for row in payload['sessions']:
                 if not isinstance(row,dict):
                     continue
                 device = self.devices.get(row.get('device'))
+                # A revoked id is refused even when its row is still listed and
+                # even when the store still holds an older authorization.
+                if row.get('device') in self.revoked_ids:
+                    stale = True
+                    continue
                 # A device row that was removed, renamed or re-paired elsewhere
                 # must not be resurrected from an older document.
                 if not isinstance(device,dict) or device.get('mode')!=row.get('mode'):
@@ -209,7 +255,14 @@ class Remote(Streams):
                         slots[name] = Slot.restore(self.relay_url,host,(payload.get('slots') or {})[name])
                     except Exception:
                         continue
-            return self.auth.restore(rows,slots)
+            restored = self.auth.restore(rows,slots)
+            if stale:
+                # Best effort: leave the store without the revoked sessions.
+                try:
+                    self.save_paired()
+                except OSError:
+                    pass
+            return restored
         except FileNotFoundError:
             return 0
         except Exception:
@@ -222,6 +275,10 @@ class Remote(Streams):
                 data = json.loads(assert_safe_path(path).read_bytes())
                 require(data['id_scheme'] in (2,3) and isinstance(data['key'],str) and isinstance(data['devices'],dict))
                 self.key,self.devices,self.enabled = data['key'],data['devices'],data['enabled'] is True
+                revoked = data.get('revoked')
+                if isinstance(revoked,list):
+                    self.revoked_ids = [value for value in revoked
+                                        if isinstance(value,str) and 0<len(value)<=96][-64:]
                 apps = data.get('windowApps')
                 if isinstance(apps,list):
                     self.windows_allowed = {normalize(name) for name in apps
@@ -620,26 +677,7 @@ class Remote(Streams):
                         row['name'] = data['name'][:100]
                         self.save()
                     else:
-                        # 1. revoke in memory so the phone is dead right now,
-                        # 2. commit that revocation to the store, and only then
-                        # 3. drop the device row. A failed store write keeps the
-                        # row so the owner can retry instead of hiding a device
-                        # that would come back after a restart.
-                        self.auth.sessions = {k:v for k,v in self.auth.sessions.items()
-                                              if v['device']!=ident}
-                        self.monitor()
-                        try:
-                            self.save_paired()
-                        except OSError:
-                            self.devices_retry.add(ident)
-                            error = '移除失败：无法写入已配对设备记录，请再次点移除重试'
-                        else:
-                            self.devices.pop(ident)
-                            self.devices_retry.discard(ident)
-                            try:
-                                self.save_meta()
-                            except OSError:
-                                error = '已移除设备，但设备列表保存失败，请重启后再次移除'
+                        error = self.revoke_device(ident)
                 if not self.auth.ticket:
                     self.pair_card = None
             self.collect()
@@ -672,4 +710,5 @@ class Remote(Streams):
                          for r in self.devices.values()],
                 windowApps=[dict(app=path,label=row['label'],name=row['name'])
                             for path,row in sorted(self.window_pending.items())],
-                sharing=dict(name=self.devices[g.device]['name'],window=g.item[-1],control=bool(g.lease)) if g else None)
+                sharing=dict(name=self.devices[g.device]['name'],window=g.item[-2],
+                             control=bool(g.lease)) if g else None)

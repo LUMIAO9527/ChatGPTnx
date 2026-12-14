@@ -138,6 +138,8 @@ class Persistence(unittest.TestCase):
         r.save()
         r.request('revoke', dict(deviceId=session['device']))
         self.assertFalse(r.auth.sessions)
+        meta = json.loads((r.root/'devices.json').read_text(encoding='utf-8'))
+        self.assertIn(session['device'], meta['revoked'])
         # The document is overwritten atomically with an empty session list,
         # so a stale copy can never outlive the revocation.
         envelope = json.loads((r.root / 'paired.dat').read_bytes())
@@ -211,25 +213,23 @@ class Revocation(unittest.TestCase):
             restored.auth.session('relay', secret_a)
         self.assertIs(restored.auth.session('relay', secret_b)['slot'].__class__, Slot)
 
-    def test_a_failed_metadata_write_still_leaves_the_device_revoked(self):
+    def test_a_failed_metadata_write_changes_nothing(self):
         r, secret, slot, session = machine(self.root)
-        other, _, _ = add_phone(r, 'phone-b')
+        add_phone(r, 'phone-b')
         r.save()
         with patch('nx.remote.private_json', side_effect=OSError('disk full')):
             state = r.request('revoke', dict(deviceId='phone'))
-        # The authorization document was already committed, so the device is
-        # gone from memory and the caller is told the list could not be saved.
-        self.assertIn('保存失败', state['error'])
-        self.assertNotIn('phone', r.devices)
-        self.assertFalse([s for s in r.auth.sessions.values() if s['device'] == 'phone'])
-        # A restart cannot resurrect the phone: the store no longer has it,
-        # and a stale metadata row alone carries no authorization.
+        # The tombstone could not be written, so nothing is revoked at all:
+        # the device stays paired, the phone keeps working and the owner is
+        # told to retry instead of getting a half-applied state.
+        self.assertIn('移除失败', state['error'])
+        self.assertIn('phone', r.devices)
+        self.assertTrue(next(d for d in state['devices'] if d['id'] == 'phone')['retry'])
+        self.assertEqual(r.auth.session('relay', secret)['device'], 'phone')
         restarted = restart(self.root)
-        self.assertFalse([s for s in restarted.auth.sessions.values() if s['device'] == 'phone'])
-        with self.assertRaises(PermissionError):
-            restarted.auth.session('relay', secret)
+        self.assertEqual(len(restarted.auth.sessions), 2)
 
-    def test_a_failed_store_write_keeps_the_device_for_a_retry(self):
+    def test_a_failed_store_write_still_revokes_after_a_restart(self):
         r, secret, slot, session = machine(self.root)
         real = credentials.write_credential_bytes
         def failing(path, data, **kwargs):
@@ -238,32 +238,29 @@ class Revocation(unittest.TestCase):
             return real(path, data, **kwargs)
         with patch('nx.remote.credentials.write_credential_bytes', side_effect=failing):
             state = r.request('revoke', dict(deviceId='phone'))
-        # Revoked immediately, but the row stays so the owner can retry.
-        self.assertFalse([s for s in r.auth.sessions.values() if s['device'] == 'phone'])
+        # Dead immediately, and the row stays only so the owner can tidy up.
         with self.assertRaises(PermissionError):
             r.auth.session('relay', secret)
-        self.assertIn('phone', r.devices)
-        self.assertIn('移除失败', state['error'])
+        self.assertIn('已吊销', state['error'])
         self.assertTrue(next(d for d in state['devices'] if d['id'] == 'phone')['retry'])
-        # The store still holds the old authorization: a restart alone must
-        # not look like a successful removal, and the phone keeps working.
-        reopened = restart(self.root)
-        self.assertEqual(len(reopened.auth.sessions), 1)
-        # Retrying the removal once the disk accepts writes finishes the job.
-        retried = Remote(SimpleNamespace(data=self.root, resources=self.root))
-        retried.bridge = Mock()
-        retried.devices = dict(r.devices)
-        retried.auth = r.auth
-        retried.windows_allowed = set(r.windows_allowed)
-        state = retried.request('revoke', dict(deviceId='phone'))
-        self.assertNotIn('phone', retried.devices)
-        self.assertEqual(state['error'], '')
-        self.assertFalse(state['devices'])
-        self.assertFalse([s for s in retried.auth.sessions.values() if s['device'] == 'phone'])
+        # The store still holds the old authorization; only the tombstone in
+        # devices.json stands between that document and a restored session.
+        stored = json.loads(credentials.decode_credential_bytes(
+            credentials.assert_safe_path(r.root/'paired.dat').read_bytes()))
+        self.assertEqual(len(stored['sessions']), 1)
         restarted = restart(self.root)
         self.assertFalse(restarted.auth.sessions)
         with self.assertRaises(PermissionError):
             restarted.auth.session('relay', secret)
+        # Restoring also pruned the stale authorization from the store.
+        pruned = json.loads(credentials.decode_credential_bytes(
+            credentials.assert_safe_path(restarted.root/'paired.dat').read_bytes()))
+        self.assertEqual(pruned['sessions'], [])
+        # Retrying now only removes the leftover row; no new scan is needed.
+        state = restarted.request('revoke', dict(deviceId='phone'))
+        self.assertEqual(state['error'], '')
+        self.assertFalse(state['devices'])
+        self.assertFalse(restart(self.root).auth.sessions)
 
     def test_a_stale_document_cannot_resurrect_a_removed_device(self):
         r, secret, slot, session = machine(self.root)

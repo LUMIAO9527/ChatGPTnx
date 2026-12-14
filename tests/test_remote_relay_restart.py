@@ -168,6 +168,10 @@ class Restart(unittest.TestCase):
                                            "els => els.slice(1).map(e => [e.value, e.textContent])")
         self.assertGreaterEqual(len(labels), 1)
         self.assertTrue(all(label for _, label in labels))
+        for _, label in labels:
+            self.assertNotIn('\\',label)
+            self.assertNotIn('/',label)
+            self.assertNotIn(os.sep,label)
         self.assertNotIn('暂无可用窗口', page.locator('#windows').inner_text())
         # 2. Selecting a real window starts the frame stream for that window.
         #    Capture and desktop metrics are stubbed so the assertion does not

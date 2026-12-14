@@ -130,12 +130,11 @@ def install_roots():
     download folder can carry the same file name.
     """
     if not _roots:
+        # Only directories a normal user cannot write to. Per-user install
+        # roots (LOCALAPPDATA\Programs, LOCALAPPDATA\Microsoft\WindowsApps) are
+        # deliberately absent: anything there needs one explicit approval.
         candidates = [os.environ.get(key) for key in
-                      ('ProgramW6432','ProgramFiles','ProgramFiles(x86)','WINDIR')]
-        local = os.environ.get('LOCALAPPDATA')
-        if local:
-            candidates.append(os.path.join(local,'Programs'))
-            candidates.append(os.path.join(local,'Microsoft','WindowsApps'))
+                      ('ProgramW6432','ProgramFiles','ProgramFiles(x86)','SystemRoot','WINDIR')]
         _roots.extend(normalize(root)+os.sep for root in candidates
                       if root and os.path.isdir(root))
     return tuple(_roots)

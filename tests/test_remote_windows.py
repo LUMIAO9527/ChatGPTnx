@@ -137,9 +137,21 @@ class WindowTests(unittest.TestCase):
         copied = r'C:\Users\someone\Downloads\chrome.exe'
         self.assertTrue(rw.trusted_app(installed))
         self.assertTrue(rw.trusted_app(r'C:\PROGRAM FILES\Google\Chrome\Application\CHROME.EXE'))
+        self.assertTrue(rw.trusted_app(r'C:\Windows\System32\notepad.exe'))
         self.assertFalse(rw.trusted_app(copied))
         self.assertFalse(rw.trusted_app(r'C:\Program Files\Google\Vault.exe'))
         self.assertFalse(rw.trusted_app(r'C:\Program Files\Google\notepad.exe.bak'))
+
+    def test_user_writable_install_locations_are_never_trusted(self):
+        # A per-user install root is writable by any process of this user, so
+        # those apps need one explicit desktop approval instead.
+        for path in (r'C:\Users\someone\AppData\Local\Programs\orca\orca.exe',
+                     r'C:\Users\someone\AppData\Local\Programs\Microsoft VS Code\Code.exe',
+                     r'C:\Users\someone\AppData\Local\Microsoft\WindowsApps\wt.exe',
+                     r'C:\Users\someone\AppData\Roaming\npm\codex.exe'):
+            self.assertFalse(rw.trusted_app(path), path)
+        for root in rw.install_roots():
+            self.assertNotIn('appdata',root)
         # Case and aliasing cannot change the identity of a file.
         self.assertEqual(rw.normalize(r'C:\Program Files\X\Y.EXE'),
                          rw.normalize(r'c:\program files\x\y.exe'))

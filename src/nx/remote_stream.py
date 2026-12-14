@@ -23,6 +23,12 @@ def packet(image, header, edge):
     raise ValueError('frame budget')
 
 
+def window_rows(choices):
+    """Phone-facing rows: friendly app name plus a stable suffix, never a path."""
+    return [dict(id=key,label=item[-2]+' · '+str(index+1),control=True)
+            for index,(key,item) in enumerate(choices.items())]
+
+
 class Streams:
     def live(self, session):
         self.auth.expire()
@@ -90,8 +96,7 @@ class Streams:
                 if 'choices' in s and not (shared and g.stream) and time.monotonic() >= scan:
                     choices = self.window_choices(s)
                     scan = time.monotonic()+3
-                rows = [dict(id=k,label=v[-1]+' · '+str(i+1),control=True)
-                        for i,(k,v) in enumerate(choices.items())]
+                rows = window_rows(choices)
                 state = dict(type='list', windows=rows, autoEnter=s['autoEnter'],
                              supported=self.supported, controlled=bool(shared and g.lease),
                              stopped=bool(s.get('windowsStopped')),

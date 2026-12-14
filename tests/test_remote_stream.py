@@ -1,3 +1,4 @@
+import os
 import unittest
 import json
 from unittest.mock import Mock, patch
@@ -57,6 +58,18 @@ class StreamTests(unittest.TestCase):
                 r.command(s,dict(type='hideWindows'))
                 self.assertNotIn('choices',s)
                 self.assertNotIn('windowsNote',s)
+
+    def test_phone_labels_are_application_names_never_paths(self):
+        from nx.remote_stream import window_rows
+        choices = {'a':(1,2,3,4,'Chrome',r'C:\Program Files\Google\Chrome\Application\chrome.exe'),
+                   'b':(5,6,7,8,'Vault',r'C:\Users\someone\Downloads\vault.exe')}
+        rows = window_rows(choices)
+        self.assertEqual([row['label'] for row in rows],['Chrome · 1','Vault · 2'])
+        for row in rows:
+            self.assertNotIn(os.sep,row['label'])
+            self.assertNotIn('\\',row['label'])
+            self.assertNotIn('/',row['label'])
+            self.assertNotIn('program files',row['label'].lower())
 
     def test_an_unknown_application_needs_the_desktop_owner(self):
         import time

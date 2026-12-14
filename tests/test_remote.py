@@ -78,6 +78,13 @@ class Lifecycle(unittest.TestCase):
                 r.request('recheck')
                 self.assertFalse(r.routes)
 
+    def test_sharing_state_uses_the_application_label(self):
+        with fixture() as r:
+            r.devices['p'] = dict(id='p', name='手机')
+            r.grant = Mock(device='p', item=(11,1,2,3,'Orca',r'C:\Program Files\X\orca.exe'),
+                           lease=None)
+            self.assertEqual(r.snapshot('')['sharing']['window'], 'Orca')
+
     def test_last_revocation_closes_port(self):
         with fixture() as r:
             args=('wifi',r.origin,'localhost','test')
