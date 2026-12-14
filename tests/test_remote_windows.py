@@ -9,6 +9,27 @@ from ctypes.wintypes import RECT
 
 
 class WindowTests(unittest.TestCase):
+    def test_catalogue_without_frozen_win32timezone(self):
+        # Synthetic HWND, real process handle and creation-time query.
+        pid = rw.os.getpid()
+        with (patch.dict('sys.modules', {'win32timezone': None}),
+              patch.object(rw, 'gui') as gui,
+              patch.object(rw, 'dwm') as dwm,
+              patch.object(rw.os, 'getpid', return_value=rw.os.getppid()),
+              patch.object(rw.win32process, 'GetWindowThreadProcessId', return_value=(1, pid)),
+              patch.object(rw.win32security, 'GetTokenInformation', return_value=0) as info):
+            sid = rw.win32security.LookupAccountName(None, rw.win32api.GetUserName())[0]
+            info.side_effect = lambda _, key: (sid, 0) if key == rw.win32security.TokenUser else 0
+            gui.EnumWindows.side_effect = lambda cb, arg: cb(42, arg)
+            gui.IsIconic.return_value = False
+            gui.GetWindowLong.return_value = gui.GetWindow.return_value = 0
+            gui.GetClassName.return_value = 'Fixture'
+            gui.GetWindowText.return_value = 'Document'
+            dwm.return_value.value = 0
+            first = catalogue({})
+            self.assertEqual(len(first), 1)
+            self.assertEqual(catalogue(first), first)
+
     def test_optional_capture(self):
         import nx.remote_capture as capture
         for error in (OSError, AttributeError):

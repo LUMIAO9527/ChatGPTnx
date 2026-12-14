@@ -218,7 +218,12 @@ def identity(hwnd):
             require(not win32security.GetTokenInformation(token,win32security.TokenElevation))
             require(win32security.GetTokenInformation(token,win32security.TokenUser)[0]
                     == win32security.LookupAccountName(None,win32api.GetUserName())[0])
-        created = win32process.GetProcessTimes(process)['CreationTime']
+        # Identity needs raw FILETIME ticks. pywin32's datetime conversion
+        # dynamically imports win32timezone, absent in frozen builds.
+        start, end, kernel, user = (w.FILETIME() for _ in range(4))
+        require(c.windll.kernel32.GetProcessTimes(
+            w.HANDLE(int(process)), c.byref(start), c.byref(end), c.byref(kernel), c.byref(user)))
+        created = (start.dwHighDateTime << 32) | start.dwLowDateTime
     return hwnd,tid,pid,created,label(name),path
 
 
