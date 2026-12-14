@@ -93,6 +93,8 @@
       <div class="mq-head"><span class="agent-mark" aria-hidden="true">${mark}</span><strong>${esc(homeLabels[platform]||platform)}</strong>${extra}</div>
       ${body}</section>`;
   }
+  const compactTokens=new Intl.NumberFormat('en-US',{notation:'compact',maximumFractionDigits:2});
+  const money=new Intl.NumberFormat('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
   function walletRows(r) {
     const route=({tsinghua:'清华',official:'DeepSeek 官方',custom:'自定义'})[r.route];
     const amounts=[...(r.wallets||[]).map(w=>[w.kind==='bonus'?'官方赠金':'官方充值',w]),
@@ -100,7 +102,12 @@
     const status=({'signed-out':'未登录',failed:'读取失败',pending:'读取中'})[r.wallet_status];
     return (route?`<span class="mq-line">默认推理<b>${route}</b></span>`:'')+
       (status?`<span class="mq-line">官方钱包<small>${status}</small></span>`:'')+
-      amounts.map(([label,w])=>`<span class="mq-line">${label}${w.kind&&status?' · 上次':''}<b>${esc(({CNY:'¥',USD:'$'})[w.currency]||w.currency)}${esc(w.amount)}</b></span>`).join('');
+      amounts.map(([label,w])=>{
+        const amount=quotaNumber(w.amount);
+        const currency=({CNY:'¥',USD:'$'})[w.currency]||w.currency;
+        const value=Number.isFinite(amount)?esc(currency)+money.format(amount):'—';
+        return `<span class="mq-line">${label}${w.kind&&status?' · 上次':''}<b>${value}</b></span>`;
+      }).join('');
   }
   function agentRow(r) {
     // A malformed cache entry must cost this one row, never the whole panel.
@@ -116,20 +123,33 @@
     let lines=groups.map(g=>`<span class="mq-line">${g.name?`<span class="mq-model">${esc(g.name)}</span>`:''}${buckets(g).map(w=>
       meter(w.window==='weekly'?'周':w.window==='mcp'?'MCP':w.window,percent(w),Date.parse(w.reset_time)/1000)).join('')}</span>`).join('');
     if(r.platform==='dsh')lines=walletRows(r);
-    const usage=!lines&&Number(r.lifetime_tokens)>0;
-    if(usage)lines=`<span class="mq-line">本机累计<b>${Number(r.lifetime_tokens).toLocaleString('en-US')} tokens</b></span>`;
+    const tokens=quotaNumber(r.lifetime_tokens);
+    if(!lines&&Number.isFinite(tokens)&&tokens>0)
+      lines=`<span class="mq-line">本机累计<b>${compactTokens.format(tokens)} tokens</b></span>`;
     if(!lines&&r.active==null)return '';
     const note=stale?'上次查询':r.active?'当前':!lines?'未查询':'';
-    const account=r.platform==='zcode'&&r.name==='本机用量'?'本机账号':r.name;
-    return `<button class="mq-agent" data-action="usage-account" data-email="agent:${esc(r.id)}">
-      <span class="mq-line"><strong>${esc(account)}</strong><small>${note}</small></span>${lines}</button>`;
+    const action=`class="mq-agent" data-action="usage-account" data-email="agent:${esc(r.id)}"`;
+    return {action, lines, name:r.name, note};
+  }
+  function agentCard(platform,rows) {
+    const first=rows[0];
+    if(rows.length===1&&first.lines&&['本机账号','本机用量','本机订阅账号'].includes(first.name)){
+      const label=esc(homeLabels[platform]||platform);
+      const detail=`<button ${first.action} aria-label="查看 ${label} 用量">${first.note}${icon('chevron')}</button>`;
+      return platformCard(platform,first.lines,detail);
+    }
+    return platformCard(platform,rows.map(({action,name,note,lines})=>
+      `<button ${action}><span class="mq-line"><strong>${esc(name)}</strong><small>${note}</small></span>${lines}</button>`
+    ).join(''));
   }
   function multiHome(c,accounts) {
     const next=relay(),cards=new Map();
     for(const r of ui.agentUsage?.rows||[]){
       if(r.platform==='codex')continue;
       const row=agentRow(r);
-      if(row)cards.set(r.platform,(cards.get(r.platform)||'')+row);
+      if(!row)continue;
+      if(!cards.has(r.platform))cards.set(r.platform,[]);
+      cards.get(r.platform).push(row);
     }
     const others=accounts.slice().sort((a,b)=>Number(b===next)-Number(a===next));
     const detail=a=>`data-action="detail" data-email="${esc(a.email)}"`;
@@ -139,13 +159,15 @@
       </div>`+others.map(a=>`<div class="mq-chat">
         <button class="mq-line" ${detail(a)}><strong>${esc(name(a))}</strong>${chatMeters(a)}</button>
         <button data-action="switch" data-email="${esc(a.email)}" aria-label="切换到${esc(name(a))}" ${disabled()}>${icon('arrow')}</button></div>`).join('');
-    const all=`<button data-action="quota-overview">查看全部 ${icon('chevron')}</button>`;
+    const refresh=next?`<button data-action="refresh" aria-label="刷新全部额度" title="刷新全部额度"
+      aria-busy="${scanning}" ${scanning?'disabled':disabled()}>${icon('refresh',scanning?'spinner':'')}</button>`:'';
+    const all=refresh+`<button data-action="quota-overview">查看全部 ${icon('chevron')}</button>`;
     const guide=!scanned&&(config.demo||!cards.size);
     const order=[...Object.keys(homeLabels),...cards.keys()];
     const platforms=[...cards.keys()].sort((a,b)=>order.indexOf(a)-order.indexOf(b));
     return header()+statusRegion(notice())+`<section class="mq-list">
-      ${platformCard('codex',chat,all)}${guide?scanGuide():platforms.map(p=>platformCard(p,cards.get(p))).join('')}
-      ${!guide&&!cards.size?`<p class="mq-empty">${scanning||ui.agentUsage?.pending?'正在扫描…':'暂未发现其他 Agent，可点击下方刷新重试'}</p>`:''}</section>`+footer(true);
+      ${platformCard('codex',chat,all)}${guide?scanGuide():platforms.map(p=>agentCard(p,cards.get(p))).join('')}
+      ${!guide&&!cards.size?`<p class="mq-empty">${scanning||ui.agentUsage?.pending?'正在扫描…':'暂未发现其他 Agent，可点击上方刷新重试'}</p>`:''}</section>`;
   }
   function homeContent() {
     const c=current()||(data.adding?data.accounts.find(a=>a.email===data.add_state?.previous):null);
@@ -171,6 +193,7 @@
   const app = $('#app');
   app.innerHTML = '<main id="home"></main><section id="sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden></section><div id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>';
   const home = $('#home'), sheet = $('#sheet');
+  window.NXRuntime.installScrollFades(app);
   // Pages that show one account's own saved password and 2FA through the vault.
   const credentialPages = new Set(['detail', 'reauth']);
   // Keep inline disclosure headings in place when the natural scroll range shrinks.
@@ -335,10 +358,9 @@
   function accountRow(a) {
     return `<button class="row" data-action="detail" data-email="${esc(a.email)}">${avatar(a)}<span class="meta"><strong class="account-name" title="${esc(name(a))}">${esc(name(a))}</strong><small>${esc(plan(a.plan))}</small></span>${quotaColumns(a)}</button>`;
   }
-  function footer(agents=false) {
-    const checking=agents&&scanning;
-    const refreshing=checking||data.operation?.kind==='refresh';
-    return `<footer class="footer slim">${actionButton({content:icon('refresh',refreshing?'spinner':'')+`<span>${checking?'正在扫描…':refreshing?esc(data.operation.phase):age(data.updated)}</span>`,action:'refresh',label:'刷新全部额度',className:'refresh-status',attrs:checking?'disabled':disabled()})}${actionButton({content:icon('plus')+'添加账号',action:'add',className:'add',attrs:disabled()})}</footer>`;
+  function footer() {
+    const refreshing=data.operation?.kind==='refresh';
+    return `<footer class="footer slim">${actionButton({content:icon('refresh',refreshing?'spinner':'')+`<span>${refreshing?esc(data.operation.phase):age(data.updated)}</span>`,action:'refresh',label:'刷新全部额度',className:'refresh-status',attrs:disabled()})}${actionButton({content:icon('plus')+'添加账号',action:'add',className:'add',attrs:disabled()})}</footer>`;
   }
   const quotaValue=(a,minutes)=>remainingFor(a,minutes) ?? -1;
   const resetValue=(a,minutes)=>displayWindows(a).find(w=>duration(w)===minutes)?.resets_at ?? Number.MAX_SAFE_INTEGER;
@@ -687,7 +709,8 @@
         body=usageContent();foot='';break;
       }
       case 'quota-overview':
-        title='额度总览';body=quotaOverviewContent();cls='quota-overview-body';break;
+        title='额度总览';headActions=tool('plus','add','添加账号',disabled());
+        body=quotaOverviewContent();cls='quota-overview-body';break;
       case 'detail': {
         if(!a){closeSheet();return;}
         title='账号详情';

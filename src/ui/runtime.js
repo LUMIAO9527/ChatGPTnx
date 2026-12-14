@@ -24,7 +24,53 @@ window.NXRuntime = (() => {
       Object.entries(key).every(([k, v]) => node.dataset[k] === v)
     )?.focus({preventScroll: true});
   }
-  const scrollRegions = ['.sheet-body', '.account-list', '.mq-list', '.quota-overview-list', '.onboarding-main', '.update-notes-body'];
+  const scrollRegions = ['.sheet-body', '.account-list', '.mq-list', '.quota-overview-list',
+    '.onboarding-main', '.update-notes-body', '.update-context', '.update-description'];
+  function installScrollFades(root) {
+    const selector = scrollRegions.join(',');
+    function update(node) {
+      const height = node.clientHeight;
+      const range = height && /^(auto|scroll)$/.test(getComputedStyle(node).overflowY)
+        ? node.scrollHeight - height : 0;
+      const top = range > 2 && node.scrollTop > 2 ? '1' : '0';
+      const bottom = range > 2 && node.scrollTop < range - 2 ? '1' : '0';
+      if (node.dataset.fadeTop !== top) node.dataset.fadeTop = top;
+      if (node.dataset.fadeBottom !== bottom) node.dataset.fadeBottom = bottom;
+    }
+    // A disclosure can resize the contents without changing the viewport.
+    // Track both sizes and release removed nodes when a page is replaced.
+    const watched = new Set();
+    const sizes = new ResizeObserver(entries => {
+      const regions = new Set(entries.map(e => e.target.closest(selector)));
+      for (const region of regions) if (region) update(region);
+    });
+    function sync() {
+      const regions = root.querySelectorAll(selector);
+      const next = new Set();
+      for (const region of regions) {
+        next.add(region);
+        for (const child of region.children) next.add(child);
+      }
+      for (const node of watched) if (!next.has(node)) {
+        sizes.unobserve(node);
+        watched.delete(node);
+      }
+      for (const node of next) if (!watched.has(node)) {
+        sizes.observe(node);
+        watched.add(node);
+      }
+      regions.forEach(update);
+    }
+    root.addEventListener('scroll', event => {
+      if (event.target.matches(selector)) update(event.target);
+    }, {capture:true, passive:true});
+    let frame;
+    new MutationObserver(() => {
+      frame ??= requestAnimationFrame(() => { frame = null; sync(); });
+    }).observe(root, {subtree:true, childList:true, characterData:true,
+      attributes:true, attributeFilter:['hidden','open']});
+    sync();
+  }
   const captureScroll = root => scrollRegions.map(selector =>
     [selector, root.querySelector(selector)?.scrollTop || 0]);
   function restoreScroll(root, positions) {
@@ -65,6 +111,7 @@ window.NXRuntime = (() => {
         // composition, caret and validation state, as well as the actual node.
         if (!node.matches('.field')) {
           for (const attr of [...node.attributes]) {
+            if (attr.name === 'data-fade-top' || attr.name === 'data-fade-bottom') continue;
             if (attr.name === 'style' && (node.__nxMotionOwned||node.__nxDisclosureOwned)) continue;
             if(attr.name==='open'&&node.__nxDisclosureIntent!==undefined)continue;
             if(attr.name==='hidden'&&node.__nxDisclosureOwned)continue;
@@ -101,5 +148,5 @@ window.NXRuntime = (() => {
     window.NXDisclosure?.afterPatch(root);
     window.NXLocalMotion?.afterPatch(root,localPose);
   }
-  return {readEpoch, coalescedRefresh, focusKey, restoreFocus, captureScroll, restoreScroll, patchHTML};
+  return {readEpoch, coalescedRefresh, focusKey, restoreFocus, captureScroll, restoreScroll, patchHTML, installScrollFades};
 })();
