@@ -11,15 +11,13 @@ DEFAULTS = {'appearance': 'system', 'window_material': 'glass', 'autostart': Fal
             'resume_transport': 'desktop_ui',
             'resume_source_thread_id': '',
             'notify_low': False, 'notify_reset_expiry': True, 'notify_credential': True,
-            'poll_minutes': 10, 'query_timeout': 45, 'query_workers': 2,
-            'home_mode': 'chatgpt', 'home_scanned': False}
+            'poll_minutes': 10, 'query_timeout': 45, 'query_workers': 2}
 # Legacy keys that no longer control anything. They stay recognized so an old
 # settings.json is read without errors, and they are dropped on the next save.
 LEGACY = ('orca_relay',)
 ENUMS = {'appearance': ('system', 'light', 'dark'),
          'window_material': ('glass', 'solid'),
-         'resume_transport': ('desktop_bridge', 'desktop_ui'),
-         'home_mode': ('chatgpt', 'multi')}
+         'resume_transport': ('desktop_bridge', 'desktop_ui')}
 RANGES = {'poll_minutes': (1, 1440), 'query_timeout': (5, 180), 'query_workers': (1, 2)}
 
 def valid_setting(key, value):

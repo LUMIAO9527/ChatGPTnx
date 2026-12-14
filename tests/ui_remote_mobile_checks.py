@@ -46,8 +46,18 @@ def mobile(browser,theme,out):
                 raise AssertionError('missing control watchdog reconnect')
             assert page.locator('.stats strong').all_text_contents()==['2','1','1','1']
             page.screenshot(path=out/f'mobile-console-{theme}.png')
+            remote.empty=True
             page.click('#view')
+            page.wait_for_selector('#hint:has-text("电脑当前没有可控制的窗口")')
+            assert '正在读取' not in page.inner_text('#windows')
+            remote.empty=False
+            if theme=='light':
+                remote.silent=True
+                page.click('#refresh')
+                page.wait_for_selector('#hint:has-text("读取超时")',timeout=7500)
+                remote.silent=False
             page.click('#refresh')
+            page.wait_for_selector('#hint:has-text("请选择窗口")')
             page.wait_for_timeout(150)
             assert any(m['type']=='windows' for m in remote.messages), 'refresh must re-read the desktop list'
             page.select_option('#windows','fixture')

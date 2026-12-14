@@ -79,6 +79,7 @@ function connect(){
     received=Date.now();
     const m=JSON.parse(e.data);
     if(m.status){
+      if(!online&&!$('#screen').hidden)win.open();
       online=true;$('#link').textContent=session.write?'在线':'只读';$('#link').className='live';
       status(m.status);
     }

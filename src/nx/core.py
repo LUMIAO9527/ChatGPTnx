@@ -2628,7 +2628,7 @@ class Service:
             return {'ok': False, 'error': '设置格式不合法'}
         writable = {'appearance', 'notify_low', 'notify_reset_expiry', 'notify_credential',
                     'auto_relay', 'early_anchor', 'task_continuation', 'resume_message',
-                    'terminal_profiles', 'home_mode', 'home_scanned'}
+                    'terminal_profiles'}
         if any(key not in writable or not valid_setting(key, value) for key, value in changes.items()):
             return {'ok': False, 'error': '设置项或值不合法'}
         allowed = changes

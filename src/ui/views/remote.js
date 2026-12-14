@@ -31,7 +31,7 @@ window.NXRemote = (() => {
     wifi:['Wi-Fi','局域网']
   };
   let state = {enabled:false, reason:'starting', devices:[], pair:null};
-  let expiredPair = null;
+  let expiredPair = null, pendingImage = null;
   let editing = null, removing = null, running = null, polling = false, generation = 0;
   let error = '', mode = 'tailscale', waitingForRoute = false;
   let freshDevice = '', freshTimer = 0;
@@ -52,6 +52,8 @@ window.NXRemote = (() => {
     return state.pairingReady && state.routes?.[mode]==='ready';
   }
   function currentPair() {
+    if (state.enabled && mode==='relay' && state.routes?.relay==='relay_idle' && expiredPair?.mode===mode)
+      return expiredPair;
     if (!canPair()) return null;
     if (state.pair?.mode===mode) return state.pair;
     // Keep the expired code on screen until it is refreshed: the overlay is
@@ -82,7 +84,7 @@ window.NXRemote = (() => {
     if (desktopStatus()==='connecting') return 'checking';
     if (!state.enabled) return 'off';
     if (reason==='ready') return 'ready';
-    if (reason==='network'||reason==='relay_connecting') return 'checking';
+    if (reason==='network'||reason==='relay_connecting'||reason==='relay_idle') return 'checking';
     return 'off';
   }
   function routeChoices(locked) {
@@ -156,7 +158,7 @@ window.NXRemote = (() => {
     const desktop = desktopStatus();
     const [label, hint] = desktopLabels[desktop] || desktopLabels.connecting;
     const locked = running || desktop==='switching' ? 'disabled' : '';
-    const desktopCard = `<section class="remote-card remote-session" aria-label="桌面连接与配对">
+    const desktopCard = `<section class="remote-card remote-session" id="remote-session" aria-label="桌面连接与配对">
       <div class="remote-desktop" data-state="${esc(desktop)}">
         <span class="remote-mark">${icon('desktop')}</span>
         <div class="remote-copy"><strong>${esc(label)}</strong>${hint?'<small>'+esc(hint)+'</small>':''}</div>
@@ -180,24 +182,25 @@ window.NXRemote = (() => {
     if (desktopStatus()==='connecting' || !state.enabled)
       return '<p class="remote-route-note">'+(running?'正在检查线路…':'点击右上角恢复连接')+'</p>';
     const reason = state.routes?.[mode];
+    if(pair && !configuring)return '';
     if(mode==='relay' && (configuring||reason!=='ready')){
-      const [title,hint]=routeLabels[reason]||['云中继',''];
+      const failed=['relay_offline','relay_denied','relay_certificate','relay_identity','disconnected','error'].includes(reason);
+      const [title,hint]=routeLabels[reason]||routeLabels.relay_offline;
       if(configuring||!state.relay_url)return `<div class="remote-route-detail remote-config">
         <strong>配置中继地址</strong>
         <input id="relay-url" class="field" type="url" maxlength="265" aria-label="中继地址" placeholder="https://relay.example.com" value="${esc(state.relay_url||'')}">
         <small>仅使用可信服务。更改地址后需重新登记电脑。</small>
         <div class="remote-route-actions">${state.relay_url?command('取消','cancel-config',locked):''}
         ${command('保存地址','configure-relay',locked,{tone:'primary'})}</div></div>`;
-      if(reason==='relay_connecting'||(locked&&!error))return '<p class="remote-route-note">正在连接中继…</p>';
+      if(!failed || (locked&&!error))return '<p class="remote-route-note">正在连接中继…</p>';
       return `<div class="remote-route-detail remote-config"><strong>${esc(title)}</strong>
         <small title="${esc(state.relay_url)}">${esc(state.relay_url)}</small>
         <small>${esc(hint)}</small>
         <div class="remote-route-actions">
         ${state.registration?command('复制登记信息','registration',locked):''}
-        ${state.registration&&reason!=='relay_connecting'?command('连接中继','pair',locked,{tone:'primary'}):''}</div></div>`;
+        ${state.registration?command('重新连接','pair',locked,{tone:'primary'}):''}</div></div>`;
     }
     if (reason==='ready') {
-      if (pair) return '';
       if (!canPair()) return '<p class="remote-route-note" role="status">'
         +(state.deviceManagementReady?'配对服务暂不可用':'正在连接配对服务…')+'</p>';
       if (locked || state.issuing) return '<p class="remote-route-note" role="status">正在生成二维码…</p>';
@@ -214,7 +217,8 @@ window.NXRemote = (() => {
 
   function pairingPanel(locked) {
     const pair = configuring?null:currentPair();
-    const qr = pair?.qr, pending=state.pending?.[0];
+    const placeholder = !configuring && !pair && pendingImage;
+    const qr = pair?.qr || placeholder, pending=state.pending?.[0];
     const secondsLeft = remainingSeconds();
     const expired = Boolean(pair) && secondsLeft<=0;
     const warn = Boolean(pair) && !expired && secondsLeft<=30;
@@ -225,11 +229,12 @@ window.NXRemote = (() => {
     return `<div id="remote-picker" class="remote-picker-content">
       ${routeChoices(locked)}
       <div class="remote-stage">
-        <div class="remote-route-status">${routeDetail(pair,locked)}</div>
-        <div id="remote-pair" class="remote-pair-content"${pair?'':' inert aria-hidden="true"'}>
+        <div class="remote-route-status">${placeholder?'':routeDetail(pair,locked)}</div>
+        <div id="remote-pair" class="remote-pair-content"${placeholder?' inert data-issuing':pair?'':' inert aria-hidden="true"'}>
           <div class="remote-qr-card" data-expired="${expired}" data-warn="${warn}">
             ${laneBadge()}
             <div class="remote-qr-slot">${pending?confirmation(pending,locked):qr?`<img class="remote-qr-image" alt="配对二维码" src="${esc(qr)}">`:'二维码生成失败，请复制链接或刷新'}</div>
+            ${placeholder?'<span class="remote-issuing" role="status">正在连接中继…</span>':''}
             <div class="remote-qr-expired" data-action="remote-pair">
               <strong>${pair?.paired?'已配对':'配对码已过期'}</strong>
               ${actionButton({content:'点击刷新',action:'remote-pair',className:'remote-qr-refresh secondary'})}
@@ -243,7 +248,7 @@ window.NXRemote = (() => {
           </div>
         </div>
       </div>
-      <div id="remote-trust" class="remote-route-note">${mode==='relay'?'扫一次即长期有效，电脑重启后手机会自动恢复；移除设备后立即失效。<button type="button" data-action="remote-config">中继地址</button>':localHint?'HTTP 明文，仅限可信局域网。':'手机和电脑需加入同一 Tailscale 私网。'}</div>
+      <div id="remote-trust" class="remote-route-note">${mode==='relay'?'<button type="button" data-action="remote-config">中继地址</button>':localHint?'HTTP 明文，仅限可信局域网。':'手机和电脑需加入同一 Tailscale 私网。'}</div>
     </div>`;
   }
 
@@ -256,6 +261,10 @@ window.NXRemote = (() => {
   function setState(next, ctx) {
     const fresh = newlyPaired(state, next);
     const previousPair = state.pair;
+    // A relay ticket is published asynchronously after the slot is bound.
+    // Obscure the invalid image in place until the new data URL arrives.
+    pendingImage = mode==='relay' && next.enabled && next.issuing && !next.pair
+      ? previousPair?.qr || pendingImage : null;
     if (next.pair || !next.enabled) expiredPair = null;
     else if (state.pair?.expiresAt && state.pair.expiresAt<=Date.now()/1000) expiredPair = state.pair;
     state = next;
@@ -272,6 +281,13 @@ window.NXRemote = (() => {
       freshDevice = '';
       if (ctx?.active()) ctx.render();
     }, 2000);
+  }
+
+  let pollTimer;
+  function checkIssuance(ctx) {
+    clearTimeout(pollTimer);
+    if (ctx.active() && mode==='relay' && state.issuing && !state.pair && !error)
+      pollTimer=setTimeout(()=>tick(ctx, document.getElementById('sheet')),150);
   }
 
   async function tick(ctx, root) {
@@ -296,20 +312,27 @@ window.NXRemote = (() => {
       if (epoch !== generation || !ctx.active()) return;
       const recovered = error==='无法读取远程连接状态';
       if (recovered) error='';
+      // A background tunnel can recover after losing its pairing ticket.
+      // Only issue once on that transition, never while a bind is in flight.
+      if (mode==='relay' && ['relay_offline','relay_connecting','relay_idle'].includes(state.routes?.relay)
+          && result.routes?.relay==='ready' && !result.issuing && !result.pair && !error)
+        waitingForRoute=true;
       if (recovered || JSON.stringify(state)!==JSON.stringify(result)) {setState(result, ctx);ctx.render();}
-      if (waitingForRoute && canPair()) {
+      if (waitingForRoute && canPair() && !state.issuing && !currentPair()) {
         await perform(ctx,'pair',{mode});
       }
     } catch {
       if (epoch===generation && ctx.active() && !error) {error='无法读取远程连接状态';ctx.render();}
-    } finally {polling=false;}
+    } finally {polling=false;checkIssuance(ctx);}
   }
 
   function leave(api) {
+    clearTimeout(pollTimer);
     ++generation;
     const close = state.pair || running || mode==='relay';
     state={...state,pair:null};
     waitingForRoute=false;
+    pendingImage=null;
     expiredPair=null;
     editing=removing=null;
     error='';
@@ -353,6 +376,12 @@ window.NXRemote = (() => {
       if (!state.enabled || !methods.some(([id])=>id===nextMode)) return;
       if (nextMode===mode && (state.pair?.mode===mode || !canPair())) return;
 
+      // Commit the selected lane and its card together when the bridge replies.
+      // Until then the previous lane stays labelled correctly and inert.
+      if (!configuring && currentPair() && (state.routes[nextMode]==='ready' ||
+          (nextMode==='relay' && state.relay_url))) {
+        return perform(ctx,'pair',{mode:nextMode});
+      }
       configuring=false;mode=nextMode;
       expiredPair=null;
       waitingForRoute=mode!=='relay'&&!canPair();
@@ -404,12 +433,17 @@ window.NXRemote = (() => {
       const result = await request;
       if (epoch!==generation || !ctx.active()) return;
       const {error:message,...next} = result;
+      if(action==='pair' && payload?.mode!==mode){
+        mode=payload.mode;
+        expiredPair=null;
+      }
       if(action==='enter'){
         mode=next.preferred_mode || (next.relay_url?'relay':methods.find(([id])=>next.routes?.[id]==='ready')?.[0]||'relay');
         waitingForRoute=mode!=='relay';
       }
-      reconnectRelay=mode==='relay' && !!next.relay_url && (['enter','configure-relay'].includes(action) || (action==='deny'&&!next.pair));
+      reconnectRelay=mode==='relay' && !!next.relay_url && !next.issuing && next.pair?.mode!=='relay' && (['enter','configure-relay'].includes(action) || (action==='deny'&&!next.pair));
       if(reconnectRelay && !message)next.routes={...next.routes,relay:'relay_connecting'};
+      if(mode==='relay')waitingForRoute=false;
       setState(next, ctx);
       error=message||'';
       if (!error) {
@@ -429,8 +463,9 @@ window.NXRemote = (() => {
       mode='wifi';
       waitingForRoute=true;
     }
-    if (!error && waitingForRoute && canPair()) return perform(ctx,'pair',{mode,automatic:true},action==='enter'&&!state.preferred_mode);
+    if (!error && waitingForRoute && canPair() && !state.issuing && !currentPair()) return perform(ctx,'pair',{mode,automatic:true},action==='enter'&&!state.preferred_mode);
     ctx.render();
+    checkIssuance(ctx);
   }
 
   return {view, enter, tick, leave, handle};

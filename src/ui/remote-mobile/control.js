@@ -14,7 +14,7 @@ export function render(s,write,post){
         const bar=el('div','','quota'),meter=el('meter');
         meter.max=100;meter.value=w.remaining;
         bar.append(el('span',w.label),meter,el('span',w.remaining+'%'));
-        box.append(bar,el('small',new Date(w.resetsAt*1000).toLocaleString('zh-CN')+' 重置'));
+        box.append(bar,el('small',new Date(w.resetsAt*1000).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})+' 重置'));
       }
       if(!a.windows.length)box.append(el('p',a.available?'额度 —':'额度暂不可用'));
       if(!a.current){

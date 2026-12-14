@@ -98,9 +98,12 @@
 }
 .remote-qr-image {
   display:block; width:100%; height:100%; min-height:0; object-fit:contain;
-  animation:remote-qr-in 200ms var(--ease);
 }
-@keyframes remote-qr-in { from { opacity:0; transform:scale(.96); } to { opacity:1; transform:none; } }
+.remote-pair-content[data-issuing] .remote-qr-image { filter:blur(10px); opacity:.2; }
+.remote-issuing {
+  position:absolute; inset:0; display:grid; place-items:center;
+  color:#252932; font-size:var(--font-body);
+}
 .remote-qr-expired {
   position:absolute; inset:0; display:none; place-content:center; justify-items:center; gap:var(--space-3);
   padding:var(--space-4); border-radius:14px; background:rgba(255,255,255,.62); color:#1b1b1f;

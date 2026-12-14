@@ -151,7 +151,9 @@ class Loopback(unittest.TestCase):
         frame = lambda:(Image.new('RGB',(400,300),'navy'),1)
         with patch('nx.remote_stream.geometry',return_value=((),(0,0,400,300))), patch(
                 'nx.remote_stream.capture',return_value=nullcontext(frame)):
-            page.click('#view')
+            page.evaluate("document.querySelector('#view').click()")
+            page.wait_for_selector('#windows option[value=fixture]',state='attached',timeout=1000)
+            self.assertNotIn('正在读取', page.inner_text('#screen'))
             page.select_option('#windows','fixture')
             page.wait_for_selector('canvas')
             wait(lambda:grant.stream and grant.stream.rx>=2)

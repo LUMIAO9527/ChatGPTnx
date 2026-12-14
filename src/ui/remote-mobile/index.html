@@ -4,12 +4,12 @@
 <title>ChatGPTnx</title>
 <link rel="stylesheet" href="./tokens.css?v=__NXV__"><link rel="stylesheet" href="./mobile.css?v=__NXV__">
 <body>
-<header><button id="home" aria-pressed="true">控台</button><button id="view">窗口</button><small id="link">连接中</small></header>
+<header><nav aria-label="远程功能"><button id="home" aria-pressed="true">控台</button><button id="view">窗口</button></nav><small id="link">连接中</small></header>
 <div id="notice" role="status"></div>
 <main id="panel"></main>
 <section hidden id="screen">
 <div class="row"><select id="windows" aria-label="选择窗口"></select><button id="refresh" aria-label="刷新窗口列表">刷新</button><button id="control" disabled>开始控制</button></div>
-<div id="stage"><canvas hidden></canvas><small id="hint">请选择窗口</small></div>
+<div id="stage"><canvas hidden></canvas><small id="hint" role="status">请选择窗口</small></div>
 <div id="pad"><strong>触控板</strong><small>轻点左击 · 长按右击 · 双指滚动</small></div>
 <footer><button id="keyboard">键盘</button><button id="more">输入 继续</button><button data-key="Enter">Enter</button><button data-key="Esc">Esc</button><button data-key="Tab">Tab</button><button id="copy">长按 Ctrl+C</button></footer>
 <textarea aria-label="远程键盘" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>

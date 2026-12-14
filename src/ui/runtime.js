@@ -24,7 +24,7 @@ window.NXRuntime = (() => {
       Object.entries(key).every(([k, v]) => node.dataset[k] === v)
     )?.focus({preventScroll: true});
   }
-  const scrollRegions = ['.sheet-body', '.account-list', '.mq-list', '.quota-overview-list',
+  const scrollRegions = ['.sheet-body', '.account-list', '.quota-overview-list',
     '.onboarding-main', '.update-notes-body', '.update-context', '.update-description'];
   function installScrollFades(root) {
     const selector = scrollRegions.join(',');

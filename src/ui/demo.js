@@ -364,9 +364,7 @@ window.NXDemo = (() => {
         state.resume={id:session.id,phase:'resuming',done:0,failed:0,total:session.items.length};
         return {ok:true};}
       case 'read_usage_all':if(state.demo_usage_loading)return null;return window.NXMath.aggregate([...state.accounts,...archives.map(x=>({...x.account,archived:true}))],usages,args[0]||30);
-      case 'read_agent_usage':
-        if(args[3]&&args[1]==='all')await new Promise(resolve=>setTimeout(resolve,650));
-        return demoAgentUsage(args[0]||30);
+      case 'read_agent_usage':return demoAgentUsage(args[0]||30);
       case 'read_usage':return clone(usages[email]||null);
       case 'refresh_usage_scope':return call(email?'get_usage':'get_usage_all',...(email?[email,true]:[true]));
       case 'get_usage_all':

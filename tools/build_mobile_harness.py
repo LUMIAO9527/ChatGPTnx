@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from pathlib import Path
 import ipaddress
+import os
 import sys
 import tempfile
 import threading
@@ -32,14 +33,19 @@ class Demo(Remote):
                     latest=dict(label='正在接续',updatedAt=now,done=2,failed=1,blocked=1,waiting=1,total=5)))
 
     def control(self,ws):
-        ws.send(json.dumps(dict(type='list',status=self.status(),supported=True,
+        listing = dict(type='list',status=self.status(),supported=True,
                                 windows=[dict(id='orca',label='Orca · 1',control=True),
                                          dict(id='fixture',label='Terminal · 2',control=True),
-                                         dict(id='chrome',label='Chrome · 3',control=True)])))
+                                         dict(id='chrome',label='Chrome · 3',control=True)])
+        ws.send(json.dumps(dict(listing, windows=[], note='unknown')))
         while True:
             m = json.loads(ws.recv(timeout=6))
             self.messages.append(m)
-            if m['type']=='acquire':
+            if m['type']=='windows':
+                if getattr(self,'silent',False):
+                    continue
+                response = dict(listing,windows=[],note='empty') if getattr(self,'empty',False) else listing
+            elif m['type']=='acquire':
                 response = dict(type='acquired',leaseId='demo')
             elif m['type']=='leave':
                 with self.lock:
@@ -75,7 +81,7 @@ class Demo(Remote):
 @contextmanager
 def fixture(approve=False):
     with tempfile.TemporaryDirectory() as folder:
-        r = Demo(SimpleNamespace(data=Path(folder),resources=ROOT/'_wip/build/resources'))
+        r = Demo(SimpleNamespace(data=Path(folder),resources=Path(os.getenv('NX_BUILD_ROOT', ROOT/'_wip/build'))/'resources'))
         r.bridge,r.messages,r.now = r,[],int(time.time())
         sock = Listener('127.0.0.1',0,ipaddress.ip_network('127.0.0.1/32'))
         origin = 'http://127.0.0.1:'+str(sock.getsockname()[1])

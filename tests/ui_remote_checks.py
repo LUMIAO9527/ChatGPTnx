@@ -254,7 +254,7 @@ CASES = [
         && Math.abs(parseFloat(padding) - 10) < .1
         && !!card.querySelector('.remote-qr-image')
         && slot.getBoundingClientRect().width >= 140
-        && getComputedStyle(card.querySelector('.remote-qr-image')).animationDuration === '0.2s';
+        && getComputedStyle(card.querySelector('.remote-qr-image')).animationName === 'none';
     }'''),
     ('remote/countdown-turns-amber-under-30s', 'open=remote',
      r'''async () => {

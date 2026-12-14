@@ -6,173 +6,9 @@
   const {readEpoch, coalescedRefresh, focusKey, restoreFocus, captureScroll, restoreScroll, patchHTML} = window.NXRuntime;
   const navigation = readEpoch();
   const poll = coalescedRefresh(performPoll);
-  // The desktop shell keeps no browser storage between launches, so the home
-  // mode and the first-scan flag are persisted through backend settings.
-  // localStorage stays the offline fallback for the standalone demo panel.
-  const modeKey='nx.home.'+(config.demo?'demo':'desktop'),scanKey=modeKey+'.scanned';
-  const localRead=key=>{try { return localStorage.getItem(key); } catch { return null; }};
-  const localWrite=(key,value)=>{try { localStorage.setItem(key,value); } catch {}};
-  const storedMode=localRead(modeKey),storedScan=localRead(scanKey);
-  let multi=storedMode==='multi',homeTransition;
-  let scanned=storedScan==='1',scanning=false;
-  let modeKnown=storedMode!==null,scanKnown=storedScan!==null;
-  // Only a first load without browser storage adopts the persisted settings, so
-  // a mode the user just clicked is never reverted by a late read.
-  function adoptHomeSettings(settings) {
-    let changed=false;
-    if(!modeKnown){
-      modeKnown=true;
-      const stored=settings?.home_mode;
-      if((stored==='multi')!==multi&&(stored==='multi'||stored==='chatgpt')){multi=stored==='multi';changed=true;}
-    }
-    if(!scanKnown){
-      scanKnown=true;
-      if(settings?.home_scanned===true&&!scanned){scanned=true;changed=true;}
-    }
-    return changed;
-  }
-  function saveHomeMode() {
-    localWrite(modeKey,multi?'multi':'chatgpt');
-    preferences.set('home_mode',multi?'multi':'chatgpt');
-  }
-  function saveHomeScan() {
-    localWrite(scanKey,scanned?'1':'0');
-    preferences.set('home_scanned',scanned);
-  }
-
-  async function scanHome() {
-    if(scanning)return;
-    scanning=true;
-    renderHome();
-    try {
-      // A forced read starts the collectors. Subsequent reads only check their cache.
-      let report=await api('read_agent_usage',30,'all',null,true,false);
-      for(let i=0;report?.pending&&i<60;i++){
-        await new Promise(resolve=>setTimeout(resolve,1000));
-        report=await api('read_agent_usage',30,'all',null,false,false);
-      }
-      if(!Array.isArray(report?.rows)||report.pending)throw new Error('暂未取得扫描结果，请稍后刷新');
-      if(!ui.page){ui.agentUsage=report;ui.agentUsageDays=30;}
-      scanned=true;
-      saveHomeScan();
-    } catch(error) {
-      notify(error.message||'扫描失败，请重试');
-    } finally {
-      scanning=false;
-      renderHome();
-    }
-  }
-  function scanGuide() {
-    const label=scanning?'正在扫描…':'一键扫描本机 Agent';
-    return `<section class="card mq-card mq-guide" aria-busy="${scanning}">
-      <strong>发现更多 Agent</strong>
-      <p>自动发现本机已登录 Agent 的额度和余额。</p>
-      ${actionButton({action:'home-scan',content:icon('refresh',scanning?'spinner':'')+label,tone:'primary',attrs:scanning?'disabled':''})}
-    </section>`;
-  }
-  // Cached agent reports are untrusted: only a number or a non-blank numeric
-  // string carries a quota. null, whitespace, arrays, objects and booleans are
-  // unknown, so a real 0 stays 0% while everything else renders as —.
-  const quotaNumber=value=>typeof value==='number'?value:
-    typeof value==='string'&&value.trim()!==''?Number(value):NaN;
-  function meter(label,value,time) {
-    const number=quotaNumber(value);
-    const pct=Number.isFinite(number)?Math.max(0,Math.min(100,Math.round(number))):null;
-    return `<span class="mq-meter ${pct!==null&&pct<=20?'low danger':''}" title="${esc(label)} · ${time?'重置 '+compactReset(time):'重置时间未知'}"><em>${esc(label)}</em><span class="track"><span style="width:${pct||0}%"></span></span><b>${pct===null?'—':pct+'%'}</b></span>`;
-  }
-  function chatMeters(a) {
-    return displayWindows(a).slice(0,2).map(w=>meter(w.label,remaining(w),w.resets_at)).join('')||'暂无额度';
-  }
-  const chatMark=`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round">
-    ${Array.from({length:6},(_,i)=>`<path transform="rotate(${i*60} 12 12)" d="M12 8.5 5.94 12V7.5a5.9 5.9 0 0 1 11.02-2.93"/>`).join('')}</svg>`;
-  const homeLabels={codex:'ChatGPT',antigravity:'Antigravity',dsh:'DeepSeek Harness',zcode:'ZCode',
-    claude:'Claude Code',opencode:'OpenCode',copilot:'GitHub Copilot CLI',gemini:'Gemini CLI'};
-  function platformCard(platform,body,extra='') {
-    const mark=platform==='codex'?chatMark:Object.hasOwn(window.NXAgentMarks,platform)?window.NXAgentMarks[platform]:'';
-    return `<section class="card mq-card" data-platform="${esc(platform)}">
-      <div class="mq-head"><span class="agent-mark" aria-hidden="true">${mark}</span><strong>${esc(homeLabels[platform]||platform)}</strong>${extra}</div>
-      ${body}</section>`;
-  }
-  const compactTokens=new Intl.NumberFormat('en-US',{notation:'compact',maximumFractionDigits:2});
-  const money=new Intl.NumberFormat('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
-  function walletRows(r) {
-    const route=({tsinghua:'清华',official:'DeepSeek 官方',custom:'自定义'})[r.route];
-    const amounts=[...(r.wallets||[]).map(w=>[w.kind==='bonus'?'官方赠金':'官方充值',w]),
-      ...(r.balances||[]).map(w=>['API Key',w])];
-    const status=({'signed-out':'未登录',failed:'读取失败',pending:'读取中'})[r.wallet_status];
-    return (route?`<span class="mq-line">默认推理<b>${route}</b></span>`:'')+
-      (status?`<span class="mq-line">官方钱包<small>${status}</small></span>`:'')+
-      amounts.map(([label,w])=>{
-        const amount=quotaNumber(w.amount);
-        const currency=({CNY:'¥',USD:'$'})[w.currency]||w.currency;
-        const value=Number.isFinite(amount)?esc(currency)+money.format(amount):'—';
-        return `<span class="mq-line">${label}${w.kind&&status?' · 上次':''}<b>${value}</b></span>`;
-      }).join('');
-  }
-  function agentRow(r) {
-    // A malformed cache entry must cost this one row, never the whole panel.
-    const element=item=>item!==null&&typeof item==='object';
-    const groups=Array.isArray(r.quota?.groups)?r.quota.groups.filter(element):[];
-    const stale=r.quota?.stale||r.active===false&&groups.length>0;
-    const buckets=g=>Array.isArray(g.buckets)?g.buckets.filter(element):[];
-    // Scale only a real fraction; anything else stays unknown instead of 0%.
-    const percent=w=>{
-      const fraction=quotaNumber(w.remaining_fraction);
-      return Number.isFinite(fraction)?fraction*100:NaN;
-    };
-    let lines=groups.map(g=>`<span class="mq-line">${g.name?`<span class="mq-model">${esc(g.name)}</span>`:''}${buckets(g).map(w=>
-      meter(w.window==='weekly'?'周':w.window==='mcp'?'MCP':w.window,percent(w),Date.parse(w.reset_time)/1000)).join('')}</span>`).join('');
-    if(r.platform==='dsh')lines=walletRows(r);
-    const tokens=quotaNumber(r.lifetime_tokens);
-    if(!lines&&Number.isFinite(tokens)&&tokens>0)
-      lines=`<span class="mq-line">本机累计<b>${compactTokens.format(tokens)} tokens</b></span>`;
-    if(!lines&&r.active==null)return '';
-    const note=stale?'上次查询':r.active?'当前':!lines?'未查询':'';
-    const action=`class="mq-agent" data-action="usage-account" data-email="agent:${esc(r.id)}"`;
-    return {action, lines, name:r.name, note};
-  }
-  function agentCard(platform,rows) {
-    const first=rows[0];
-    if(rows.length===1&&first.lines&&['本机账号','本机用量','本机订阅账号'].includes(first.name)){
-      const label=esc(homeLabels[platform]||platform);
-      const detail=`<button ${first.action} aria-label="查看 ${label} 用量">${first.note}${icon('chevron')}</button>`;
-      return platformCard(platform,first.lines,detail);
-    }
-    return platformCard(platform,rows.map(({action,name,note,lines})=>
-      `<button ${action}><span class="mq-line"><strong>${esc(name)}</strong><small>${note}</small></span>${lines}</button>`
-    ).join(''));
-  }
-  function multiHome(c,accounts) {
-    const next=relay(),cards=new Map();
-    for(const r of ui.agentUsage?.rows||[]){
-      if(r.platform==='codex')continue;
-      const row=agentRow(r);
-      if(!row)continue;
-      if(!cards.has(r.platform))cards.set(r.platform,[]);
-      cards.get(r.platform).push(row);
-    }
-    const others=accounts.slice().sort((a,b)=>Number(b===next)-Number(a===next));
-    const detail=a=>`data-action="detail" data-email="${esc(a.email)}"`;
-    const chat=`<div class="mq-top">
-        <button ${detail(c)}><span class="mq-line"><strong>${esc(name(c))}</strong><small>当前</small></span><span class="mq-line">${chatMeters(c)}</span></button>
-        <button class="mq-next" data-action="${next?'relay':'refresh'}" ${disabled()} title="${next?'切换到 '+esc(name(next)):'刷新额度'}">${next?'下一棒':'刷新'}${icon(next?'arrow':'refresh')}</button>
-      </div>`+others.map(a=>`<div class="mq-chat">
-        <button class="mq-line" ${detail(a)}><strong>${esc(name(a))}</strong>${chatMeters(a)}</button>
-        <button data-action="switch" data-email="${esc(a.email)}" aria-label="切换到${esc(name(a))}" ${disabled()}>${icon('arrow')}</button></div>`).join('');
-    const refresh=next?`<button data-action="refresh" aria-label="刷新全部额度" title="刷新全部额度"
-      aria-busy="${scanning}" ${scanning?'disabled':disabled()}>${icon('refresh',scanning?'spinner':'')}</button>`:'';
-    const all=refresh+`<button data-action="quota-overview">查看全部 ${icon('chevron')}</button>`;
-    const guide=!scanned&&(config.demo||!cards.size);
-    const order=[...Object.keys(homeLabels),...cards.keys()];
-    const platforms=[...cards.keys()].sort((a,b)=>order.indexOf(a)-order.indexOf(b));
-    return header()+statusRegion(notice())+`<section class="mq-list">
-      ${platformCard('codex',chat,all)}${guide?scanGuide():platforms.map(p=>agentCard(p,cards.get(p))).join('')}
-      ${!guide&&!cards.size?`<p class="mq-empty">${scanning||ui.agentUsage?.pending?'正在扫描…':'暂未发现其他 Agent，可点击上方刷新重试'}</p>`:''}</section>`;
-  }
   function homeContent() {
     const c=current()||(data.adding?data.accounts.find(a=>a.email===data.add_state?.previous):null);
     const accounts=data.accounts.filter(a=>a.email!==c?.email);
-    if(multi&&c&&!data.adding)return multiHome(c,accounts);
     const main=c?accountCard(c,false,data.adding?'添加前账号':'正在使用'):'';
     return header()+statusRegion(notice())+main+(data.adding?'':relayButton())+`<section class="roster"><button class="section-head control section-link" data-action="quota-overview" aria-label="查看全部账号额度"><span>全部账号</span><span>${data.accounts.length} 个 · 查看全部 ${icon('chevron')}</span></button><div class="account-list">${accounts.map(accountRow).join('')||'<div class="roster-empty" role="status"><span>没有其他账号</span></div>'}</div></section>`+footer();
   }
@@ -181,8 +17,7 @@
          notificationSettings, quotaSummary, quotaColumns, remaining, displayWindows, readableQuota, planLabel, accountName, accountChoice, creditValue, brandMark, avatar, accountIdentity} = window.NXComponents;
   const defaults = {appearance:'system', window_material:'glass', autostart:false,
     auto_relay:false, auto_relay_excluded:[], early_anchor:false, early_anchor_accounts:[], task_continuation:true, resume_message:'继续',
-    notify_credential:true, notify_low:false, notify_reset_expiry:true, relay_pick:null,
-    home_mode:'chatgpt', home_scanned:false};
+    notify_credential:true, notify_low:false, notify_reset_expiry:true, relay_pick:null};
   let data = {accounts:[], current:null, updated:null, settings:{...defaults}, hotkeys:[], location:window.NX_SETUP||null};
   let workflowResume = false;
   let lastLoginResult = '';
@@ -246,13 +81,7 @@
     read:key=>settingValue(key),project:projectSetting,
     write:(key,value)=>key.startsWith('anchor:')?api('set_early_anchor_account',key.slice(7),value):key.startsWith('account:')?api('set_auto_relay_account',key.slice(8),value):api('set_preferences',{[key]:value}),
     changed:()=>{applyAppearance(data.settings.appearance);render();},
-    failed:(error,key)=>{
-      // A rejected write must not leave the panel claiming a mode that will not
-      // survive a restart; the local copy follows the value the backend kept.
-      if(key==='home_mode'){multi=data.settings.home_mode==='multi';localWrite(modeKey,multi?'multi':'chatgpt');}
-      if(key==='home_scanned'){scanned=data.settings.home_scanned===true;localWrite(scanKey,scanned?'1':'0');}
-      notify(error.message||'设置未保存，已恢复原状态',{tone:'error'});
-    },
+    failed:error=>notify(error.message||'设置未保存，已恢复原状态',{tone:'error'}),
     settled:()=>poll(true)
   });
   // Inert metadata carries workflow-specific status; visible feedback exists
@@ -341,9 +170,7 @@
     return `<section class="card current-card${detail?' detail-overview':''}" data-motion-surface="account-context" data-motion-identity="${esc(a?.email||'')}">${top}${bars(a,detail&&!a.archived)}</section>`;
   }
   function header() {
-    const label=multi?'返回 ChatGPT 首页':'多 Agent 额度';
-    const mode=tool('grid','home-mode',label,`aria-pressed="${multi}" title="${label}"`);
-    return `<header class="header"><div class="brand pywebview-drag-region">${brandMark()}ChatGPTnx${config.demo?'<span class="demo-tag">演示</span>':''}</div>${mode}${tool('phone','remote','远程连接')}${tool('chart','usage-all','用量总览与分账号')}${tool('settings','settings','设置')}</header>`;
+    return `<header class="header"><div class="brand pywebview-drag-region">${brandMark()}ChatGPTnx${config.demo?'<span class="demo-tag">演示</span>':''}</div>${tool('phone','remote','远程连接')}${tool('chart','usage-all','用量总览与分账号')}${tool('settings','settings','设置')}</header>`;
   }
   function relayButton(a=relay()) {
     if (!data.accounts.length) return '';
@@ -709,8 +536,7 @@
         body=usageContent();foot='';break;
       }
       case 'quota-overview':
-        title='额度总览';headActions=tool('plus','add','添加账号',disabled());
-        body=quotaOverviewContent();cls='quota-overview-body';break;
+        title='额度总览';headActions=tool('plus','add','添加账号',disabled());body=quotaOverviewContent();cls='quota-overview-body';break;
       case 'detail': {
         if(!a){closeSheet();return;}
         title='账号详情';
@@ -907,18 +733,16 @@
   async function performPoll() {
     try{
       const settingsTicket=preferences.readTicket();
-      const preload=(multi&&!ui.page)||!ui.agentUsage||(!ui.page&&ui.days===30&&ui.agentUsage.pending);
+      const preload=!ui.agentUsage||(!ui.page&&ui.days===30&&ui.agentUsage.pending);
       const value=await api('get_data',Boolean(preload));if(!value||!Array.isArray(value.accounts))throw new Error('状态格式不正确');
-      const homeChanged=multi&&!ui.page&&value.agent_usage&&JSON.stringify(ui.agentUsage)!==JSON.stringify(value.agent_usage);
       if(value.agent_usage){
-        if((multi||ui.days===30)&&!ui.page){ui.agentUsage=value.agent_usage;ui.agentUsageDays=30;}
+        if(ui.days===30&&!ui.page){ui.agentUsage=value.agent_usage;ui.agentUsageDays=30;}
         delete value.agent_usage;
       }
       const previousAddStatus=data.add_login_status,revealAdd=workflowResume,recovered=!!bridgeError;
       const prev=JSON.stringify(data);data={...value,settings:{...defaults,...value.settings}};preferences.reconcile(data,settingsTicket);connected=true;bridgeError='';workflowResume=false;
       applyAppearance(data.settings.appearance);
-      const homeAdopted=adoptHomeSettings(data.settings);
-      let extraChanged=homeChanged||homeAdopted;
+      let extraChanged=false;
       const ticket=navigation.ticket(),period=ui.days;
       const usageRevision=Number(value.usage_revision||0);
       if(ui.page?.startsWith('usage') && (ui.usage==null || usageRevision!==ui.usageRevision)) {
@@ -942,8 +766,6 @@
         }
       }
       if(prev!==JSON.stringify(data)||extraChanged||recovered)render();
-      // A restored multi-Agent home needs one read with agent usage preloaded.
-      if(homeAdopted&&multi&&!ui.page)void poll(true);
       if(navigation.current(ticket)&&data.adding&&(revealAdd||data.add_login_status==='ready'&&previousAddStatus!=='ready')&&ui.page!=='add')show('add');
       if(revealAdd&&data.reauth&&ui.page!=='reauth')show('reauth',data.reauth.email);
       if(data.login_result?.id&&data.login_result.id!==lastLoginResult){
@@ -1138,10 +960,7 @@
     if(ui.page==='remote'&&b.dataset.action.startsWith('remote-')){await window.NXRemote.handle(b,remoteContext(),sheet);return;}
     try { switch(b.dataset.action){
       case 'refresh-state':{const token=feedback.begin(b,'正在检测…');await poll(true);feedback.finish(token,{text:bridgeError?'':'已重新检测'});break;}
-      case 'home-scan':await scanHome();break;
-      case 'refresh':
-        if(multi&&!ui.page&&current()&&!data.adding)void scanHome();
-        if(data.accounts.length)await run('refresh');else show('add');break;
+      case 'refresh':if(data.accounts.length)await run('refresh');else show('add');break;
       case 'refresh-one':await run('refresh_one',target);break;
       case 'retry-query':await run('retry_query',target);break;
       case 'reauth':show('reauth',target);break;
@@ -1223,17 +1042,6 @@
           await run('retry_resume_task',b.dataset.revision,val,true);
         break;
       case 'retry-resume-task':await run('retry_resume_task',b.dataset.revision,val);break;
-      case 'home-mode':
-        multi=!multi;
-        modeKnown=true;
-        saveHomeMode();
-        renderHome();
-        if(document.documentElement.dataset.motion==='on'){
-          home.dataset.enter=multi?'agents':'chat';
-          clearTimeout(homeTransition);
-          homeTransition=setTimeout(()=>delete home.dataset.enter,220);
-        }
-        if(multi)poll(true);break;
       case 'home':closeSheet();break;
       case 'detail':show('detail',target);break;
       case 'toggle-reset-credits':disclose(()=>{resetConfirmation=null;if(ui.resetExpanded.has(target))ui.resetExpanded.delete(target);else {ui.resetExpanded.add(target);ui.vaultExpanded.delete(target);clearCredentialForms();ui.disclosures.delete('meta:'+target);}renderSheet();});break;
@@ -1381,13 +1189,9 @@
         if(result?.accepted){resetSubmission=result.operation_id;await poll(true);}
         break;}
       case 'back':back();break;
-      case 'relay':
-        if(config.demo&&b.closest('.mq-top')){await run('relay',relay()?.email);break;}
-        await requestSwitch(relay()?.email,'relay');break;
+      case 'relay':await requestSwitch(relay()?.email,'relay');break;
       case 'launch-chatgpt':await run('launch_chatgpt');break;
-      case 'switch':
-        if(config.demo&&b.closest('.mq-chat')){await run('switch',target);break;}
-        await requestSwitch(target);break;
+      case 'switch':await requestSwitch(target);break;
       case 'execute-switch':await executeSwitch(target,b);break;
       case 'toggle':preferences.set(b.dataset.key,!data.settings[b.dataset.key]);break;
       case 'auto-relay-account':preferences.set('account:'+target,b.getAttribute('aria-checked')!=='true');break;

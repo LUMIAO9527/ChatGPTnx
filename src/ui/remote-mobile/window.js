@@ -62,6 +62,26 @@ export function windows(socket,command,note){
     empty:'电脑当前没有可控制的窗口',
     error:'读取窗口失败，点刷新重试',
     unknown:'正在读取电脑窗口…'};
+  let listTimer;
+  function listHint(text){
+    $('#hint').textContent=text;
+    if(!choices.length)selector.replaceChildren(new Option(text,''));
+  }
+  function finishList(text){
+    clearTimeout(listTimer);
+    refresh.removeAttribute('aria-busy');
+    refresh.textContent='刷新';
+    listHint(text);
+  }
+  function requestList(){
+    if(page.hidden)return;
+    clearTimeout(listTimer);
+    refresh.setAttribute('aria-busy','true');
+    refresh.textContent='读取中';
+    listHint(reasons.unknown);
+    listTimer=setTimeout(()=>finishList('读取超时，请刷新重试'),6000);
+    command({type:'windows'});
+  }
   function send(type,value,extras={}){
     if(!lease||!frame)return;
     const {follow,...args}=extras;
@@ -82,6 +102,7 @@ export function windows(socket,command,note){
       command({type:'hideWindows'});
     }
     if(disconnected){frames?.close();frames=null;leaving=false;choices=[];selector.replaceChildren()}
+    if(page.hidden||disconnected)finishList(disconnected?'连接中断，请稍后刷新':'请选择窗口');
     clearTimeout(watch);
     if(frames){
       const previous=frames;
@@ -121,30 +142,30 @@ export function windows(socket,command,note){
     };
   }
   selector.onchange=()=>{if(selector.value!==active){leave();open()}};
-  refresh.onclick=()=>{note(reasons.unknown);command({type:'windows'})};
+  refresh.onclick=requestList;
   control.onclick=()=>{
     command({type:lease?'release':'acquire',windowId:active});
     if(lease)setLease(null);
   };
   setLease(null);
-  return {open(){command({type:'windows'});open()},leave,message(m){
+  return {open(){requestList();open()},leave,message(m){
     if(m.type==='list'){
-      const empty=!selector.options.length;
-      // The first reply only says "nothing asked yet"; ask once, then let the
-      // desktop refresh on its own or wait for the refresh button.
-      if(!page.hidden&&empty&&(m.note==='unknown'||!m.note))command({type:'windows'});
+      // The control handshake announces an unrequested list. It cannot
+      // complete a refresh or replace a concrete result after a timeout.
+      if(page.hidden||m.note==='unknown')return;
+      if(!Array.isArray(m.windows))return finishList(reasons.error);
       const selected=selector.value;
       if(active&&!m.windows.some(w=>w.id===active)){selector.value='';leave()}
-      if(JSON.stringify(choices)!==JSON.stringify(m.windows)||empty){
+      if(JSON.stringify(choices)!==JSON.stringify(m.windows)||!m.windows.length){
         choices=m.windows;
         selector.replaceChildren(new Option(choices.length?'选择窗口':reasons[m.note]||'暂无可用窗口',''),
           ...choices.map(w=>new Option(w.label,w.id)));
         if(choices.some(w=>w.id===selected))selector.value=selected;
       }
       keyboardUI.option(m.autoEnter);
-      $('#hint').textContent=m.stopped?reasons.stopped:m.supported
+      finishList(!choices.length?(reasons[m.note]||reasons.empty):m.stopped?reasons.stopped:m.supported
         ?(m.waiting?'请选择窗口（另有 '+m.waiting+' 个应用待电脑确认）':'请选择窗口')
-        :reasons.console_only;
+        :reasons.console_only);
       if(!lease)setLease(null);
     }
     if(m.type==='released'&&m.left){leaving=false;open()}

@@ -669,32 +669,6 @@ class TransactionTests(Fixture):
         self.assertFalse(self.service.set_preferences({'resume_message':'x'*201})['ok'])
         self.assertTrue(self.service.set_preferences({'resume_message':'请接着完成上个任务'})['ok'])
         self.assertEqual(self.service.get_data()['settings']['resume_message'],'请接着完成上个任务')
-    def test_home_mode_and_scan_flag_persist_with_safe_fallbacks(self):
-        settings=self.service.get_data()['settings']
-        self.assertEqual(settings['home_mode'],'chatgpt')
-        self.assertIs(settings['home_scanned'],False)
-        self.assertTrue(self.service.set_preferences({'home_mode':'multi','home_scanned':True})['ok'])
-        settings=self.service.get_data()['settings']
-        self.assertEqual(settings['home_mode'],'multi')
-        self.assertIs(settings['home_scanned'],True)
-        saved=State(self.paths).get('settings')
-        self.assertEqual(saved['home_mode'],'multi')
-        self.assertIs(saved['home_scanned'],True)
-        self.assertTrue(self.service.set_preferences({'home_mode':'chatgpt','home_scanned':False})['ok'])
-        saved=State(self.paths).get('settings')
-        self.assertEqual(saved['home_mode'],'chatgpt')
-        self.assertIs(saved['home_scanned'],False)
-        for bad in ({'home_mode':'orbit'},{'home_mode':True},{'home_mode':None},
-                    {'home_scanned':'yes'},{'home_scanned':1},{'home_scanned':None}):
-            self.assertFalse(self.service.set_preferences(bad)['ok'])
-        settings=self.service.state.get('settings')
-        self.assertEqual(settings['home_mode'],'chatgpt')
-        self.assertIs(settings['home_scanned'],False)
-        atomic_bytes(self.paths.data/'state.json',json.dumps(
-            {'settings':{'home_mode':'orbit','home_scanned':1}}).encode('utf-8'))
-        restored=State(self.paths).get('settings')
-        self.assertEqual(restored['home_mode'],'chatgpt')
-        self.assertIs(restored['home_scanned'],False)
     def test_relay_pick_is_one_shot_and_survives_restart(self):
         self.assertTrue(self.service.set_relay_pick('b@example.com')['ok'])
         self.assertEqual(self.service.get_data()['settings']['relay_pick'],'b@example.com')

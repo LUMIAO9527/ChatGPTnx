@@ -624,7 +624,7 @@ class Remote(Streams):
                                 return self.snapshot('已连接四台手机，请先移除一台设备。')
                             route = self.routes.get(mode)
                             if route and route.reason in ('relay_denied','relay_certificate'):
-                                self.drop(mode)
+                                self.drop(mode,keep=True)
                                 route = None
                             route = route or self.open_route(mode)
                             route.issue()
