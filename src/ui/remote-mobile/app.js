@@ -3,7 +3,18 @@ import {windows} from './window.js?v=__NXV__';
 import {relay,request,channel} from './relay.js?v=__NXV__';
 let ticket=new URLSearchParams(location.hash.slice(1)).get('pair');
 history.replaceState(null,'',location.pathname);
-const $=s=>document.querySelector(s), note=t=>$('#notice').textContent=t;
+const $=s=>document.querySelector(s);
+let noticeTimer;
+function note(message,persistent=false){
+  const toast=$('#notice');
+  let text=String(message?.message??message??'').trim();
+  if(/fail(?:ed)? (?:to )?fetch|load failed|network ?error|network request failed/i.test(text))
+    text='网络连接失败，请稍后重试';
+  else if(text&&!/[\u3400-\u9fff]/.test(text))text='操作未完成，请稍后重试';
+  clearTimeout(noticeTimer);
+  toast.textContent=text;
+  if(text&&!persistent)noticeTimer=setTimeout(()=>toast.textContent='',3500);
+}
 const theme=matchMedia('(prefers-color-scheme: dark)');
 (theme.onchange=()=>document.documentElement.dataset.appearance=theme.matches?'dark':'light')();
 const resize=()=>{
@@ -68,7 +79,7 @@ function disconnect(s,again){
   win.leave(true);s?.close();
   $('#link').textContent='离线';$('#link').className='';
   if(last&&session)status(last);
-  if(again&&!document.hidden)retry=setTimeout(recover,400);
+  if(again&&!document.hidden){note('连接已断开，正在重连…');retry=setTimeout(recover,400)}
 }
 function connect(){
   if(document.hidden||ws)return;
@@ -79,6 +90,7 @@ function connect(){
     received=Date.now();
     const m=JSON.parse(e.data);
     if(m.status){
+      if(!online&&last)note('连接已恢复');
       if(!online&&!$('#screen').hidden)win.open();
       online=true;$('#link').textContent=session.write?'在线':'只读';$('#link').className='live';
       status(m.status);
@@ -102,7 +114,7 @@ async function recover(){
     session=next;connect();
   }catch(e){
     if(epoch!==generation)return;
-    note(e.message);
+    note(e,!!e.terminal);
     if(!e.terminal)retry=setTimeout(recover,1500);
     else session=null;
   }
@@ -114,14 +126,14 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden)hide();else
 async function start(){
   if(ticket){
     const proof=await api('pair',{ticket});
-    note('确认码 '+proof.id+' · 请在电脑上核对并允许连接');
+    note('确认码 '+proof.id+' · 请在电脑上核对并允许连接',true);
     while(true){
       await new Promise(r=>setTimeout(r,900));
       if((await api('pair',proof)).ok)break;
     }
   }
   try{session=await api('session')}
-  catch(e){if(relay)throw e;throw Error(ticket?'Cookie 被拒，请改用 Tailscale 私网或其他浏览器':e.message)}
+  catch(e){if(relay||e instanceof TypeError)throw e;throw Error(ticket?'Cookie 被拒，请改用 Tailscale 私网或其他浏览器':e.message)}
   ticket=null;note('');connect();
 }
-start().catch(e=>{note(e.message);$('#link').textContent='未连接'});
+start().catch(e=>{note(e,true);$('#link').textContent='未连接'});

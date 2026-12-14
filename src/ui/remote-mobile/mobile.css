@@ -12,8 +12,11 @@ button,select{min-height:44px;min-width:44px;border:none;border-radius:12px;back
 button:disabled{opacity:.5}
 button:active{opacity:.75}
 button[aria-pressed=true],.primary{background:var(--action);color:var(--action-ink)}
-small,#notice{font-size:12px;color:var(--muted)}
-#notice:not(:empty){text-align:center;padding:6px;background:var(--surface);border-radius:12px;margin-bottom:6px}
+small{font-size:12px;color:var(--muted)}
+#notice{position:fixed;z-index:20;left:50%;top:calc(env(safe-area-inset-top) + 14px);transform:translateX(-50%);
+  width:max-content;max-width:min(92vw,480px);padding:10px 18px;border-radius:32px;text-align:center;
+  pointer-events:none;background:var(--ink);color:var(--bg);box-shadow:0 4px 16px #0003;overflow-wrap:anywhere}
+#notice:empty{display:none}
 #link:before{content:"";display:inline-block;width:7px;height:7px;margin:0 6px;border-radius:50%;background:currentColor}
 #link.live{color:var(--ok)}
 body{background:linear-gradient(155deg,color-mix(in srgb,var(--ok) 6%,var(--bg)),var(--surface) 55%)}
@@ -59,15 +62,14 @@ select{flex:1;min-width:0}
   option:checked,option:hover{background:var(--surface)}
 }
 #stage,#pad{display:grid;place-content:center;text-align:center;touch-action:none;user-select:none;-webkit-touch-callout:none}
-#stage{position:relative;flex:1;overflow:hidden;background:var(--surface-2);border-radius:20px}
-canvas{position:absolute;width:100%;height:100%;object-fit:contain}
-#pad{height:clamp(96px,24vh,260px);margin:0;background-image:radial-gradient(var(--line) 1px,transparent 1px);background-size:10px 10px}
+#stage{position:relative;width:100%;min-width:0;min-height:0;flex:0 1 auto;aspect-ratio:16/9;max-height:60dvh;transition:aspect-ratio .18s ease;overflow:hidden;background:var(--surface-2);border-radius:20px}
+canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:block}
+#pad{flex:1 1 96px;min-height:68px;margin:0;background-image:radial-gradient(var(--line) 1px,transparent 1px);background-size:10px 10px}
 #pad small{margin-top:6px}
 footer{overflow:auto;flex:none;padding-bottom:6px;gap:5px}
 footer button{flex:auto;padding:0 6px;font-size:12px}
 textarea{position:absolute;bottom:16px;left:14px;height:1px;width:1px;opacity:.01;font-size:16px;pointer-events:none}
 .typing #pad,.typing header{display:none}
-.typing #notice{position:absolute;top:48px;z-index:1;pointer-events:none}
 .typing #stage{min-height:min(160px,calc(100% - 110px))}
 footer button{touch-action:manipulation;user-select:none;-webkit-touch-callout:none}
 @media(max-height:440px){#pad{height:68px}header{padding:0}#screen{gap:4px}}

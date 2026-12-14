@@ -42,7 +42,15 @@ struct Capture {
 #define API extern "C" __declspec(dllexport)
 static_assert(sizeof(void*) == 8);
 API int abi_version() { return 2; }
+// C++/WinRT caches agile factories. Keep the MTA alive across capture
+// threads and capability probes, including rapid monitor changes.
+static bool keep_mta() {
+    static CO_MTA_USAGE_COOKIE cookie{};
+    static const HRESULT hr = CoIncrementMTAUsage(&cookie);
+    return SUCCEEDED(hr);
+}
 API int capability() {
+    if (!keep_mta()) return 0;
     HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
     if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return 0;
     bool ok = false;
@@ -50,9 +58,9 @@ API int capability() {
     if (SUCCEEDED(hr)) RoUninitialize();
     return ok;
 }
-API Capture* open(HWND hwnd) {
+static Capture* start(HWND hwnd, HMONITOR monitor) {
     CaptureDpi dpi;
-    if (!dpi.previous) return nullptr;
+    if (!dpi.previous || !keep_mta()) return nullptr;
     if (FAILED(RoInitialize(RO_INIT_MULTITHREADED))) return nullptr;
     try {
         auto c = std::make_unique<Capture>();
@@ -62,7 +70,10 @@ API Capture* open(HWND hwnd) {
         com_ptr<::IInspectable> inspect;
         check_hresult(CreateDirect3D11DeviceFromDXGIDevice(c->device.as<IDXGIDevice>().get(),inspect.put()));
         auto factory = get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
-        check_hresult(factory->CreateForWindow(hwnd,guid_of<GraphicsCaptureItem>(),put_abi(c->item)));
+        if (monitor)
+            check_hresult(factory->CreateForMonitor(monitor,guid_of<GraphicsCaptureItem>(),put_abi(c->item)));
+        else
+            check_hresult(factory->CreateForWindow(hwnd,guid_of<GraphicsCaptureItem>(),put_abi(c->item)));
         c->token = c->item.Closed([flag=c->closed](auto const&,auto const&) { flag->store(true); });
         auto size = c->item.Size();
         c->width=size.Width; c->height=size.Height;
@@ -75,6 +86,8 @@ API Capture* open(HWND hwnd) {
         return c.release();
     } catch (...) { RoUninitialize(); return nullptr; }
 }
+API Capture* open(HWND hwnd) { return start(hwnd,nullptr); }
+API Capture* open_monitor(HMONITOR monitor) { return start(nullptr,monitor); }
 // 0 = no new surface or resizing, -1 = stop and discard.
 API int read_latest(Capture* c, BYTE* buffer, size_t bytes, int* w, int* h, int64_t* ticks) {
     CaptureDpi dpi;

@@ -50,15 +50,14 @@ function gestures(area,canvas,send){
 }
 
 export function windows(socket,command,note){
-  const page=$('#screen'),selector=$('#windows'),canvas=$('canvas'),control=$('#control'),refresh=$('#refresh');
-  let leaving=false,frames,frame,lease,seq=0,choices=[],active='',ack,watch;
+  const page=$('#screen'),selector=$('#windows'),canvas=$('canvas'),stop=$('#control'),refresh=$('#refresh');
+  let closing,leaving=false,frames,frame,lease,seq=0,choices=[],active='',ack,watch;
   // Why the list is empty has to be visible: the phone cannot inspect the PC.
   const reasons={console_only:'此电脑缺少窗口采集组件，仅支持控台',
     readonly:'这台手机没有控制权限，请在电脑上重新允许',
     locked:'电脑已锁屏，解锁后会自动恢复',
     busy:'电脑正在切换账号，稍后再试',
     stopped:'电脑已停止共享，请重新配对',
-    approve:'有未确认的应用，请在电脑「远程连接」页允许',
     empty:'电脑当前没有可控制的窗口',
     error:'读取窗口失败，点刷新重试',
     unknown:'正在读取电脑窗口…'};
@@ -71,6 +70,9 @@ export function windows(socket,command,note){
     clearTimeout(listTimer);
     refresh.removeAttribute('aria-busy');
     refresh.textContent='刷新';
+    if(![reasons.empty,'请选择窗口',reasons.unknown].includes(text)){
+      note(text);text='请选择窗口';
+    }
     listHint(text);
   }
   function requestList(){
@@ -82,7 +84,27 @@ export function windows(socket,command,note){
     listTimer=setTimeout(()=>finishList('读取超时，请刷新重试'),6000);
     command({type:'windows'});
   }
+  // Keep pointer events below the relay rate even on 120 Hz phones.
+  let movement,moveTimer;
+  function flushMove(){
+    clearTimeout(moveTimer);
+    if(!movement)return;
+    const args=movement;movement=null;
+    transmit('move',null,args);
+  }
   function send(type,value,extras={}){
+    if(!lease||!frame)return;
+    if(type==='move'){
+      if(!movement){
+        movement={dx:0,dy:0};
+        moveTimer=setTimeout(flushMove,25);
+      }
+      movement.dx+=extras.dx;movement.dy+=extras.dy;
+      return;
+    }
+    flushMove();transmit(type,value,extras);
+  }
+  function transmit(type,value,extras){
     if(!lease||!frame)return;
     const {follow,...args}=extras;
     if(type==='move'&&!args.dx&&!args.dy)return;
@@ -91,8 +113,8 @@ export function windows(socket,command,note){
   }
   const keyboardUI=keyboard(send,()=>lease),clearPad=gestures($('#pad'),false,send),reset=gestures($('#stage'),true,send);
   function setLease(id){
+    clearTimeout(moveTimer);movement=null;
     lease=id;seq=0;ack=null;
-    control.textContent=id?'停止控制':'开始控制';
     for(const b of document.querySelectorAll('footer button'))b.disabled=!id;
     if(!id){keyboardUI.clear();clearPad()}
   }
@@ -101,27 +123,32 @@ export function windows(socket,command,note){
       selector.value='';
       command({type:'hideWindows'});
     }
-    if(disconnected){frames?.close();frames=null;leaving=false;choices=[];selector.replaceChildren()}
-    if(page.hidden||disconnected)finishList(disconnected?'连接中断，请稍后刷新':'请选择窗口');
+    if(disconnected){closing?.close();closing=null;frames?.close();frames=null;leaving=false;choices=[];selector.replaceChildren()}
+    if(page.hidden||disconnected)finishList('请选择窗口');
     clearTimeout(watch);
     if(frames){
-      const previous=frames;
+      // A relay permits one video socket. Wait for both leave ACK and
+      // the old socket close before dialing the next display.
+      const previous=closing=frames;
+      if(previous.readyState===3)closing=null;
+      previous.onclose=()=>{
+        if(closing!==previous)return;
+        closing=null;open();
+      };
       leaving=true;command({type:'leave'});
-      // Let the server detach this stream before the close reaches it.
-      // Otherwise a normal tab change can look like a broken video link.
       setTimeout(()=>previous.close(),3500);
     }
     frames=frame=null;active='';setLease(null);reset();
-    canvas.hidden=true;canvas.width=0;control.disabled=true;$('#hint').hidden=false;
+    canvas.hidden=true;stop.disabled=true;$('#hint').hidden=false;
   }
   function open(){
-    if(leaving||page.hidden||!selector.value||active)return;
-    active=selector.value;
+    if(closing||leaving||page.hidden||!selector.value||active)return;
+    active=selector.value;stop.disabled=false;
     const ws=frames=socket('frames',{windowId:active});
     ws.binaryType='arraybuffer';
     const lost=()=>{
       if(ws!==frames)return;
-      selector.value='';leave();$('#hint').textContent='画面中断或窗口被占用，请重新选择';
+      selector.value='';leave();note('画面中断或窗口被占用，请重新选择');
     };
     watch=setTimeout(lost,18000);
     ws.onerror=ws.onclose=lost;
@@ -131,11 +158,17 @@ export function windows(socket,command,note){
         const meta=JSON.parse(new TextDecoder().decode(new Uint8Array(e.data,4,len)));
         const image=await createImageBitmap(new Blob([e.data.slice(4+len)],{type:'image/jpeg'}));
         if(ws!==frames){image.close();return}
-        canvas.width=image.width;canvas.height=image.height;
+        if(canvas.width!==image.width||canvas.height!==image.height){
+          canvas.width=image.width;canvas.height=image.height;
+        }
+        const [width,height]=meta.size||meta.encoded;
+        $('#stage').style.aspectRatio=width+' / '+height;
         canvas.getContext('2d').drawImage(image,0,0);image.close();
         canvas.hidden=false;$('#hint').hidden=true;
         if(frame&&frame.epoch!==meta.epoch){setLease(null);reset()}
-        frame=meta;control.disabled=!choices.find(w=>w.id===active)?.control;
+        const first=!frame||frame.epoch!==meta.epoch;
+        frame=meta;
+        if(first)command({type:'acquire',windowId:active,epoch:meta.epoch});
         clearTimeout(watch);watch=setTimeout(lost,10000);
         ws.send(JSON.stringify({ack:meta.frameId}));
       }catch{lost()}
@@ -143,10 +176,7 @@ export function windows(socket,command,note){
   }
   selector.onchange=()=>{if(selector.value!==active){leave();open()}};
   refresh.onclick=requestList;
-  control.onclick=()=>{
-    command({type:lease?'release':'acquire',windowId:active});
-    if(lease)setLease(null);
-  };
+  stop.onclick=()=>{selector.value='';leave();listHint('请选择窗口')};
   setLease(null);
   return {open(){requestList();open()},leave,message(m){
     if(m.type==='list'){
@@ -164,14 +194,15 @@ export function windows(socket,command,note){
       }
       keyboardUI.option(m.autoEnter);
       finishList(!choices.length?(reasons[m.note]||reasons.empty):m.stopped?reasons.stopped:m.supported
-        ?(m.waiting?'请选择窗口（另有 '+m.waiting+' 个应用待电脑确认）':'请选择窗口')
+        ?'请选择窗口'
         :reasons.console_only);
       if(!lease)setLease(null);
     }
-    if(m.type==='released'&&m.left){leaving=false;open()}
-    if(m.type==='acquired'&&active)setLease(m.leaseId);
-    if(m.type==='focus')note('请在电脑上激活窗口，将光标移入内容区');
-    if(m.type==='revoked'||m.type==='busy'){selector.value='';leave();note('控制已停止，请检查前台、光标和本机操作')}
+    if(m.type==='released'&&m.left){leaving=false;closing?.close();open()}
+    if(m.type==='acquired'&&active&&(!m.windowId||m.windowId===active)&&(!m.epoch||m.epoch===frame?.epoch))setLease(m.leaseId);
+    if(m.type==='focus'&&active){selector.value='';leave();note('无法安全激活窗口，请重新选择')}
+    if(!leaving&&(m.type==='revoked'||m.type==='busy')){selector.value='';leave();note('控制已停止，请检查前台、光标和本机操作')}
+    if(m.type==='obscured')note('此处被其他窗口遮挡，请移动光标');
     if(m.type==='ack'&&ack?.seq===m.seq){
       if(ack.follow)send('key','Enter');
       else note('已输入「继续」，未提交。可点 Enter 提交');

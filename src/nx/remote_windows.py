@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import secrets
 import threading
+from typing import NamedTuple
 from functools import wraps
 import win32api
 import win32gui as gui
@@ -21,9 +22,7 @@ u.SetThreadDpiAwarenessContext.restype = w.HANDLE
 u.GetPropW.restype = w.HANDLE
 u.GetAncestor.restype = w.HWND
 u.WindowFromPoint.restype = w.HWND
-# Friendly labels for the apps people control most. Anything outside this map
-# still appears, named after its executable: the allowlist is a denylist of
-# apps that must never be exposed, not a shortlist of apps we support.
+# Unknown applications use their executable stem, never a window caption.
 APPS = {'orca.exe':'Orca','codex.exe':'Codex','windowsterminal.exe':'Terminal',
         'notepad.exe':'记事本','code.exe':'VS Code','chatgpt.exe':'ChatGPT',
         'cursor.exe':'Cursor','powershell.exe':'PowerShell','pwsh.exe':'PowerShell',
@@ -51,7 +50,7 @@ EXCLUDED = frozenset({
     'sihost.exe','taskhostw.exe','ctfmon.exe','widgets.exe','widgetservice.exe',
 })
 # Window classes that carry no capturable surface or belong to the desktop.
-SKIP_CLASSES = frozenset({'IME','MSCTFIME UI','#32770','Progman','WorkerW','Shell_TrayWnd',
+SKIP_CLASSES = frozenset({'IME','MSCTFIME UI','#32770','Progman','WorkerW','Shell_TrayWnd','Shell_SecondaryTrayWnd',
                           'Windows.UI.Core.CoreWindow','ApplicationFrameInputSinkWindow'})
 UWP_HOST = 'applicationframehost.exe'
 UWP_CHILD = ('Windows.UI.Core.CoreWindow','ApplicationFrameInputSinkWindow')
@@ -66,12 +65,6 @@ AUTH_WORDS = ('sign in','sign-in','signin','log in','login','authentication','ve
               'wallet','banking','seed','pin code','安全密钥','密钥','insurance','保险',
               'keychain','passphrase','seed phrase','private key','recovery code',
               'authenticator','one-time code','vault')
-
-
-# Curated mainstream apps are offered to the phone without a prompt. Any other
-# executable must be approved once on the desktop, because a rename hides what
-# an application really is.
-KNOWN_APPS = frozenset(APPS) | frozenset(ALIASES)
 
 
 def require(ok):
@@ -108,7 +101,7 @@ def normalize(path):
 
 
 def executable(pid):
-    """Normalized full image path. Trust is keyed on this, never on a name."""
+    """Normalized full image path used to revalidate window identity."""
     with closing(win32api.OpenProcess(0x1000,False,pid)) as process:
         name = c.create_unicode_buffer(32768)
         require(c.windll.kernel32.QueryFullProcessImageNameW(w.HANDLE(int(process)),0,name,
@@ -118,42 +111,6 @@ def executable(pid):
 
 def basename(path):
     return Path(path).name.lower()
-
-
-_roots = []
-
-
-def install_roots():
-    """Directories only an installer or an administrator can write to.
-
-    A trusted app name outside these roots proves nothing: a copy dropped in a
-    download folder can carry the same file name.
-    """
-    if not _roots:
-        # Only directories a normal user cannot write to. Per-user install
-        # roots (LOCALAPPDATA\Programs, LOCALAPPDATA\Microsoft\WindowsApps) are
-        # deliberately absent: anything there needs one explicit approval.
-        candidates = [os.environ.get(key) for key in
-                      ('ProgramW6432','ProgramFiles','ProgramFiles(x86)','SystemRoot','WINDIR')]
-        _roots.extend(normalize(root)+os.sep for root in candidates
-                      if root and os.path.isdir(root))
-    return tuple(_roots)
-
-
-def installed(path):
-    """True when the image lives under a system-managed install root."""
-    path = normalize(path)
-    return any(path.startswith(root) for root in install_roots())
-
-
-def trusted_app(path, name=None):
-    """A mainstream app is trusted only by name *and* installed location.
-
-    Both sides are normalized here, so a caller cannot pass a mixed-case or
-    aliased path that compares differently from the enumerated identity.
-    """
-    path = normalize(path)
-    return basename(path) in KNOWN_APPS and installed(path)
 
 
 def hosted(hwnd, host_pid=0):
@@ -195,7 +152,9 @@ def label(name):
 def identity(hwnd):
     """Identity of a shareable window: label plus normalized image path."""
     require(gui.IsWindowVisible(hwnd) and not gui.IsIconic(hwnd) and gui.IsWindowEnabled(hwnd))
-    require(not gui.GetWindowLong(hwnd,-20)&0x80 and not gui.GetWindow(hwnd,4))
+    require(not gui.GetWindowLong(hwnd,-20)&0x80)
+    left,top,right,bottom = gui.GetWindowRect(hwnd)
+    require(right>left and bottom>top)
     require(not dwm(hwnd,14,w.DWORD()).value)
     require(gui.GetClassName(hwnd) not in SKIP_CLASSES)
     tid,pid = win32process.GetWindowThreadProcessId(hwnd)
@@ -274,14 +233,59 @@ def physical_pixels(func):
     return wrapped
 
 
+class Display(NamedTuple):
+    handle: int
+    rect: tuple
+    primary: bool
+
+
+class MonitorInfo(c.Structure):
+    _fields_ = [('size',w.DWORD),('screen',w.RECT),('work',w.RECT),('flags',w.DWORD)]
+
+
+@physical_pixels
+def display(handle):
+    info = MonitorInfo(c.sizeof(MonitorInfo))
+    require(u.GetMonitorInfoW(w.HANDLE(handle),c.byref(info)))
+    r = info.screen
+    require(r.right>r.left and r.bottom>r.top)
+    return Display(handle,(r.left,r.top,r.right-r.left,r.bottom-r.top),bool(info.flags & 1))
+
+
+@physical_pixels
+def displays():
+    result = []
+    for handle,_,_ in win32api.EnumDisplayMonitors():
+        try:
+            result.append(display(int(handle)))
+        except PermissionError:
+            continue  # display removed during enumeration
+    return sorted(result,key=lambda d:(not d.primary,d.rect))
+
+
+def safe_desktop_target(hwnd):
+    require(hwnd and not focused_sensitive(hwnd))
+    _,pid = win32process.GetWindowThreadProcessId(hwnd)
+    require(pid!=os.getpid() and basename(executable(pid)) not in EXCLUDED)
+    require(gui.GetClassName(hwnd) not in SENSITIVE_FOCUS)
+    caption = gui.GetWindowText(hwnd).casefold()
+    require(not any(word in caption for word in AUTH_WORDS))
+
+
 @physical_pixels
 def catalogue(previous):
     choices = {}
     reverse = {v:k for k,v in previous.items()}
 
+    for index,screen in enumerate(displays(),1):
+        name = f'整个桌面 · 屏幕 {index}' + ('（主屏）' if screen.primary else '')
+        item = (screen,None,None,None,name,None)
+        choices[reverse.get(item) or secrets.token_hex(12)] = item
+
     def add(hwnd,_):
         try:
             item = identity(hwnd)
+            require(not focused_sensitive(hwnd))
             choices[reverse.get(item) or secrets.token_hex(12)] = item
         except Exception:
             pass
@@ -292,6 +296,9 @@ def catalogue(previous):
 
 @physical_pixels
 def geometry(hwnd,size):
+    if isinstance(hwnd,Display):
+        require(display(hwnd.handle)==hwnd and hwnd.rect[2:]==size)
+        return hwnd.rect,(0,0,*size),96
     rect = dwm(hwnd,9,w.RECT())
     matches = {(x,y) for x,y,r,b in (gui.GetWindowRect(hwnd), (rect.left,rect.top,rect.right,rect.bottom))
                if (r-x,b-y)==size}
@@ -311,6 +318,9 @@ class Grant:
         self.epoch = secrets.token_hex(12)
         self.size = self.bounds = self.lease = self.stream = None
         self.frames = {}
+        if isinstance(item[0],Display):
+            self.check_identity()
+            return
         require(identity(item[0])==item)
         require(u.SetPropW(w.HWND(item[0]),self.marker,1))
 
@@ -331,9 +341,11 @@ class Grant:
 
     def check_identity(self):
         unlocked()
+        if isinstance(self.item[0],Display):
+            require(display(self.item[0].handle)==self.item[0])
+            safe_desktop_target(gui.GetForegroundWindow())
+            return
         require(u.GetPropW(w.HWND(self.item[0]),self.marker)==1 and identity(self.item[0])==self.item)
-        # A dialog or password field inside the shared window is a secret
-        # surface: capture and input stop until it is gone.
         require(not focused_sensitive(self.item[0]))
 
     def check(self):
@@ -342,4 +354,5 @@ class Grant:
             require(geometry(self.item[0],self.size)==self.bounds)
 
     def close(self):
-        u.RemovePropW(w.HWND(self.item[0]),self.marker)
+        if not isinstance(self.item[0],Display):
+            u.RemovePropW(w.HWND(self.item[0]),self.marker)

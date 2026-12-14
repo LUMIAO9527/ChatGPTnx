@@ -35,7 +35,7 @@ The app and demo use a Chinese interface.
 
 <p align="center"><img src="docs/images/remote-pairing.png" width="205" alt="Pair a phone over Tailscale or the local Wi-Fi"></p>
 
-Pair through a [self-hosted relay](tools/nx-relay/README.md), over trusted Wi-Fi (unencrypted HTTP) or a private Tailscale network. Verify the code and approve the phone on the computer. Quotas and continuation results are read-only by default. Switching and window control require separate approval. [User guide (Chinese)](USAGE.md#远程连接)
+Pair through a [self-hosted relay](tools/nx-relay/README.md), over trusted Wi-Fi (unencrypted HTTP) or a private Tailscale network. Verify the code and approve the phone on the computer. Approval lets the phone switch accounts and control a window or an entire display. [User guide (Chinese)](USAGE.md#远程连接)
 
 ## Data and source
 

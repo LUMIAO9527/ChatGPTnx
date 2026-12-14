@@ -145,6 +145,8 @@ class Loopback(unittest.TestCase):
         grant = Mock(wid='fixture',item=(11,1,4242,0,'Terminal',WINDOWSTERMINAL),lease=None,
                      stream=None,control=True,deadline=time.monotonic()+60,frames={},bounds=None)
         self.enterContext(patch('nx.remote_stream.catalogue',return_value={'fixture':grant.item}))
+        self.enterContext(patch('nx.remote_stream.inputs.acquire'))
+        self.enterContext(patch('nx.remote_stream.inputs.check'))
         self.enterContext(patch('nx.remote_stream.Grant',return_value=grant))
         from PIL import Image
         from contextlib import nullcontext

@@ -3,12 +3,14 @@ from unittest.mock import patch
 import test_remote_routes
 from nx import remote_windows as rw
 from nx.remote_capture import supported
-from nx.remote_windows import (APPS, EXCLUDED, KNOWN_APPS, SENSITIVE_FOCUS, SKIP_CLASSES, catalogue,
+from nx.remote_windows import (APPS, EXCLUDED, SENSITIVE_FOCUS, SKIP_CLASSES, catalogue,
                                focused_sensitive, geometry, hosted, label, sensitive, Grant)
 from ctypes.wintypes import RECT
 
 
 class WindowTests(unittest.TestCase):
+    @patch("nx.remote_windows.displays",lambda:[])
+    @patch("nx.remote_windows.focused_sensitive",lambda hwnd:False)
     def test_catalogue_without_frozen_win32timezone(self):
         # Synthetic HWND, real process handle and creation-time query.
         pid = rw.os.getpid()
@@ -24,11 +26,17 @@ class WindowTests(unittest.TestCase):
             gui.IsIconic.return_value = False
             gui.GetWindowLong.return_value = gui.GetWindow.return_value = 0
             gui.GetClassName.return_value = 'Fixture'
+            gui.GetWindowRect.return_value = (0,0,300,200)
             gui.GetWindowText.return_value = 'Document'
             dwm.return_value.value = 0
             first = catalogue({})
             self.assertEqual(len(first), 1)
             self.assertEqual(catalogue(first), first)
+            gui.GetWindowText.return_value = '输入密码'
+            self.assertFalse(catalogue({}))
+            gui.GetWindowText.return_value = 'Document'
+            gui.GetWindowRect.return_value = (0,0,0,200)
+            self.assertFalse(catalogue({}))
 
     def test_optional_capture(self):
         import nx.remote_capture as capture
@@ -153,30 +161,6 @@ class WindowTests(unittest.TestCase):
         for name in ('1password.exe','keepass.exe','bitwarden.exe'):
             self.assertIn(name,EXCLUDED)
 
-    def test_trust_needs_both_a_known_name_and_an_install_location(self):
-        installed = r'C:\Program Files\Google\Chrome\Application\chrome.exe'
-        copied = r'C:\Users\someone\Downloads\chrome.exe'
-        self.assertTrue(rw.trusted_app(installed))
-        self.assertTrue(rw.trusted_app(r'C:\PROGRAM FILES\Google\Chrome\Application\CHROME.EXE'))
-        self.assertTrue(rw.trusted_app(r'C:\Windows\System32\notepad.exe'))
-        self.assertFalse(rw.trusted_app(copied))
-        self.assertFalse(rw.trusted_app(r'C:\Program Files\Google\Vault.exe'))
-        self.assertFalse(rw.trusted_app(r'C:\Program Files\Google\notepad.exe.bak'))
-
-    def test_user_writable_install_locations_are_never_trusted(self):
-        # A per-user install root is writable by any process of this user, so
-        # those apps need one explicit desktop approval instead.
-        for path in (r'C:\Users\someone\AppData\Local\Programs\orca\orca.exe',
-                     r'C:\Users\someone\AppData\Local\Programs\Microsoft VS Code\Code.exe',
-                     r'C:\Users\someone\AppData\Local\Microsoft\WindowsApps\wt.exe',
-                     r'C:\Users\someone\AppData\Roaming\npm\codex.exe'):
-            self.assertFalse(rw.trusted_app(path), path)
-        for root in rw.install_roots():
-            self.assertNotIn('appdata',root)
-        # Case and aliasing cannot change the identity of a file.
-        self.assertEqual(rw.normalize(r'C:\Program Files\X\Y.EXE'),
-                         rw.normalize(r'c:\program files\x\y.exe'))
-
     def test_unreadable_focus_state_fails_closed(self):
         with patch('nx.remote_windows.win32process.GetWindowThreadProcessId',return_value=(1,2)), patch(
                 'nx.remote_windows.u.GetGUIThreadInfo',return_value=0):
@@ -190,12 +174,49 @@ class WindowTests(unittest.TestCase):
         with patch('nx.remote_windows.gui.GetClassName',side_effect=OSError):
             self.assertTrue(sensitive(7))
 
-    def test_unknown_applications_are_not_trusted_by_default(self):
-        self.assertIn('chrome.exe',KNOWN_APPS)
-        self.assertIn('notepad.exe',KNOWN_APPS)
-        for name in ('vault.exe','vault','renamed-tool.exe','chatgptnx.core.exe'):
-            self.assertNotIn(name,KNOWN_APPS)
+    def test_screen_grant_stops_on_lock_password_or_removed_display(self):
+        screen = rw.Display(1,(0,0,2880,1920),True)
+        with patch.object(rw,'unlocked') as unlocked, patch.object(rw,'display',return_value=screen) as current, \
+             patch.object(rw.gui,'GetForegroundWindow',return_value=42), \
+             patch.object(rw,'focused_sensitive',return_value=False) as sensitive, \
+             patch.object(rw.win32process,'GetWindowThreadProcessId',return_value=(1,2)), \
+             patch.object(rw,'executable',return_value='Orca.exe') as exe, \
+             patch.object(rw.gui,'GetClassName',return_value='App'), \
+             patch.object(rw.gui,'GetWindowText',return_value='Document'):
+            grant = Grant('d','w',(screen,),True,9999)
+            sensitive.return_value = True
+            with self.assertRaises(PermissionError):
+                grant.check()
+            sensitive.return_value = False
+            exe.return_value = 'CredentialUIBroker.exe'
+            with self.assertRaises(PermissionError):
+                grant.check()
+            exe.return_value = 'Orca.exe'
+            current.return_value = None
+            with self.assertRaises(PermissionError):
+                grant.check()
+            current.return_value = screen
+            unlocked.side_effect = PermissionError
+            with self.assertRaises(PermissionError):
+                grant.check()
 
+    def test_displays_are_first_and_stable(self):
+        from nx.remote_stream import window_rows
+        primary = rw.Display(1,(0,0,2880,1920),True)
+        second = rw.Display(2,(303,-1440,2560,1440),False)
+        with patch.object(rw.win32api,'EnumDisplayMonitors',return_value=[(2,0,0),(1,0,0)]), \
+             patch.object(rw,'display',side_effect={1:primary,2:second}.__getitem__), \
+             patch.object(rw.gui,'EnumWindows'):
+            items = catalogue({})
+            self.assertEqual(items,catalogue(items))
+            self.assertEqual([row['label'] for row in window_rows(items)],
+                             ['整个桌面 · 屏幕 1（主屏）','整个桌面 · 屏幕 2'])
+            self.assertEqual(geometry(second,(2560,1440))[0],second.rect)
+            with self.assertRaises(PermissionError):
+                geometry(second,(2880,1920))
+
+    @patch('nx.remote_windows.displays',lambda:[])
+    @patch('nx.remote_windows.focused_sensitive',lambda hwnd:False)
     def test_catalogue_keeps_ids_stable_across_refresh(self):
         orca = r'C:\Users\someone\AppData\Local\Programs\orca\orca.exe'
         items = {1:(1,2,3,4,'Orca',orca), 2:(5,6,7,8,'ChatGPT',r'C:\Program Files\ChatGPT\ChatGPT.exe'),

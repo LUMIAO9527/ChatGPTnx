@@ -9,8 +9,9 @@ def library(resources):
     lib = c.CDLL(str((resources / 'nx_capture.dll').resolve()))
     if lib.abi_version() != 2 or c.sizeof(c.c_void_p) != 8:
         raise OSError('capture ABI')
-    lib.open.argtypes = [c.c_void_p]
-    lib.open.restype = c.c_void_p
+    for entry in (lib.open,lib.open_monitor):
+        entry.argtypes = [c.c_void_p]
+        entry.restype = c.c_void_p
     lib.read_latest.argtypes = [c.c_void_p, c.c_void_p, c.c_size_t, c.POINTER(c.c_int),
                                 c.POINTER(c.c_int), c.POINTER(c.c_int64)]
     lib.close.argtypes = [c.c_void_p]
@@ -51,11 +52,11 @@ def supported(resources):
 
 
 @contextmanager
-def capture(resources, hwnd):
+def capture(resources, hwnd, *, monitor=False):
     if threading.current_thread() is threading.main_thread():
         raise RuntimeError("capture requires a worker thread")
     lib = library(resources)
-    handle = lib.open(hwnd)
+    handle = (lib.open_monitor if monitor else lib.open)(hwnd)
     if not handle:
         raise OSError('capture')
     try:

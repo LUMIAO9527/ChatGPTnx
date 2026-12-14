@@ -20,7 +20,7 @@ from . import credentials
 from .remote_routes import Route, Listener, wifi_interface, WIFI_PORT
 from .remote_auth import Auth, digest, token
 from .remote_stream import Streams
-from .remote_windows import basename, normalize, require, trusted_app, unlocked
+from .remote_windows import require, unlocked
 from .remote_relay import RelayRoute, background
 from .remote_relay_crypto import Slot, canonical, identity, registration
 from .remote_capture import supported
@@ -123,8 +123,6 @@ class Remote(Streams):
         self.enabled = self.supported = False
         self.routes = {}
         self.devices = {}
-        self.windows_allowed = set()
-        self.window_pending = {}
         self.devices_retry = set()
         # Device ids the owner removed. Written to devices.json (independent of
         # paired.dat) before anything else, so a session can never be restored
@@ -170,7 +168,7 @@ class Remote(Streams):
         self.save_meta()
 
     def save_meta(self):
-        private_json(self.root/'devices.json', dict(id_scheme=3, preferred_mode=self.preferred_mode, relay_url=self.relay_url, key=self.key, devices=self.devices, enabled=self.enabled, windowApps=sorted(self.windows_allowed), revoked=list(self.revoked_ids)))
+        private_json(self.root/'devices.json', dict(id_scheme=3, preferred_mode=self.preferred_mode, relay_url=self.relay_url, key=self.key, devices=self.devices, enabled=self.enabled, revoked=list(self.revoked_ids)))
 
     def revoke_device(self, ident):
         """Remove one device durably, refusing to hide a failure.
@@ -284,10 +282,6 @@ class Remote(Streams):
                     # bytes each, and the owner only removes devices rarely).
                     self.revoked_ids = [value for value in revoked
                                         if isinstance(value,str) and 0<len(value)<=96]
-                apps = data.get('windowApps')
-                if isinstance(apps,list):
-                    self.windows_allowed = {normalize(name) for name in apps
-                                            if isinstance(name,str) and 2<len(name)<=260}
                 if data.get('preferred_mode') in ('relay','wifi','tailscale'):
                     self.preferred_mode = data['preferred_mode']
                 if data['id_scheme']==2:
@@ -324,23 +318,6 @@ class Remote(Streams):
                             self.reasons[mode] = 'wifi_unavailable' if mode=='wifi' else 'tailscale_offline'
                 finally:
                     self.actions.release()
-
-    def classify(self, choices):
-        """Split enumerated windows into desktop-approved and pending apps.
-
-        Trust is keyed on the normalized image path, so a program that merely
-        copies a mainstream file name still needs the owner's approval, and an
-        approval covers exactly the file that was approved.
-        """
-        approved, pending = {}, {}
-        for key, item in choices.items():
-            path, name = normalize(item[-1]), basename(item[-1])
-            if path in self.windows_allowed or trusted_app(path, name):
-                approved[key] = item
-            elif name:
-                pending.setdefault(path, dict(label=item[-2], name=name))
-        self.window_pending = pending
-        return approved, pending
 
     def resume_relay(self):
         """Keep a paired phone reachable without anyone opening the panel.
@@ -666,15 +643,6 @@ class Remote(Streams):
                     self.auth.decide(data['id'],action=='allow',write=True)
                     if action=='deny' and self.auth.ticket and self.auth.ticket['mode']=='relay':
                         self.auth.cancel()
-                if action=='allow-app':
-                    value = data['app']
-                    require(isinstance(value,str) and 2<len(value)<=260)
-                    path = normalize(value)
-                    # Only a file this desktop actually enumerated can be
-                    # approved, so the page cannot grant trust by itself.
-                    require(path in self.window_pending)
-                    self.windows_allowed.add(path)
-                    self.save()
                 if action in ('rename','revoke'):
                     ident = data['deviceId']
                     row = self.devices[ident]
@@ -713,7 +681,5 @@ class Remote(Streams):
                 pending=[dict(id=r['id'],ip='云中继' if self.auth.ticket['mode']=='relay' else r['ip'],ua=r['ua']) for r in self.auth.pending.values() if 'write' not in r],
                 devices=[dict(r,live=r['id'] in live,retry=r['id'] in self.devices_retry)
                          for r in self.devices.values()],
-                windowApps=[dict(app=path,label=row['label'],name=row['name'])
-                            for path,row in sorted(self.window_pending.items())],
                 sharing=dict(name=self.devices[g.device]['name'],window=g.item[-2],
                              control=bool(g.lease)) if g else None)

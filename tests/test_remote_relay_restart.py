@@ -149,21 +149,9 @@ class Restart(unittest.TestCase):
         cookie, = [c for c in page.context.cookies() if c['name'].startswith('__Host-nx_')]
         self.assertTrue(cookie['secure'] and cookie['httpOnly'] and cookie['sameSite'] == 'Strict')
         self.assertGreaterEqual(cookie['expires'] - time.time(), 34400000)
-        # 1. Real enumeration reaches the phone window list, and applications
-        #    the desktop has not approved never do.
         page.click('#view')
-        page.wait_for_timeout(500)
-        pending = remote.request()['windowApps']
-        if pending:
-            listed = page.eval_on_selector_all('#windows option', 'els => els.map(e => e.textContent)')
-            for row in pending:
-                self.assertFalse(any(row['label'] in text for text in listed),
-                                 'unapproved application leaked to the phone: ' + row['label'])
-        wait(lambda: (page.locator('#windows option').count() > 1) or remote.request()['windowApps'])
-        # Approve whatever the phone asked for, like the desktop owner would.
-        for row in remote.request()['windowApps']:
-            remote.request('allow-app', dict(app=row['app']))
-        wait(lambda: page.locator('#windows option').count() > 1)
+        wait(lambda: page.locator('#windows option').count() > 2)
+        self.assertNotIn('windowApps',remote.request())
         labels = page.eval_on_selector_all('#windows option',
                                            "els => els.slice(1).map(e => [e.value, e.textContent])")
         self.assertGreaterEqual(len(labels), 1)
@@ -180,17 +168,20 @@ class Restart(unittest.TestCase):
         from contextlib import nullcontext
         frame = lambda: (Image.new('RGB', (400, 300), 'navy'), 1)
         metrics = ((0, 0, 400, 300), (0, 0, 400, 300), 96)
-        with patch('nx.remote_stream.inputs.check'), patch('nx.remote_stream.inputs.execute') as execute, \
+        with patch('nx.remote_stream.inputs.acquire'), patch('nx.remote_stream.inputs.check'), patch('nx.remote_stream.inputs.execute') as execute, \
              patch('nx.remote_stream.capture', return_value=nullcontext(frame)), \
              patch('nx.remote_stream.geometry', return_value=metrics), \
              patch('nx.remote_windows.geometry', return_value=metrics):
             page.select_option('#windows', labels[0][0])
             page.wait_for_selector('canvas', state='visible')
             self.assertEqual(remote.grant.wid, labels[0][0])
-            page.click('#control')
-            page.wait_for_selector('text=停止控制')
+            page.wait_for_selector('#keyboard:enabled')
             page.tap('#pad')
             wait(lambda: execute.called)
+            for target in (labels[1][0],labels[0][0]):
+                page.select_option('#windows',target)
+                page.wait_for_selector('#keyboard:enabled')
+                self.assertEqual(remote.grant.wid,target)
             page.click('#control')
         # 3. A desktop restart keeps the same address and the same consent.
         remote.close()
@@ -213,13 +204,13 @@ class Restart(unittest.TestCase):
         app = labels[0][1].split(' \u00b7 ')[0]
         self.assertTrue(any(label.split(' \u00b7 ')[0] == app for _, label in again),
                         'the same desktop application is not offered after the restart')
-        with patch('nx.remote_stream.inputs.check'), patch('nx.remote_stream.inputs.execute'), \
+        with patch('nx.remote_stream.inputs.acquire'), patch('nx.remote_stream.inputs.check'), patch('nx.remote_stream.inputs.execute'), \
              patch('nx.remote_stream.capture', return_value=nullcontext(frame)), \
              patch('nx.remote_stream.geometry', return_value=metrics), \
              patch('nx.remote_windows.geometry', return_value=metrics):
             # Same window, no new consent, a fresh grant from the restored
             # session: the phone keeps working across the desktop restart.
-            chosen, = [value for value, label in again if label.split(' \u00b7 ')[0] == app]
+            chosen = next(value for value, label in again if label==labels[0][1])
             page.select_option('#windows', chosen)
             page.wait_for_selector('canvas', state='visible')
             self.assertEqual(restarted.grant.wid, chosen)

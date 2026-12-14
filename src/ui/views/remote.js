@@ -4,7 +4,7 @@ window.NXRemote = (() => {
   const desktopLabels = {
     paused:['远程连接已暂停',''],
     connecting:['正在读取设备',''],
-    connected:['手机扫码连接','允许后可切号、修改接续设置和操控窗口。'],
+    connected:['手机扫码连接','允许后可切号、修改接续设置，操控窗口或整个屏幕。'],
     switching:['正在切换账号',''],
     package:['远程组件缺失','重新安装 ChatGPTnx。']
   };
@@ -124,19 +124,6 @@ window.NXRemote = (() => {
       +icon('phone')+'</span>'+copy+'</div><div class="remote-device-actions" data-motion-identity="remote-actions:'
       +id+':'+stateName+'">'+buttons+'</div></li>';
   }
-  function apps() {
-    const list = state.windowApps || [];
-    if (!list.length) return '';
-    return `<section class="remote-card remote-apps" aria-label="手机请求查看的应用">
-      <div class="remote-copy"><strong>手机请求查看 ${list.length} 个未确认的应用</strong>
-      <small>允许后手机才能查看并操控这些窗口；未确认的应用不会出现在手机上。</small></div>
-      <ul class="remote-app-list">${list.map(row=>'<li><div class="remote-app-copy"><span>'
-        +esc(row.label)+'</span><small title="'+esc(row.app)+'">'+esc(row.name||row.app)
-        +'</small></div>'+command('允许','allow-app','data-app="'+esc(row.app)+'"',{tone:'primary'})
-        +'</li>').join('')}</ul>
-    </section>`;
-  }
-
   function access() {
     const g=state.sharing;
     return g?`<section class="remote-card remote-access remote-sharing"><strong>${esc(g.name)} 正在${g.control?'操控':'查看'} ${esc(g.window)}</strong>
@@ -149,6 +136,7 @@ window.NXRemote = (() => {
       <span>${state.alert?'多次请求，请核对确认码':'核对手机确认码'}</span>
       <strong>${esc(r.id)}</strong>
       <span>${esc(laneNames[mode][0])} · ${esc(r.ua)}</span>
+      <small>允许后，手机可查看并操控电脑上的窗口和整个屏幕。</small>
       <div>${command('允许连接','allow',attr,{tone:'primary'})}${command('拒绝','deny',attr)}</div>
     </div>`;
   }
@@ -174,7 +162,7 @@ window.NXRemote = (() => {
       </ul></section>`;
     const headActions = tool(enabled?'pause':'play','remote-toggle',
       enabled?'暂停远程连接':'恢复远程连接',locked);
-    return {title:'远程连接', body:access()+apps()+desktopCard
+    return {title:'远程连接', body:access()+desktopCard
       +(error?'<p class="remote-error" role="alert">'+esc(error)+'</p>':'')+list, cls:'remote-body', headActions};
   }
 
@@ -351,11 +339,6 @@ window.NXRemote = (() => {
     if (running) return;
     error = '';
     if (action==='allow'||action==='deny') return perform(ctx,action,{id});
-    if (action==='allow-app') {
-      const app = button.dataset.app;
-      if (!app) return;
-      return perform(ctx,'allow-app',{app});
-    }
     if(action==='config'||action==='cancel-config'){
       configuring=action==='config';waitingForRoute=false;ctx.render();return;
     }

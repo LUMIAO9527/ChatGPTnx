@@ -49,25 +49,8 @@ CASES = [
       document.querySelector('.remote-sharing [data-action="remote-stop"]').click();await wait(250);
       return phase==='stopped'&&!document.querySelector('.remote-sharing');
     }'''),
-    ('remote/approves-a-requested-application', 'open=remote', r'''async () => {
-      const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-      const real=NXDemo.call, calls=[];
-      NXDemo.call=async(method,action,payload)=>{
-        if(method==='remote_connection'&&action==='allow-app')calls.push(payload&&payload.app);
-        const result=await real(method,action,payload);
-        return {...result,windowApps:result.windowApps?.length?result.windowApps:[
-          {app:'vault.exe',label:'Vault'},{app:'notes.exe',label:'Notes'}]};
-      };
-      document.querySelector('.sheet-head [data-action="back"]').click();
-      document.querySelector('#home [data-action="remote"]').click();
-      await wait(1200);
-      const card=document.querySelector('.remote-apps');
-      const labels=card?[...card.querySelectorAll('.remote-app-copy span')].map(e=>e.textContent):[];
-      if(new Set(labels).size!==2||!labels.includes('Vault')||!labels.includes('Notes'))
-        throw Error(labels.join(','));
-      card.querySelector('[data-app="vault.exe"]').click();
-      await wait(400);
-      return calls.join(',')==='vault.exe';
+    ('remote/no-per-app-approval', 'open=remote', r'''async () => {
+      return !document.querySelector('.remote-apps,[data-action="remote-allow-app"]');
     }'''),
     ('remote/remember-explicit-route', 'open=remote', r'''async () => {
       const wait=()=>new Promise(resolve=>setTimeout(resolve,250));

@@ -54,7 +54,7 @@ def mobile(browser,theme,out):
             if theme=='light':
                 remote.silent=True
                 page.click('#refresh')
-                page.wait_for_selector('#hint:has-text("读取超时")',timeout=7500)
+                page.wait_for_selector('#notice:has-text("读取超时")',timeout=7500)
                 remote.silent=False
             page.click('#refresh')
             page.wait_for_selector('#hint:has-text("请选择窗口")')
@@ -62,18 +62,21 @@ def mobile(browser,theme,out):
             assert any(m['type']=='windows' for m in remote.messages), 'refresh must re-read the desktop list'
             page.select_option('#windows','fixture')
             page.wait_for_selector('canvas')
-            assert page.locator('#windows option').count()==4
+            assert page.locator('#windows option').count()==6
             if theme=='light':
                 page.click('#windows')
                 page.wait_for_selector('#windows:open')
                 page.screenshot(path=out/'mobile-window-picker-light.png')
                 page.keyboard.press('Escape')
-            page.select_option('#windows','orca')
-            page.wait_for_selector('canvas')
-            page.select_option('#windows','fixture')
-            page.wait_for_selector('canvas')
-            page.click('#control')
-            page.wait_for_selector('text=停止控制')
+            assert '开始控制' not in page.inner_text('#screen')
+            width=page.locator('#screen').bounding_box()['width']
+            for target in ('main','second','orca','fixture'):
+                page.select_option('#windows',target)
+                page.wait_for_selector('#keyboard:enabled')
+                assert page.locator('#control').inner_text()=='停止'
+                assert page.locator('#stage').bounding_box()['width']==width
+                assert abs(page.locator('canvas').bounding_box()['width']-width)<=2
+                assert [m['windowId'] for m in remote.messages if m['type']=='acquire'][-1]==target
             page.screenshot(path=out/f'mobile-window-{theme}.png')
             page.tap('#pad')
             page.wait_for_timeout(150)
@@ -99,15 +102,32 @@ def mobile(browser,theme,out):
             page.wait_for_timeout(150)
             assert [m['value'] for m in remote.messages if m['type'] in ('key','text')]==['哈哈','哈哈']
             page.evaluate("document.activeElement.blur()")
+            def layout():
+                return page.evaluate("""()=>['#screen','#stage','canvas'].map(s=>{
+                  const {top,height}=document.querySelector(s).getBoundingClientRect();
+                  return [top,height];
+                })""")
+            page.wait_for_timeout(350)
+            before=layout()
             page.click('#more')
-            page.wait_for_selector('text=未提交')
+            page.wait_for_selector('#notice:has-text("未提交")')
+            assert page.eval_on_selector('#notice','e=>getComputedStyle(e).position')=='fixed'
+            assert layout()==before
+            page.wait_for_selector('#notice',state='hidden')
+            assert layout()==before
             page.click('#home')
             page.wait_for_timeout(100)
             assert any(m['type']=='leave' for m in remote.messages)
             page.click('#view')
             page.select_option('#windows','fixture')
             page.wait_for_selector('canvas')
-            assert page.locator('#control').inner_text()=='开始控制'
+            page.wait_for_selector('#keyboard:enabled')
+            page.click('#control')
+            page.wait_for_selector('canvas',state='hidden')
+            for error in ('Failed to fetch','TypeError: Failed to fetch','Load failed'):
+                page.add_init_script("window.fetch=async()=>{throw Error("+repr(error)+")}")
+                page.reload()
+                page.wait_for_selector('#notice:has-text("网络连接失败，请稍后重试")')
             assert not errors,errors
         except Exception:
             print(errors,page.locator('body').inner_text()[:250])

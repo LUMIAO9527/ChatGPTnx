@@ -3,11 +3,10 @@ import io
 import json
 import struct
 import time
-import win32api
 from . import remote_input as inputs
 from .remote_capture import capture
 from .remote_auth import token
-from .remote_windows import require, geometry, catalogue, Grant, unlocked
+from .remote_windows import require, geometry, catalogue, Grant, unlocked, Display
 
 
 def packet(image, header, edge):
@@ -25,8 +24,15 @@ def packet(image, header, edge):
 
 def window_rows(choices):
     """Phone-facing rows: friendly app name plus a stable suffix, never a path."""
-    return [dict(id=key,label=item[-2]+' · '+str(index+1),control=True)
-            for index,(key,item) in enumerate(choices.items())]
+    rows = []
+    number = 0
+    for key,item in choices.items():
+        name = item[-2]
+        if not isinstance(item[0],Display):
+            number += 1
+            name += ' · '+str(number)
+        rows.append(dict(id=key,label=name,control=True))
+    return rows
 
 
 class Streams:
@@ -83,7 +89,6 @@ class Streams:
         with self.lock:
             s.pop('choices',None)
             s.pop('windowsNote',None)
-            s.pop('windowsPending',None)
         while True:
             with self.lock:
                 self.live(s)
@@ -100,7 +105,6 @@ class Streams:
                 state = dict(type='list', windows=rows, autoEnter=s['autoEnter'],
                              supported=self.supported, controlled=bool(shared and g.lease),
                              stopped=bool(s.get('windowsStopped')),
-                             waiting=int(s.get('windowsPending') or 0),
                              note='' if rows else s.get('windowsNote') or 'unknown')
                 if s.pop('refresh',False):
                     last = None
@@ -129,7 +133,7 @@ class Streams:
         Every gate is reported as a short code so an empty list is explainable
         instead of an unexplained "no windows".
         """
-        choices, note, pending = {}, '', {}
+        choices, note = {}, ''
         try:
             if not self.supported:
                 note = 'console_only'
@@ -142,13 +146,12 @@ class Streams:
             else:
                 unlocked()
                 choices = catalogue(s.get('choices',{}))
-                choices, pending = self.classify(choices)
-                note = '' if choices else ('approve' if pending else 'empty')
+                note = '' if choices else 'empty'
         except PermissionError:
             choices, note = {}, 'locked'
         except Exception:
             choices, note = {}, 'error'
-        s['choices'], s['windowsNote'], s['windowsPending'] = choices, note, len(pending)
+        s['choices'], s['windowsNote'] = choices, note
         return choices
 
     def command(self,s,msg):
@@ -156,7 +159,6 @@ class Streams:
         if kind=='hideWindows':
             s.pop('choices',None)
             s.pop('windowsNote',None)
-            s.pop('windowsPending',None)
             return dict(type='pong')
         if kind=='windows':
             self.window_choices(s)
@@ -183,15 +185,14 @@ class Streams:
         require(not self.changes and time.monotonic()<g.deadline and g.control and g.stream)
         if kind=='acquire':
             require(not g.lease and g.frames and msg['windowId']==g.wid)
-            g.baseline = win32api.GetLastInputInfo() & 0xffffffff
-            g.pending_ticks = []
             try:
-                inputs.check(g)
+                inputs.acquire(g)
             except Exception:
                 return dict(type='focus')
             g.lease,g.seq,g.used = token(),0,time.monotonic()
-            return dict(type='acquired',leaseId=g.lease)
-        inputs.execute(g,msg)
+            return dict(type='acquired',leaseId=g.lease,windowId=g.wid,epoch=g.epoch)
+        if inputs.execute(g,msg) is False:
+            return dict(type='obscured',seq=g.seq)
         s['seen'] = time.time()
         return dict(type='ack',seq=g.seq)
 
@@ -214,7 +215,10 @@ class Streams:
             g.epoch = token()
         start = time.monotonic()
         edge, counter = 960,0
-        with capture(self.paths.resources,g.item[0]) as latest:
+        target = g.item[0]
+        screen = isinstance(target,Display)
+        cached = None
+        with capture(self.paths.resources,target.handle if screen else target,monitor=screen) as latest:
             while True:
                 with self.lock:
                     if self.grant is not g or g.stream is not ws:
@@ -222,12 +226,17 @@ class Streams:
                     self.live(ws.session)
                     g.refresh()
                 frame = latest()
-                if not frame:
+                if frame:
+                    image,ticks = frame
+                    size = image.size
+                elif cached and cached[0]==g.epoch and time.monotonic()-start>=.75:
+                    # WGC produces no new surface on a static desktop. Keep
+                    # the ACK and input freshness clocks live at low rate.
+                    _,image,ticks,size = cached
+                else:
                     require(time.monotonic()-start<3)
                     time.sleep(.015)
                     continue
-                image,ticks = frame
-                size = image.size
                 with self.lock:
                     require(self.grant is g and g.stream is ws)
                     try:
@@ -240,8 +249,9 @@ class Streams:
                         g.reset_geometry()
                     g.bounds,g.size = bounds,size
                     epoch = g.epoch
+                cached = epoch,image,ticks,size
                 counter += 1
-                data = packet(image,dict(epoch=epoch,frameId=counter,size=image.size,
+                data = packet(image,dict(epoch=epoch,frameId=counter,size=size,
                                         client=bounds[1],timestamp=ticks),edge)
                 with self.lock:
                     require(self.grant is g and g.stream is ws and not self.changes)

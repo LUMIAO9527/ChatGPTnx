@@ -4,7 +4,7 @@ from ctypes import wintypes as w
 import time
 import win32api
 import win32gui
-from .remote_windows import u, require, physical_pixels
+from .remote_windows import u, require, physical_pixels, Display, safe_desktop_target
 
 
 class GUI(c.Structure):
@@ -40,18 +40,27 @@ def hit(hwnd,point,client):
     require(x<=point[0]<x+width and y<=point[1]<y+height)
     p = w.POINT(*point)
     require(u.MonitorFromPoint(p,0))
-    require(u.GetAncestor(w.HWND(u.WindowFromPoint(p)),2)==hwnd)
+    target = u.GetAncestor(w.HWND(u.WindowFromPoint(p)),2)
+    if isinstance(hwnd,Display):
+        safe_desktop_target(target)
+    else:
+        require(target==hwnd or (target and win32gui.GetClassName(target)=='#32768'
+                                 and u.GetAncestor(w.HWND(target),3)==hwnd))
 
 
+@physical_pixels
 def check(grant):
     grant.check()
     hwnd,tid = grant.item[:2]
     require(u.AreDpiAwarenessContextsEqual(w.HANDLE(u.GetThreadDpiAwarenessContext()),w.HANDLE(-4)))
-    require(win32gui.GetForegroundWindow()==hwnd)
-    info = GUI(c.sizeof(GUI))
-    require(u.GetGUIThreadInfo(tid,c.byref(info)) and not info.flags & 30)
-    for target in (info.active,info.focus,info.capture or hwnd):
-        require(target and u.GetAncestor(w.HWND(target),2)==hwnd)
+    if not isinstance(hwnd,Display):
+        require(win32gui.GetForegroundWindow()==hwnd)
+        info = GUI(c.sizeof(GUI))
+        require(u.GetGUIThreadInfo(tid,c.byref(info)) and not info.flags & 2)
+        for target in (info.active,info.focus,info.capture):
+            if target:
+                require(u.GetAncestor(w.HWND(target),2)==hwnd or
+                        (info.flags & 28 and u.GetAncestor(w.HWND(target),3)==hwnd))
     require(not any(u.GetAsyncKeyState(k)&0x8000 for k in (1,2,4,16,17,18,91,92,67,8,9,13,27)))
     check_input_tick(grant)
 
@@ -111,25 +120,45 @@ def execute(grant,msg):
     hwnd, client = grant.item[0], grant.bounds[0]
     pos = win32gui.GetCursorPos()
     kind = msg['type']
-    if kind=='move':
-        dx,dy = msg['dx'],msg['dy']
-        require(type(dx)==type(dy)==int)
-        x,y,width,height = client
-        pos = (max(x,min(x+width-1,pos[0]+dx)), max(y,min(y+height-1,pos[1]+dy)))
-        ax,ay = absolute(*pos,[u.GetSystemMetrics(i) for i in range(76,80)])
-        events = [Input(0,Data(mouse=Mouse(ax,ay,0,0xc001)))]
-    elif kind=='tap':
-        events = [Input(0,Data(mouse=Mouse(0,0,0,f))) for f in {'left':(2,4),'right':(8,16)}[msg['value']]]
-    elif kind=='wheel':
-        require(msg['value'] in (-1,1))
-        events = [Input(0,Data(mouse=Mouse(0,0,120*msg['value'],0x800)))]
-    else:
-        require(kind in ('key','text'))
+    if kind in ('key','text'):
         events = keys(msg)
-    check(grant)
-    hit(hwnd,pos,client)
-    if kind!='move':
-        require(win32gui.GetCursorPos()==pos)
+        check(grant)
+    else:
+        require(kind in ('move','tap','wheel'))
+        events = []
+        if 'x' in msg or 'y' in msg:
+            pos = point(msg['x'],msg['y'],client)
+            events.append(move_to(pos))
+        elif kind=='move':
+            dx,dy = msg['dx'],msg['dy']
+            require(type(dx)==type(dy)==int)
+            x,y,width,height = client
+            pos = (max(x,min(x+width-1,pos[0]+dx)), max(y,min(y+height-1,pos[1]+dy)))
+            events.append(move_to(pos))
+        if kind=='tap':
+            events.extend(Input(0,Data(mouse=Mouse(0,0,0,f))) for f in {'left':(2,4),'right':(8,16)}[msg['value']])
+        elif kind=='wheel':
+            require(msg['value'] in (-1,1))
+            events.append(Input(0,Data(mouse=Mouse(0,0,120*msg['value'],0x800))))
+        check(grant)
+        try:
+            hit(hwnd,pos,client)
+        except PermissionError:
+            # Occlusion is transient. Drop this event, never inject through
+            # another window, and keep the next sequence number usable.
+            if isinstance(hwnd,Display):
+                raise
+            grant.seq += 1
+            return False
+        if kind!='move' and 'x' not in msg:
+            require(win32gui.GetCursorPos()==pos)
+    inject(grant,events)
+    grant.seq += 1
+    grant.used = now
+    return True
+
+
+def inject(grant,events):
     tick = win32api.GetTickCount() & 0xffffffff or 1
     for event in events:
         (event.data.key if event.kind else event.data.mouse).time = tick
@@ -137,6 +166,50 @@ def execute(grant,msg):
     if tick != grant.baseline and tick not in grant.pending_ticks:
         grant.pending_ticks.append(tick)
     check_input_tick(grant)
-    grant.seq += 1
-    grant.used = now
-    require(win32gui.GetForegroundWindow()==hwnd and win32gui.GetCursorPos()==pos)
+
+
+def point(x,y,rect):
+    require(all(type(v) in (int,float) and 0<=v<=1 for v in (x,y)))
+    left,top,width,height = rect
+    return left+min(width-1,int(x*width)),top+min(height-1,int(y*height))
+
+
+def move_to(pos):
+    ax,ay = absolute(*pos,[u.GetSystemMetrics(i) for i in range(76,80)])
+    return Input(0,Data(mouse=Mouse(ax,ay,0,0xc001)))
+
+
+@physical_pixels
+def acquire(grant):
+    grant.check()
+    grant.baseline = win32api.GetLastInputInfo() & 0xffffffff
+    grant.pending_ticks = []
+    target = grant.item[0]
+    if not isinstance(target,Display) and win32gui.GetForegroundWindow()!=target:
+        # Windows restricts activation to the most recent input recipient.
+        # The authorized selection is a zero-distance move, never a click.
+        inject(grant,[Input(0,Data(mouse=Mouse(0,0,0,1)))])
+        require(u.SetForegroundWindow(w.HWND(target)))
+        for _ in range(20):
+            if win32gui.GetForegroundWindow()==target:
+                break
+            time.sleep(.01)
+    check(grant)
+    client = grant.bounds[0]
+    x,y,width,height = client
+    pos = win32gui.GetCursorPos()
+    try:
+        hit(target,pos,client)
+    except PermissionError:
+        # A partially covered or off-screen window may have its center
+        # outside the visible region. Only move to a verified client pixel.
+        for a,b in ((.5,.5),(.25,.25),(.75,.25),(.25,.75),(.75,.75)):
+            pos = point(a,b,client)
+            try:
+                hit(target,pos,client)
+            except PermissionError:
+                continue
+            check(grant)
+            inject(grant,[move_to(pos)])
+            return
+        raise

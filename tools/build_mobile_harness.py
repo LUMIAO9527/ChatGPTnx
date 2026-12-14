@@ -34,7 +34,9 @@ class Demo(Remote):
 
     def control(self,ws):
         listing = dict(type='list',status=self.status(),supported=True,
-                                windows=[dict(id='orca',label='Orca · 1',control=True),
+                                windows=[dict(id='main',label='整个桌面 · 屏幕 1（主屏）',control=True),
+                                         dict(id='second',label='整个桌面 · 屏幕 2',control=True),
+                                         dict(id='orca',label='Orca · 1',control=True),
                                          dict(id='fixture',label='Terminal · 2',control=True),
                                          dict(id='chrome',label='Chrome · 3',control=True)])
         ws.send(json.dumps(dict(listing, windows=[], note='unknown')))
@@ -73,7 +75,7 @@ class Demo(Remote):
         i=0
         while True:
             i+=1
-            ws.send(packet(image,dict(epoch='demo',frameId=i),960))
+            ws.send(packet(image,dict(epoch='demo',frameId=i,size=image.size),960))
             assert json.loads(ws.recv(timeout=3))=={'ack':i}
             time.sleep(.1)
 

@@ -71,25 +71,15 @@ class StreamTests(unittest.TestCase):
             self.assertNotIn('/',row['label'])
             self.assertNotIn('program files',row['label'].lower())
 
-    def test_an_unknown_application_needs_the_desktop_owner(self):
-        import time
+    def test_user_installations_are_selectable_after_pairing(self):
         with fixture() as r:
             r.supported = True
-            s = dict(device='p',write=True,seen=time.time(),end=time.time()+100,channels={})
-            item = (11,1,4242,0,'Vault',VAULT)
-            with patch('nx.remote_stream.unlocked'), patch(
-                    'nx.remote_stream.catalogue',return_value={'v':item}):
-                self.assertEqual(r.window_choices(s),{})
-                self.assertEqual(s['windowsNote'],'approve')
-                self.assertEqual(s['windowsPending'],1)
-                # Only the enumerated file can be approved, and only once.
-                with self.assertRaises(PermissionError):
-                    r.request('allow-app',{'app':VAULT.replace('vault','other')})
-                # The desktop owner approves exactly this executable once.
-                r.request('allow-app',{'app':VAULT})
-                self.assertEqual(r.window_choices(s),{'v':item})
-                self.assertEqual(s['windowsNote'],'')
-                self.assertEqual(s['windowsPending'],0)
+            s = dict(write=True)
+            items = {'v':(11,1,4242,0,'Custom',r'D:\Portable\Custom.exe'),
+                     'o':(12,2,4243,0,'Orca',r'C:\Users\me\AppData\Local\Programs\Orca\orca.exe')}
+            with patch('nx.remote_stream.unlocked'), patch('nx.remote_stream.catalogue',return_value=items):
+                self.assertEqual(r.window_choices(s),items)
+                self.assertNotIn('windowApps',r.request())
 
     def test_mainstream_apps_are_listed_without_a_prompt(self):
         import time
@@ -100,7 +90,6 @@ class StreamTests(unittest.TestCase):
             with patch('nx.remote_stream.unlocked'), patch(
                     'nx.remote_stream.catalogue',return_value={'t':item}):
                 self.assertEqual(r.window_choices(s),{'t':item})
-                self.assertEqual(s['windowsPending'],0)
 
     def test_resize_continues_same_stream(self):
         from contextlib import nullcontext
