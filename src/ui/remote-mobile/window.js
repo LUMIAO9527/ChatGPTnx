@@ -58,6 +58,7 @@ export function windows(socket,command,note){
     locked:'电脑已锁屏，解锁后会自动恢复',
     busy:'电脑正在切换账号，稍后再试',
     stopped:'电脑已停止共享，请重新配对',
+    approve:'有未确认的应用，请在电脑「远程连接」页允许',
     empty:'电脑当前没有可控制的窗口',
     error:'读取窗口失败，点刷新重试',
     unknown:'正在读取电脑窗口…'};
@@ -141,7 +142,9 @@ export function windows(socket,command,note){
         if(choices.some(w=>w.id===selected))selector.value=selected;
       }
       keyboardUI.option(m.autoEnter);
-      $('#hint').textContent=m.stopped?reasons.stopped:m.supported?'请选择窗口':reasons.console_only;
+      $('#hint').textContent=m.stopped?reasons.stopped:m.supported
+        ?(m.waiting?'请选择窗口（另有 '+m.waiting+' 个应用待电脑确认）':'请选择窗口')
+        :reasons.console_only;
       if(!lease)setLease(null);
     }
     if(m.type==='released'&&m.left){leaving=false;open()}

@@ -1,4 +1,5 @@
 """Paired phones survive a restart: DPAPI store, resume and revocation."""
+import datetime
 import json
 from pathlib import Path
 import sys
@@ -16,16 +17,20 @@ from nx.remote_relay import RelayRoute
 from nx.remote_relay_crypto import Slot
 
 
-def machine(root, sessions=True):
+def machine(root, sessions=True, devices=None):
     """A desktop with one paired relay phone, as left behind by a pairing."""
     r = Remote(SimpleNamespace(data=root, resources=root))
     r.bridge = Mock()
     r.enabled = True
     r.configure_relay('https://relay.example.com')
+    for row in devices or ():
+        r.devices[row['id']] = row
     if sessions:
         slot = Slot(r.relay_url, r.relay_identity['host'])
         secret = token()
-        session = dict(device='phone', name='手机', mode='relay', write=True, seen=time.time(),
+        device = 'phone'
+        r.devices[device] = dict(id=device, name='手机', mode='relay')
+        session = dict(device=device, name='手机', mode='relay', write=True, seen=time.time(),
                        end=time.time() + SESSION_TTL, csrf=token(), results={}, channels={},
                        autoEnter=False, slot=slot)
         r.auth.sessions[digest(secret)] = session
@@ -43,6 +48,26 @@ def restart(root):
     with patch('nx.remote.threading.Thread'):
         r.start()
     return r
+
+
+def add_phone(r, ident, streaming=False):
+    """A second paired phone, optionally in the middle of a window stream."""
+    slot = Slot(r.relay_url, r.relay_identity['host'])
+    secret = token()
+    r.devices[ident] = dict(id=ident, name='手机 '+ident, mode='relay')
+    session = dict(device=ident, name='手机 '+ident, mode='relay', write=True, seen=time.time(),
+                   end=time.time() + SESSION_TTL, csrf=token(), results={}, channels={},
+                   autoEnter=False, slot=slot)
+    if streaming:
+        # Exactly what a live window list carries: a pywintypes timestamp.
+        now = datetime.datetime(2026, 12, 14, 13, 0, 0)
+        session['choices'] = {'w%d' % i: (11 + i, 1, 4242 + i, now, 'Orca') for i in range(3)}
+        session['windowsNote'] = ''
+        session['windowsPending'] = 2
+        session['results'] = {'rid': {'ok': True}}
+    r.auth.sessions[digest(secret)] = session
+    r.auth.touched = True
+    return secret, slot, session
 
 
 class Persistence(unittest.TestCase):
@@ -113,7 +138,11 @@ class Persistence(unittest.TestCase):
         r.save()
         r.request('revoke', dict(deviceId=session['device']))
         self.assertFalse(r.auth.sessions)
-        self.assertFalse((r.root / 'paired.dat').exists())
+        # The document is overwritten atomically with an empty session list,
+        # so a stale copy can never outlive the revocation.
+        envelope = json.loads((r.root / 'paired.dat').read_bytes())
+        self.assertEqual(json.loads(credentials.decode_credential_bytes(
+            json.dumps(envelope).encode())), dict(version=1, sessions=[], slots={}))
         restarted = restart(self.root)
         self.assertFalse(restarted.auth.sessions)
         with self.assertRaises(PermissionError):
@@ -141,6 +170,84 @@ class Persistence(unittest.TestCase):
         self.assertGreaterEqual(COOKIE_MAX_AGE, SESSION_TTL)
         r, secret, slot, session = machine(self.root)
         self.assertGreater(session['end'] - time.time(), 86400)
+
+
+class Revocation(unittest.TestCase):
+    """A removed device must never come back, whatever the phone was doing."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_transient_window_state_never_reaches_the_document(self):
+        r, secret, slot, session = machine(self.root)
+        session['choices'] = {'w': (11, 1, 4242, datetime.datetime(2026, 12, 14), 'Orca')}
+        session['windowsNote'] = 'empty'
+        session['windowsPending'] = 3
+        session['results'] = {'rid': {'ok': True}}
+        payload = r.auth.dump()
+        json.dumps(payload)  # must not raise on a pywintypes/datetime value
+        row, = payload['sessions']
+        for name in ('choices','windowsNote','windowsPending','results','channels'):
+            self.assertNotIn(name,row)
+        self.assertIsInstance(row['slot'],str)  # the slot name, never the object
+        self.assertEqual(sorted(row), ['autoEnter','csrf','device','end','key','mode','name',
+                                       'seen','slot','write'])
+        r.save()  # and the document actually lands
+        self.assertTrue((r.root/'paired.dat').exists())
+
+    def test_revoking_one_phone_while_another_streams_is_durable(self):
+        r, secret_a, slot_a, session_a = machine(self.root)
+        secret_b, slot_b, session_b = add_phone(r, 'phone-b', streaming=True)
+        r.grant = Mock(session=session_b)
+        r.save()
+        r.request('revoke', dict(deviceId='phone'))
+        self.assertNotIn('phone', r.devices)
+        restored = restart(self.root)
+        self.assertEqual(len(restored.auth.sessions), 1)
+        survivor, = restored.auth.sessions.values()
+        self.assertEqual(survivor['device'], 'phone-b')
+        self.assertEqual(survivor['csrf'], session_b['csrf'])
+        with self.assertRaises(PermissionError):
+            restored.auth.session('relay', secret_a)
+        self.assertIs(restored.auth.session('relay', secret_b)['slot'].__class__, Slot)
+
+    def test_a_failed_metadata_write_still_leaves_the_device_revoked(self):
+        r, secret, slot, session = machine(self.root)
+        other, _, _ = add_phone(r, 'phone-b')
+        r.save()
+        real = credentials.write_credential_bytes
+        def write(path, data, **kwargs):
+            if path.name == 'devices.json':
+                raise OSError('disk full')
+            return real(path, data, **kwargs)
+        with patch('nx.remote.private_json', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                r.request('revoke', dict(deviceId='phone'))
+        self.assertNotIn('phone', r.devices)
+        self.assertFalse([s for s in r.auth.sessions.values() if s['device'] == 'phone'])
+        # The store was written first, so a restart cannot resurrect the phone
+        # even though the metadata write failed.
+        restarted = restart(self.root)
+        self.assertFalse([s for s in restarted.auth.sessions.values() if s['device'] == 'phone'])
+        with self.assertRaises(PermissionError):
+            restarted.auth.session('relay', secret)
+
+    def test_a_stale_document_cannot_resurrect_a_removed_device(self):
+        r, secret, slot, session = machine(self.root)
+        keep = json.loads(credentials.decode_credential_bytes((r.root/'paired.dat').read_bytes()))
+        r.request('revoke', dict(deviceId='phone'))
+        # An attacker (or an old backup) puts the previous document back.
+        credentials.write_credential_bytes(r.root/'paired.dat', json.dumps(keep).encode())
+        restarted = restart(self.root)
+        self.assertFalse(restarted.auth.sessions)
+        with self.assertRaises(PermissionError):
+            restarted.auth.session('relay', secret)
+
+    def test_a_plaintext_document_is_not_trusted(self):
+        r, secret, slot, session = machine(self.root)
+        payload = json.loads(credentials.decode_credential_bytes((r.root/'paired.dat').read_bytes()))
+        (r.root/'paired.dat').write_text(json.dumps(payload, default=str), encoding='utf-8')
+        self.assertFalse(restart(self.root).auth.sessions)
 
 
 if __name__ == '__main__':

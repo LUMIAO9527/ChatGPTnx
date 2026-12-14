@@ -8,6 +8,7 @@ import base64
 import datetime
 import hashlib
 import ipaddress
+import json
 import os
 from pathlib import Path
 import shutil
@@ -148,8 +149,20 @@ class Restart(unittest.TestCase):
         cookie, = [c for c in page.context.cookies() if c['name'].startswith('__Host-nx_')]
         self.assertTrue(cookie['secure'] and cookie['httpOnly'] and cookie['sameSite'] == 'Strict')
         self.assertGreaterEqual(cookie['expires'] - time.time(), 34400000)
-        # 1. Real enumation reaches the phone window list.
+        # 1. Real enumeration reaches the phone window list, and applications
+        #    the desktop has not approved never do.
         page.click('#view')
+        page.wait_for_timeout(500)
+        pending = remote.request()['windowApps']
+        if pending:
+            listed = page.eval_on_selector_all('#windows option', 'els => els.map(e => e.textContent)')
+            for row in pending:
+                self.assertFalse(any(row['label'] in text for text in listed),
+                                 'unapproved application leaked to the phone: ' + row['label'])
+        wait(lambda: (page.locator('#windows option').count() > 1) or remote.request()['windowApps'])
+        # Approve whatever the phone asked for, like the desktop owner would.
+        for row in remote.request()['windowApps']:
+            remote.request('allow-app', dict(app=row['app']))
         wait(lambda: page.locator('#windows option').count() > 1)
         labels = page.eval_on_selector_all('#windows option',
                                            "els => els.slice(1).map(e => [e.value, e.textContent])")
@@ -163,6 +176,9 @@ class Restart(unittest.TestCase):
         from contextlib import nullcontext
         frame = lambda: (Image.new('RGB', (400, 300), 'navy'), 1)
         metrics = ((0, 0, 400, 300), (0, 0, 400, 300), 96)
+        secret_focus = patch('nx.remote_windows.focused_sensitive', return_value=False)
+        secret_focus.start()
+        self.addCleanup(secret_focus.stop)
         with patch('nx.remote_stream.inputs.check'), patch('nx.remote_stream.inputs.execute') as execute, \
              patch('nx.remote_stream.capture', return_value=nullcontext(frame)), \
              patch('nx.remote_stream.geometry', return_value=metrics), \
@@ -192,15 +208,17 @@ class Restart(unittest.TestCase):
         wait(lambda: page.locator('#windows option').count() > 1)
         again = page.eval_on_selector_all('#windows option',
                                           "els => els.slice(1).map(e => [e.value, e.textContent])")
-        self.assertTrue(any(label == labels[0][1] for _, label in again),
-                        'the same desktop window is not offered after the restart')
+        # Labels carry a positional suffix, so compare the application itself.
+        app = labels[0][1].split(' \u00b7 ')[0]
+        self.assertTrue(any(label.split(' \u00b7 ')[0] == app for _, label in again),
+                        'the same desktop application is not offered after the restart')
         with patch('nx.remote_stream.inputs.check'), patch('nx.remote_stream.inputs.execute'), \
              patch('nx.remote_stream.capture', return_value=nullcontext(frame)), \
              patch('nx.remote_stream.geometry', return_value=metrics), \
              patch('nx.remote_windows.geometry', return_value=metrics):
             # Same window, no new consent, a fresh grant from the restored
             # session: the phone keeps working across the desktop restart.
-            chosen, = [value for value, label in again if label == labels[0][1]]
+            chosen, = [value for value, label in again if label.split(' \u00b7 ')[0] == app]
             page.select_option('#windows', chosen)
             page.wait_for_selector('canvas', state='visible')
             self.assertEqual(restarted.grant.wid, chosen)
@@ -211,7 +229,10 @@ class Restart(unittest.TestCase):
         wait(lambda: not restarted.auth.sessions)
         page.wait_for_timeout(1500)
         self.assertFalse(page.locator('#link.live').count())
-        self.assertFalse((restarted.root / 'paired.dat').exists())
+        from nx import credentials
+        envelope = json.loads((restarted.root / 'paired.dat').read_bytes())
+        stored = json.loads(credentials.decode_credential_bytes(json.dumps(envelope).encode()))
+        self.assertEqual(stored['sessions'], [])
 
     def healthy(self, front, tls):
         import http.client

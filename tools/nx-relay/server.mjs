@@ -112,8 +112,14 @@ function verify(req, upgrade = false) {
   }
   check(['none', 'same-origin'].includes(h['sec-fetch-site'] ?? 'none'));
   check(h.origin === origin || (!upgrade && req.method === 'GET' && h.origin === undefined));
-  const [url, asset] = req.url.split('?');
-  if (asset !== undefined && !/^v=[\w.-]{1,32}$/.test(asset)) throw Error('invalid');
+  const [url, asset, extra] = req.url.split('?');
+  // A version query belongs to static page assets only: never to the API, and
+  // never with a second '?' that would make the two sides read different paths.
+  if (asset !== undefined) {
+    if (extra !== undefined || !/^v=[\w.-]{1,32}$/.test(asset)) throw Error('invalid');
+    if (!/^\/h\/[\w-]{22}\/[\w-]{22}\/[\w.-]+$/.test(url) || url.endsWith('/v2') ||
+        url.includes('/v2/')) throw Error('invalid');
+  }
   const m = /^\/h\/([\w-]{22})\/([\w-]{22})\/(.*)$/.exec(url);
   check(m);
   const [, id, p, path] = m;

@@ -77,6 +77,7 @@ class Streams:
         with self.lock:
             s.pop('choices',None)
             s.pop('windowsNote',None)
+            s.pop('windowsPending',None)
         while True:
             with self.lock:
                 self.live(s)
@@ -94,6 +95,7 @@ class Streams:
                 state = dict(type='list', windows=rows, autoEnter=s['autoEnter'],
                              supported=self.supported, controlled=bool(shared and g.lease),
                              stopped=bool(s.get('windowsStopped')),
+                             waiting=int(s.get('windowsPending') or 0),
                              note='' if rows else s.get('windowsNote') or 'unknown')
                 if s.pop('refresh',False):
                     last = None
@@ -122,7 +124,7 @@ class Streams:
         Every gate is reported as a short code so an empty list is explainable
         instead of an unexplained "no windows".
         """
-        choices, note = {}, ''
+        choices, note, pending = {}, '', {}
         try:
             if not self.supported:
                 note = 'console_only'
@@ -135,12 +137,13 @@ class Streams:
             else:
                 unlocked()
                 choices = catalogue(s.get('choices',{}))
-                note = '' if choices else 'empty'
+                choices, pending = self.classify(choices)
+                note = '' if choices else ('approve' if pending else 'empty')
         except PermissionError:
             choices, note = {}, 'locked'
         except Exception:
             choices, note = {}, 'error'
-        s['choices'], s['windowsNote'] = choices, note
+        s['choices'], s['windowsNote'], s['windowsPending'] = choices, note, len(pending)
         return choices
 
     def command(self,s,msg):
@@ -148,6 +151,7 @@ class Streams:
         if kind=='hideWindows':
             s.pop('choices',None)
             s.pop('windowsNote',None)
+            s.pop('windowsPending',None)
             return dict(type='pong')
         if kind=='windows':
             self.window_choices(s)

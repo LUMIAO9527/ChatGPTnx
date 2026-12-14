@@ -55,8 +55,23 @@ SKIP_CLASSES = frozenset({'IME','MSCTFIME UI','#32770','Progman','WorkerW','Shel
                           'Windows.UI.Core.CoreWindow','ApplicationFrameInputSinkWindow'})
 UWP_HOST = 'applicationframehost.exe'
 UWP_CHILD = ('Windows.UI.Core.CoreWindow','ApplicationFrameInputSinkWindow')
+# Focused controls that mean "do not stream or type into this window".
+SENSITIVE_FOCUS = frozenset({'#32770','Credential Dialog Xaml Host','CredentialUIBroker',
+                             'SAS Window','LogonUI','Windows.UI.Core.CoreWindow'})
+PASSWORD_STYLES = frozenset({'Edit','RichEdit20W','RichEdit50W','RICHEDIT','EDIT'})
+ES_PASSWORD = 0x20
 AUTH_WORDS = ('sign in','sign-in','signin','log in','login','authentication','verification',
-              'password','oauth','登录','验证','认证','密码')
+              'password','oauth','登录','验证','认证','密码','密码库','口令','私钥','助记词',
+              '钱包','支付','银行','验证码','认证器','令牌','凭据','credential','credentials',
+              'wallet','banking','seed','pin code','安全密钥','密钥','insurance','保险',
+              'keychain','passphrase','seed phrase','private key','recovery code',
+              'authenticator','one-time code','vault')
+
+
+# Curated mainstream apps are offered to the phone without a prompt. Any other
+# executable must be approved once on the desktop, because a rename hides what
+# an application really is.
+KNOWN_APPS = frozenset(APPS) | frozenset(ALIASES)
 
 
 def require(ok):
@@ -77,6 +92,11 @@ def unlocked():
         u.CloseDesktop(w.HANDLE(desktop))
 
 
+class GUI(c.Structure):
+    _fields_ = [('size',w.DWORD),('flags',w.DWORD)] + [(k,w.HWND) for k in
+                ('active','focus','capture','menu','move','caret')] + [('rect',w.RECT)]
+
+
 def dwm(hwnd, key, obj):
     require(c.windll.dwmapi.DwmGetWindowAttribute(w.HWND(hwnd),key,c.byref(obj),c.sizeof(obj))==0)
     return obj
@@ -90,23 +110,30 @@ def executable(pid):
         return Path(name.value).name.lower()
 
 
-def hosted(hwnd):
-    """Resolve the app inside a shell-hosted (UWP) frame, or 0 when not one."""
-    found = []
+def hosted(hwnd, host_pid=0):
+    """Resolve the packaged app inside a shell-hosted frame, or 0.
+
+    The frame must own exactly one packaged process. Anything ambiguous (no
+    child, several different children, or the frame host itself) is refused
+    rather than guessed: a guessed pid would apply the security checks of the
+    wrong application.
+    """
+    found = set()
 
     def visit(child,_):
         if gui.GetClassName(child) in UWP_CHILD:
-            found.append(win32process.GetWindowThreadProcessId(child)[1])
-            return False
+            pid = win32process.GetWindowThreadProcessId(child)[1]
+            if pid:
+                found.add(pid)
         return True
     try:
         gui.EnumChildWindows(hwnd,visit,None)
     except Exception:
         return 0
-    for pid in found:
-        if pid:
-            return pid
-    return 0
+    if len(found)!=1:
+        return 0
+    pid = found.pop()
+    return 0 if pid==host_pid or pid==os.getpid() else pid
 
 
 def label(name):
@@ -119,7 +146,8 @@ def label(name):
                     for part in stem.split()) or '窗口'
 
 
-def identity(hwnd):
+def inspect(hwnd):
+    """Full identity of a shareable window, including its executable."""
     require(gui.IsWindowVisible(hwnd) and not gui.IsIconic(hwnd) and gui.IsWindowEnabled(hwnd))
     require(not gui.GetWindowLong(hwnd,-20)&0x80 and not gui.GetWindow(hwnd,4))
     require(not dwm(hwnd,14,w.DWORD()).value)
@@ -129,7 +157,7 @@ def identity(hwnd):
     if name == UWP_HOST:
         # The frame host owns the HWND; the security checks must follow the
         # packaged app behind it, and the frame host itself is never shared.
-        pid = hosted(hwnd)
+        pid = hosted(hwnd,pid)
         require(pid)
         name = executable(pid)
     require(pid != os.getpid() and name not in EXCLUDED)
@@ -143,7 +171,36 @@ def identity(hwnd):
             require(win32security.GetTokenInformation(token,win32security.TokenUser)[0]
                     == win32security.LookupAccountName(None,win32api.GetUserName())[0])
         created = win32process.GetProcessTimes(process)['CreationTime']
-    return hwnd,tid,pid,created,label(name)
+    return hwnd,tid,pid,created,label(name),name
+
+
+def identity(hwnd):
+    return inspect(hwnd)[:5]
+
+
+def sensitive(control):
+    """True for a focused control that may show or accept a secret."""
+    try:
+        name = gui.GetClassName(control)
+    except Exception:
+        return False
+    if name in SENSITIVE_FOCUS:
+        return True
+    if name in PASSWORD_STYLES:
+        return bool(gui.GetWindowLong(control,-16) & ES_PASSWORD)
+    return False
+
+
+def focused_sensitive(hwnd):
+    """True when the shared window's own focused control is a secret surface."""
+    tid = win32process.GetWindowThreadProcessId(hwnd)[0]
+    info = GUI(c.sizeof(GUI))
+    if not tid or not u.GetGUIThreadInfo(tid,c.byref(info)):
+        return False
+    for target in (info.focus,info.active):
+        if target and gui.GetAncestor(target,2)==hwnd and sensitive(target):
+            return True
+    return False
 
 
 def physical_pixels(func):
@@ -218,6 +275,9 @@ class Grant:
     def check_identity(self):
         unlocked()
         require(u.GetPropW(w.HWND(self.item[0]),self.marker)==1 and identity(self.item[0])==self.item)
+        # A dialog or password field inside the shared window is a secret
+        # surface: capture and input stop until it is gone.
+        require(not focused_sensitive(self.item[0]))
 
     def check(self):
         self.check_identity()

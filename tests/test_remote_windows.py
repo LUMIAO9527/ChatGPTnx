@@ -3,15 +3,21 @@ from unittest.mock import patch
 import test_remote_routes
 from nx import remote_windows as rw
 from nx.remote_capture import supported
-from nx.remote_windows import APPS, EXCLUDED, SKIP_CLASSES, catalogue, geometry, hosted, label, Grant
+from nx.remote_windows import (APPS, EXCLUDED, KNOWN_APPS, SENSITIVE_FOCUS, SKIP_CLASSES, catalogue,
+                               focused_sensitive, geometry, hosted, label, sensitive, Grant)
 from ctypes.wintypes import RECT
 
 
 class WindowTests(unittest.TestCase):
     def test_optional_capture(self):
+        import nx.remote_capture as capture
         for error in (OSError, AttributeError):
+            capture._probe.clear()
+            capture._probe_confirmed.clear()
             with patch('nx.remote_capture.library',side_effect=error):
                 self.assertFalse(supported(None))
+        capture._probe.clear()
+        capture._probe_confirmed.clear()
 
     def test_window_hosts(self):
         for name in ('orca','codex','chatgpt','windowsterminal','code','cursor',
@@ -50,10 +56,86 @@ class WindowTests(unittest.TestCase):
                 'nx.remote_windows.gui.GetClassName',return_value='Windows.UI.Core.CoreWindow'), patch(
                 'nx.remote_windows.win32process.GetWindowThreadProcessId',return_value=(1,4242)):
             self.assertEqual(hosted(11),4242)
+            self.assertEqual(hosted(11,4242),0)  # never the frame host itself
         with patch('nx.remote_windows.gui.EnumChildWindows',side_effect=lambda h,cb,_: cb(7,None)), patch(
                 'nx.remote_windows.gui.GetClassName',return_value='ApplicationFrameInputSinkWindow'), patch(
                 'nx.remote_windows.win32process.GetWindowThreadProcessId',return_value=(1,0)):
             self.assertEqual(hosted(11),0)
+
+    def test_an_ambiguous_uwp_frame_is_refused(self):
+        # Two packaged children, or a child owned by the frame host, would let
+        # the checks run against the wrong application.
+        pids = iter([4242, 4243])
+        with patch('nx.remote_windows.gui.EnumChildWindows',
+                   side_effect=lambda h,cb,_: [cb(7,None),cb(8,None)]), patch(
+                'nx.remote_windows.gui.GetClassName',return_value='Windows.UI.Core.CoreWindow'), patch(
+                'nx.remote_windows.win32process.GetWindowThreadProcessId',
+                side_effect=lambda h: (1,next(pids))):
+            self.assertEqual(hosted(11,999),0)
+        with patch('nx.remote_windows.gui.EnumChildWindows',
+                   side_effect=lambda h,cb,_: [cb(7,None),cb(8,None)]), patch(
+                'nx.remote_windows.gui.GetClassName',return_value='Windows.UI.Core.CoreWindow'), patch(
+                'nx.remote_windows.win32process.GetWindowThreadProcessId',return_value=(1,4242)):
+            self.assertEqual(hosted(11,999),4242)
+
+    def test_secret_surfaces_are_recognised_by_focus(self):
+        with patch('nx.remote_windows.gui.GetClassName',return_value='Credential Dialog Xaml Host'):
+            self.assertTrue(sensitive(7))
+        with patch('nx.remote_windows.gui.GetClassName',return_value='#32770'):
+            self.assertTrue(sensitive(7))
+        with patch('nx.remote_windows.gui.GetClassName',return_value='Edit'), patch(
+                'nx.remote_windows.gui.GetWindowLong',return_value=0x20):
+            self.assertTrue(sensitive(7))
+        with patch('nx.remote_windows.gui.GetClassName',return_value='Edit'), patch(
+                'nx.remote_windows.gui.GetWindowLong',return_value=0):
+            self.assertFalse(sensitive(7))
+        with patch('nx.remote_windows.gui.GetClassName',return_value='Chrome_WidgetWin_1'):
+            self.assertFalse(sensitive(7))
+
+    def test_a_focused_password_field_stops_a_shared_window(self):
+        import ctypes
+
+        def focus_in(hwnd):
+            def fill(tid,pointer):
+                ctypes.cast(pointer,ctypes.POINTER(rw.GUI)).contents.focus = hwnd
+                return 1
+            return fill
+
+        with patch('nx.remote_windows.win32process.GetWindowThreadProcessId',return_value=(1,2)), patch(
+                'nx.remote_windows.u.GetGUIThreadInfo',side_effect=focus_in(7)), patch(
+                'nx.remote_windows.gui.GetAncestor',return_value=11), patch(
+                'nx.remote_windows.sensitive',return_value=True):
+            self.assertTrue(focused_sensitive(11))
+        with patch('nx.remote_windows.win32process.GetWindowThreadProcessId',return_value=(1,2)), patch(
+                'nx.remote_windows.u.GetGUIThreadInfo',return_value=1), patch(
+                'nx.remote_windows.gui.GetAncestor',return_value=99), patch(
+                'nx.remote_windows.sensitive',return_value=True):
+            self.assertFalse(focused_sensitive(11))  # focus lives in another window
+
+    def test_grant_check_refuses_a_secret_focus(self):
+        g = Grant.__new__(Grant)
+        g.item, g.marker = (11,1,2,3,'Orca'), 'NX-test'
+        with patch('nx.remote_windows.unlocked'), patch('nx.remote_windows.identity',
+                return_value=g.item), patch('nx.remote_windows.u.GetPropW',return_value=1), patch(
+                'nx.remote_windows.focused_sensitive',return_value=True):
+            with self.assertRaises(PermissionError):
+                g.check_identity()
+        with patch('nx.remote_windows.unlocked'), patch('nx.remote_windows.identity',
+                return_value=g.item), patch('nx.remote_windows.u.GetPropW',return_value=1), patch(
+                'nx.remote_windows.focused_sensitive',return_value=False):
+            g.check_identity()
+
+    def test_sensitive_titles_and_credential_apps_are_listed_as_sensitive(self):
+        for word in ('vault','密码库','私钥','助记词','wallet','credential','keychain','authenticator'):
+            self.assertIn(word,rw.AUTH_WORDS)
+        for name in ('1password.exe','keepass.exe','bitwarden.exe'):
+            self.assertIn(name,EXCLUDED)
+
+    def test_unknown_applications_are_not_trusted_by_default(self):
+        self.assertIn('chrome.exe',KNOWN_APPS)
+        self.assertIn('notepad.exe',KNOWN_APPS)
+        for name in ('vault.exe','vault','renamed-tool.exe','chatgptnx.core.exe'):
+            self.assertNotIn(name,KNOWN_APPS)
 
     def test_catalogue_keeps_ids_stable_across_refresh(self):
         items = {1:(1,2,3,4,'Orca'), 2:(5,6,7,8,'ChatGPT'), 3:(9,10,11,12,'WPS')}

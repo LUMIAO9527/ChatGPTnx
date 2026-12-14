@@ -10,6 +10,10 @@ from .remote_windows import require
 SESSION_TTL = 400 * 86400
 SESSION_IDLE = 30 * 86400
 COOKIE_MAX_AGE = 400 * 86400
+# Everything else a live session carries (channels, results, window choices,
+# window labels, window creation times) is transient and must never be
+# serialized: it is not JSON data and it must not survive a restart.
+PERSISTED = ('device','name','mode','write','seen','end','csrf','autoEnter')
 
 
 def digest(value):
@@ -112,10 +116,10 @@ class Auth:
         return session
 
     def dump(self):
-        """Only the session digest is written; the phone holds the secret."""
+        """Only durable fields; transient window state never reaches disk."""
         rows, slots = [], {}
         for key, session in self.sessions.items():
-            row = {k: v for k, v in session.items() if k not in ('channels','results','slot')}
+            row = {name: session[name] for name in PERSISTED if name in session}
             row['key'] = key.hex()
             slot = session.get('slot')
             row['slot'] = slot.name if slot else ''

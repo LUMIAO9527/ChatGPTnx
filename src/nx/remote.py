@@ -18,9 +18,9 @@ from .credentials import assert_safe_path, secure_path
 from .storage import atomic_bytes
 from . import credentials
 from .remote_routes import Route, Listener, wifi_interface, WIFI_PORT
-from .remote_auth import Auth, token
+from .remote_auth import Auth, digest, token
 from .remote_stream import Streams
-from .remote_windows import require, unlocked
+from .remote_windows import KNOWN_APPS, require, executable, unlocked
 from .remote_relay import RelayRoute, background
 from .remote_relay_crypto import Slot, canonical, identity, registration
 from .remote_capture import supported
@@ -123,6 +123,8 @@ class Remote(Streams):
         self.enabled = self.supported = False
         self.routes = {}
         self.devices = {}
+        self.windows_allowed = set()
+        self.window_pending = {}
         self.preferred_mode = ''
         self.changes = 0
         self.pair_card = self.child = self.grant = None
@@ -155,7 +157,15 @@ class Remote(Streams):
     def save(self):
         self.root.mkdir(parents=True,exist_ok=True)
         secure_path(self.root)
-        private_json(self.root/'devices.json', dict(id_scheme=3, preferred_mode=self.preferred_mode, relay_url=self.relay_url, key=self.key, devices=self.devices, enabled=self.enabled))
+        # Authorization first, metadata second. A revocation therefore lands on
+        # disk before anything else can fail, and a device row that survives a
+        # failed metadata write cannot resurrect a session: load_paired only
+        # restores sessions whose device row still exists.
+        self.save_paired()
+        private_json(self.root/'devices.json', dict(id_scheme=3, preferred_mode=self.preferred_mode, relay_url=self.relay_url, key=self.key, devices=self.devices, enabled=self.enabled, windowApps=sorted(self.windows_allowed)))
+
+    def persist(self):
+        """Commit sessions and slot keys now; callers must see a failure."""
         self.save_paired()
 
     def save_paired(self):
@@ -163,31 +173,39 @@ class Remote(Streams):
         self.saved = time.time()
         self.auth.touched = False
         payload = self.auth.dump()
-        path = self.root/'paired.dat'
-        if not payload['sessions']:
-            try:
-                assert_safe_path(path).unlink(missing_ok=True)
-            except (FileNotFoundError, OSError):
-                pass
-            return
-        credentials.write_credential_bytes(path, json.dumps(payload).encode())
+        # Always overwrite atomically, empty included: a stale document must
+        # never outlive a revocation, and a failed write must raise.
+        credentials.write_credential_bytes(self.root/'paired.dat',
+                                           json.dumps(payload,allow_nan=False).encode())
 
     def load_paired(self):
-        """Reattach the paired phones and their E2E keys after a restart."""
+        """Reattach paired phones, but only where the device still exists."""
         try:
             raw = assert_safe_path(self.root/'paired.dat').read_bytes()
+            envelope = json.loads(raw.decode('utf-8-sig'))
+            require(isinstance(envelope,dict) and envelope.get(credentials.FORMAT_KEY)==1
+                    and envelope.get('protection')=='dpapi-current-user')
             payload = json.loads(credentials.decode_credential_bytes(raw))
             require(payload.get('version')==1 and isinstance(payload.get('sessions'),list))
-            slots = {}
-            if self.relay_url and self.relay_identity:
-                host = self.relay_identity['host']
-                for row in (payload.get('slots') or {}).values():
+            rows = []
+            for row in payload['sessions']:
+                if not isinstance(row,dict):
+                    continue
+                device = self.devices.get(row.get('device'))
+                # A device row that was removed, renamed or re-paired elsewhere
+                # must not be resurrected from an older document.
+                if not isinstance(device,dict) or device.get('mode')!=row.get('mode'):
+                    continue
+                rows.append(row)
+            slots, names = {}, {row.get('slot') for row in rows if row.get('mode')=='relay'}
+            host = (self.relay_identity or {}).get('host')
+            if self.relay_url and host:
+                for name in names:
                     try:
-                        slot = Slot.restore(self.relay_url,host,row)
-                        slots[slot.name] = slot
+                        slots[name] = Slot.restore(self.relay_url,host,(payload.get('slots') or {})[name])
                     except Exception:
                         continue
-            return self.auth.restore(payload['sessions'],slots)
+            return self.auth.restore(rows,slots)
         except FileNotFoundError:
             return 0
         except Exception:
@@ -200,6 +218,10 @@ class Remote(Streams):
                 data = json.loads(assert_safe_path(path).read_bytes())
                 require(data['id_scheme'] in (2,3) and isinstance(data['key'],str) and isinstance(data['devices'],dict))
                 self.key,self.devices,self.enabled = data['key'],data['devices'],data['enabled'] is True
+                apps = data.get('windowApps')
+                if isinstance(apps,list):
+                    self.windows_allowed = {name for name in apps
+                                            if isinstance(name,str) and re.fullmatch(r'[a-z0-9._ -]{1,80}',name)}
                 if data.get('preferred_mode') in ('relay','wifi','tailscale'):
                     self.preferred_mode = data['preferred_mode']
                 if data['id_scheme']==2:
@@ -236,6 +258,29 @@ class Remote(Streams):
                             self.reasons[mode] = 'wifi_unavailable' if mode=='wifi' else 'tailscale_offline'
                 finally:
                     self.actions.release()
+
+    def classify(self, choices):
+        """Split enumerated windows into desktop-approved and pending apps.
+
+        A phone can only pick an application the desktop knows or that the
+        owner approved explicitly; a renamed program cannot borrow the trust of
+        a mainstream name.
+        """
+        approved, pending, names = {}, {}, {}
+        for key, item in choices.items():
+            pid = item[2]
+            if pid not in names:
+                try:
+                    names[pid] = executable(pid)
+                except Exception:
+                    names[pid] = ''
+            name = names[pid]
+            if name in KNOWN_APPS or name in self.windows_allowed:
+                approved[key] = item
+            elif name:
+                pending.setdefault(name, item[-1])
+        self.window_pending = pending
+        return approved, pending
 
     def resume_relay(self):
         """Keep a paired phone reachable without anyone opening the panel.
@@ -446,7 +491,7 @@ class Remote(Streams):
                     self.save()
                 except Exception:
                     self.devices.pop(ident)
-                    self.auth.sessions.clear()
+                    self.auth.sessions.pop(digest(secret),None)
                     raise
                 return {'ok':True},secret
             return result,None
@@ -561,16 +606,26 @@ class Remote(Streams):
                     self.auth.decide(data['id'],action=='allow',write=True)
                     if action=='deny' and self.auth.ticket and self.auth.ticket['mode']=='relay':
                         self.auth.cancel()
+                if action=='allow-app':
+                    name = data['app']
+                    require(isinstance(name,str) and re.fullmatch(r'[a-z0-9._ -]{1,80}',name))
+                    self.windows_allowed.add(name)
+                    self.save()
                 if action in ('rename','revoke'):
                     ident = data['deviceId']
                     row = self.devices[ident]
                     if action=='rename':
                         row['name'] = data['name'][:100]
-                    elif action=='revoke':
+                        self.save()
+                    else:
+                        # The store is written before any metadata, so a
+                        # failure here leaves the device revoked (never
+                        # resurrectable) and the caller sees the error.
                         self.devices.pop(ident)
-                        self.auth.sessions = {k:v for k,v in self.auth.sessions.items() if v['device']!=ident}
+                        self.auth.sessions = {k:v for k,v in self.auth.sessions.items()
+                                              if v['device']!=ident}
+                        self.save()
                         self.monitor()
-                    self.save()
                 if not self.auth.ticket:
                     self.pair_card = None
             self.collect()
@@ -600,4 +655,5 @@ class Remote(Streams):
                 pair=self.pair_card if self.auth.ticket else None,alert=self.auth.alert,
                 pending=[dict(id=r['id'],ip='云中继' if self.auth.ticket['mode']=='relay' else r['ip'],ua=r['ua']) for r in self.auth.pending.values() if 'write' not in r],
                 devices=[dict(r,live=r['id'] in live) for r in self.devices.values()],
+                windowApps=[dict(app=name,label=label) for name,label in sorted(self.window_pending.items())],
                 sharing=dict(name=self.devices[g.device]['name'],window=g.item[-1],control=bool(g.lease)) if g else None)

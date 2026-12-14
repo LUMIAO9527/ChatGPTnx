@@ -42,8 +42,10 @@ const bigEndian = (view, at, value) => {
   view.setUint32(at, Math.floor(value / 4294967296));
   view.setUint32(at + 4, value >>> 0);
 };
-async function crypt(purpose, seq, data, op) {
-  const additionalData = utf.encode(['nx1', base, purpose, seq].join('|'));
+async function crypt(purpose, seq, data, op, salt) {
+  const fields = ['nx1', base, purpose, seq];
+  if (salt) fields.push(salt);
+  const additionalData = utf.encode(fields.join('|'));
   const k = await crypto.subtle.deriveKey(
     { name: 'HKDF', hash: 'SHA-256', salt: unpack(route[2]), info: additionalData },
     await master,
@@ -52,9 +54,10 @@ async function crypt(purpose, seq, data, op) {
     [op],
   );
   const iv = new Uint8Array(12);
+  if (salt) iv.set(unpack(salt));
   // Same 96-bit big-endian nonce the desktop builds from `seq`; a 32-bit
   // write would truncate the monotonic request number.
-  bigEndian(new DataView(iv.buffer), 4, seq);
+  else bigEndian(new DataView(iv.buffer), 4, seq);
   return crypto.subtle[op]({ name: 'AES-GCM', iv, additionalData }, k, data);
 }
 export async function request(path, data, csrf, challenge) {
@@ -86,7 +89,17 @@ export async function request(path, data, csrf, challenge) {
     });
     if (r.status === 503) throw Error('电脑暂时离线');
     if (r.status === 403) throw Object.assign(Error('连接已失效，请重新扫码'), { terminal: true });
-    const raw = await crypt('res|' + r.status + '|' + purpose, seq, await r.arrayBuffer(), 'decrypt');
+    // Every answer carries its own random 96-bit nonce (and the key is bound
+    // to it), so no response can ever reuse a previous key/IV pair.
+    const reply = new Uint8Array(await r.arrayBuffer());
+    const salt = pack(reply.slice(0, 12));
+    const raw = await crypt(
+      'res|' + r.status + '|' + purpose,
+      seq,
+      reply.slice(12),
+      'decrypt',
+      salt,
+    );
     if (!r.ok) throw Error(r.status === 409 ? '状态已变化，请刷新' : '请求未完成');
     const value = JSON.parse(text.decode(raw));
     // An answered request proves this key belongs to this address; remember it

@@ -44,7 +44,10 @@ class StreamTests(unittest.TestCase):
         with fixture() as r:
             r.supported = True
             s = dict(device='p',write=True,seen=time.time(),end=time.time()+100,channels={})
-            with patch('nx.remote_stream.unlocked'), patch('nx.remote_stream.catalogue',return_value={'w':(1,'Terminal')}) as found:
+            item = (11,1,4242,0,'Terminal')
+            with patch('nx.remote_stream.unlocked'), patch(
+                    'nx.remote.executable',return_value='windowsterminal.exe'), patch(
+                    'nx.remote_stream.catalogue',return_value={'w':item}) as found:
                 self.assertEqual(r.command(s,dict(type='windows'))['type'],'pong')
                 self.assertTrue(s.pop('refresh'))
                 self.assertEqual(found.call_count,1)
@@ -52,6 +55,36 @@ class StreamTests(unittest.TestCase):
                 r.command(s,dict(type='hideWindows'))
                 self.assertNotIn('choices',s)
                 self.assertNotIn('windowsNote',s)
+
+    def test_an_unknown_application_needs_the_desktop_owner(self):
+        import time
+        with fixture() as r:
+            r.supported = True
+            s = dict(device='p',write=True,seen=time.time(),end=time.time()+100,channels={})
+            item = (11,1,4242,0,'Vault')
+            with patch('nx.remote_stream.unlocked'), patch(
+                    'nx.remote.executable',return_value='vault.exe'), patch(
+                    'nx.remote_stream.catalogue',return_value={'v':item}):
+                self.assertEqual(r.window_choices(s),{})
+                self.assertEqual(s['windowsNote'],'approve')
+                self.assertEqual(s['windowsPending'],1)
+                # The desktop owner approves exactly this executable once.
+                r.request('allow-app',{'app':'vault.exe'})
+                self.assertEqual(r.window_choices(s),{'v':item})
+                self.assertEqual(s['windowsNote'],'')
+                self.assertEqual(s['windowsPending'],0)
+
+    def test_mainstream_apps_are_listed_without_a_prompt(self):
+        import time
+        with fixture() as r:
+            r.supported = True
+            s = dict(device='p',write=True,seen=time.time(),end=time.time()+100,channels={})
+            item = (11,1,4242,0,'Terminal')
+            with patch('nx.remote_stream.unlocked'), patch(
+                    'nx.remote.executable',return_value='windowsterminal.exe'), patch(
+                    'nx.remote_stream.catalogue',return_value={'t':item}):
+                self.assertEqual(r.window_choices(s),{'t':item})
+                self.assertEqual(s['windowsPending'],0)
 
     def test_resize_continues_same_stream(self):
         from contextlib import nullcontext
@@ -91,8 +124,10 @@ class StreamTests(unittest.TestCase):
     def test_phone_selection_is_bound_to_session_and_stop(self):
         from contextlib import nullcontext
         import time
+        item = (11,1,4242,0,'Terminal')
         with fixture() as r, patch('nx.remote_stream.unlocked'), patch(
-                'nx.remote_stream.catalogue',return_value={'w':(1,'Terminal')}), patch(
+                'nx.remote.executable',return_value='windowsterminal.exe'), patch(
+                'nx.remote_stream.catalogue',return_value={'w':item}), patch(
                 'nx.remote_stream.Grant') as grant, patch(
                 'nx.remote_stream.capture',return_value=nullcontext(lambda:None)):
             ws = Mock()
@@ -107,7 +142,7 @@ class StreamTests(unittest.TestCase):
             grant.return_value.refresh.side_effect = PermissionError
             with self.assertRaises(PermissionError):
                 Streams.frames(r,ws,dict(windowId='w'))
-            grant.assert_called_once_with('p','w',(1,'Terminal'),True,float('inf'))
+            grant.assert_called_once_with('p','w',item,True,float('inf'))
             r.request('stop')
             self.assertIsNone(r.grant)
             with self.assertRaises(PermissionError):
@@ -146,10 +181,16 @@ class StreamTests(unittest.TestCase):
                 ws.send(json.dumps({'type':'ping'}))
                 self.assertEqual(json.loads(ws.recv(timeout=2))['type'],'pong')
                 r.request('revoke',{'deviceId':session['device']})
-                ws.send(json.dumps({'type':'ping'}))
                 from websockets.exceptions import ConnectionClosed
-                with self.assertRaises(ConnectionClosed):
+                # The server closes the socket on revocation; whether the next
+                # send or the following recv sees it is a race, both are valid.
+                closed = False
+                try:
+                    ws.send(json.dumps({'type':'ping'}))
                     ws.recv(timeout=2)
+                except ConnectionClosed:
+                    closed = True
+                self.assertTrue(closed)
 
     def test_physical_input_timeout_and_dead_session(self):
         import time

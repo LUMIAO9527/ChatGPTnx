@@ -19,23 +19,34 @@ def library(resources):
 
 
 _probe = {}
+_probe_confirmed = []
 _probe_lock = threading.Lock()
 
 
 def supported(resources):
-    """Probe once per payload directory.
+    """Probe the capture library once per process.
 
     The WinRT check initialises and tears down an apartment around a cached
-    activation factory, so it is not safe to repeat in one process.
+    activation factory: repeating it in one process has crashed natively, and
+    the answer is the same for every copy of the library. Only a failed probe
+    is retried (a missing or incompatible DLL may be replaced), and a path
+    alias can never trigger a second successful probe.
     """
-    key = str(resources) if resources is not None else ''
+    try:
+        key = str((resources/'nx_capture.dll').resolve()) if resources is not None else ''
+    except OSError:
+        key = str(resources)
     with _probe_lock:
+        if _probe_confirmed:
+            return _probe_confirmed[0]
         if key not in _probe:
             try:
                 _probe[key] = bool(library(resources).capability())
             except (OSError, AttributeError):
                 # Optional DLL missing, incompatible, or missing an export.
                 _probe[key] = False
+            if _probe[key]:
+                _probe_confirmed.append(True)
         return _probe[key]
 
 

@@ -121,6 +121,17 @@ window.NXRemote = (() => {
       +icon('phone')+'</span>'+copy+'</div><div class="remote-device-actions" data-motion-identity="remote-actions:'
       +id+':'+stateName+'">'+buttons+'</div></li>';
   }
+  function apps() {
+    const list = state.windowApps || [];
+    if (!list.length) return '';
+    return `<section class="remote-card remote-apps" aria-label="手机请求查看的应用">
+      <div class="remote-copy"><strong>手机请求查看 ${list.length} 个未确认的应用</strong>
+      <small>允许后手机才能查看并操控这些窗口；未确认的应用不会出现在手机上。</small></div>
+      <ul class="remote-app-list">${list.map(row=>'<li><span>'+esc(row.label)+'</span>'
+        +command('允许','allow-app','data-app="'+esc(row.app)+'"',{tone:'primary'})+'</li>').join('')}</ul>
+    </section>`;
+  }
+
   function access() {
     const g=state.sharing;
     return g?`<section class="remote-card remote-access remote-sharing"><strong>${esc(g.name)} 正在${g.control?'操控':'查看'} ${esc(g.window)}</strong>
@@ -158,7 +169,7 @@ window.NXRemote = (() => {
       </ul></section>`;
     const headActions = tool(enabled?'pause':'play','remote-toggle',
       enabled?'暂停远程连接':'恢复远程连接',locked);
-    return {title:'远程连接', body:access()+desktopCard
+    return {title:'远程连接', body:access()+apps()+desktopCard
       +(error?'<p class="remote-error" role="alert">'+esc(error)+'</p>':'')+list, cls:'remote-body', headActions};
   }
 
@@ -314,6 +325,11 @@ window.NXRemote = (() => {
     if (running) return;
     error = '';
     if (action==='allow'||action==='deny') return perform(ctx,action,{id});
+    if (action==='allow-app') {
+      const app = button.dataset.app;
+      if (!app) return;
+      return perform(ctx,'allow-app',{app});
+    }
     if(action==='config'||action==='cancel-config'){
       configuring=action==='config';waitingForRoute=false;ctx.render();return;
     }

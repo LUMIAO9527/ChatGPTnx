@@ -311,7 +311,9 @@ class Task:
         with self.owner.lock:
             require(self.current() and slot.counter<seq<2**53)
             slot.counter = seq
-            self.owner.auth.touched = True
+            # Durable before dispatch: after any restart this request number is
+            # below the restored floor, so a recorded request cannot be replayed.
+            self.owner.persist()
         try:
             unlocked()
             with self.owner.lock:
@@ -329,9 +331,9 @@ class Task:
         except Exception:
             code,body,secret = 403,{},None
         payload = json.dumps(body,ensure_ascii=False,allow_nan=False).encode()
-        if len(payload)>32752:
+        if len(payload)>32720:
             code,payload = 413,b'{}'
-        answer = slot.crypt(f'res|{code}|'+purpose,seq,payload)
+        answer = slot.answer(f'res|{code}|'+purpose,seq,payload)
         self.link.send('result',self.id,code,encode(answer),slot.cookie(secret) if secret else None)
 
     def channel(self,attach):

@@ -45,7 +45,8 @@ class Relay(unittest.TestCase):
         path.write_text(json.dumps(old))
         with patch('nx.remote.threading.Thread'):
             r.start()
-        self.assertEqual(json.loads(path.read_text()),dict(old,id_scheme=3,preferred_mode='',relay_url=''))
+        self.assertEqual(json.loads(path.read_text()),
+                         dict(old,id_scheme=3,preferred_mode='',relay_url='',windowApps=[]))
         self.assertFalse(r.routes)
         self.assertTrue(r.enabled)
 
@@ -87,8 +88,9 @@ class Relay(unittest.TestCase):
             self.r.resume_relay()
             open_route.assert_called_once_with('relay')
 
+    @patch('nx.remote.executable', return_value='windowsterminal.exe')
     @patch('nx.remote.unlocked')
-    def test_pair_wakes_offline_relay_without_dropping_approved_session(self, unlocked):
+    def test_pair_wakes_offline_relay_without_dropping_approved_session(self, unlocked, executable):
         self.route.lost(self.link, 'relay_offline')
         result = self.r.request('pair', {'mode': 'relay'})
         self.assertEqual(result['routes']['relay'], 'relay_connecting')

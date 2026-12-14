@@ -101,3 +101,17 @@ class Slot:
         key = HKDF(hashes.SHA256(),32,decode(self.name),aad).derive(self.key)
         cipher = AESGCM(key)
         return (cipher.decrypt if decrypt else cipher.encrypt)(seq.to_bytes(12,'big'),data,aad)
+
+    def answer(self, purpose, seq, data):
+        """One response, one random 96-bit nonce and one nonce-bound key.
+
+        The request nonce keeps each exchange distinct in normal use, but a
+        replayed request (or a restart that restores a stale counter) would
+        otherwise re-encrypt a new answer under the same key and IV. The
+        nonce travels in clear and is authenticated as AAD, so neither the key
+        nor the IV can ever repeat, even for the same purpose and seq.
+        """
+        nonce = secrets.token_bytes(12)
+        aad = ('nx1|'+self.base+'|'+purpose+'|'+str(seq)+'|'+encode(nonce)).encode()
+        key = HKDF(hashes.SHA256(),32,decode(self.name),aad).derive(self.key)
+        return nonce+AESGCM(key).encrypt(nonce,data,aad)
