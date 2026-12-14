@@ -184,15 +184,16 @@ class Remote(Streams):
         restore, so no retry is needed for security, only for tidiness.
         """
         require(isinstance(ident,str) and ident)
+        # A tombstone that is already committed is never rewritten or rolled
+        # back: dropping it would let a restart restore the device.
         if ident not in self.revoked_ids:
             self.revoked_ids.append(ident)
-            del self.revoked_ids[:-64]
-        try:
-            self.save_meta()
-        except OSError:
-            self.revoked_ids = [value for value in self.revoked_ids if value!=ident]
-            self.devices_retry.add(ident)
-            return '移除失败：无法写入设备列表，请再次点移除重试'
+            try:
+                self.save_meta()
+            except OSError:
+                self.revoked_ids.remove(ident)
+                self.devices_retry.add(ident)
+                return '移除失败：无法写入设备列表，请再次点移除重试'
         self.auth.sessions = {k:v for k,v in self.auth.sessions.items() if v['device']!=ident}
         self.devices_retry.discard(ident)
         self.monitor()
@@ -277,8 +278,12 @@ class Remote(Streams):
                 self.key,self.devices,self.enabled = data['key'],data['devices'],data['enabled'] is True
                 revoked = data.get('revoked')
                 if isinstance(revoked,list):
+                    # Never truncate: a tombstone is the only record that keeps
+                    # a removed device out of the store, so it stays until the
+                    # store and the device row are both gone (they are dozens of
+                    # bytes each, and the owner only removes devices rarely).
                     self.revoked_ids = [value for value in revoked
-                                        if isinstance(value,str) and 0<len(value)<=96][-64:]
+                                        if isinstance(value,str) and 0<len(value)<=96]
                 apps = data.get('windowApps')
                 if isinstance(apps,list):
                     self.windows_allowed = {normalize(name) for name in apps

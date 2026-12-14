@@ -262,6 +262,56 @@ class Revocation(unittest.TestCase):
         self.assertFalse(state['devices'])
         self.assertFalse(restart(self.root).auth.sessions)
 
+    def test_a_committed_tombstone_survives_a_failed_retry(self):
+        r, secret_a, slot_a, session_a = machine(self.root)      # device 'phone'
+        secret_b, slot_b, session_b = add_phone(r, 'phone-b')
+        r.save()
+        real = credentials.write_credential_bytes
+        def failing_store(path, data, **kwargs):
+            if Path(path).name == 'paired.dat':
+                raise OSError('disk full')
+            return real(path, data, **kwargs)
+        # 1. A's first removal cannot commit the store: the tombstone lands.
+        with patch('nx.remote.credentials.write_credential_bytes', side_effect=failing_store):
+            first = r.request('revoke', dict(deviceId='phone'))
+        self.assertIn('已吊销', first['error'])
+        committed = json.loads((r.root/'devices.json').read_text(encoding='utf-8'))
+        self.assertIn('phone', committed['revoked'])
+        # 2. Retrying A while devices.json cannot be written must keep the
+        #    already committed tombstone, in memory and on disk.
+        with patch('nx.remote.private_json', side_effect=OSError('disk full')):
+            second = r.request('revoke', dict(deviceId='phone'))
+        # The retry committed the store but could not save the row list: the
+        # owner is told, and the committed tombstone stays in memory and disk.
+        self.assertIn('设备列表保存失败', second['error'])
+        self.assertIn('phone', r.revoked_ids)
+        still = json.loads((r.root/'devices.json').read_text(encoding='utf-8'))
+        self.assertIn('phone', still['revoked'])
+        self.assertFalse([x for x in r.auth.sessions.values() if x['device'] == 'phone'])
+        # 3. Removing B afterwards must not carry the dropped tombstone away.
+        third = r.request('revoke', dict(deviceId='phone-b'))
+        self.assertEqual(third['error'], '')
+        after = json.loads((r.root/'devices.json').read_text(encoding='utf-8'))
+        self.assertEqual(sorted(after['revoked']), ['phone','phone-b'])
+        # 4. Restart: A is still revoked, B is gone, nothing comes back.
+        restarted = restart(self.root)
+        self.assertFalse(restarted.auth.sessions)
+        for secret in (secret_a, secret_b):
+            with self.assertRaises(PermissionError):
+                restarted.auth.session('relay', secret)
+        pruned = json.loads(credentials.decode_credential_bytes(
+            credentials.assert_safe_path(restarted.root/'paired.dat').read_bytes()))
+        self.assertEqual(pruned['sessions'], [])
+
+    def test_tombstones_are_never_truncated(self):
+        r, secret, slot, session = machine(self.root)
+        r.revoked_ids = ['id%03d' % index for index in range(200)]
+        r.save_meta()
+        stored = json.loads((r.root/'devices.json').read_text(encoding='utf-8'))
+        self.assertEqual(len(stored['revoked']), 200)
+        restarted = restart(self.root)
+        self.assertEqual(restarted.revoked_ids, r.revoked_ids)
+
     def test_a_stale_document_cannot_resurrect_a_removed_device(self):
         r, secret, slot, session = machine(self.root)
         keep = json.loads(credentials.decode_credential_bytes((r.root/'paired.dat').read_bytes()))
