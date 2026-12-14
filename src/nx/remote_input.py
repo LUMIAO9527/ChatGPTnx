@@ -2,7 +2,7 @@
 import ctypes as c
 from ctypes import wintypes as w
 import time
-import win32api
+from .remote_observer import MARK
 import win32gui
 from .remote_windows import u, require, physical_pixels, Display, safe_desktop_target
 
@@ -35,14 +35,16 @@ def absolute(x,y,desktop):
     return int((x-a+.5)*65536/width), int((y-b+.5)*65536/height)
 
 
-def hit(hwnd,point,client):
+def hit(hwnd,point,client,foreground=None):
     x,y,width,height = client
     require(x<=point[0]<x+width and y<=point[1]<y+height)
     p = w.POINT(*point)
     require(u.MonitorFromPoint(p,0))
     target = u.GetAncestor(w.HWND(u.WindowFromPoint(p)),2)
     if isinstance(hwnd,Display):
-        safe_desktop_target(target)
+        require(target)
+        if target != foreground:
+            safe_desktop_target(target)
     else:
         require(target==hwnd or (target and win32gui.GetClassName(target)=='#32768'
                                  and u.GetAncestor(w.HWND(target),3)==hwnd))
@@ -62,20 +64,11 @@ def check(grant):
                 require(u.GetAncestor(w.HWND(target),2)==hwnd or
                         (info.flags & 28 and u.GetAncestor(w.HWND(target),3)==hwnd))
     require(not any(u.GetAsyncKeyState(k)&0x8000 for k in (1,2,4,16,17,18,91,92,67,8,9,13,27)))
-    check_input_tick(grant)
-
-
-def check_input_tick(grant):
-    tick = win32api.GetLastInputInfo() & 0xffffffff
-    if tick != grant.baseline:
-        # Windows may publish our explicit INPUT.time after SendInput returns.
-        pending = grant.pending_ticks
-        require(tick in pending)
-        del pending[:pending.index(tick)+1]
-        grant.baseline = tick
 
 
 def send(events):
+    for event in events:
+        (event.data.key if event.kind else event.data.mouse).extra = MARK
     return u.SendInput(len(events),(Input*len(events))(*events),c.sizeof(Input))
 
 
@@ -114,6 +107,10 @@ def keys(msg):
 @physical_pixels
 def execute(grant,msg):
     now = time.monotonic()
+    guard = grant.authority
+    stamp = guard.generation, guard.protection
+    require(msg.get('generation',stamp[0]) == stamp[0] and
+            msg.get('protection',stamp[1].version) == stamp[1].version)
     require(grant.lease and msg['leaseId']==grant.lease and msg['epoch']==grant.epoch
             and msg['windowId']==grant.wid and msg['seq']==grant.seq+1
             and now-grant.frames[msg['frameId']]<2 and now-grant.used<60)
@@ -142,30 +139,26 @@ def execute(grant,msg):
             events.append(Input(0,Data(mouse=Mouse(0,0,120*msg['value'],0x800))))
         check(grant)
         try:
-            hit(hwnd,pos,client)
+            hit(hwnd,pos,client,stamp[1].foreground)
         except PermissionError:
             # Occlusion is transient. Drop this event, never inject through
             # another window, and keep the next sequence number usable.
-            if isinstance(hwnd,Display):
-                raise
             grant.seq += 1
             return False
         if kind!='move' and 'x' not in msg:
             require(win32gui.GetCursorPos()==pos)
-    inject(grant,events)
+    inject(grant,events,stamp)
     grant.seq += 1
     grant.used = now
     return True
 
 
-def inject(grant,events):
-    tick = win32api.GetTickCount() & 0xffffffff or 1
-    for event in events:
-        (event.data.key if event.kind else event.data.mouse).time = tick
-    dispatch(events)
-    if tick != grant.baseline and tick not in grant.pending_ticks:
-        grant.pending_ticks.append(tick)
-    check_input_tick(grant)
+def inject(grant,events,stamp):
+    guard = grant.authority
+    grant.check()
+    with guard.gate:
+        require(stamp == (guard.generation,guard.protection) and guard.protection.safe)
+        dispatch(events)
 
 
 def point(x,y,rect):
@@ -180,15 +173,15 @@ def move_to(pos):
 
 
 @physical_pixels
-def acquire(grant):
+def acquire(grant,stamp=None):
     grant.check()
-    grant.baseline = win32api.GetLastInputInfo() & 0xffffffff
-    grant.pending_ticks = []
+    guard = grant.authority
+    stamp = stamp or (guard.generation, guard.protection)
     target = grant.item[0]
     if not isinstance(target,Display) and win32gui.GetForegroundWindow()!=target:
         # Windows restricts activation to the most recent input recipient.
         # The authorized selection is a zero-distance move, never a click.
-        inject(grant,[Input(0,Data(mouse=Mouse(0,0,0,1)))])
+        inject(grant,[Input(0,Data(mouse=Mouse(0,0,0,1)))],stamp)
         require(u.SetForegroundWindow(w.HWND(target)))
         for _ in range(20):
             if win32gui.GetForegroundWindow()==target:
@@ -199,17 +192,17 @@ def acquire(grant):
     x,y,width,height = client
     pos = win32gui.GetCursorPos()
     try:
-        hit(target,pos,client)
+        hit(target,pos,client,stamp[1].foreground)
     except PermissionError:
         # A partially covered or off-screen window may have its center
         # outside the visible region. Only move to a verified client pixel.
         for a,b in ((.5,.5),(.25,.25),(.75,.25),(.25,.75),(.75,.75)):
             pos = point(a,b,client)
             try:
-                hit(target,pos,client)
+                hit(target,pos,client,stamp[1].foreground)
             except PermissionError:
                 continue
             check(grant)
-            inject(grant,[move_to(pos)])
+            inject(grant,[move_to(pos)],stamp)
             return
         raise

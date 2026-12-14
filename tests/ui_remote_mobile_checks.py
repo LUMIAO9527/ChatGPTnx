@@ -115,6 +115,25 @@ def mobile(browser,theme,out):
             assert layout()==before
             page.wait_for_selector('#notice',state='hidden')
             assert layout()==before
+            def authority(state,revision,masked=False):
+                page.evaluate("""m=>testControl.onmessage({data:JSON.stringify(m)})""",
+                              dict(type='authority',state=state,revision=revision,masked=masked,
+                                   generation=7,epoch='demo',windowId='fixture',remainingMs=1999))
+            authority('LOCAL_BUSY',1)
+            page.wait_for_selector('#authority:has-text("电脑正在操作")')
+            assert layout()==before
+            assert page.locator('#keyboard').is_disabled()
+            assert not page.locator('#authority button').is_visible()
+            authority('LOCAL_READY',2)
+            page.tap('#authority button')
+            page.wait_for_timeout(150)
+            assert [m for m in remote.messages if m['type']=='resume']==[
+                dict(type='resume',epoch='demo',windowId='fixture',generation=7)]
+            assert layout()==before
+            authority('PROTECTED_PAUSE',3,True)
+            page.wait_for_timeout(200)
+            assert not page.locator('canvas').is_visible()
+            assert page.locator('#control').is_enabled()
             page.click('#home')
             page.wait_for_timeout(100)
             assert any(m['type']=='leave' for m in remote.messages)

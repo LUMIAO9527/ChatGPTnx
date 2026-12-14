@@ -142,8 +142,10 @@ class Loopback(unittest.TestCase):
         wait(lambda:control.rx>=2)
         self.assertTrue(r.request()['devices'][0]['live'])
         r.supported = True
-        grant = Mock(wid='fixture',item=(11,1,4242,0,'Terminal',WINDOWSTERMINAL),lease=None,
+        from nx.remote_control import Authority
+        grant = Mock(pause=0,authority=Authority(),wid='fixture',item=(11,1,4242,0,'Terminal',WINDOWSTERMINAL),lease=None,
                      stream=None,control=True,deadline=time.monotonic()+60,frames={},bounds=None)
+        grant.close.side_effect = grant.authority.terminate
         self.enterContext(patch('nx.remote_stream.catalogue',return_value={'fixture':grant.item}))
         self.enterContext(patch('nx.remote_stream.inputs.acquire'))
         self.enterContext(patch('nx.remote_stream.inputs.check'))

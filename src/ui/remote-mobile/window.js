@@ -93,7 +93,7 @@ export function windows(socket,command,note){
     transmit('move',null,args);
   }
   function send(type,value,extras={}){
-    if(!lease||!frame)return;
+    if(masked||!lease||!frame)return;
     if(type==='move'){
       if(!movement){
         movement={dx:0,dy:0};
@@ -105,11 +105,11 @@ export function windows(socket,command,note){
     flushMove();transmit(type,value,extras);
   }
   function transmit(type,value,extras){
-    if(!lease||!frame)return;
+    if(masked||!lease||!frame)return;
     const {follow,...args}=extras;
     if(type==='move'&&!args.dx&&!args.dy)return;
     if(value==='继续')ack={seq:seq+1,follow};
-    command({type,value,...args,leaseId:lease,seq:++seq,windowId:active,epoch:frame.epoch,frameId:frame.frameId});
+    command({type,value,...args,leaseId:lease,seq:++seq,generation:control?.generation,protection:frame.protection,windowId:active,epoch:frame.epoch,frameId:frame.frameId});
   }
   const keyboardUI=keyboard(send,()=>lease),clearPad=gestures($('#pad'),false,send),reset=gestures($('#stage'),true,send);
   function setLease(id){
@@ -118,7 +118,43 @@ export function windows(socket,command,note){
     for(const b of document.querySelectorAll('footer button'))b.disabled=!id;
     if(!id){keyboardUI.clear();clearPad()}
   }
+  const capsule=$('#authority'),label=capsule.querySelector('span'),resume=capsule.querySelector('button');
+  let control,countdown,masked=false;
+  function authority(m){
+    if(!active||m.windowId!==active||!m.state||m.revision<control?.revision)return;
+    control=m;
+    clearInterval(countdown);
+    masked=m.masked;
+    if(masked){
+      clearTimeout(moveTimer);movement=null;ack=null;clearPad();keyboardUI.clear();
+      clearTimeout(watch);
+      canvas.hidden=true;
+      canvas.getContext('2d').clearRect(0,0,canvas.width,canvas.height);
+    }
+    if(m.state!=='CONTROLLING')setLease(null);
+    const local=m.state==='LOCAL_BUSY',ready=m.state==='LOCAL_READY';
+    const manual=m.state==='VIEWING'&&(m.confirm||m.error);
+    resume.hidden=masked||!(ready||manual);
+    resume.disabled=false;
+    capsule.hidden=!masked&&!local&&!ready&&!manual;
+    label.textContent=masked?'画面已保护':manual?'仅查看':'电脑已空闲';
+    if(local&&!masked){
+      const until=performance.now()+m.remainingMs;
+      const tick=()=>{
+        const left=Math.max(0,until-performance.now());
+        const text=m.reason==='source'?'输入来源未知':'电脑正在操作';
+        label.textContent=text+(left?' · '+(Math.ceil(left/100)/10).toFixed(1)+' 秒':m.held?' · 等待松开':'');
+      };
+      tick();countdown=setInterval(tick,100);
+    }
+    resume.onclick=()=>{
+      if(m!==control||!frame||m.epoch!==frame.epoch)return;
+      resume.disabled=true;
+      command({type:ready?'resume':'acquire',windowId:active,epoch:m.epoch,generation:m.generation});
+    };
+  }
   function leave(disconnected=false){
+    control=null;masked=false;capsule.hidden=true;clearInterval(countdown);
     if(page.hidden&&!disconnected){
       selector.value='';
       command({type:'hideWindows'});
@@ -158,6 +194,9 @@ export function windows(socket,command,note){
         const meta=JSON.parse(new TextDecoder().decode(new Uint8Array(e.data,4,len)));
         const image=await createImageBitmap(new Blob([e.data.slice(4+len)],{type:'image/jpeg'}));
         if(ws!==frames){image.close();return}
+        if(masked||meta.protection<control?.protection){
+          image.close();ws.send(JSON.stringify({ack:meta.frameId}));return;
+        }
         if(canvas.width!==image.width||canvas.height!==image.height){
           canvas.width=image.width;canvas.height=image.height;
         }
@@ -168,7 +207,7 @@ export function windows(socket,command,note){
         if(frame&&frame.epoch!==meta.epoch){setLease(null);reset()}
         const first=!frame||frame.epoch!==meta.epoch;
         frame=meta;
-        if(first)command({type:'acquire',windowId:active,epoch:meta.epoch});
+        if(first&&!meta.confirm&&!control?.state?.startsWith('LOCAL_'))command({type:'acquire',windowId:active,epoch:meta.epoch});
         clearTimeout(watch);watch=setTimeout(lost,10000);
         ws.send(JSON.stringify({ack:meta.frameId}));
       }catch{lost()}
@@ -179,6 +218,12 @@ export function windows(socket,command,note){
   stop.onclick=()=>{selector.value='';leave();listHint('请选择窗口')};
   setLease(null);
   return {open(){requestList();open()},leave,message(m){
+    if(m.state&&m.windowId===active){
+      if(m.type==='acquired'&&m.generation===control?.generation&&control.state==='CONTROLLING'
+         &&m.epoch===frame?.epoch&&!lease)setLease(m.leaseId);
+      if(m.revision<control?.revision)return;
+      authority(m);
+    }
     if(m.type==='list'){
       // The control handshake announces an unrequested list. It cannot
       // complete a refresh or replace a concrete result after a timeout.

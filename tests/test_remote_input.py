@@ -3,6 +3,8 @@ from unittest.mock import Mock,patch
 from types import SimpleNamespace
 import time
 import test_remote_routes
+from nx.remote_control import Authority
+from nx.remote_observer import MARK
 from nx.remote_input import absolute,dispatch,execute,keys,point,acquire
 
 
@@ -27,20 +29,16 @@ class InputTests(unittest.TestCase):
     def test_cursor_on_another_monitor_then_sustained_taps_and_keyboard(self):
         from nx.remote_windows import Display
         rect = (303,-1440,2560,1440)
-        g = SimpleNamespace(item=(Display(1,rect,False),None),bounds=(rect,),check=Mock(),
+        g = SimpleNamespace(authority=Authority(),item=(Display(1,rect,False),None),bounds=(rect,),check=Mock(),
                             lease='l',wid='w',epoch=1,frames={},used=time.monotonic(),seq=0)
         pos = (1830,1168)
-        tick = 50
         def send(batch):
-            nonlocal pos,tick
+            nonlocal pos
             if batch[0].data.mouse.flags==0xc001:
                 x,y = batch[0].data.mouse.x,batch[0].data.mouse.y
                 pos = (x*2880//65536,y*3360//65536-1440)
-            tick = batch[-1].data.mouse.time if not batch[-1].kind else batch[-1].data.key.time
         with (patch('nx.remote_input.u') as user,
               patch('nx.remote_input.win32gui.GetCursorPos',side_effect=lambda:pos),
-              patch('nx.remote_input.win32api.GetLastInputInfo',side_effect=lambda:tick),
-              patch('nx.remote_input.win32api.GetTickCount',side_effect=lambda:tick+10),
               patch('nx.remote_input.safe_desktop_target'),
               patch('nx.remote_input.dispatch',side_effect=send) as dispatch):
             user.GetThreadDpiAwarenessContext.return_value = -4
@@ -67,7 +65,7 @@ class InputTests(unittest.TestCase):
 
     def test_unverified_never_injects(self):
         now=time.monotonic()
-        g=SimpleNamespace(item=(1,),bounds=((0,0,20,20),),lease='l',wid='w',epoch=1,frames={2:now},used=now,seq=0)
+        g=SimpleNamespace(authority=Authority(),item=(1,),bounds=((0,0,20,20),),lease='l',wid='w',epoch=1,frames={2:now},used=now,seq=0)
         msg=dict(type='tap',value='left',windowId='w',leaseId='l',seq=1,frameId=2,epoch=1)
         with patch('nx.remote_input.dispatch') as inject,patch('nx.remote_input.win32gui.GetCursorPos',return_value=(20,20)):
             with patch('nx.remote_input.check',side_effect=PermissionError),self.assertRaises(PermissionError):
@@ -80,10 +78,10 @@ class InputTests(unittest.TestCase):
                 execute(g,msg)
             inject.assert_not_called()
 
-    def test_own_ticks_and_local_takeover(self):
+    def test_marked_injections_and_local_takeover(self):
         now = time.monotonic()
-        g = SimpleNamespace(item=(1,2),bounds=((10,20,100,80),),lease='l',wid='w',epoch=1,
-                            frames={2:now},used=now,seq=0,baseline=50,pending_ticks=[],check=Mock())
+        g = SimpleNamespace(authority=Authority(),item=(1,2),bounds=((10,20,100,80),),lease='l',wid='w',epoch=1,
+                            frames={2:now},used=now,seq=0,check=Mock())
         msg = dict(windowId='w',leaseId='l',frameId=2,epoch=1,value='left')
         def gui_info(tid, ptr):
             ptr._obj.active = ptr._obj.focus = 1
@@ -92,10 +90,7 @@ class InputTests(unittest.TestCase):
               patch('nx.remote_input.win32gui.GetForegroundWindow',return_value=1),
               patch('nx.remote_input.win32gui.GetCursorPos',side_effect=[
                   (50,50),(51,51),(109,99),(10,20),
-                  (10,20),(10,20),(10,20),(10,20)]),
-              patch('nx.remote_input.win32api.GetTickCount',side_effect=[60,70,80,90]),
-              patch('nx.remote_input.win32api.GetLastInputInfo',
-                    side_effect=[50,50,60,70,70,70,80,90,91])):
+                  (10,20),(10,20),(10,20),(10,20)])):
             user.GetThreadDpiAwarenessContext.return_value = -4
             user.WindowFromPoint.return_value = 1
             user.GetGUIThreadInfo.side_effect = gui_info
@@ -108,8 +103,10 @@ class InputTests(unittest.TestCase):
             execute(g,dict(msg,type='tap',seq=4))
             self.assertEqual(g.seq,4)
             self.assertEqual(g.lease,'l')
+            g.authority.physical()
+            g.lease = None
             with self.assertRaises(PermissionError):
                 execute(g,dict(msg,type='move',seq=5,dx=1,dy=1))
             self.assertEqual(user.SendInput.call_count,4)
-            self.assertEqual([call.args[1][0].data.mouse.time for call in user.SendInput.call_args_list],
-                             [60,70,80,90])
+            self.assertEqual([call.args[1][0].data.mouse.extra for call in user.SendInput.call_args_list],
+                             [MARK]*4)

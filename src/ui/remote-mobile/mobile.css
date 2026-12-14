@@ -73,3 +73,9 @@ textarea{position:absolute;bottom:16px;left:14px;height:1px;width:1px;opacity:.0
 .typing #stage{min-height:min(160px,calc(100% - 110px))}
 footer button{touch-action:manipulation;user-select:none;-webkit-touch-callout:none}
 @media(max-height:440px){#pad{height:68px}header{padding:0}#screen{gap:4px}}
+
+#authority{position:fixed;z-index:18;top:calc(env(safe-area-inset-top) + 104px);left:50%;
+  transform:translateX(-50%);pointer-events:none;display:flex;align-items:center;gap:8px;
+  padding:6px 14px;border:1px solid var(--line);background:var(--surface-2);color:var(--ink);
+  border-radius:32px;white-space:nowrap;font-variant-numeric:tabular-nums}
+#authority button{pointer-events:auto;border-radius:24px}

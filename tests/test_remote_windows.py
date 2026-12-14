@@ -174,7 +174,7 @@ class WindowTests(unittest.TestCase):
         with patch('nx.remote_windows.gui.GetClassName',side_effect=OSError):
             self.assertTrue(sensitive(7))
 
-    def test_screen_grant_stops_on_lock_password_or_removed_display(self):
+    def test_screen_identity_is_independent_of_password_but_not_lock_or_display(self):
         screen = rw.Display(1,(0,0,2880,1920),True)
         with patch.object(rw,'unlocked') as unlocked, patch.object(rw,'display',return_value=screen) as current, \
              patch.object(rw.gui,'GetForegroundWindow',return_value=42), \
@@ -185,12 +185,14 @@ class WindowTests(unittest.TestCase):
              patch.object(rw.gui,'GetWindowText',return_value='Document'):
             grant = Grant('d','w',(screen,),True,9999)
             sensitive.return_value = True
+            grant.check_identity()
             with self.assertRaises(PermissionError):
-                grant.check()
+                rw.safe_desktop_target(42)
             sensitive.return_value = False
             exe.return_value = 'CredentialUIBroker.exe'
+            grant.check_identity()
             with self.assertRaises(PermissionError):
-                grant.check()
+                rw.safe_desktop_target(42)
             exe.return_value = 'Orca.exe'
             current.return_value = None
             with self.assertRaises(PermissionError):
@@ -233,7 +235,9 @@ class WindowTests(unittest.TestCase):
 
     def test_resize_invalidates_input_only(self):
         g = Grant.__new__(Grant)
-        g.item, g.epoch, g.lease, g.stream = (1,), 'old', 'lease', 'stream'
+        g.item, g.epoch, g.stream = (1,), 'old', 'stream'
+        g.authority = rw.Authority()
+        g.authority.issue(0,g.authority.protection,False)
         g.bounds, g.size, g.frames = ((0,0,200,200),), (200,200), {1:1}
         with patch.object(g,'check_identity'), patch('nx.remote_windows.geometry',side_effect=PermissionError):
             g.refresh()

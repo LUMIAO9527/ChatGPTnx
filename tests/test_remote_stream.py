@@ -4,6 +4,7 @@ import json
 from unittest.mock import Mock, patch
 from PIL import Image
 from test_remote_routes import fixture
+from nx.remote_control import Authority
 from nx.remote_stream import Streams, packet
 
 TERMINAL = r'C:\Program Files\WindowsApps\Microsoft.WindowsTerminal\WindowsTerminal.exe'
@@ -91,6 +92,7 @@ class StreamTests(unittest.TestCase):
                     'nx.remote_stream.catalogue',return_value={'t':item}):
                 self.assertEqual(r.window_choices(s),{'t':item})
 
+    @patch('nx.remote_stream.observe',lambda *args:None)
     def test_resize_continues_same_stream(self):
         from contextlib import nullcontext
         from nx.remote_windows import Grant
@@ -100,7 +102,8 @@ class StreamTests(unittest.TestCase):
         g.session = ws.session = {'channels':{'/v2/control':object()}}
         g.item, g.wid, g.frames = (1,), 'w', {}
         g.check_identity = Mock()
-        g.bounds = g.stream = g.lease = None
+        g.authority = Authority()
+        g.bounds = g.stream = None
         r.live = Mock()
         sizes = [(300,200),(400,300)]
         def geometry(hwnd,size):
@@ -110,7 +113,7 @@ class StreamTests(unittest.TestCase):
         def ack(timeout):
             n = ws.send.call_count
             if n==1:
-                g.lease = 'active'
+                g.authority.issue(0,g.authority.protection,False)
             else:
                 g.stream = None
             return json.dumps({'ack':n})
@@ -164,7 +167,7 @@ class StreamTests(unittest.TestCase):
             g.session={}
             self.assertEqual(r.command({},dict(type='acquire'))['type'],'busy')
             r.command(g.session,dict(type='release'))
-            self.assertIsNone(g.lease)
+            g.authority.release.assert_called_once()
             self.assertIs(g,r.grant)
             r.command(g.session,dict(type='leave'))
             self.assertIsNone(g.stream)
@@ -203,6 +206,7 @@ class StreamTests(unittest.TestCase):
                 g=r.grant=Mock()
                 g.deadline=time.monotonic()+(0 if reason=='expired' else 100)
                 g.session=dict(mode='wifi',end=time.time()+100,seen=time.time())
+                g.item=(1,)
                 g.used=time.monotonic()
                 if reason!='revoked':
                     r.auth.sessions['key']=g.session

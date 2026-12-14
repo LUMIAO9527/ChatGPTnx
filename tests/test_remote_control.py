@@ -1,0 +1,222 @@
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+
+from test_remote_routes import fixture
+from nx import remote_input as inputs, remote_windows as windows
+from nx.remote_control import Authority, State
+from nx.remote_observer import Mouse, Keyboard, MARK, raw
+
+
+class ControlTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 0
+        self.remote = r = self.enterContext(fixture())
+        screen = windows.Display(1,(0,0,800,600),True)
+        self.unlocked = self.enterContext(patch.object(windows,'unlocked'))
+        self.enterContext(patch.object(windows,'display',return_value=screen))
+        self.enterContext(patch.object(inputs,'acquire'))
+        self.s = dict(mode='wifi',device='test',write=True,seen=time.time(),end=time.time()+100,channels={})
+        r.auth.sessions['test'] = self.s
+        self.g = g = windows.Grant('test','w',(screen,None),True,float('inf'))
+        self.a = g.authority = Authority(lambda:self.now)
+        g.stream,g.session = object(),self.s
+        g.frames[1] = time.monotonic()
+        g.size = screen.rect[2:]
+        g.bounds = windows.geometry(screen,g.size)
+        r.grant = g
+        self.addCleanup(r.stop_window)
+        self.first = self.command('acquire')['leaseId']
+
+    def command(self,kind,**fields):
+        msg = dict(type=kind,windowId='w',epoch=self.g.epoch,generation=self.a.generation)
+        msg.update(fields)
+        with self.remote.lock:
+            return self.remote.command(self.s,msg)
+
+    def test_boundary_concurrent_resume_and_replay(self):
+        a = self.a
+        a.physical()
+        generation = a.generation
+        self.now = 1_999_000_000
+        denial = self.command('resume')
+        self.assertEqual((denial['state'],denial['remainingMs']),('LOCAL_BUSY',1))
+        self.assertEqual(self.command('acquire')['type'],'rejected')
+        self.now += 1_000_000
+        with ThreadPoolExecutor(8) as pool:
+            answers = list(pool.map(lambda _:self.command('resume',generation=generation),range(8)))
+        self.assertEqual(sum(m['type']=='acquired' for m in answers),1)
+        self.assertNotEqual(self.first,self.g.lease)
+        with patch.object(inputs,'execute') as dispatch:
+            self.assertEqual(self.command('tap',leaseId=self.first,seq=1)['type'],'rejected')
+            dispatch.assert_not_called()
+        self.assertEqual(self.command('resume')['type'],'rejected')
+
+    def test_raw_devices_holds_repeat_and_unknown(self):
+        a = self.a
+        raw(a,None,Mouse(x=5,extra=MARK))
+        raw(a,None,Keyboard(vk=65,extra=MARK))
+        raw(a,17,Mouse())
+        self.assertEqual(self.first,self.g.lease)
+        for event in (Mouse(buttons=1),Keyboard(vk=65),Keyboard(vk=65)):
+            raw(a,17,event)
+        self.assertIsNone(self.g.lease)
+        self.now += 4_000_000_000
+        self.assertEqual(self.command('resume')['state'],'LOCAL_BUSY')
+        raw(a,17,Mouse(buttons=2))
+        self.now += 3_000_000_000
+        self.assertTrue(self.command('resume')['held'])
+        raw(a,17,Keyboard(vk=65,flags=1))
+        self.now += 2_000_000_000
+        self.assertEqual(self.command('resume')['type'],'acquired')
+        raw(a,None,Mouse(buttons=0x400))
+        self.assertEqual(a.reason,'source')
+        self.assertIsNone(self.g.lease)
+
+    def test_ready_push_without_client_ping(self):
+        a = self.a
+        a.clock = time.monotonic_ns
+        a.physical()
+        sent = threading.Event()
+        def notify(m):
+            if m['state']=='LOCAL_READY':
+                sent.set()
+        self.s['notify'] = notify
+        worker = threading.Thread(target=self.remote.notify_control,args=(self.g,),daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(sent.wait(3))
+            self.assertGreaterEqual(time.monotonic_ns()-a.last,2_000_000_000)
+            self.assertIsNone(self.g.lease)
+        finally:
+            self.remote.stop_window()
+            worker.join(1)
+        self.assertFalse(worker.is_alive())
+
+    def test_revoke_cannot_resume(self):
+        self.a.physical()
+        self.remote.devices['test'] = dict(id='test',name='phone')
+        self.remote.request('revoke',dict(deviceId='test'))
+        self.assert_terminated()
+
+    def test_switch_cannot_resume(self):
+        self.a.physical()
+        self.remote.begin_change()
+        self.remote.end_change()
+        self.assert_terminated()
+
+    def test_stop_cannot_resume(self):
+        self.a.physical()
+        self.remote.request('stop')
+        self.assert_terminated()
+
+    def test_locked_cannot_resume(self):
+        self.a.physical()
+        self.unlocked.side_effect = PermissionError
+        self.remote.monitor()
+        self.unlocked.side_effect = None
+        self.assert_terminated()
+
+    def test_secure_desktop_cannot_resume(self):
+        self.a.physical()
+        self.a.terminate()
+        self.remote.monitor()
+        self.assert_terminated()
+
+    def assert_terminated(self):
+        self.now += 3_000_000_000
+        self.assertEqual(self.command('resume')['type'],'busy')
+        self.assertEqual(self.a.state,State.TERMINATED)
+        self.assertIsNone(self.g.lease)
+
+    def test_gate_race_and_sensitive_pause(self):
+        a = self.a
+        stamp = a.generation,a.protection
+        old = self.g.epoch
+        a.block()
+        a.block()
+        a.publish(1,1,True)
+        self.assertFalse(a.protection.safe)
+        with patch.object(inputs,'dispatch') as send,patch.object(self.g,'check'):
+            with self.assertRaises(PermissionError):
+                inputs.inject(self.g,[],stamp)
+            a.publish(2,1,False)
+            self.assertEqual(a.state,State.PROTECTED_PAUSE)
+            self.g.sync_pause()
+            self.assertNotEqual(self.g.epoch,old)
+            self.assertFalse(self.g.frames)
+            a.block()
+            a.publish(3,1,True)
+            self.assertEqual(a.state,State.VIEWING)
+            self.assertIsNone(self.g.lease)
+            self.assertEqual(self.command('resume')['type'],'rejected')
+            stamp = a.generation,a.protection
+            a.physical()
+            with self.assertRaises(PermissionError):
+                inputs.inject(self.g,[],stamp)
+            send.assert_not_called()
+
+    def test_focus_change_during_encoding_drops_inflight_frame(self):
+        from contextlib import nullcontext
+        from unittest.mock import Mock
+        from PIL import Image
+        from nx.remote_stream import Streams
+        g,a = self.g,self.a
+        ws = g.stream = Mock(session=self.s)
+        self.s['channels']['/v2/control'] = object()
+        g.frames.clear()
+        def encode(image,header,edge):
+            if header['frameId']==1:
+                a.block()
+                a.publish(a.protection.version,42,False)
+                a.block()
+                a.publish(a.protection.version,42,True)
+                return b'unsafe'
+            self.assertTrue(header['confirm'])
+            return b'safe'
+        def ack(timeout):
+            g.stream = None
+            return '{"ack":2}'
+        ws.recv.side_effect = ack
+        with (patch('nx.remote_stream.observe'),patch.object(self.remote,'notify_control'),
+              patch('nx.remote_stream.packet',side_effect=encode),
+              patch('nx.remote_stream.capture',return_value=nullcontext(lambda:(Image.new('RGB',g.item[0].rect[2:]),1))),
+              patch.object(windows.gui,'GetForegroundWindow',return_value=42)):
+            Streams.frames(self.remote,ws,dict(windowId='w'))
+        ws.send.assert_called_once_with(b'safe')
+        self.assertEqual(list(g.frames),[2])
+        self.assertIsNone(g.lease)
+
+    def test_desktop_targets_and_transient_denials(self):
+        a = self.a
+        with (patch.object(windows,'focused_sensitive',return_value=False),
+              patch.object(windows.win32process,'GetWindowThreadProcessId',return_value=(1,2)),
+              patch.object(windows,'executable') as exe,
+              patch.object(windows.gui,'GetClassName') as cls,
+              patch.object(windows.gui,'GetWindowText',return_value='Document'),
+              patch.object(windows.gui,'GetForegroundWindow',return_value=42),
+              patch.object(inputs.win32gui,'GetCursorPos',return_value=(50,50)),
+              patch.object(inputs,'u') as user, patch.object(inputs,'dispatch') as send):
+            user.GetThreadDpiAwarenessContext.return_value = -4
+            user.GetAsyncKeyState.return_value = 0
+            user.WindowFromPoint.return_value = user.GetAncestor.return_value = 42
+            for name,app in [('#32770','app'),('#32768','explorer'),('Panel','ChatGPTnx'),
+                             ('Progman','explorer'),('Shell_TrayWnd','explorer'),
+                             ('Windows.UI.Core.CoreWindow','StartMenuExperienceHost'),
+                             ('NotifyIconOverflowWindow','explorer')]:
+                cls.return_value,exe.return_value = name,app+'.exe'
+                for i in range(100):
+                    a.block()
+                    self.g.refresh()
+                    self.assertEqual(self.command('tap',seq=self.g.seq+1,leaseId=self.first,
+                                                  frameId=1,value='left')['type'],'rejected')
+                    windows.safe_desktop_target(42)
+                    a.publish(a.protection.version,42,True)
+                    self.g.frames[1] = time.monotonic()
+                    result = self.command('tap',seq=self.g.seq+1,leaseId=self.first,frameId=1,value='left')
+                    self.assertEqual(result['type'],'ack')
+                    self.assertIs(self.g,self.remote.grant)
+                    self.assertEqual(self.g.lease,self.first)
+            self.assertEqual(send.call_count,700)

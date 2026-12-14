@@ -13,6 +13,7 @@ import win32gui as gui
 import win32process
 import win32security
 import win32ts
+from .remote_control import Authority
 
 u = c.WinDLL('user32')
 u.OpenInputDesktop.restype = w.HANDLE
@@ -186,11 +187,11 @@ def identity(hwnd):
     return hwnd,tid,pid,created,label(name),path
 
 
-def sensitive(control):
+def sensitive(control, desktop=False):
     """True for a focused control that may show or accept a secret."""
     try:
         name = gui.GetClassName(control)
-        if name in SENSITIVE_FOCUS:
+        if name in SENSITIVE_FOCUS and not (desktop and name in ('#32770','Windows.UI.Core.CoreWindow')):
             return True
         if name in PASSWORD_STYLES:
             return bool(gui.GetWindowLong(control,-16) & ES_PASSWORD)
@@ -200,7 +201,7 @@ def sensitive(control):
         return True
 
 
-def focused_sensitive(hwnd):
+def focused_sensitive(hwnd, desktop=False):
     """True when the shared window cannot be proven free of a secret surface.
 
     Any failure to read the focus state (protected or cross-session threads,
@@ -212,7 +213,7 @@ def focused_sensitive(hwnd):
         info = GUI(c.sizeof(GUI))
         require(u.GetGUIThreadInfo(tid,c.byref(info)))
         for target in (info.focus,info.active):
-            if target and gui.GetAncestor(target,2)==hwnd and sensitive(target):
+            if target and gui.GetAncestor(target,2)==hwnd and sensitive(target,desktop):
                 return True
         return False
     except Exception:
@@ -263,11 +264,18 @@ def displays():
     return sorted(result,key=lambda d:(not d.primary,d.rect))
 
 
+DESKTOP_EXCLUDED = EXCLUDED - {
+    'chatgptnx.exe','chatgptnx.core.exe','msedgewebview2.exe','searchhost.exe',
+    'shellexperiencehost.exe','startmenuexperiencehost.exe','applicationframehost.exe',
+    'textinputhost.exe','sihost.exe','runtimebroker.exe','widgets.exe'
+}
+
+
 def safe_desktop_target(hwnd):
-    require(hwnd and not focused_sensitive(hwnd))
+    require(hwnd and not focused_sensitive(hwnd,desktop=True))
     _,pid = win32process.GetWindowThreadProcessId(hwnd)
-    require(pid!=os.getpid() and basename(executable(pid)) not in EXCLUDED)
-    require(gui.GetClassName(hwnd) not in SENSITIVE_FOCUS)
+    require(basename(executable(pid)) not in DESKTOP_EXCLUDED)
+    require(not sensitive(hwnd,desktop=True))
     caption = gui.GetWindowText(hwnd).casefold()
     require(not any(word in caption for word in AUTH_WORDS))
 
@@ -311,12 +319,26 @@ def geometry(hwnd,size):
 
 
 class Grant:
+    pause = 0
+
+    def sync_pause(self):
+        with self.authority.gate:
+            if self.pause != self.authority.pause:
+                self.pause = self.authority.pause
+                self.reset_geometry()
+
+    @property
+    def lease(self):
+        lease = self.authority.lease
+        return lease.id if lease else None
+
     def __init__(self, device, wid, item, control, deadline):
         self.device, self.wid, self.item = device, wid, item
         self.control, self.deadline = control, deadline
         self.marker = 'NX-'+secrets.token_hex(16)
         self.epoch = secrets.token_hex(12)
-        self.size = self.bounds = self.lease = self.stream = None
+        self.authority = Authority()
+        self.size = self.bounds = self.stream = None
         self.frames = {}
         if isinstance(item[0],Display):
             self.check_identity()
@@ -326,7 +348,8 @@ class Grant:
 
     def reset_geometry(self):
         self.epoch = secrets.token_hex(12)
-        self.lease = self.bounds = self.size = None
+        self.authority.release()
+        self.bounds = self.size = None
         self.frames.clear()
 
     def refresh(self):
@@ -343,16 +366,22 @@ class Grant:
         unlocked()
         if isinstance(self.item[0],Display):
             require(display(self.item[0].handle)==self.item[0])
-            safe_desktop_target(gui.GetForegroundWindow())
             return
         require(u.GetPropW(w.HWND(self.item[0]),self.marker)==1 and identity(self.item[0])==self.item)
         require(not focused_sensitive(self.item[0]))
 
+    @staticmethod
+    def current_focus(protection):
+        return protection.safe and protection.foreground == gui.GetForegroundWindow()
+
     def check(self):
         self.check_identity()
+        if isinstance(self.item[0],Display):
+            require(self.current_focus(self.authority.protection))
         if self.bounds:
             require(geometry(self.item[0],self.size)==self.bounds)
 
     def close(self):
+        self.authority.terminate()
         if not isinstance(self.item[0],Display):
             u.RemovePropW(w.HWND(self.item[0]),self.marker)

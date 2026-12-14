@@ -1,5 +1,9 @@
 """Control and frames use distinct WS threads. No input replay or frame queue."""
 import io
+import threading
+from contextlib import ExitStack
+from .remote_control import State
+from .remote_observer import observe
 import json
 import struct
 import time
@@ -52,9 +56,13 @@ class Streams:
                 self.live(g.session)
                 require(not self.changes and time.monotonic()<g.deadline)
                 g.refresh()
+                require(g.authority.state != State.TERMINATED)
+                if isinstance(g.item[0],Display):
+                    g.authority.watchdog()
                 if g.lease:
                     require(time.monotonic()-g.used<60)
-                    inputs.check(g)
+                    if not isinstance(g.item[0],Display):
+                        inputs.check(g)
             except Exception:
                 self.stop_window()
 
@@ -78,15 +86,24 @@ class Streams:
             with self.lock:
                 if session['channels'].get(channel) is ws:
                     del session['channels'][channel]
+                    if channel=='/v2/control':
+                        session.pop('notify',None)
                     g = self.grant
                     if g and g.session is session and (channel=='/v2/control' or g.stream is ws):
                         self.stop_window()
 
     def control(self, ws):
         s = ws.session
+        # Relay encryption increments a per-channel nonce on every send.
+        writer = threading.Lock()
+        def send(message):
+            with writer:
+                ws.send(json.dumps(message))
+
         last = None
         refresh = scan = 0
         with self.lock:
+            s['notify'] = send
             s.pop('choices',None)
             s.pop('windowsNote',None)
         while True:
@@ -113,9 +130,13 @@ class Streams:
                 refresh = time.monotonic()+1
             key = (state,status['revision'])
             if key!=last:
-                ws.send(json.dumps(dict(state,status=status)))
+                send(dict(state,status=status))
                 last = key
-            msg = json.loads(ws.recv(timeout=6))
+            try:
+                msg = json.loads(ws.recv(timeout=6))
+            except (ValueError,TypeError):
+                send(dict(type='rejected'))
+                continue
             with self.lock:
                 self.live(s)
                 require(s['channels'].get('/v2/control') is ws)
@@ -125,7 +146,43 @@ class Streams:
                     if self.grant and self.grant.session is s:
                         self.stop_window()
                     answer = dict(type='revoked')
-            ws.send(json.dumps(answer))
+            send(answer)
+
+    def notify_control(self,g):
+        a = g.authority
+        while True:
+            a.changed.clear()
+            with self.lock:
+                if self.grant is not g:
+                    return
+                try:
+                    self.live(g.session)
+                    require(not self.changes and time.monotonic()<g.deadline)
+                    g.check_identity()
+                    with a.gate:
+                        g.sync_pause()
+                        require(a.state != State.TERMINATED)
+                        a.ready()
+                        status = a.status()
+                    push = g.session['notify']
+                    message = dict(type='authority',windowId=g.wid,epoch=g.epoch,**status)
+                except Exception:
+                    self.stop_window()
+                    return
+            try:
+                push(message)
+            except Exception:
+                with self.lock:
+                    if self.grant is g:
+                        self.stop_window()
+                return
+            # Coalesce motion bursts, wake at the exact idle deadline even
+            # when no packets arrive. Never hold the gate during network I/O.
+            timeout = None
+            if status['state'] == State.LOCAL_BUSY and status['remainingMs'] and not status['masked']:
+                timeout = a.remaining()/1000
+            if a.changed.wait(timeout) and a.state == State.LOCAL_BUSY and a.protection.safe:
+                time.sleep(min(.04,a.remaining()/1000))
 
     def window_choices(self,s):
         """Refresh the phone's window list. Never raise: the phone must see why.
@@ -155,6 +212,8 @@ class Streams:
         return choices
 
     def command(self,s,msg):
+        if not isinstance(msg,dict) or not isinstance(msg.get('type'),str):
+            return dict(type='rejected')
         kind = msg['type']
         if kind=='hideWindows':
             s.pop('choices',None)
@@ -172,7 +231,7 @@ class Streams:
         if not g or g.session is not s:
             return dict(type='busy')
         if kind in ('release','leave'):
-            g.lease = None
+            g.authority.release()
             if kind=='leave':
                 # Detach before the client closes this channel. Unexpected
                 # disconnects still invalidate the entire grant in stream().
@@ -182,17 +241,52 @@ class Streams:
                 g.frames.clear()
                 self.stop_window()
             return dict(type='released',left=kind=='leave')
-        require(not self.changes and time.monotonic()<g.deadline and g.control and g.stream)
-        if kind=='acquire':
-            require(not g.lease and g.frames and msg['windowId']==g.wid)
+        a = g.authority
+        def reject(reason):
+            return dict(type='rejected',windowId=g.wid,epoch=g.epoch,
+                        error=reason,seq=getattr(g,'seq',0),**a.status())
+
+        require(not self.changes and time.monotonic()<g.deadline and g.control and g.stream
+                and not s.get('windowsStopped') and a.state != State.TERMINATED)
+        g.check_identity()
+        g.sync_pause()
+        screen = isinstance(g.item[0],Display)
+        if kind in ('acquire','resume'):
+            resume = kind=='resume'
+            with a.gate:
+                a.ready()
+                generation, protection = a.generation, a.protection
+                if (not g.frames or msg.get('epoch') != g.epoch or not protection.safe
+                        or msg.get('windowId',g.wid if resume else None) != g.wid
+                        or (resume or a.confirm) and msg.get('generation') != generation
+                        or a.state != (State.LOCAL_READY if resume else State.VIEWING)):
+                    return reject('unavailable')
             try:
-                inputs.acquire(g)
+                inputs.acquire(g,(generation,protection))
             except Exception:
-                return dict(type='focus')
-            g.lease,g.seq,g.used = token(),0,time.monotonic()
-            return dict(type='acquired',leaseId=g.lease,windowId=g.wid,epoch=g.epoch)
-        if inputs.execute(g,msg) is False:
-            return dict(type='obscured',seq=g.seq)
+                return reject('focus') if screen or resume else dict(type='focus')
+            lease = a.issue(generation,protection,resume)
+            if not lease:
+                return reject('changed')
+            with a.gate:
+                if not a.lease or lease != a.lease.id:
+                    return reject('changed')
+                g.seq,g.used = 0,time.monotonic()
+                return dict(type='acquired',leaseId=lease,windowId=g.wid,epoch=g.epoch,**a.status())
+        if (not g.lease or msg.get('leaseId') != g.lease or msg.get('epoch') != g.epoch
+                or msg.get('windowId') != g.wid or type(msg.get('seq')) != int
+                or msg['seq'] != g.seq+1):
+            return reject('stale')
+        require(time.monotonic()-g.used<60)
+        try:
+            if inputs.execute(g,msg) is False:
+                return dict(type='obscured',seq=g.seq)
+        except (KeyError,TypeError,ValueError,OverflowError,PermissionError,OSError,inputs.win32gui.error):
+            if not screen and a.state == State.CONTROLLING:
+                raise
+            g.check_identity()
+            g.seq = msg['seq']
+            return reject('denied')
         s['seen'] = time.time()
         return dict(type='ack',seq=g.seq)
 
@@ -218,13 +312,34 @@ class Streams:
         target = g.item[0]
         screen = isinstance(target,Display)
         cached = None
-        with capture(self.paths.resources,target.handle if screen else target,monitor=screen) as latest:
+        a = g.authority
+        observe(a,screen)
+        threading.Thread(target=self.notify_control,args=(g,),daemon=True,name='nx-notify').start()
+        version = None
+        with ExitStack() as stack:
             while True:
                 with self.lock:
                     if self.grant is not g or g.stream is not ws:
                         return
                     self.live(ws.session)
                     g.refresh()
+                    require(a.state != State.TERMINATED)
+                    g.sync_pause()
+                    protection = a.protection
+                if not protection.safe:
+                    cached = None
+                    start = time.monotonic()
+                    with a.gate:
+                        a.gate.wait_for(lambda:a.protection.safe or a.state==State.TERMINATED,.5)
+                    continue
+                if version != protection.version:
+                    # Discard surfaces queued before or during a focus change.
+                    stack.close()
+                    cached = None
+                    latest = stack.enter_context(capture(self.paths.resources,
+                        target.handle if screen else target,monitor=screen))
+                    version = protection.version
+                    start = time.monotonic()
                 frame = latest()
                 if frame:
                     image,ticks = frame
@@ -248,22 +363,32 @@ class Streams:
                     if g.bounds and (g.size != size or g.bounds != bounds):
                         g.reset_geometry()
                     g.bounds,g.size = bounds,size
+                    if protection != a.protection:
+                        continue
                     epoch = g.epoch
                 cached = epoch,image,ticks,size
                 counter += 1
                 data = packet(image,dict(epoch=epoch,frameId=counter,size=size,
-                                        client=bounds[1],timestamp=ticks),edge)
+                                        client=bounds[1],timestamp=ticks,protection=version,confirm=a.confirm),edge)
                 with self.lock:
                     require(self.grant is g and g.stream is ws and not self.changes)
                     self.live(ws.session)
                     g.refresh()
+                    if protection != a.protection or a.state == State.TERMINATED or g.pause != a.pause:
+                        continue
+                    if screen and not g.current_focus(protection):
+                        a.block()
+                        continue
                     if epoch != g.epoch:
                         require(time.monotonic()-start<3)
                         continue
                     start = time.monotonic()
                     ws.session["seen"] = time.time()
                     g.frames[counter] = start
-                    g.frames.pop(counter-12,None)
+                    while len(g.frames)>12:
+                        del g.frames[next(iter(g.frames))]
+                if protection != a.protection or a.state == State.TERMINATED:
+                    continue
                 ws.send(data)
                 require(json.loads(ws.recv(timeout=6+len(data)/131072))=={'ack':counter})
                 elapsed = time.monotonic()-start
