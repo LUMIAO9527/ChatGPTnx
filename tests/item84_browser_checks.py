@@ -123,6 +123,34 @@ def check(browser, explorer):
     frame.locator('#home .current-card').wait_for()
     toggle(False)
     frame.locator('[data-platform=dsh]').wait_for()
+    # A cached report is untrusted input: null or blank fractions stay unknown
+    # (never 0%), and null members inside groups/buckets must not break the panel.
+    frame.locator('body').evaluate('''() => {
+        const call = NXDemo.call;
+        NXDemo.call = async (method, ...args) => {
+            const data = await call(method, ...args);
+            if (method === 'get_data' && data?.agent_usage) {
+                data.agent_usage = {pending: false, available: {claude: true}, rows: [{
+                    id: 'guard:null', platform: 'claude', name: 'Guard', active: true,
+                    quota: {groups: [null, 'broken', {name: 'Main', buckets: [
+                        null, 'broken',
+                        {window: '5h', remaining_fraction: null, reset_time: null},
+                        {window: 'weekly', remaining_fraction: undefined},
+                        {window: 'mcp', remaining_fraction: ''},
+                        {window: '5h', remaining_fraction: 0.5, reset_time: null},
+                    ]}]},
+                }]};
+            }
+            return data;
+        };
+    }''')
+    frame.locator('body').evaluate('async () => { await NXPreview.refresh(); }')
+    guard = frame.locator('[data-platform=claude]')
+    guard.wait_for()
+    assert guard.locator('.mq-agent .mq-line').count() == 2
+    assert guard.locator('.mq-meter b').evaluate_all('es=>es.map(e=>e.textContent)') == ['—', '—', '—', '50%']
+    assert 'NaN' not in guard.inner_text()
+    assert '本地连接中断' not in frame.locator('#home').inner_text()
     page.close()
 
 

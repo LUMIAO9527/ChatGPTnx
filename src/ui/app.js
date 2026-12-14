@@ -71,9 +71,9 @@
     </section>`;
   }
   function meter(label,value,time) {
-    // Cached agent reports are untrusted: a missing or non-finite fraction must
-    // never reach the panel as NaN%, and must not fake an empty quota either.
-    const number=value==null?NaN:Number(value);
+    // Cached agent reports are untrusted: a missing, blank or boolean fraction is
+    // unknown, never 0%, and only a finite number is drawn as a percentage.
+    const number=value==null||value===''||typeof value==='boolean'?NaN:Number(value);
     const pct=Number.isFinite(number)?Math.max(0,Math.min(100,Math.round(number))):null;
     return `<span class="mq-meter ${pct!==null&&pct<=20?'low danger':''}" title="${esc(label)} · ${time?'重置 '+compactReset(time):'重置时间未知'}"><em>${esc(label)}</em><span class="track"><span style="width:${pct||0}%"></span></span><b>${pct===null?'—':pct+'%'}</b></span>`;
   }
@@ -101,11 +101,17 @@
   }
   function agentRow(r) {
     // A malformed cache entry must cost this one row, never the whole panel.
-    const groups=Array.isArray(r.quota?.groups)?r.quota.groups:[];
+    const element=item=>item!==null&&typeof item==='object';
+    const groups=Array.isArray(r.quota?.groups)?r.quota.groups.filter(element):[];
     const stale=r.quota?.stale||r.active===false&&groups.length>0;
-    const buckets=g=>Array.isArray(g.buckets)?g.buckets:[];
+    const buckets=g=>Array.isArray(g.buckets)?g.buckets.filter(element):[];
+    // Scale only a real fraction: null must stay unknown instead of becoming 0%.
+    const percent=w=>{
+      const fraction=w.remaining_fraction;
+      return fraction==null||fraction===''||typeof fraction==='boolean'?fraction:Number(fraction)*100;
+    };
     let lines=groups.map(g=>`<span class="mq-line">${g.name?`<span class="mq-model">${esc(g.name)}</span>`:''}${buckets(g).map(w=>
-      meter(w.window==='weekly'?'周':w.window==='mcp'?'MCP':w.window,w.remaining_fraction*100,Date.parse(w.reset_time)/1000)).join('')}</span>`).join('');
+      meter(w.window==='weekly'?'周':w.window==='mcp'?'MCP':w.window,percent(w),Date.parse(w.reset_time)/1000)).join('')}</span>`).join('');
     if(r.platform==='dsh')lines=walletRows(r);
     const usage=!lines&&Number(r.lifetime_tokens)>0;
     if(usage)lines=`<span class="mq-line">本机累计<b>${Number(r.lifetime_tokens).toLocaleString('en-US')} tokens</b></span>`;
