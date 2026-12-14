@@ -17,38 +17,60 @@
   function chatMeters(a) {
     return displayWindows(a).slice(0,2).map(w=>meter(w.label,remaining(w),w.resets_at)).join('')||'暂无额度';
   }
+  const chatMark=`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round">
+    ${Array.from({length:6},(_,i)=>`<path transform="rotate(${i*60} 12 12)" d="M12 8.5 5.94 12V7.5a5.9 5.9 0 0 1 11.02-2.93"/>`).join('')}</svg>`;
+  const homeLabels={codex:'ChatGPT',antigravity:'Antigravity',dsh:'DeepSeek Harness',zcode:'ZCode',
+    claude:'Claude Code',opencode:'OpenCode',copilot:'GitHub Copilot CLI',gemini:'Gemini CLI'};
+  function platformCard(platform,body,extra='') {
+    const mark=platform==='codex'?chatMark:Object.hasOwn(window.NXAgentMarks,platform)?window.NXAgentMarks[platform]:'';
+    return `<section class="card mq-card" data-platform="${esc(platform)}">
+      <div class="mq-head"><span class="agent-mark" aria-hidden="true">${mark}</span><strong>${esc(homeLabels[platform]||platform)}</strong>${extra}</div>
+      ${body}</section>`;
+  }
+  function walletRows(r) {
+    const route=({tsinghua:'清华',official:'DeepSeek 官方',custom:'自定义'})[r.route];
+    const amounts=[...(r.wallets||[]).map(w=>[w.kind==='bonus'?'官方赠金':'官方充值',w]),
+      ...(r.balances||[]).map(w=>['API Key',w])];
+    const status=({'signed-out':'未登录',failed:'读取失败',pending:'读取中'})[r.wallet_status];
+    return (route?`<span class="mq-line">默认推理<b>${route}</b></span>`:'')+
+      (status?`<span class="mq-line">官方钱包<small>${status}</small></span>`:'')+
+      amounts.map(([label,w])=>`<span class="mq-line">${label}${w.kind&&status?' · 上次':''}<b>${esc(({CNY:'¥',USD:'$'})[w.currency]||w.currency)}${esc(w.amount)}</b></span>`).join('');
+  }
   function agentRow(r) {
     const groups=r.quota?.groups||[];
-    const label=({antigravity:'Antigravity',dsh:'DSH',zcode:'ZCode'})[r.platform]||r.platform;
-    const mark=Object.hasOwn(window.NXAgentMarks||{},r.platform)?window.NXAgentMarks[r.platform]:'';
-    let note=r.platform==='zcode'?'':r.name;
-    let amount='';
-    if(r.platform==='dsh'){
-      note=({tsinghua:'清华',official:'官方',custom:'自定义'})[r.route]||'未知';
-      const funds=(r.wallets||[]).filter(w=>w.currency==='CNY');
-      amount=r.wallet_status==='ready'&&funds.length?'¥'+funds.reduce((n,w)=>n+Number(w.amount),0).toFixed(2):
-        r.wallet_status==='failed'?'读取失败':r.wallet_status==='signed-out'?'未登录':'暂无余额';
-    }
-    const lines=groups.map(g=>`<span class="mq-line"><span>${esc(g.name||'额度')}</span>${g.buckets.map(w=>meter(w.window==='weekly'?'周':w.window==='mcp'?'MCP':w.window,w.remaining_fraction*100,Date.parse(w.reset_time)/1000)).join('')}</span>`).join('');
-    const status=r.quota?.stale||r.active===false&&lines?'上次查询':!lines&&!amount?'未查询':'';
+    const stale=r.quota?.stale||r.active===false&&groups.length;
+    let lines=groups.map(g=>`<span class="mq-line">${g.name?`<span class="mq-model">${esc(g.name)}</span>`:''}${g.buckets.map(w=>
+      meter(w.window==='weekly'?'周':w.window==='mcp'?'MCP':w.window,w.remaining_fraction*100,Date.parse(w.reset_time)/1000)).join('')}</span>`).join('');
+    if(r.platform==='dsh')lines=walletRows(r);
+    const usage=!lines&&Number(r.lifetime_tokens)>0;
+    if(usage)lines=`<span class="mq-line">本机累计<b>${Number(r.lifetime_tokens).toLocaleString('en-US')} tokens</b></span>`;
+    if(!lines&&r.active==null)return '';
+    const note=stale?'上次查询':r.active?'当前':!lines?'未查询':'';
+    const account=r.platform==='zcode'&&r.name==='本机用量'?'本机账号':r.name;
     return `<button class="mq-agent" data-action="usage-account" data-email="agent:${esc(r.id)}">
-      <span class="mq-head"><span class="agent-mark" aria-hidden="true">${mark}</span><strong>${esc(label)}</strong><small>${esc(note)}</small><small>${status}</small><b>${amount}</b></span>${lines}</button>`;
+      <span class="mq-line"><strong>${esc(account)}</strong><small>${note}</small></span>${lines}</button>`;
   }
   function multiHome(c,accounts) {
-    const next=relay();
-    const others=accounts.slice().sort((a,b)=>Number(b===next)-Number(a===next)).slice(0,2);
-    const rows=(ui.agentUsage?.rows||[]).filter(r=>r.quota?.groups?.length||['dsh','antigravity','zcode'].includes(r.platform));
+    const next=relay(),cards=new Map();
+    for(const r of ui.agentUsage?.rows||[]){
+      if(r.platform==='codex')continue;
+      const row=agentRow(r);
+      if(row)cards.set(r.platform,(cards.get(r.platform)||'')+row);
+    }
+    const others=accounts.slice().sort((a,b)=>Number(b===next)-Number(a===next));
     const detail=a=>`data-action="detail" data-email="${esc(a.email)}"`;
-    return header()+statusRegion(notice())+`
-      <section class="card mq-top">
-        <button ${detail(c)}><span class="mq-head"><strong>${esc(name(c))}</strong><small>ChatGPT · 当前</small></span><span class="mq-line">${chatMeters(c)}</span></button>
-        <button class="mq-next" data-action="${next?'relay':'refresh'}" ${disabled()}><span>${next?'下一棒':'刷新'}<strong>${next?esc(name(next)):''}</strong></span>${icon(next?'arrow':'refresh')}</button>
-      </section>
-      <section class="mq-list">
-        ${rows.length?`<section class="card mq-agents">${rows.map(agentRow).join('')}</section>`:ui.agentUsage?.pending?'正在读取额度…':''}
-        ${accounts.length?`<section class="card mq-chat"><button class="mq-head" data-action="quota-overview"><strong>ChatGPT</strong><small>查看全部 ${icon('chevron')}</small></button>
-        ${others.map(a=>`<div><button class="mq-line" ${detail(a)}><strong>${esc(name(a))}</strong>${chatMeters(a)}</button><button data-action="switch" data-email="${esc(a.email)}" aria-label="切换到${esc(name(a))}" ${disabled()}>${icon('arrow')}</button></div>`).join('')}</section>`:''}
-      </section>`+footer();
+    const chat=`<div class="mq-top">
+        <button ${detail(c)}><span class="mq-line"><strong>${esc(name(c))}</strong><small>当前</small></span><span class="mq-line">${chatMeters(c)}</span></button>
+        <button class="mq-next" data-action="${next?'relay':'refresh'}" ${disabled()} title="${next?'切换到 '+esc(name(next)):'刷新额度'}">${next?'下一棒':'刷新'}${icon(next?'arrow':'refresh')}</button>
+      </div>`+others.map(a=>`<div class="mq-chat">
+        <button class="mq-line" ${detail(a)}><strong>${esc(name(a))}</strong>${chatMeters(a)}</button>
+        <button data-action="switch" data-email="${esc(a.email)}" aria-label="切换到${esc(name(a))}" ${disabled()}>${icon('arrow')}</button></div>`).join('');
+    const all=`<button data-action="quota-overview">查看全部 ${icon('chevron')}</button>`;
+    const order=[...Object.keys(homeLabels),...cards.keys()];
+    const platforms=[...cards.keys()].sort((a,b)=>order.indexOf(a)-order.indexOf(b));
+    return header()+statusRegion(notice())+`<section class="mq-list">
+      ${platformCard('codex',chat,all)}${platforms.map(p=>platformCard(p,cards.get(p))).join('')}
+      ${!cards.size&&ui.agentUsage?.pending?'正在读取额度…':''}</section>`+footer();
   }
   function homeContent() {
     const c=current()||(data.adding?data.accounts.find(a=>a.email===data.add_state?.previous):null);

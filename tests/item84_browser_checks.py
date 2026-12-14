@@ -17,12 +17,21 @@ def check(browser, explorer):
     frame.locator('.mq-top').wait_for()
     page.reload()
     frame.locator('.mq-top').wait_for()
-    assert frame.locator('.mq-list').evaluate('e=>e.scrollHeight===e.clientHeight')
-    assert frame.locator('.mq-agent').count() == 4
+    cards = frame.locator('.mq-card')
+    platforms = cards.evaluate_all('es=>es.map(e=>e.dataset.platform)')
+    assert platforms[:4] == ['codex', 'antigravity', 'dsh', 'zcode']
+    assert len(platforms) == len(set(platforms)) == 8
+    assert cards.evaluate_all("""es=>es.every(e=>e.querySelector('.mq-head svg')
+        && e.scrollWidth===e.clientWidth && e.querySelector('button[data-email]'))""")
+    assert frame.locator('.mq-chat').count() == 4
+    assert frame.locator('[data-platform=antigravity] .mq-agent').count() == 2
+    wallet = frame.locator('[data-platform=dsh]').inner_text()
+    assert all(value in wallet for value in ('DeepSeek Harness', '清华', '¥12.80', '¥2.00'))
+    assert 'MCP' in frame.locator('[data-platform=zcode]').inner_text()
     for selector, title in [
         ('.mq-top button:first-child', '账号详情'),
-        *((f'.mq-agent:nth-child({i})', '个人用量') for i in range(1, 5)),
-        ('.mq-chat .mq-head', '额度总览'),
+        *((f'.mq-agent >> nth={i}', '个人用量') for i in range(frame.locator('.mq-agent').count())),
+        ('.mq-head [data-action=quota-overview]', '额度总览'),
         ('.mq-chat .mq-line', '账号详情'),
     ]:
         frame.locator(selector).first.click()
@@ -33,7 +42,7 @@ def check(browser, explorer):
     for selector in ['.mq-next', '.mq-chat [data-action=switch]']:
         expected = frame.locator('.mq-chat .mq-line strong').first.inner_text()
         frame.locator(selector).first.click()
-        frame.locator('.mq-top .mq-head strong').filter(has_text=expected).wait_for()
+        frame.locator('.mq-top .mq-line strong').filter(has_text=expected).wait_for()
     mode.click()
     frame.locator('#home .current-card').wait_for()
     page.close()
