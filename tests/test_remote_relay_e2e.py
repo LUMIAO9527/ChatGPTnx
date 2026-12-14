@@ -18,6 +18,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
+WINDOWSTERMINAL = r'C:\Program Files\WindowsApps\Microsoft.WindowsTerminal\WindowsTerminal.exe'
 sys.path.insert(0,str(ROOT/'tools'))
 from build_mobile_harness import Demo
 from nx.remote import Remote
@@ -141,10 +142,9 @@ class Loopback(unittest.TestCase):
         wait(lambda:control.rx>=2)
         self.assertTrue(r.request()['devices'][0]['live'])
         r.supported = True
-        grant = Mock(wid='fixture',item=(11,1,4242,0,'Terminal'),lease=None,stream=None,
-                     control=True,deadline=time.monotonic()+60,frames={},bounds=None)
+        grant = Mock(wid='fixture',item=(11,1,4242,0,'Terminal',WINDOWSTERMINAL),lease=None,
+                     stream=None,control=True,deadline=time.monotonic()+60,frames={},bounds=None)
         self.enterContext(patch('nx.remote_stream.catalogue',return_value={'fixture':grant.item}))
-        self.enterContext(patch('nx.remote.executable',return_value='windowsterminal.exe'))
         self.enterContext(patch('nx.remote_stream.Grant',return_value=grant))
         from PIL import Image
         from contextlib import nullcontext

@@ -98,6 +98,7 @@ window.NXRemote = (() => {
   // Metadata is optional: a device without it keeps its single-line row.
   function deviceMeta(device) {
     const parts = [];
+    if (device.retry) parts.push('<span class="remote-retry">保存失败，请再次移除</span>');
     if (device.lastActive) parts.push('最近活跃 ' + esc(device.lastActive));
     else if (device.lastSeen) parts.push('最近活跃 ' + esc(device.lastSeen));
     if (device.mode && laneNames[device.mode]) parts.push(esc(laneNames[device.mode][0]));
@@ -127,8 +128,10 @@ window.NXRemote = (() => {
     return `<section class="remote-card remote-apps" aria-label="手机请求查看的应用">
       <div class="remote-copy"><strong>手机请求查看 ${list.length} 个未确认的应用</strong>
       <small>允许后手机才能查看并操控这些窗口；未确认的应用不会出现在手机上。</small></div>
-      <ul class="remote-app-list">${list.map(row=>'<li><span>'+esc(row.label)+'</span>'
-        +command('允许','allow-app','data-app="'+esc(row.app)+'"',{tone:'primary'})+'</li>').join('')}</ul>
+      <ul class="remote-app-list">${list.map(row=>'<li><div class="remote-app-copy"><span>'
+        +esc(row.label)+'</span><small title="'+esc(row.app)+'">'+esc(row.name||row.app)
+        +'</small></div>'+command('允许','allow-app','data-app="'+esc(row.app)+'"',{tone:'primary'})
+        +'</li>').join('')}</ul>
     </section>`;
   }
 

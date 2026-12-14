@@ -5,6 +5,9 @@ from PIL import Image
 from test_remote_routes import fixture
 from nx.remote_stream import Streams, packet
 
+TERMINAL = r'C:\Program Files\WindowsApps\Microsoft.WindowsTerminal\WindowsTerminal.exe'
+VAULT = r'C:\Users\someone\Downloads\vault.exe'
+
 
 class StreamTests(unittest.TestCase):
     def test_empty_window_list_always_explains_itself(self):
@@ -44,9 +47,8 @@ class StreamTests(unittest.TestCase):
         with fixture() as r:
             r.supported = True
             s = dict(device='p',write=True,seen=time.time(),end=time.time()+100,channels={})
-            item = (11,1,4242,0,'Terminal')
+            item = (11,1,4242,0,'Terminal',TERMINAL)
             with patch('nx.remote_stream.unlocked'), patch(
-                    'nx.remote.executable',return_value='windowsterminal.exe'), patch(
                     'nx.remote_stream.catalogue',return_value={'w':item}) as found:
                 self.assertEqual(r.command(s,dict(type='windows'))['type'],'pong')
                 self.assertTrue(s.pop('refresh'))
@@ -61,15 +63,17 @@ class StreamTests(unittest.TestCase):
         with fixture() as r:
             r.supported = True
             s = dict(device='p',write=True,seen=time.time(),end=time.time()+100,channels={})
-            item = (11,1,4242,0,'Vault')
+            item = (11,1,4242,0,'Vault',VAULT)
             with patch('nx.remote_stream.unlocked'), patch(
-                    'nx.remote.executable',return_value='vault.exe'), patch(
                     'nx.remote_stream.catalogue',return_value={'v':item}):
                 self.assertEqual(r.window_choices(s),{})
                 self.assertEqual(s['windowsNote'],'approve')
                 self.assertEqual(s['windowsPending'],1)
+                # Only the enumerated file can be approved, and only once.
+                with self.assertRaises(PermissionError):
+                    r.request('allow-app',{'app':VAULT.replace('vault','other')})
                 # The desktop owner approves exactly this executable once.
-                r.request('allow-app',{'app':'vault.exe'})
+                r.request('allow-app',{'app':VAULT})
                 self.assertEqual(r.window_choices(s),{'v':item})
                 self.assertEqual(s['windowsNote'],'')
                 self.assertEqual(s['windowsPending'],0)
@@ -79,9 +83,8 @@ class StreamTests(unittest.TestCase):
         with fixture() as r:
             r.supported = True
             s = dict(device='p',write=True,seen=time.time(),end=time.time()+100,channels={})
-            item = (11,1,4242,0,'Terminal')
+            item = (11,1,4242,0,'Terminal',TERMINAL)
             with patch('nx.remote_stream.unlocked'), patch(
-                    'nx.remote.executable',return_value='windowsterminal.exe'), patch(
                     'nx.remote_stream.catalogue',return_value={'t':item}):
                 self.assertEqual(r.window_choices(s),{'t':item})
                 self.assertEqual(s['windowsPending'],0)
@@ -124,9 +127,8 @@ class StreamTests(unittest.TestCase):
     def test_phone_selection_is_bound_to_session_and_stop(self):
         from contextlib import nullcontext
         import time
-        item = (11,1,4242,0,'Terminal')
+        item = (11,1,4242,0,'Terminal',TERMINAL)
         with fixture() as r, patch('nx.remote_stream.unlocked'), patch(
-                'nx.remote.executable',return_value='windowsterminal.exe'), patch(
                 'nx.remote_stream.catalogue',return_value={'w':item}), patch(
                 'nx.remote_stream.Grant') as grant, patch(
                 'nx.remote_stream.capture',return_value=nullcontext(lambda:None)):

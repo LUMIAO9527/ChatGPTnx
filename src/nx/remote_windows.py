@@ -102,12 +102,59 @@ def dwm(hwnd, key, obj):
     return obj
 
 
+def normalize(path):
+    """One identity per file: lower case, symlinks and junctions resolved."""
+    return os.path.normcase(os.path.realpath(path))
+
+
 def executable(pid):
+    """Normalized full image path. Trust is keyed on this, never on a name."""
     with closing(win32api.OpenProcess(0x1000,False,pid)) as process:
         name = c.create_unicode_buffer(32768)
         require(c.windll.kernel32.QueryFullProcessImageNameW(w.HANDLE(int(process)),0,name,
                                                              c.byref(w.DWORD(len(name)))))
-        return Path(name.value).name.lower()
+        return normalize(name.value)
+
+
+def basename(path):
+    return Path(path).name.lower()
+
+
+_roots = []
+
+
+def install_roots():
+    """Directories only an installer or an administrator can write to.
+
+    A trusted app name outside these roots proves nothing: a copy dropped in a
+    download folder can carry the same file name.
+    """
+    if not _roots:
+        candidates = [os.environ.get(key) for key in
+                      ('ProgramW6432','ProgramFiles','ProgramFiles(x86)','WINDIR')]
+        local = os.environ.get('LOCALAPPDATA')
+        if local:
+            candidates.append(os.path.join(local,'Programs'))
+            candidates.append(os.path.join(local,'Microsoft','WindowsApps'))
+        _roots.extend(normalize(root)+os.sep for root in candidates
+                      if root and os.path.isdir(root))
+    return tuple(_roots)
+
+
+def installed(path):
+    """True when the image lives under a system-managed install root."""
+    path = normalize(path)
+    return any(path.startswith(root) for root in install_roots())
+
+
+def trusted_app(path, name=None):
+    """A mainstream app is trusted only by name *and* installed location.
+
+    Both sides are normalized here, so a caller cannot pass a mixed-case or
+    aliased path that compares differently from the enumerated identity.
+    """
+    path = normalize(path)
+    return basename(path) in KNOWN_APPS and installed(path)
 
 
 def hosted(hwnd, host_pid=0):
@@ -146,20 +193,22 @@ def label(name):
                     for part in stem.split()) or '窗口'
 
 
-def inspect(hwnd):
-    """Full identity of a shareable window, including its executable."""
+def identity(hwnd):
+    """Identity of a shareable window: label plus normalized image path."""
     require(gui.IsWindowVisible(hwnd) and not gui.IsIconic(hwnd) and gui.IsWindowEnabled(hwnd))
     require(not gui.GetWindowLong(hwnd,-20)&0x80 and not gui.GetWindow(hwnd,4))
     require(not dwm(hwnd,14,w.DWORD()).value)
     require(gui.GetClassName(hwnd) not in SKIP_CLASSES)
     tid,pid = win32process.GetWindowThreadProcessId(hwnd)
-    name = executable(pid)
+    path = executable(pid)
+    name = basename(path)
     if name == UWP_HOST:
         # The frame host owns the HWND; the security checks must follow the
         # packaged app behind it, and the frame host itself is never shared.
         pid = hosted(hwnd,pid)
         require(pid)
-        name = executable(pid)
+        path = executable(pid)
+        name = basename(path)
     require(pid != os.getpid() and name not in EXCLUDED)
     require(win32ts.ProcessIdToSessionId(pid)==win32ts.ProcessIdToSessionId(os.getpid()))
     with closing(win32api.OpenProcess(0x1000,False,pid)) as process:
@@ -171,36 +220,40 @@ def inspect(hwnd):
             require(win32security.GetTokenInformation(token,win32security.TokenUser)[0]
                     == win32security.LookupAccountName(None,win32api.GetUserName())[0])
         created = win32process.GetProcessTimes(process)['CreationTime']
-    return hwnd,tid,pid,created,label(name),name
-
-
-def identity(hwnd):
-    return inspect(hwnd)[:5]
+    return hwnd,tid,pid,created,label(name),path
 
 
 def sensitive(control):
     """True for a focused control that may show or accept a secret."""
     try:
         name = gui.GetClassName(control)
-    except Exception:
+        if name in SENSITIVE_FOCUS:
+            return True
+        if name in PASSWORD_STYLES:
+            return bool(gui.GetWindowLong(control,-16) & ES_PASSWORD)
         return False
-    if name in SENSITIVE_FOCUS:
+    except Exception:
+        # Unknown control: fail closed rather than stream a possible secret.
         return True
-    if name in PASSWORD_STYLES:
-        return bool(gui.GetWindowLong(control,-16) & ES_PASSWORD)
-    return False
 
 
 def focused_sensitive(hwnd):
-    """True when the shared window's own focused control is a secret surface."""
-    tid = win32process.GetWindowThreadProcessId(hwnd)[0]
-    info = GUI(c.sizeof(GUI))
-    if not tid or not u.GetGUIThreadInfo(tid,c.byref(info)):
+    """True when the shared window cannot be proven free of a secret surface.
+
+    Any failure to read the focus state (protected or cross-session threads,
+    an API error) refuses capture and input instead of guessing.
+    """
+    try:
+        tid = win32process.GetWindowThreadProcessId(hwnd)[0]
+        require(tid)
+        info = GUI(c.sizeof(GUI))
+        require(u.GetGUIThreadInfo(tid,c.byref(info)))
+        for target in (info.focus,info.active):
+            if target and gui.GetAncestor(target,2)==hwnd and sensitive(target):
+                return True
         return False
-    for target in (info.focus,info.active):
-        if target and gui.GetAncestor(target,2)==hwnd and sensitive(target):
-            return True
-    return False
+    except Exception:
+        return True
 
 
 def physical_pixels(func):

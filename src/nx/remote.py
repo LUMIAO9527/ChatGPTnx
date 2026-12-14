@@ -20,7 +20,7 @@ from . import credentials
 from .remote_routes import Route, Listener, wifi_interface, WIFI_PORT
 from .remote_auth import Auth, digest, token
 from .remote_stream import Streams
-from .remote_windows import KNOWN_APPS, require, executable, unlocked
+from .remote_windows import basename, normalize, require, trusted_app, unlocked
 from .remote_relay import RelayRoute, background
 from .remote_relay_crypto import Slot, canonical, identity, registration
 from .remote_capture import supported
@@ -125,6 +125,7 @@ class Remote(Streams):
         self.devices = {}
         self.windows_allowed = set()
         self.window_pending = {}
+        self.devices_retry = set()
         self.preferred_mode = ''
         self.changes = 0
         self.pair_card = self.child = self.grant = None
@@ -162,6 +163,9 @@ class Remote(Streams):
         # failed metadata write cannot resurrect a session: load_paired only
         # restores sessions whose device row still exists.
         self.save_paired()
+        self.save_meta()
+
+    def save_meta(self):
         private_json(self.root/'devices.json', dict(id_scheme=3, preferred_mode=self.preferred_mode, relay_url=self.relay_url, key=self.key, devices=self.devices, enabled=self.enabled, windowApps=sorted(self.windows_allowed)))
 
     def persist(self):
@@ -220,8 +224,8 @@ class Remote(Streams):
                 self.key,self.devices,self.enabled = data['key'],data['devices'],data['enabled'] is True
                 apps = data.get('windowApps')
                 if isinstance(apps,list):
-                    self.windows_allowed = {name for name in apps
-                                            if isinstance(name,str) and re.fullmatch(r'[a-z0-9._ -]{1,80}',name)}
+                    self.windows_allowed = {normalize(name) for name in apps
+                                            if isinstance(name,str) and 2<len(name)<=260}
                 if data.get('preferred_mode') in ('relay','wifi','tailscale'):
                     self.preferred_mode = data['preferred_mode']
                 if data['id_scheme']==2:
@@ -262,23 +266,17 @@ class Remote(Streams):
     def classify(self, choices):
         """Split enumerated windows into desktop-approved and pending apps.
 
-        A phone can only pick an application the desktop knows or that the
-        owner approved explicitly; a renamed program cannot borrow the trust of
-        a mainstream name.
+        Trust is keyed on the normalized image path, so a program that merely
+        copies a mainstream file name still needs the owner's approval, and an
+        approval covers exactly the file that was approved.
         """
-        approved, pending, names = {}, {}, {}
+        approved, pending = {}, {}
         for key, item in choices.items():
-            pid = item[2]
-            if pid not in names:
-                try:
-                    names[pid] = executable(pid)
-                except Exception:
-                    names[pid] = ''
-            name = names[pid]
-            if name in KNOWN_APPS or name in self.windows_allowed:
+            path, name = normalize(item[-1]), basename(item[-1])
+            if path in self.windows_allowed or trusted_app(path, name):
                 approved[key] = item
             elif name:
-                pending.setdefault(name, item[-1])
+                pending.setdefault(path, dict(label=item[-2], name=name))
         self.window_pending = pending
         return approved, pending
 
@@ -607,9 +605,13 @@ class Remote(Streams):
                     if action=='deny' and self.auth.ticket and self.auth.ticket['mode']=='relay':
                         self.auth.cancel()
                 if action=='allow-app':
-                    name = data['app']
-                    require(isinstance(name,str) and re.fullmatch(r'[a-z0-9._ -]{1,80}',name))
-                    self.windows_allowed.add(name)
+                    value = data['app']
+                    require(isinstance(value,str) and 2<len(value)<=260)
+                    path = normalize(value)
+                    # Only a file this desktop actually enumerated can be
+                    # approved, so the page cannot grant trust by itself.
+                    require(path in self.window_pending)
+                    self.windows_allowed.add(path)
                     self.save()
                 if action in ('rename','revoke'):
                     ident = data['deviceId']
@@ -618,14 +620,26 @@ class Remote(Streams):
                         row['name'] = data['name'][:100]
                         self.save()
                     else:
-                        # The store is written before any metadata, so a
-                        # failure here leaves the device revoked (never
-                        # resurrectable) and the caller sees the error.
-                        self.devices.pop(ident)
+                        # 1. revoke in memory so the phone is dead right now,
+                        # 2. commit that revocation to the store, and only then
+                        # 3. drop the device row. A failed store write keeps the
+                        # row so the owner can retry instead of hiding a device
+                        # that would come back after a restart.
                         self.auth.sessions = {k:v for k,v in self.auth.sessions.items()
                                               if v['device']!=ident}
-                        self.save()
                         self.monitor()
+                        try:
+                            self.save_paired()
+                        except OSError:
+                            self.devices_retry.add(ident)
+                            error = '移除失败：无法写入已配对设备记录，请再次点移除重试'
+                        else:
+                            self.devices.pop(ident)
+                            self.devices_retry.discard(ident)
+                            try:
+                                self.save_meta()
+                            except OSError:
+                                error = '已移除设备，但设备列表保存失败，请重启后再次移除'
                 if not self.auth.ticket:
                     self.pair_card = None
             self.collect()
@@ -654,6 +668,8 @@ class Remote(Streams):
                 pairingReady=self.enabled,deviceManagementReady=True,error=error,routes=self.reasons.copy(),
                 pair=self.pair_card if self.auth.ticket else None,alert=self.auth.alert,
                 pending=[dict(id=r['id'],ip='云中继' if self.auth.ticket['mode']=='relay' else r['ip'],ua=r['ua']) for r in self.auth.pending.values() if 'write' not in r],
-                devices=[dict(r,live=r['id'] in live) for r in self.devices.values()],
-                windowApps=[dict(app=name,label=label) for name,label in sorted(self.window_pending.items())],
+                devices=[dict(r,live=r['id'] in live,retry=r['id'] in self.devices_retry)
+                         for r in self.devices.values()],
+                windowApps=[dict(app=path,label=row['label'],name=row['name'])
+                            for path,row in sorted(self.window_pending.items())],
                 sharing=dict(name=self.devices[g.device]['name'],window=g.item[-1],control=bool(g.lease)) if g else None)

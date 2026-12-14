@@ -62,7 +62,7 @@ CASES = [
       document.querySelector('#home [data-action="remote"]').click();
       await wait(1200);
       const card=document.querySelector('.remote-apps');
-      const labels=card?[...card.querySelectorAll('.remote-app-list li')].map(li=>li.firstElementChild.textContent):[];
+      const labels=card?[...card.querySelectorAll('.remote-app-copy span')].map(e=>e.textContent):[];
       if(new Set(labels).size!==2||!labels.includes('Vault')||!labels.includes('Notes'))
         throw Error(labels.join(','));
       card.querySelector('[data-app="vault.exe"]').click();

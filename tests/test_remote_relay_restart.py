@@ -176,9 +176,6 @@ class Restart(unittest.TestCase):
         from contextlib import nullcontext
         frame = lambda: (Image.new('RGB', (400, 300), 'navy'), 1)
         metrics = ((0, 0, 400, 300), (0, 0, 400, 300), 96)
-        secret_focus = patch('nx.remote_windows.focused_sensitive', return_value=False)
-        secret_focus.start()
-        self.addCleanup(secret_focus.stop)
         with patch('nx.remote_stream.inputs.check'), patch('nx.remote_stream.inputs.execute') as execute, \
              patch('nx.remote_stream.capture', return_value=nullcontext(frame)), \
              patch('nx.remote_stream.geometry', return_value=metrics), \

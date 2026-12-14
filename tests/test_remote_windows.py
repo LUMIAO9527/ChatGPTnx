@@ -114,7 +114,8 @@ class WindowTests(unittest.TestCase):
 
     def test_grant_check_refuses_a_secret_focus(self):
         g = Grant.__new__(Grant)
-        g.item, g.marker = (11,1,2,3,'Orca'), 'NX-test'
+        g.item = (11,1,2,3,'Orca',r'C:\Program Files\X\orca.exe')
+        g.marker = 'NX-test'
         with patch('nx.remote_windows.unlocked'), patch('nx.remote_windows.identity',
                 return_value=g.item), patch('nx.remote_windows.u.GetPropW',return_value=1), patch(
                 'nx.remote_windows.focused_sensitive',return_value=True):
@@ -131,6 +132,31 @@ class WindowTests(unittest.TestCase):
         for name in ('1password.exe','keepass.exe','bitwarden.exe'):
             self.assertIn(name,EXCLUDED)
 
+    def test_trust_needs_both_a_known_name_and_an_install_location(self):
+        installed = r'C:\Program Files\Google\Chrome\Application\chrome.exe'
+        copied = r'C:\Users\someone\Downloads\chrome.exe'
+        self.assertTrue(rw.trusted_app(installed))
+        self.assertTrue(rw.trusted_app(r'C:\PROGRAM FILES\Google\Chrome\Application\CHROME.EXE'))
+        self.assertFalse(rw.trusted_app(copied))
+        self.assertFalse(rw.trusted_app(r'C:\Program Files\Google\Vault.exe'))
+        self.assertFalse(rw.trusted_app(r'C:\Program Files\Google\notepad.exe.bak'))
+        # Case and aliasing cannot change the identity of a file.
+        self.assertEqual(rw.normalize(r'C:\Program Files\X\Y.EXE'),
+                         rw.normalize(r'c:\program files\x\y.exe'))
+
+    def test_unreadable_focus_state_fails_closed(self):
+        with patch('nx.remote_windows.win32process.GetWindowThreadProcessId',return_value=(1,2)), patch(
+                'nx.remote_windows.u.GetGUIThreadInfo',return_value=0):
+            self.assertTrue(focused_sensitive(11))
+        with patch('nx.remote_windows.win32process.GetWindowThreadProcessId',return_value=(0,0)):
+            self.assertTrue(focused_sensitive(11))
+        with patch('nx.remote_windows.win32process.GetWindowThreadProcessId',side_effect=OSError):
+            self.assertTrue(focused_sensitive(11))
+
+    def test_unreadable_control_class_fails_closed(self):
+        with patch('nx.remote_windows.gui.GetClassName',side_effect=OSError):
+            self.assertTrue(sensitive(7))
+
     def test_unknown_applications_are_not_trusted_by_default(self):
         self.assertIn('chrome.exe',KNOWN_APPS)
         self.assertIn('notepad.exe',KNOWN_APPS)
@@ -138,7 +164,9 @@ class WindowTests(unittest.TestCase):
             self.assertNotIn(name,KNOWN_APPS)
 
     def test_catalogue_keeps_ids_stable_across_refresh(self):
-        items = {1:(1,2,3,4,'Orca'), 2:(5,6,7,8,'ChatGPT'), 3:(9,10,11,12,'WPS')}
+        orca = r'C:\Users\someone\AppData\Local\Programs\orca\orca.exe'
+        items = {1:(1,2,3,4,'Orca',orca), 2:(5,6,7,8,'ChatGPT',r'C:\Program Files\ChatGPT\ChatGPT.exe'),
+                 3:(9,10,11,12,'WPS',r'C:\Program Files\WPS\wps.exe')}
         with patch('nx.remote_windows.identity',side_effect=lambda hwnd: items[hwnd]), patch(
                 'nx.remote_windows.gui.EnumWindows',side_effect=lambda cb,_: [cb(h,None) for h in items]):
             first = catalogue({})
