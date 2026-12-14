@@ -71,10 +71,14 @@ class Continuation:
         return self.service.state.get('settings')
 
     def committed(self, origin, target, source, before, expected, events, balance, *, switch_started_at=None):
+        # `expected` is the target document's content digest and `auth` the live
+        # plaintext digest; both hash the same bytes once the switch landed.
         auth = fingerprint(self.paths.auth)
         identity = account_identity_key(self.paths.auth, target)
-        if (not before or not auth or expected != auth or not identity or
-                not continuation_guard(self.paths.home, dict(expected_account_key=identity))[0]):
+        guard, reason = continuation_guard(self.paths.home, dict(expected_account_key=identity))
+        if not before or not auth or expected != auth or not identity or not guard:
+            self.log.info('switch_confirm_failed origin_auth=%s target_digest=%s identity=%s guard=%s',
+                          bool(before), bool(auth) and expected == auth, bool(identity), reason or 'ok')
             raise RuntimeError('切换后未确认目标凭据')
         fence = self.paths.auth.stat().st_mtime_ns // 1000000
         models = [dict(thread_id=e['thread_id'], failure_kind=e['failure_kind']) for e in events

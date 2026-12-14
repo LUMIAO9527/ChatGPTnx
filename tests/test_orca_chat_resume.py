@@ -1,9 +1,11 @@
 """Synthetic accounts, Orca journals and CLI replies only."""
 from contextlib import closing
 import json
+import os
 import sqlite3
 import subprocess
 import time
+import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
@@ -90,6 +92,32 @@ class ModelTests(test_core.Fixture):
         self.assertEqual(self.service.resumer.rows()[0]['target'], B)
         self.assertEqual(self.service.resumer.summary()['phase'], 'resuming')
         self.assertFalse(self.service.model_relay.available(dict(email=A, plan='plus'), [MODEL]))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows DPAPI credential store')
+    def test_protected_target_snapshot_still_switches_and_enqueues(self):
+        """The live store wraps snapshots; a confirmed switch must still commit.
+
+        Regression: the post-switch check hashed the wrapper while auth.json held
+        the plaintext document, so every real switch ended in
+        '切换后未确认目标凭据' and the waiting task was never resumed.
+        """
+        from nx.credentials import read_credential_bytes, write_credential_bytes
+        path = self.paths.snapshot(B)
+        write_credential_bytes(path, path.read_bytes())
+        def runner(*args):
+            if '-To' in args:
+                test_core.atomic_bytes(self.paths.auth,
+                                       read_credential_bytes(self.paths.snapshot(args[-1])))
+        self.service.runner = runner
+        self.refresh()
+        self.service.set_preferences(dict(auto_relay=True, task_continuation=True))
+        e = register(self.service, event())
+        self.assertTrue(self.service.auto_relay_on_usage_limit(A, [e])['accepted'])
+        self.wait()
+        self.assertTrue(self.service.last_result['ok'], self.service.last_error)
+        self.assertEqual(self.accounts.current(), B)
+        self.assertEqual(self.service.resumer.rows()[0]['target'], B)
+        self.assertEqual(self.service.resumer.summary()['phase'], 'resuming')
 
     def test_rank_exclude_stop_and_retire(self):
         self.refresh()

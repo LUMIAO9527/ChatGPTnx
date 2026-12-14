@@ -18,8 +18,8 @@ import tempfile
 import threading
 import time
 import uuid
-from .storage import (Accounts, Paths, State, atomic_bytes, credential_metadata, identity,
-                      account_identity_key, activity_identity_key, claims, fingerprint)
+from .storage import (Accounts, Paths, State, atomic_bytes, content_fingerprint, credential_metadata,
+                      identity, account_identity_key, activity_identity_key, claims, fingerprint)
 from .credentials import (CredentialProtectionError, read_credential_bytes, write_credential_bytes,
                           credential_store_lock)
 from .quota import Query
@@ -1424,7 +1424,10 @@ class Service:
                     if balance and not relay_idle(self.paths.home):
                         raise RuntimeError('当前有活跃对话，已推迟均衡')
                     before = fingerprint(self.paths.auth)
-                    expected = fingerprint(self.paths.snapshot(email))
+                    # The helper installs the snapshot's document, not its container:
+                    # a protected snapshot must be hashed after unwrapping or the
+                    # post-switch check can never match the live plaintext auth.json.
+                    expected = content_fingerprint(self.paths.snapshot(email))
                     if automatic and failure_events and not self.resumer.validate_sources(failure_events):
                         raise RuntimeError('任务来源已变化')
                     if relay_wait_id:

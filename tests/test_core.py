@@ -1798,4 +1798,106 @@ class LocationSetupTests(unittest.TestCase):
             time.sleep(.015)
 
 
+class ProtectedSnapshotTests(Fixture):
+    """A stored snapshot is a container; the switch installs the document inside.
+
+    The live installation keeps snapshots DPAPI-wrapped while auth.json stays
+    plaintext, so a post-switch check has to compare documents, not containers.
+    """
+    WRAP = b'wrapped:'
+
+    @classmethod
+    def plain(cls, path):
+        return path.read_bytes().removeprefix(cls.WRAP)
+
+    def protect(self, email):
+        path = self.paths.snapshot(email)
+        atomic_bytes(path, self.WRAP + path.read_bytes())
+
+    def install(self, content=None):
+        """Stand-in for the helper script: it writes the snapshot's document."""
+        def runner(*args):
+            if '-To' in args:
+                target = self.paths.snapshot(args[-1])
+                atomic_bytes(self.paths.auth, self.plain(target) if content is None else content)
+        return runner
+
+    def switch(self, runner):
+        with patch('nx.storage.read_credential_bytes', side_effect=self.plain), \
+                patch('nx.core.read_credential_bytes', side_effect=self.plain):
+            self.service.runner = runner
+            self.assertTrue(self.service.switch('b@example.com')['accepted'])
+            self.wait()
+
+    def test_content_fingerprint_reads_the_document_not_the_container(self):
+        import hashlib
+        from nx.storage import content_fingerprint, fingerprint
+        path = self.paths.snapshot('b@example.com')
+        self.assertEqual(content_fingerprint(path), fingerprint(path))
+        self.protect('b@example.com')
+        with patch('nx.storage.read_credential_bytes', side_effect=self.plain):
+            self.assertEqual(content_fingerprint(path), hashlib.sha256(self.plain(path)).hexdigest())
+            self.assertNotEqual(content_fingerprint(path), fingerprint(path))
+            self.assertIsNone(content_fingerprint(self.paths.snapshot('missing@example.com')))
+
+    def test_switch_confirms_a_wrapped_target_snapshot_by_its_document(self):
+        self.protect('b@example.com')
+        self.switch(self.install())
+        self.assertTrue(self.service.last_result['ok'], self.service.last_result)
+        self.assertEqual(self.accounts.current(), 'b@example.com')
+        self.assertEqual(self.paths.auth.read_bytes(), auth('b@example.com'))
+        fact = self.service.resumer.store.data['switches'][0]
+        self.assertEqual((fact['origin'], fact['target']), ('a@example.com', 'b@example.com'))
+
+    def test_switch_rejects_a_credential_that_differs_from_the_target_snapshot(self):
+        # Same account, different document: another writer rotated the token
+        # before the install. Content equality must still fail closed, so no
+        # switch is ever recorded from a document nobody verified.
+        self.protect('b@example.com')
+        rotated = json.loads(auth('b@example.com'))
+        rotated['tokens']['access_token'] = 'synthetic-rotated-only'
+        with patch('nx.storage.read_credential_bytes', side_effect=self.plain), \
+                patch('nx.core.read_credential_bytes', side_effect=self.plain):
+            self.service.runner = self.install(json.dumps(rotated).encode())
+            self.service.switch('b@example.com')
+            self.wait()
+        self.assertFalse(self.service.last_result['ok'])
+        self.assertEqual(self.service.last_error['message'], '切换后未确认目标凭据')
+        self.assertFalse(self.service.resumer.store.data['switches'])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows DPAPI credential store')
+    def test_switch_confirms_a_dpapi_protected_target_snapshot(self):
+        from nx.credentials import read_credential_bytes, write_credential_bytes
+        path = self.paths.snapshot('b@example.com')
+        write_credential_bytes(path, path.read_bytes())
+        self.assertIn(b'chatgptnx_credential', path.read_bytes())
+        def runner(*args):
+            if '-To' in args:
+                atomic_bytes(self.paths.auth, read_credential_bytes(self.paths.snapshot(args[-1])))
+        self.service.runner = runner
+        self.service.switch('b@example.com')
+        self.wait()
+        self.assertTrue(self.service.last_result['ok'], self.service.last_result)
+        self.assertEqual(self.accounts.current(), 'b@example.com')
+        self.assertEqual(read_credential_bytes(self.paths.auth), auth('b@example.com'))
+        self.assertEqual(self.service.resumer.store.data['switches'][0]['target'], 'b@example.com')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows DPAPI credential store')
+    def test_a_dpapi_protected_snapshot_never_confirms_a_different_document(self):
+        from nx.credentials import write_credential_bytes
+        path = self.paths.snapshot('b@example.com')
+        rotated = json.loads(path.read_bytes())
+        write_credential_bytes(path, path.read_bytes())
+        rotated['tokens']['refresh_token'] = 'synthetic-rotated-only'
+        def runner(*args):
+            if '-To' in args:
+                atomic_bytes(self.paths.auth, json.dumps(rotated).encode())
+        self.service.runner = runner
+        self.service.switch('b@example.com')
+        self.wait()
+        self.assertFalse(self.service.last_result['ok'])
+        self.assertEqual(self.service.last_error['message'], '切换后未确认目标凭据')
+        self.assertFalse(self.service.resumer.store.data['switches'])
+
+
 if __name__=='__main__':unittest.main(verbosity=2)

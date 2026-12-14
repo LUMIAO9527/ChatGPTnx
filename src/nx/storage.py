@@ -108,8 +108,26 @@ def safe_email(email: str) -> str:
     return email
 
 def fingerprint(path: Path) -> str | None:
+    """Digest of the file's own bytes, wrapping included.
+
+    Two files can only be compared this way inside one storage form: a snapshot
+    is a DPAPI envelope while the live auth.json stays plaintext, so the same
+    credential has two different raw digests.
+    """
     try:
         return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+def content_fingerprint(path: Path) -> str | None:
+    """Digest of the credential document a file holds, not of its container.
+
+    The switch transaction installs exactly the plaintext held by a target
+    snapshot, so proving "the live credential is the target one" needs this
+    digest on both sides. Missing or unreadable files stay None.
+    """
+    try:
+        return hashlib.sha256(read_credential_bytes(path)).hexdigest()
     except OSError:
         return None
 
