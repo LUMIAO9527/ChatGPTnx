@@ -17,8 +17,8 @@ import time
 import uuid
 
 from .settings import DEFAULTS, normalize_settings
-from .credentials import (assert_safe_path, credential_store_lock, read_credential_bytes,
-                          secure_path, write_credential_bytes)
+from .credentials import (assert_safe_path, credential_store_lock, decode_credential_bytes,
+                          read_credential_bytes, secure_path, write_credential_bytes)
 
 
 def autostart_enabled_safe() -> bool:
@@ -198,6 +198,45 @@ def _account_identity_key(data, payload, email):
     stable = f'{subject}|{workspace}' if isinstance(subject, str) and subject and isinstance(workspace, str) and workspace else email.casefold()
     return hashlib.sha256(stable.encode('utf-8')).hexdigest()
 
+
+def parse_credential(raw: bytes) -> dict | None:
+    """Every fact one set of credential bytes states, and nothing more.
+
+    A digest is only worth comparing when the identity beside it came from the
+    same bytes, so callers take both from one call here instead of reading a
+    file twice. Unusable input is None; no token string is returned.
+    """
+    try:
+        document = decode_credential_bytes(raw)
+    except OSError:
+        return None
+    try:
+        data = json.loads(document.decode('utf-8-sig'))
+    except (UnicodeError, ValueError):
+        return None
+    data = data if isinstance(data, dict) else {}
+    payload = _token_claims(data)
+    tokens = data.get('tokens') or {}
+    tokens = tokens if isinstance(tokens, dict) else {}
+    auth = payload.get('https://api.openai.com/auth') or {}
+    auth = auth if isinstance(auth, dict) else {}
+    email = payload.get('email')
+    subject = payload.get('sub')
+    workspace = tokens.get('account_id') or data.get('account_id') or auth.get('chatgpt_account_id')
+    email = email if isinstance(email, str) else None
+    return {'digest': hashlib.sha256(raw).hexdigest(),
+            'content': hashlib.sha256(document).hexdigest(),
+            'email': email,
+            'subject': subject if isinstance(subject, str) else None,
+            'workspace': workspace if isinstance(workspace, str) else None,
+            'account_key': _account_identity_key(data, payload, email) if email else None}
+
+def credential_facts(path: Path) -> dict | None:
+    """One read of a credential file; missing or unusable input is None."""
+    try:
+        return parse_credential(assert_safe_path(path).read_bytes())
+    except OSError:
+        return None
 
 def credential_identity_key(raw: bytes, email: str) -> str:
     """The same identity binding for already-decrypted portable credentials."""

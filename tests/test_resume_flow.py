@@ -12,10 +12,11 @@ from uuid import uuid4
 
 import test_core
 from test_orca_chat_resume import register, event, A, B
+from nx import continuation as continuation_module
 from nx.continuation import Continuation
 from nx.continuation_store import Store, digest
 from nx.history_store import normalized_path
-from nx.storage import atomic_bytes, fingerprint
+from nx.storage import account_identity_key, atomic_bytes, fingerprint
 from nx.turns import UsageLimitWatcher
 from nx.adapters import desktop, cli
 
@@ -134,6 +135,43 @@ class Flow(FlowFixture):
         self.assertFalse(self.flow.store.data['switches'])
         self.flow.tick()
         self.send.assert_not_called()
+
+    def test_confirmation_reads_the_live_credential_once(self):
+        # Digest and identity must come from one read; two reads can describe
+        # two different files.
+        before = fingerprint(self.paths.auth)
+        self.runner('-To', B)
+        expected = fingerprint(self.paths.auth)
+        reads = []
+        original = Path.read_bytes
+        def counting(path):
+            if Path(path) == self.paths.auth:
+                reads.append(path)
+            return original(path)
+        with patch.object(Path, 'read_bytes', counting):
+            self.flow.committed(A, B, 'auto-limit', before, expected, [self.e], False)
+        self.assertEqual(len(reads), 1)
+        fact = self.flow.store.data['switches'][0]
+        self.assertEqual(fact['target_auth_sha'], expected)
+        self.assertEqual(fact['expected_account_key'],
+                         account_identity_key(self.paths.snapshot(B), B))
+
+    def test_atomic_replacement_inside_the_confirmation_window_is_rejected(self):
+        # The live file is replaced between the digest and the identity check of
+        # the old confirmation; the single-read check must see the final bytes.
+        before = fingerprint(self.paths.auth)
+        self.runner('-To', B)
+        expected = fingerprint(self.paths.auth)
+        body = self.paths.auth.read_bytes()
+        real = continuation_module.live_credential
+        def swap(home, expected_key):
+            atomic_bytes(self.paths.auth, body + b' ')
+            return real(home, expected_key)
+        with patch.object(continuation_module, 'live_credential', side_effect=swap):
+            with self.assertRaises(RuntimeError):
+                self.flow.committed(A, B, 'auto-limit', before, expected, [self.e], False)
+        self.assertEqual(self.flow.store.data['switches'], [])
+        self.assertNotEqual(fingerprint(self.paths.auth), expected)
 
     def test_disabled_and_account_change(self):
         self.switch()

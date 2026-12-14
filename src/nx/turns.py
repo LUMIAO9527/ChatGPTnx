@@ -137,20 +137,28 @@ def latest_turn(home, thread_id, turn_id=None):
             'started_at': row[3], 'completed_at': row[4]}
 
 
+def live_credential(home, expected_key):
+    """One read of the live credential, if its byte digest names the expected account.
+
+    One read is the whole point: a digest and an identity taken by two reads can
+    describe two different files, which is how a credential replaced inside the
+    confirmation window used to pass as the target. Returns (facts, reason) and
+    never a token string.
+    """
+    from .storage import credential_facts
+    facts = credential_facts(Path(home) / 'auth.json')
+    if (not facts or not facts['subject'] or not facts['email'] or not facts['workspace']
+            or not isinstance(expected_key, str) or not re.fullmatch(r'[0-9a-f]{64}', expected_key)):
+        return None, 'account_guard_unavailable'
+    if facts['account_key'] != expected_key:
+        return None, 'account_changed'
+    return facts, ''
+
+
 def continuation_guard(home, item):
     """Bind an action to the queued account identity, not just a stable file."""
-    from .storage import identity, account_identity_key, fingerprint, claims
-    auth = Path(home) / 'auth.json'
-    before = fingerprint(auth)
-    expected = item.get('expected_account_key')
-    email, workspace = identity(auth)
-    subject = claims(auth).get('sub')
-    if (not isinstance(subject, str) or not subject or not before or not email or not workspace or not isinstance(expected, str)
-            or not re.fullmatch(r'[0-9a-f]{64}', expected)):
-        return None, 'account_guard_unavailable'
-    if account_identity_key(auth, email) != expected:
-        return None, 'account_changed'
-    return before, ''
+    facts, reason = live_credential(home, item.get('expected_account_key'))
+    return (facts['digest'] if facts else None), reason
 
 
 def turn_failure_reason(error):

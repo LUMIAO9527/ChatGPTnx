@@ -1810,9 +1810,22 @@ class ProtectedSnapshotTests(Fixture):
     def plain(cls, path):
         return path.read_bytes().removeprefix(cls.WRAP)
 
+    @classmethod
+    def unwrap(cls, raw):
+        return raw.removeprefix(cls.WRAP)
+
     def protect(self, email):
         path = self.paths.snapshot(email)
         atomic_bytes(path, self.WRAP + path.read_bytes())
+
+    def synthetic_store(self):
+        """Model the live store's wrapper for every reader, without DPAPI."""
+        for target, fake in (('nx.storage.read_credential_bytes', self.plain),
+                             ('nx.storage.decode_credential_bytes', self.unwrap),
+                             ('nx.core.read_credential_bytes', self.plain)):
+            stub = patch(target, side_effect=fake)
+            stub.start()
+            self.addCleanup(stub.stop)
 
     def install(self, content=None):
         """Stand-in for the helper script: it writes the snapshot's document."""
@@ -1823,11 +1836,9 @@ class ProtectedSnapshotTests(Fixture):
         return runner
 
     def switch(self, runner):
-        with patch('nx.storage.read_credential_bytes', side_effect=self.plain), \
-                patch('nx.core.read_credential_bytes', side_effect=self.plain):
-            self.service.runner = runner
-            self.assertTrue(self.service.switch('b@example.com')['accepted'])
-            self.wait()
+        self.service.runner = runner
+        self.assertTrue(self.service.switch('b@example.com')['accepted'])
+        self.wait()
 
     def test_content_fingerprint_reads_the_document_not_the_container(self):
         import hashlib
@@ -1842,6 +1853,7 @@ class ProtectedSnapshotTests(Fixture):
 
     def test_switch_confirms_a_wrapped_target_snapshot_by_its_document(self):
         self.protect('b@example.com')
+        self.synthetic_store()
         self.switch(self.install())
         self.assertTrue(self.service.last_result['ok'], self.service.last_result)
         self.assertEqual(self.accounts.current(), 'b@example.com')
@@ -1854,13 +1866,12 @@ class ProtectedSnapshotTests(Fixture):
         # before the install. Content equality must still fail closed, so no
         # switch is ever recorded from a document nobody verified.
         self.protect('b@example.com')
+        self.synthetic_store()
         rotated = json.loads(auth('b@example.com'))
         rotated['tokens']['access_token'] = 'synthetic-rotated-only'
-        with patch('nx.storage.read_credential_bytes', side_effect=self.plain), \
-                patch('nx.core.read_credential_bytes', side_effect=self.plain):
-            self.service.runner = self.install(json.dumps(rotated).encode())
-            self.service.switch('b@example.com')
-            self.wait()
+        self.service.runner = self.install(json.dumps(rotated).encode())
+        self.service.switch('b@example.com')
+        self.wait()
         self.assertFalse(self.service.last_result['ok'])
         self.assertEqual(self.service.last_error['message'], '切换后未确认目标凭据')
         self.assertFalse(self.service.resumer.store.data['switches'])

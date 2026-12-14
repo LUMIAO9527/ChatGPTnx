@@ -7,9 +7,9 @@ import uuid
 from .adapters import cli, desktop, orca
 from .continuation_store import LOCK, Store, stamp
 from .quota_policy import number
-from .storage import account_identity_key, fingerprint
+from .storage import account_identity_key, credential_facts, fingerprint
 from .task_metadata import task_metadata
-from .turns import THREAD_ID, classify, continuation_guard, latest_turn, route
+from .turns import THREAD_ID, classify, continuation_guard, latest_turn, live_credential, route
 
 NOTES = {
     'orca_closed': '未在 Orca 中打开，请先打开该会话',
@@ -71,15 +71,21 @@ class Continuation:
         return self.service.state.get('settings')
 
     def committed(self, origin, target, source, before, expected, events, balance, *, switch_started_at=None):
-        # `expected` is the target document's content digest and `auth` the live
-        # plaintext digest; both hash the same bytes once the switch landed.
-        auth = fingerprint(self.paths.auth)
-        identity = account_identity_key(self.paths.auth, target)
-        guard, reason = continuation_guard(self.paths.home, dict(expected_account_key=identity))
-        if not before or not auth or expected != auth or not identity or not guard:
-            self.log.info('switch_confirm_failed origin_auth=%s target_digest=%s identity=%s guard=%s',
-                          bool(before), bool(auth) and expected == auth, bool(identity), reason or 'ok')
+        # The live credential is read exactly once, and that read decides both the
+        # digest recorded and the account it names: two reads can describe two
+        # different files. `expected` is the target document's content digest.
+        try:
+            wanted = credential_facts(self.paths.snapshot(target)) if target else None
+        except ValueError:
+            wanted = None
+        facts, reason = live_credential(self.paths.home, wanted['account_key'] if wanted else None)
+        auth = facts['digest'] if facts else None
+        content = facts['content'] if facts else None
+        if not before or not auth or not content or expected != content:
+            self.log.info('switch_confirm_failed origin_auth=%s live_digest=%s target_content=%s guard=%s',
+                          bool(before), bool(auth), bool(content) and expected == content, reason or 'ok')
             raise RuntimeError('切换后未确认目标凭据')
+        identity = facts['account_key']
         fence = self.paths.auth.stat().st_mtime_ns // 1000000
         models = [dict(thread_id=e['thread_id'], failure_kind=e['failure_kind']) for e in events
                   if e.get('failure_kind') == 'model_not_supported']
