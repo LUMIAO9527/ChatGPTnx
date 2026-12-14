@@ -15,7 +15,7 @@ RELAY = tuple('tools/nx-relay/'+name for name in (
 TOP = RELAY + ('README.md', 'README.en.md', 'USAGE.md', 'CHANGELOG.md', 'LICENSE', '.gitignore', 'accounts.sample.txt',
        'build.cmd', 'setup.cmd', 'start.cmd', 'preview.cmd', 'requirements.txt',
        'requirements-dev.txt', 'requirements-browser.txt', 'docs/DESIGN.md', 'src/ui/vendor/jsQR.LICENSE', f'ChatGPTnx-v{APP_VERSION}.html')
-EXTENSIONS = {'.py', '.js', '.cjs', '.css', '.ps1', '.cs', '.ico', '.svg', '.html', '.png'}
+EXTENSIONS = {'.py', '.js', '.cjs', '.css', '.ps1', '.cs', '.cpp', '.ico', '.svg', '.html', '.png'}
 
 def package(output: Path) -> int:
     files = [ROOT/name for name in TOP]

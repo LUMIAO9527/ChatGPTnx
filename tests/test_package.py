@@ -20,7 +20,7 @@ class PackageTests(unittest.TestCase):
                              'src/ui/views/settings.js','tests/runtime_checks.cjs',
                              'tests/ui_refactor_checks.py','tools/browser_session.py',
                              'src/continue_in_desktop.ps1',
-                             'src/update_helper.cs',
+                             'src/update_helper.cs','src/native/nx_capture.cpp',
                              'src/update_common.cs',
                              'src/update_wrapper.cs',
                              'preview.cmd','src/ui/views/onboarding.js','src/ui/preview.js',
