@@ -1,3 +1,4 @@
+:root{--nx-mobile-version:__NXV__}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 html,body{margin:0;overflow:hidden;background:var(--bg);color:var(--ink);font:14px/1.5 system-ui,sans-serif}

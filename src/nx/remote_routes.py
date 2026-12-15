@@ -2,6 +2,7 @@ import ipaddress
 import json
 import logging
 import hashlib
+import base64
 import re
 import socket
 import threading
@@ -191,9 +192,12 @@ class Route:
             folder = self.owner.paths.resources/'remote-mobile'
             files = {name:(folder/name).read_bytes() for name in FILES}
             revision = hashlib.sha256(b''.join(files[name] for name in sorted(files))).hexdigest()[:12]
-            # Publish the marker and bytes together, even on simultaneous first requests.
-            self.assets = ('v='+revision, {name:data.replace(VERSION_TOKEN,revision.encode())
-                                          for name,data in files.items()})
+            assets = {name:data.replace(VERSION_TOKEN,revision.encode()) for name,data in files.items()}
+            # Pin the entry module and styles even if a cache or older server ignores ?v.
+            for name in ('app.js','tokens.css','mobile.css'):
+                digest = base64.b64encode(hashlib.sha256(assets[name]).digest())
+                assets['index.html'] = assets['index.html'].replace(('__SRI_'+name+'__').encode(),digest)
+            self.assets = ('v='+revision, assets)
         return self.assets
 
     def reply(self, code, data=None, mime='application/json', secret=None):

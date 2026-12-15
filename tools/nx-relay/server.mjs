@@ -38,6 +38,13 @@ for (const [name, body] of assets) {
   const text = body.toString('latin1').replaceAll('__NXV__', version);
   assets.set(name, Buffer.from(text, 'latin1'));
 }
+// Match the desktop route. Hash the exact bytes after version injection.
+let index = assets.get('index.html').toString('utf8');
+for (const name of ['app.js', 'tokens.css', 'mobile.css']) {
+  const hash = createHash('sha256').update(assets.get(name)).digest('base64');
+  index = index.replaceAll('__SRI_' + name + '__', hash);
+}
+assets.set('index.html', Buffer.from(index));
 const hosts = new Map(),
   attachments = new Map(),
   rates = new Map(),

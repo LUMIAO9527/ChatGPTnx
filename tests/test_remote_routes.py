@@ -1,5 +1,7 @@
 """Exercise the v2 routes without using a desktop account."""
 import http.client
+import base64
+import hashlib
 import ipaddress
 import re
 import json
@@ -93,6 +95,11 @@ class AssetTests(unittest.TestCase):
         self.assertNotIn(b'__NXV__',script)
         self.assertIn(b"from './window.js?v=",script)
         self.assertIn(('surface.js?v='+version).encode(),script)
+        for name in ('app.js','mobile.css','tokens.css'):
+            content = self.get('/'+name+'?v='+version)[2]
+            digest = base64.b64encode(hashlib.sha256(content).digest())
+            self.assertIn((name+'?v='+version).encode()+b'" integrity="sha256-'+digest+b'"',body)
+        self.assertNotIn(b'__SRI_',body)
         self.assertEqual(self.get('/index.html')[2],body)
         for asset in ('app.js','surface.js','mobile.css','tokens.css'):
             self.assertEqual(self.get('/'+asset+'?v='+version)[0],200)

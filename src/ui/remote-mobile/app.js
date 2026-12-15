@@ -135,8 +135,11 @@ async function start(){
   catch(e){if(relay||e instanceof TypeError)throw e;throw Error(ticket?'Cookie 被拒，请改用 Tailscale 私网或其他浏览器':e.message)}
   ticket=null;note('');connect();
 }
-// Leave the static recovery link usable if either stylesheet failed.
-if([...document.querySelectorAll('link[rel=stylesheet]')].every(link=>link.sheet)){
+// A failed CSS response can still expose an empty sheet. Only start a
+// session after the browser has applied this layout and the shared palette.
+const styles=getComputedStyle(document.documentElement);
+if(styles.getPropertyValue('--nx-mobile-version').trim()==='__NXV__' &&
+   ['--bg','--ink'].every(key=>styles.getPropertyValue(key).trim())){
   $('#startup').remove();
   $('#screen').hidden=false;
   start().catch(e=>{note(e,true);$('#link').textContent='未连接'});
