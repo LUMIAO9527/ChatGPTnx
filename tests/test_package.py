@@ -18,6 +18,7 @@ class PackageTests(unittest.TestCase):
                 for name in ('build.cmd','LICENSE','README.en.md','src/assets/nx.ico','src/nx/settings.py',
                              'src/nx/quota_policy.py','src/ui/runtime.js',
                              'src/ui/views/settings.js','tests/runtime_checks.cjs',
+                             'tests/remote_wss_player.mjs',
                              'tests/ui_refactor_checks.py','tools/browser_session.py',
                              'src/continue_in_desktop.ps1',
                              'src/update_helper.cs','src/native/nx_capture.cpp',

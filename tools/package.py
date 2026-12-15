@@ -14,6 +14,7 @@ RELAY = tuple('tools/nx-relay/'+name for name in (
     'nx-relay.service','Caddyfile.example','nginx.example'))
 TOP = RELAY + ('README.md', 'README.en.md', 'USAGE.md', 'CHANGELOG.md', 'LICENSE', '.gitignore', 'accounts.sample.txt',
        'build.cmd', 'setup.cmd', 'start.cmd', 'preview.cmd', 'requirements.txt',
+       'tests/remote_wss_player.mjs',
        'requirements-dev.txt', 'requirements-browser.txt', 'docs/DESIGN.md', 'src/ui/vendor/jsQR.LICENSE', f'ChatGPTnx-v{APP_VERSION}.html')
 EXTENSIONS = {'.go', '.mod', '.sum', '.py', '.js', '.cjs', '.css', '.ps1', '.cs', '.cpp', '.ico', '.svg', '.html', '.png'}
 
