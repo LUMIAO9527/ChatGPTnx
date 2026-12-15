@@ -9,7 +9,7 @@ from ui_remote_mobile_checks import browser_session, fixture
 from nx.remote_stream import packet
 
 
-def run(browser, enabled, retry=False):
+def run(browser, enabled, retry=False, skew=False):
     with fixture(True) as host:
         frames = Queue()
         drawn = Queue()
@@ -75,13 +75,27 @@ def run(browser, enabled, retry=False):
             page.goto(host.url)
             page.wait_for_selector('#link.live')
             page.select_option('#windows','fixture')
+            if skew:
+                authority('VIEWING',1,2)
+                paint(19)
+                assert not actions()
+                authority('VIEWING',2,3)
+                authority('VIEWING',3,3)
+                page.wait_for_selector('#authority button:enabled')
+                assert not actions()
+                resume()
+                page.wait_for_selector('#keyboard:enabled')
+                assert actions()==[dict(type='acquire',epoch='test',windowId='fixture',
+                                       frameId=19,protection=3,generation=7)]
+                print('video ahead of authority passed')
+                return
             paint(19)
             first=dict(type='acquire',windowId='fixture',epoch='test')
             if enabled:
                 first.update(frameId=19,protection=3)
             if retry:
                 page.wait_for_selector('#authority button:visible')
-                resume()  # the rejected bitmap cannot be used
+                assert page.is_disabled('#authority button')  # the rejected bitmap cannot be used
                 assert actions()==[first]
                 page.evaluate("m=>ctl.onmessage({data:JSON.stringify(m)})",
                               dict(status,type='authority',masked=True,revision=2))
@@ -138,3 +152,4 @@ if __name__=='__main__':
         for enabled in (False,True):
             run(browser,enabled)
         run(browser,True,retry=True)
+        run(browser,True,skew=True)

@@ -177,15 +177,21 @@ export function windows(socket,command,note){
   }
   // Only a rendered frame can opt a non-picker stream into the new contract.
   // Older hosts must see their original acquire/resume message shape.
+  function frameReady(meta){
+    return meta&&meta===frame&&!masked&&!page.hidden&&!document.hidden&&performance.now()-drawnAt<2000&&
+      (!bound||(meta.frameBinding===frameBinding&&Number.isSafeInteger(meta.frameId)&&meta.frameId>0&&
+        Number.isSafeInteger(meta.protection)&&meta.protection>=0&&(!control||control.protection===meta.protection)));
+  }
+  function updateRetry(){
+    if(!attempt?.retry||!control||masked)return;
+    const shown=target?rendered:frame;
+    resume.disabled=!sameAttempt(control)||!shown||shown.epoch!==control.epoch||
+      shown.protection!==control.protection||(target?shown.targetId!==control.targetId||
+      performance.now()-renderedAt>=2000:!frameReady(shown));
+  }
   function claimFrame(type,meta,generation){
-    if(!meta||meta!==frame||masked||page.hidden||document.hidden||performance.now()-drawnAt>=2000)return;
-    const proof={};
-    if(bound){
-      if(meta.frameBinding!==frameBinding||!Number.isSafeInteger(meta.frameId)||meta.frameId<=0||
-         !Number.isSafeInteger(meta.protection)||meta.protection<0||
-         (control&&control.protection!==meta.protection))return;
-      proof.frameId=meta.frameId;proof.protection=meta.protection;
-    }
+    if(!frameReady(meta))return;
+    const proof=bound?{frameId:meta.frameId,protection:meta.protection}:{};
     if(type==='acquire')acquiring(meta,generation);
     player.send({type,windowId:active,epoch:meta.epoch,generation,...proof});
     return true;
@@ -219,7 +225,7 @@ export function windows(socket,command,note){
     requestAnimationFrame(()=>requestAnimationFrame(()=>{
       if(ws!==frames||!frame||masked||!accepts(m)||document.hidden||page.hidden)return;
       if(m.epoch!==frame.epoch||m.protection!==frame.protection)return;
-      rendered=m;renderedAt=when;
+      rendered=m;renderedAt=when;updateRetry();
       if(!requested&&!attempt&&!lease&&!m.confirm&&!control?.state?.startsWith('LOCAL_'))
         claim('acquire',m,m.generation);
     }));
@@ -254,7 +260,7 @@ export function windows(socket,command,note){
     const local=m.state==='LOCAL_BUSY',ready=m.state==='LOCAL_READY';
     const manual=m.state==='VIEWING'&&(m.confirm||attempt?.retry);
     resume.hidden=masked||!(ready||manual);
-    resume.disabled=false;
+    resume.disabled=false;updateRetry();
     capsule.hidden=!masked&&!local&&!ready&&!manual;
     label.textContent=masked?'画面已保护':manual?'仅查看':'电脑已空闲';
     if(local&&!masked){
@@ -326,8 +332,15 @@ export function windows(socket,command,note){
       if(!lease)painted(meta);
       return;
     }
-    if(first&&!attempt&&!meta.confirm&&!control?.state?.startsWith('LOCAL_'))
-      claimFrame('acquire',meta);
+    // Video and control are independently ordered. A first frame can
+    // outrun the protection snapshot. Wait for manual consent in that case.
+    if(first&&!attempt&&!meta.confirm&&!control?.confirm&&!control?.state?.startsWith('LOCAL_')){
+      if(!claimFrame('acquire',meta)&&control?.state==='VIEWING'&&control.epoch===meta.epoch){
+        acquiring(meta,control.generation);
+        attempt.retry=true;
+      }
+    }
+    updateRetry();
   }
   function open(){
     if(closing||leaving||page.hidden||!selector.value||active)return;
