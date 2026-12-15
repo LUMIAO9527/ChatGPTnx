@@ -90,7 +90,7 @@ export function viewport(send,discardMove){
     fingers.set(e.pointerId,e);clearTimeout(hold);
     if(fingers.size>1){multi=true;return}
     start=e;moved=multi=false;
-    hold=setTimeout(()=>{moved=true;tap('right')},500);
+    if(controlled)hold=setTimeout(()=>{moved=true;tap('right')},500);
   }
   function move(e){
     if(!fingers.has(e.pointerId))return;
@@ -140,7 +140,14 @@ export function viewport(send,discardMove){
     if(!controlled||fingers.size||meta?.overlay!==true)return;
     px=u;py=v;draw();
   }
-  return {cancel,reset,remember,correct,control(value){controlled=value;visibility()},frame(m){
+  function control(value){
+    // A gesture begun while viewing (including a local pinch) must never
+    // become input when the lease or a fresh safe frame enables control.
+    if(value!==controlled)cancel();
+    controlled=value;
+    visibility();
+  }
+  return {cancel,reset,remember,correct,control,frame(m){
     // Feeding the rounded rendered aspect back into layout can oscillate
     // by a fraction of a pixel and cancel every gesture on resize.
     const aspect=m.size[0]+'/'+m.size[1];

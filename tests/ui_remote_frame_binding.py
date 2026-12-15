@@ -132,10 +132,19 @@ def run(browser, enabled, retry=False, skew=False, continuity=False):
                 page.evaluate("m=>ctl.onmessage({data:JSON.stringify(m)})",
                               dict(status,type='authority',state='CONTROLLING',revision=2,masked=True))
                 assert page.is_disabled('#keyboard') and not page.is_visible('canvas')
+                # Direct touch can start on the local viewer while masked.
+                # Its release must not turn into a click on the new image.
+                pad=page.locator('#pad').bounding_box()
+                cdp=page.context.new_cdp_session(page)
+                cdp.send('Input.dispatchTouchEvent',dict(type='touchStart',touchPoints=[
+                    dict(x=pad['x']+40,y=pad['y']+45,id=1)]))
                 authority('CONTROLLING',3,4)
                 assert page.is_disabled('#keyboard')
                 paint(24,4)
                 page.wait_for_selector('#keyboard:enabled')
+                cdp.send('Input.dispatchTouchEvent',dict(type='touchEnd',touchPoints=[]))
+                page.wait_for_timeout(100)
+                assert len(taps())==1
                 tap()
                 # The next frame arrives on the other channel before the status.
                 paint(27,5)
