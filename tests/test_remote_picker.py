@@ -455,6 +455,33 @@ class SingleWindow(unittest.TestCase):
         self.assertEqual(self.g.item[0],PICK)
         self.assertIsNone(self.g.lease)
 
+    def test_unnegotiated_release_keeps_real_grant(self):
+        self.r.stop_window()
+        g = self.r.grant = win.Grant('fixture','root-id',win.identity(ROOT),True,float('inf'))
+        self.assertIsNone(g.follow)
+        g.session = self.s
+        a = g.authority
+        lease = a.issue(a.generation,a.protection,False)
+        self.assertTrue(lease)
+        self.assertEqual(self.r.command({},dict(type='acquire'))['type'],'busy')
+        self.assertEqual(g.lease,lease)
+        self.assertEqual(self.r.command(self.s,dict(type='release')),dict(type='released',left=False))
+        self.assertIsNone(g.lease)
+        self.assertIs(self.r.grant,g)
+
+    def test_negotiated_release_requires_current_target_and_lease(self):
+        g = self.g
+        lease = g.lease
+        self.assertTrue(lease)
+        release = dict(type='release',leaseId=lease,**g.follow.fields())
+        for stale in (dict(targetId='old'),dict(targetRev=release['targetRev']-1),
+                      dict(followId='old'),dict(leaseId='old')):
+            self.assertEqual(self.r.command(self.s,{**release,**stale})['type'],'rejected')
+            self.assertEqual(g.lease,lease)
+        self.assertEqual(self.r.command(self.s,release),dict(type='released',left=False))
+        self.assertIsNone(g.lease)
+        self.assertIs(self.r.grant,g)
+
     def test_legacy_does_not_follow(self):
         self.g.follow=None
         self.a.follow=None

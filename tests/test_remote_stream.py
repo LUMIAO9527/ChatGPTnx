@@ -209,7 +209,7 @@ class StreamTests(unittest.TestCase):
 
     def test_release_preserves_grant_other_device_busy(self):
         with fixture() as r:
-            g=r.grant=Mock()
+            g=r.grant=Mock(follow=None)
             g.session={}
             self.assertEqual(r.command({},dict(type='acquire'))['type'],'busy')
             r.command(g.session,dict(type='release'))
