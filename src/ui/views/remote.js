@@ -42,9 +42,6 @@ window.NXRemote = (() => {
   function command(label, action, attrs='', options={}) {
     return actionButton({content:label, action:'remote-'+action, attrs, size:'small', ...options});
   }
-  function labelled(label, action, attrs='', options={}) {
-    return actionButton({content:label, action:'remote-'+action, attrs, ...options});
-  }
   function desktopStatus() {
     return state.desktop || (state.reason==='ready'?'connected':'connecting');
   }
@@ -78,6 +75,15 @@ window.NXRemote = (() => {
     return min+':'+sec;
   }
   function seconds() { return secondsText(remainingSeconds()); }
+  // The site is shareable; the pairing ticket in the fragment is not.
+  function siteAddress(value) {
+    if (!value) return '';
+    try {
+      const url = new URL(value);
+      url.hash = '';
+      return url.href;
+    } catch { return ''; }
+  }
   // One dot state per route: green ready, amber checking, gray not ready.
   function routeDot(id) {
     const reason = state.routes?.[id];
@@ -210,7 +216,7 @@ window.NXRemote = (() => {
     const secondsLeft = remainingSeconds();
     const expired = Boolean(pair) && secondsLeft<=0;
     const warn = Boolean(pair) && !expired && secondsLeft<=30;
-    const address = pair?.url ? new URL(pair.url).host : '';
+    const address = siteAddress(pair?.url);
     const localHint = mode==='wifi';
     const refreshLocked = pair ? locked : 'disabled';
     const copyLocked = pair && !expired ? locked : 'disabled';
@@ -221,19 +227,21 @@ window.NXRemote = (() => {
         <div id="remote-pair" class="remote-pair-content"${placeholder?' inert data-issuing':pair?'':' inert aria-hidden="true"'}>
           <div class="remote-qr-card" data-expired="${expired}" data-warn="${warn}">
             ${laneBadge()}
-            <div class="remote-qr-slot">${pending?confirmation(pending,locked):qr?`<img class="remote-qr-image" alt="配对二维码" src="${esc(qr)}">`:'二维码生成失败，请复制链接或刷新'}</div>
+            <div class="remote-qr-slot">${pending?confirmation(pending,locked):qr?`<img class="remote-qr-image" alt="配对二维码" src="${esc(qr)}">`:'二维码生成失败，请复制网址或刷新'}</div>
+            <div class="remote-duration" data-warn="${warn}">${tool('refresh','remote-pair','刷新二维码',refreshLocked)}
+              <span data-remote-seconds aria-label="配对码有效时间">${seconds()}</span></div>
             ${placeholder?'<span class="remote-issuing" role="status">正在连接中继…</span>':''}
             <div class="remote-qr-expired" data-action="remote-pair">
               <strong>${pair?.paired?'已配对':'配对码已过期'}</strong>
               ${actionButton({content:'点击刷新',action:'remote-pair',className:'remote-qr-refresh secondary'})}
             </div>
           </div>
-          <div class="remote-address" title="${esc(address)}">${esc(address)}</div>
-          <div class="remote-pair-tools">
-            <div class="remote-duration" data-warn="${warn}">${tool('refresh','remote-pair','刷新二维码',refreshLocked)}
-              <span data-remote-seconds aria-label="配对码有效时间">${seconds()}</span></div>
-            ${labelled(icon('copy')+'复制链接','copy',copyLocked,{className:'secondary'})}
-          </div>
+          <button type="button" class="control secondary remote-address" data-action="remote-copy"
+            data-key="${expired?'expired':address||'empty'}"
+            aria-label="${address?'复制网址 '+esc(address):'复制网址'}"${address?` title="${esc(address)}"`:''} ${copyLocked}${address?'':' data-empty'}>
+            <span class="remote-address-text">${esc(address)}</span>
+            <span class="remote-address-copy" aria-hidden="true">${icon('copy')}</span>
+          </button>
         </div>
       </div>
       <div id="remote-trust" class="remote-route-note">${mode==='relay'?'<button type="button" data-action="remote-config">中继地址</button>':localHint?'HTTP 明文，仅限可信局域网。':'手机和电脑需加入同一 Tailscale 私网。'}</div>
@@ -382,7 +390,8 @@ window.NXRemote = (() => {
     }
     if (action==='copy') {
       const pair = currentPair();
-      if (pair?.expiresAt > Date.now()/1000) await ctx.copy(button,pair.url);
+      const address = siteAddress(pair?.url);
+      if (pair?.expiresAt > Date.now()/1000 && address) await ctx.copy(button,address);
       return;
     }
     if (action==='rename' || action==='revoke' || action==='cancel') {

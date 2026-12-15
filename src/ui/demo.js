@@ -189,7 +189,12 @@ window.NXDemo = (() => {
           remote.pair=null;
         }
         if(email==='pair'&&force.mode==='relay')remote.routes.relay='ready';
-        if (email==='pair') remote.pair={url:force.mode==='relay'?remote.relay_url:'https://remote.example.invalid/',qr:window.NX_DEMO_IMAGES['batch:phone'],expiresAt:sec()+120,mode:force?.mode||'tailscale'};
+        if (email==='pair') {
+          const site=force.mode==='relay'
+            ? remote.relay_url.replace(/\/+$/,'')+'/h/demo-host/demo-slot/'
+            : 'https://remote.example.invalid/';
+          remote.pair={url:site+'#pair=demo-pair-ticket&k=demo-slot-key',qr:window.NX_DEMO_IMAGES['batch:phone'],expiresAt:sec()+120,mode:force?.mode||'tailscale'};
+        }
         remote.routes??={relay:'relay_empty',tailscale:'ready',wifi:'ready'};
         if(email==='clear'||(email==='pair'&&!force.automatic))remote.preferred_mode=force.mode;
         if (email==='close' || email==='clear' || (!holdExpiredPair && remote.pair?.expiresAt<=sec())) remote.pair=null;

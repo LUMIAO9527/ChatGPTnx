@@ -67,23 +67,23 @@
 .remote-stage > * { grid-area:1/1; }
 .remote-pair-content[aria-hidden] { visibility:hidden; }
 #remote-trust { height:16px; font-size:var(--font-caption); }
-.remote-address { height:16px; line-height:16px; font-size:var(--font-small); text-align:center;
-  color:var(--muted); white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
 .remote-sharing { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .remote-sharing .control { flex:none; }
 .remote-access + .remote-session { margin-top:8px; }
 .remote-route-detail { flex-direction:column; text-align:center; }
 
 
-/* QR card: route badge, 10px white quiet zone, 14px radius and a dark frame. */
+/* QR card: route badge, 10px white quiet zone, in-card refresh/countdown,
+   14px radius and a dark frame. The address box below shares its width. */
 .remote-pair-content {
   display:grid; grid-template-columns:minmax(0,1fr); width:min(100%,188px);
-  gap:4px; margin-inline:auto; padding-top:6px;
+  gap:var(--space-3); margin-inline:auto;
 }
 .remote-qr-card {
   position:relative; display:grid; justify-items:center; gap:var(--space-3);
   padding:var(--space-5); border:1px solid var(--remote-qr-frame);
-  border-radius:14px; background:var(--remote-quiet);
+  border-radius:14px; background:var(--remote-quiet); color:#252932;
+  --remote-qr-ink:#252932; --remote-qr-muted:#5b6170; --remote-qr-warn:#9a6415;
 }
 .remote-qr-badge {
   display:inline-flex; align-items:center; gap:var(--space-2); max-width:100%;
@@ -108,24 +108,43 @@
   position:absolute; inset:0; display:none; place-content:center; justify-items:center; gap:var(--space-3);
   padding:var(--space-4); border-radius:14px; background:rgba(255,255,255,.62); color:#1b1b1f;
   backdrop-filter:blur(9px) saturate(1.1); -webkit-backdrop-filter:blur(9px) saturate(1.1);
-  font-size:var(--font-small); line-height:1.5; text-align:center; cursor:pointer;
+  font-size:var(--font-small); line-height:1.5; text-align:center; cursor:pointer; z-index:1;
 }
 .remote-qr-expired strong { font-weight:600; }
 .remote-qr-refresh.control { --control-size:var(--height-small); color:#1b1b1f; }
+.remote-qr-card .remote-qr-refresh:focus-visible { outline-color:#1b1b1f; }
 .remote-qr-card[data-expired="true"] .remote-qr-expired { display:grid; }
 .remote-qr-card[data-expired="true"] .remote-qr-image { opacity:.35; }
-.remote-pair-tools {
-  display:flex; align-items:center; justify-content:space-between; gap:var(--space-3);
-}
 .remote-duration {
-  display:flex; align-items:center; gap:var(--space-1); color:var(--muted);
-  font-size:var(--font-small); font-variant-numeric:tabular-nums;
+  display:flex; align-items:center; justify-content:center; gap:var(--space-1);
+  min-height:var(--height-small); color:var(--remote-qr-muted);
+  font-size:var(--font-small); line-height:1.4; font-variant-numeric:tabular-nums;
 }
 .remote-duration [data-remote-seconds] { font-variant-numeric:tabular-nums; }
-.remote-duration[data-warn="true"], .remote-duration[data-warn="true"] [data-remote-seconds] { color:var(--remote-warn); }
-.remote-duration .tool { --control-size:var(--height-small); color:inherit; }
-/* A labelled action keeps the text + check confirmation, so it stays regular. */
-.remote-pair-tools > .control { --control-size:var(--height-icon); }
+.remote-duration[data-warn="true"], .remote-duration[data-warn="true"] [data-remote-seconds] { color:var(--remote-qr-warn); }
+.remote-duration .tool { --control-size:var(--height-small); --interaction-ink:var(--remote-qr-ink); color:inherit; }
+.remote-duration .tool:focus-visible { outline-color:var(--remote-qr-ink); }
+.remote-address {
+  --control-size:var(--height-icon);
+  width:100%; justify-content:flex-start; gap:var(--space-3);
+  padding:0 var(--space-2) 0 var(--space-5);
+  color:var(--muted); text-align:left;
+}
+.remote-address[data-empty] { visibility:hidden; }
+.remote-address-text {
+  flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+  font-size:var(--font-small); line-height:1.4;
+}
+.remote-address-copy {
+  flex:0 0 var(--height-compact); width:var(--height-compact); height:var(--height-compact);
+  display:grid; place-items:center; border-radius:var(--radius-compact);
+  color:var(--ink); opacity:.7;
+}
+.remote-address .icon { width:15px; height:15px; }
+.remote-address:hover:not(:disabled):not(.has-feedback) .remote-address-copy { opacity:1; }
+.remote-address:disabled:not(.has-feedback) { opacity:1; }
+.remote-address:disabled:not(.has-feedback) .remote-address-text { opacity:.55; }
+.remote-address:disabled:not(.has-feedback) .remote-address-copy { opacity:.3; }
 
 .remote-note { color:var(--muted); font-size:var(--font-body); line-height:1.55; margin:6px 0; }
 .remote-access { padding:10px 12px; margin-top:8px; overflow-wrap:anywhere; font-size:12px; }
