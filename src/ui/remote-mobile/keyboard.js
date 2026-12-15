@@ -45,13 +45,31 @@ export function keyboard(send,can){
       if(!composing&&!e.isComposing&&Date.now()-candidate>100)key('Enter');
     }
   };
+  // Android can dismiss the IME while the textarea still has focus.
+  // Only blur after a real shrink and return, not a toolbar adjustment.
+  let height,width,shrank;
+  window.visualViewport?.addEventListener('resize',()=>{
+    if(document.activeElement!==field)return;
+    const v=window.visualViewport;
+    if(Math.abs(v.width-width)>48){field.blur();return}
+    if(v.height<height-80)shrank=true;
+    if(shrank&&v.height>=height-40)field.blur();
+  });
+  field.disabled=true;
   field.onblur=()=>{
+    field.disabled=true;
     cycle++;clearTimeout(timer);pending=composing=false;field.value='';
     document.body.classList.remove('typing');
   };
   document.querySelector('#keyboard').onclick=()=>{
     if(!can())return;
     const y=scrollY;
+    if(document.activeElement!==field){
+      height=window.visualViewport?.height;
+      width=window.visualViewport?.width;
+      shrank=false;
+    }
+    field.disabled=false;
     field.focus({preventScroll:true});reset();scrollTo(0,y);document.body.classList.add('typing');
   };
   for(const b of document.querySelectorAll('[data-key]'))b.onclick=()=>key(b.dataset.key);

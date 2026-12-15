@@ -3,7 +3,26 @@ const clamp=(v,limit)=>Math.max(0,Math.min(limit,v));
 export function viewport(send){
   const area=$('#pad'),plane=$('#plane'),cursor=$('#pointer'),mode=$('#mode');
   let direct=false,controlled=false,zoom=1,x=0,y=0,hold,start,multi,moved,meta,px=.5,py=.5,lastMove=0;
-  const fingers=new Map();
+  const fingers=new Map(),track=$('#trackpad'),stage=$('#screen');
+  let origin,fullMode,fullSession;
+  const isDirect=()=>fullMode??direct;
+  function updateMode(){
+    clear();
+    mode.textContent=isDirect()?'点按':'触控板';
+    visibility();
+  }
+  function syncMode(){
+    const full=stage.matches(':fullscreen,.immersive');
+    if(full===(fullMode!==undefined))return;
+    fullSession=full?{}:null;
+    fullMode=full?true:undefined;
+    updateMode();
+  }
+  document.addEventListener('fullscreenchange',syncMode);
+  new MutationObserver(syncMode).observe(stage,{attributeFilter:['class']});
+  function defaultPad(){direct=false;updateMode()}
+  $('#control').addEventListener('click',defaultPad);
+  $('#windows').addEventListener('change',defaultPad);
   function bounds(){
     const a=area.getBoundingClientRect(),[w,h]=meta?.size||[16,9];
     const k=Math.min(a.width/w,a.height/h);
@@ -11,7 +30,7 @@ export function viewport(send){
   }
   function visibility(){
     // SVG does not reflect the HTML hidden property. Only replace an omitted OS cursor.
-    cursor.toggleAttribute('hidden',!controlled||direct||meta?.overlay!==true);
+    cursor.toggleAttribute('hidden',!controlled||isDirect()||meta?.overlay!==true);
   }
   function draw(){
     const b=bounds();
@@ -35,7 +54,7 @@ export function viewport(send){
     return {x:(u-l)/cw,y:(v-t)/ch};
   }
   function tap(button){
-    const pos=direct?point(start):{x:px,y:py};
+    const pos=isDirect()?point(start):{x:px,y:py};
     if(pos)send('tap',button,pos);
   }
   function pair(){
@@ -47,50 +66,75 @@ export function viewport(send){
   function remember(){
     if(!meta?.viewId)return;
     const b=bounds();
-    views.set(meta.viewId,{zoom,direct,x:x/(b.w||1),y:y/(b.h||1),px,py,depth:meta.depth});
+    views.set(meta.viewId,{zoom,direct,fullSession,fullMode,x:x/(b.w||1),y:y/(b.h||1),px,py,depth:meta.depth});
     meta=null;clear();
   }
   function reset(){views.clear();clear();zoom=1;x=y=0;meta=null;px=py=.5;lastMove=0;visibility();draw()}
-  mode.onclick=()=>{clear();direct=!direct;mode.textContent=direct?'点按':'触控板';visibility()};
-  area.oncontextmenu=e=>e.preventDefault();
-  area.onpointerdown=e=>{
+  mode.onclick=()=>{
+    if(fullSession)fullMode=!fullMode;else direct=!direct;
+    updateMode();
+  };
+  function down(e){
+    syncMode();
+    const target=e.currentTarget;
     if(!meta||e.clientX<10||e.clientX>innerWidth-10)return;
-    area.setPointerCapture(e.pointerId);fingers.set(e.pointerId,e);clearTimeout(hold);
+    if(fingers.size&&(origin!==target||fingers.size>=2))return;
+    origin=target;
+    if(!fullSession&&direct!==(origin===area)){direct=origin===area;updateMode()}
+    origin.setPointerCapture(e.pointerId);
+    fingers.set(e.pointerId,e);clearTimeout(hold);
     if(fingers.size>1){multi=true;return}
     start=e;moved=multi=false;
     hold=setTimeout(()=>{moved=true;tap('right')},500);
-  };
-  area.onpointermove=e=>{
+  }
+  function move(e){
     if(!fingers.has(e.pointerId))return;
     const [a,b,d]=pair(),old=fingers.get(e.pointerId);
     fingers.set(e.pointerId,e);
     const [c,f,r]=pair(),dx=c-a,dy=f-b;
     if(multi&&fingers.size<2)return;
     if(Math.hypot(e.clientX-start.clientX,e.clientY-start.clientY)>=5){moved=true;clearTimeout(hold)}
-    if(multi||direct&&moved){
+    const rect=origin.getBoundingClientRect();
+    if(!rect.width||!rect.height)return clear();
+    if(multi||isDirect()&&moved){
       const box=bounds(),z=d?Math.max(1,Math.min(6,zoom*r/d)):zoom;
-      x+=dx+(a-box.cx-x)*(1-z/zoom);
-      y+=dy+(b-box.cy-y)*(1-z/zoom);
+      // Map the independent pad's midpoint and pan to the fitted image.
+      // Pinch distance stays in physical pixels on either surface.
+      const sx=origin===track?box.w/rect.width:1,sy=origin===track?box.h/rect.height:1;
+      x+=dx*sx+((a-rect.left-rect.width/2)*sx-x)*(1-z/zoom);
+      y+=dy*sy+((b-rect.top-rect.height/2)*sy-y)*(1-z/zoom);
       zoom=z;draw();
     }else if(moved){
       const velocity=Math.hypot(dx,dy)/Math.max(4,e.timeStamp-old.timeStamp);
       const gain=(.55+1.55*velocity/(.65+velocity))/zoom;
       const [,,w,h]=meta.client||[0,0,...meta.size];
-      px=clamp(px+dx*gain/area.clientWidth,1);
-      py=clamp(py+dy*gain*w/(area.clientWidth*h),1);
+      px=clamp(px+dx*gain/rect.width,1);
+      py=clamp(py+dy*gain/(origin===track?rect.height:rect.width*h/w),1);
       lastMove=performance.now();draw();
       send('move',null,{x:px,y:py});
     }
-  };
-  area.onpointerup=e=>{
+  }
+  function up(e){
     if(!fingers.delete(e.pointerId))return;
     clearTimeout(hold);
     if(!multi&&!moved&&e.timeStamp-start.timeStamp<350)tap('left');
-  };
-  area.onpointercancel=clear;
+  }
+  for(const target of [area,track]){
+    target.oncontextmenu=e=>e.preventDefault();
+    target.onpointerdown=down;
+    target.onpointermove=move;
+    target.onpointerup=up;
+    target.onpointercancel=target.onlostpointercapture=e=>{if(fingers.has(e.pointerId))clear()};
+  }
   addEventListener('blur',clear);
-  new ResizeObserver(()=>{clear();draw()}).observe(area);
+  const resize=new ResizeObserver(()=>{clear();draw()});
+  resize.observe(area);
+  resize.observe(track);
   return {clear,reset,remember,control(value){controlled=value;visibility()},frame(m){
+    // Feeding the rounded rendered aspect back into layout can oscillate
+    // by a fraction of a pixel and cancel every gesture on resize.
+    const aspect=m.size[0]+'/'+m.size[1];
+    if(stage.style.getPropertyValue('--source')!==aspect)stage.style.setProperty('--source',aspect);
     if(m.viewId&&m.viewId!==meta?.viewId){
       remember();
       const saved=views.get(m.viewId);
@@ -99,7 +143,11 @@ export function viewport(send){
       const b=bounds();
       zoom=saved?.zoom??1;x=(saved?.x??0)*b.w;y=(saved?.y??0)*b.h;
       px=saved?.px??.5;py=saved?.py??.5;
-      if(saved&&saved.direct!==direct)mode.onclick();
+      if(saved){
+        direct=saved.direct;
+        if(fullSession&&saved.fullSession===fullSession)fullMode=saved.fullMode;
+        updateMode();
+      }
     }
     meta=m;
     if(m.cursor&&performance.now()-lastMove>350)[px,py]=m.cursor;

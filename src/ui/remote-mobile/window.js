@@ -126,7 +126,7 @@ export function windows(socket,command,note){
     transmit('move',null,args);
   }
   function send(type,value,extras={}){
-    if(masked||!lease||!frame)return;
+    if(document.hidden||page.hidden||masked||!lease||!frame)return;
     if(type==='move'){
       if(!movement){
         movement={dx:0,dy:0};
@@ -138,7 +138,7 @@ export function windows(socket,command,note){
     flushMove();transmit(type,value,extras);
   }
   function transmit(type,value,extras){
-    if(masked||!lease||!frame)return;
+    if(document.hidden||page.hidden||masked||!lease||!frame)return;
     const {follow,...args}=extras;
     if(type==='move')moving++;
     if(value==='继续')ack={seq:seq+1,follow};
@@ -147,6 +147,7 @@ export function windows(socket,command,note){
   const keyboardUI=keyboard(send,()=>lease&&!masked),view=viewport(send),clearPad=view.clear,reset=view.reset;
   function setLease(id){
     clearTimeout(moveTimer);movement=null;
+    if(id&&id!==lease)clearPad();
     lease=id;seq=moving=0;ack=null;
     view.control(!!id&&!masked);
     $('#keyboard').disabled=!id;
@@ -239,7 +240,7 @@ export function windows(socket,command,note){
     if(document.fullscreenElement===page)document.exitFullscreen().catch(()=>{});
     control=target=rendered=followId=null;requested=false;masked=false;capsule.hidden=true;clearInterval(countdown);
     if(page.hidden&&!disconnected){
-      selector.value='';
+      choices=[];selector.replaceChildren();
       command({type:'hideWindows'});
     }
     if(disconnected){closing?.close();closing=null;frames?.close();frames=null;leaving=false;choices=[];selector.replaceChildren()}
