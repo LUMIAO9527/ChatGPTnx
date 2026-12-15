@@ -9,7 +9,7 @@ import struct
 import time
 from . import remote_input as inputs, remote_rtc as rtc
 from .remote_capture import capture, supports_overlay
-from . import remote_wss_video, remote_picker
+from . import remote_wss_video, remote_picker, remote_cursor
 from .remote_auth import token
 from .remote_windows import require, geometry, catalogue, Grant, unlocked, Display
 
@@ -153,6 +153,7 @@ class Streams:
                 require(s['channels'].get('/v2/control') is ws)
                 try:
                     answer = self.command(s,msg)
+                    remote_cursor.receipt(self.grant,ws,msg,answer)
                 except Exception:
                     if self.grant and self.grant.session is s:
                         self.stop_window()
@@ -371,6 +372,7 @@ class Streams:
         attempt = not video and hello.get('rtc')=='rtc-v1'
         # Both ends must agree before removing the OS pointer from any transport.
         g.overlay = hello.get('pointer')=='overlay-v1' and supports_overlay(self.paths.resources)
+        g.cursor_channel = remote_cursor.negotiate(g,ws,hello)
         with ExitStack() as stack:
             while True:
                 peer = g.peer

@@ -118,7 +118,7 @@ export function windows(socket,command,note){
     command({type:'windows'});
   }
   // Keep pointer events below the relay rate even on 120 Hz phones.
-  let movement,moveTimer;
+  let movement,moveTimer,sampled=-1;
   function takeMove(){
     clearTimeout(moveTimer);
     const batch=movement;movement=null;
@@ -151,7 +151,7 @@ export function windows(socket,command,note){
   const keyboardUI=keyboard(send,()=>lease&&!masked),view=viewport(send,()=>takeMove()?.before),reset=view.reset;
   function setLease(id){
     view.cancel();
-    lease=id;seq=moving=0;ack=null;
+    lease=id;seq=moving=0;sampled=-1;ack=null;
     view.control(!!id&&!masked);
     $('#keyboard').disabled=!id;
     for(const b of document.querySelectorAll('footer button'))b.disabled=!id;
@@ -234,7 +234,7 @@ export function windows(socket,command,note){
       if(m.targetId&&!rendered)return;
       resume.disabled=true;
       if(m.targetId)return claim(ready?'resume':'acquire',m,m.generation);
-      player.send({type:ready?'resume':'acquire',windowId:active,epoch:m.epoch,generation:m.generation});
+      player.send({type:ready?'resume':'acquire',windowId:active,epoch:m.epoch,frameId:frame.frameId,generation:m.generation});
     };
   }
   function leave(disconnected=false){
@@ -285,14 +285,14 @@ export function windows(socket,command,note){
       return;
     }
     if(first&&!meta.confirm&&!control?.state?.startsWith('LOCAL_'))
-      player.send({type:'acquire',windowId:active,epoch:meta.epoch});
+      player.send({type:'acquire',windowId:active,epoch:meta.epoch,frameId:meta.frameId});
   }
   function open(){
     if(closing||leaving||page.hidden||!selector.value||active)return;
     active=selector.value;stop.disabled=false;
     const selectedOffer=offer;
     followId=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
-    const ws=frames=socket('frames',{...selectedOffer,follow:'picker-v1',followId,pointer:'overlay-v1',windowId:active,rtc:window.RTCPeerConnection?'rtc-v1':undefined});
+    const ws=frames=socket('frames',{...selectedOffer,follow:'picker-v1',followId,pointer:'overlay-v1',cursor:relay?'cursor-v1':undefined,windowId:active,rtc:window.RTCPeerConnection?'rtc-v1':undefined});
     ws.binaryType='arraybuffer';
     const lost=()=>{
       if(ws!==frames)return;
@@ -337,6 +337,21 @@ export function windows(socket,command,note){
   $('#end').onclick=()=>stop.click();
   stop.onclick=()=>{selector.value='';leave();listHint('请选择窗口')};
   setLease(null);
+  function correct(m){
+    const c=m.cursor;
+    if(!relay||rtcLive||!lease||!frame||!c||c.protocol!=='cursor-v1'||
+       control?.state!=='CONTROLLING'||masked||control.masked||
+       c.windowId!==active||c.epoch!==frame.epoch||c.leaseId!==lease||
+       c.generation!==control.generation||c.protection!==control.protection||c.protection!==frame.protection||
+       (target?c.followId!==followId||c.targetId!==target.targetId||c.targetRev!==target.targetRev:
+          c.targetId!==undefined||c.followId!==undefined||c.targetRev!==undefined))return;
+    if(m.type==='acquired'?c.seq!==0||m.leaseId!==lease:
+       m.type!=='ack'||m.seq!==c.seq||c.seq<=0)return;
+    if(c.seq!==seq||c.seq<=sampled||![c.x,c.y].every(n=>Number.isFinite(n)&&n>=0&&n<=1))return;
+    // Discard rather than defer a sample received during a local gesture.
+    sampled=c.seq;
+    if(!movement&&!document.hidden&&!page.hidden)view.correct(c.x,c.y);
+  }
   const api={open(){requestList();open()},leave,message(m){
     if(m.type==='rtc-v1'){
       if(active&&m.windowId===active)player.signal(m);
@@ -351,6 +366,7 @@ export function windows(socket,command,note){
         if(m.type==='acquired'&&control?.state==='CONTROLLING'&&control.generation===m.generation&&
            !masked&&rendered?.targetId===m.targetId&&frame?.epoch===m.epoch&&requested&&!lease)
           setLease(m.leaseId);
+        if(m.type==='acquired')correct(m);
         return;
       }
       if(m.type==='acquired'&&m.generation===control?.generation&&control.state==='CONTROLLING'
@@ -379,7 +395,8 @@ export function windows(socket,command,note){
     }
     if(m.type==='released'&&!m.left)setLease(null);
     if(m.type==='released'&&m.left){leaving=false;closing?.close();open()}
-    if(!target&&m.type==='acquired'&&active&&(!m.windowId||m.windowId===active)&&(!m.epoch||m.epoch===frame?.epoch))setLease(m.leaseId);
+    if(!target&&!lease&&m.type==='acquired'&&active&&(!m.windowId||m.windowId===active)&&(!m.epoch||m.epoch===frame?.epoch))setLease(m.leaseId);
+    if(m.cursor)correct(m);
     if(m.type==='focus'&&active){selector.value='';leave();note('无法安全激活窗口，请重新选择')}
     if(!leaving&&(m.type==='revoked'||m.type==='busy')){selector.value='';leave();note('控制已停止，请检查前台、光标和本机操作')}
     if(m.type==='obscured')note('此处被其他窗口遮挡，请移动光标');
