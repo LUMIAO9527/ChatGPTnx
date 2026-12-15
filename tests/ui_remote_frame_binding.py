@@ -1,0 +1,100 @@
+"""Non-picker acquire and resume over loopback. No OS capture or input."""
+import json
+import sys
+from pathlib import Path
+from queue import Queue, Empty
+
+from PIL import Image
+from ui_remote_mobile_checks import browser_session, fixture
+from nx.remote_stream import packet
+
+
+def run(browser, enabled):
+    with fixture(True) as host:
+        frames = Queue()
+        drawn = Queue()
+        image = Image.new('RGB',(800,480),'navy')
+
+        def stream(ws,hello):
+            assert hello['frameBinding']=='protection-v1'
+            while True:
+                try:
+                    n, protection, echo = frames.get(timeout=5)
+                except Empty:
+                    return
+                meta = dict(epoch='test',frameId=n,size=image.size,protection=protection)
+                if echo:
+                    meta['frameBinding']='protection-v1'
+                ws.send(packet(image,meta,960))
+                assert json.loads(ws.recv(timeout=3))=={'ack':n}
+                drawn.put(n)
+
+        host.frames=stream
+        page=browser.new_page(viewport=dict(width=366,height=643),has_touch=True)
+        page.set_default_timeout(5000)
+        page.add_init_script("""{
+            const Native=WebSocket;
+            window.WebSocket=class extends Native {
+                constructor(...args){
+                    super(...args);
+                    if(args[0].endsWith('/control'))window.ctl=this;
+                }
+            };
+        }""")
+        def paint(n, protection=3, echo=enabled):
+            frames.put((n,protection,echo))
+            assert drawn.get(timeout=3)==n
+        def actions():
+            return [m for m in host.messages if m['type'] in ('acquire','resume')]
+        def authority(state,revision,protection=3):
+            page.evaluate("m=>ctl.onmessage({data:JSON.stringify(m)})",
+                dict(type='authority',state=state,revision=revision,masked=state=='PROTECTED_PAUSE',
+                     generation=7,epoch='test',windowId='fixture',protection=protection))
+        def resume():
+            page.tap('#authority button')
+            page.wait_for_timeout(120)
+        try:
+            page.goto(host.url)
+            page.wait_for_selector('#link.live')
+            page.select_option('#windows','fixture')
+            paint(19)
+            page.wait_for_selector('#keyboard:enabled')
+            first=dict(type='acquire',windowId='fixture',epoch='test')
+            if enabled:
+                first.update(frameId=19,protection=3)
+            assert actions()==[first]
+            authority('LOCAL_READY',1)
+            paint(23)
+            if enabled:
+                page.wait_for_timeout(2050)
+                resume()
+                assert actions()==[first]
+                paint(29)
+                # A mask must invalidate the last image. Releasing the mask
+                # does not authorize the old image, or a downgraded reply.
+                authority('PROTECTED_PAUSE',2,4)
+                authority('LOCAL_READY',3,5)
+                resume()
+                assert actions()==[first]
+                paint(31,5,False)
+                resume()
+                assert actions()==[first]
+                paint(37,5)
+            expected=dict(type='resume',windowId='fixture',epoch='test',generation=7)
+            if enabled:
+                expected.update(frameId=37,protection=5)
+            resume()
+            assert actions()==[first,expected]
+            page.evaluate("ctl.onmessage({data:JSON.stringify({type:'revoked'})})")
+            page.wait_for_selector('canvas',state='hidden')
+            assert not page.locator('#authority button').is_visible()
+            assert actions()==[first,expected]
+            print('negotiated' if enabled else 'legacy','frame claims passed')
+        finally:
+            page.close()
+
+
+if __name__=='__main__':
+    with browser_session(Path(sys.argv[1])) as browser:
+        for enabled in (False,True):
+            run(browser,enabled)

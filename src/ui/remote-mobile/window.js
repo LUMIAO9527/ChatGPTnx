@@ -4,7 +4,7 @@ import {viewport,tools} from './viewport.js?v=__NXV__';
 import {playback} from './rtc.js?v=__NXV__';
 import {relay} from './relay.js?v=__NXV__';
 
-const protocol='annexb-v1';
+const protocol='annexb-v1',frameBinding='protection-v1';
 const config={codec:'avc1.42401F',codedWidth:1056,codedHeight:704,
   hardwareAcceleration:'prefer-hardware',optimizeForLatency:true};
 async function capability(){
@@ -163,7 +163,21 @@ export function windows(socket,command,note){
     canvas.hidden=true;
     canvas.getContext('2d').clearRect(0,0,canvas.width,canvas.height);
   }
-  let target,rendered,followId,requested=false;
+  let target,rendered,followId,requested=false,drawnAt,renderedAt,bound=false;
+  // Only a rendered frame can opt a non-picker stream into the new contract.
+  // Older hosts must see their original acquire/resume message shape.
+  function claimFrame(type,meta,generation){
+    if(!meta||meta!==frame||masked||page.hidden||document.hidden||performance.now()-drawnAt>=2000)return;
+    const proof={};
+    if(bound){
+      if(meta.frameBinding!==frameBinding||!Number.isSafeInteger(meta.frameId)||meta.frameId<=0||
+         !Number.isSafeInteger(meta.protection)||meta.protection<0||
+         (control&&control.protection!==meta.protection))return;
+      proof.frameId=meta.frameId;proof.protection=meta.protection;
+    }
+    player.send({type,windowId:active,epoch:meta.epoch,generation,...proof});
+    return true;
+  }
   function binding(m){
     return m?.targetId?{followId,targetId:m.targetId,targetRev:m.targetRev}:{};
   }
@@ -179,16 +193,20 @@ export function windows(socket,command,note){
     annex?.reset('idr');
   }
   function claim(type,m,generation){
-    if(!rendered||rendered.targetId!==m.targetId||masked||document.hidden||page.hidden)return;
+    if(!rendered||rendered.targetId!==m.targetId||rendered.epoch!==m.epoch||
+       rendered.protection!==m.protection||performance.now()-renderedAt>=2000||
+       masked||document.hidden||page.hidden)return;
     player.send({type,windowId:active,epoch:m.epoch,generation,...binding(m),
       protection:rendered.protection,frameId:rendered.frameId,shown:rendered.shown});
     requested=true;
+    return true;
   }
   function painted(m){
-    const ws=frames;
+    const ws=frames,when=drawnAt;
     requestAnimationFrame(()=>requestAnimationFrame(()=>{
       if(ws!==frames||!frame||masked||!accepts(m)||document.hidden||page.hidden)return;
-      rendered=m;
+      if(m.epoch!==frame.epoch||m.protection!==frame.protection)return;
+      rendered=m;renderedAt=when;
       if(!requested&&!lease&&!m.confirm&&!control?.state?.startsWith('LOCAL_'))
         claim('acquire',m,m.generation);
     }));
@@ -204,8 +222,9 @@ export function windows(socket,command,note){
     if(masked!==m.masked)player.mask(m.masked);
     masked=m.masked;
     if(masked){
+      rendered=frame=null;
       if(target){
-        view.remember();setLease(null);rendered=frame=null;requested=false;
+        view.remember();setLease(null);requested=false;
         player.close();rtcLive=false;
       }
       view.control(false);
@@ -231,17 +250,15 @@ export function windows(socket,command,note){
     }
     resume.onclick=()=>{
       if(m!==control||!frame||m.epoch!==frame.epoch)return;
-      if(m.targetId&&!rendered)return;
-      resume.disabled=true;
-      if(m.targetId)return claim(ready?'resume':'acquire',m,m.generation);
-      player.send({type:ready?'resume':'acquire',windowId:active,epoch:m.epoch,frameId:frame.frameId,generation:m.generation});
+      const type=ready?'resume':'acquire';
+      if(m.targetId?claim(type,m,m.generation):claimFrame(type,frame,m.generation))resume.disabled=true;
     };
   }
   function leave(disconnected=false){
     annex?.reset();annex=null;
     player.close();rtcLive=false;$('#bar').hidden=true;page.classList.remove('keys','immersive','choosing');
     if(document.fullscreenElement===page)document.exitFullscreen().catch(()=>{});
-    control=target=rendered=followId=null;requested=false;masked=false;capsule.hidden=true;clearInterval(countdown);
+    control=target=rendered=followId=null;bound=false;requested=false;masked=false;capsule.hidden=true;clearInterval(countdown);
     if(page.hidden&&!disconnected){
       choices=[];selector.replaceChildren();
       command({type:'hideWindows'});
@@ -279,20 +296,22 @@ export function windows(socket,command,note){
       setLease(null);if(!meta.viewId)reset();show();$('#bar').hidden=false;
       page.classList.remove('choosing');
     }
-    frame=meta;view.frame(meta);view.control(!!lease);
+    frame=meta;drawnAt=performance.now();
+    if(meta.frameBinding===frameBinding)bound=true;
+    view.frame(meta);view.control(!!lease);
     if(meta.targetId){
       if(!lease)painted(meta);
       return;
     }
     if(first&&!meta.confirm&&!control?.state?.startsWith('LOCAL_'))
-      player.send({type:'acquire',windowId:active,epoch:meta.epoch,frameId:meta.frameId});
+      claimFrame('acquire',meta);
   }
   function open(){
     if(closing||leaving||page.hidden||!selector.value||active)return;
     active=selector.value;stop.disabled=false;
     const selectedOffer=offer;
     followId=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
-    const ws=frames=socket('frames',{...selectedOffer,follow:'picker-v1',followId,pointer:'overlay-v1',cursor:relay?'cursor-v1':undefined,windowId:active,rtc:window.RTCPeerConnection?'rtc-v1':undefined});
+    const ws=frames=socket('frames',{...selectedOffer,frameBinding,follow:'picker-v1',followId,pointer:'overlay-v1',cursor:relay?'cursor-v1':undefined,windowId:active,rtc:window.RTCPeerConnection?'rtc-v1':undefined});
     ws.binaryType='arraybuffer';
     const lost=()=>{
       if(ws!==frames)return;
