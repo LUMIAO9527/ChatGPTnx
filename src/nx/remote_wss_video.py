@@ -8,7 +8,7 @@ import time
 
 from .remote_control import State
 from .remote_picker import frame_fields
-from .remote_h264 import encoder, START
+from .remote_h264 import encoder, START, NO_SURFACE
 from .remote_windows import Display, require
 
 FORMAT = 'avc1.42401F'
@@ -18,6 +18,8 @@ SIZE = (1056, 704)
 RATE = 175000
 FPS = 18
 WINDOW = 3
+# Keep displayed frame proofs fresh (<2 s) even when WGC stops producing.
+HEARTBEAT = .70
 
 
 def offered(ws, hello):
@@ -99,6 +101,8 @@ class Video:
             except Exception:
                 self.failed = True
                 return
+            idle_aware = getattr(read,'wss_idle',False) is True
+            sent_input = None
             while not self.failed:
                 if r.grant is not g or g.stream is not ws:
                     return
@@ -113,14 +117,19 @@ class Video:
                     return
                 captured = time.monotonic()
                 try:
-                    frame = read(self.force)
-                    if not frame:
+                    used = getattr(g,'used',None)
+                    repeat = self.force or captured-start>=HEARTBEAT or used!=sent_input
+                    frame = read(self.force,repeat=repeat) if idle_aware else read(self.force)
+                    if frame is None:
                         require(time.monotonic()-start < 1)
                         time.sleep(.005)
                         continue
-                    data, us = frame
-                    key, data = access_unit(data)
-                    require(key or not self.force)
+                    if frame is NO_SURFACE:
+                        require(idle_aware and not repeat)
+                    else:
+                        data, us = frame
+                        key, data = access_unit(data)
+                        require(key or not self.force)
                 except Exception:
                     self.failed = True
                     return
@@ -137,6 +146,11 @@ class Video:
                     if screen and not g.current_focus(gate):
                         a.block()
                         return
+                    # Keep normal authorization, geometry and protection checks
+                    # at poll cadence. Skips issue no proof and consume no ID.
+                    if frame is NO_SURFACE:
+                        next_frame = captured+1/FPS
+                        continue
                     number = self.counter+1
                     meta = dict(version=2,video=PROTOCOL,codec=FORMAT,key=key,frameId=number,
                                 epoch=epoch,protection=gate.version,confirm=a.confirm,
@@ -161,6 +175,7 @@ class Video:
                 self.counter = number
                 if key:
                     self.last_key = number
+                sent_input = used  # sampled before encode, never swallow a concurrent action
                 self.force = False
                 # Bound both cadence and bytes. Never catch up by bursting.
                 paid = max(start-.20,paid) + cost/RATE

@@ -231,7 +231,11 @@ API nx::Codec* h264_open(Capture* c, int w,int h, RECT* rect, HRESULT* error) {
         return codec.release();
     } catch (...) { *error=to_hresult(); return nullptr; }
 }
-API int h264_read(Capture* c,nx::Codec* codec,BYTE* buffer,int capacity,int key,int64_t* us) {
+// WSS may skip a retained texture. The legacy export (also used by RTC)
+// still encodes at the caller's cadence and never reports an idle result.
+API int h264_read_wss(Capture* c,nx::Codec* codec,BYTE* buffer,int capacity,int key,int64_t* us,
+                      int repeat,int* idle) {
+    *idle=0;
     try {
         if(*c->closed) return -1;
         auto frame=c->pool.TryGetNextFrame();
@@ -244,8 +248,16 @@ API int h264_read(Capture* c,nx::Codec* codec,BYTE* buffer,int capacity,int key,
             check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D),texture.put_void()));
             codec->convert(c,texture.get());
         } else if(!codec->index) return 0;
+        else if(!key && !repeat){
+            *idle=1;
+            return 0;
+        }
         return codec->encode(c,key!=0,buffer,capacity,us);
     } catch (...) { return int(to_hresult()); }
+}
+API int h264_read(Capture* c,nx::Codec* codec,BYTE* buffer,int capacity,int key,int64_t* us) {
+    int idle;
+    return h264_read_wss(c,codec,buffer,capacity,key,us,1,&idle);
 }
 API const wchar_t* h264_name(nx::Codec* codec) { return codec->name; }
 API void h264_close(nx::Codec* codec) { delete codec; }

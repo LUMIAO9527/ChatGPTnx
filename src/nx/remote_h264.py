@@ -10,6 +10,9 @@ from .remote_windows import require
 START = b'\x00\x00\x00\x01'
 
 
+NO_SURFACE = object()
+
+
 class AccessUnits:
     def __init__(self, level):
         self.level = level
@@ -57,15 +60,28 @@ def encoder(resources, target, monitor, size, overlay=False):
             raise OSError('H264 init %08x'%(error.value & 0xffffffff))
         storage = c.create_string_buffer(2<<20)
         units = AccessUnits(31 if size[0]==1056 else 32)
-        def read(force=False):
+        wss = getattr(lib,'h264_read_wss',None)
+        if wss is not None:
+            wss.argtypes = [*lib.h264_read.argtypes,c.c_int,c.POINTER(c.c_int)]
+            wss.restype = c.c_int
+        def read(force=False, *, repeat=None):
             us = c.c_int64()
-            n = lib.h264_read(handle,codec,storage,len(storage),force,us)
+            args = handle,codec,storage,len(storage),force,us
+            if repeat is None or wss is None:
+                n = lib.h264_read(*args)
+            else:
+                idle = c.c_int()
+                n = wss(*args,repeat,idle)
+                if idle.value:
+                    require(idle.value==1 and not n and not force and not repeat and units.started)
+                    return NO_SURFACE
             if n<0:
                 raise OSError('H264 read %08x'%(n & 0xffffffff))
             if n:
                 return units.normalize(storage[:n],force),us.value
         lib.h264_name.argtypes = [ptr]
         lib.h264_name.restype = c.c_wchar_p
+        read.wss_idle = wss is not None
         read.encoder_name = lib.h264_name(codec)
         yield read, (rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top)
     finally:
