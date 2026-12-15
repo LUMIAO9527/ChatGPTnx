@@ -169,12 +169,23 @@ class Loopback(unittest.TestCase):
     def test_approved_phone_survives_network_loss(self):
         r,page,session,control,get,origin = self.paired()
         r.supported = True
-        from nx.remote_control import Authority
+        from nx import remote_windows as windows
+        from nx.remote_control import State
+        from nx.remote_picker import Follow
         # A missing encoder must return to the JPEG-only capture fixture.
         self.enterContext(patch('nx.remote_wss_video.encoder',side_effect=OSError))
-        grant = Mock(peer=None,pause=0,authority=Authority(),wid='fixture',item=(11,1,4242,0,'Terminal',WINDOWSTERMINAL),lease=None,
-                     stream=None,control=True,deadline=time.monotonic()+60,frames={},bounds=None)
-        grant.close.side_effect = grant.authority.terminate
+        # Use a real Grant: a bare Mock invents follow and seq before negotiation.
+        # Keep the native window, geometry and input boundaries synthetic.
+        item = (11,1,4242,0,'Terminal',WINDOWSTERMINAL)
+        bounds = ((),(0,0,400,300))
+        gui = SimpleNamespace(GetForegroundWindow=lambda:item[0],IsWindowEnabled=lambda _:True,
+                              IsWindowVisible=lambda _:True)
+        api = SimpleNamespace(SetPropW=lambda *_:1,GetPropW=lambda *_:1,RemovePropW=lambda *_:1)
+        self.enterContext(patch.multiple(windows,gui=gui,u=api,unlocked=lambda:None,
+                           identity=lambda *a,**kw:item,geometry=lambda *_:bounds,focused_sensitive=lambda _:False))
+        grant = windows.Grant(session['device'],'fixture',item,True,time.monotonic()+60)
+        self.enterContext(patch('nx.remote_stream.observe'))
+        self.enterContext(patch('nx.remote_stream.inputs.check'))
         self.enterContext(patch('nx.remote_stream.catalogue',return_value={'fixture':grant.item}))
         self.enterContext(patch('nx.remote_stream.inputs.acquire'))
         self.enterContext(patch('nx.remote_stream.inputs.check'))
@@ -182,7 +193,7 @@ class Loopback(unittest.TestCase):
         from PIL import Image
         from contextlib import nullcontext
         frame = lambda:(Image.new('RGB',(400,300),'navy'),1)
-        with patch('nx.remote_stream.geometry',return_value=((),(0,0,400,300))), patch(
+        with patch('nx.remote_stream.geometry',return_value=bounds), patch(
                 'nx.remote_stream.capture',return_value=nullcontext(frame)):
             page.evaluate("document.querySelector('#view').click()")
             page.wait_for_selector('#windows option[value=fixture]',state='attached',timeout=1000)
@@ -190,9 +201,16 @@ class Loopback(unittest.TestCase):
             page.select_option('#windows','fixture')
             page.wait_for_selector('canvas')
             wait(lambda:grant.stream and grant.stream.rx>=2)
+            wait(lambda:grant.lease is not None)
+            self.assertIsInstance(grant.follow,Follow)
+            self.assertIs(r.grant,grant)
             old = r.routes['relay'].link
             old.ws.close()
             wait(lambda:r.grant is None)
+            # stop_window clears r.grant just before closing the old authority.
+            with r.lock:
+                self.assertIsNone(grant.lease)
+                self.assertEqual(grant.authority.state,State.TERMINATED)
             self.assertIs(next(iter(r.auth.sessions.values())),session)
             wait(lambda:session['channels'].get('/v2/control') not in (None,control))
             page.wait_for_selector('#link.live')
@@ -212,6 +230,8 @@ class Loopback(unittest.TestCase):
         wait(lambda:get(session['slot'].base[len(origin):])==200)
         page.reload()
         page.wait_for_selector('#link.live')
+        self.assertIs(next(iter(r.auth.sessions.values())),session)
+        self.assertIsNone(r.grant)
 
     @unittest.skipUnless(os.getenv('NX_WSS_E2E'),'requires WGC + Quick Sync on a desktop')
     def test_encrypted_video_and_decoder_fallback(self):
