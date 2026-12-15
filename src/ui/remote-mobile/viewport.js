@@ -8,7 +8,7 @@ export function viewport(send,discardMove){
   const isDirect=()=>fullMode??direct;
   function updateMode(){
     if(fingers.size)cancel();
-    mode.textContent=isDirect()?'点按':'触控板';
+    (mode.querySelector('span')||mode).textContent=isDirect()?'点按':'触控板';
     visibility();
   }
   function syncMode(){
@@ -34,7 +34,7 @@ export function viewport(send,discardMove){
   }
   function draw(){
     const b=bounds();
-    const maxX=Math.max(0,(b.w*zoom-area.clientWidth)/2),maxY=Math.max(0,(b.h*zoom-area.clientHeight)/2);
+    const maxX=b.w*(zoom-1)/2,maxY=b.h*(zoom-1)/2;
     x=clamp(x+maxX,2*maxX)-maxX;y=clamp(y+maxY,2*maxY)-maxY;
     Object.assign(plane.style,{width:b.w+'px',height:b.h+'px',
       transform:'translate(-50%,-50%) translate('+x+'px,'+y+'px) scale('+zoom+')'});
