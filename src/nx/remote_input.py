@@ -40,7 +40,8 @@ def hit(hwnd,point,client,foreground=None):
     require(x<=point[0]<x+width and y<=point[1]<y+height)
     p = w.POINT(*point)
     require(u.MonitorFromPoint(p,0))
-    target = u.GetAncestor(w.HWND(u.WindowFromPoint(p)),2)
+    leaf = u.WindowFromPoint(p)
+    target = u.GetAncestor(w.HWND(leaf),2)
     if isinstance(hwnd,Display):
         require(target)
         if target != foreground:
@@ -48,6 +49,7 @@ def hit(hwnd,point,client,foreground=None):
     else:
         require(target==hwnd or (target and win32gui.GetClassName(target)=='#32768'
                                  and u.GetAncestor(w.HWND(target),3)==hwnd))
+    return leaf,target
 
 
 @physical_pixels
@@ -116,6 +118,7 @@ def execute(grant,msg):
             and now-grant.frames[msg['frameId']]<2 and now-grant.used<60)
     hwnd, client = grant.item[0], grant.bounds[0]
     pos = win32gui.GetCursorPos()
+    pointer = None
     kind = msg['type']
     if kind in ('key','text'):
         events = keys(msg)
@@ -139,26 +142,44 @@ def execute(grant,msg):
             events.append(Input(0,Data(mouse=Mouse(0,0,120*msg['value'],0x800))))
         check(grant)
         try:
-            hit(hwnd,pos,client,stamp[1].foreground)
+            target = hit(hwnd,pos,client,stamp[1].foreground)
+            pointer = pos,client,target
         except PermissionError:
             # Occlusion is transient. Drop this event, never inject through
             # another window, and keep the next sequence number usable.
             grant.seq += 1
             return False
-        if kind!='move' and 'x' not in msg:
-            require(win32gui.GetCursorPos()==pos)
-    inject(grant,events,stamp)
+    sent = inject(grant,events,stamp,msg=msg,pointer=pointer)
     grant.seq += 1
-    grant.used = now
-    return True
+    if sent:
+        grant.used = now
+    return sent
 
 
-def inject(grant,events,stamp):
+def inject(grant,events,stamp,*,msg=None,pointer=None):
     guard = grant.authority
     grant.check()
     with guard.gate:
         require(stamp == (guard.generation,guard.protection) and guard.protection.safe)
+        hwnd = grant.item[0]
+        if pointer:
+            pos,client,target = pointer
+            try:
+                require(hit(hwnd,pos,client,stamp[1].foreground)==target)
+            except PermissionError:
+                return False
+            if msg and msg['type']!='move' and 'x' not in msg:
+                require(win32gui.GetCursorPos()==pos)
+        # Only the zero-distance activation move may precede foreground ownership.
+        if msg or pointer:
+            expected = stamp[1].foreground if isinstance(hwnd,Display) else hwnd
+            require(expected and win32gui.GetForegroundWindow()==expected)
+        if msg:
+            now = time.monotonic()
+            require(grant.lease and msg['leaseId']==grant.lease and msg['epoch']==grant.epoch
+                    and now-grant.frames[msg['frameId']]<2 and now-grant.used<60)
         dispatch(events)
+        return True
 
 
 def point(x,y,rect):
@@ -199,10 +220,10 @@ def acquire(grant,stamp=None):
         for a,b in ((.5,.5),(.25,.25),(.75,.25),(.25,.75),(.75,.75)):
             pos = point(a,b,client)
             try:
-                hit(target,pos,client,stamp[1].foreground)
+                touched = hit(target,pos,client,stamp[1].foreground)
             except PermissionError:
                 continue
             check(grant)
-            inject(grant,[move_to(pos)],stamp)
+            require(inject(grant,[move_to(pos)],stamp,pointer=(pos,client,touched)))
             return
         raise

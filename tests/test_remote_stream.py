@@ -129,6 +129,52 @@ class StreamTests(unittest.TestCase):
         self.assertIsNone(g.lease)
         self.assertIs(r.grant,g)
 
+    @patch('nx.remote_stream.observe',lambda *args:None)
+    @patch('nx.remote_stream.threading.Thread')
+    def test_jpeg_drops_read_crossing_target_or_epoch(self, thread):
+        from contextlib import nullcontext
+        from nx.remote_windows import Grant, Display
+        rect = (0,0,300,200)
+        for case in ('epoch','same-size-target','target-and-epoch','display'):
+            with self.subTest(case=case):
+                r = Mock(lock=nullcontext(), changes=False)
+                g = r.grant = Grant.__new__(Grant)
+                ws = Mock()
+                g.session = ws.session = {'channels':{'/v2/control':object()}}
+                g.item = (Display(1,rect,True),) if case=='display' else (1,)
+                g.wid,g.frames,g.authority = 'w',{},Authority()
+                g.bounds = g.stream = None
+                g.check_identity = Mock()
+                g.current_focus = Mock(return_value=True)
+                sources, reads = [],[]
+                def capture(resources,target,*,monitor,overlay):
+                    sources.append((target,monitor))
+                    def read():
+                        reads.append((target,g.epoch))
+                        if len(reads)==1:
+                            if case in ('same-size-target','target-and-epoch'):
+                                g.item = (2,)
+                            if case!='same-size-target':
+                                g.reset_geometry()
+                        return Image.new('RGB',rect[2:]),len(reads)
+                    return nullcontext(read)
+                def ack(timeout):
+                    g.stream = None
+                    return json.dumps({'ack':1})
+                ws.recv.side_effect = ack
+                with (patch('nx.remote_stream.capture',capture),
+                      patch('nx.remote_stream.geometry',return_value=(rect,rect,96)),
+                      patch('nx.remote_windows.geometry',return_value=(rect,rect,96))):
+                    Streams.frames(r,ws,{'windowId':'w'})
+                ws.send.assert_called_once()
+                packet = ws.send.call_args.args[0]
+                header = json.loads(packet[4:4+int.from_bytes(packet[:4],'big')])
+                expected = 2 if case in ('same-size-target','target-and-epoch') else 1
+                self.assertEqual(sources,[(1,case=='display'),(expected,case=='display')])
+                self.assertEqual(header['timestamp'],2)
+                self.assertEqual(reads[-1],(expected,header['epoch']))
+                self.assertEqual(list(g.frames),[1])
+
     def test_phone_selection_is_bound_to_session_and_stop(self):
         from contextlib import nullcontext
         import time

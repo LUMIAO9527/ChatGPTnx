@@ -323,13 +323,12 @@ class Streams:
             g.epoch = token()
         start = time.monotonic()
         edge, counter = 960,0
-        target = g.item[0]
-        screen = isinstance(target,Display)
+        screen = isinstance(g.item[0],Display)
         cached = None
         a = g.authority
         observe(a,screen)
         threading.Thread(target=self.notify_control,args=(g,),daemon=True,name='nx-notify').start()
-        version = None
+        source = None
         video = remote_wss_video.offered(ws,hello)
         # A negotiated encrypted relay stream can start after the JPEG ACK.
         # Choose once so a codec failure falls straight back to JPEG.
@@ -342,7 +341,7 @@ class Streams:
                 if isinstance(peer,rtc.Peer) and (peer.dead.is_set() or peer.connected.is_set()):
                     stack.close()
                     rtc.transition(self,g)
-                    version = cached = None
+                    source = cached = None
                     start = time.monotonic()
                     continue
                 with self.lock:
@@ -353,25 +352,28 @@ class Streams:
                     require(a.state != State.TERMINATED)
                     g.sync_pause()
                     protection = a.protection
+                    item,epoch = g.item,g.epoch
+                    target = item[0]
+                    require(isinstance(target,Display)==screen)
                 if not protection.safe:
                     cached = None
                     start = time.monotonic()
                     with a.gate:
                         a.gate.wait_for(lambda:a.protection.safe or a.state==State.TERMINATED,.5)
                     continue
-                if version != protection.version:
-                    # Discard surfaces queued before or during a focus change.
+                # Bind the WGC queue and its static frame to the pre-read identity.
+                if source != (item,epoch,protection.version):
                     stack.close()
                     cached = None
                     latest = stack.enter_context(capture(self.paths.resources,
                         target.handle if screen else target,monitor=screen,overlay=g.overlay))
-                    version = protection.version
+                    source = item,epoch,protection.version
                     start = time.monotonic()
                 frame = latest()
                 if frame:
                     image,ticks = frame
                     size = image.size
-                elif cached and cached[0]==g.epoch and time.monotonic()-start>=.75:
+                elif cached and cached[0]==epoch and time.monotonic()-start>=.75:
                     # WGC produces no new surface on a static desktop. Keep
                     # the ACK and input freshness clocks live at low rate.
                     _,image,ticks,size = cached
@@ -381,22 +383,22 @@ class Streams:
                     continue
                 with self.lock:
                     require(self.grant is g and g.stream is ws)
+                    if (item,epoch,protection) != (g.item,g.epoch,a.protection):
+                        continue
                     try:
-                        bounds = geometry(g.item[0],size)
+                        bounds = geometry(target,size)
                     except PermissionError:
                         # A queued frame may still have the pre-resize dimensions.
                         require(time.monotonic()-start<3)
                         continue
                     if g.bounds and (g.size != size or g.bounds != bounds):
                         g.reset_geometry()
-                    g.bounds,g.size = bounds,size
-                    if protection != a.protection:
                         continue
-                    epoch = g.epoch
+                    g.bounds,g.size = bounds,size
                 cached = epoch,image,ticks,size
                 counter += 1
                 data = packet(image,dict(epoch=epoch,frameId=counter,size=size,overlay=g.overlay,
-                                        client=bounds[1],timestamp=ticks,protection=version,confirm=a.confirm),edge)
+                                        client=bounds[1],timestamp=ticks,protection=protection.version,confirm=a.confirm),edge)
                 with self.lock:
                     require(self.grant is g and g.stream is ws and not self.changes)
                     self.live(ws.session)
@@ -406,7 +408,7 @@ class Streams:
                     if screen and not g.current_focus(protection):
                         a.block()
                         continue
-                    if epoch != g.epoch:
+                    if item != g.item or epoch != g.epoch:
                         require(time.monotonic()-start<3)
                         continue
                     start = time.monotonic()
@@ -414,7 +416,7 @@ class Streams:
                     g.frames[counter] = start
                     while len(g.frames)>12:
                         del g.frames[next(iter(g.frames))]
-                if protection != a.protection or a.state == State.TERMINATED:
+                if (item,epoch,protection) != (g.item,g.epoch,a.protection) or a.state == State.TERMINATED:
                     continue
                 ws.send(data)
                 require(json.loads(ws.recv(timeout=6+len(data)/131072))=={'ack':counter})
@@ -425,7 +427,7 @@ class Streams:
                             rtc.upgrade(self,g,True)
                 if video and g.peer is None and self.grant is g and g.stream is ws:
                     stack.close()
-                    version = cached = None
+                    source = cached = None
                     counter, video = remote_wss_video.Video(self,g,ws,counter).run()
                     start = time.monotonic()
                     continue

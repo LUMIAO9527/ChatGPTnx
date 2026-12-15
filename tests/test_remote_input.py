@@ -31,6 +31,7 @@ class InputTests(unittest.TestCase):
         rect = (303,-1440,2560,1440)
         g = SimpleNamespace(authority=Authority(),item=(Display(1,rect,False),None),bounds=(rect,),check=Mock(),
                             lease='l',wid='w',epoch=1,frames={},used=time.monotonic(),seq=0)
+        g.authority.publish(0,1,True)
         pos = (1830,1168)
         def send(batch):
             nonlocal pos
@@ -38,6 +39,7 @@ class InputTests(unittest.TestCase):
                 x,y = batch[0].data.mouse.x,batch[0].data.mouse.y
                 pos = (x*2880//65536,y*3360//65536-1440)
         with (patch('nx.remote_input.u') as user,
+              patch('nx.remote_input.win32gui.GetForegroundWindow',return_value=1),
               patch('nx.remote_input.win32gui.GetCursorPos',side_effect=lambda:pos),
               patch('nx.remote_input.safe_desktop_target'),
               patch('nx.remote_input.dispatch',side_effect=send) as dispatch):
@@ -77,6 +79,59 @@ class InputTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 execute(g,msg)
             inject.assert_not_called()
+
+    def test_recheck_target_at_dispatch(self):
+        from nx import remote_input as inputs
+        from nx.remote_windows import Display
+        rect = (0,0,800,600)
+        root, menu, other = 101,102,103
+        for case in ('focus','hit','child-hit','lease','cursor','menu','desktop',
+                     'desktop-hit','desktop-focus','key-focus'):
+            with (self.subTest(case=case), patch.object(inputs,'u') as u,
+                  patch.object(inputs,'win32gui') as gui, patch.object(inputs,'dispatch') as dispatch,
+                  patch.object(inputs,'safe_desktop_target')):
+                desktop = case.startswith('desktop')
+                hwnd = Display(1,rect,True) if desktop else root
+                a = Authority()
+                a.publish(0,root,True)
+                a.issue(0,a.protection,False)
+                g = SimpleNamespace(authority=a,item=(hwnd,1),bounds=(rect,),lease=a.lease.id,
+                                    wid='w',epoch=1,frames={1:time.monotonic()},used=time.monotonic(),seq=0)
+                gui.GetForegroundWindow.return_value = root
+                gui.GetCursorPos.return_value = (40,40)
+                gui.GetClassName.side_effect = lambda h: '#32768' if h==menu else 'App'
+                u.GetThreadDpiAwarenessContext.return_value = -4
+                u.GetAsyncKeyState.return_value = 0
+                u.GetAncestor.side_effect = lambda h,flag: root if flag==3 or h.value==104 else h.value
+                u.WindowFromPoint.return_value = menu if case=='menu' else root
+                # Change state after the initial authorization and hit test.
+                def change():
+                    if g.check.call_count!=2:
+                        return
+                    if case in ('focus','desktop-focus','key-focus'):
+                        gui.GetForegroundWindow.return_value = other
+                    elif case in ('hit','desktop-hit'):
+                        u.WindowFromPoint.return_value = other
+                    elif case=='child-hit':
+                        u.WindowFromPoint.return_value = 104
+                    elif case=='lease':
+                        a.physical()
+                    elif case=='cursor':
+                        gui.GetCursorPos.return_value = (90,90)
+                g.check = Mock(side_effect=change)
+                msg = dict(windowId='w',epoch=1,seq=1,leaseId=g.lease,frameId=1,type='tap',value='left')
+                if case=='key-focus':
+                    msg.update(type='key',value='Enter')
+                try:
+                    execute(g,msg)
+                except PermissionError:
+                    if case in ('menu','desktop'):
+                        raise
+                self.assertGreaterEqual(g.check.call_count,2)
+                if case in ('menu','desktop'):
+                    dispatch.assert_called_once()
+                else:
+                    dispatch.assert_not_called()
 
     def test_marked_injections_and_local_takeover(self):
         now = time.monotonic()
