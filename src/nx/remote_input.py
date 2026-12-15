@@ -4,7 +4,7 @@ from ctypes import wintypes as w
 import time
 from .remote_observer import MARK
 import win32gui
-from .remote_windows import u, require, physical_pixels, Display, safe_desktop_target
+from .remote_windows import u, require, physical_pixels, Display, safe_desktop_target, fresh_frame
 
 
 class GUI(c.Structure):
@@ -115,7 +115,7 @@ def execute(grant,msg):
             msg.get('protection',stamp[1].version) == stamp[1].version)
     require(grant.lease and msg['leaseId']==grant.lease and msg['epoch']==grant.epoch
             and msg['windowId']==grant.wid and msg['seq']==grant.seq+1
-            and now-grant.frames[msg['frameId']]<2 and now-grant.used<60)
+            and fresh_frame(grant,msg,stamp[1],now) and now-grant.used<60)
     hwnd, client = grant.item[0], grant.bounds[0]
     pos = win32gui.GetCursorPos()
     pointer = None
@@ -177,7 +177,7 @@ def inject(grant,events,stamp,*,msg=None,pointer=None):
         if msg:
             now = time.monotonic()
             require(grant.lease and msg['leaseId']==grant.lease and msg['epoch']==grant.epoch
-                    and now-grant.frames[msg['frameId']]<2 and now-grant.used<60)
+                    and fresh_frame(grant,msg,stamp[1],now) and now-grant.used<60)
         dispatch(events)
         return True
 

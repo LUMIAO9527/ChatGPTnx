@@ -14,7 +14,7 @@ import win32job
 from .remote_control import State
 from .remote_picker import frame_fields
 from .remote_h264 import encoder
-from .remote_windows import Display, require, geometry
+from .remote_windows import Display, require, geometry, record_frame
 
 LOW = (1056,704)
 HIGH = (1280,854)
@@ -269,8 +269,8 @@ class Peer:
                         g.bounds,g.size = bounds,size
                         count += 1
                         g.session['seen'] = time.time()
-                        g.frames[count] = time.monotonic()
-                        g.frames.pop(count-60,None)
+                        if not record_frame(g,count,time.monotonic(),gate,60):
+                            break
                         meta = dict(epoch=g.epoch,frameId=count,size=size,client=bounds[1],
                                     encoded=self.size,contentRect=rect,encodeUs=us,overlay=overlay,
                                     protection=gate.version,confirm=a.confirm,**frame_fields(g,count))

@@ -4,7 +4,7 @@ import time
 from . import remote_input as inputs
 from .remote_control import State
 from .remote_picker import fields
-from .remote_windows import Display, physical_pixels, require
+from .remote_windows import Display, physical_pixels, require, fresh_frame
 
 PROTOCOL = 'cursor-v1'
 
@@ -45,7 +45,7 @@ def receipt(g, ws, msg, reply):
             require(g.seq==reply['seq']==msg['seq'] and msg['leaseId']==lease
                     and msg['generation']==generation and msg['protection']==protection.version)
         now = time.monotonic()
-        require(now < g.deadline and now-g.frames[msg['frameId']] < 2)
+        require(now < g.deadline and fresh_frame(g,msg,protection,now))
         x, y = sample(g, msg, initial, (lease,generation,protection))
         with a.gate:
             require((lease,generation,protection)==(g.lease,a.generation,a.protection)

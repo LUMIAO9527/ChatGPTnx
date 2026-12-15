@@ -13,7 +13,7 @@ import win32gui as gui
 import win32process
 import win32security
 import win32ts
-from .remote_control import Authority
+from .remote_control import Authority, State
 
 u = c.WinDLL('user32')
 u.OpenInputDesktop.restype = w.HANDLE
@@ -321,13 +321,57 @@ def geometry(hwnd,size):
     return (cx,cy,width,height), (cx-x,cy-y,width,height), u.GetDpiForWindow(w.HWND(hwnd))
 
 
+FRAME_BINDING = 'protection-v1'
+
+
+def sync_frames(g,version):
+    # Remote.lock serializes all frame ledger writers. A transient focus
+    # barrier invalidates frame references, not the lease or reliable sequence.
+    if getattr(g,'frame_version',0)!=version:
+        if g.frames:
+            g.frame_boundary = True
+            g.frames.clear()
+        g.frame_version = version
+
+
+def record_frame(g,number,when,protection,limit):
+    a = g.authority
+    with a.gate:
+        if not protection.safe or protection!=a.protection or a.state==State.TERMINATED:
+            return False
+        sync_frames(g,protection.version)
+        g.frames[number] = when
+        while len(g.frames)>limit:
+            del g.frames[next(iter(g.frames))]
+        return True
+
+
+def fresh_frame(g,msg,protection,now,*,claim=False):
+    version = protection.version
+    bound = getattr(g,'frame_binding',False)
+    if not protection.safe or getattr(g,'frame_version',0)!=version or not g.frames:
+        return False
+    if 'protection' in msg or bound:
+        if type(msg.get('protection')) is not int or msg['protection']!=version:
+            return False
+    if claim and 'frameId' not in msg:
+        # A legacy claim cannot distinguish two sets of frames in one epoch.
+        return not bound and not g.frame_boundary and now-max(g.frames.values())<2
+    n = msg.get('frameId')
+    return type(n) is int and n in g.frames and now-g.frames[n]<2
+
+
 class Grant:
+    frame_binding = False
+    frame_boundary = False
+    frame_version = 0
     follow = None
     peer = None
     pause = 0
 
     def sync_pause(self):
         with self.authority.gate:
+            sync_frames(self,self.authority.protection.version)
             if self.pause != self.authority.pause:
                 self.pause = self.authority.pause
                 self.reset_geometry()
@@ -356,6 +400,8 @@ class Grant:
         self.authority.release()
         self.bounds = self.size = None
         self.frames.clear()
+        self.frame_boundary = False
+        self.frame_version = self.authority.protection.version
         if self.follow:
             self.follow.rotate()
 

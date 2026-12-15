@@ -105,6 +105,8 @@ def fields(g):
 
 def frame_fields(g,number):
     meta = fields(g)
+    if getattr(g,'frame_binding',False):
+        return dict(frameBinding=win.FRAME_BINDING)
     if meta:
         follow = g.follow
         receipt = ident()

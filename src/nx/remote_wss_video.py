@@ -9,7 +9,7 @@ import time
 from .remote_control import State
 from .remote_picker import frame_fields
 from .remote_h264 import encoder, START, NO_SURFACE
-from .remote_windows import Display, require
+from .remote_windows import Display, require, record_frame
 
 FORMAT = 'avc1.42401F'
 PROTOCOL = 'annexb-v1'
@@ -163,9 +163,8 @@ class Video:
                         self.failed = True
                         return
                     start = time.monotonic()
-                    g.frames[number] = start
-                    while len(g.frames)>12:
-                        del g.frames[next(iter(g.frames))]
+                    if not record_frame(g,number,start,gate,12):
+                        return
                     ws.session['seen'] = time.time()
                 if (gate!=a.protection or epoch!=g.epoch or target!=g.item[0] or
                         a.state==State.TERMINATED or r.grant is not g or g.stream is not ws):
