@@ -11,6 +11,52 @@ from build_mobile_harness import fixture
 from browser_session import browser_session
 
 
+def canvas_boundaries(page):
+    # Hold one decoded JPEG until the next target has painted.
+    page.evaluate("""()=>{
+      const decode=window.createImageBitmap;
+      let ready;
+      window.decoded=new Promise(resolve=>ready=resolve);
+      window.createImageBitmap=async (...args)=>{
+        window.createImageBitmap=decode;
+        const image=window.oldImage=await decode(...args);
+        await new Promise(resolve=>{window.finishDecode=resolve;ready()});
+        return image;
+      };
+      window.blank=()=>{
+        const c=document.querySelector('canvas');
+        return c.hidden && !c.getContext('2d').getImageData(0,0,c.width,c.height).data.some(Boolean);
+      };
+    }""")
+    page.evaluate("Promise.race([decoded,new Promise((_,fail)=>setTimeout(fail,3000))])")
+    # Check synchronously, before any reply from the new target can arrive.
+    assert page.evaluate("""()=>{
+      const s=document.querySelector('#windows');
+      s.value='second';s.dispatchEvent(new Event('change'));
+      return blank();
+    }"""), 'switch left pixels in the hidden canvas'
+    page.wait_for_selector('#keyboard:enabled')
+    assert page.evaluate("""async()=>{
+      const ctx=document.querySelector('canvas').getContext('2d'),draw=ctx.drawImage;
+      let stale=false;
+      ctx.drawImage=function(image,...args){
+        if(image===oldImage)stale=true;
+        return draw.call(this,image,...args);
+      };
+      finishDecode();
+      await new Promise(requestAnimationFrame);
+      ctx.drawImage=draw;
+      return !stale && oldImage.width===0;
+    }"""), 'late JPEG must be closed without painting'
+    assert page.is_visible('canvas')
+    page.click('#control')
+    assert page.evaluate('blank()'), 'stop left pixels in the hidden canvas'
+    page.select_option('#windows','fixture')
+    page.wait_for_selector('#keyboard:enabled')
+    page.evaluate("""testControl.onmessage({data:JSON.stringify({type:'revoked'})})""")
+    assert page.evaluate('blank()'), 'revocation left pixels in the hidden canvas'
+
+
 def mobile(browser,theme,out):
     with fixture(True) as remote:
         page=browser.new_page(viewport=dict(width=390,height=844),color_scheme=theme,has_touch=True)
@@ -173,7 +219,7 @@ def mobile(browser,theme,out):
             page.select_option('#windows','fixture')
             page.wait_for_selector('canvas')
             page.wait_for_selector('#keyboard:enabled')
-            page.click('#control')
+            canvas_boundaries(page)
             page.wait_for_selector('canvas',state='hidden')
             assert not pointer.is_visible()
             for error in ('Failed to fetch','TypeError: Failed to fetch','Load failed'):

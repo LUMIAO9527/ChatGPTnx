@@ -155,6 +155,10 @@ export function windows(socket,command,note){
   }
   const capsule=$('#authority'),label=capsule.querySelector('span'),resume=capsule.querySelector('button');
   let control,countdown,masked=false;
+  function clearCanvas(){
+    canvas.hidden=true;
+    canvas.getContext('2d').clearRect(0,0,canvas.width,canvas.height);
+  }
   function authority(m){
     if(!active||m.windowId!==active||!m.state||m.revision<control?.revision)return;
     if(m.masked||m.state==='TERMINATED'||(lease&&m.state!=='CONTROLLING')||
@@ -167,8 +171,7 @@ export function windows(socket,command,note){
       view.control(false);
       clearTimeout(moveTimer);movement=null;ack=null;clearPad();keyboardUI.clear();
       clearTimeout(watch);
-      canvas.hidden=true;
-      canvas.getContext('2d').clearRect(0,0,canvas.width,canvas.height);
+      clearCanvas();
     }
     if(m.state!=='CONTROLLING')setLease(null);
     const local=m.state==='LOCAL_BUSY',ready=m.state==='LOCAL_READY';
@@ -217,7 +220,7 @@ export function windows(socket,command,note){
       setTimeout(()=>previous.close(),3500);
     }
     frames=frame=null;active='';setLease(null);reset();
-    canvas.hidden=true;stop.disabled=true;$('#hint').hidden=false;
+    clearCanvas();stop.disabled=true;$('#hint').hidden=false;
   }
   function present(meta,rtc){
     if(!active||masked||meta.protection<control?.protection)return;

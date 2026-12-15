@@ -155,6 +155,11 @@ class Loopback(unittest.TestCase):
         self.assertTrue(r.request()['devices'][0]['live'])
         return r,page,session,control,get,origin
 
+    def assert_canvas_cleared(self,page):
+        page.wait_for_selector('canvas',state='hidden')
+        self.assertFalse(page.eval_on_selector('canvas',"""c=>
+            c.getContext('2d').getImageData(0,0,c.width,c.height).data.some(Boolean)"""))
+
     def test_approved_phone_survives_network_loss(self):
         r,page,session,control,get,origin = self.paired()
         r.supported = True
@@ -187,6 +192,7 @@ class Loopback(unittest.TestCase):
             page.wait_for_selector('#link.live')
             self.assertIsNone(r.grant)
             self.assertIsNot(r.routes['relay'].link,old)
+            self.assert_canvas_cleared(page)
             r.bridge.switch.assert_called_once()
         r.request('toggle')
         wait(lambda:get(session['slot'].base[len(origin):])==503)
@@ -275,6 +281,13 @@ class Loopback(unittest.TestCase):
               round(draws[0]-start,1),'fps',round(fps,2),'encrypted Mbps',round(rate,3))
         self.assertLess(rate,1.55)
         self.assertGreater(fps,14)
+        # A new grant must resume H.264 after the old canvas is wiped.
+        page.click('#control')
+        self.assert_canvas_cleared(page)
+        before = page.evaluate('draws.length')
+        page.select_option('#windows','synthetic')
+        page.wait_for_selector('#keyboard:enabled',state='attached')
+        wait(lambda:page.evaluate('draws.length')>before)
         # Decoder failure must not close either channel or lose the existing lease.
         grant = r.grant
         lease,ws = grant.lease,grant.stream
@@ -293,3 +306,4 @@ class Loopback(unittest.TestCase):
         r.request('revoke',dict(deviceId=session['device']))
         wait(lambda:r.grant is None)
         page.wait_for_selector('#link.live',state='detached')
+        self.assert_canvas_cleared(page)
