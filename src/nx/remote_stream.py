@@ -330,8 +330,10 @@ class Streams:
         observe(a,screen)
         threading.Thread(target=self.notify_control,args=(g,),daemon=True,name='nx-notify').start()
         version = None
-        attempt = hello.get('rtc')=='rtc-v1'
         video = remote_wss_video.offered(ws,hello)
+        # A negotiated encrypted relay stream can start after the JPEG ACK.
+        # Choose once so a codec failure falls straight back to JPEG.
+        attempt = not video and hello.get('rtc')=='rtc-v1'
         # Both ends must agree before removing the OS pointer from any transport.
         g.overlay = hello.get('pointer')=='overlay-v1' and supports_overlay(self.paths.resources)
         with ExitStack() as stack:

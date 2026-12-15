@@ -9,8 +9,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from PIL import Image
+
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
-from nx import remote_wss_video as video
+from nx import remote_stream as stream, remote_wss_video as video
 from nx.remote_control import Authority
 from nx.remote_h264 import START
 
@@ -57,6 +59,66 @@ class VideoTests(unittest.TestCase):
         self.ws.session['slot']=self.ws.slot
         with patch.dict(os.environ,NX_WSS_H264='0'):
             self.assertFalse(video.offered(self.ws,self.hello))
+
+    def frames(self, offer, *, mode='relay', enabled='1', revoke=False):
+        # Exercise the real JPEG -> transport decision without WGC, ICE or input.
+        self.owner.grant = self.g
+        self.ws.session.update(mode=mode,channels={'/v2/control':object()})
+        self.g.session = self.ws.session
+        self.g.wid, self.g.peer, self.g.pause = 'demo', None, 0
+        sent = []
+        def send(data):
+            meta = json.loads(data[4:4+int.from_bytes(data[:4],'big')])
+            self.assertEqual(meta['frameId'],len(sent)+1)
+            sent.append(meta.get('video','jpeg'))
+        def reply(timeout):
+            if revoke or len(sent)==3:
+                self.owner.grant = None
+            ack = dict(ack=len(sent))
+            if sent[-1]==video.PROTOCOL:
+                ack['video'] = 'jpeg'
+            return json.dumps(ack)
+        self.ws.send.side_effect = send
+        self.ws.recv.side_effect = reply
+        image = Image.new('RGB',self.g.size)
+        with patch.dict(os.environ,NX_WSS_H264=enabled), \
+             patch.object(stream,'observe'), patch.object(stream,'threading'), \
+             patch.object(stream,'geometry',return_value=self.g.bounds), \
+             patch.object(stream,'capture',return_value=nullcontext(lambda:(image,0))), \
+             patch.object(stream.rtc,'upgrade') as upgrade:
+            stream.Streams.frames(self.owner,self.ws,dict(offer,windowId=self.g.wid))
+        return sent, upgrade
+
+    def test_dual_offer_skips_turn_and_decoder_fallback_stays_jpeg(self):
+        sent, upgrade = self.frames(dict(self.hello,rtc='rtc-v1'))
+        self.assertEqual(sent,['jpeg',video.PROTOCOL,'jpeg'])
+        upgrade.assert_not_called()
+        self.factory.assert_called_once()
+
+    def test_dual_offer_encoder_failure_stays_jpeg(self):
+        self.factory.side_effect = OSError
+        sent, upgrade = self.frames(dict(self.hello,rtc='rtc-v1'))
+        self.assertEqual(sent,['jpeg']*3)
+        upgrade.assert_not_called()
+        self.factory.assert_called_once()
+
+    def test_rtc_still_requested_without_a_negotiated_encrypted_offer(self):
+        dual = dict(self.hello,rtc='rtc-v1')
+        for offer, mode, enabled in ((dual,'wifi','1'), (dual,'relay','0'),
+                                      (dict(rtc='rtc-v1'),'relay','1'),
+                                      (dict(dual,codec='vp9'),'relay','1')):
+            with self.subTest(offer=offer,mode=mode,enabled=enabled):
+                sent, upgrade = self.frames(offer,mode=mode,enabled=enabled)
+                upgrade.assert_called_once_with(self.owner,self.g,True)
+                self.assertEqual(sent,['jpeg']*3)
+        self.factory.assert_not_called()
+
+    def test_revoke_at_first_jpeg_ack_stops_both_upgrades(self):
+        sent, upgrade = self.frames(dict(self.hello,rtc='rtc-v1'),revoke=True)
+        self.assertEqual(sent,['jpeg'])
+        upgrade.assert_not_called()
+        self.factory.assert_not_called()
+
 
     def test_aud_moves_once_without_altering_other_bytes(self):
         self.assertEqual(video.access_unit(KEY),(True,au(AUD,SPS,PPS,SEI,IDR)))
