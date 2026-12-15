@@ -124,7 +124,7 @@ class Follow:
         self.stack = [Entry(g.item,g.marker,ident())]
         self.rev = 0
         self.started = self.waiting = False
-        self.armed = self.pending = None
+        self.armed = self.pending = self.vanished = None
         self.proof = self.request = self.candidate = None
         self.rotate()
         g.authority.follow = self
@@ -281,6 +281,13 @@ class Follow:
             return False
         # Never reinterpret a reused handle as one of our ancestors.
         index = next((i for i,e in enumerate(self.stack) if e.item[0]==fg),None)
+        if self.vanished is not None:
+            require(gui.IsWindow(self.vanished)==0)
+            if fg==self.vanished:
+                return False
+            require(index is not None)
+            for old in self.stack[index+1:]:
+                require(gui.IsWindow(old.item[0])==0)
         if index is not None:
             require(marked(self.stack[index]))
             if not gui.IsWindowEnabled(fg):
@@ -309,7 +316,15 @@ class Follow:
                 if item[2:4]!=g.item[2:4]:
                     system_host(item[-1])
                 marker = 'NX-'+ident()
-                require(win.u.SetPropW(wt.HWND(fg),marker,1))
+                if not win.u.SetPropW(wt.HWND(fg),marker,1):
+                    # The modal can close during host verification. Only a destroyed
+                    # HWND permits retrying the existing stack, still masked.
+                    require(gui.IsWindow(fg)==0)
+                    with a.gate:
+                        self.vanished = fg
+                        self.pending = self.armed = self.proof = self.request = None
+                        a.block()
+                    return False
                 self.candidate = Entry(item,marker,ident())
             try:
                 structure(fg)
@@ -337,6 +352,9 @@ class Follow:
             g.item = self.stack[-1].item
             self.validate(len(self.stack)-1)
             require(gui.GetForegroundWindow()==fg)
+            if self.vanished is not None:
+                require(gui.IsWindow(self.vanished)==0)
+                self.vanished = None
             self.pending = None
             self.waiting = False
             g.reset_geometry()
