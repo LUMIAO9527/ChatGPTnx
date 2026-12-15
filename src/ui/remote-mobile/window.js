@@ -151,6 +151,7 @@ export function windows(socket,command,note){
   const keyboardUI=keyboard(send,()=>lease&&!masked),view=viewport(send,()=>takeMove()?.before),reset=view.reset;
   function setLease(id){
     view.cancel();
+    if(id)attempt=null;
     lease=id;seq=moving=0;sampled=-1;ack=null;
     view.control(!!id&&!masked);
     $('#keyboard').disabled=!id;
@@ -164,6 +165,16 @@ export function windows(socket,command,note){
     canvas.getContext('2d').clearRect(0,0,canvas.width,canvas.height);
   }
   let target,rendered,followId,requested=false,drawnAt,renderedAt,bound=false;
+  // A rejected claim and the following authority snapshot may have the
+  // same revision. Keep only the scope of the attempt, never replay input.
+  let attempt;
+  function acquiring(m,generation){
+    attempt={epoch:m.epoch,targetId:m.targetId,generation:generation??control?.generation,retry:false};
+  }
+  function sameAttempt(m){
+    return attempt&&attempt.epoch===m.epoch&&attempt.targetId===m.targetId&&
+      (attempt.generation===undefined||attempt.generation===m.generation);
+  }
   // Only a rendered frame can opt a non-picker stream into the new contract.
   // Older hosts must see their original acquire/resume message shape.
   function claimFrame(type,meta,generation){
@@ -175,6 +186,7 @@ export function windows(socket,command,note){
          (control&&control.protection!==meta.protection))return;
       proof.frameId=meta.frameId;proof.protection=meta.protection;
     }
+    if(type==='acquire')acquiring(meta,generation);
     player.send({type,windowId:active,epoch:meta.epoch,generation,...proof});
     return true;
   }
@@ -189,13 +201,14 @@ export function windows(socket,command,note){
   function boundary(m){
     if(!m.targetId||target?.targetId===m.targetId)return;
     view.remember();setLease(null);clearCanvas();video.hidden=true;
-    frame=rendered=null;requested=false;target=m;
+    frame=rendered=attempt=null;requested=false;target=m;
     annex?.reset('idr');
   }
   function claim(type,m,generation){
     if(!rendered||rendered.targetId!==m.targetId||rendered.epoch!==m.epoch||
        rendered.protection!==m.protection||performance.now()-renderedAt>=2000||
        masked||document.hidden||page.hidden)return;
+    if(type==='acquire')acquiring(m,generation);
     player.send({type,windowId:active,epoch:m.epoch,generation,...binding(m),
       protection:rendered.protection,frameId:rendered.frameId,shown:rendered.shown});
     requested=true;
@@ -207,7 +220,7 @@ export function windows(socket,command,note){
       if(ws!==frames||!frame||masked||!accepts(m)||document.hidden||page.hidden)return;
       if(m.epoch!==frame.epoch||m.protection!==frame.protection)return;
       rendered=m;renderedAt=when;
-      if(!requested&&!lease&&!m.confirm&&!control?.state?.startsWith('LOCAL_'))
+      if(!requested&&!attempt&&!lease&&!m.confirm&&!control?.state?.startsWith('LOCAL_'))
         claim('acquire',m,m.generation);
     }));
   }
@@ -217,6 +230,11 @@ export function windows(socket,command,note){
     boundary(m);
     if(m.masked||m.state==='TERMINATED'||(lease&&m.state!=='CONTROLLING')||
        (control&&m.protection!==control.protection))annex?.reset('idr');
+    if(m.state!=='VIEWING'||!sameAttempt(m))attempt=null;
+    else if(m.type==='rejected'&&m.error){
+      attempt.generation=m.generation;
+      attempt.retry=true;
+    }
     control=m;
     clearInterval(countdown);
     if(masked!==m.masked)player.mask(m.masked);
@@ -234,7 +252,7 @@ export function windows(socket,command,note){
     }
     if(m.state!=='CONTROLLING')setLease(null);
     const local=m.state==='LOCAL_BUSY',ready=m.state==='LOCAL_READY';
-    const manual=m.state==='VIEWING'&&(m.confirm||m.error);
+    const manual=m.state==='VIEWING'&&(m.confirm||attempt?.retry);
     resume.hidden=masked||!(ready||manual);
     resume.disabled=false;
     capsule.hidden=!masked&&!local&&!ready&&!manual;
@@ -250,6 +268,7 @@ export function windows(socket,command,note){
     }
     resume.onclick=()=>{
       if(m!==control||!frame||m.epoch!==frame.epoch)return;
+      if(!ready&&(!manual||attempt&&!attempt.retry||m.protection!==frame.protection))return;
       const type=ready?'resume':'acquire';
       if(m.targetId?claim(type,m,m.generation):claimFrame(type,frame,m.generation))resume.disabled=true;
     };
@@ -258,7 +277,7 @@ export function windows(socket,command,note){
     annex?.reset();annex=null;
     player.close();rtcLive=false;$('#bar').hidden=true;page.classList.remove('keys','immersive','choosing');
     if(document.fullscreenElement===page)document.exitFullscreen().catch(()=>{});
-    control=target=rendered=followId=null;bound=false;requested=false;masked=false;capsule.hidden=true;clearInterval(countdown);
+    control=target=rendered=followId=attempt=null;bound=false;requested=false;masked=false;capsule.hidden=true;clearInterval(countdown);
     if(page.hidden&&!disconnected){
       choices=[];selector.replaceChildren();
       command({type:'hideWindows'});
@@ -293,6 +312,10 @@ export function windows(socket,command,note){
     canvas.hidden=rtc;video.hidden=!rtc;$('#hint').hidden=true;
     const first=!frame||frame.epoch!==meta.epoch;
     if(first){
+      if(attempt&&attempt.epoch!==meta.epoch){
+        if(attempt.retry&&!control?.confirm)capsule.hidden=true;
+        attempt=null;
+      }
       setLease(null);if(!meta.viewId)reset();show();$('#bar').hidden=false;
       page.classList.remove('choosing');
     }
@@ -303,7 +326,7 @@ export function windows(socket,command,note){
       if(!lease)painted(meta);
       return;
     }
-    if(first&&!meta.confirm&&!control?.state?.startsWith('LOCAL_'))
+    if(first&&!attempt&&!meta.confirm&&!control?.state?.startsWith('LOCAL_'))
       claimFrame('acquire',meta);
   }
   function open(){
@@ -380,6 +403,9 @@ export function windows(socket,command,note){
     if(target&&['ack','obscured'].includes(m.type)&&
        (!m.targetId||!lease||m.leaseId!==lease||m.generation!==control?.generation))return;
     if(m.state&&m.windowId===active){
+      // An old rejection cannot claim the new stream's revision or retry UI.
+      if(m.type==='rejected'&&m.state==='VIEWING'&&
+         (m.epoch!==(frame?.epoch??attempt?.epoch??target?.epoch)||m.generation<control?.generation))return;
       if(m.targetId){
         if(!(m.revision<control?.revision))authority(m);
         if(m.type==='acquired'&&control?.state==='CONTROLLING'&&control.generation===m.generation&&

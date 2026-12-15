@@ -9,7 +9,7 @@ from ui_remote_mobile_checks import browser_session, fixture
 from nx.remote_stream import packet
 
 
-def run(browser, enabled):
+def run(browser, enabled, retry=False):
     with fixture(True) as host:
         frames = Queue()
         drawn = Queue()
@@ -30,6 +30,24 @@ def run(browser, enabled):
                 drawn.put(n)
 
         host.frames=stream
+        if retry:
+            # Keep both messages on the same ordered control socket. The
+            # authority snapshot carries the revision, but no rejection error.
+            normal=host.control
+            status=dict(windowId='fixture',epoch='test',generation=7,protection=4,
+                        state='VIEWING',revision=1,masked=False)
+            def control(ws):
+                send=ws.send
+                def reply(raw):
+                    if json.loads(raw)['type']=='acquired':
+                        ws.send=send
+                        send(json.dumps(dict(status,type='rejected',error='unavailable')))
+                        send(json.dumps(dict(status,type='authority')))
+                    else:
+                        send(raw)
+                ws.send=reply
+                normal(ws)
+            host.control=control
         page=browser.new_page(viewport=dict(width=366,height=643),has_touch=True)
         page.set_default_timeout(5000)
         page.add_init_script("""{
@@ -58,10 +76,31 @@ def run(browser, enabled):
             page.wait_for_selector('#link.live')
             page.select_option('#windows','fixture')
             paint(19)
-            page.wait_for_selector('#keyboard:enabled')
             first=dict(type='acquire',windowId='fixture',epoch='test')
             if enabled:
                 first.update(frameId=19,protection=3)
+            if retry:
+                page.wait_for_selector('#authority button:visible')
+                resume()  # the rejected bitmap cannot be used
+                assert actions()==[first]
+                page.evaluate("m=>ctl.onmessage({data:JSON.stringify(m)})",
+                              dict(status,type='authority',masked=True,revision=2))
+                assert not page.is_visible('#authority button')
+                authority('VIEWING',3,4)
+                paint(23,4)
+                page.wait_for_timeout(100)
+                assert actions()==[first] and page.is_disabled('#keyboard')
+                resume()
+                page.wait_for_selector('#keyboard:enabled')
+                assert actions()==[first,dict(first,frameId=23,protection=4,generation=7)]
+                authority('CONTROLLING',4,4)
+                for stale in (dict(epoch='previous'),dict(generation=6),dict(windowId='other')):
+                    page.evaluate("m=>ctl.onmessage({data:JSON.stringify(m)})",
+                                  dict(status,**stale,type='rejected',revision=9,error='unavailable'))
+                    assert not page.is_visible('#authority button') and page.is_enabled('#keyboard')
+                print('manual claim retry and stale rejections passed')
+                return
+            page.wait_for_selector('#keyboard:enabled')
             assert actions()==[first]
             authority('LOCAL_READY',1)
             paint(23)
@@ -98,3 +137,4 @@ if __name__=='__main__':
     with browser_session(Path(sys.argv[1])) as browser:
         for enabled in (False,True):
             run(browser,enabled)
+        run(browser,True,retry=True)
