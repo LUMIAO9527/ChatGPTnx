@@ -148,6 +148,7 @@ export function windows(socket,command,note){
   function setLease(id){
     clearTimeout(moveTimer);movement=null;
     lease=id;seq=moving=0;ack=null;
+    view.control(!!id&&!masked);
     $('#keyboard').disabled=!id;
     for(const b of document.querySelectorAll('footer button'))b.disabled=!id;
     if(!id){keyboardUI.clear();clearPad()}
@@ -163,6 +164,7 @@ export function windows(socket,command,note){
     if(masked!==m.masked)player.mask(m.masked);
     masked=m.masked;
     if(masked){
+      view.control(false);
       clearTimeout(moveTimer);movement=null;ack=null;clearPad();keyboardUI.clear();
       clearTimeout(watch);
       canvas.hidden=true;
@@ -231,7 +233,7 @@ export function windows(socket,command,note){
       setLease(null);reset();show();$('#bar').hidden=false;
       page.classList.remove('choosing');
     }
-    frame=meta;view.frame(meta);
+    frame=meta;view.frame(meta);view.control(!!lease);
     if(first&&!meta.confirm&&!control?.state?.startsWith('LOCAL_'))
       player.send({type:'acquire',windowId:active,epoch:meta.epoch});
   }
@@ -239,7 +241,7 @@ export function windows(socket,command,note){
     if(closing||leaving||page.hidden||!selector.value||active)return;
     active=selector.value;stop.disabled=false;
     const selectedOffer=offer;
-    const ws=frames=socket('frames',{...selectedOffer,windowId:active,rtc:window.RTCPeerConnection?'rtc-v1':undefined});
+    const ws=frames=socket('frames',{...selectedOffer,pointer:'overlay-v1',windowId:active,rtc:window.RTCPeerConnection?'rtc-v1':undefined});
     ws.binaryType='arraybuffer';
     const lost=()=>{
       if(ws!==frames)return;
@@ -313,6 +315,7 @@ export function windows(socket,command,note){
         :reasons.console_only);
       if(!lease)setLease(null);
     }
+    if(m.type==='released'&&!m.left)setLease(null);
     if(m.type==='released'&&m.left){leaving=false;closing?.close();open()}
     if(m.type==='acquired'&&active&&(!m.windowId||m.windowId===active)&&(!m.epoch||m.epoch===frame?.epoch))setLease(m.leaseId);
     if(m.type==='focus'&&active){selector.value='';leave();note('无法安全激活窗口，请重新选择')}

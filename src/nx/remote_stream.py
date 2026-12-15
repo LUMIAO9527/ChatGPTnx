@@ -8,7 +8,7 @@ import json
 import struct
 import time
 from . import remote_input as inputs, remote_rtc as rtc
-from .remote_capture import capture
+from .remote_capture import capture, supports_overlay
 from . import remote_wss_video
 from .remote_auth import token
 from .remote_windows import require, geometry, catalogue, Grant, unlocked, Display
@@ -332,6 +332,8 @@ class Streams:
         version = None
         attempt = hello.get('rtc')=='rtc-v1'
         video = remote_wss_video.offered(ws,hello)
+        # Both ends must agree before removing the OS pointer from any transport.
+        g.overlay = hello.get('pointer')=='overlay-v1' and supports_overlay(self.paths.resources)
         with ExitStack() as stack:
             while True:
                 peer = g.peer
@@ -360,7 +362,7 @@ class Streams:
                     stack.close()
                     cached = None
                     latest = stack.enter_context(capture(self.paths.resources,
-                        target.handle if screen else target,monitor=screen))
+                        target.handle if screen else target,monitor=screen,overlay=g.overlay))
                     version = protection.version
                     start = time.monotonic()
                 frame = latest()
@@ -391,7 +393,7 @@ class Streams:
                     epoch = g.epoch
                 cached = epoch,image,ticks,size
                 counter += 1
-                data = packet(image,dict(epoch=epoch,frameId=counter,size=size,
+                data = packet(image,dict(epoch=epoch,frameId=counter,size=size,overlay=g.overlay,
                                         client=bounds[1],timestamp=ticks,protection=version,confirm=a.confirm),edge)
                 with self.lock:
                     require(self.grant is g and g.stream is ws and not self.changes)

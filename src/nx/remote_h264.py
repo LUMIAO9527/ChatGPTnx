@@ -4,7 +4,7 @@ import ctypes as c
 from ctypes import wintypes as w
 import re
 
-from .remote_capture import library
+from .remote_capture import library, open_source
 from .remote_windows import require
 
 START = b'\x00\x00\x00\x01'
@@ -39,7 +39,7 @@ class AccessUnits:
 
 
 @contextmanager
-def encoder(resources, target, monitor, size):
+def encoder(resources, target, monitor, size, overlay=False):
     lib = library(resources)
     ptr = c.c_void_p
     lib.h264_open.argtypes = [ptr,c.c_int,c.c_int,c.POINTER(w.RECT),c.POINTER(c.c_long)]
@@ -47,7 +47,7 @@ def encoder(resources, target, monitor, size):
     lib.h264_read.argtypes = [ptr,ptr,ptr,c.c_int,c.c_int,c.POINTER(c.c_int64)]
     lib.h264_close.argtypes = [ptr]
     lib.h264_close.restype = None
-    handle = (lib.open_monitor if monitor else lib.open)(target)
+    handle = open_source(lib,target,monitor,overlay)
     require(handle)
     codec = None
     try:

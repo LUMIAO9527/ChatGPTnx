@@ -1,5 +1,7 @@
 """Real Chromium, loopback only. No account access or Windows input."""
+import io
 import os
+from PIL import Image
 from pathlib import Path
 import sys
 
@@ -78,7 +80,25 @@ def mobile(browser,theme,out):
                 assert page.locator('#stage').bounding_box()['width']==width
                 assert abs(page.locator('canvas').bounding_box()['width']-width)<=2
                 assert [m['windowId'] for m in remote.messages if m['type']=='acquire'][-1]==target
+            pointer=page.locator('#pointer')
+            pointer.wait_for(state='visible')
+            assert pointer.get_attribute('hidden') is None
+            assert pointer.bounding_box()['width']==21
+            def white_pixels():
+                # Blank, dark part of the synthetic terminal, including the
+                # position of its legacy baked-in arrow.
+                box = pointer.bounding_box() or tip
+                clip = dict(x=box['x'],y=box['y'],width=45,height=32)
+                pixels = Image.open(io.BytesIO(page.screenshot(clip=clip))).convert('RGB')
+                return sum(n for n,rgb in pixels.getcolors(45*32) if min(rgb)>230)
+            tip = pointer.bounding_box()
+            assert white_pixels()>40
             page.screenshot(path=out/f'mobile-window-{theme}.png')
+            page.click('#mode')
+            pointer.wait_for(state='hidden')
+            assert white_pixels()==0
+            page.click('#mode')
+            pointer.wait_for(state='visible')
             page.tap('#pad')
             page.wait_for_timeout(150)
             assert [m['value'] for m in remote.messages if m['type']=='tap']==['left']
@@ -133,6 +153,7 @@ def mobile(browser,theme,out):
             page.wait_for_selector('#authority:has-text("电脑正在操作")')
             assert layout()==before
             assert page.locator('#keyboard').is_disabled()
+            assert not pointer.is_visible()
             assert not page.locator('#authority button').is_visible()
             authority('LOCAL_READY',2)
             page.tap('#authority button')
@@ -143,6 +164,7 @@ def mobile(browser,theme,out):
             authority('PROTECTED_PAUSE',3,True)
             page.wait_for_timeout(200)
             assert not page.locator('canvas').is_visible()
+            assert not pointer.is_visible()
             assert page.locator('#control').is_enabled()
             page.click('#home')
             page.wait_for_timeout(100)
@@ -153,6 +175,7 @@ def mobile(browser,theme,out):
             page.wait_for_selector('#keyboard:enabled')
             page.click('#control')
             page.wait_for_selector('canvas',state='hidden')
+            assert not pointer.is_visible()
             for error in ('Failed to fetch','TypeError: Failed to fetch','Load failed'):
                 page.add_init_script("window.fetch=async()=>{throw Error("+repr(error)+")}")
                 page.reload()

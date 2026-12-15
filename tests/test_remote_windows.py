@@ -38,6 +38,23 @@ class WindowTests(unittest.TestCase):
             gui.GetWindowRect.return_value = (0,0,0,200)
             self.assertFalse(catalogue({}))
 
+    def test_pointer_overlay_needs_native_support_and_keeps_legacy_exports(self):
+        from unittest.mock import Mock
+        from nx import remote_capture as capture
+        legacy = Mock(spec=['open','open_monitor'])
+        with patch.object(capture,'library',return_value=legacy):
+            self.assertFalse(capture.supports_overlay(None))
+        capture.open_source(legacy,11,False,False)
+        capture.open_source(legacy,12,True,False)
+        legacy.open.assert_called_once_with(11)
+        legacy.open_monitor.assert_called_once_with(12)
+        current = Mock(spec=['open_without_cursor'])
+        with patch.object(capture,'library',return_value=current):
+            self.assertTrue(capture.supports_overlay(None))
+        for monitor in (False,True):
+            capture.open_source(current,13,monitor,True)
+            current.open_without_cursor.assert_called_with(13,int(monitor))
+
     def test_optional_capture(self):
         import nx.remote_capture as capture
         for error in (OSError, AttributeError):

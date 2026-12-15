@@ -232,7 +232,8 @@ class Peer:
             if not gate.safe:
                 self.dead.wait(.03)
                 continue
-            with encoder(r.paths.resources,target.handle if screen else target,screen,self.size) as (read,rect):
+            overlay = getattr(g,'overlay',False)
+            with encoder(r.paths.resources,target.handle if screen else target,screen,self.size,overlay) as (read,rect):
                 next_frame = start = time.monotonic()
                 while not self.dead.is_set() and gate==a.protection:
                     if self.dead.wait(max(0,next_frame-time.monotonic())):
@@ -264,7 +265,7 @@ class Peer:
                         g.frames[count] = time.monotonic()
                         g.frames.pop(count-60,None)
                         meta = dict(epoch=g.epoch,frameId=count,size=size,client=bounds[1],
-                                    encoded=self.size,contentRect=rect,encodeUs=us,
+                                    encoded=self.size,contentRect=rect,encodeUs=us,overlay=overlay,
                                     protection=gate.version,confirm=a.confirm)
                     self.send(dict(op='frame',data=meta),data,gate)
 

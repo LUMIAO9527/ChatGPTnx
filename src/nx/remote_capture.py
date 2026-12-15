@@ -19,6 +19,22 @@ def library(resources):
     return lib
 
 
+def supports_overlay(resources):
+    try:
+        return hasattr(library(resources), 'open_without_cursor')
+    except (OSError, AttributeError):
+        return False
+
+
+def open_source(lib, target, monitor, overlay):
+    if overlay:
+        entry = lib.open_without_cursor
+        entry.argtypes = [c.c_void_p, c.c_int]
+        entry.restype = c.c_void_p
+        return entry(target, int(monitor))
+    return (lib.open_monitor if monitor else lib.open)(target)
+
+
 _probe = {}
 _probe_confirmed = []
 _probe_lock = threading.Lock()
@@ -52,11 +68,11 @@ def supported(resources):
 
 
 @contextmanager
-def capture(resources, hwnd, *, monitor=False):
+def capture(resources, hwnd, *, monitor=False, overlay=False):
     if threading.current_thread() is threading.main_thread():
         raise RuntimeError("capture requires a worker thread")
     lib = library(resources)
-    handle = (lib.open_monitor if monitor else lib.open)(hwnd)
+    handle = open_source(lib,hwnd,monitor,overlay)
     if not handle:
         raise OSError('capture')
     try:

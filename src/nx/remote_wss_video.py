@@ -86,13 +86,14 @@ class Video:
         target = g.item[0]
         screen = isinstance(target, Display)
         gate, epoch = a.protection, g.epoch
+        overlay = getattr(g,'overlay',False)
         if not gate.safe or not g.bounds:
             return
         next_frame = paid = start = time.monotonic()
         with ExitStack() as stack:
             try:
                 read, rect = stack.enter_context(encoder(
-                    r.paths.resources, target.handle if screen else target, screen, SIZE))
+                    r.paths.resources, target.handle if screen else target, screen, SIZE, overlay))
             except Exception:
                 self.failed = True
                 return
@@ -137,7 +138,7 @@ class Video:
                     number = self.counter+1
                     meta = dict(version=2,video=PROTOCOL,codec=FORMAT,key=key,frameId=number,
                                 epoch=epoch,protection=gate.version,confirm=a.confirm,
-                                size=g.size,client=g.bounds[1],encoded=SIZE,contentRect=rect,encodeUs=us)
+                                size=g.size,client=g.bounds[1],encoded=SIZE,contentRect=rect,encodeUs=us,overlay=overlay)
                     header = json.dumps(meta,separators=(',',':')).encode()
                     packet = struct.pack('!I',len(header))+header+data
                     cost = len(packet)+16

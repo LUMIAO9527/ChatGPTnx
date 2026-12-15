@@ -254,6 +254,8 @@ class Loopback(unittest.TestCase):
         wait(lambda:len(rows)>4)
         self.assertIn('annexb-v1',[r[1] for r in rows])
         wait(lambda:page.evaluate('draws.length>=120'))
+        self.assertTrue(r.grant.overlay)
+        page.wait_for_selector('#pointer',state='visible')
         self.assertIs(session['channels']['/v2/control'],control)
         self.assertIsNotNone(r.grant.lease)
         page.evaluate('''()=>{
@@ -287,6 +289,7 @@ class Loopback(unittest.TestCase):
         self.assertEqual(grant.lease,lease)
         self.assertIs(grant.stream,ws)
         self.assertIsNone(rows[-1][1])
+        self.assertTrue(page.is_visible('#pointer'))
         r.request('revoke',dict(deviceId=session['device']))
         wait(lambda:r.grant is None)
         page.wait_for_selector('#link.live',state='detached')

@@ -71,11 +71,13 @@ class Demo(Remote):
                           (264,'  [OK]  Mobile preview','#74dba1'),
                           (352,'  C:\\Projects> _','#f1f1f1')]:
             draw.text((4,y),t,fill=color,font=font)
-        draw.polygon([(420,270),(420,306),(430,296),(441,315),(448,311),(437,292),(452,292)],fill='white')
+        overlay = hello.get('pointer')=='overlay-v1'
+        if not overlay:
+            draw.polygon([(420,270),(420,306),(430,296),(441,315),(448,311),(437,292),(452,292)],fill='white')
         i=0
         while True:
             i+=1
-            ws.send(packet(image,dict(epoch='demo',frameId=i,size=image.size),960))
+            ws.send(packet(image,dict(epoch='demo',frameId=i,size=image.size,overlay=overlay),960))
             assert json.loads(ws.recv(timeout=3))=={'ack':i}
             time.sleep(.1)
 

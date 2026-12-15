@@ -2,12 +2,16 @@ const $=s=>document.querySelector(s);
 const clamp=(v,limit)=>Math.max(0,Math.min(limit,v));
 export function viewport(send){
   const area=$('#pad'),plane=$('#plane'),cursor=$('#pointer'),mode=$('#mode');
-  let direct=false,zoom=1,x=0,y=0,hold,start,multi,moved,meta,px=.5,py=.5,lastMove=0;
+  let direct=false,controlled=false,zoom=1,x=0,y=0,hold,start,multi,moved,meta,px=.5,py=.5,lastMove=0;
   const fingers=new Map();
   function bounds(){
     const a=area.getBoundingClientRect(),[w,h]=meta?.size||[16,9];
     const k=Math.min(a.width/w,a.height/h);
     return {cx:a.left+a.width/2,cy:a.top+a.height/2,w:w*k,h:h*k};
+  }
+  function visibility(){
+    // SVG does not reflect the HTML hidden property. Only replace an omitted OS cursor.
+    cursor.toggleAttribute('hidden',!controlled||direct||meta?.overlay!==true);
   }
   function draw(){
     const b=bounds();
@@ -39,8 +43,8 @@ export function viewport(send){
     return [(a.clientX+b.clientX)/2,(a.clientY+b.clientY)/2,Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)];
   }
   function clear(){fingers.clear();clearTimeout(hold)}
-  function reset(){clear();zoom=1;x=y=0;meta=null;cursor.hidden=true;draw()}
-  mode.onclick=()=>{clear();direct=!direct;mode.textContent=direct?'点按':'触控板';cursor.hidden=direct||!meta};
+  function reset(){clear();zoom=1;x=y=0;meta=null;px=py=.5;lastMove=0;visibility();draw()}
+  mode.onclick=()=>{clear();direct=!direct;mode.textContent=direct?'点按':'触控板';visibility()};
   area.oncontextmenu=e=>e.preventDefault();
   area.onpointerdown=e=>{
     if(!meta||e.clientX<10||e.clientX>innerWidth-10)return;
@@ -79,10 +83,10 @@ export function viewport(send){
   area.onpointercancel=clear;
   addEventListener('blur',clear);
   new ResizeObserver(()=>{clear();draw()}).observe(area);
-  return {clear,reset,frame(m){
+  return {clear,reset,control(value){controlled=value;visibility()},frame(m){
     meta=m;
     if(m.cursor&&performance.now()-lastMove>350)[px,py]=m.cursor;
-    cursor.hidden=direct;
+    visibility();
     draw();
   }};
 }

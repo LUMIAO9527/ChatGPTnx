@@ -58,7 +58,7 @@ API int capability() {
     if (SUCCEEDED(hr)) RoUninitialize();
     return ok;
 }
-static Capture* start(HWND hwnd, HMONITOR monitor) {
+static Capture* start(HWND hwnd, HMONITOR monitor, bool cursor=true) {
     CaptureDpi dpi;
     if (!dpi.previous || !keep_mta()) return nullptr;
     if (FAILED(RoInitialize(RO_INIT_MULTITHREADED))) return nullptr;
@@ -81,13 +81,18 @@ static Capture* start(HWND hwnd, HMONITOR monitor) {
         c->pool = Direct3D11CaptureFramePool::CreateFreeThreaded(c->renderer,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size);
         c->session=c->pool.CreateCaptureSession(c->item);
-        c->session.IsCursorCaptureEnabled(true);
+        c->session.IsCursorCaptureEnabled(cursor);
         c->session.StartCapture();
         return c.release();
     } catch (...) { RoUninitialize(); return nullptr; }
 }
 API Capture* open(HWND hwnd) { return start(hwnd,nullptr); }
 API Capture* open_monitor(HMONITOR monitor) { return start(nullptr,monitor); }
+// Optional extension: preserve the original exports for peers without an overlay.
+API Capture* open_without_cursor(void* target, int monitor) {
+    return monitor ? start(nullptr,static_cast<HMONITOR>(target),false)
+                   : start(static_cast<HWND>(target),nullptr,false);
+}
 // 0 = no new surface or resizing, -1 = stop and discard.
 API int read_latest(Capture* c, BYTE* buffer, size_t bytes, int* w, int* h, int64_t* ticks) {
     CaptureDpi dpi;
