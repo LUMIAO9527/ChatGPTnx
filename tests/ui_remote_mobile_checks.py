@@ -150,6 +150,19 @@ def mobile(browser,theme,out):
             pointer.wait_for(state='visible')
             page.wait_for_timeout(150)
             assert [m['value'] for m in remote.messages if m['type']=='tap']==['left','left']
+            # Stop and reselect in one turn, before the old frame channel closes.
+            page.tap('#pad')
+            pointer.wait_for(state='hidden')
+            page.evaluate('''()=>{
+              document.querySelector('#control').click();
+              const select=document.querySelector('#windows');
+              select.value='fixture';
+              select.dispatchEvent(new Event('change',{bubbles:true}));
+            }''')
+            page.wait_for_selector('#keyboard:enabled')
+            pointer.wait_for(state='visible')
+            assert page.locator('#mode').text_content()=='触控板'
+            assert page.locator('#pointer').count()==1
             page.click('#keys')
             page.click('#copy')
             page.wait_for_timeout(750)

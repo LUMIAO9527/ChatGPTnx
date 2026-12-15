@@ -57,6 +57,14 @@ export function surface(){
   // Reuse the native select and its change handler as the single entry
   // point for switching. List labels come from the computer.
   const select=$('windows'), choices=$('choices');
+  // Only an explicit stop or a new selection starts over. A permission
+  // pause, reconnect or nested picker never dispatches these DOM events.
+  function defaultPad(){
+    contacts.clear();
+    if(mode.textContent!==padLabel)mode.click();
+  }
+  $('control').addEventListener('click',defaultPad);
+  select.addEventListener('change',defaultPad);
   new MutationObserver(()=>{
     const buttons=Array.from(select.options).filter(o=>o.value).map(o=>{
       const b=document.createElement('button');
