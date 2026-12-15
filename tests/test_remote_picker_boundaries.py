@@ -268,6 +268,7 @@ class BoundaryTests(unittest.TestCase):
         self.lose_marker()
         old = self.start()
         self.s.r.monitor()
+        self.assertIsNotNone(self.g.follow.request,'parent proof was never requested')
         self.assertEqual(self.g.follow.request[0],ROOT)
         self.s.visible = True  # same numeric handle now belongs to a new object
         self.tick_proof()
@@ -309,6 +310,7 @@ class BoundaryTests(unittest.TestCase):
         self.lose_marker()
         old = self.start()
         self.s.r.monitor()
+        self.assertIsNotNone(self.g.follow.request,'parent proof was never requested')
         self.assertEqual(self.g.follow.request[0],ROOT)
         self.g.follow.inspect(lambda:True)
         self.s.r.monitor()
@@ -380,6 +382,7 @@ class BoundaryTests(unittest.TestCase):
         old = self.start()
         self.assertEqual(self.g.follow.request[0],PICK)
         self.close_all()
+        self.assertIsNotNone(self.g.follow.request,'parent proof was never requested')
         self.assertEqual(self.g.follow.request[0],ROOT)
         self.returned(old)
         self.assertEqual(self.s.injected,[ROOT])
