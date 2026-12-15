@@ -138,7 +138,16 @@ async function start(){
 // A failed CSS response can still expose an empty sheet. Only start a
 // session after the browser has applied this layout and the shared palette.
 const styles=getComputedStyle(document.documentElement);
-if(styles.getPropertyValue('--nx-mobile-version').trim()==='__NXV__' &&
+const revision='__NXV__';
+function pinned(name){
+  const url='./'+name+'?v='+revision;
+  const asset=document.querySelector(name.endsWith('.js')?'script[src="'+url+'"]':'link[rel="stylesheet"][href="'+url+'"]');
+  return /^sha256-[A-Za-z0-9+/]{43}=$/.test(asset?.integrity);
+}
+// Unexpanded markers compare equal and malformed integrity metadata can
+// be ignored by the browser. Never start pairing on a raw template.
+if(/^[0-9a-f]{12}$/.test(revision) && ['app.js','mobile.css','tokens.css'].every(pinned) &&
+   styles.getPropertyValue('--nx-mobile-version').trim()===revision &&
    ['--bg','--ink'].every(key=>styles.getPropertyValue(key).trim())){
   $('#startup').remove();
   $('#screen').hidden=false;

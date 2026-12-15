@@ -26,8 +26,23 @@ const assets = new Map(
     'viewport.js',
     'surface.js',
     'mobile.css',
-  ].map((n) => [n, readFileSync(NX_PUBLIC + '/' + n)]),
+  ].map((n) => {
+    try { return [n, readFileSync(NX_PUBLIC + '/' + n)]; }
+    catch { return [n, Buffer.alloc(0)]; }
+  }),
 );
+// Match the reviewed source pin in src/nx/remote_assets.py, before
+// generating versioned URLs or SRI from the local copy.
+const source = createHash('sha256');
+for (const name of [...assets.keys()].sort()) {
+  const bytes = assets.get(name).toString('latin1').replaceAll('\r\n', '\n');
+  source.update(name + '\0').update(bytes, 'latin1').update('\0');
+}
+const complete = source.digest('hex') === 'ba58d7d11ee98bad1e9463de1b62e292ea10c8e7a079c95b0896d5e1c253ecd4';
+const assetError = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ChatGPTnx</title><main id="startup"><p>远控资源不完整，请稍后重试。首次连接请重新扫码。</p>
+<a href="./" style="display:inline-block;padding:14px">重新打开远控页</a></main></html>`;
 // One digest per asset generation. The page asks for `?v=` and gets its own
 // build injected here, so a phone cannot keep executing stale modules.
 const version = createHash('sha256')
@@ -219,12 +234,13 @@ function stream(info, values, timeout) {
 async function request(req, res) {
   res.setTimeout(15000, () => res.destroy());
   try {
-    if (req.url === '/healthz' && req.method === 'GET') return reply(res, 200, 'ok');
+    if (req.url === '/healthz' && req.method === 'GET') return complete ? reply(res, 200, 'ok') : reply(res, 503, 'invalid assets');
     const info = verify(req);
     if (!info) return req.url.includes('/v2/') ? reply(res) : reply(res, 503, waiting, 'text/html');
     const { hst, p, path, cookie } = info;
     const file = path || 'index.html';
     if (assets.has(file) && req.method === 'GET') {
+      if (!complete) return reply(res, 503, file === 'index.html' ? assetError : '', 'text/html');
       if ((info.asset !== undefined || file !== 'index.html') && info.asset !== 'v=' + version)
         return reply(res, 409, '');
       return reply(

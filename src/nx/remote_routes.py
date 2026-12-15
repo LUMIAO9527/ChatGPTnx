@@ -11,7 +11,7 @@ from websockets.sync.server import serve, ServerConnection
 from websockets.http11 import Request, Response, parse_headers, parse_line
 from websockets.datastructures import Headers
 from websockets.protocol import Protocol
-from .remote_assets import FILES
+from .remote_assets import FILES, SOURCE_SHA256, source_digest
 from .remote_auth import COOKIE_MAX_AGE
 
 WIFI_PORT = 8767
@@ -19,6 +19,10 @@ WIFI_PORT = 8767
 # digest of the assets it is actually serving, so a phone cannot keep running
 # a cached script from an older build.
 VERSION_TOKEN = b'__NXV__'
+ASSET_ERROR = '''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ChatGPTnx</title><main id="startup"><p>远控资源不完整，请稍后重试。首次连接请重新扫码。</p>
+<a href="./" style="display:inline-block;padding:14px">重新打开远控页</a></main></html>'''.encode()
 ASSET_QUERY = re.compile(r'v=[\w.-]{1,32}')
 
 
@@ -191,6 +195,8 @@ class Route:
         if self.assets is None:
             folder = self.owner.paths.resources/'remote-mobile'
             files = {name:(folder/name).read_bytes() for name in FILES}
+            if source_digest(files) != SOURCE_SHA256:
+                return None
             revision = hashlib.sha256(b''.join(files[name] for name in sorted(files))).hexdigest()[:12]
             assets = {name:data.replace(VERSION_TOKEN,revision.encode()) for name,data in files.items()}
             # Pin the entry module and styles even if a cache or older server ignores ?v.
@@ -242,13 +248,15 @@ class Route:
             if not post and path.startswith('/') and name in FILES:
                 mime = {'html':'text/html','js':'text/javascript','css':'text/css'}[name.split('.')[-1]]
                 try:
-                    version, assets = self.static()
-                    if (query or name != 'index.html') and query != version:
-                        return self.reply(409,b'',mime)
-                    body = assets[name]
-                except (OSError, KeyError):
-                    return self.reply(404)
-                return self.reply(200,body,mime)
+                    snapshot = self.static()
+                except OSError:
+                    snapshot = None
+                if snapshot is None:
+                    return self.reply(503,ASSET_ERROR if name=='index.html' else b'',mime)
+                version, assets = snapshot
+                if (query or name != 'index.html') and query != version:
+                    return self.reply(409,b'',mime)
+                return self.reply(200,assets[name],mime)
             if not path.startswith('/v2/'):
                 return self.reply(404)
             data = json.loads(req.body) if post else {}

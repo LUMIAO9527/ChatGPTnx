@@ -82,6 +82,37 @@ class AssetTests(unittest.TestCase):
         finally:
             c.close()
 
+    def test_reviewed_source_pin_matches_both_servers_and_line_endings(self):
+        from nx.remote_assets import FILES, SOURCE_SHA256, source_digest
+        root = Path(__file__).resolve().parents[1]
+        relay = (root/'tools/nx-relay/server.mjs').read_text(encoding='utf-8')
+        self.assertIn("source.digest('hex') === '"+SOURCE_SHA256+"'",relay)
+        mobile = self.route.owner.paths.resources/'remote-mobile'
+        files = {n:(mobile/n).read_bytes().replace(b'\r\n',b'\n') for n in FILES}
+        self.assertEqual(source_digest(files),SOURCE_SHA256)
+        self.assertEqual(source_digest({n:b.replace(b'\n',b'\r\n') for n,b in files.items()}),SOURCE_SHA256)
+
+    def test_source_damage_rejected_before_version_and_sri_are_generated(self):
+        from nx.remote_assets import FILES
+        for name in FILES:
+            path = self.route.owner.paths.resources/'remote-mobile'/name
+            data = path.read_bytes()
+            mid = len(data)//2
+            for broken in (None,b'',data[:-16],data[:mid]+data[mid+16:]):
+                with self.subTest(name=name,size=None if broken is None else len(broken)):
+                    if broken is None:
+                        path.unlink()
+                    else:
+                        path.write_bytes(broken)
+                    code,headers,body = self.get('/')
+                    self.assertEqual(code,503)
+                    self.assertIn('no-store',headers['Cache-Control'])
+                    self.assertIn(b'href="./"',body)
+                    self.assertNotIn(b'<script',body)
+                    self.assertEqual(self.get('/app.js?v=0123456789ab')[::2],(503,b''))
+                    path.write_bytes(data)
+        self.assertEqual(self.get('/')[0],200)
+
     def test_assets_are_uncacheable_and_versioned_by_content(self):
         code,headers,body = self.get('/')
         self.assertEqual(code,200)

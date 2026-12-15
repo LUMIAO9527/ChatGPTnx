@@ -35,3 +35,9 @@
 在 tools/nx-relay 执行 `npm ci --ignore-scripts`，回到仓库根目录设置 NX_RELAY_E2E=1 与 NX_BROWSER 为 Chromium 可执行文件路径。运行 `py -B -m unittest discover -s tests -p "test_remote_relay*.py"`。测试用临时 TLS 转发器和临时证书，Chromium 仅放行该公钥，不写系统信任库。
 
 运行 `node --test tests/remote_wss_player.mjs` 可检查断帧、遮罩和解码失败时的行为。要实测 WGC 和 Quick Sync，请先构建采集库，并设置 `NX_BUILD_ROOT` 指向含 resources 的构建目录，再设置 `NX_WSS_E2E=1` 并运行上述 TLS 回环测试。测试只向回环中继发送自建动画窗口，控制事件在测试中截获。
+
+### 手机页面资源校验
+
+桌面和中继在生成版本号与 SRI 前，按源码的独立 SHA-256 核对 11 个文件。只对该校验统一 LF 与 CRLF。缺文件或内容不符时仅显示手动恢复页，中继健康检查返回 503。
+
+修改手机页面后，先审阅完整源码，再从仓库根目录运行 `python -B src/nx/remote_assets.py`，将结果同步到该文件的 `SOURCE_SHA256` 和 `tools/nx-relay/server.mjs` 的 `complete` 比较值。不要在启动时或根据部署目录自动刷新校验值。发布时保持同一提交的服务端和全部静态资源一起切换。
