@@ -183,6 +183,27 @@ def run(browser, width, height, native):
         page.evaluate("delete document.hidden;document.dispatchEvent(new Event('visibilitychange'))")
         page.wait_for_selector('#choices button')
         activate()
+        # A Back already queued at selection must not combine with a
+        # two-entry traversal and go past the remote page to #prior.
+        for order,target in [('select-back','second'),('back-select','fixture')]:
+            page.tap('#full')
+            page.wait_for_timeout(220)
+            page.tap('#pick')
+            page.wait_for_selector('#picker')
+            left,top,w,h=box('plane')
+            before=len(messages('tap'))
+            touch('Start',(left+w/2,top+h/2))
+            page.evaluate('''([order,target])=>{
+                const s=document.querySelector('#windows');
+                if(order==='back-select')history.back();
+                s.value=target;s.dispatchEvent(new Event('change',{bubbles:true}));
+                if(order==='select-back')history.back();
+            }''',[order,target])
+            touch('End')
+            page.wait_for_selector('#keyboard:enabled')
+            page.wait_for_timeout(250)
+            check(order,not full() and page.evaluate('!history.state?.nxLayer&&!location.hash') and
+                  len(messages('tap'))==before and messages('acquire')[-1]['windowId']==target)
         page.tap('#pad')
         page.wait_for_selector('#pointer',state='hidden')
         page.tap('#full')

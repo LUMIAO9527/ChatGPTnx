@@ -4,24 +4,39 @@ export function surface(){
   const fullscreen=()=>document.fullscreenElement===page||page.classList.contains('immersive');
   // Mirror only the two in-page layers in history. A normal page has
   // no guard entry. Never traverse history that belongs to another page.
-  let depth=0;
+  let depth=0,cleanup,exiting=false;
   function layers(){
-    if(!fullscreen()&&page.classList.contains('choosing'))page.classList.remove('choosing');
+    cancelAnimationFrame(cleanup);
+    if(!fullscreen()){
+      exiting=false;
+      if(page.classList.contains('choosing'))page.classList.remove('choosing');
+    }
+    if(exiting)return;
     const next=fullscreen()?(page.classList.contains('choosing')?2:1):0;
-    if(next<depth&&history.state?.nxLayer===depth)history.go(next-depth);
+    // A concurrent browser Back may already be traversing the history.
+    // Retire only one owned entry, then reconcile at the next popstate.
+    if(next<depth){
+      cleanup=requestAnimationFrame(()=>{
+        if(history.state?.nxLayer===depth)history.back();
+      });
+    }
     while(depth<next)history.pushState({nxLayer:++depth},'');
-    depth=next;
   }
   addEventListener('popstate',()=>{
-    if(!depth)return;
     const next=history.state?.nxLayer||0;
     if(next>=depth)return;
+    cancelAnimationFrame(cleanup);
     depth=next;
-    page.classList.remove('choosing');
+    if(page.classList.contains('choosing'))page.classList.remove('choosing');
     if(!depth){
       page.classList.remove('immersive');
-      if(document.fullscreenElement===page)document.exitFullscreen().catch(()=>{});
+      if(document.fullscreenElement===page){
+        // Until fullscreenchange the browser still reports :fullscreen.
+        exiting=true;
+        document.exitFullscreen().catch(()=>{exiting=false;layers()});
+      }
     }
+    layers();
   });
   document.addEventListener('fullscreenchange',layers);
   new MutationObserver(layers).observe(page,{attributeFilter:['class']});
