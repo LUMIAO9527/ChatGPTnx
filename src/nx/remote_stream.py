@@ -1,4 +1,4 @@
-"""Control and frames use distinct WS threads. No input replay or frame queue."""
+"""Distinct control and frames WS threads. JPEG stop-and-wait, bounded H.264 ACKs."""
 import io
 import threading
 from contextlib import ExitStack
@@ -9,6 +9,7 @@ import struct
 import time
 from . import remote_input as inputs, remote_rtc as rtc
 from .remote_capture import capture
+from . import remote_wss_video
 from .remote_auth import token
 from .remote_windows import require, geometry, catalogue, Grant, unlocked, Display
 
@@ -330,6 +331,7 @@ class Streams:
         threading.Thread(target=self.notify_control,args=(g,),daemon=True,name='nx-notify').start()
         version = None
         attempt = hello.get('rtc')=='rtc-v1'
+        video = remote_wss_video.offered(ws,hello)
         with ExitStack() as stack:
             while True:
                 peer = g.peer
@@ -417,6 +419,12 @@ class Streams:
                     with self.lock:
                         if self.grant is g:
                             rtc.upgrade(self,g,True)
+                if video and g.peer is None and self.grant is g and g.stream is ws:
+                    stack.close()
+                    version = cached = None
+                    counter, video = remote_wss_video.Video(self,g,ws,counter).run()
+                    start = time.monotonic()
+                    continue
                 elapsed = time.monotonic()-start
                 edge = 720 if elapsed>.5 else 960 if elapsed>.15 or len(data)>200000 else (1280 if counter>45 else 960)
                 time.sleep(max(0,(.125 if elapsed>.15 else .065)-elapsed))

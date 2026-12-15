@@ -62,7 +62,7 @@ def wait(fn):
 
 @unittest.skipUnless(os.getenv('NX_RELAY_E2E'),'requires Node 22, npm ci and NX_BROWSER')
 class Loopback(unittest.TestCase):
-    def test_approved_phone_survives_network_loss(self):
+    def paired(self):
         from playwright.sync_api import sync_playwright
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         pin = cert(root)
@@ -153,9 +153,15 @@ class Loopback(unittest.TestCase):
             self.assertTrue(hmac.compare_digest(server['credential'],base64.b64encode(mac).decode()))
             self.assertIn('turn:127.0.0.1:3478?transport=tcp',server['urls'])
         self.assertTrue(r.request()['devices'][0]['live'])
+        return r,page,session,control,get,origin
+
+    def test_approved_phone_survives_network_loss(self):
+        r,page,session,control,get,origin = self.paired()
         r.supported = True
         from nx.remote_control import Authority
-        grant = Mock(pause=0,authority=Authority(),wid='fixture',item=(11,1,4242,0,'Terminal',WINDOWSTERMINAL),lease=None,
+        # A missing encoder must return to the JPEG-only capture fixture.
+        self.enterContext(patch('nx.remote_wss_video.encoder',side_effect=OSError))
+        grant = Mock(peer=None,pause=0,authority=Authority(),wid='fixture',item=(11,1,4242,0,'Terminal',WINDOWSTERMINAL),lease=None,
                      stream=None,control=True,deadline=time.monotonic()+60,frames={},bounds=None)
         grant.close.side_effect = grant.authority.terminate
         self.enterContext(patch('nx.remote_stream.catalogue',return_value={'fixture':grant.item}))
@@ -194,3 +200,93 @@ class Loopback(unittest.TestCase):
         wait(lambda:get(session['slot'].base[len(origin):])==200)
         page.reload()
         page.wait_for_selector('#link.live')
+
+    @unittest.skipUnless(os.getenv('NX_WSS_E2E'),'requires WGC + Quick Sync on a desktop')
+    def test_encrypted_video_and_decoder_fallback(self):
+        from nx.remote_windows import identity
+        from nx.remote_relay import Task
+        import json
+        r,page,session,control,_,_ = self.paired()
+        root = Path(os.environ['NX_BUILD_ROOT'])/'resources'
+        r.paths.resources = root
+        page.evaluate('window.RTCPeerConnection=undefined')
+        # Keep the real TLS relay and slot encryption, but never inject OS input.
+        r.supported = True
+        child = subprocess.Popen([sys.executable,'-B',str(ROOT/'tests/remote_wss_fixture.py')],
+                                 stdout=subprocess.PIPE,stdin=subprocess.PIPE,creationflags=subprocess.CREATE_NO_WINDOW)
+        self.addCleanup(child.stdout.close)
+        self.addCleanup(child.wait,timeout=5)
+        self.addCleanup(child.stdin.close)
+        hwnd = int(child.stdout.readline())
+        item = identity(hwnd)
+        self.enterContext(patch('nx.remote_stream.observe'))
+        self.enterContext(patch('nx.remote_stream.catalogue',return_value={'synthetic':item}))
+        self.enterContext(patch('nx.remote_stream.inputs.acquire'))
+        self.enterContext(patch('nx.remote_stream.inputs.check'))
+        received = []
+        def execute(grant,msg):
+            received.append(time.time_ns()/1e6)
+            grant.seq = msg['seq']
+            return True
+        self.enterContext(patch('nx.remote_stream.inputs.execute',execute))
+        rows = []
+        send = Task.send
+        def count(task,data):
+            if task.request.path=='/v2/frames':
+                meta = json.loads(data[4:4+int.from_bytes(data[:4],'big')])
+                rows.append((time.monotonic(),meta.get('video'),len(data)+16,meta.get('encodeUs')))
+            return send(task,data)
+        self.enterContext(patch.object(Task,'send',count))
+        page.evaluate("""()=>{
+            window.draws=[];window.jpeg=[];
+            const draw=CanvasRenderingContext2D.prototype.drawImage;
+            CanvasRenderingContext2D.prototype.drawImage=function(source,...args){
+                const value=draw.call(this,source,...args);
+                (source instanceof VideoFrame?draws:jpeg).push(performance.now());
+                return value;
+            };
+        }""")
+        page.click('#view')
+        page.wait_for_selector('#windows option[value=synthetic]',state='attached')
+        page.evaluate('window.begin=performance.now()')
+        page.select_option('#windows','synthetic')
+        page.wait_for_selector('#keyboard:enabled',state='attached')
+        wait(lambda:len(rows)>4)
+        self.assertIn('annexb-v1',[r[1] for r in rows])
+        wait(lambda:page.evaluate('draws.length>=120'))
+        self.assertIs(session['channels']['/v2/control'],control)
+        self.assertIsNotNone(r.grant.lease)
+        page.evaluate('''()=>{
+            window.touchAt=null;
+            document.querySelector('#pad').addEventListener('pointerup',()=>window.touchAt=performance.timeOrigin+performance.now(),{once:true,capture:true});
+        }''')
+        page.click('#pad')
+        wait(lambda:received)
+        print('loopback pointerup to stub input ms',round(received[0]-page.evaluate('touchAt'),1))
+        draws,jpegs,start = page.evaluate('[draws,jpeg,begin]')
+        video = [row for row in rows if row[1]]
+        self.assertTrue(jpegs and jpegs[0]<draws[0])
+        self.assertTrue(all(row[2]<=262144 for row in video))
+        fps = (len(draws)-11)*1000/(draws[-1]-draws[10])
+        rate = sum(row[2] for row in video[:-1])*8/(video[-1][0]-video[0][0])/1e6
+        print('WSS synthetic draws',len(draws),'first JPEG/H264 ms',round(jpegs[0]-start,1),
+              round(draws[0]-start,1),'fps',round(fps,2),'encrypted Mbps',round(rate,3))
+        self.assertLess(rate,1.55)
+        self.assertGreater(fps,14)
+        # Decoder failure must not close either channel or lose the existing lease.
+        grant = r.grant
+        lease,ws = grant.lease,grant.stream
+        page.evaluate("""()=>{
+            window.failAt=performance.now();
+            window.before=jpeg.length;
+            VideoDecoder.prototype.decode=()=>{throw Error('fixture')};
+        }""")
+        wait(lambda:page.evaluate('jpeg.length>=before+3'))
+        print('fallback ms',page.evaluate('Math.round(jpeg[before]-failAt)'))
+        self.assertIs(r.grant,grant)
+        self.assertEqual(grant.lease,lease)
+        self.assertIs(grant.stream,ws)
+        self.assertIsNone(rows[-1][1])
+        r.request('revoke',dict(deviceId=session['device']))
+        wait(lambda:r.grant is None)
+        page.wait_for_selector('#link.live',state='detached')

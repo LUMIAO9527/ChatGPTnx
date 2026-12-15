@@ -2,12 +2,84 @@ import {keyboard} from './keyboard.js?v=__NXV__';
 const $=s=>document.querySelector(s);
 import {viewport,tools} from './viewport.js?v=__NXV__';
 import {playback} from './rtc.js?v=__NXV__';
+import {relay} from './relay.js?v=__NXV__';
+
+const protocol='annexb-v1';
+const config={codec:'avc1.42401F',codedWidth:1056,codedHeight:704,
+  hardwareAcceleration:'prefer-hardware',optimizeForLatency:true};
+async function capability(){
+  if(!relay||!isSecureContext||!window.VideoDecoder||!window.EncodedVideoChunk)return;
+  try{
+    if(!(await VideoDecoder.isConfigSupported(config)).supported)config.hardwareAcceleration='no-preference';
+    if((await VideoDecoder.isConfigSupported(config)).supported)return {video:protocol,codec:config.codec};
+  }catch{}
+}
+
+// ACK in decode order after painting. Cancel both decoder and queued animation
+// callbacks when an authority boundary changes, even on a stalled background tab.
+export function annexPlayer(ack,valid,draw){
+  let decoder,last,epoch,protection,disabled=false,timer;
+  const pending=new Map();
+  function reset(action){
+    clearTimeout(timer);
+    const old=decoder;decoder=null;
+    if(old&&old.state!=='closed')old.close();
+    if(action==='jpeg')disabled=true;
+    for(const [id,row] of pending){
+      cancelAnimationFrame(row.raf);row.image?.close();
+      if(action)ack(id,action);
+    }
+    pending.clear();last=null;
+  }
+  function watchdog(){
+    clearTimeout(timer);
+    if(pending.size)timer=setTimeout(()=>reset('jpeg'),750);
+  }
+  function init(meta){
+    const current=new VideoDecoder({
+      error(){if(decoder===current)reset('jpeg')},
+      output(image){
+        if(decoder!==current){image.close();return}
+        const id=Math.round(image.timestamp/55556),row=pending.get(id);
+        if(!row||row.image){image.close();reset('jpeg');return}
+        row.image=image;
+        row.raf=requestAnimationFrame(()=>{
+          if(decoder!==current)return;
+          if(!valid(row.meta)){reset('idr');return}
+          if(pending.keys().next().value!==id){reset('jpeg');return}
+          try{draw(row.meta,image)}
+          catch{reset('jpeg');return}
+          image.close();pending.delete(id);ack(id);watchdog();
+        });
+      }
+    });
+    decoder=current;epoch=meta.epoch;protection=meta.protection;
+    current.configure(config);
+  }
+  function push(meta,bytes){
+    const id=meta.frameId;
+    if(disabled){ack(id,'jpeg');return}
+    if(!valid(meta)){reset('idr');ack(id,'idr');return}
+    if(decoder&&(epoch!==meta.epoch||protection!==meta.protection||id!==last+1))reset('idr');
+    if(!decoder&&!meta.key){ack(id,'idr');return}
+    pending.set(id,{meta});last=id;
+    try{
+      if(meta.video!==protocol||meta.codec!==config.codec||pending.size>3)throw Error();
+      if(!decoder)init(meta);
+      if(pending.size===1)watchdog();
+      decoder.decode(new EncodedVideoChunk({type:meta.key?'key':'delta',
+        timestamp:id*55556,duration:55556,data:bytes}));
+    }catch{reset('jpeg')}
+  }
+  return {push,reset};
+}
 
 export function windows(socket,command,note){
   const page=$('#screen'),selector=$('#windows'),canvas=$('canvas'),stop=$('#control'),refresh=$('#refresh');
   let closing,leaving=false,frames,frame,lease,seq=0,choices=[],active='',ack,watch;
   const video=$('video'),show=tools();
-  let moving=0,rtcLive=false;
+  let moving=0,rtcLive=false,annex,offer;
+  capability().then(value=>offer=value);
   const player=playback(video,command,m=>present(m,true),m=>api.message(m),()=>{
     if(rtcLive){frame=null;setLease(null)}
     rtcLive=false;
@@ -84,6 +156,8 @@ export function windows(socket,command,note){
   let control,countdown,masked=false;
   function authority(m){
     if(!active||m.windowId!==active||!m.state||m.revision<control?.revision)return;
+    if(m.masked||m.state==='TERMINATED'||(lease&&m.state!=='CONTROLLING')||
+       (control&&m.protection!==control.protection))annex?.reset('idr');
     control=m;
     clearInterval(countdown);
     if(masked!==m.masked)player.mask(m.masked);
@@ -117,6 +191,7 @@ export function windows(socket,command,note){
     };
   }
   function leave(disconnected=false){
+    annex?.reset();annex=null;
     player.close();rtcLive=false;$('#bar').hidden=true;page.classList.remove('keys','immersive','choosing');
     if(document.fullscreenElement===page)document.exitFullscreen().catch(()=>{});
     control=null;masked=false;capsule.hidden=true;clearInterval(countdown);
@@ -163,7 +238,8 @@ export function windows(socket,command,note){
   function open(){
     if(closing||leaving||page.hidden||!selector.value||active)return;
     active=selector.value;stop.disabled=false;
-    const ws=frames=socket('frames',{windowId:active,rtc:window.RTCPeerConnection?'rtc-v1':undefined});
+    const selectedOffer=offer;
+    const ws=frames=socket('frames',{...selectedOffer,windowId:active,rtc:window.RTCPeerConnection?'rtc-v1':undefined});
     ws.binaryType='arraybuffer';
     const lost=()=>{
       if(ws!==frames)return;
@@ -171,22 +247,34 @@ export function windows(socket,command,note){
     };
     watch=setTimeout(lost,18000);
     ws.onerror=ws.onclose=lost;
+    const valid=meta=>ws===frames&&!masked&&!rtcLive&&control?.state!=='TERMINATED'&&
+      !(meta.protection<control?.protection);
+    const ackFrame=(ack,video)=>{if(ws===frames)ws.send(JSON.stringify({ack,video}))};
+    function paint(meta,image){
+      const [l,t,w,h]=meta.contentRect||[0,0,image.width,image.height];
+      if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
+      canvas.getContext('2d').drawImage(image,l,t,w,h,0,0,w,h);
+      present({...meta,size:meta.size||meta.encoded},false);
+      clearTimeout(watch);watch=setTimeout(lost,10000);
+    }
+    const decoder=annex=annexPlayer(ackFrame,valid,paint);
     ws.onmessage=async e=>{
+      if(ws!==frames)return;
       try{
         const len=new DataView(e.data).getUint32(0);
         const meta=JSON.parse(new TextDecoder().decode(new Uint8Array(e.data,4,len)));
+        if(meta.video){
+          if(!selectedOffer){ackFrame(meta.frameId,'jpeg');return}
+          decoder.push(meta,new Uint8Array(e.data,4+len));return;
+        }
+        decoder.reset();
         const image=await createImageBitmap(new Blob([e.data.slice(4+len)],{type:'image/jpeg'}));
         if(ws!==frames){image.close();return}
         if(masked||meta.protection<control?.protection){
           image.close();ws.send(JSON.stringify({ack:meta.frameId}));return;
         }
-        if(canvas.width!==image.width||canvas.height!==image.height){
-          canvas.width=image.width;canvas.height=image.height;
-        }
-        canvas.getContext('2d').drawImage(image,0,0);image.close();
-        present({...meta,size:meta.size||meta.encoded},false);
-        clearTimeout(watch);watch=setTimeout(lost,10000);
-        ws.send(JSON.stringify({ack:meta.frameId}));
+        try{paint(meta,image)}finally{image.close()}
+        ackFrame(meta.frameId);
       }catch{lost()}
     };
   }

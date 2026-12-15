@@ -78,6 +78,7 @@ class Restart(unittest.TestCase):
         bridge.switch.return_value = dict(ok=True)
         return remote
 
+    @patch.dict(os.environ,NX_WSS_H264='0')  # This catalogue test stubs only JPEG capture.
     def test_real_windows_survive_a_desktop_restart_without_a_new_scan(self):
         if not CAPTURE.is_file():
             self.skipTest('nx_capture.dll has not been built')
