@@ -109,15 +109,32 @@ class ModelTests(test_core.Fixture):
                 test_core.atomic_bytes(self.paths.auth,
                                        read_credential_bytes(self.paths.snapshot(args[-1])))
         self.service.runner = runner
+        # A model refusal must be confirmed by quota fetched at or after it.
+        refusal = event()
         self.refresh()
         self.service.set_preferences(dict(auto_relay=True, task_continuation=True))
-        e = register(self.service, event())
+        e = register(self.service, refusal)
         self.assertTrue(self.service.auto_relay_on_usage_limit(A, [e])['accepted'])
         self.wait()
         self.assertTrue(self.service.last_result['ok'], self.service.last_error)
         self.assertEqual(self.accounts.current(), B)
         self.assertEqual(self.service.resumer.rows()[0]['target'], B)
         self.assertEqual(self.service.resumer.summary()['phase'], 'resuming')
+
+    def test_quota_before_model_refusal_requires_confirmation(self):
+        now = int(time.time())
+        with patch('time.time', return_value=now-1):
+            self.refresh()
+        self.service.set_preferences(dict(auto_relay=True, task_continuation=True))
+        with patch('time.time', return_value=now):
+            e = register(self.service, event())
+            account = next(a for a in self.service.get_data()['accounts'] if a['email']==A)
+            self.assertEqual((account['fetched_at'], e['created_at']), (now-1, now))
+            with patch.object(self.service, '_switch') as switch:
+                result = self.service.auto_relay_on_usage_limit(A, [e])
+                self.assertFalse(result['accepted'])
+                self.assertEqual(result['reason'], 'confirm_quota')
+                switch.assert_not_called()
 
     def test_rank_exclude_stop_and_retire(self):
         self.refresh()
