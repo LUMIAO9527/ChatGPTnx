@@ -83,8 +83,7 @@ def run(browser,sim):
               window.unhold=()=>{hold=false;deferred.splice(0).forEach(f=>raf(f))};
             }""")
             page.goto(remote.url)
-            page.wait_for_selector('#panel article')
-            page.click('#view')
+            page.wait_for_selector('#screen')
             wait("document.querySelector('#windows option[value=app]')!==null")
             page.select_option('#windows','app')
             page.wait_for_selector('#keyboard:enabled')
