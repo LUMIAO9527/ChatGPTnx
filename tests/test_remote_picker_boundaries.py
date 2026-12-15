@@ -343,6 +343,40 @@ class BoundaryTests(unittest.TestCase):
         self.assertNotEqual(self.g.lease,old['leaseId'])
         self.assertEqual(s.injected,[ROOT,PICK])
 
+    def test_marker_close_physical_takeover_during_parent_probe(self):
+        s = self.s
+        self.lose_marker()
+        old = self.start()
+        s.r.monitor()
+        self.assertIsNotNone(self.g.follow.request)
+        raw(s.a,17,Mouse(buttons=1))
+        self.tick_proof()
+        self.no_replay(old)
+        self.assertEqual(s.a.state,State.LOCAL_BUSY)
+        self.g.bounds,self.g.size = win.geometry(ROOT,SIZE),SIZE
+        self.g.frames[1] = time.monotonic()
+        picker.frame_fields(self.g,1)
+        self.assertEqual(s.request('acquire')['type'],'rejected')
+        self.assertEqual(s.request('resume')['type'],'rejected')
+        self.assertIsNone(self.g.lease)
+        self.assertEqual(s.injected,[ROOT])
+
+    def test_marker_close_parent_identity_changed(self):
+        self.lose_marker()
+        old = self.start()
+        self.assertIs(self.s.r.grant,self.g)
+        win.win32security.LookupAccountName = lambda *_:('replacement-sid',)
+        self.s.r.monitor()
+        self.assertIsNone(self.s.r.grant)
+        self.no_replay(old)
+
+    def test_marker_close_unknown_hwnd_state_not_treated_as_destroyed(self):
+        self.lose_marker()
+        win.gui.IsWindow = lambda h:None
+        old = self.start()
+        self.assertIsNone(self.s.r.grant)
+        self.no_replay(old)
+
     def test_marker_close_during_root_read_discards_pre_transition_image(self):
         s = self.s
         self.lose_marker()
