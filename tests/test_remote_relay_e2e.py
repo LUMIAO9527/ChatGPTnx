@@ -133,6 +133,7 @@ class Loopback(unittest.TestCase):
         self.assertFalse(r.auth.sessions)
         r.request('allow',dict(id=pending[0]['id'],write=True))
         page.wait_for_selector('#link.live')
+        page.click('#home')
         page.locator('#panel button.primary').first.click()
         page.wait_for_selector('text=已受理切换')
         r.bridge.switch.assert_called_once()
