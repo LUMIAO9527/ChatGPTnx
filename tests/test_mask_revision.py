@@ -249,6 +249,7 @@ class Screen(unittest.TestCase):
     def test_rtc_video_drops_inflight_and_allows_current(self):
         # The second read straddles the mask, so only reads 1 and 3 may reach the queue.
         self.wss()
+        self.g.frame_binding = True
         p = self.peer()
         reads = []
         rows = []
@@ -258,7 +259,9 @@ class Screen(unittest.TestCase):
                 data,gate = p.queue.get_nowait()
                 rows.append(unpack(data)['data'])
                 self.assertEqual(gate,self.a.protection)
-                claim = dict(type='acquire',windowId=self.g.wid,epoch=self.g.epoch,frameId=1)
+                self.assertEqual(rows[-1]['frameBinding'],'protection-v1')
+                claim = dict(type='acquire',windowId=self.g.wid,epoch=self.g.epoch,frameId=1,
+                             protection=gate.version)
                 self.assertEqual(self.rtc(claim)['type'],'acquired')
                 self.old = self.message()
                 self.short_mask()
@@ -338,3 +341,86 @@ class Screen(unittest.TestCase):
         claim = dict(type='acquire',windowId=self.g.wid,epoch=self.g.epoch)
         self.assertEqual(self.command(claim)['type'],'rejected')
         self.assertEqual(self.command(dict(claim,frameId=1))['type'],'rejected')
+
+    def test_jpeg_negotiation_and_old_read(self):
+        g = self.g
+        calls = []
+        def source(resources,target,*,monitor,overlay):
+            self.assertTrue(monitor)
+            self.assertEqual(target,42)
+            def read():
+                calls.append(self.a.protection.version)
+                if len(calls)==1:
+                    self.short_mask()
+                return NS(size=sim.SIZE),len(calls)
+            return nullcontext(read)
+        sent = []
+        self.media.send.side_effect = lambda _:None
+        def packet(image,header,edge):
+            sent.append(header)
+            return b'ok'
+        def ack(timeout):
+            g.stream = None
+            return json.dumps(dict(ack=sent[-1]['frameId']))
+        self.media.recv.side_effect = ack
+        with patch.object(sim.stream,'capture',source),patch.object(sim.stream,'packet',packet):
+            self.r.frames(self.media,dict(windowId=g.wid,frameBinding='protection-v1'))
+        self.assertEqual(calls,[1,2])
+        self.assertEqual(len(sent),1)
+        self.assertEqual(sent[0]['timestamp'],2)
+        self.assertEqual(sent[0]['frameBinding'],'protection-v1')
+        self.assertEqual(sent[0]['protection'],2)
+
+    def test_legacy_unbound_initial_no_cursor_without_frame(self):
+        self.wss()
+        self.assertNotIn('frameBinding',self.sent[0])
+        answer = self.command(dict(type='acquire',windowId=self.g.wid,epoch=self.g.epoch))
+        self.assertEqual(answer['type'],'acquired')
+        self.assertFalse('cursor' in answer)
+
+    def test_rejected_late_input_consumes_one_sequence_only(self):
+        old = self.begin()
+        self.short_mask()
+        self.wss()
+        current = dict(self.message(),seq=2)
+        for msg in (old,old):
+            self.assertEqual(self.command(msg)['type'],'rejected')
+        self.assertEqual(self.g.seq,1)
+        self.assertEqual(self.command(current)['type'],'ack')
+        self.assertEqual(self.f.injected,[sim.OTHER])
+
+    def test_safe_to_unsafe_between_check_and_injection(self):
+        msg = self.begin()
+        original = sim.inp.hit
+        def changed(*args):
+            result = original(*args)
+            self.a.block()
+            return result
+        with patch.object(sim.inp,'hit',side_effect=changed):
+            self.assertEqual(self.command(msg)['type'],'rejected')
+        self.assertFalse(self.f.injected)
+        self.assertEqual(self.g.lease,msg['leaseId'])
+        self.a.publish(self.a.protection.version,sim.ROOT,True)
+        self.wss()
+        self.assertEqual(self.command(self.message())['type'],'ack')
+
+    def test_same_foreground_short_mask_old_legacy_message(self):
+        msg = self.begin()
+        del msg['generation'],msg['protection']
+        self.short_mask(sim.ROOT)
+        self.assertEqual(self.command(msg)['type'],'rejected')
+        self.assertFalse(self.f.injected)
+        self.wss()
+        self.assertEqual(self.command(self.message())['type'],'ack')
+
+    def test_selector_stays_stricter_than_legacy_display(self):
+        f = sim.SingleWindow()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        before = f.g.follow.fields()
+        self.assertEqual(f.request('tap',protection=None)['type'],'rejected')
+        self.assertEqual(f.request('tap',generation=None)['type'],'rejected')
+        self.assertFalse(f.injected)
+        f.a.release()
+        self.assertEqual(f.request('acquire',shown=None)['type'],'rejected')
+        self.assertEqual(f.g.follow.fields(),before)

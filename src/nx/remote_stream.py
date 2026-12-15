@@ -11,7 +11,7 @@ from . import remote_input as inputs, remote_rtc as rtc
 from .remote_capture import capture, supports_overlay
 from . import remote_wss_video, remote_picker, remote_cursor
 from .remote_auth import token
-from .remote_windows import require, geometry, catalogue, Grant, unlocked, Display
+from .remote_windows import require, geometry, catalogue, Grant, unlocked, Display, FRAME_BINDING, record_frame, fresh_frame
 
 
 def packet(image, header, edge):
@@ -44,6 +44,8 @@ class Streams:
     def live(self, session):
         self.auth.expire()
         require(any(s is session for s in self.auth.sessions.values()))
+        if self.grant and self.grant.session is session:
+            require(session.get('write') is True)
 
     def stop_window(self):
         grant,self.grant = self.grant,None
@@ -290,9 +292,10 @@ class Streams:
             with a.gate:
                 a.ready()
                 generation, protection = a.generation, a.protection
-                if (not g.frames or (follow and not follow.shown(msg)) or msg.get('epoch') != g.epoch or not protection.safe
+                if (not fresh_frame(g,msg,protection,time.monotonic(),claim=True)
+                        or (follow and not follow.shown(msg)) or msg.get('epoch') != g.epoch
                         or msg.get('windowId',g.wid if resume else None) != g.wid
-                        or (resume or a.confirm) and msg.get('generation') != generation
+                        or (resume or a.confirm or 'generation' in msg) and msg.get('generation') != generation
                         or a.state != (State.LOCAL_READY if resume else State.VIEWING)):
                     return reject('unavailable')
             try:
@@ -357,6 +360,7 @@ class Streams:
                 g.follow = remote_picker.Follow(g,channel)
             g.refresh()
             g.stream = ws
+            g.frame_binding = hello.get('frameBinding')==FRAME_BINDING and not getattr(g,'follow',None)
             g.epoch = token()
         start = time.monotonic()
         edge, counter = 960,0
@@ -464,9 +468,8 @@ class Streams:
                         continue
                     start = time.monotonic()
                     ws.session["seen"] = time.time()
-                    g.frames[counter] = start
-                    while len(g.frames)>12:
-                        del g.frames[next(iter(g.frames))]
+                    if not record_frame(g,counter,start,protection,12):
+                        continue
                 if (item,epoch,protection) != (g.item,g.epoch,a.protection) or a.state == State.TERMINATED:
                     continue
                 ws.send(data)
