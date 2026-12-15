@@ -9,7 +9,7 @@ import threading
 import time
 from types import SimpleNamespace
 
-from websockets.sync.client import connect
+from websockets.sync.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
 
 from .remote_relay_crypto import Slot, decode, encode
@@ -17,11 +17,47 @@ from .remote_routes import dispatch
 from .remote_windows import require, unlocked
 
 
+class _RelayConnection(ClientConnection):
+    """Keep the TLS socket single-threaded until the Upgrade request is sent."""
+
+    def __init__(self,*args,**kwargs):
+        # websockets 16 starts its reader inside the base constructor, before
+        # handshake(). Concurrent initial SSL_read / SSL_write can lose the
+        # Upgrade request on Windows TLS 1.3. Only gate the first read.
+        self._first_write = threading.Event()
+        super().__init__(*args,**kwargs)
+
+    def recv_events(self):
+        self._first_write.wait()
+        super().recv_events()
+
+    def send_data(self):
+        super().send_data()
+        if not self._first_write.is_set():
+            self._first_write.set()
+
+    def close_socket(self):
+        self._first_write.set()
+        super().close_socket()
+
+    def handshake(self,*args,**kwargs):
+        try:
+            super().handshake(*args,**kwargs)
+        except Exception:
+            raise  # connect() closes the socket and joins the reader.
+        except BaseException:
+            # Cancellation can also interrupt the first write.
+            self.close_socket()
+            self.recv_events_thread.join()
+            raise
+
+
 def dial(origin, channel):
     logger = logging.Logger('relay')
     logger.disabled = True
     ws = connect('wss'+origin[5:]+'/_relay/'+channel, subprotocols=['nx.relay.v1'],
-                 proxy=None, compression=None, open_timeout=5, close_timeout=1,
+                 create_connection=_RelayConnection, proxy=None, compression=None,
+                 open_timeout=5, close_timeout=1,
                  ping_interval=2, ping_timeout=4, max_size=131072, max_queue=8, logger=logger)
     if ws.subprotocol!='nx.relay.v1':
         ws.close()

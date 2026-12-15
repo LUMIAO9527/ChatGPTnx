@@ -1,8 +1,10 @@
 """Deterministic transport and lifecycle checks, independent of the public network."""
 import json
+import queue
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import time
 import unittest
@@ -14,9 +16,83 @@ from PIL import Image
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
 from nx.remote import Remote
 from nx.remote_auth import digest, token
-from nx.remote_relay import RelayRoute, Link, Task
+from nx.remote_relay import RelayRoute, Link, Task, dial
 from nx.remote_relay_crypto import Slot, canonical, encode, identity
 from nx.remote_stream import packet
+
+
+class RelayHandshake(unittest.TestCase):
+    def connection(self,channel='frames'):
+        from websockets.client import ClientProtocol
+        from websockets.sync.client import ClientConnection
+        from websockets.uri import parse_uri
+        with patch('nx.remote_relay.connect',return_value=Mock(subprotocol='nx.relay.v1')) as call:
+            dial('https://relay.example.com',channel)
+        url, = call.call_args.args
+        options = call.call_args.kwargs
+        self.assertEqual(url,'wss://relay.example.com/_relay/'+channel)
+        self.assertEqual(options['subprotocols'],['nx.relay.v1'])
+        self.assertEqual((options['open_timeout'],options['close_timeout']),(5,1))
+        self.assertNotIn('ssl',options)
+        protocol = ClientProtocol(parse_uri(url),subprotocols=options['subprotocols'])
+        sock = Mock()
+        replies = queue.Queue()
+        sock.recv.side_effect = lambda size:replies.get(timeout=2)
+        sock.shutdown.side_effect = lambda how:replies.put(b'')
+        entered = threading.Event()
+        class Probe(options.get('create_connection',ClientConnection)):
+            def recv_events(self):
+                entered.set()
+                super().recv_events()
+        ws = Probe(sock,protocol)
+        self.addCleanup(self.finish,ws)
+        self.assertTrue(entered.wait(2))
+        return ws,sock,replies
+
+    def finish(self,ws):
+        if ws.recv_events_thread.is_alive():
+            ws.close_socket()
+        ws.recv_events_thread.join(2)
+        self.assertFalse(ws.recv_events_thread.is_alive())
+
+    def test_upgrade_is_written_before_first_tls_read(self):
+        from websockets.utils import accept_key
+        for channel in ('host','frames'):
+            with self.subTest(channel=channel):
+                ws,sock,replies = self.connection(channel)
+                def write(request):
+                    self.assertTrue(request.startswith(b'GET /_relay/'+channel.encode()+b' HTTP/1.1'))
+                    sock.recv.assert_not_called()
+                    key = ws.request.headers['Sec-WebSocket-Key']
+                    replies.put(('HTTP/1.1 101 Switching Protocols\r\n'
+                                 'Upgrade: websocket\r\nConnection: Upgrade\r\n'
+                                 'Sec-WebSocket-Accept: '+accept_key(key)+'\r\n'
+                                 'Sec-WebSocket-Protocol: nx.relay.v1\r\n\r\n').encode())
+                sock.sendall.side_effect = write
+                ws.handshake(timeout=2)
+                self.assertEqual(ws.subprotocol,'nx.relay.v1')
+                sock.sendall.assert_called_once()
+                self.assertTrue(sock.recv.called)
+                self.finish(ws)
+
+    def test_failed_or_cancelled_first_write_unblocks_receiver(self):
+        from asyncio import CancelledError
+        from websockets.exceptions import ConnectionClosed
+        for error,expected in [(OSError,ConnectionClosed),(CancelledError,CancelledError)]:
+            with self.subTest(error=error):
+                ws,sock,_ = self.connection()
+                sock.sendall.side_effect = error
+                with self.assertRaises(expected):
+                    ws.handshake(timeout=2)
+                ws.recv_events_thread.join(2)
+                self.assertFalse(ws.recv_events_thread.is_alive())
+                self.assertTrue(sock.close.called)
+
+    def test_close_before_first_write_unblocks_receiver(self):
+        ws,sock,_ = self.connection()
+        self.finish(ws)
+        sock.sendall.assert_not_called()
+        self.assertTrue(sock.close.called)
 
 
 class Relay(unittest.TestCase):
