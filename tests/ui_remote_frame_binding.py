@@ -9,7 +9,7 @@ from ui_remote_mobile_checks import browser_session, fixture
 from nx.remote_stream import packet
 
 
-def run(browser, enabled, retry=False, skew=False):
+def run(browser, enabled, retry=False, skew=False, continuity=False):
     with fixture(True) as host:
         frames = Queue()
         drawn = Queue()
@@ -30,7 +30,7 @@ def run(browser, enabled, retry=False, skew=False):
                 drawn.put(n)
 
         host.frames=stream
-        if retry:
+        if retry or continuity:
             # Keep both messages on the same ordered control socket. The
             # authority snapshot carries the revision, but no rejection error.
             normal=host.control
@@ -41,6 +41,10 @@ def run(browser, enabled, retry=False, skew=False):
                 def reply(raw):
                     if json.loads(raw)['type']=='acquired':
                         ws.send=send
+                        if continuity:
+                            send(json.dumps(dict(status,type='acquired',state='CONTROLLING',
+                                                 leaseId='demo',protection=3)))
+                            return
                         send(json.dumps(dict(status,type='rejected',error='unavailable')))
                         send(json.dumps(dict(status,type='authority')))
                     else:
@@ -116,6 +120,42 @@ def run(browser, enabled, retry=False, skew=False):
                 return
             page.wait_for_selector('#keyboard:enabled')
             assert actions()==[first]
+            if continuity:
+                def taps():
+                    return [m for m in host.messages if m['type']=='tap']
+                box=page.locator('#trackpad').bounding_box()
+                def tap():
+                    page.touchscreen.tap(box['x']+box['width']/2,box['y']+box['height']/2)
+                    page.wait_for_timeout(100)
+                tap()
+                assert len(taps())==1
+                page.evaluate("m=>ctl.onmessage({data:JSON.stringify(m)})",
+                              dict(status,type='authority',state='CONTROLLING',revision=2,masked=True))
+                assert page.is_disabled('#keyboard') and not page.is_visible('canvas')
+                authority('CONTROLLING',3,4)
+                assert page.is_disabled('#keyboard')
+                paint(24,4)
+                page.wait_for_selector('#keyboard:enabled')
+                tap()
+                # The next frame arrives on the other channel before the status.
+                paint(27,5)
+                assert page.is_disabled('#keyboard')
+                tap()
+                assert len(taps())==2
+                authority('CONTROLLING',4,5)
+                tap()
+                assert actions()==[first]
+                assert [(m['leaseId'],m['seq'],m['frameId'],m['protection']) for m in taps()]==[
+                    ('demo',1,19,3),('demo',2,24,4),('demo',3,27,5)]
+                page.evaluate("m=>ctl.onmessage({data:JSON.stringify(m)})",
+                              dict(status,type='authority',state='CONTROLLING',revision=5,
+                                   generation=8,protection=5))
+                paint(31,5)
+                assert page.is_disabled('#keyboard')
+                tap()
+                assert actions()==[first] and len(taps())==3
+                print('screen lease continuity, sequence and identity change passed')
+                return
             authority('LOCAL_READY',1)
             paint(23)
             if enabled:
@@ -153,3 +193,4 @@ if __name__=='__main__':
             run(browser,enabled)
         run(browser,True,retry=True)
         run(browser,True,skew=True)
+        run(browser,True,continuity=True)

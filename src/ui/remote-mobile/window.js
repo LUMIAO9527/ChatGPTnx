@@ -129,7 +129,7 @@ export function windows(socket,command,note){
     if(batch)transmit('move',null,batch.args);
   }
   function send(type,value,extras={},before){
-    if(document.hidden||page.hidden||masked||!lease||!frame)return;
+    if(document.hidden||page.hidden||masked||!lease||!frame||screenLease?.paused)return;
     if(type==='move'){
       if(!movement){
         // Coalesce the endpoint, but keep the position before the first sample.
@@ -142,21 +142,50 @@ export function windows(socket,command,note){
     flushMove();transmit(type,value,extras);
   }
   function transmit(type,value,extras){
-    if(document.hidden||page.hidden||masked||!lease||!frame)return;
+    if(document.hidden||page.hidden||masked||!lease||!frame||screenLease?.paused)return;
     const {follow,...args}=extras;
     if(type==='move')moving++;
     if(value==='继续')ack={seq:seq+1,follow};
     player.send({type,value,...args,leaseId:lease,moveId:moving,seq:rtcLive&&type==='move'?undefined:++seq,generation:control?.generation,protection:frame.protection,windowId:active,epoch:frame.epoch,frameId:frame.frameId,...binding(frame)});
   }
-  const keyboardUI=keyboard(send,()=>lease&&!masked),view=viewport(send,()=>takeMove()?.before),reset=view.reset;
-  function setLease(id){
+  let screenLease;
+  const keyboardUI=keyboard(send,()=>lease&&!masked&&!screenLease?.paused),view=viewport(send,()=>takeMove()?.before),reset=view.reset;
+  function enableInput(enabled){
+    view.control(enabled);
+    $('#keyboard').disabled=!enabled;
+    for(const b of document.querySelectorAll('footer button'))b.disabled=!enabled;
+    if(!enabled)keyboardUI.clear();
+  }
+  // The host may keep the same lease during a transient display check.
+  // Only a negotiated non-picker stream can prove that continuity.
+  function syncScreenLease(){
+    if(!screenLease)return;
+    const {ws,windowId,epoch,generation}=screenLease;
+    if(ws!==frames||windowId!==active||target||control?.state!=='CONTROLLING'||
+       control.epoch!==epoch||control.generation!==generation||control.confirm||
+       (frame&&frame.epoch!==epoch)){
+      setLease(null);
+      return;
+    }
+    const paused=!frameReady(frame)||frame.confirm===true;
+    if(paused===screenLease.paused)return;
+    screenLease.paused=paused;
+    if(paused){
+      view.cancel();ack=null;sampled=seq;
+    }
+    enableInput(!paused);
+  }
+  function setLease(id,receipt){
     view.cancel();
     if(id)attempt=null;
     lease=id;seq=moving=0;sampled=-1;ack=null;
-    view.control(!!id&&!masked);
-    $('#keyboard').disabled=!id;
-    for(const b of document.querySelectorAll('footer button'))b.disabled=!id;
-    if(!id)keyboardUI.clear();
+    screenLease=null;
+    if(id&&bound&&!target&&receipt?.state==='CONTROLLING'&&receipt.windowId===active&&
+       receipt.epoch===frame?.epoch&&Number.isSafeInteger(receipt.generation)){
+      screenLease={ws:frames,windowId:active,epoch:receipt.epoch,generation:receipt.generation,paused:false};
+      syncScreenLease();
+    }
+    enableInput(!!lease&&!masked&&!screenLease?.paused);
   }
   const capsule=$('#authority'),label=capsule.querySelector('span'),resume=capsule.querySelector('button');
   let control,countdown,masked=false;
@@ -257,6 +286,7 @@ export function windows(socket,command,note){
       clearCanvas();
     }
     if(m.state!=='CONTROLLING')setLease(null);
+    else syncScreenLease();
     const local=m.state==='LOCAL_BUSY',ready=m.state==='LOCAL_READY';
     const manual=m.state==='VIEWING'&&(m.confirm||attempt?.retry);
     resume.hidden=masked||!(ready||manual);
@@ -316,7 +346,8 @@ export function windows(socket,command,note){
     }
     rtcLive=rtc;
     canvas.hidden=rtc;video.hidden=!rtc;$('#hint').hidden=true;
-    const first=!frame||frame.epoch!==meta.epoch;
+    const continuing=screenLease&&screenLease.ws===frames&&screenLease.epoch===meta.epoch;
+    const first=!continuing&&(!frame||frame.epoch!==meta.epoch);
     if(first){
       if(attempt&&attempt.epoch!==meta.epoch){
         if(attempt.retry&&!control?.confirm)capsule.hidden=true;
@@ -327,14 +358,16 @@ export function windows(socket,command,note){
     }
     frame=meta;drawnAt=performance.now();
     if(meta.frameBinding===frameBinding)bound=true;
-    view.frame(meta);view.control(!!lease);
+    syncScreenLease();
+    view.frame(meta);view.control(!!lease&&!screenLease?.paused);
     if(meta.targetId){
       if(!lease)painted(meta);
       return;
     }
     // Video and control are independently ordered. A first frame can
     // outrun the protection snapshot. Wait for manual consent in that case.
-    if(first&&!attempt&&!meta.confirm&&!control?.confirm&&!control?.state?.startsWith('LOCAL_')){
+    if(first&&!attempt&&!meta.confirm&&!control?.confirm&&!control?.state?.startsWith('LOCAL_')&&
+       !(control?.state==='CONTROLLING'&&control.epoch===meta.epoch)){
       if(!claimFrame('acquire',meta)&&control?.state==='VIEWING'&&control.epoch===meta.epoch){
         acquiring(meta,control.generation);
         attempt.retry=true;
@@ -394,7 +427,7 @@ export function windows(socket,command,note){
   setLease(null);
   function correct(m){
     const c=m.cursor;
-    if(!relay||rtcLive||!lease||!frame||!c||c.protocol!=='cursor-v1'||
+    if(!relay||rtcLive||!lease||screenLease?.paused||!frame||!c||c.protocol!=='cursor-v1'||
        control?.state!=='CONTROLLING'||masked||control.masked||
        c.windowId!==active||c.epoch!==frame.epoch||c.leaseId!==lease||
        c.generation!==control.generation||c.protection!==control.protection||c.protection!==frame.protection||
@@ -423,12 +456,12 @@ export function windows(socket,command,note){
         if(!(m.revision<control?.revision))authority(m);
         if(m.type==='acquired'&&control?.state==='CONTROLLING'&&control.generation===m.generation&&
            !masked&&rendered?.targetId===m.targetId&&frame?.epoch===m.epoch&&requested&&!lease)
-          setLease(m.leaseId);
+          setLease(m.leaseId,m);
         if(m.type==='acquired')correct(m);
         return;
       }
       if(m.type==='acquired'&&m.generation===control?.generation&&control.state==='CONTROLLING'
-         &&m.epoch===frame?.epoch&&!lease)setLease(m.leaseId);
+         &&m.epoch===frame?.epoch&&!lease)setLease(m.leaseId,m);
       if(m.revision<control?.revision)return;
       authority(m);
     }
@@ -453,7 +486,7 @@ export function windows(socket,command,note){
     }
     if(m.type==='released'&&!m.left)setLease(null);
     if(m.type==='released'&&m.left){leaving=false;closing?.close();open()}
-    if(!target&&!lease&&m.type==='acquired'&&active&&(!m.windowId||m.windowId===active)&&(!m.epoch||m.epoch===frame?.epoch))setLease(m.leaseId);
+    if(!target&&!lease&&m.type==='acquired'&&active&&(!m.windowId||m.windowId===active)&&(!m.epoch||m.epoch===frame?.epoch))setLease(m.leaseId,m);
     if(m.cursor)correct(m);
     if(m.type==='focus'&&active){selector.value='';leave();note('无法安全激活窗口，请重新选择')}
     if(!leaving&&(m.type==='revoked'||m.type==='busy')){selector.value='';leave();note('控制已停止，请检查前台、光标和本机操作')}
