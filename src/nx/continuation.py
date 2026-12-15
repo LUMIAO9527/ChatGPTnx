@@ -129,7 +129,9 @@ class Continuation:
         with self.store.transaction() as data:
             for row in data['work'].values():
                 if self.waiting(row, origin) and fingerprint(self.paths.auth) == row['origin_auth_sha']:
+                    last = data['switches'][-1] if data['switches'] else {}
                     stamp(row, target=origin, source='reset', target_auth_sha=row['origin_auth_sha'],
+                          reset_operation=last.get('operation_id'),
                           expected_account_key=account_identity_key(self.paths.auth, origin),
                           note='额度已恢复', wake_at=0)
         self.wake.set()
@@ -400,6 +402,24 @@ class Continuation:
         if not result.get('accepted'):
             self.update_wait(origin, wake_at=time.time()+delay, **changes)
 
+    def _limit_switch(self, item):
+        with LOCK:
+            switches = self.store.data['switches']
+            last = switches[-1] if switches else {}
+            if item['source'] == 'reset':
+                if (item['target'] != item['origin'] or item['target_auth_sha'] != item['origin_auth_sha']
+                        or item.get('crossed') or item.get('reset_operation') != last.get('operation_id')):
+                    raise Blocked('未确认原账号')
+                return False
+            if item['source'] not in ('auto', 'auto-limit', 'manual') or any(
+                    not last.get(k) or last[k] != item.get(k) for k in (
+                        'operation_id', 'origin', 'target', 'origin_auth_sha', 'target_auth_sha',
+                        'commit_fence', 'source')):
+                raise Blocked('未确认切换记录')
+            if len(switches) > 1:
+                item['prior_commit_fence'] = switches[-2]['commit_fence']
+        return True
+
     def inspect(self, row):
         svc = self.service
         home = self.paths.home
@@ -425,16 +445,8 @@ class Continuation:
             limited = row['failure_kind'] == 'usage_limit'
             if limited and svc._client_owned_events([item])[0]:
                 raise Blocked('由 Orca 管理')
-            if limited and row['source'] == 'manual':
-                with LOCK:
-                    switches = self.store.data['switches']
-                    last = switches[-1] if switches else {}
-                    if any(not last.get(k) or last[k] != row.get(k) for k in (
-                            'operation_id', 'origin_auth_sha', 'target_auth_sha', 'commit_fence', 'source')):
-                        raise Blocked('未确认切换记录')
-                    if len(switches) > 1:
-                        item['prior_commit_fence'] = switches[-2]['commit_fence']
-            action = orca.inspect(home, item, evict=limited and row['source'] in ('auto', 'auto-limit', 'manual'))
+            evict = self._limit_switch(item) if limited else False
+            action = orca.inspect(home, item, evict=evict)
             if row.get('crossed') and not action[1].expect_evict:
                 raise Blocked('未确认旧进程归属')
         elif channel == 'desktop':
@@ -524,9 +536,15 @@ class Continuation:
                 stamp(live, state='sending', channel=channel, occupied_at=time.time(),
                       chain=live['chain'] + [live['failure_kind']], note='正在发送')
                 row = live.copy()
-            if channel == 'orca' and item.get('_guard_310'):
+            if channel == 'orca' and row['failure_kind'] == 'usage_limit':
                 try:
                     orca.recheck_limit(home, item, *action)
+                    self._limit_switch(item)
+                    with LOCK:
+                        live = self.store.data['work'].get(row['thread_id'])
+                        if (not live or live['revision'] != row['revision'] or live['state'] != 'sending'
+                                or live.get('claim') != row['claim'] or self.store.blocked):
+                            raise Blocked('发送条件已变化')
                     if (self._current(row)[0] != channel or self.stop.is_set()
                             or not self.settings()['task_continuation'] or self.settings()['resume_message'] != message
                             or self.service.accounts.current() != row['target']

@@ -215,7 +215,7 @@ class ChatTests(test_core.Fixture):
         self.stop.is_set.return_value = False
         self.stop.wait.return_value = True
         for p in (patch.object(orca, 'OrcaProfiles', return_value=self.client),
-                  patch.object(orca.subprocess, 'run', return_value=Mock(stdout=b'1.4.308')),
+                  patch.object(orca.subprocess, 'run', return_value=Mock(stdout=b'1.4.310',returncode=0)),
                   patch.object(orca, 'latest_turn', side_effect=lambda h, t, u=None:
                       self.after if u else dict(turn_id=self.item['turn_id'], status='failed', error=self.error))):
             p.start()
@@ -271,7 +271,7 @@ class ChatTests(test_core.Fixture):
         self.assertEqual(self.resume(), ('skipped', 'orca_turn_not_latest'))
         self.assertEqual(sum(c.args[1] == 'send' for c in self.client.run.call_args_list), 1)
 
-    def old_limit(self, source='auto-limit'):
+    def old_limit(self, source='auto-limit', *, journal=True):
         profile = patch.object(orca.Path, 'home', return_value=self.paths.root)
         profile.start()
         self.addCleanup(profile.stop)
@@ -284,6 +284,8 @@ class ChatTests(test_core.Fixture):
         self.save_lease()
         self.evict = source == 'auto-limit'
         self.item.update(failure_kind='usage_limit')
+        if journal:
+            self.limit_journal()
 
     def sends(self):
         return sum(c.args[1] == 'send' for c in self.client.run.call_args_list)
@@ -334,7 +336,7 @@ class ChatTests(test_core.Fixture):
             for role, live in [('assistant', 1), ('user', 0)]:
                 with db:
                     db.execute("DELETE FROM journal_items WHERE ordinal=2")
-                    db.execute("INSERT INTO journal_items VALUES (?, 'ep', 'other', 2, ?, ?)", (self.sid, role, live))
+                    db.execute("INSERT INTO journal_items(session_id,epoch,item_id,ordinal,message_role,live_work) VALUES (?, 'ep', 'other', 2, ?, ?)", (self.sid, role, live))
                 self.assertEqual(self.resume()[1], "orca_live_work" if live else "orca_new_input")
         self.assertEqual(self.sends(), 0)
 
@@ -625,6 +627,7 @@ class ChatTests(test_core.Fixture):
     def test_withdrawn_after_idempotent_recovery(self):
         from nx.continuation import Continuation
         self.prepare_flow()
+        self.limit_journal()
         self.receipt['receipt']['delivery']='admitted_queued'
         calls=[]
         def lost(*args):
@@ -658,6 +661,7 @@ class ChatTests(test_core.Fixture):
 
     def test_no_request_timeout_releases_gate(self):
         self.prepare_flow()
+        self.limit_journal()
         self.client.run.side_effect=lambda *args: (_ for _ in ()).throw(
             subprocess.TimeoutExpired('fixture',8)) if args[1]=='send' else self.command(*args)
         self.flow.tick()
@@ -666,14 +670,7 @@ class ChatTests(test_core.Fixture):
         self.flow.tick()
         self.assertEqual(self.sends(),1)
 
-    def late_limit(self, native=False, busy=False):
-        self.old_limit()
-        self.prepare_flow(True)
-        switch = self.flow.store.data['switches'][-1]
-        start = switch['switch_at'] + 10
-        self.item.update(started_at=start, completed_at=start+5)
-        with closing(sqlite3.connect(self.hist)) as db, db:
-            db.execute("UPDATE thread_turns SET status='failed',started_at=?,completed_at=?", (start, start+5))
+    def limit_journal(self, native=False, busy=False):
         with closing(sqlite3.connect(self.domain)) as db, db:
             for field in ('kind','owner_fence','provider_turn_id','lifecycle_state','payload_json'):
                 db.execute('ALTER TABLE journal_items ADD COLUMN '+field)
@@ -686,6 +683,16 @@ class ChatTests(test_core.Fixture):
         orca.subprocess.run.return_value.stdout = b'1.4.310'
         self.client.profile_settings.return_value = dict(nativeChatAutoContinueAfterUsageLimit=native,
             nativeChatAutoContinueAfterUsageLimitDefaultedOn=True)
+
+    def late_limit(self, native=False, busy=False):
+        self.old_limit(journal=False)
+        self.prepare_flow(True)
+        switch = self.flow.store.data['switches'][-1]
+        start = switch['switch_at'] + 10
+        self.item.update(started_at=start, completed_at=start+5)
+        with closing(sqlite3.connect(self.hist)) as db, db:
+            db.execute("UPDATE thread_turns SET status='failed',started_at=?,completed_at=?", (start, start+5))
+        self.limit_journal(native,busy)
         self.flow.note_limit_events([self.item], B, True)
 
     def test_switch_gap_does_not_retire_origin(self):

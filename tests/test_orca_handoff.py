@@ -1,5 +1,7 @@
 """Exercise the installed-product service path with disposable fixtures only."""
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 import json
 import os
 from pathlib import Path
@@ -21,9 +23,9 @@ OFF = {AUTO:False, NATIVE:False, MIGRATED:True}
 
 
 class Handoff(base.ChatTests):
-    def setup_chain(self, settings=OFF, cancel=False, busy=False, manual=False):
+    def setup_chain(self, settings=OFF, cancel=False, busy=False, manual=False, reset=False):
         self.external.stop()
-        self.old_limit()
+        self.old_limit(journal=False)
         self.flow = self.service.resumer
         self.bridge = Bridge(self.service, None)
         self.profile = self.paths.root/'profiles'/'test'/'profile-state.db'
@@ -46,8 +48,10 @@ class Handoff(base.ChatTests):
         query = self.query.run
         def exhausted(email,*args,**kwargs):
             result = query(email,*args,**kwargs)
-            if email == A and result.get('windows'):
+            if (reset or email == A) and result.get('windows'):
                 result['windows'][0]['used'] = 100
+                if reset:
+                    result['windows'][0]['resets_at'] = now + 60
             return result
         self.query.run = exhausted
         self.refresh()
@@ -76,6 +80,21 @@ class Handoff(base.ChatTests):
         self.client.run.side_effect = self.respond
         self.watch.poll(self.service._record_usage_limit_events)
         self.assertEqual(len(self.flow.rows()),1)
+        if reset:
+            self.flow.relay_due()
+            self.wait()
+            row = self.flow.rows()[0]
+            self.assertTrue(row.get('refreshed'), row['note'])
+            self.assertEqual(row['account_reset_at'], now + 60)
+            self.query.run = query
+            with patch.object(time, 'time', return_value=now + 65):
+                self.refresh()
+                self.flow.relay_due()
+                self.wait()
+            row = self.flow.rows()[0]
+            self.assertEqual((row.get('source'),row.get('target')), ('reset',A), row['note'])
+            self.assertFalse(self.flow.store.data['switches'])
+            return
         if manual:
             self.assertEqual(self.sends(), 0)
             self.service.switch(B)
@@ -92,7 +111,7 @@ class Handoff(base.ChatTests):
 
     def respond(self,*args):
         if args[1]=='send':
-            self.assertEqual(self.accounts.current(),B)
+            self.assertEqual(self.accounts.current(),self.flow.rows()[0]['target'])
             self.lease['runtimeFence']=4
             self.owner['processStartTimeMs']=int(time.time()*1000)+100
             self.save_lease()
@@ -191,6 +210,16 @@ class Handoff(base.ChatTests):
         self.flow.tick()
         self.assertEqual(self.sends(), 0)
 
+    def test_chain_reset_native(self):
+        self.setup_chain({**OFF, NATIVE:True}, reset=True)
+        self.restart()
+        self.flow.tick()
+        self.assertEqual(self.sends(),0)
+
+    def test_chain_reset_off(self):
+        self.setup_chain(reset=True)
+        self.done()
+
     def test_chain_auto(self):
         self.setup_chain()
         self.target()
@@ -265,9 +294,9 @@ class Handoff(base.ChatTests):
         self.target()
         self.done()
 
-    def after_claim(self, change, retry=False):
-        self.setup_chain(cancel=retry)
-        self.target()
+    def after_claim(self, change, retry=False, **options):
+        self.setup_chain(cancel=retry, **options)
+        self.assertEqual(self.flow.rows()[0]['state'], 'queued')
         if retry:
             self.flow.tick()
             row=self.flow.rows()[0]
@@ -284,6 +313,79 @@ class Handoff(base.ChatTests):
         self.flow.tick()
         self.assertEqual(self.sends(),0)
         self.assertEqual(self.flow.rows()[0]['state'],'blocked')
+
+    def test_chain_manual_claim_concurrent_dispatch(self):
+        self.setup_chain(manual=True)
+        row = self.flow.rows()[0]
+        gate = Barrier(2)
+        def dispatch():
+            gate.wait(timeout=5)
+            self.flow.dispatch(dict(row))
+        with ThreadPoolExecutor(2) as workers:
+            first, second = workers.submit(dispatch), workers.submit(dispatch)
+            first.result(timeout=15)
+            second.result(timeout=15)
+        self.restart()
+        self.done()
+
+    def test_chain_two_switches_old_owner(self):
+        # Model a late failure bound to the latest switch, but the owner
+        # predates the preceding switch. The target and auth still match.
+        self.setup_chain()
+        self.target()
+        self.service.switch(A)
+        self.wait()
+        with self.flow.store.transaction() as data:
+            self.assertEqual(len(data['switches']), 2)
+            row = data['work'][self.item['thread_id']]
+            self.flow._ready_account(row, data['switches'][-1])
+            row['crossed'] = True
+        self.restart()
+        self.flow.tick()
+        self.assertEqual(self.sends(), 0)
+        self.assertIn('未确认 Orca 进程', self.flow.rows()[0]['note'])
+
+    def test_chain_manual_claim_switch(self):
+        def change():
+            self.flow.store.data['switches'][-1]['operation_id'] = 'superseded'
+        self.after_claim(change, manual=True)
+
+    def test_chain_reset_switch_away_and_back(self):
+        self.setup_chain(reset=True)
+        for target in (B, A):
+            self.service.switch(target)
+            self.wait()
+            self.assertEqual(self.accounts.current(), target)
+        self.owner['processStartTimeMs'] = time.time()*1000+100
+        self.save_lease()
+        self.restart()
+        self.flow.tick()
+        self.assertEqual(self.sends(), 0)
+        self.assertIn('未确认原账号', self.flow.rows()[0]['note'])
+
+    def test_chain_reset_stale_owner(self):
+        self.setup_chain(reset=True)
+        self.owner['processStartTimeMs'] = 1
+        self.save_lease()
+        self.flow.tick()
+        self.assertEqual(self.sends(), 0)
+
+    def test_chain_reset_cancel_mismatch(self):
+        self.setup_chain(reset=True)
+        self.cancel_native(1)
+        self.flow.tick()
+        self.assertEqual(self.sends(), 0)
+
+    def test_chain_two_switches(self):
+        self.setup_chain()
+        self.target()
+        self.service.switch(A)
+        self.wait()
+        self.assertEqual(self.accounts.current(), A)
+        self.assertEqual(len(self.flow.store.data['switches']), 2)
+        self.restart()
+        self.flow.tick()
+        self.assertEqual(self.sends(), 0)
 
     def test_chain_native_flip_after_claim(self):
         self.after_claim(lambda:self.settings_doc({**OFF,NATIVE:True}))
@@ -373,6 +475,37 @@ class Handoff(base.ChatTests):
         self.assertFalse(self.bridge.retry_resume_task(item['revision'],item['thread_id'])['ok'])
         self.assertEqual(self.sends(),1)
 
+    def claim_race(self, mode, change):
+        def mutate():
+            if change == 'native':
+                self.settings_doc({**OFF, NATIVE:True})
+            elif change == 'cancel':
+                self.cancel_native()
+            elif change == 'version':
+                orca.subprocess.run.return_value.stdout = b'1.4.308'
+            elif change == 'account':
+                self.runner('-To', B if mode == 'reset' else A)
+            elif change == 'input':
+                with closing(sqlite3.connect(self.domain)) as db, db:
+                    db.execute("INSERT INTO journal_items(session_id,epoch,item_id,ordinal,message_role,live_work) "
+                               "VALUES (?, 'ep', 'later', 4, 'user', 0)", (self.sid,))
+            else:
+                self.place[change] = True
+        self.after_claim(mutate, manual=mode == 'manual', reset=mode == 'reset')
+
+    def switch_matrix(self, mode, active, settings):
+        self.place.update(active=active, focused=active)
+        self.setup_chain(settings, manual=mode == 'manual', reset=mode == 'reset')
+        self.assertEqual(self.flow.rows()[0]['source'], mode)
+        self.restart()
+        if settings == OFF:
+            self.done()
+        else:
+            self.flow.tick()
+            self.restart()
+            self.flow.tick()
+            self.assertEqual(self.sends(), 0)
+
     def no_send(self, settings):
         self.setup_chain(settings)
         self.flow.tick()
@@ -386,6 +519,16 @@ for key, doc in dict(on_on={**OFF,AUTO:True,NATIVE:True}, on_off={**OFF,AUTO:Tru
                      off_on={**OFF,NATIVE:True}, absent={}, missing_default={AUTO:False,NATIVE:False},
                      missing_native={AUTO:False,MIGRATED:True}, malformed=None).items():
     setattr(Handoff,'test_chain_'+key,lambda self,d=doc:self.no_send(d))
+
+
+for mode in ('reset', 'manual', 'auto-limit'):
+    for change in ('native', 'cancel', 'version', 'account', 'input', 'worker', 'isBot', 'background'):
+        setattr(Handoff, 'test_chain_claim_' + mode.replace('-', '_') + '_' + change,
+                lambda self,m=mode,c=change:self.claim_race(m,c))
+    for active in (True, False):
+        for label, settings in [('default', {}), ('enabled', {**OFF,NATIVE:True}), ('disabled', OFF)]:
+            name = 'test_chain_{}_{}_{}'.format(mode.replace('-', '_'), 'active' if active else 'inactive', label)
+            setattr(Handoff, name, lambda self,m=mode,a=active,d=settings:self.switch_matrix(m,a,d))
 
 
 def load_tests(loader, tests, pattern):

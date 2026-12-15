@@ -261,11 +261,11 @@ def _limit_310(client, binding, item):
     if (settings.get('automaticAccountSwitching', False) is not False
             or settings.get('experimentalSharedCodexServers', False) is not False):
         raise Excluded(SKIP[1])
-    if cancelled == turn and type(reset) is int and reset > 0 and deadline == reset:
+    if (cancelled == turn and type(reset) is int and reset > 0
+            and type(deadline) is int and deadline == reset):
         # Cancellation alone is not consent. Only a fresh, explicit NX retry
         # may take over this exact cut, after both journal checks.
-        if item.get('retry_until', 0) > time.time():
-            item['require_cancel'] = True
+        if item.get('require_cancel') and item.get('retry_until', 0) > time.time():
             return
         raise Excluded('orca_cancelled')
     if item.get('require_cancel'):
@@ -275,49 +275,54 @@ def _limit_310(client, binding, item):
         if type(reset) in (float, int) and reset > time.time() * 1000:
             raise Excluded('orca_reset_pending')
         raise Excluded('orca_native_unknown')
+    if cancelled == turn:  # Same turn but a different reset cannot grant permission.
+        raise Excluded('orca_native_unknown')
 
 
 def inspect(home, item, *, evict=False, source=False):
     client = OrcaProfiles()
     binding = _binding(client.root, home, item, automatic_limit=evict)
-    if source and not binding.current_account_turn:
+    if (source or item.get('source') == 'reset') and not binding.current_account_turn:
         raise Excluded(STALE[1])
     if not client.executable:
         raise Excluded('orca_cli_missing')
-    check_limit = binding.expect_evict or (evict and item.get('failure_kind') == 'usage_limit')
+    # Source inspection only attributes the failure. Every send, including
+    # same-account recovery, requires positive native continuation evidence.
+    check_limit = not source and item.get('failure_kind') == 'usage_limit'
     if check_limit:
-        version = subprocess.run([client.executable, '--version'], capture_output=True, timeout=8,
-                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        if version.stdout.strip() == b'1.4.310':
-            _limit_310(client, binding, item)
-            item['_guard_310'] = True
-        elif item.get('source') == 'manual' or version.stdout.strip() != b'1.4.308':
-            raise Excluded('orca_schema_drift')
+        _verify_version(client)
+        _limit_310(client, binding, item)
     sid = binding.session
     listing = client.run('agent', 'list')
     matches = [p for p in listing['agents'] if p.get('orcaSessionId') == sid]
     if listing['truncated'] is not False or len(matches) != 1 or not _idle(matches[0], sid):
         raise Excluded('orca_ambiguous_place')
+    show = client.run('agent', 'show', 'orca_session_id:' + sid)
     if not _system_account(client):
         raise Excluded(SKIP[1])
-    show = client.run('agent', 'show', 'orca_session_id:' + sid)
     places = show['places']
     if (show['orcaSessionId'] != sid or show['kind'] != 'chat' or len(places) != 1
             or not _idle(places[0], sid) or places[0]['paneKey'] != matches[0]['paneKey']
             or _binding(client.root, home, item, automatic_limit=evict) != binding):
         raise Excluded('orca_ambiguous_place')
-    if check_limit and version.stdout.strip() == b'1.4.310':
+    if check_limit:
         _limit_310(client, binding, item)
     return client, binding
 
 
+def _verify_version(client):
+    version = subprocess.run([client.executable, '--version'], capture_output=True, timeout=8,
+                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    if version.returncode != 0 or version.stdout.strip() != b'1.4.310':
+        raise Excluded('orca_schema_drift')
+
+
 def recheck_limit(home, item, client, binding):
-    # The CLI may block. Read local evidence again after the final CLI call.
-    if not _system_account(client):
-        raise Excluded(SKIP[1])
-    if _binding(client.root, home, item, automatic_limit=True) != binding:
+    # Repeat official placement, version and account checks after reservation.
+    # Keep the exact cancellation requirement set by the first inspection.
+    checked, current = inspect(home, item, evict=binding.expect_evict)
+    if current != binding or checked.root != client.root or checked.executable != client.executable:
         raise Excluded('orca_ambiguous_place')
-    _limit_310(client, binding, item)
 
 
 def send_once(client, binding, message, request=None):
