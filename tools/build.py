@@ -96,6 +96,15 @@ def build_update_helper():
     return output
 
 
+def check_mobile_assets(folder, relay):
+    from nx.remote_assets import FILES, SOURCE_SHA256, source_digest
+    if {p.name for p in folder.iterdir()} != set(FILES):
+        raise RuntimeError('Unexpected mobile asset set')
+    digest = source_digest({n:(folder/n).read_bytes() for n in FILES})
+    if digest != SOURCE_SHA256 or "source.digest('hex') === '"+digest+"'" not in relay.read_text(encoding='utf-8'):
+        raise RuntimeError('Mobile assets disagree with desktop or relay pin. Review tools/nx-relay/README.md.')
+
+
 def build():
     RESOURCES.mkdir(parents=True, exist_ok=True)
     (RESOURCES / 'panel.html').write_text(panel(demo=False), encoding='utf-8')
@@ -111,6 +120,7 @@ def build():
     for name in FILES:
         folder = ROOT/'src/ui' if name=='tokens.css' else ROOT/'src/ui/remote-mobile'
         (mobile/name).write_bytes((folder/name).read_bytes())
+    check_mobile_assets(mobile, ROOT/'tools/nx-relay/server.mjs')
     build_capture(RESOURCES)
     from build_webrtc import build_webrtc
     build_webrtc(RESOURCES)

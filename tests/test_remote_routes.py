@@ -92,6 +92,21 @@ class AssetTests(unittest.TestCase):
         self.assertEqual(source_digest(files),SOURCE_SHA256)
         self.assertEqual(source_digest({n:b.replace(b'\n',b'\r\n') for n,b in files.items()}),SOURCE_SHA256)
 
+    def test_build_rejects_stale_delivery_or_relay(self):
+        from build import check_mobile_assets
+        from nx.remote_assets import SOURCE_SHA256
+        root = Path(__file__).resolve().parents[1]
+        mobile = self.route.owner.paths.resources/'remote-mobile'
+        relay = root/'tools/nx-relay/server.mjs'
+        check_mobile_assets(mobile,relay)
+        stale = mobile.parent/'server.mjs'
+        stale.write_bytes(relay.read_bytes().replace(SOURCE_SHA256.encode(),b'0'*64))
+        with self.assertRaises(RuntimeError):
+            check_mobile_assets(mobile,stale)
+        (mobile/'viewport.js').write_bytes(b'older content')
+        with self.assertRaises(RuntimeError):
+            check_mobile_assets(mobile,relay)
+
     def test_source_damage_rejected_before_version_and_sri_are_generated(self):
         from nx.remote_assets import FILES
         for name in FILES:
