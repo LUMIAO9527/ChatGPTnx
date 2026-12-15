@@ -258,6 +258,7 @@ class ReturnOrder(unittest.TestCase):
 
     def test_physical_takeover_during_parent_proof(self):
         self.enter()
+        self.live.remove(PICK)
         self.b.close_all()
         raw(self.s.a, 17, Mouse(buttons=1))
         self.b.tick_proof()

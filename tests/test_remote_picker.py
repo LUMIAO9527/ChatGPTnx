@@ -388,6 +388,9 @@ class SingleWindow(unittest.TestCase):
         self.assertEqual(self.g.item[0],NEST)
         self.assertEqual(len(self.props),3)
         self.nested=False
+        # WM_NCDESTROY of the inner HWND precedes this parent sample.
+        previous = win.gui.IsWindow
+        win.gui.IsWindow = lambda h: False if h==NEST else previous(h)
         self.fg=PICK
         self.r.monitor()
         current=self.g.follow.fields()
