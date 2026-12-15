@@ -22,6 +22,7 @@ u.SetThreadDpiAwarenessContext.argtypes = [w.HANDLE]
 u.SetThreadDpiAwarenessContext.restype = w.HANDLE
 u.GetPropW.restype = w.HANDLE
 u.GetAncestor.restype = w.HWND
+u.GetWindow.restype = w.HWND
 u.WindowFromPoint.restype = w.HWND
 # Unknown applications use their executable stem, never a window caption.
 APPS = {'orca.exe':'Orca','codex.exe':'Codex','windowsterminal.exe':'Terminal',
@@ -150,18 +151,20 @@ def label(name):
                     for part in stem.split()) or '窗口'
 
 
-def identity(hwnd):
+def identity(hwnd, *, ancestor=False, picker=False):
     """Identity of a shareable window: label plus normalized image path."""
-    require(gui.IsWindowVisible(hwnd) and not gui.IsIconic(hwnd) and gui.IsWindowEnabled(hwnd))
+    require(gui.IsWindowVisible(hwnd) and not gui.IsIconic(hwnd) and (ancestor or gui.IsWindowEnabled(hwnd)))
     require(not gui.GetWindowLong(hwnd,-20)&0x80)
     left,top,right,bottom = gui.GetWindowRect(hwnd)
     require(right>left and bottom>top)
     require(not dwm(hwnd,14,w.DWORD()).value)
-    require(gui.GetClassName(hwnd) not in SKIP_CLASSES)
+    cls = gui.GetClassName(hwnd)
+    require(cls=='#32770' if picker else cls not in SKIP_CLASSES)
     tid,pid = win32process.GetWindowThreadProcessId(hwnd)
     path = executable(pid)
     name = basename(path)
     if name == UWP_HOST:
+        require(not picker)
         # The frame host owns the HWND; the security checks must follow the
         # packaged app behind it, and the frame host itself is never shared.
         pid = hosted(hwnd,pid)
@@ -172,7 +175,7 @@ def identity(hwnd):
     require(win32ts.ProcessIdToSessionId(pid)==win32ts.ProcessIdToSessionId(os.getpid()))
     with closing(win32api.OpenProcess(0x1000,False,pid)) as process:
         caption = gui.GetWindowText(hwnd).casefold()
-        require(caption and gui.GetClassName(hwnd) != '#32770')
+        require(caption and (picker or gui.GetClassName(hwnd) != '#32770'))
         require(not any(word in caption for word in AUTH_WORDS))
         with closing(win32security.OpenProcessToken(process,8)) as token:
             require(not win32security.GetTokenInformation(token,win32security.TokenElevation))
@@ -319,6 +322,7 @@ def geometry(hwnd,size):
 
 
 class Grant:
+    follow = None
     peer = None
     pause = 0
 
@@ -352,9 +356,15 @@ class Grant:
         self.authority.release()
         self.bounds = self.size = None
         self.frames.clear()
+        if self.follow:
+            self.follow.rotate()
 
     def refresh(self):
-        self.check_identity()
+        if self.follow:
+            if not self.follow.poll():
+                return
+        else:
+            self.check_identity()
         if self.bounds:
             try:
                 if geometry(self.item[0],self.size)==self.bounds:
@@ -365,6 +375,8 @@ class Grant:
 
     def check_identity(self):
         unlocked()
+        if self.follow:
+            return self.follow.verify()
         if isinstance(self.item[0],Display):
             require(display(self.item[0].handle)==self.item[0])
             return
@@ -384,5 +396,8 @@ class Grant:
 
     def close(self):
         self.authority.terminate()
+        if self.follow:
+            self.follow.close()
+            return
         if not isinstance(self.item[0],Display):
             u.RemovePropW(w.HWND(self.item[0]),self.marker)

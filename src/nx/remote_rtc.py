@@ -12,6 +12,7 @@ import win32api
 import win32job
 
 from .remote_control import State
+from .remote_picker import frame_fields
 from .remote_h264 import encoder
 from .remote_windows import Display, require, geometry
 
@@ -226,6 +227,7 @@ class Peer:
             size,bounds = g.size,g.bounds
             g.reset_geometry()
             g.size,g.bounds = size,bounds
+            epoch = g.epoch
             self.active = True
         while not self.dead.is_set():
             gate = a.protection
@@ -251,7 +253,12 @@ class Peer:
                         require(r.grant is g and not r.changes and time.monotonic()<g.deadline
                                 and a.state!=State.TERMINATED)
                         r.live(g.session)
-                        g.check_identity()
+                        if getattr(g,'follow',None):
+                            g.refresh()
+                            if g.epoch!=epoch or g.item[0]!=target:
+                                return
+                        else:
+                            g.check_identity()
                         if gate!=a.protection:
                             break
                         if screen and not g.current_focus(gate):
@@ -266,7 +273,7 @@ class Peer:
                         g.frames.pop(count-60,None)
                         meta = dict(epoch=g.epoch,frameId=count,size=size,client=bounds[1],
                                     encoded=self.size,contentRect=rect,encodeUs=us,overlay=overlay,
-                                    protection=gate.version,confirm=a.confirm)
+                                    protection=gate.version,confirm=a.confirm,**frame_fields(g,count))
                     self.send(dict(op='frame',data=meta),data,gate)
 
 

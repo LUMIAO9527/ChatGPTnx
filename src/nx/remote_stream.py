@@ -9,7 +9,7 @@ import struct
 import time
 from . import remote_input as inputs, remote_rtc as rtc
 from .remote_capture import capture, supports_overlay
-from . import remote_wss_video
+from . import remote_wss_video, remote_picker
 from .remote_auth import token
 from .remote_windows import require, geometry, catalogue, Grant, unlocked, Display
 
@@ -66,7 +66,14 @@ class Streams:
                 if g.lease:
                     require(time.monotonic()-g.used<60)
                     if not isinstance(g.item[0],Display):
-                        inputs.check(g)
+                        try:
+                            inputs.check(g)
+                        except (PermissionError,inputs.win32gui.error):
+                            if not getattr(g,'follow',None):
+                                raise
+                            g.refresh()
+                            if g.lease:
+                                raise
             except Exception:
                 self.stop_window()
 
@@ -162,14 +169,17 @@ class Streams:
                 try:
                     self.live(g.session)
                     require(not self.changes and time.monotonic()<g.deadline)
-                    g.check_identity()
+                    if getattr(g,'follow',None):
+                        g.refresh()
+                    else:
+                        g.check_identity()
                     with a.gate:
                         g.sync_pause()
                         require(a.state != State.TERMINATED)
                         a.ready()
                         status = a.status()
                     push = g.session['notify']
-                    message = dict(type='authority',windowId=g.wid,epoch=g.epoch,**status)
+                    message = dict(type='authority',windowId=g.wid,epoch=g.epoch,**remote_picker.fields(g),**status)
                 except Exception:
                     self.stop_window()
                     return
@@ -182,7 +192,7 @@ class Streams:
                 return
             # Coalesce motion bursts, wake at the exact idle deadline even
             # when no packets arrive. Never hold the gate during network I/O.
-            timeout = None
+            timeout = .055 if getattr(g,'follow',None) and status['masked'] else None
             if status['state'] == State.LOCAL_BUSY and status['remainingMs'] and not status['masked']:
                 timeout = a.remaining()/1000
             if a.changed.wait(timeout) and a.state == State.LOCAL_BUSY and a.protection.safe:
@@ -234,7 +244,10 @@ class Streams:
             return dict(type='released',left=True)
         if not g or g.session is not s:
             return dict(type='busy')
+        follow = getattr(g,'follow',None)
         if kind in ('release','leave'):
+            if follow and kind=='release' and (not follow.matches(msg) or msg.get('leaseId')!=g.lease):
+                return dict(type='rejected')
             g.authority.release()
             if kind=='leave':
                 # Detach before the client closes this channel. Unexpected
@@ -258,11 +271,17 @@ class Streams:
         a = g.authority
         def reject(reason):
             return dict(type='rejected',windowId=g.wid,epoch=g.epoch,
-                        error=reason,seq=getattr(g,'seq',0),**a.status())
+                        error=reason,seq=getattr(g,'seq',0),**remote_picker.fields(g),**a.status())
 
         require(not self.changes and time.monotonic()<g.deadline and g.control and g.stream
                 and not s.get('windowsStopped') and a.state != State.TERMINATED)
-        g.check_identity()
+        if follow:
+            g.refresh()
+            if (not follow.matches(msg) or not a.protection.safe or msg.get('epoch')!=g.epoch
+                    or msg.get('generation')!=a.generation or msg.get('protection')!=a.protection.version):
+                return reject('stale')
+        else:
+            g.check_identity()
         g.sync_pause()
         screen = isinstance(g.item[0],Display)
         if kind in ('acquire','resume'):
@@ -270,7 +289,7 @@ class Streams:
             with a.gate:
                 a.ready()
                 generation, protection = a.generation, a.protection
-                if (not g.frames or msg.get('epoch') != g.epoch or not protection.safe
+                if (not g.frames or (follow and not follow.shown(msg)) or msg.get('epoch') != g.epoch or not protection.safe
                         or msg.get('windowId',g.wid if resume else None) != g.wid
                         or (resume or a.confirm) and msg.get('generation') != generation
                         or a.state != (State.LOCAL_READY if resume else State.VIEWING)):
@@ -278,7 +297,7 @@ class Streams:
             try:
                 inputs.acquire(g,(generation,protection))
             except Exception:
-                return reject('focus') if screen or resume else dict(type='focus')
+                return reject('focus') if screen or resume or follow else dict(type='focus')
             lease = a.issue(generation,protection,resume)
             if not lease:
                 return reject('changed')
@@ -286,23 +305,35 @@ class Streams:
                 if not a.lease or lease != a.lease.id:
                     return reject('changed')
                 g.seq,g.used = 0,time.monotonic()
-                return dict(type='acquired',leaseId=lease,windowId=g.wid,epoch=g.epoch,**a.status())
+                if follow:
+                    follow.started = True
+                return dict(type='acquired',leaseId=lease,windowId=g.wid,epoch=g.epoch,
+                            **remote_picker.fields(g),**a.status())
         if (not g.lease or msg.get('leaseId') != g.lease or msg.get('epoch') != g.epoch
                 or msg.get('windowId') != g.wid or type(msg.get('seq')) != int
                 or msg['seq'] != g.seq+1):
             return reject('stale')
         require(time.monotonic()-g.used<60)
+        receipt = (dict(windowId=g.wid,epoch=g.epoch,leaseId=g.lease,generation=a.generation,
+                        **follow.fields()) if follow else {})
         try:
+            trigger = follow.before(msg) if follow else None
             if inputs.execute(g,msg) is False:
-                return dict(type='obscured',seq=g.seq)
+                return dict(type='obscured',seq=g.seq,**receipt)
+            if follow:
+                follow.after(trigger)
         except (KeyError,TypeError,ValueError,OverflowError,PermissionError,OSError,inputs.win32gui.error):
+            if follow:
+                g.refresh()
+                if follow.waiting or not follow.matches(msg):
+                    return reject('changed')
             if not screen and a.state == State.CONTROLLING:
                 raise
             g.check_identity()
             g.seq = msg['seq']
             return reject('denied')
         s['seen'] = time.time()
-        return dict(type='ack',seq=g.seq)
+        return dict(type='ack',seq=g.seq,**receipt)
 
     def frames(self,ws,hello):
         with self.lock:
@@ -318,6 +349,11 @@ class Streams:
                 self.grant = g
             require(g.session is ws.session and hello['windowId']==g.wid
                     and '/v2/control' in ws.session['channels'] and (not g.stream or g.stream is ws))
+            if (hello.get('follow')==remote_picker.PROTOCOL and not isinstance(g.item[0],Display)
+                    and not getattr(g,'follow',None)):
+                channel = hello.get('followId')
+                require(isinstance(channel,str) and len(channel)==32 and all(c in '0123456789abcdef' for c in channel))
+                g.follow = remote_picker.Follow(g,channel)
             g.refresh()
             g.stream = ws
             g.epoch = token()
@@ -356,20 +392,31 @@ class Streams:
                     target = item[0]
                     require(isinstance(target,Display)==screen)
                 if not protection.safe:
-                    cached = None
+                    stack.close()
+                    source = cached = None
                     start = time.monotonic()
                     with a.gate:
                         a.gate.wait_for(lambda:a.protection.safe or a.state==State.TERMINATED,.5)
                     continue
-                # Bind the WGC queue and its static frame to the pre-read identity.
-                if source != (item,epoch,protection.version):
-                    stack.close()
-                    cached = None
-                    latest = stack.enter_context(capture(self.paths.resources,
-                        target.handle if screen else target,monitor=screen,overlay=g.overlay))
-                    source = item,epoch,protection.version
-                    start = time.monotonic()
-                frame = latest()
+                try:
+                    # A dialog may disappear during either open or read.
+                    if source != (item,epoch,protection.version):
+                        stack.close()
+                        cached = None
+                        latest = stack.enter_context(capture(self.paths.resources,
+                            target.handle if screen else target,monitor=screen,overlay=g.overlay))
+                        source = item,epoch,protection.version
+                        start = time.monotonic()
+                    frame = latest()
+                except OSError:
+                    if not getattr(g,'follow',None):
+                        raise
+                    with self.lock:
+                        require(self.grant is g and g.stream is ws)
+                        g.refresh()
+                        if (item,epoch,protection)==(g.item,g.epoch,a.protection):
+                            raise
+                    continue
                 if frame:
                     image,ticks = frame
                     size = image.size
@@ -395,10 +442,12 @@ class Streams:
                         g.reset_geometry()
                         continue
                     g.bounds,g.size = bounds,size
+                    counter += 1
+                    extra = remote_picker.frame_fields(g,counter)
                 cached = epoch,image,ticks,size
-                counter += 1
                 data = packet(image,dict(epoch=epoch,frameId=counter,size=size,overlay=g.overlay,
-                                        client=bounds[1],timestamp=ticks,protection=protection.version,confirm=a.confirm),edge)
+                                        client=bounds[1],timestamp=ticks,protection=protection.version,
+                                        confirm=a.confirm,**extra),edge)
                 with self.lock:
                     require(self.grant is g and g.stream is ws and not self.changes)
                     self.live(ws.session)
@@ -423,7 +472,7 @@ class Streams:
                 if attempt:
                     attempt = False
                     with self.lock:
-                        if self.grant is g:
+                        if self.grant is g and epoch==g.epoch:
                             rtc.upgrade(self,g,True)
                 if video and g.peer is None and self.grant is g and g.stream is ws:
                     stack.close()

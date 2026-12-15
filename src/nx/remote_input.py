@@ -200,6 +200,7 @@ def acquire(grant,stamp=None):
     stamp = stamp or (guard.generation, guard.protection)
     target = grant.item[0]
     if not isinstance(target,Display) and win32gui.GetForegroundWindow()!=target:
+        require(not getattr(grant,'follow',None) or not grant.follow.started)
         # Windows restricts activation to the most recent input recipient.
         # The authorized selection is a zero-distance move, never a click.
         inject(grant,[Input(0,Data(mouse=Mouse(0,0,0,1)))],stamp)

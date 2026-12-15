@@ -43,7 +43,14 @@ export function viewport(send){
     return [(a.clientX+b.clientX)/2,(a.clientY+b.clientY)/2,Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)];
   }
   function clear(){fingers.clear();clearTimeout(hold)}
-  function reset(){clear();zoom=1;x=y=0;meta=null;px=py=.5;lastMove=0;visibility();draw()}
+  const views=new Map();
+  function remember(){
+    if(!meta?.viewId)return;
+    const b=bounds();
+    views.set(meta.viewId,{zoom,direct,x:x/(b.w||1),y:y/(b.h||1),px,py,depth:meta.depth});
+    meta=null;clear();
+  }
+  function reset(){views.clear();clear();zoom=1;x=y=0;meta=null;px=py=.5;lastMove=0;visibility();draw()}
   mode.onclick=()=>{clear();direct=!direct;mode.textContent=direct?'点按':'触控板';visibility()};
   area.oncontextmenu=e=>e.preventDefault();
   area.onpointerdown=e=>{
@@ -83,7 +90,17 @@ export function viewport(send){
   area.onpointercancel=clear;
   addEventListener('blur',clear);
   new ResizeObserver(()=>{clear();draw()}).observe(area);
-  return {clear,reset,control(value){controlled=value;visibility()},frame(m){
+  return {clear,reset,remember,control(value){controlled=value;visibility()},frame(m){
+    if(m.viewId&&m.viewId!==meta?.viewId){
+      remember();
+      const saved=views.get(m.viewId);
+      for(const [id,v] of views)if(v.depth>=m.depth)views.delete(id);
+      meta=m;lastMove=0;clear();
+      const b=bounds();
+      zoom=saved?.zoom??1;x=(saved?.x??0)*b.w;y=(saved?.y??0)*b.h;
+      px=saved?.px??.5;py=saved?.py??.5;
+      if(saved&&saved.direct!==direct)mode.onclick();
+    }
     meta=m;
     if(m.cursor&&performance.now()-lastMove>350)[px,py]=m.cursor;
     visibility();

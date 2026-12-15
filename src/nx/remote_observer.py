@@ -94,6 +94,9 @@ def inspect_focus(authority):
     import pythoncom
     pythoncom.CoInitializeEx(pythoncom.COINIT_MULTITHREADED)
     try:
+        if getattr(authority,'follow',None):
+            authority.follow.inspect(password)
+            return
         while authority.state != State.TERMINATED:
             retry = authority.inspect.wait(.5)
             authority.inspect.clear()
@@ -154,6 +157,8 @@ def sink(authority,screen,started):
             authority.terminate()
         elif screen:
             authority.block()
+        elif getattr(authority,'follow',None):
+            authority.follow.event(kind==EVENT_SYSTEM_FOREGROUND)
 
     def message(hwnd,msg,wp,lp):
         if msg == WM_INPUT:
@@ -181,7 +186,7 @@ def sink(authority,screen,started):
             hook = u.SetWinEventHook(kind,kind,None,event,0,0,0)
             require(hook)
             hooks.append(w.HANDLE(hook))
-        if screen:
+        if screen or getattr(authority,'follow',None):
             threading.Thread(target=inspect_focus,args=(authority,),daemon=True,name='nx-focus').start()
         with authority.gate:
             authority.wake = lambda: u.PostMessageW(w.HWND(hwnd),0,0,0)

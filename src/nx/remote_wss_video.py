@@ -7,6 +7,7 @@ import struct
 import time
 
 from .remote_control import State
+from .remote_picker import frame_fields
 from .remote_h264 import encoder, START
 from .remote_windows import Display, require
 
@@ -83,9 +84,10 @@ class Video:
     def stream(self):
         r, g, ws = self.owner, self.g, self.ws
         a = g.authority
-        target = g.item[0]
-        screen = isinstance(target, Display)
-        gate, epoch = a.protection, g.epoch
+        with r.lock:
+            target = g.item[0]
+            screen = isinstance(target, Display)
+            gate, epoch = a.protection, g.epoch
         overlay = getattr(g,'overlay',False)
         if not gate.safe or not g.bounds:
             return
@@ -130,7 +132,7 @@ class Video:
                             and ws.session['slot'] is ws.slot and not ws.session.get('windowsStopped'))
                     g.refresh()
                     g.sync_pause()
-                    if gate != a.protection or epoch != g.epoch or not g.bounds:
+                    if target!=g.item[0] or gate != a.protection or epoch != g.epoch or not g.bounds:
                         return
                     if screen and not g.current_focus(gate):
                         a.block()
@@ -138,7 +140,8 @@ class Video:
                     number = self.counter+1
                     meta = dict(version=2,video=PROTOCOL,codec=FORMAT,key=key,frameId=number,
                                 epoch=epoch,protection=gate.version,confirm=a.confirm,
-                                size=g.size,client=g.bounds[1],encoded=SIZE,contentRect=rect,encodeUs=us,overlay=overlay)
+                                size=g.size,client=g.bounds[1],encoded=SIZE,contentRect=rect,encodeUs=us,
+                                overlay=overlay,**frame_fields(g,number))
                     header = json.dumps(meta,separators=(',',':')).encode()
                     packet = struct.pack('!I',len(header))+header+data
                     cost = len(packet)+16
@@ -150,7 +153,8 @@ class Video:
                     while len(g.frames)>12:
                         del g.frames[next(iter(g.frames))]
                     ws.session['seen'] = time.time()
-                if gate != a.protection or a.state==State.TERMINATED or r.grant is not g or g.stream is not ws:
+                if (gate!=a.protection or epoch!=g.epoch or target!=g.item[0] or
+                        a.state==State.TERMINATED or r.grant is not g or g.stream is not ws):
                     return
                 ws.send(packet)
                 self.pending.append((number,start))
