@@ -43,6 +43,8 @@ ACTIVE = ('sending', 'sent', 'queued')
 
 
 def explain(exc):
+    if isinstance(exc, orca.ScopeUnavailable):
+        return '未能核实 Orca 状态，恢复后可重试'
     if isinstance(exc, orca.Excluded):
         return NOTES.get(exc.args[0], '未确认 Orca 会话归属')
     if isinstance(exc, orca.sqlite3.Error) and 'no such' in str(exc):
@@ -267,7 +269,10 @@ class Continuation:
                         row['paused'] = True
                         row['note'] = '自动接力未启用，等待切换账号'
             except Exception as exc:
-                if (auto_enabled and row.get('failure_kind') == 'usage_limit' and isinstance(exc, orca.Excluded)
+                if (auto_enabled and row.get('route') == 'orca' and row.get('failure_kind') == 'usage_limit'
+                        and isinstance(exc, orca.ScopeUnavailable)):
+                    stamp(row, state='blocked', note=explain(exc), retry_source=True)
+                elif (auto_enabled and row.get('failure_kind') == 'usage_limit' and isinstance(exc, orca.Excluded)
                         and exc.args[0] in RECHECK):
                     stamp(row, note=explain(exc), wake_at=now+2, recheck_until=now+30)
                 else:
@@ -365,6 +370,11 @@ class Continuation:
                         and time.time() < row.get('recheck_until', 0)):
                     self._change(row, note=explain(error), wake_at=time.time()+2)
                     continue
+                if (row.get('route') == 'orca' and row.get('failure_kind') == 'usage_limit'
+                        and (isinstance(error, orca.ScopeUnavailable) or isinstance(error, orca.Excluded)
+                             and error.args[0] in ('orca_live_work', 'orca_end_pending'))):
+                    self._change(row, state='blocked', note=explain(error), retry_source=True)
+                    continue
                 self.retire_events([row], origin, error.args[0] if isinstance(error, orca.Excluded) else '')
         return events
 
@@ -436,6 +446,18 @@ class Continuation:
                 return True
         return False
 
+    def _retry_probe(self, row, until):
+        if row.get('target'):
+            return self.inspect(dict(row, retry_until=until))
+        settings = self.settings()
+        if (not row.get('retry_source') or row.get('route') != 'orca' or row.get('unresolved')
+                or row.get('failure_kind') != 'usage_limit' or self.store.blocked or self.stop.is_set()
+                or not settings['task_continuation'] or not settings['auto_relay']
+                or row['origin'] in settings['auto_relay_excluded']
+                or self.service.accounts.current() != row['origin'] or self.service.external_takeover()):
+            raise Blocked('接力来源已变化')
+        self._source(row)
+
     def retry_task(self, revision, thread, confirm=False):
         with self.service.desktop_gate:
             with LOCK:
@@ -450,13 +472,17 @@ class Continuation:
                                   receipt=None, manual=True)
                             self.log.info('continuation manual_ack claim=%s', live['claim'])
                             return {'ok': True}
-                if row['state'] == 'blocked' and row.get('target') and not confirm:
+                if row['state'] == 'blocked' and not confirm:
                     retry_until = time.time() + 30
                     try:
-                        self.inspect(dict(row, retry_until=retry_until))
+                        self._retry_probe(row, retry_until)
                     except Exception:
                         pass
                     else:
+                        if not row.get('target'):
+                            # Retry only the source. Only committed() may assign a new target.
+                            return {'ok': self._change(row, state='queued', note='等待可用账号',
+                                                       wake_at=0, retry_source=False, recheck_until=retry_until)}
                         if self._change(row, state='queued', note='等待接续', wake_at=0, retry_until=retry_until):
                             self.wake.set()
                             return {'ok': True}
@@ -489,6 +515,22 @@ class Continuation:
                 stamp(live, state='sending', channel=channel, occupied_at=time.time(),
                       chain=live['chain'] + [live['failure_kind']], note='正在发送')
                 row = live.copy()
+            if channel == 'orca' and item.get('_guard_310'):
+                try:
+                    orca.recheck_limit(home, item, *action)
+                    if (self._current(row)[0] != channel or self.stop.is_set()
+                            or not self.settings()['task_continuation'] or self.settings()['resume_message'] != message
+                            or self.service.accounts.current() != row['target']
+                            or continuation_guard(home, item)[0] != row['target_auth_sha']):
+                        raise Blocked('发送条件已变化')
+                except Exception as exc:
+                    # No send was invoked. Never release a claim on a CLI send error.
+                    with self.store.transaction() as data:
+                        live = data['work'][row['thread_id']]
+                        if live['revision'] == row['revision'] and self.store.append(live, aborted=True):
+                            stamp(live, state='blocked', note=explain(exc), chain=live['chain'][:-1],
+                                  retry_until=0, claim=None)
+                    return
             state, note = 'failed', '发送结果待核实'
             request = None
             try:
@@ -571,7 +613,7 @@ class Continuation:
             if row.get('revision') != revision or row['state'] != 'blocked':
                 return
             try:
-                self.inspect(dict(row, retry_until=time.time()+30))
+                self._retry_probe(row, time.time()+30)
                 ready = True
             except Exception:
                 ready = False
@@ -594,7 +636,8 @@ class Continuation:
                     return False
                 return (ready and not self.stop.is_set() and not self.service.desktop_transitioning()
                         and self.settings()['task_continuation']
-                        and fingerprint(self.paths.auth) == row['target_auth_sha'])
+                        and fingerprint(self.paths.auth) == (row['target_auth_sha'] if row.get('target')
+                                                              else row['origin_auth_sha']))
         self.inspect(row)
         return True
 
@@ -618,7 +661,7 @@ class Continuation:
         sub = info.get('kind') == 'subagent'
         target = info.get('parent_id') if sub else thread
         retry = None
-        if state == 'blocked' and row.get('target') and not sub:
+        if state == 'blocked' and (row.get('target') or row.get('retry_source')) and not sub:
             try:
                 if self._retry_ready(row):
                     retry = 'retry'

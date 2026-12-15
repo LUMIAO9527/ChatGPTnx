@@ -102,7 +102,7 @@ class Store:
         for line in raw[:self.end].splitlines():
             event = json.loads(line)
             key = event['thread_id'], event['failed_turn_id']
-            if event['cause'] == 'manual_ack':
+            if event['cause'] in ('manual_ack', 'pre_send_abort'):
                 if self.claims.get(key) != event['claim']:
                     raise ValueError()
                 del self.claims[key]
@@ -132,18 +132,18 @@ class Store:
         return (digest(row['turn_id']) in self.data['legacy']
                 or (row['thread_id'], row['turn_id']) in self.claims)
 
-    def append(self, row, *, ack=False):
+    def append(self, row, *, ack=False, aborted=False):
         """Call inside transaction. A crash after fsync can only lose a send."""
         self._read()
         key = row['thread_id'], row['turn_id']
-        if ack:
+        if ack or aborted:
             if not row.get('claim') or self.claims.get(key) != row['claim']:
                 return False
         elif self.consumed(row):
             return False
-        claim = row['claim'] if ack else uuid.uuid4().hex
+        claim = row['claim'] if ack or aborted else uuid.uuid4().hex
         event = dict(thread_id=key[0], failed_turn_id=key[1], occupied_at=time.time(),
-                     claim=claim, cause='manual_ack' if ack else row['failure_kind'])
+                     claim=claim, cause='pre_send_abort' if aborted else 'manual_ack' if ack else row['failure_kind'])
         try:
             with self.ledger.open('r+b') as stream:
                 stream.seek(self.end)

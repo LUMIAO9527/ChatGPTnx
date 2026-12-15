@@ -257,15 +257,19 @@ def _limit_310(client, binding, item):
     if len(rows) != 1:
         raise Excluded('orca_limit_unverified')
     reset, turn, cancelled, deadline = rows[0]
+    settings = client.profile_settings()
+    if (settings.get('automaticAccountSwitching', False) is not False
+            or settings.get('experimentalSharedCodexServers', False) is not False):
+        raise Excluded(SKIP[1])
     if cancelled == turn and type(reset) is int and reset > 0 and deadline == reset:
         # Cancellation alone is not consent. Only a fresh, explicit NX retry
         # may take over this exact cut, after both journal checks.
         if item.get('retry_until', 0) > time.time():
+            item['require_cancel'] = True
             return
         raise Excluded('orca_cancelled')
     if item.get('require_cancel'):
         raise Excluded('orca_native_unknown')
-    settings = client.profile_settings()
     if (settings.get('nativeChatAutoContinueAfterUsageLimitDefaultedOn') is not True
             or settings.get('nativeChatAutoContinueAfterUsageLimit') is not False):
         if type(reset) in (float, int) and reset > time.time() * 1000:
@@ -286,6 +290,7 @@ def inspect(home, item, *, evict=False, source=False):
                                  creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         if version.stdout.strip() == b'1.4.310':
             _limit_310(client, binding, item)
+            item['_guard_310'] = True
         elif version.stdout.strip() != b'1.4.308':
             raise Excluded('orca_schema_drift')
     sid = binding.session
@@ -304,6 +309,15 @@ def inspect(home, item, *, evict=False, source=False):
     if check_limit and version.stdout.strip() == b'1.4.310':
         _limit_310(client, binding, item)
     return client, binding
+
+
+def recheck_limit(home, item, client, binding):
+    # The CLI may block. Read local evidence again after the final CLI call.
+    if not _system_account(client):
+        raise Excluded(SKIP[1])
+    if _binding(client.root, home, item, automatic_limit=True) != binding:
+        raise Excluded('orca_ambiguous_place')
+    _limit_310(client, binding, item)
 
 
 def send_once(client, binding, message, request=None):
