@@ -4,27 +4,45 @@
 <title>ChatGPTnx</title>
 <link rel="stylesheet" href="./tokens.css?v=__NXV__"><link rel="stylesheet" href="./mobile.css?v=__NXV__">
 <body>
-<header><nav aria-label="远程功能"><button id="home" aria-pressed="true">控台</button><button id="view">窗口</button></nav><small id="link">连接中</small></header>
-<div id="notice" role="status"></div>
-<main id="panel"></main>
-<section hidden id="screen">
-<div class="row" id="picker"><select id="windows" aria-label="选择窗口"></select><button id="refresh" aria-label="刷新窗口列表">刷新</button><button id="control" disabled>停止</button></div>
-<div id="authority" hidden role="status"><span></span><button hidden>恢复控制</button></div>
-<div id="stage">
-<div id="plane"><canvas hidden></canvas><video playsinline muted autoplay hidden></video>
-<svg id="pointer" hidden width="21" height="26" viewBox="0 0 21 26"><path d="M2 2L2 21 7 16 11 24 15 22 11 14 19 14Z" fill="#fff" stroke="#17212d" stroke-width="1.6"/></svg></div>
-<small id="hint" role="status">请选择窗口</small><div id="pad"></div></div>
-<div id="bar" hidden>
-<button id="grip" aria-label="移动工具条">⠿</button>
-<button id="pick" aria-label="切换窗口">切窗</button>
-<button id="mode">触控板</button>
-<button id="keyboard">键盘</button>
-<button id="keys" aria-label="快捷键">⌘</button>
-<button id="full" aria-label="全屏">⛶</button>
-<button id="end" aria-label="停止共享">■</button>
+<header hidden><button id="view">‹ 返回远控</button><strong>控台</strong></header>
+<main id="panel" hidden></main>
+<section id="screen" aria-label="远控">
+<div class="row" id="picker">
+  <select id="windows" aria-label="选择窗口"><option value="">选择窗口</option></select>
+  <button id="refresh" aria-label="刷新窗口列表">刷新</button>
+  <button id="control" disabled>停止</button>
+  <button id="home">控台</button>
 </div>
-<footer><button id="more">输入 继续</button><button data-key="Enter">Enter</button><button data-key="Esc">Esc</button><button data-key="Tab">Tab</button><button id="copy">长按 Ctrl+C</button></footer>
+<div id="stage">
+  <div id="plane"><canvas hidden></canvas><video playsinline muted autoplay hidden></video>
+    <svg id="pointer" hidden width="21" height="26" viewBox="0 0 21 26"><path d="M2 2L2 21 7 16 11 24 15 22 11 14 19 14Z" fill="#fff" stroke="#17212d" stroke-width="1.6"/></svg>
+  </div>
+  <small id="hint" role="status">请选择窗口</small>
+  <div id="pad" aria-label="点按画面，双指缩放"></div>
+  <div id="authority" hidden role="status"><span></span><button hidden>恢复控制</button></div>
+</div>
+<div id="deck">
+  <div class="row" id="tools">
+    <small id="link">连接中</small>
+    <div id="bar" hidden>
+      <button id="grip" hidden></button>
+      <button id="pick" aria-label="切换窗口">切窗</button>
+      <button id="mode" aria-label="切换操作方式">触控板</button>
+      <button id="keyboard"><svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8"/></svg>键盘</button>
+      <button id="keys" aria-expanded="false" aria-controls="shortcuts"><svg viewBox="0 0 24 24"><path d="M8 8H5a3 3 0 1 1 3-3v14a3 3 0 1 1-3-3h14a3 3 0 1 1-3 3V5a3 3 0 1 1 3 3Z"/></svg>快捷键</button>
+      <button id="full" aria-label="全屏"><svg viewBox="0 0 24 24"><path d="M3 9V4h6m6 0h6v5m0 6v5h-6m-6 0H3v-5"/></svg><span>全屏</span></button>
+      <button id="end" aria-label="停止共享">停止</button>
+    </div>
+  </div>
+  <footer id="shortcuts"><button id="more">输入 继续</button><button data-key="Enter">Enter</button><button data-key="Esc">Esc</button><button data-key="Tab">Tab</button><button id="copy">长按 Ctrl+C</button></footer>
+  <div id="trackpad" aria-label="触控板">
+    <svg viewBox="0 0 32 32"><rect x="2" y="5" width="28" height="22" rx="4"/><path d="M2 20h28M16 20v7"/></svg>
+    <strong>触控板</strong><small>滑动移光标 · 轻点左击 · 长按右击</small>
+  </div>
+  <div id="choices" aria-label="可用窗口"></div>
+</div>
 <textarea aria-label="远程键盘" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
+<div id="notice" role="status"></div>
 </section>
 <script type="module" src="./app.js?v=__NXV__"></script>
 </body></html>

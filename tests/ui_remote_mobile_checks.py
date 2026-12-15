@@ -74,6 +74,9 @@ def mobile(browser,theme,out):
               };
             }''')
             page.goto(remote.url)
+            page.wait_for_selector('#choices button')
+            assert not page.is_visible('#panel')
+            page.click('#home')
             page.wait_for_selector('#panel article')
             assert not page.evaluate('location.hash')
             page.evaluate('''()=>{
@@ -106,7 +109,7 @@ def mobile(browser,theme,out):
                 remote.silent=False
                 page.wait_for_selector("#notice",state="hidden")
             page.click('#refresh')
-            page.wait_for_selector('#hint:has-text("请选择窗口")')
+            page.wait_for_selector('#choices button')
             page.wait_for_timeout(150)
             assert any(m['type']=='windows' for m in remote.messages), 'refresh must re-read the desktop list'
             page.select_option('#windows','fixture')
@@ -118,7 +121,7 @@ def mobile(browser,theme,out):
                 page.screenshot(path=out/'mobile-window-picker-light.png')
                 page.keyboard.press('Escape')
             assert '开始控制' not in page.inner_text('#screen')
-            width=page.locator('#screen').bounding_box()['width']
+            width=page.locator('#picker').bounding_box()['width']
             for target in ('main','second','orca','fixture'):
                 page.select_option('#windows',target)
                 page.wait_for_selector('#keyboard:enabled')
@@ -140,22 +143,30 @@ def mobile(browser,theme,out):
             tip = pointer.bounding_box()
             assert white_pixels()>40
             page.screenshot(path=out/f'mobile-window-{theme}.png')
-            page.click('#mode')
+            page.tap('#pad')
             pointer.wait_for(state='hidden')
             assert white_pixels()==0
-            page.click('#mode')
+            page.tap('#trackpad')
             pointer.wait_for(state='visible')
-            page.tap('#pad')
             page.wait_for_timeout(150)
-            assert [m['value'] for m in remote.messages if m['type']=='tap']==['left']
+            assert [m['value'] for m in remote.messages if m['type']=='tap']==['left','left']
             page.click('#keys')
             page.click('#copy')
             page.wait_for_timeout(750)
             assert not any(m.get('value')=='Ctrl+C' for m in remote.messages)
-            for w,h in [(320,568),(412,915),(844,390)]:
+            for w,h in [(320,568),(412,915),(366,810),(366,643),(366,480),(810,390),(844,390)]:
                 page.set_viewport_size(dict(width=w,height=h))
                 page.wait_for_timeout(100)
                 assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+                assert page.evaluate('''()=>[...document.querySelectorAll('#screen button,select,#trackpad')]
+                    .filter(e=>e.offsetWidth).every(e=>e.offsetWidth>=44&&e.offsetHeight>=44)''')
+                stage=page.locator('#stage').bounding_box()
+                track=page.locator('#trackpad').bounding_box()
+                assert track['y']+track['height']<=h
+                if w<h:
+                    assert stage['y']+stage['height']<=track['y']
+                else:
+                    assert stage['x']+stage['width']<=track['x']
             page.click('#keys')
             page.click('#full')
             page.wait_for_selector('#screen:is(:fullscreen,.immersive)')
@@ -164,7 +175,7 @@ def mobile(browser,theme,out):
             page.click('#full')
             page.wait_for_selector('#picker')
             page.click('#keyboard')
-            assert page.evaluate("document.activeElement.tagName==='TEXTAREA'&&!document.querySelector('#pad').offsetHeight")
+            assert page.evaluate("document.activeElement.tagName==='TEXTAREA'&&!document.querySelector('#trackpad').offsetHeight&&document.querySelector('#pad').offsetHeight>0")
             page.evaluate("""()=>{
               const f=document.activeElement;
               for(let i=0;i<2;i++){
@@ -187,7 +198,7 @@ def mobile(browser,theme,out):
             page.click('#keys')
             page.click('#more')
             page.wait_for_selector('#notice:has-text("未提交")')
-            assert page.eval_on_selector('#notice','e=>getComputedStyle(e).position')=='fixed'
+            assert page.eval_on_selector('#notice','e=>getComputedStyle(e).position')=='absolute'
             assert layout()==before
             page.wait_for_selector('#notice',state='hidden')
             assert layout()==before

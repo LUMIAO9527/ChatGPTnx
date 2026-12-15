@@ -1,3 +1,4 @@
+import {surface} from './surface.js?v=__NXV__';
 import {render} from './control.js?v=__NXV__';
 import {windows} from './window.js?v=__NXV__';
 import {relay,request,channel} from './relay.js?v=__NXV__';
@@ -17,12 +18,6 @@ function note(message,persistent=false){
 }
 const theme=matchMedia('(prefers-color-scheme: dark)');
 (theme.onchange=()=>document.documentElement.dataset.appearance=theme.matches?'dark':'light')();
-const resize=()=>{
-  document.body.style.height=(visualViewport?.height||innerHeight)+'px';
-  document.body.style.top=(visualViewport?.offsetTop||0)+'px';
-};
-visualViewport?.addEventListener('resize',resize);
-visualViewport?.addEventListener('scroll',resize);resize();
 let session,ws,online=false,writing=false,retry,ping,last;
 async function api(path,data){
   if(relay){
@@ -64,9 +59,13 @@ function socket(path,hello={}){
 }
 function command(data){if(ws?.readyState===1)ws.send(JSON.stringify(data))}
 const win=windows(socket,command,note);
+surface();
 function tab(show){
+  $('header').hidden=show;
+  if(show)$('#tools').prepend($('#link'));else $('header').append($('#link'));
+  (show?$('#screen'):$('header')).append($('#notice'));
   $('#panel').hidden=show;$('#screen').hidden=!show;
-  $('#home').setAttribute('aria-pressed',!show);$('#view').setAttribute('aria-pressed',show);
+  (show?$('#home'):$('#view')).focus({preventScroll:true});
   if(show)win.open();else win.leave();
 }
 $('#home').onclick=()=>tab(false);$('#view').onclick=()=>tab(true);

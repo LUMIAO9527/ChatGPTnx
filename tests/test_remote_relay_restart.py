@@ -150,7 +150,7 @@ class Restart(unittest.TestCase):
         cookie, = [c for c in page.context.cookies() if c['name'].startswith('__Host-nx_')]
         self.assertTrue(cookie['secure'] and cookie['httpOnly'] and cookie['sameSite'] == 'Strict')
         self.assertGreaterEqual(cookie['expires'] - time.time(), 34400000)
-        page.click('#view')
+        page.wait_for_selector('#screen')
         wait(lambda: page.locator('#windows option').count() > 2)
         self.assertNotIn('windowApps',remote.request())
         labels = page.eval_on_selector_all('#windows option',
@@ -197,7 +197,7 @@ class Restart(unittest.TestCase):
         self.assertEqual(len(restarted.auth.sessions), 1)
         page.reload()
         page.wait_for_selector('#link.live', timeout=30000)
-        page.click('#view')
+        page.wait_for_selector('#screen')
         wait(lambda: page.locator('#windows option').count() > 1)
         again = page.eval_on_selector_all('#windows option',
                                           "els => els.slice(1).map(e => [e.value, e.textContent])")

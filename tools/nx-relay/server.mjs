@@ -24,6 +24,7 @@ const assets = new Map(
     'window.js',
     'rtc.js',
     'viewport.js',
+    'surface.js',
     'mobile.css',
   ].map((n) => [n, readFileSync(NX_PUBLIC + '/' + n)]),
 );
