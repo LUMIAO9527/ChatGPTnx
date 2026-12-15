@@ -2,7 +2,7 @@ const $=s=>document.querySelector(s);
 const clamp=(v,limit)=>Math.max(0,Math.min(limit,v));
 export function viewport(send,discardMove){
   const area=$('#pad'),plane=$('#plane'),cursor=$('#pointer'),mode=$('#mode');
-  let direct=false,controlled=false,zoom=1,x=0,y=0,hold,start,multi,moved,meta,px=.5,py=.5,lastMove=0;
+  let direct=false,controlled=false,zoom=1,x=0,y=0,hold,start,multi,moved,meta,px=.5,py=.5;
   const fingers=new Map(),track=$('#trackpad'),stage=$('#screen');
   let origin,fullMode,fullSession;
   const isDirect=()=>fullMode??direct;
@@ -64,7 +64,7 @@ export function viewport(send,discardMove){
   function cancel(){
     fingers.clear();clearTimeout(hold);start=origin=null;
     const before=discardMove();
-    if(before){[px,py,lastMove]=before;draw()}
+    if(before){[px,py]=before;draw()}
   }
   const views=new Map();
   function remember(){
@@ -74,7 +74,7 @@ export function viewport(send,discardMove){
     views.set(meta.viewId,{zoom,direct,fullSession,fullMode,x:x/(b.w||1),y:y/(b.h||1),px,py,depth:meta.depth});
     meta=null;
   }
-  function reset(){views.clear();cancel();zoom=1;x=y=0;meta=null;px=py=.5;lastMove=0;visibility();draw()}
+  function reset(){views.clear();cancel();zoom=1;x=y=0;meta=null;px=py=.5;visibility();draw()}
   mode.onclick=()=>{
     if(fullSession)fullMode=!fullMode;else direct=!direct;
     updateMode();
@@ -115,8 +115,8 @@ export function viewport(send,discardMove){
       const [,,w,h]=meta.client||[0,0,...meta.size];
       const next={x:clamp(px+dx*gain/rect.width,1),
                   y:clamp(py+dy*gain/(origin===track?rect.height:rect.width*h/w),1)};
-      if(!send('move',null,next,[px,py,lastMove]))return;
-      px=next.x;py=next.y;lastMove=performance.now();draw();
+      if(!send('move',null,next,[px,py]))return;
+      px=next.x;py=next.y;draw();
     }
   }
   function up(e){
@@ -136,7 +136,11 @@ export function viewport(send,discardMove){
   const resize=new ResizeObserver(()=>{if(fingers.size)cancel();draw()});
   resize.observe(area);
   resize.observe(track);
-  return {cancel,reset,remember,control(value){controlled=value;visibility()},frame(m){
+  function correct(u,v){
+    if(!controlled||fingers.size||meta?.overlay!==true)return;
+    px=u;py=v;draw();
+  }
+  return {cancel,reset,remember,correct,control(value){controlled=value;visibility()},frame(m){
     // Feeding the rounded rendered aspect back into layout can oscillate
     // by a fraction of a pixel and cancel every gesture on resize.
     const aspect=m.size[0]+'/'+m.size[1];
@@ -145,7 +149,7 @@ export function viewport(send,discardMove){
       remember();
       const saved=views.get(m.viewId);
       for(const [id,v] of views)if(v.depth>=m.depth)views.delete(id);
-      cancel();meta=m;lastMove=0;
+      cancel();meta=m;
       const b=bounds();
       zoom=saved?.zoom??1;x=(saved?.x??0)*b.w;y=(saved?.y??0)*b.h;
       px=saved?.px??.5;py=saved?.py??.5;
@@ -156,7 +160,6 @@ export function viewport(send,discardMove){
       }
     }
     meta=m;
-    if(m.cursor&&performance.now()-lastMove>350)[px,py]=m.cursor;
     visibility();
     draw();
   }};
