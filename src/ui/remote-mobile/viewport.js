@@ -1,13 +1,13 @@
 const $=s=>document.querySelector(s);
 const clamp=(v,limit)=>Math.max(0,Math.min(limit,v));
-export function viewport(send){
+export function viewport(send,discardMove){
   const area=$('#pad'),plane=$('#plane'),cursor=$('#pointer'),mode=$('#mode');
   let direct=false,controlled=false,zoom=1,x=0,y=0,hold,start,multi,moved,meta,px=.5,py=.5,lastMove=0;
   const fingers=new Map(),track=$('#trackpad'),stage=$('#screen');
   let origin,fullMode,fullSession;
   const isDirect=()=>fullMode??direct;
   function updateMode(){
-    clear();
+    if(fingers.size)cancel();
     mode.textContent=isDirect()?'点按':'触控板';
     visibility();
   }
@@ -61,15 +61,20 @@ export function viewport(send){
     const [a,b=a]=fingers.values();
     return [(a.clientX+b.clientX)/2,(a.clientY+b.clientY)/2,Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)];
   }
-  function clear(){fingers.clear();clearTimeout(hold)}
+  function cancel(){
+    fingers.clear();clearTimeout(hold);start=origin=null;
+    const before=discardMove();
+    if(before){[px,py,lastMove]=before;draw()}
+  }
   const views=new Map();
   function remember(){
     if(!meta?.viewId)return;
+    cancel();
     const b=bounds();
     views.set(meta.viewId,{zoom,direct,fullSession,fullMode,x:x/(b.w||1),y:y/(b.h||1),px,py,depth:meta.depth});
-    meta=null;clear();
+    meta=null;
   }
-  function reset(){views.clear();clear();zoom=1;x=y=0;meta=null;px=py=.5;lastMove=0;visibility();draw()}
+  function reset(){views.clear();cancel();zoom=1;x=y=0;meta=null;px=py=.5;lastMove=0;visibility();draw()}
   mode.onclick=()=>{
     if(fullSession)fullMode=!fullMode;else direct=!direct;
     updateMode();
@@ -95,7 +100,7 @@ export function viewport(send){
     if(multi&&fingers.size<2)return;
     if(Math.hypot(e.clientX-start.clientX,e.clientY-start.clientY)>=5){moved=true;clearTimeout(hold)}
     const rect=origin.getBoundingClientRect();
-    if(!rect.width||!rect.height)return clear();
+    if(!rect.width||!rect.height)return cancel();
     if(multi||isDirect()&&moved){
       const box=bounds(),z=d?Math.max(1,Math.min(6,zoom*r/d)):zoom;
       // Map the independent pad's midpoint and pan to the fitted image.
@@ -108,10 +113,10 @@ export function viewport(send){
       const velocity=Math.hypot(dx,dy)/Math.max(4,e.timeStamp-old.timeStamp);
       const gain=(.55+1.55*velocity/(.65+velocity))/zoom;
       const [,,w,h]=meta.client||[0,0,...meta.size];
-      px=clamp(px+dx*gain/rect.width,1);
-      py=clamp(py+dy*gain/(origin===track?rect.height:rect.width*h/w),1);
-      lastMove=performance.now();draw();
-      send('move',null,{x:px,y:py});
+      const next={x:clamp(px+dx*gain/rect.width,1),
+                  y:clamp(py+dy*gain/(origin===track?rect.height:rect.width*h/w),1)};
+      if(!send('move',null,next,[px,py,lastMove]))return;
+      px=next.x;py=next.y;lastMove=performance.now();draw();
     }
   }
   function up(e){
@@ -124,13 +129,14 @@ export function viewport(send){
     target.onpointerdown=down;
     target.onpointermove=move;
     target.onpointerup=up;
-    target.onpointercancel=target.onlostpointercapture=e=>{if(fingers.has(e.pointerId))clear()};
+    // A normal up already removed this id before implicit capture loss.
+    target.onpointercancel=target.onlostpointercapture=e=>{if(fingers.has(e.pointerId))cancel()};
   }
-  addEventListener('blur',clear);
-  const resize=new ResizeObserver(()=>{clear();draw()});
+  addEventListener('blur',cancel);
+  const resize=new ResizeObserver(()=>{if(fingers.size)cancel();draw()});
   resize.observe(area);
   resize.observe(track);
-  return {clear,reset,remember,control(value){controlled=value;visibility()},frame(m){
+  return {cancel,reset,remember,control(value){controlled=value;visibility()},frame(m){
     // Feeding the rounded rendered aspect back into layout can oscillate
     // by a fraction of a pixel and cancel every gesture on resize.
     const aspect=m.size[0]+'/'+m.size[1];
@@ -139,7 +145,7 @@ export function viewport(send){
       remember();
       const saved=views.get(m.viewId);
       for(const [id,v] of views)if(v.depth>=m.depth)views.delete(id);
-      meta=m;lastMove=0;clear();
+      cancel();meta=m;lastMove=0;
       const b=bounds();
       zoom=saved?.zoom??1;x=(saved?.x??0)*b.w;y=(saved?.y??0)*b.h;
       px=saved?.px??.5;py=saved?.py??.5;

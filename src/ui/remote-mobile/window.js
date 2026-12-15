@@ -119,21 +119,25 @@ export function windows(socket,command,note){
   }
   // Keep pointer events below the relay rate even on 120 Hz phones.
   let movement,moveTimer;
-  function flushMove(){
+  function takeMove(){
     clearTimeout(moveTimer);
-    if(!movement)return;
-    const args=movement;movement=null;
-    transmit('move',null,args);
+    const batch=movement;movement=null;
+    return batch;
   }
-  function send(type,value,extras={}){
+  function flushMove(){
+    const batch=takeMove();
+    if(batch)transmit('move',null,batch.args);
+  }
+  function send(type,value,extras={},before){
     if(document.hidden||page.hidden||masked||!lease||!frame)return;
     if(type==='move'){
       if(!movement){
-        movement={dx:0,dy:0};
+        // Coalesce the endpoint, but keep the position before the first sample.
+        movement={before};
         moveTimer=setTimeout(flushMove,25);
       }
-      movement=extras;
-      return;
+      movement.args=extras;
+      return true;
     }
     flushMove();transmit(type,value,extras);
   }
@@ -144,15 +148,14 @@ export function windows(socket,command,note){
     if(value==='继续')ack={seq:seq+1,follow};
     player.send({type,value,...args,leaseId:lease,moveId:moving,seq:rtcLive&&type==='move'?undefined:++seq,generation:control?.generation,protection:frame.protection,windowId:active,epoch:frame.epoch,frameId:frame.frameId,...binding(frame)});
   }
-  const keyboardUI=keyboard(send,()=>lease&&!masked),view=viewport(send),clearPad=view.clear,reset=view.reset;
+  const keyboardUI=keyboard(send,()=>lease&&!masked),view=viewport(send,()=>takeMove()?.before),reset=view.reset;
   function setLease(id){
-    clearTimeout(moveTimer);movement=null;
-    if(id&&id!==lease)clearPad();
+    view.cancel();
     lease=id;seq=moving=0;ack=null;
     view.control(!!id&&!masked);
     $('#keyboard').disabled=!id;
     for(const b of document.querySelectorAll('footer button'))b.disabled=!id;
-    if(!id){keyboardUI.clear();clearPad()}
+    if(!id)keyboardUI.clear();
   }
   const capsule=$('#authority'),label=capsule.querySelector('span'),resume=capsule.querySelector('button');
   let control,countdown,masked=false;
@@ -206,7 +209,7 @@ export function windows(socket,command,note){
         player.close();rtcLive=false;
       }
       view.control(false);
-      clearTimeout(moveTimer);movement=null;ack=null;clearPad();keyboardUI.clear();
+      view.cancel();ack=null;keyboardUI.clear();
       clearTimeout(watch);
       clearCanvas();
     }

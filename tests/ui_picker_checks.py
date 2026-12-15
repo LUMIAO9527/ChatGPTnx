@@ -15,9 +15,10 @@ from test_remote_picker import SingleWindow, ROOT, PICK, SIZE, stream, win, pick
 probe = picker.Follow.probe
 from build_mobile_harness import fixture
 from browser_session import browser_session
+from ui_remote_cancel import gate
 
 
-def run(browser,sim):
+def run(browser,sim,interrupt=False):
     def capture(resources, hwnd, *, monitor, overlay):
         assert not monitor and hwnd in (ROOT,PICK)
         image = Image.new('RGB',SIZE,'red' if hwnd==ROOT else 'blue')
@@ -47,7 +48,7 @@ def run(browser,sim):
             if m['type']=='windows':
                 s['autoEnter']=True
             result = stream.Streams.command(remote,s,m,peer)
-            if m['type'] in ('tap','acquire','text','key','resume'):
+            if m['type'] in ('tap','move','acquire','text','key','resume'):
                 trace.append((m,result))
             return result
         remote.command=command
@@ -108,6 +109,17 @@ def run(browser,sim):
             page.tap('#pad')
             page.wait_for_timeout(180)
             assert sim.injected==[ROOT],sim.injected
+            if interrupt:
+                # Interrupt a predicted drag while entering a new picker. The
+                # original view must remember only its last dispatched position.
+                touch=gate(page)
+                r=page.locator('#trackpad').bounding_box()
+                x,y=r['x']+r['width']/2,r['y']+r['height']/2
+                start=page.evaluate('pos()')
+                touch('Start',x,y)
+                touch('Move',x+32,y)
+                wait('pos()[0]>'+str(start[0]))
+                original=page.evaluate(view)
             page.evaluate("hold=true")
             with remote.lock:
                 sim.disabled=True
@@ -119,6 +131,9 @@ def run(browser,sim):
                 remote.monitor()
             wait("paint()==='picker'")
             assert not grant.lease and page.locator('#keyboard').is_disabled()
+            if interrupt:
+                touch('End')
+                assert page.evaluate('drain()')==0
             page.evaluate("unhold()")
             page.wait_for_selector('#keyboard:enabled')
             assert grant.lease and grant.lease!=first and grant.item[0]==PICK
@@ -152,8 +167,18 @@ def run(browser,sim):
             assert page.evaluate(view)==original,(page.evaluate(view),original)
             assert remote.grant is grant and len({m['targetId'] for m,r in trace if m['type']=='acquire'})==3
             assert len({r['leaseId'] for m,r in trace if m['type']=='acquire'})==3
+            if interrupt:
+                page.tap('#trackpad')
+                wait_for_tap=time.monotonic()+2
+                while trace[-1][0]['type']!='tap' and time.monotonic()<wait_for_tap:
+                    page.wait_for_timeout(20)
+                tap,ack=trace[-1]
+                assert not any(m['type']=='move' for m,_ in trace)
+                assert tap['type']=='tap' and ack['type']=='ack' and tap['leaseId']==grant.lease
+                assert [tap['x'],tap['y']]==start==page.evaluate('pos()'),(start,page.evaluate('pos()'))
             assert not errors,errors
-            print('Headless loopback passed: mask, draw before acquire, 3 targets/leases, root zoom/pan/mode')
+            print('Headless loopback passed: mask, draw before acquire, 3 targets/leases, root zoom/pan/mode',
+                  'with pending drag' if interrupt else 'with direct taps')
         except Exception:
             print('Errors',errors,'trace',[(m['type'],r['type']) for m,r in trace],
                   'grant',bool(remote.grant),'inputs',sim.injected)
@@ -165,10 +190,11 @@ def run(browser,sim):
 
 
 if __name__=='__main__':
-    sim=SingleWindow()
-    sim.setUp()
-    try:
-        with browser_session(Path(sys.argv[1])) as browser:
-            run(browser,sim)
-    finally:
-        sim.doCleanups()
+    with browser_session(Path(sys.argv[1])) as browser:
+        for interrupt in (False,True):
+            sim=SingleWindow()
+            sim.setUp()
+            try:
+                run(browser,sim,interrupt)
+            finally:
+                sim.doCleanups()
