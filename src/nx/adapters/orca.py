@@ -1,10 +1,11 @@
-"""Read-only correlation for Orca 1.4.308. Only the official CLI may send."""
+"""Read-only correlation for Orca 1.4.308 and 1.4.310. Only the official CLI may send."""
 from __future__ import annotations
 
 import json
 import logging
 import subprocess
 import sqlite3
+import time
 from pathlib import Path
 from typing import NamedTuple
 
@@ -58,29 +59,35 @@ def _columns(db, table):
 
 def _idle_journal(root, sid, epoch, item, fence):
     with read_only(root / 'agent-session-domain.db') as db:
+        db.execute('BEGIN')
         chat = _columns(db, 'journal_chat_state')
         attempts = _columns(db, 'journal_submission_attempts')
         items = _columns(db, 'journal_items')
         stops = [c if c in chat else 'NULL' for c in ('queue_manual_stop_json', 'queue_latest_stop_json')]
         sequence = 'a.accepted_sequence' if 'accepted_sequence' in attempts else 'NULL'
+        pending = 'original.unverified_end' if 'unverified_end' in items else '0'
         flags = ''.join(f' AND NOT {alias}.{field}' for alias, fields, field in
-                        [('a', attempts, 'signed_out'), ('original', items, 'signed_out'),
-                         ('original', items, 'unverified_end')] if field in fields)
+                        [('a', attempts, 'signed_out'), ('original', items, 'signed_out')] if field in fields)
         rows = db.execute(f"""
-            SELECT {','.join(stops)}, {sequence} FROM journal_submission_attempts a
+            SELECT {','.join(stops)}, {sequence}, original.ordinal, {pending} FROM journal_submission_attempts a
             JOIN journal_items original USING(session_id, epoch, item_id)
             JOIN journal_chat_state USING(session_id,epoch)
             WHERE a.session_id=?1 AND a.epoch=?2 AND a.codex_thread_id=?3
               AND a.codex_turn_id=?4 AND a.dispatch_fence=?5 {flags}
               AND a.current=1 AND a.dispatch_state='accepted' AND original.message_role='user'
-              AND NOT EXISTS (SELECT 1 FROM journal_items i WHERE i.session_id=?1 AND i.epoch=?2
-                  AND (i.live_work OR (i.message_role='user' AND i.ordinal>original.ordinal)))
-              AND NOT EXISTS (SELECT 1 FROM journal_queue_cards q WHERE q.session_id=?1 AND q.epoch=?2
-                  AND COALESCE(q.state,'') NOT IN ('dispatched','withdrawn'))
         """, (sid, epoch, item['thread_id'], item['turn_id'], fence)).fetchall()
         if not rows:
-            raise Excluded('orca_not_idle')
-        for manual, latest, accepted in rows:
+            raise Excluded('orca_submission_unverified')
+        if db.execute("""SELECT 1 FROM journal_items WHERE session_id=? AND epoch=?
+                         AND message_role='user' AND ordinal>?""", (sid, epoch, min(row[3] for row in rows))).fetchone():
+            raise Excluded('orca_new_input')
+        if db.execute("""SELECT 1 FROM journal_queue_cards WHERE session_id=? AND epoch=?
+                         AND COALESCE(state,'') NOT IN ('dispatched','withdrawn')""", (sid, epoch)).fetchone():
+            raise Excluded('orca_queue_pending')
+        if db.execute('SELECT 1 FROM journal_items WHERE session_id=? AND epoch=? AND live_work',
+                      (sid, epoch)).fetchone():
+            raise Excluded('orca_live_work')
+        for manual, latest, accepted, _, unverified in rows:
             for raw in (manual, latest):
                 if raw:
                     stop = json.loads(raw)
@@ -88,10 +95,12 @@ def _idle_journal(root, sid, epoch, item, fence):
                     if (raw == manual or event.get('reason') == 'user-stop') and (
                             event.get('turnId') == item['turn_id'] or not accepted or stop['sequence'] >= accepted):
                         raise Excluded('user_stop')
+            if unverified != 0:
+                raise Excluded('orca_end_pending')
         if _columns(db, 'journal_ended_turn_counts'):
             if db.execute('SELECT 1 FROM journal_ended_turn_counts WHERE session_id=? AND epoch=? AND count<=0',
                           (sid, epoch)).fetchone():
-                raise Excluded('orca_not_idle')
+                raise Excluded('orca_end_pending')
 
 
 def _binding(root, home, item, *, automatic_limit=False, observing=False):
@@ -196,6 +205,7 @@ def _binding(root, home, item, *, automatic_limit=False, observing=False):
         # Only Orca can retire a usage-limited owner on the next ordinary send.
         if (not automatic_limit or type(fence) is not int or fence != runtime
                 or home != (Path.home() / '.codex').resolve()
+                or start <= item.get('prior_commit_fence', 0)
                 or start > item.get('commit_fence', float('inf'))):
             raise Excluded(STALE[1])
         return Binding(sid, epoch, False, True, runtime, expect_evict=True)
@@ -223,6 +233,46 @@ def _system_account(client):
 
 
 
+def _limit_310(client, binding, item):
+    # A provider reset time is not a promise that Orca cannot run earlier.
+    with read_only(client.root / 'agent-session-domain.db') as db:
+        rows = db.execute("""
+            SELECT json_extract(s.payload_json,'$.body.failure.usageLimit.resetsAt'), t.item_id,
+                   json_extract(r.record_json,'$.usageLimitContinueCancel.turnItemId'),
+                   json_extract(r.record_json,'$.usageLimitContinueCancel.resetsAt')
+            FROM journal_items t JOIN journal_items s USING(session_id,epoch)
+            JOIN agent_session_records r USING(session_id)
+            JOIN journal_submission_attempts a USING(session_id,epoch)
+            WHERE t.session_id=? AND t.epoch=? AND t.provider_turn_id=?
+              AND t.kind='turn' AND t.lifecycle_state='completed'
+              AND a.codex_thread_id=? AND a.codex_turn_id=t.provider_turn_id
+              AND a.current=1 AND a.dispatch_state='accepted'
+              AND t.owner_fence=a.dispatch_fence AND s.owner_fence=t.owner_fence
+              AND (? IS NULL OR t.owner_fence=?)
+              AND s.kind='status' AND s.ordinal>t.ordinal
+              AND json_extract(s.payload_json,'$.turnScope.turnItemId')=t.item_id
+              AND json_extract(s.payload_json,'$.body.failure.kind')='usageLimitReached'
+        """, (binding.session, binding.epoch, item['turn_id'], item['thread_id'],
+              binding.runtime if binding.expect_evict else None, binding.runtime)).fetchall()
+    if len(rows) != 1:
+        raise Excluded('orca_limit_unverified')
+    reset, turn, cancelled, deadline = rows[0]
+    if cancelled == turn and type(reset) is int and reset > 0 and deadline == reset:
+        # Cancellation alone is not consent. Only a fresh, explicit NX retry
+        # may take over this exact cut, after both journal checks.
+        if item.get('retry_until', 0) > time.time():
+            return
+        raise Excluded('orca_cancelled')
+    if item.get('require_cancel'):
+        raise Excluded('orca_native_unknown')
+    settings = client.profile_settings()
+    if (settings.get('nativeChatAutoContinueAfterUsageLimitDefaultedOn') is not True
+            or settings.get('nativeChatAutoContinueAfterUsageLimit') is not False):
+        if type(reset) in (float, int) and reset > time.time() * 1000:
+            raise Excluded('orca_reset_pending')
+        raise Excluded('orca_native_unknown')
+
+
 def inspect(home, item, *, evict=False, source=False):
     client = OrcaProfiles()
     binding = _binding(client.root, home, item, automatic_limit=evict)
@@ -230,10 +280,13 @@ def inspect(home, item, *, evict=False, source=False):
         raise Excluded(STALE[1])
     if not client.executable:
         raise Excluded('orca_cli_missing')
-    if binding.expect_evict:
+    check_limit = binding.expect_evict or (evict and item.get('failure_kind') == 'usage_limit')
+    if check_limit:
         version = subprocess.run([client.executable, '--version'], capture_output=True, timeout=8,
                                  creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        if version.stdout.strip() != b'1.4.308':
+        if version.stdout.strip() == b'1.4.310':
+            _limit_310(client, binding, item)
+        elif version.stdout.strip() != b'1.4.308':
             raise Excluded('orca_schema_drift')
     sid = binding.session
     listing = client.run('agent', 'list')
@@ -248,6 +301,8 @@ def inspect(home, item, *, evict=False, source=False):
             or not _idle(places[0], sid) or places[0]['paneKey'] != matches[0]['paneKey']
             or _binding(client.root, home, item, automatic_limit=evict) != binding):
         raise Excluded('orca_ambiguous_place')
+    if check_limit and version.stdout.strip() == b'1.4.310':
+        _limit_310(client, binding, item)
     return client, binding
 
 

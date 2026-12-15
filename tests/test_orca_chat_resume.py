@@ -335,7 +335,7 @@ class ChatTests(test_core.Fixture):
                 with db:
                     db.execute("DELETE FROM journal_items WHERE ordinal=2")
                     db.execute("INSERT INTO journal_items VALUES (?, 'ep', 'other', 2, ?, ?)", (self.sid, role, live))
-                self.assertEqual(self.resume()[1], "orca_not_idle")
+                self.assertEqual(self.resume()[1], "orca_live_work" if live else "orca_new_input")
         self.assertEqual(self.sends(), 0)
 
     def test_limit_unchanged_generation_is_terminal_even_with_new_timestamp(self):
@@ -665,6 +665,206 @@ class ChatTests(test_core.Fixture):
         self.assertTrue(self.flow.rows()[0]['unresolved'])
         self.flow.tick()
         self.assertEqual(self.sends(),1)
+
+    def late_limit(self, native=False, busy=False):
+        self.old_limit()
+        self.prepare_flow(True)
+        switch = self.flow.store.data['switches'][-1]
+        start = switch['switch_at'] + 10
+        self.item.update(started_at=start, completed_at=start+5)
+        with closing(sqlite3.connect(self.hist)) as db, db:
+            db.execute("UPDATE thread_turns SET status='failed',started_at=?,completed_at=?", (start, start+5))
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            for field in ('kind','owner_fence','provider_turn_id','lifecycle_state','payload_json'):
+                db.execute('ALTER TABLE journal_items ADD COLUMN '+field)
+            db.execute("""INSERT INTO journal_items VALUES
+                (?, 'ep','turn1',2,NULL,?,'turn',2,?,'completed',NULL),
+                (?, 'ep','status1',3,NULL,0,'status',2,NULL,NULL,?)""",
+                (self.sid, busy, self.item['turn_id'], self.sid, json.dumps(dict(
+                    turnScope=dict(turnItemId='turn1'), body=dict(failure=dict(
+                        kind='usageLimitReached', usageLimit=dict(resetsAt=int((time.time()+3600)*1000))))))))
+        orca.subprocess.run.return_value.stdout = b'1.4.310'
+        self.client.profile_settings.return_value = dict(nativeChatAutoContinueAfterUsageLimit=native,
+            nativeChatAutoContinueAfterUsageLimitDefaultedOn=True)
+        self.flow.note_limit_events([self.item], B, True)
+
+    def test_switch_gap_does_not_retire_origin(self):
+        from nx.storage import fingerprint
+        self.prepare_flow(True)
+        with closing(sqlite3.connect(self.hist)) as db, db:
+            db.execute("UPDATE thread_turns SET status='failed',completed_at=?", (self.item['completed_at'],))
+        self.owner['processStartTimeMs'] = time.time()*1000+100
+        self.save_lease()
+        self.item['started_at'] = time.time()+1
+        with closing(sqlite3.connect(self.hist)) as db, db:
+            db.execute("UPDATE thread_turns SET started_at=?", (self.item['started_at'],))
+        self.flow.note_limit_events([self.item], B, True)
+        before = fingerprint(self.paths.auth)
+        with self.service.desktop_gate:
+            self.runner('-To', A)
+            self.flow.relay_due()
+            self.assertEqual(self.flow.rows()[0]['state'], 'queued')
+            self.flow.committed(B,A,'auto',before,fingerprint(self.paths.auth),[],False)
+        self.assertEqual(self.flow.rows()[0]['target'], A)
+
+    def test_late_limit_settles_then_sends_once(self):
+        self.late_limit(busy=True)
+        row = self.flow.rows()[0]
+        self.assertIn('仍有工作', row['note'])
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.execute('UPDATE journal_items SET live_work=0')
+        self.flow._change(row, wake_at=0)
+        self.flow.relay_due()
+        self.assertTrue(self.flow.rows()[0]['crossed'])
+        def retire(*args):
+            if args[1] == 'send':
+                self.lease['runtimeFence'] += 1
+                self.owner['processStartTimeMs'] = time.time()*1000+100
+                self.save_lease()
+            return self.command(*args)
+        self.client.run.side_effect = retire
+        for _ in range(3):
+            self.flow.tick()
+        self.assertEqual(self.sends(), 1)
+        self.assertEqual(self.flow.rows()[0]['state'], 'done')
+
+    def test_native_timer_then_new_submission_never_sends(self):
+        self.late_limit(native=True)
+        self.flow.tick()
+        row = self.flow.rows()[0]
+        self.assertIn('重置时间未到', row['note'])
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.execute("""INSERT INTO journal_submission_attempts VALUES
+                (?, 'ep', 3, ?, ?, 1, 'accepted', 2, 'native', 'user2')""",
+                (self.sid, self.item['thread_id'], self.turn))
+        self.flow._change(row, wake_at=0)
+        self.flow.tick()
+        self.assertIn('后续提交', self.flow.rows()[0]['note'])
+        self.assertEqual(self.sends(), 0)
+
+    def cancel_native(self, offset=0):
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.execute("""UPDATE agent_session_records SET record_json=json_set(record_json,
+              '$.usageLimitContinueCancel',json_object('turnItemId','turn1','resetsAt',
+              (SELECT json_extract(payload_json,'$.body.failure.usageLimit.resetsAt')
+              FROM journal_items WHERE kind='status')+?))""", (offset,))
+
+    def test_exact_cancel_requires_manual_retry(self):
+        self.late_limit(native=True)
+        self.lease['runtimeFence'] = 40
+        self.save_lease()
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.execute('UPDATE journal_submission_attempts SET dispatch_fence=40')
+            db.execute('UPDATE journal_items SET owner_fence=40')
+        def replace_owner(*args):
+            if args[1] == 'send':
+                self.lease['runtimeFence'] = 42
+                self.owner['processStartTimeMs'] = time.time()*1000+100
+                self.save_lease()
+            return self.command(*args)
+        self.client.run.side_effect = replace_owner
+        self.cancel_native()
+        self.flow.tick()
+        row = self.flow.rows()[0]
+        self.assertIn('已取消', row['note'])
+        self.assertEqual(self.sends(), 0)
+        self.assertTrue(self.flow.retry_task(row['revision'], row['thread_id'])['ok'])
+        self.flow.tick()
+        self.flow.tick()
+        self.assertEqual(self.sends(), 1)
+        self.assertEqual(self.flow.rows()[0]['state'], 'done')
+
+    def test_cancel_wrong_deadline_cannot_take_over(self):
+        self.late_limit(native=True)
+        self.cancel_native(1)
+        self.flow.tick()
+        row = self.flow.rows()[0]
+        self.assertIn('重置时间未到', row['note'])
+        self.assertFalse(self.flow.retry_task(row['revision'], row['thread_id'])['ok'])
+        self.assertEqual(self.sends(), 0)
+
+    def test_native_rescheduled_before_retry_dispatch(self):
+        self.late_limit(native=True)
+        self.cancel_native()
+        self.flow.tick()
+        row = self.flow.rows()[0]
+        self.assertTrue(self.flow.retry_task(row['revision'], row['thread_id'])['ok'])
+        self.cancel_native(1)
+        self.flow.tick()
+        self.assertEqual(self.sends(), 0)
+
+    def test_native_unknown_after_deadline_does_not_send(self):
+        self.late_limit(native=True)
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.execute("""UPDATE journal_items SET payload_json=json_set(payload_json,
+                '$.body.failure.usageLimit.resetsAt',1) WHERE kind='status'""")
+        self.flow.tick()
+        row = self.flow.rows()[0]
+        self.assertIn('无法排除', row['note'])
+        self.flow._change(row, wake_at=0, recheck_until=1)
+        self.flow.tick()
+        self.assertEqual(self.flow.rows()[0]['state'], 'blocked')
+        self.assertEqual(self.sends(), 0)
+
+    def test_end_not_verified_is_temporary(self):
+        self.late_limit()
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.execute('ALTER TABLE journal_items ADD COLUMN unverified_end DEFAULT 1')
+        self.flow.tick()
+        row = self.flow.rows()[0]
+        self.assertEqual(row['state'], 'queued')
+        self.assertIn('尚未确认回合结束', row['note'])
+        self.assertEqual(self.sends(), 0)
+
+    def test_queue_card_is_not_idle_or_a_user_message(self):
+        self.late_limit()
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.execute("INSERT INTO journal_queue_cards VALUES (?, 'ep', 'queued')", (self.sid,))
+        self.flow.tick()
+        self.assertIn('队列消息', self.flow.rows()[0]['note'])
+        self.assertEqual(self.sends(), 0)
+
+    def test_owner_older_than_two_switches_is_unverified(self):
+        self.late_limit()
+        self.flow._change(self.flow.rows()[0], prior_commit_fence=2)
+        self.flow.tick()
+        self.assertIn('未确认 Orca 进程', self.flow.rows()[0]['note'])
+        self.assertEqual(self.sends(), 0)
+
+    def test_late_limit_wrong_fence_rejected(self):
+        self.late_limit()
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.execute("UPDATE journal_items SET owner_fence=1 WHERE kind='status'")
+        self.flow.tick()
+        self.assertIn('限额记录', self.flow.rows()[0]['note'])
+        self.assertEqual(self.sends(), 0)
+
+    def test_late_limit_lost_receipt_never_replayed(self):
+        self.late_limit()
+        def lost(*args):
+            if args[1] == 'send':
+                error = orca.ScopeUnavailable('fixture')
+                error.request_id = 'lost'
+                raise error
+            return self.command(*args)
+        self.client.run.side_effect = lost
+        self.flow.tick()
+        self.flow.tick()
+        self.assertTrue(self.flow.rows()[0]['unresolved'])
+        self.assertEqual(self.sends(), 1)
+
+    def test_concurrent_input_during_show_prevents_send(self):
+        self.late_limit()
+        def concurrent(*args):
+            if args[1] == 'show':
+                with closing(sqlite3.connect(self.domain)) as db, db:
+                    db.execute("""INSERT INTO journal_items(session_id,epoch,item_id,ordinal,message_role,live_work)
+                                  VALUES (?,'ep','new',4,'user',0)""", (self.sid,))
+            return self.command(*args)
+        self.client.run.side_effect = concurrent
+        self.flow.tick()
+        self.assertIn('后续输入', self.flow.rows()[0]['note'])
+        self.assertEqual(self.sends(), 0)
 
     def cross(self,delay):
         from nx.continuation import Continuation

@@ -13,7 +13,16 @@ from .turns import THREAD_ID, classify, continuation_guard, latest_turn, live_cr
 
 NOTES = {
     'orca_closed': '未在 Orca 中打开，请先打开该会话',
-    'orca_not_idle': 'Orca 会话有新输入或尚未空闲',
+    'orca_submission_unverified': '未确认 Orca 原提交或结束状态',
+    'orca_turn_not_latest': 'Orca 已有后续提交',
+    'orca_new_input': 'Orca 已有后续输入',
+    'orca_queue_pending': 'Orca 有待处理的队列消息',
+    'orca_live_work': 'Orca 仍有工作未结束',
+    'orca_end_pending': 'Orca 尚未确认回合结束',
+    'orca_limit_unverified': '未确认同一 Orca 进程的限额记录',
+    'orca_reset_pending': '额度重置时间未到，等待 Orca 接续',
+    'orca_cancelled': '已取消 Orca 本条待续，可手动重试',
+    'orca_native_unknown': '无法排除 Orca 已在接续，未重复发送',
     'orca_schema_drift': 'Orca 版本不兼容',
     'orca_credentials_unconfirmed': '未确认 Orca 进程使用的账号',
     'orca_cli_missing': '未找到 Orca CLI',
@@ -29,6 +38,7 @@ NOTES = {
     'model_not_supported': '接续后模型不可用',
     'desktop_bridge_unavailable': '桌面连接不可用',
 }
+RECHECK = {'orca_live_work', 'orca_end_pending', 'orca_reset_pending', 'orca_native_unknown'}
 ACTIVE = ('sending', 'sent', 'queued')
 
 
@@ -162,6 +172,26 @@ class Continuation:
             orca.inspect(self.paths.home, item, source=True)
         return channel
 
+    def _check_source(self, row, last):
+        try:
+            self._source(row)
+        except orca.Excluded as exc:
+            # A new turn may have started on the old owner after NX switched.
+            # Never attribute that failure to the new account or switch again.
+            if not (exc.args[0] == orca.STALE[1] and row['route'] == 'orca'
+                    and row['failure_kind'] == 'usage_limit' and last
+                    and last['source'] in ('auto', 'auto-limit')
+                    and self.settings()['task_continuation'] and row['origin'] == last['target']
+                    and row['origin_auth_sha'] == last['target_auth_sha']
+                    and row['started_at'] > last['switch_at']):
+                raise
+            with LOCK:
+                switches = self.store.data['switches']
+                if len(switches) > 1:
+                    row['prior_commit_fence'] = switches[-2]['commit_fence']
+            self._ready_account(row, last)
+            row['crossed'] = True
+
     def validate_sources(self, events):
         for event in events:
             if not event.get('revision'):
@@ -228,16 +258,20 @@ class Continuation:
                 elif kind == 'interrupted' or not origin or start < int(active_since):
                     raise Blocked('未确认原账号')
                 else:
-                    self._source(row)
+                    self._check_source(row, last)
                     if kind == 'model_not_supported':
                         account = next((a for a in self.service.state.get('cache')['accounts']
                                         if a.get('email') == origin), origin)
                         self.service.model_relay.reject(account, row['rejected_model'], row['turn_id'])
-                    if not auto_enabled:
+                    if not auto_enabled and not row.get('target'):
                         row['paused'] = True
                         row['note'] = '自动接力未启用，等待切换账号'
             except Exception as exc:
-                stamp(row, state='blocked', note=explain(exc))
+                if (auto_enabled and row.get('failure_kind') == 'usage_limit' and isinstance(exc, orca.Excluded)
+                        and exc.args[0] in RECHECK):
+                    stamp(row, note=explain(exc), wake_at=now+2, recheck_until=now+30)
+                else:
+                    stamp(row, state='blocked', note=explain(exc))
             with self.store.transaction() as data:
                 if data['work'].get(thread, {}) != previous:
                     raise RuntimeError('stale revision')
@@ -294,7 +328,18 @@ class Continuation:
 
     def relay_due(self):
         svc = self.service
-        origin = svc.accounts.current()
+        # Do not inspect the intermediate account between installation and committed().
+        if not svc.desktop_gate.acquire(blocking=False):
+            return
+        try:
+            origin = svc.accounts.current()
+            events = self._due_sources(origin)
+        finally:
+            svc.desktop_gate.release()
+        if events:
+            self._relay(origin, events)
+
+    def _due_sources(self, origin):
         events = []
         for row in self.rows():
             if self.waiting(row, row['origin']) and origin != row['origin']:
@@ -303,12 +348,28 @@ class Continuation:
             if not self.waiting(row, origin) or row.get('paused') or row['wake_at'] > time.time():
                 continue
             try:
-                self._source(row)
+                with LOCK:
+                    switches = self.store.data['switches']
+                    last = switches[-1] if switches else {}
+                revision = row['revision']
+                self._check_source(row, last)
+                if row.get('crossed'):
+                    with self.store.transaction() as data:
+                        live = data['work'][row['thread_id']]
+                        if live['revision'] == revision:
+                            data['work'][row['thread_id']] = row
+                    continue
                 events.append(row)
             except Exception as error:
+                if (isinstance(error, orca.Excluded) and error.args[0] in RECHECK
+                        and time.time() < row.get('recheck_until', 0)):
+                    self._change(row, note=explain(error), wake_at=time.time()+2)
+                    continue
                 self.retire_events([row], origin, error.args[0] if isinstance(error, orca.Excluded) else '')
-        if not events:
-            return
+        return events
+
+    def _relay(self, origin, events):
+        svc = self.service
         result = svc.auto_relay_on_usage_limit(origin, events)
         reason = result.get('reason')
         changes = {}
@@ -390,12 +451,13 @@ class Continuation:
                             self.log.info('continuation manual_ack claim=%s', live['claim'])
                             return {'ok': True}
                 if row['state'] == 'blocked' and row.get('target') and not confirm:
+                    retry_until = time.time() + 30
                     try:
-                        self.inspect(row)
+                        self.inspect(dict(row, retry_until=retry_until))
                     except Exception:
                         pass
                     else:
-                        if self._change(row, state='queued', note='等待接续', wake_at=0):
+                        if self._change(row, state='queued', note='等待接续', wake_at=0, retry_until=retry_until):
                             self.wake.set()
                             return {'ok': True}
         return {'ok': False, 'error': '接续条件已变化，请刷新记录'}
@@ -406,6 +468,16 @@ class Continuation:
             try:
                 channel, item, action, message = self.inspect(row)
             except Exception as exc:
+                if isinstance(exc, orca.Excluded) and exc.args[0] == 'orca_cancelled':
+                    self._change(row, state='blocked', note=explain(exc), require_cancel=True)
+                    return
+                if (isinstance(exc, orca.Excluded) and exc.args[0] in RECHECK
+                        and row['failure_kind'] == 'usage_limit'):
+                    now = time.time()
+                    until = row.get('recheck_until', now+30)
+                    if now < until:
+                        self._change(row, note=explain(exc), wake_at=now+3, recheck_until=until)
+                        return
                 if not self.service.desktop_transitioning():
                     self._change(row, state='blocked', note=explain(exc))
                 return
@@ -477,7 +549,7 @@ class Continuation:
             elif row['state'] == 'sending':
                 self._change(row, state='failed', note='发送结果待核实', unresolved=True)
             elif row['state'] == 'queued' and row.get('target'):
-                if self.service.desktop_transitioning():
+                if self.service.desktop_transitioning() or row.get("wake_at", 0) > time.time():
                     continue
                 self.dispatch(row)
             else:
@@ -499,7 +571,7 @@ class Continuation:
             if row.get('revision') != revision or row['state'] != 'blocked':
                 return
             try:
-                self.inspect(row)
+                self.inspect(dict(row, retry_until=time.time()+30))
                 ready = True
             except Exception:
                 ready = False
