@@ -435,6 +435,13 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(self.g.item[0],NEST)
         s.prime()
         old = self.snapshot()
+        # Both HWNDs have actually died between monitor iterations.
+        live = {ROOT,PICK,NEST}
+        win.gui.IsWindow = live.__contains__
+        for hwnd in (NEST,PICK):
+            live.remove(hwnd)
+            s.props.pop((hwnd,next(e.marker for e in self.g.follow.stack if e.item[0]==hwnd)))
+            self.assertFalse(win.gui.IsWindow(hwnd))
         self.close_all()
         self.returned(old)
         self.assertEqual(s.injected,[ROOT,PICK])
