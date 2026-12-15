@@ -109,6 +109,8 @@ def frame_fields(g,number):
         return dict(frameBinding=win.FRAME_BINDING)
     if meta:
         follow = g.follow
+        if follow.waiting:
+            return {}
         receipt = ident()
         generation = g.authority.generation
         follow.receipts[number] = (receipt,generation)
@@ -125,7 +127,8 @@ class Follow:
         self.channel = channel or ident()
         self.stack = [Entry(g.item,g.marker,ident())]
         self.rev = 0
-        self.started = self.waiting = self.closing = False
+        self.started = self.waiting = False
+        self.closing = None
         self.armed = self.pending = self.vanished = None
         self.proof = self.request = self.candidate = None
         self.rotate()
@@ -234,11 +237,11 @@ class Follow:
         if g.peer:
             g.peer.close()
 
-    def validate_chain(self,depth):
+    def validate_chain(self,depth,*,closing_parent=False):
         for index,entry in enumerate(self.stack[:depth+1]):
             hwnd = entry.item[0]
             require(marked(entry))
-            require(win.identity(hwnd,ancestor=index<depth,picker=index>0)==entry.item)
+            require(win.identity(hwnd,ancestor=index<depth or closing_parent,picker=index>0)==entry.item)
             if index<depth:
                 require(not win.gui.IsWindowEnabled(hwnd))
             if index:
@@ -288,23 +291,30 @@ class Follow:
         # The owner can enable before the modal loses foreground or dies.
         # Once observed, never re-arm the child or restart the grace period.
         if depth:
-            returning = fg==hwnd or (fg==parent and gui.IsWindowVisible(hwnd))
-            if not self.closing and returning and gui.IsWindowEnabled(parent):
+            if not self.closing and (gui.IsWindowEnabled(parent) or not gui.IsWindowVisible(hwnd)):
                 require(self.vanished is None and self.candidate is None)
                 with a.gate:
-                    self.closing = True
+                    self.closing = 'observed'
                     self.pending = self.proof = self.request = None
                     a.block()
             if self.closing:
                 require(fg in (0,hwnd,parent))
-                self.validate_chain(depth-1)
+                self.validate_chain(depth-1,closing_parent=True)
+                if fg==parent and depth==1:
+                    require(not win.focused_sensitive(parent))
                 live = gui.IsWindow(hwnd)
                 if live:
+                    require(self.closing!='gone')
+                    if gui.IsWindowVisible(hwnd):
+                        require(self.closing!='hidden')
+                    else:
+                        self.closing = 'hidden'
                     child = self.stack[-1]
                     require(marked(child) and win._window_identity(hwnd,True)==child.item)
                     require(win.u.GetWindow(wt.HWND(hwnd),4)==parent)
                     return False
                 require(live==0)
+                self.closing = 'gone'
                 if fg!=parent:
                     return False
         if not fg:
@@ -322,9 +332,8 @@ class Follow:
             require(marked(self.stack[index]))
             if not gui.IsWindowEnabled(fg):
                 return False
-            for old in self.stack[index+1:]:
-                if marked(old) and gui.IsWindowVisible(old.item[0]):
-                    return False
+            if index<depth:
+                require(index==depth-1 and self.closing=='gone')
             self.validate(index)
         else:
             if not self.pending or time.monotonic()>self.pending[0]:
@@ -367,10 +376,7 @@ class Follow:
             if a.state==State.TERMINATED or not self.probe(fg) or gui.GetForegroundWindow()!=fg:
                 return False
             if self.closing:
-                require(gui.IsWindow(hwnd)==0)
-                self.validate(index)
-                require(gui.GetForegroundWindow()==fg and self.probe(fg))
-                require(time.monotonic()<self.until)
+                require(index==depth-1 and gui.IsWindow(hwnd)==0)
             if index is None:
                 if generation!=a.generation or time.monotonic()>deadline:
                     return False
@@ -391,7 +397,10 @@ class Follow:
                 require(gui.IsWindow(self.vanished)==0)
                 self.vanished = None
             self.pending = None
-            self.waiting = self.closing = False
+            if self.closing:
+                require(gui.IsWindow(hwnd)==0 and self.probe(fg) and time.monotonic()<self.until)
+            self.waiting = False
+            self.closing = None
             g.reset_geometry()
             a.publish(a.protection.version,fg,True)
         return True
