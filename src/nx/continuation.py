@@ -425,7 +425,16 @@ class Continuation:
             limited = row['failure_kind'] == 'usage_limit'
             if limited and svc._client_owned_events([item])[0]:
                 raise Blocked('由 Orca 管理')
-            action = orca.inspect(home, item, evict=limited and row['source'] in ('auto','auto-limit'))
+            if limited and row['source'] == 'manual':
+                with LOCK:
+                    switches = self.store.data['switches']
+                    last = switches[-1] if switches else {}
+                    if any(not last.get(k) or last[k] != row.get(k) for k in (
+                            'operation_id', 'origin_auth_sha', 'target_auth_sha', 'commit_fence', 'source')):
+                        raise Blocked('未确认切换记录')
+                    if len(switches) > 1:
+                        item['prior_commit_fence'] = switches[-2]['commit_fence']
+            action = orca.inspect(home, item, evict=limited and row['source'] in ('auto', 'auto-limit', 'manual'))
             if row.get('crossed') and not action[1].expect_evict:
                 raise Blocked('未确认旧进程归属')
         elif channel == 'desktop':

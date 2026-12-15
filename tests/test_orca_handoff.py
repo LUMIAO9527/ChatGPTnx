@@ -21,7 +21,7 @@ OFF = {AUTO:False, NATIVE:False, MIGRATED:True}
 
 
 class Handoff(base.ChatTests):
-    def setup_chain(self, settings=OFF, cancel=False, busy=False):
+    def setup_chain(self, settings=OFF, cancel=False, busy=False, manual=False):
         self.external.stop()
         self.old_limit()
         self.flow = self.service.resumer
@@ -42,7 +42,7 @@ class Handoff(base.ChatTests):
         os.utime(self.paths.auth, (now-100, now-100))
         self.owner['processStartTimeMs'] = (now-80)*1000
         self.save_lease()
-        self.service.set_preferences(dict(auto_relay=True,task_continuation=True,resume_message='继续工作'))
+        self.service.set_preferences(dict(auto_relay=not manual,task_continuation=True,resume_message='继续工作'))
         query = self.query.run
         def exhausted(email,*args,**kwargs):
             result = query(email,*args,**kwargs)
@@ -76,7 +76,11 @@ class Handoff(base.ChatTests):
         self.client.run.side_effect = self.respond
         self.watch.poll(self.service._record_usage_limit_events)
         self.assertEqual(len(self.flow.rows()),1)
-        self.flow.relay_due()
+        if manual:
+            self.assertEqual(self.sends(), 0)
+            self.service.switch(B)
+        else:
+            self.flow.relay_due()
         self.wait()
 
     def settings_doc(self, settings):
@@ -115,6 +119,77 @@ class Handoff(base.ChatTests):
         self.assertEqual(self.sends(),1,self.flow.rows()[0]['note'])
         self.assertEqual(self.flow.rows()[0]['state'],'done')
         self.assertEqual(self.lease['runtimeFence'],4)
+
+    def test_chain_manual_switch(self):
+        self.setup_chain(manual=True)
+        self.assertEqual(self.accounts.current(), B)
+        self.assertEqual(self.flow.rows()[0]['source'], 'manual')
+        self.restart()
+        self.done()
+
+    def test_chain_manual_older_host(self):
+        self.setup_chain(manual=True)
+        orca.subprocess.run.return_value.stdout = b'1.4.308'
+        self.flow.tick()
+        self.assertEqual(self.sends(), 0)
+
+    def test_chain_manual_without_continuation(self):
+        self.setup_chain(manual=True)
+        self.service.set_preferences(dict(task_continuation=False))
+        self.flow.tick()
+        self.assertEqual(self.sends(), 0)
+
+    def test_chain_manual_inactive_tab(self):
+        self.setup_chain(manual=True)
+        self.place.update(active=False, focused=False)
+        self.done()
+
+    def test_chain_manual_cancelled(self):
+        self.setup_chain(manual=True, cancel=True)
+        self.flow.tick()
+        self.restart()
+        self.flow.tick()
+        self.assertEqual(self.sends(), 0)
+
+    def test_chain_manual_unknown_switch(self):
+        self.setup_chain(manual=True)
+        with self.flow.store.transaction() as data:
+            data['switches'].clear()
+        self.restart()
+        self.flow.tick()
+        self.assertEqual(self.sends(), 0)
+
+    def test_chain_manual_new_input(self):
+        self.setup_chain(manual=True)
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.execute("INSERT INTO journal_items(session_id,epoch,item_id,ordinal,message_role,live_work) "
+                       "VALUES (?, 'ep', 'user2', 4, 'user', 0)", (self.sid,))
+        self.flow.tick()
+        self.restart()
+        self.flow.tick()
+        self.assertEqual(self.sends(), 0)
+
+    def test_chain_manual_worker(self):
+        self.setup_chain(manual=True)
+        with closing(sqlite3.connect(self.orch)) as db, db:
+            db.execute("INSERT INTO dispatch_contexts VALUES (?,NULL,'dispatched',NULL,NULL)", (self.sid,))
+        self.flow.tick()
+        self.assertEqual(self.sends(), 0)
+
+    def test_chain_manual_bot(self):
+        self.setup_chain(manual=True)
+        with closing(sqlite3.connect(self.orch)) as db, db:
+            db.execute("INSERT INTO bot_conversation_acts_for VALUES (?)", (self.sid,))
+        self.flow.tick()
+        self.assertEqual(self.sends(), 0)
+
+    def test_chain_manual_native_pending(self):
+        self.setup_chain({**OFF, NATIVE:True}, manual=True)
+        self.assertEqual(self.accounts.current(), B)
+        self.flow.tick()
+        self.restart()
+        self.flow.tick()
+        self.assertEqual(self.sends(), 0)
 
     def test_chain_auto(self):
         self.setup_chain()

@@ -291,7 +291,7 @@ def inspect(home, item, *, evict=False, source=False):
         if version.stdout.strip() == b'1.4.310':
             _limit_310(client, binding, item)
             item['_guard_310'] = True
-        elif version.stdout.strip() != b'1.4.308':
+        elif item.get('source') == 'manual' or version.stdout.strip() != b'1.4.308':
             raise Excluded('orca_schema_drift')
     sid = binding.session
     listing = client.run('agent', 'list')
