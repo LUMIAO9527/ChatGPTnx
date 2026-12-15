@@ -141,7 +141,7 @@ function verify(req, upgrade = false) {
   if (cookie) bytes(cookie, 71);
   if (path === 'v2/pair') rate('pair' + key, 4, 8);
   rate('host' + id, 12, 24);
-  return { hst, p, path, cookie, name };
+  return { hst, p, path, cookie, name, asset };
 }
 const offline = '电脑暂时离线，请在电脑上开启远程连接。电脑恢复后本页会自动重连。';
 // Pages wait for the PC instead of dead-ending: the phone keeps the same URL
@@ -217,13 +217,16 @@ async function request(req, res) {
     if (!info) return req.url.includes('/v2/') ? reply(res) : reply(res, 503, waiting, 'text/html');
     const { hst, p, path, cookie } = info;
     const file = path || 'index.html';
-    if (assets.has(file) && req.method === 'GET')
+    if (assets.has(file) && req.method === 'GET') {
+      if ((info.asset !== undefined || file !== 'index.html') && info.asset !== 'v=' + version)
+        return reply(res, 409, '');
       return reply(
         res,
         200,
         assets.get(file),
         file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html',
       );
+    }
     const post = req.method === 'POST';
     check(
       post

@@ -1,6 +1,7 @@
 """Exercise the v2 routes without using a desktop account."""
 import http.client
 import ipaddress
+import re
 import json
 from pathlib import Path
 import sys
@@ -86,10 +87,20 @@ class AssetTests(unittest.TestCase):
         self.assertEqual(headers['Pragma'],'no-cache')
         self.assertNotIn(b'__NXV__',body)
         self.assertRegex(body.decode(),r'\./app\.js\?v=[0-9a-f]{12}')
-        code,_,script = self.get('/app.js?v=0123456789ab')
+        version = re.search(rb'app\.js\?v=([0-9a-f]{12})',body)[1].decode()
+        code,_,script = self.get('/app.js?v='+version)
         self.assertEqual(code,200)
         self.assertNotIn(b'__NXV__',script)
         self.assertIn(b"from './window.js?v=",script)
+        self.assertIn(('surface.js?v='+version).encode(),script)
+        self.assertEqual(self.get('/index.html')[2],body)
+        for asset in ('app.js','surface.js','mobile.css','tokens.css'):
+            self.assertEqual(self.get('/'+asset+'?v='+version)[0],200)
+            for suffix in ('','?v=0123456789ab','?v=stale'):
+                code,headers,data = self.get('/'+asset+suffix)
+                self.assertEqual(code,409)
+                self.assertIn('no-store',headers['Cache-Control'])
+                self.assertNotIn(b'import ',data)
         code,_,_ = self.get('/app.js?v=unknown%20thing')
         self.assertEqual(code,403)
         self.assertEqual(self.get('/v2/session?v=0123456789ab')[0],403)

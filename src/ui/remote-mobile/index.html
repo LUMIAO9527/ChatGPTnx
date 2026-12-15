@@ -4,9 +4,14 @@
 <title>ChatGPTnx</title>
 <link rel="stylesheet" href="./tokens.css?v=__NXV__"><link rel="stylesheet" href="./mobile.css?v=__NXV__">
 <body>
+<div id="startup" role="status" style="padding:32px 20px;font:16px/1.6 system-ui,sans-serif">
+  <strong>ChatGPTnx</strong>
+  <p>若远控页未能加载，请刷新页面。首次连接可重新扫码。</p>
+  <a href="./" style="display:inline-block;padding:10px 0">重新打开远控页</a>
+</div>
 <header hidden><button id="view">‹ 返回远控</button><strong>控台</strong></header>
 <main id="panel" hidden></main>
-<section id="screen" aria-label="远控">
+<section hidden id="screen" aria-label="远控">
 <div class="row" id="picker">
   <select id="windows" aria-label="选择窗口"><option value="">选择窗口</option></select>
   <button id="refresh" aria-label="刷新窗口列表">刷新</button>

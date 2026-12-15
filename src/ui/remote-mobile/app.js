@@ -135,4 +135,9 @@ async function start(){
   catch(e){if(relay||e instanceof TypeError)throw e;throw Error(ticket?'Cookie 被拒，请改用 Tailscale 私网或其他浏览器':e.message)}
   ticket=null;note('');connect();
 }
-start().catch(e=>{note(e,true);$('#link').textContent='未连接'});
+// Leave the static recovery link usable if either stylesheet failed.
+if([...document.querySelectorAll('link[rel=stylesheet]')].every(link=>link.sheet)){
+  $('#startup').remove();
+  $('#screen').hidden=false;
+  start().catch(e=>{note(e,true);$('#link').textContent='未连接'});
+}

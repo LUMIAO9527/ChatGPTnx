@@ -190,8 +190,10 @@ class Route:
         if self.assets is None:
             folder = self.owner.paths.resources/'remote-mobile'
             files = {name:(folder/name).read_bytes() for name in FILES}
-            revision = hashlib.sha256(b''.join(files[name] for name in FILES)).hexdigest()[:12].encode()
-            self.assets = {name:data.replace(VERSION_TOKEN,revision) for name,data in files.items()}
+            revision = hashlib.sha256(b''.join(files[name] for name in sorted(files))).hexdigest()[:12]
+            # Publish the marker and bytes together, even on simultaneous first requests.
+            self.assets = ('v='+revision, {name:data.replace(VERSION_TOKEN,revision.encode())
+                                          for name,data in files.items()})
         return self.assets
 
     def reply(self, code, data=None, mime='application/json', secret=None):
@@ -214,10 +216,10 @@ class Route:
             if req.error:
                 return self.reply(req.error)
             h, requested = req.headers, req.path
-            path, _, query = requested.partition('?')
+            path, separator, query = requested.partition('?')
             post = req.method == 'POST'
             channel = path in ('/v2/control','/v2/frames')
-            if query and (post or path.startswith('/v2/') or not ASSET_QUERY.fullmatch(query)):
+            if separator and (post or path.startswith('/v2/') or not ASSET_QUERY.fullmatch(query)):
                 raise PermissionError
             if not self.enabled or h['Host'] != self.origin.split('//')[1]:
                 raise PermissionError
@@ -236,7 +238,10 @@ class Route:
             if not post and path.startswith('/') and name in FILES:
                 mime = {'html':'text/html','js':'text/javascript','css':'text/css'}[name.split('.')[-1]]
                 try:
-                    body = self.static()[name]
+                    version, assets = self.static()
+                    if (query or name != 'index.html') and query != version:
+                        return self.reply(409,b'',mime)
+                    body = assets[name]
                 except (OSError, KeyError):
                     return self.reply(404)
                 return self.reply(200,body,mime)

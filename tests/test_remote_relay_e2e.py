@@ -116,6 +116,11 @@ class Loopback(unittest.TestCase):
         card = wait(lambda:r.request()['pair'])
         base = card['url'].split('#')[0][len(origin):]
         self.assertEqual(get(base),200)
+        version = hashlib.sha256(b''.join((public/n).read_bytes() for n in sorted(FILES))).hexdigest()[:12]
+        self.assertEqual(get(base+'surface.js?v='+version),200)
+        for asset in ('app.js','mobile.css'):
+            self.assertEqual(get(base+asset+'?v=stale'),409)
+            self.assertEqual(get(base+asset),409)
         self.assertEqual(get(base,{'Sec-Fetch-Site':'cross-site'}),403)
         self.assertEqual(get(base,{'Origin':'https://other.example.com'}),403)
         self.assertEqual(get(base+'?query'),403)
