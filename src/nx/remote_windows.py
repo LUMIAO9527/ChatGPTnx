@@ -158,6 +158,11 @@ def identity(hwnd, *, ancestor=False, picker=False):
     left,top,right,bottom = gui.GetWindowRect(hwnd)
     require(right>left and bottom>top)
     require(not dwm(hwnd,14,w.DWORD()).value)
+    return _window_identity(hwnd,picker)
+
+
+def _window_identity(hwnd,picker):
+    """Identity only. Hidden closing windows are never shareable."""
     cls = gui.GetClassName(hwnd)
     require(cls=='#32770' if picker else cls not in SKIP_CLASSES)
     tid,pid = win32process.GetWindowThreadProcessId(hwnd)

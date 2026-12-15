@@ -125,7 +125,7 @@ class Follow:
         self.channel = channel or ident()
         self.stack = [Entry(g.item,g.marker,ident())]
         self.rev = 0
-        self.started = self.waiting = False
+        self.started = self.waiting = self.closing = False
         self.armed = self.pending = self.vanished = None
         self.proof = self.request = self.candidate = None
         self.rotate()
@@ -234,7 +234,7 @@ class Follow:
         if g.peer:
             g.peer.close()
 
-    def validate(self,depth):
+    def validate_chain(self,depth):
         for index,entry in enumerate(self.stack[:depth+1]):
             hwnd = entry.item[0]
             require(marked(entry))
@@ -243,6 +243,9 @@ class Follow:
                 require(not win.gui.IsWindowEnabled(hwnd))
             if index:
                 require(win.u.GetWindow(wt.HWND(hwnd),4)==self.stack[index-1].item[0])
+
+    def validate(self,depth):
+        self.validate_chain(depth)
         item = self.stack[depth].item
         if depth:
             structure(item[0])
@@ -269,8 +272,11 @@ class Follow:
         if not self.started:
             self.verify()
             return True
+        depth = len(self.stack)-1
+        parent = self.stack[-2].item[0] if depth else None
         if (not self.waiting and a.protection.safe and fg==hwnd and gui.IsWindowEnabled(hwnd)
-                and gui.IsWindowVisible(hwnd) and marked(self.stack[-1])):
+                and gui.IsWindowVisible(hwnd) and marked(self.stack[-1])
+                and not (depth and gui.IsWindowEnabled(parent))):
             try:
                 self.verify()
                 return True
@@ -279,6 +285,28 @@ class Follow:
                 return False
         self.suspend()
         require(time.monotonic()<self.until)
+        # The owner can enable before the modal loses foreground or dies.
+        # Once observed, never re-arm the child or restart the grace period.
+        if depth:
+            returning = fg==hwnd or (fg==parent and gui.IsWindowVisible(hwnd))
+            if not self.closing and returning and gui.IsWindowEnabled(parent):
+                require(self.vanished is None and self.candidate is None)
+                with a.gate:
+                    self.closing = True
+                    self.pending = self.proof = self.request = None
+                    a.block()
+            if self.closing:
+                require(fg in (0,hwnd,parent))
+                self.validate_chain(depth-1)
+                live = gui.IsWindow(hwnd)
+                if live:
+                    child = self.stack[-1]
+                    require(marked(child) and win._window_identity(hwnd,True)==child.item)
+                    require(win.u.GetWindow(wt.HWND(hwnd),4)==parent)
+                    return False
+                require(live==0)
+                if fg!=parent:
+                    return False
         if not fg:
             return False
         # Never reinterpret a reused handle as one of our ancestors.
@@ -338,6 +366,11 @@ class Follow:
         with a.gate:
             if a.state==State.TERMINATED or not self.probe(fg) or gui.GetForegroundWindow()!=fg:
                 return False
+            if self.closing:
+                require(gui.IsWindow(hwnd)==0)
+                self.validate(index)
+                require(gui.GetForegroundWindow()==fg and self.probe(fg))
+                require(time.monotonic()<self.until)
             if index is None:
                 if generation!=a.generation or time.monotonic()>deadline:
                     return False
@@ -358,7 +391,7 @@ class Follow:
                 require(gui.IsWindow(self.vanished)==0)
                 self.vanished = None
             self.pending = None
-            self.waiting = False
+            self.waiting = self.closing = False
             g.reset_geometry()
             a.publish(a.protection.version,fg,True)
         return True
