@@ -128,7 +128,8 @@ class Follow:
         self.stack = [Entry(g.item,g.marker,ident())]
         self.rev = 0
         self.started = self.waiting = False
-        self.closing = None
+        self.return_depth = None
+        self.retiring = self.hidden = False
         self.armed = self.pending = self.vanished = None
         self.proof = self.request = self.candidate = None
         self.rotate()
@@ -265,6 +266,49 @@ class Follow:
         if len(self.stack)>1:
             require(self.probe(self.g.item[0]))
 
+    def return_target(self,fg):
+        """Keep the stack intact until its nearest surviving owner has fresh proof."""
+        gui,a = win.gui,self.g.authority
+        top = len(self.stack)-1
+        depth = top
+        while depth:
+            live = gui.IsWindow(self.stack[depth].item[0])
+            if live:
+                break
+            require(live==0)
+            depth -= 1
+        # A previously destroyed HWND must never rejoin the chain.
+        require(self.return_depth is None or depth<=self.return_depth)
+        entry = self.stack[depth]
+        hwnd = entry.item[0]
+        require(gui.IsWindow(hwnd))
+        parent = self.stack[depth-1].item[0] if depth else None
+        visible = gui.IsWindowVisible(hwnd)
+        retiring = depth and (depth==top or not visible or gui.IsWindowEnabled(parent))
+        if depth!=self.return_depth or (retiring and not self.retiring):
+            with a.gate:
+                self.return_depth = depth
+                self.retiring = retiring
+                self.hidden = False
+                self.pending = self.proof = self.request = None
+                a.block()
+        if self.retiring:
+            require(fg in (0,hwnd,parent))
+            require(not (depth<top and fg==parent and visible))
+            self.validate_chain(depth-1,closing_parent=True)
+            if fg==parent and depth==1:
+                require(not win.focused_sensitive(parent))
+            require(not (visible and self.hidden))
+            self.hidden = not visible
+            require(marked(entry) and win._window_identity(hwnd,True)==entry.item)
+            require(win.u.GetWindow(wt.HWND(hwnd),4)==parent)
+            return False
+        self.validate_chain(depth,closing_parent=True)
+        if fg!=hwnd:
+            require(not fg or any(e.item[0]==fg for e in self.stack[depth+1:]))
+            return False
+        return True
+
     def poll(self):
         g,a = self.g,self.g.authority
         win.unlocked()
@@ -288,35 +332,11 @@ class Follow:
                 return False
         self.suspend()
         require(time.monotonic()<self.until)
-        # The owner can enable before the modal loses foreground or dies.
-        # Once observed, never re-arm the child or restart the grace period.
-        if depth:
-            if not self.closing and (gui.IsWindowEnabled(parent) or not gui.IsWindowVisible(hwnd)):
-                require(self.vanished is None and self.candidate is None)
-                with a.gate:
-                    self.closing = 'observed'
-                    self.pending = self.proof = self.request = None
-                    a.block()
-            if self.closing:
-                require(fg in (0,hwnd,parent))
-                self.validate_chain(depth-1,closing_parent=True)
-                if fg==parent and depth==1:
-                    require(not win.focused_sensitive(parent))
-                live = gui.IsWindow(hwnd)
-                if live:
-                    require(self.closing!='gone')
-                    if gui.IsWindowVisible(hwnd):
-                        require(self.closing!='hidden')
-                    else:
-                        self.closing = 'hidden'
-                    child = self.stack[-1]
-                    require(marked(child) and win._window_identity(hwnd,True)==child.item)
-                    require(win.u.GetWindow(wt.HWND(hwnd),4)==parent)
-                    return False
-                require(live==0)
-                self.closing = 'gone'
-                if fg!=parent:
-                    return False
+        if depth and (self.return_depth is not None or gui.IsWindowEnabled(parent)
+                      or not gui.IsWindowVisible(hwnd)):
+            require(self.vanished is None and self.candidate is None)
+            if not self.return_target(fg):
+                return False
         if not fg:
             return False
         # Never reinterpret a reused handle as one of our ancestors.
@@ -333,7 +353,7 @@ class Follow:
             if not gui.IsWindowEnabled(fg):
                 return False
             if index<depth:
-                require(index==depth-1 and self.closing=='gone')
+                require(index==self.return_depth)
             self.validate(index)
         else:
             if not self.pending or time.monotonic()>self.pending[0]:
@@ -375,8 +395,6 @@ class Follow:
         with a.gate:
             if a.state==State.TERMINATED or not self.probe(fg) or gui.GetForegroundWindow()!=fg:
                 return False
-            if self.closing:
-                require(index==depth-1 and gui.IsWindow(hwnd)==0)
             if index is None:
                 if generation!=a.generation or time.monotonic()>deadline:
                     return False
@@ -388,19 +406,24 @@ class Follow:
                     remove(self.candidate)
                     self.candidate = None
                 for old in self.stack[index+1:]:
+                    require(gui.IsWindow(old.item[0])==0)
                     remove(old)
-                del self.stack[index+1:]
-            g.item = self.stack[-1].item
-            self.validate(len(self.stack)-1)
+            target = len(self.stack)-1 if index is None else index
+            self.validate(target)
             require(gui.GetForegroundWindow()==fg)
             if self.vanished is not None:
                 require(gui.IsWindow(self.vanished)==0)
                 self.vanished = None
             self.pending = None
-            if self.closing:
-                require(gui.IsWindow(hwnd)==0 and self.probe(fg) and time.monotonic()<self.until)
+            if self.return_depth is not None:
+                require(target==self.return_depth and self.probe(fg))
+                for old in self.stack[target+1:]:
+                    require(gui.IsWindow(old.item[0])==0)
+                require(gui.GetForegroundWindow()==fg and time.monotonic()<self.until)
+            del self.stack[target+1:]
+            g.item = self.stack[-1].item
             self.waiting = False
-            self.closing = None
+            self.return_depth = None
             g.reset_geometry()
             a.publish(a.protection.version,fg,True)
         return True
