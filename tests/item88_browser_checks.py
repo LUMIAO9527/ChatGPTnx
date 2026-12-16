@@ -48,28 +48,19 @@ def check(browser, output, theme):
 
     capture('home-clean')
     page.click('[data-action=remote]')
-    page.wait_for_selector('.remote-route-note:has-text("正在连接中继")')
+    page.wait_for_selector('.remote-issuing:has-text("正在连接中继")')
     page.wait_for_timeout(330)
-    assert not page.locator('.remote-route-actions button').count()
-    assert page.inner_text('#remote-trust') == '中继设置'
+    assert page.locator('.remote-address').is_disabled()
+    assert page.get_attribute('.remote-gear-btn','aria-label') == '中继设置'
     capture('remote-connecting')
     page.evaluate("window.phase='ready'")
     page.wait_for_selector('.remote-qr-image')
     assert page.evaluate("""()=>{
-        const desktop=document.querySelector('.remote-desktop');
-        const copy=desktop.querySelector('.remote-copy');
-        const hint=copy.querySelector('small');
-        const mark=desktop.querySelector('.remote-mark');
-        const icon=mark.querySelector('.icon');
-        const range=document.createRange();range.selectNodeContents(hint);
-        const lines=[...range.getClientRects()].filter(rect=>rect.width).length;
-        const d=desktop.getBoundingClientRect(),m=mark.getBoundingClientRect(),c=copy.getBoundingClientRect();
-        return hint.textContent==='允许后可在手机端切号与远程控屏。' && lines===1
-          && Math.abs(m.width-40)<.5 && Math.abs(m.height-40)<.5
-          && Math.abs(icon.getBoundingClientRect().width-20)<.5
-          && getComputedStyle(desktop).alignItems==='center'
-          && Math.abs((m.top+m.height/2)-(c.top+c.height/2))<1
-          && Math.abs(d.height-54)<.5;
+        const body=document.querySelector('.remote-body');
+        return body.scrollHeight<=body.clientHeight && !document.querySelector('.remote-qr-badge')
+          && ['.remote-routes','.remote-stage','.remote-bar','.remote-dock']
+            .every(s=>document.querySelector(s).offsetWidth===284)
+          && document.querySelector('.remote-power').textContent.trim()==='已开启';
     }""")
     capture('remote-clean')
     page.evaluate("""()=>{
@@ -100,7 +91,7 @@ def check(browser, output, theme):
                 });
             }""")
         page.click(f'[data-action=remote-mode][data-value={lane}]')
-        page.wait_for_selector(f'.remote-qr-badge:has-text("{label}")')
+        page.wait_for_selector(f'.remote-routes .active:has-text("{label}")')
         if lane == 'relay':
             page.wait_for_function('() => window.issuing.appeared > 0 && window.issuing.disappeared > 0', timeout=3000)
             assert page.evaluate("() => !document.querySelector('.remote-issuing')")

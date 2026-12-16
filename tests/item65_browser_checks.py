@@ -111,7 +111,7 @@ def check(browser, quota):
 
     for theme in ('light', 'dark'):
         show('remote', theme)
-        assert origin() == header
+        assert origin()[:3] == [44, 0, '4px']
         if theme == 'light':
             click('.sheet-head [data-action=remote-toggle]')
             assert not page.locator('.remote-guide').count()
@@ -119,11 +119,10 @@ def check(browser, quota):
             click('.sheet-head [data-action=remote-toggle]')
         page.evaluate("""()=>{
           window.samples=[];
-          const fixed=['.sheet-head','.sheet-head h2','.remote-desktop','.remote-mark',
-                       '.remote-desktop strong','.remote-routes'];
+          const fixed=['.sheet-head','.sheet-head h2','.remote-power','.remote-dock','.remote-routes'];
           function sample(){
             const boxes=fixed.map(s=>document.querySelector(s).getBoundingClientRect());
-            const card=document.querySelector('.remote-session').getBoundingClientRect();
+            const card=document.querySelector('.remote-body').getBoundingClientRect();
             samples.push([...boxes.flatMap(b=>[b.x,b.y,b.width,b.height]),card.x,card.y,card.width,card.height]);
             requestAnimationFrame(sample);
           }

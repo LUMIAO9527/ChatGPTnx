@@ -1,181 +1,342 @@
-/* Remote connection and phone pairing.
-   One card for the desktop link, one segmented route chooser with live state
-   dots, one quiet-zone QR card, and inline device management. */
 .sheet[data-page="remote"] {
-  --remote-warn:#a2661a; --remote-qr-frame:#525663; --remote-quiet:#fff; }
-:root[data-appearance="dark"] .sheet[data-page="remote"] { --remote-warn:#f6d69d; }
-.sheet-head [data-action="remote-toggle"][data-state="connected"] .icon { color:var(--ok); }
-.sheet-body.remote-body { padding-bottom:var(--space-6); }
-.remote-card {
-  min-width:0; border:1px solid var(--line); border-radius:var(--radius-card);
-  background:var(--surface); color:var(--ink);
+  --sheet-header-height: 44px;
+  --remote-warn: #a2661a;
+  --remote-qr-bg: #ffffff;
+  --remote-qr-shadow: 0 10px 26px rgb(18 32 54 / .09), 0 2px 6px rgb(18 32 54 / .05), inset 0 0 0 1px rgb(255 255 255 / .92);
+  --remote-pill-bg: rgb(255 255 255 / .42);
+  --remote-pill-edge: rgb(81 96 119 / .14);
+  --remote-seg-track: rgb(60 75 97 / .08);
+  --remote-seg-thumb: rgb(255 255 255 / .76);
+  --remote-field-bg: rgb(255 255 255 / .46);
+  --remote-overlay-bg: rgb(255 255 255 / .80);
+  --remote-sharing-bg: color-mix(in srgb, var(--ok) 13%, var(--surface));
+  --remote-sharing-edge: color-mix(in srgb, var(--ok) 28%, transparent);
 }
-.remote-desktop, .remote-route-detail, .remote-device, .remote-device-copy {
-  display:flex; align-items:center; gap:var(--space-4); min-width:0;
+
+:root[data-appearance="dark"] .sheet[data-page="remote"] {
+  --remote-warn: #f0c27b;
+  --remote-qr-shadow: 0 12px 30px rgb(0 0 0 / .38), 0 2px 8px rgb(0 0 0 / .22), 0 0 0 1px rgb(255 255 255 / .12);
+  --remote-pill-bg: rgb(255 255 255 / .08);
+  --remote-pill-edge: rgb(221 234 255 / .14);
+  --remote-seg-track: rgb(185 205 233 / .09);
+  --remote-seg-thumb: rgb(210 225 245 / .18);
+  --remote-field-bg: rgb(18 22 30 / .42);
+  --remote-overlay-bg: rgb(255 255 255 / .84);
+  --remote-sharing-bg: color-mix(in srgb, var(--ok) 15%, var(--surface));
+  --remote-sharing-edge: color-mix(in srgb, var(--ok) 32%, transparent);
 }
-.remote-desktop { padding:7px var(--space-6); height:54px; }
-.remote-mark {
-  display:grid; place-items:center; flex:0 0 40px; width:40px; height:40px;
-  background:var(--surface-2); border-radius:50%; color:var(--muted);
+
+:root[data-material="solid"] .sheet[data-page="remote"] {
+  --remote-seg-track: var(--surface-2);
+  --remote-seg-thumb: var(--bg);
+  --remote-pill-bg: var(--surface);
+  --remote-pill-edge: var(--line);
+  --remote-field-bg: var(--bg);
 }
-.remote-mark .icon { width:20px; height:20px; }
-.remote-desktop[data-state="connected"] .remote-mark {
-  color:var(--ok); background:color-mix(in srgb, var(--ok) 13%, transparent);
+
+.sheet[data-page="remote"] .sheet-head { height:var(--sheet-header-height); padding:0 12px 0 10px; gap:6px; }
+.sheet[data-page="remote"] .sheet-head h2 { font-weight:640; letter-spacing:-.3px; }
+.sheet[data-page="remote"] .demo-tag { display:none; }
+.remote-power {
+  height: 26px; padding: 0 9px 0 8px;
+  display: inline-flex; align-items: center; gap: 6px;
+  border-radius: 9.75px;
+  background: var(--remote-pill-bg);
+  border: 1px solid var(--remote-pill-edge);
+  font-size: var(--font-small); font-weight: 500; color: var(--ink);
 }
-.remote-copy { flex:1; display:grid; gap:3px; min-width:0; }
-.remote-copy strong { font-size:var(--font-title); font-weight:650; line-height:var(--line-tight); }
-.remote-copy small { color:var(--muted); font-size:var(--font-small); line-height:1.35; }
-.remote-desktop .remote-copy small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.remote-picker-content {
-  margin-inline:var(--space-6);
-  padding-block:0 var(--space-3);
+.remote-power:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ink) 8%, var(--remote-pill-bg));
+  box-shadow: var(--shadow-selected);
 }
-/* One sliding selection with a real-time state dot per route. */
-.remote-routes.segmented {
-  --segment-size:var(--height-icon); --segment-count:3; display:flex; width:100%;
-  background:var(--surface-2); transition:background 230ms var(--ease);
+.remote-power:active:not(:disabled) { transform: scale(.97); }
+.remote-power-dot {
+  width: 6px; height: 6px; border-radius: 50%; flex: 0 0 6px;
+  background: var(--muted); opacity: .55;
+  transition: background 180ms var(--ease), box-shadow 180ms var(--ease);
 }
-.remote-routes.segmented::before { transition:transform 230ms var(--ease),width 230ms var(--ease); }
-.remote-routes.segmented[style*="--segment-x"]::before { transition:none; }
-.remote-routes .control { --control-size:var(--height-icon); gap:5px; min-width:0; padding-inline:4px; white-space:nowrap; }
-.remote-routes .control .icon { width:15px; height:15px; opacity:.85; }
+.remote-power[data-enabled="true"] .remote-power-dot {
+  background: var(--ok); opacity: 1;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 22%, transparent);
+}
+.remote-power[data-enabled="false"] { color: var(--muted); }
+
+/* 4.2 主体容器：单层通透布局，零多余嵌套，严格 14px 边线 */
+.sheet-body.remote-body {
+  flex: 1; min-height: 0;
+  padding: 4px var(--panel-edge) 12px;
+  display: flex; flex-direction: column; gap: 10px;
+  overflow: hidden;
+}
+
+/* 4.3 控屏实况条（仅 sharing 态显示） */
+.remote-sharing-bar {
+  display: flex; align-items: center; gap: 8px;
+  height: 36px; min-height: 36px; padding: 0 6px 0 11px;
+  border-radius: 13.5px;
+  background: var(--remote-sharing-bg);
+  border: 1px solid var(--remote-sharing-edge);
+  flex-shrink: 0;
+}
+.remote-sharing-pulse {
+  width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: 0 0 7px;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 24%, transparent);
+  animation: remote-pulse 1.8s ease-in-out infinite;
+}
+@keyframes remote-pulse { 0%,100% { opacity: 1; } 50% { opacity: .4; } }
+.remote-sharing-text {
+  flex: 1; min-width: 0; font-size: var(--font-small); font-weight: 550;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.remote-sharing-stop {
+  height: 24px; padding: 0 9px; border-radius: 9px;
+  font-size: var(--font-small); font-weight: 550; color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+.remote-sharing-stop:hover { background: color-mix(in srgb, var(--danger) 20%, transparent); }
+
+
+.sheet[data-page="remote"] .remote-routes.segmented {
+  --segment-size:26px; --control-clearance:4px;
+  height:36px; flex:none; border-radius:14.5px;
+  background:var(--remote-seg-track); border:1px solid var(--line);
+}
+.sheet[data-page="remote"] .remote-routes.segmented::before { transition:transform 230ms var(--ease); background:var(--remote-seg-thumb); border-radius:10.5px; }
+.remote-routes .control { padding-inline:4px; gap:5px; font-size:var(--font-body); color:var(--muted); }
+.remote-routes .active { color:var(--ink); font-weight:580; }
+.remote-routes[data-disabled="true"] { opacity:.5; }
 .segment-dot {
-  width:6px; height:6px; flex:0 0 6px; border-radius:50%; background:var(--muted);
-  opacity:.55; transition:background 230ms var(--ease),opacity 230ms var(--ease);
+  display:inline-block;
+  width: 5.5px; height: 5.5px; border-radius: 50%; flex: 0 0 5.5px;
+  background: var(--muted); opacity: .45;
 }
-.segment-dot[data-state="ready"] { background:var(--ok); opacity:1; }
-.segment-dot[data-state="checking"] { background:var(--remote-warn); opacity:1;
-  animation:remote-dot-pulse 1.6s ease-in-out infinite; }
-.segment-dot[data-state="off"] { background:var(--muted); opacity:.45; }
-@keyframes remote-dot-pulse { 0%,100% { opacity:1; } 50% { opacity:.35; } }
+.segment-dot[data-state="ready"] { background: var(--ok); opacity: 1; }
+.segment-dot[data-state="checking"] { background: var(--remote-warn); opacity: 1; animation: remote-pulse 1.5s infinite; }
 
-.remote-route-status { display:flow-root; min-width:0; }
-.remote-config { gap:10px; margin:0 auto; max-width:280px; }
-.remote-config small { color:var(--muted); max-width:100%; overflow:hidden; text-overflow:ellipsis; }
-.remote-config input { width:100%; }
-#remote-trust button { color:var(--ink); font:inherit; text-decoration:underline; cursor:pointer; background:none; border:none; padding:0; }
-.remote-route-detail { margin-top:var(--space-4); min-height:32px; }
-.remote-route-detail > .remote-copy { gap:2px; }
-.remote-route-detail strong { font-size:var(--font-control); }
-.remote-route-actions { display:flex; flex:none; align-items:center; gap:var(--space-2); }
-.remote-route-note {
-  margin:var(--space-3) 0 0; color:var(--muted); text-align:center;
-  font-size:var(--font-small); line-height:var(--line-normal);
+/* 4.5 核心展台 (.remote-stage)：弹性居中，承载二维码 / 确认码 / 中继配置 / 异常 / 暂停 */
+.remote-stage {
+  flex: 1; min-height: 0;
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+  position: relative;
 }
-.remote-retry { justify-content:center; }
-.remote-desktop > .control, .remote-route-detail > .control, .remote-route-actions > .control { flex:none; }
 
-.remote-stage { display:grid; align-items:center; }
-.remote-stage > * { grid-area:1/1; }
-.remote-pair-content[aria-hidden] { visibility:hidden; }
-#remote-trust { height:16px; margin-top:var(--space-2); font-size:var(--font-caption); }
-.remote-sharing { display:flex; align-items:center; justify-content:space-between; gap:8px; }
-.remote-sharing .control { flex:none; }
-.remote-access + .remote-session { margin-top:8px; }
-.remote-route-detail { flex-direction:column; text-align:center; }
-
-
-/* QR card: route badge, 10px white quiet zone, in-card refresh/countdown,
-   14px radius and a dark frame. The address box below shares its width. */
-.remote-pair-content {
-  --remote-pair-radius:14px;
-  display:grid; grid-template-columns:minmax(0,1fr); width:min(100%,188px);
-  gap:var(--space-2); margin-inline:auto;
+/* 4.5a 光学纯白二维码卡（去黑边、黄金正方形、12px 光学静区） */
+.remote-qr-wrap {
+  display: flex; flex-direction: column; align-items: center;
+  width: 100%;
 }
 .remote-qr-card {
-  position:relative; display:grid; justify-items:center; gap:4px;
-  padding:7px 10px 5px; border:1px solid var(--remote-qr-frame);
-  border-radius:var(--remote-pair-radius); background:var(--remote-quiet); color:#252932;
-  --remote-qr-ink:#252932; --remote-qr-muted:#5b6170; --remote-qr-warn:#9a6415;
+  position: relative;
+  width: 176px; height: 176px;
+  padding: 12px;
+  border-radius: 18px;
+  background: var(--remote-qr-bg);
+  box-shadow: var(--remote-qr-shadow);
+  display: grid; place-items: center;
+  transition: width 180ms var(--ease), height 180ms var(--ease), padding 180ms var(--ease);
 }
-.remote-qr-badge {
-  display:inline-flex; align-items:center; gap:var(--space-2); max-width:100%;
-  padding:2px 8px; border-radius:var(--radius-pill); background:#eceef2; color:#3a3f4b;
-  font-size:var(--font-caption); font-weight:600; line-height:1.5; white-space:nowrap;
-  overflow:hidden; text-overflow:ellipsis;
+.remote-body:has(.remote-sharing-bar) .remote-qr-card {
+  width: 158px; height: 158px; padding: 10px; border-radius: 16px;
 }
-.remote-qr-badge .segment-dot { background:#3a3f4b; opacity:.8; }
 .remote-qr-slot {
-  width:166px; aspect-ratio:1; display:grid; padding:0;
-  background:var(--remote-quiet); overflow:hidden;
+  width: 100%; height: 100%;
+  display: grid; place-items: center;
+  overflow: hidden; background: var(--remote-qr-bg);
 }
-.remote-qr-image {
-  display:block; width:100%; height:100%; min-height:0; object-fit:contain;
+.remote-qr-slot svg, .remote-qr-slot img {
+  display: block; width: 100%; height: 100%;
+  image-rendering: pixelated;
 }
-.remote-qr-failed {
-  place-self:center; max-width:100%; padding:0 var(--space-4);
-  color:#303441; font-size:var(--font-small); line-height:1.5; text-align:center;
+.remote-qr-card[data-issuing="true"] .remote-qr-slot { filter: blur(8px); opacity: .22; }
+.remote-qr-card[data-expired="true"] .remote-qr-slot { opacity: .28; }
+
+.remote-qr-overlay {
+  position: absolute; inset: 0; border-radius: inherit;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+  padding: 14px; text-align: center;
+  background: var(--remote-overlay-bg);
+  backdrop-filter: blur(8px) saturate(1.1);
+  -webkit-backdrop-filter: blur(8px) saturate(1.1);
+  color: #181a20;
 }
-.remote-pair-content[data-issuing] .remote-qr-image { filter:blur(10px); opacity:.2; }
-.remote-issuing {
-  position:absolute; inset:0; display:grid; place-items:center;
-  color:#252932; font-size:var(--font-body);
+.remote-qr-overlay strong { font-size: var(--font-control); font-weight: 620; }
+.remote-qr-overlay small { font-size: var(--font-small); color: #545b68; line-height: 1.4; }
+.remote-qr-overlay-btn {
+  height: 28px; padding: 0 12px; border-radius: 10.5px;
+  background: #181818; color: #ffffff;
+  font-size: var(--font-body); font-weight: 500;
+  display: inline-flex; align-items: center; gap: 5px;
 }
-.remote-qr-expired {
-  position:absolute; inset:0; display:none; place-content:center; justify-items:center; gap:var(--space-3);
-  padding:var(--space-4); border-radius:calc(var(--remote-pair-radius) - 1px); background:rgba(255,255,255,.62); color:#1b1b1f;
-  backdrop-filter:blur(9px) saturate(1.1); -webkit-backdrop-filter:blur(9px) saturate(1.1);
-  font-size:var(--font-small); line-height:1.5; text-align:center; cursor:pointer; z-index:1;
+.remote-qr-overlay-btn:hover { opacity: .88; }
+.remote-qr-overlay-btn .icon { width: 13px; height: 13px; }
+
+/* 二维码下方极简元信息行（路由语义提示 + 倒计时 + 刷新） */
+.remote-qr-meta {
+  margin-top: 10px;
+  width: 100%; max-width: 260px; height: 22px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: var(--font-small); color: var(--muted);
 }
-.remote-qr-expired strong { font-weight:600; }
-.remote-qr-refresh.control { --control-size:var(--height-small); color:#1b1b1f; }
-.remote-qr-card .remote-qr-refresh:focus-visible { outline-color:#1b1b1f; }
-.remote-qr-card[data-expired="true"] .remote-qr-expired { display:grid; }
-.remote-qr-card[data-expired="true"] .remote-qr-image { opacity:.35; }
-.remote-duration {
-  display:flex; align-items:center; justify-content:center; gap:6px;
-  min-height:var(--height-small); color:var(--remote-qr-muted);
-  font-size:var(--font-small); line-height:1.4; font-variant-numeric:tabular-nums;
+.remote-qr-hint {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 5px;
 }
-.remote-duration [data-remote-seconds] { font-variant-numeric:tabular-nums; }
-.remote-duration[data-warn="true"], .remote-duration[data-warn="true"] [data-remote-seconds] { color:var(--remote-qr-warn); }
-.remote-duration .tool {
-  --control-size:var(--height-small); --interaction-ink:var(--remote-qr-ink);
-  --interaction-shadow:none; color:var(--remote-qr-ink);
+.remote-qr-hint[data-tone="warn"] { color: var(--remote-warn); }
+.remote-qr-timer {
+  flex: none; display: inline-flex; align-items: center; gap: 4px;
+  font-variant-numeric: tabular-nums;
 }
-.remote-duration .tool:focus-visible {
-  outline:2px solid var(--remote-qr-ink); outline-offset:1px;
+.remote-qr-timer[data-warn="true"] { color: var(--remote-warn); font-weight: 600; }
+.remote-refresh-btn {
+  width: 22px; height: 22px; border-radius: 7px;
+  display: grid; place-items: center; color: var(--ink); opacity: .75;
+}
+.remote-refresh-btn:hover:not(:disabled) { opacity: 1; background: color-mix(in srgb, var(--ink) 8%, transparent); }
+.remote-refresh-btn .icon { width: 13px; height: 13px; }
+
+/* 4.5b 统一玻璃状态卡（用于：待批准确认码 / 中继配置 / 线路不可用 / 已暂停） */
+.remote-glass-panel {
+  width: 100%;
+  padding: 16px 14px;
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: inset 0 0 0 1px var(--glass-card-edge), var(--glass-card-shadow);
+  display: flex; flex-direction: column; align-items: center; text-align: center; gap: 8px;
+}
+.remote-state-icon {
+  width: 38px; height: 38px; border-radius: 50%;
+  background: var(--surface-2); color: var(--ink);
+  display: grid; place-items: center;
+}
+.remote-state-icon[data-tone="warn"] { color: var(--remote-warn); background: color-mix(in srgb, var(--remote-warn) 14%, transparent); }
+.remote-state-icon[data-tone="danger"] { color: var(--danger); background: color-mix(in srgb, var(--danger) 14%, transparent); }
+.remote-glass-panel h3 { margin: 0; font-size: var(--font-title); font-weight: 640; line-height: 1.3; }
+.remote-glass-panel p { margin: 0; font-size: var(--font-small); color: var(--muted); line-height: 1.48; max-width: 240px; }
+
+/* 确认码特写 */
+.remote-pin-code {
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  font-size: 27px; font-weight: 680; letter-spacing: 3px; line-height: 1.2;
+  color: var(--ink); padding: 4px 12px; border-radius: 10px;
+  background: var(--surface-2); font-variant-numeric: tabular-nums;
+}
+.remote-pin-source {
+  font-size: var(--font-small); color: var(--muted);
+}
+
+/* 输入框（中继地址配置） */
+.remote-field {
+  width: 100%; height: 34px; padding: 0 11px;
+  border-radius: 11px; border: 1px solid var(--line);
+  background: var(--remote-field-bg); color: var(--ink);
+  font-size: var(--font-body); outline: none; text-align: left;
+}
+.remote-field:focus { border-color: var(--ink); }
+.remote-actions-row {
+  width: 100%; display: flex; gap: 8px; margin-top: 4px;
+}
+/* 4.6 全宽网址复制条 + 中继齿轮入口 (284px 严格对齐) */
+.remote-bar {
+  display: flex; align-items: center; gap: 6px;
+  height: 36px; min-height: 36px; flex-shrink: 0;
 }
 .remote-address {
-  --control-size:var(--height-icon);
-  width:100%; justify-content:flex-start; gap:var(--space-3);
-  padding:0 var(--space-2) 0 var(--space-5);
-  border-radius:var(--remote-pair-radius);
-  color:var(--muted); text-align:left;
+  flex: 1; min-width: 0; height: 36px;
+  display: flex; align-items: center; gap: 8px;
+  padding: 0 6px 0 12px;
+  border-radius: 13.5px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: inset 0 0 0 1px var(--glass-card-edge);
+  color: var(--muted); text-align: left;
 }
-.remote-address[data-empty] { visibility:hidden; }
+.remote-address:hover:not(:disabled) {
+  color: var(--ink); box-shadow: var(--shadow-selected), inset 0 0 0 1px var(--glass-card-edge);
+}
 .remote-address-text {
-  flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
-  font-size:var(--font-small); line-height:1.4;
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: var(--font-small); line-height: 1.3;
 }
 .remote-address-copy {
-  flex:0 0 var(--height-compact); width:var(--height-compact); height:var(--height-compact);
-  display:grid; place-items:center; border-radius:var(--radius-compact);
-  color:var(--ink); opacity:.7;
+  width: 24px; height: 24px; border-radius: 8px; flex: 0 0 24px;
+  display: grid; place-items: center; color: var(--ink); opacity: .7;
 }
-.remote-address .icon { width:15px; height:15px; }
-.remote-address:hover:not(:disabled):not(.has-feedback) .remote-address-copy { opacity:1; }
-.remote-address:disabled:not(.has-feedback) { opacity:1; }
-.remote-address:disabled:not(.has-feedback) .remote-address-text { opacity:.55; }
-.remote-address:disabled:not(.has-feedback) .remote-address-copy { opacity:.3; }
+.remote-address:hover:not(:disabled) .remote-address-copy { opacity: 1; }
+.remote-address-copy .icon { width: 14px; height: 14px; }
 
-.remote-note { color:var(--muted); font-size:var(--font-body); line-height:1.55; margin:6px 0; }
-.remote-access { padding:10px 12px; margin-top:8px; overflow-wrap:anywhere; font-size:12px; }
-.remote-confirm {
-  display:grid; place-content:center; justify-items:center; gap:6px;
-  color:#303441; font-size:12px; line-height:1.4;
+
+.remote-gear-btn {
+  width: 36px; height: 36px; flex: 0 0 36px; border-radius: 13.5px;
+  display: grid; place-items: center;
+  background: var(--surface); border: 1px solid var(--line);
+  box-shadow: inset 0 0 0 1px var(--glass-card-edge);
+  color: var(--ink);
 }
-.remote-confirm strong { font:600 23px/1.25 Consolas,monospace; letter-spacing:1px; }
-.remote-confirm > div { display:flex; gap:6px; margin-top:5px; }
-.remote-confirm .control { padding-inline:10px; }
-.remote-confirm .control.primary { background:#202125; color:white; }
-.remote-confirm .control:not(.primary) { background:#eceef2; color:#303441; }
-.remote-access .control {margin-right:6px;}
-.remote-retry { color:var(--danger); }
-.remote-devices { margin-top:var(--space-6); }
-.remote-devices .section-head { margin-bottom:var(--space-3); padding:0 var(--space-2); }
-.remote-devices .section-head h3 { margin:0; color:var(--ink); font-size:var(--font-control); font-weight:600; }
-.remote-devices ul { list-style:none; margin:0; padding:var(--space-1); }
+.remote-gear-btn:hover { box-shadow: var(--shadow-selected); background: color-mix(in srgb, var(--ink) 6%, var(--surface)); }
+.remote-gear-btn .icon { width: 16px; height: 16px; }
+
+/* 4.7 底部「已配对设备」汇总入口栏 (42px，同设置行高度) */
+.remote-dock {
+  height: 42px; min-height: 42px; width: 100%; flex-shrink: 0;
+  display: flex; align-items: center; gap: 9px;
+  padding: 0 11px;
+  border-radius: 15.75px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: inset 0 0 0 1px var(--glass-card-edge), var(--glass-card-shadow);
+  text-align: left;
+}
+.remote-dock:hover { box-shadow: var(--shadow-hover), inset 0 0 0 1px var(--glass-card-edge); }
+.remote-dock-icon {
+  width: 26px; height: 26px; border-radius: 8px; flex: 0 0 26px;
+  background: var(--surface-2); color: var(--ink);
+  display: grid; place-items: center;
+}
+.remote-dock-icon .icon { width: 14px; height: 14px; }
+.remote-dock-label {
+  flex: 1; min-width: 0; font-size: var(--font-body); font-weight: 550; color: var(--ink);
+}
+.remote-dock-meta {
+  font-size: var(--font-small); color: var(--muted); white-space: nowrap;
+}
+.remote-dock-chevron { width: 14px; height: 14px; color: var(--muted); }
+
+/* 4.8 已配对设备管理子视图（原地展开，支持滚动与原位重命名/移除） */
+.remote-devices-view {
+  flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px;
+}
+.remote-devices-head {
+  display: flex; align-items: center; justify-content: space-between; padding: 0 2px;
+}
+.remote-devices-head strong { font-size: var(--font-control); font-weight: 600; }
+.remote-devices-head span { font-size: var(--font-small); color: var(--muted); }
+.remote-device-list {
+  flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: none;
+  list-style: none; margin: 0; padding: 4px;
+  border-radius: var(--radius-card);
+  background: var(--surface); border: 1px solid var(--line);
+  box-shadow: inset 0 0 0 1px var(--glass-card-edge), var(--glass-card-shadow);
+  display: flex; flex-direction: column; gap: 2px;
+}
+
+.remote-device, .remote-device-copy { display:flex; align-items:center; min-width:0; gap:8px; }
+.remote-device { flex:none; }
+.remote-device-list { mask-image:linear-gradient(transparent,black 5px,black calc(100% - 5px),transparent); }
+.remote-back.control { --control-size:36px; width:100%; }
+.remote-dock[data-new="true"] { background:color-mix(in srgb,var(--ok) 16%,var(--surface)); }
+.remote-actions-row .control { flex:1; --control-size:32px; }
+.remote-actions-row .control:not(.primary) { background:var(--surface-2); border:1px solid var(--line); }
+.remote-pin-source .segment-dot { margin-right:5px; vertical-align:middle; }
+.remote-pin-source { display:block; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.remote-body:has(.remote-sharing-bar) .remote-glass-panel { padding-block:8px; gap:5px; }
+.remote-address { position:relative; }
+.remote-error { margin:0; color:var(--danger); font-size:var(--font-small); overflow-wrap:anywhere; }
+.sheet[data-page="remote"] :is(button,input):focus-visible { outline:2px solid var(--ink); outline-offset:1px; }
+@media (prefers-reduced-motion: reduce) {
+  .sheet[data-page="remote"] *, .remote-routes::before { transition:none !important; animation:none !important; }
+}
 .remote-device {
   justify-content:space-between; min-height:40px; padding:3px 5px;
   border-radius:var(--radius-control); transition:background 230ms var(--ease);
@@ -206,10 +367,3 @@
 .remote-device-actions .control { --control-size:var(--height-small); }
 .remote-device .field { width:100%; min-width:0; min-height:0; height:var(--height-small); padding-block:2px; }
 .remote-device.remote-empty { justify-content:flex-start; color:var(--muted); font-size:var(--font-body); }
-.remote-error { margin:var(--space-4) var(--space-2); color:var(--danger); font-size:var(--font-body); }
-
-@media (prefers-reduced-motion: reduce) {
-  .remote-qr-card, .remote-qr-image, .remote-routes.segmented::before,
-  .segment-dot, .remote-device, .remote-device-actions, .remote-routes.segmented { transition:none !important; animation:none !important; }
-  .segment-dot[data-state="checking"] { animation:none !important; }
-}

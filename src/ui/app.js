@@ -281,8 +281,8 @@
     if(key&&!focused?.isConnected) restoreFocus(ui.page?sheet:home,key);
     feedback.paint();paintNotifications();
   }
-  function pageHead(title,actions='') {
-    return `<header class="sheet-head">${tool('back','back','返回')}<h2 id="sheet-title" tabindex="-1">${esc(title)}</h2>${actions}${config.demo?'<span class="demo-tag">演示</span>':''}</header>`;
+  function pageHead(title,actions='',backAction='back') {
+    return `<header class="sheet-head">${tool('back',backAction,'返回')}<h2 id="sheet-title" tabindex="-1">${esc(title)}</h2>${actions}${config.demo?'<span class="demo-tag">演示</span>':''}</header>`;
   }
   function sheetHistory() {
     const saved={page:ui.page,email:ui.email,scope:ui.scope,usagePlatform:ui.usagePlatform,
@@ -526,7 +526,7 @@
     const position=preserve?captureScroll(sheet):null;
     const key=preserve?focusKey(document.activeElement):null;
     const a=data.accounts.find(a=>a.email===ui.email), attr=`data-email="${esc(a?.email||'')}"`;
-    let title='',body='',foot='',cls='',headActions='',footClass='';
+    let backAction='back',title='',body='',foot='',cls='',headActions='',footClass='';
     switch(ui.page){
       case 'usage': {
         const overview=ui.scope==='all', detail=ui.history.at(-1)?.page==='usage';
@@ -564,7 +564,7 @@
         foot=`<button class="control control--large secondary" data-action="back" ${data.switching?'disabled':''}>返回</button><button class="control control--large primary control--confirmation" data-action="execute-switch" ${attr} ${disabled()}>${ui.switchKind==='relay'?'开始接力':'确认切换'} ${icon('arrow')}</button>`;break;
       }
       case 'remote':
-        ({title,body,cls,headActions}=window.NXRemote.view());break;
+        ({title,body,cls,headActions,backAction}=window.NXRemote.view());break;
       case 'settings':
         ({title,body,cls}=window.NXViews.settings(viewContext()));break;
       case 'purchase':
@@ -652,7 +652,7 @@
     const oldErrors=preserve?[...sheet.querySelectorAll('#form-error,#credential-error')].map(node=>[node.id,node.textContent]):[];
     const oldFields=[...sheet.querySelectorAll('.field')].map(n=>({node:n,id:n.id,value:n.value,invalid:n.getAttribute('aria-invalid'),focused:n===document.activeElement,start:n.selectionStart,end:n.selectionEnd}));
     const bodyClass=foot&&ui.page!=='update'?`${cls} flow-body`:cls;
-    const markup=pageHead(title,headActions)+`<div class="sheet-body ${bodyClass}">${statusRegion()}${body}</div>`+(foot?`<footer class="sheet-foot ${footClass}">${foot}</footer>`:'');
+    const markup=pageHead(title,headActions,backAction)+`<div class="sheet-body ${bodyClass}">${statusRegion()}${body}</div>`+(foot?`<footer class="sheet-foot ${footClass}">${foot}</footer>`:'');
     // Keep shared identity nodes alive across routes. New routes reset input
     // nodes and scroll; passive state refreshes preserve both.
     patchHTML(sheet,markup,{preserveFields:preserve});
