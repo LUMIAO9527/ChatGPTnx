@@ -94,7 +94,8 @@ window.NXFeedback = (() => {
       const bounds=surface.getBoundingClientRect();
       let bottom=number('--status-bottom',12);
       host.style.left='16px';host.style.right='16px';host.style.removeProperty('--status-height');
-      const footer=surface.querySelector(':scope > footer');
+      // The remote panel keeps its bottom controls inside the flex body.
+      const footer=surface.querySelector(':scope > footer, .remote-bar, .remote-back, .remote-dock');
       if(footerTarget!==footer){if(footerTarget)resize.unobserve(footerTarget);footerTarget=footer;if(footerTarget)resize.observe(footerTarget,{box:'border-box'});}
       const footerVisible=footer&&!footer.hidden&&footer.getBoundingClientRect().height>0;
       if(surface.id==='home'&&!surface.classList.contains('is-onboarding')) {
@@ -118,6 +119,7 @@ window.NXFeedback = (() => {
     function reserveScroll() {
       if(surface?.matches('#home:not(.is-onboarding)'))return;
       if(!viewport||viewport.querySelector(':scope > .roster-empty'))return;
+      if(viewport.classList.contains('remote-body')){clearRunway(true);return;}
       if(host.hidden||host.inert||!host.querySelector('.status-notification')){clearRunway();return;}
       if(fixedDetail()){clearRunway(true);return;}
       const clearance=Math.max(0,viewport.getBoundingClientRect().bottom-host.getBoundingClientRect().top+8);

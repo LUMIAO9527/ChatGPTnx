@@ -684,6 +684,39 @@ def main(browser_path: Path, output: Path) -> int:
                 results.append({'name': name, 'appearance': palette, 'passed': passed and not errors,
                                 'errors': errors})
                 context.close()
+            page = engine.new_page(viewport={'width': 312, 'height': 458},
+                                   color_scheme=palette, reduced_motion='reduce')
+            errors = []
+            try:
+                page.set_default_timeout(4000)
+                page.set_content(demo_html('open=remote&material=glass&appearance=' + palette))
+                page.wait_for_selector('.remote-qr-image')
+                page.click('.remote-dock')
+                back = page.locator('.sheet-head button').first
+                back.focus()
+                assert back.evaluate("b=>getComputedStyle(b).outlineStyle==='none'"), 'pointer ring'
+                page.keyboard.press('Tab')
+                page.keyboard.press('Shift+Tab')
+                assert back.evaluate("b=>b.matches(':focus-visible') && getComputedStyle(b).outlineStyle==='solid'"), 'keyboard ring'
+                page.locator('[data-action=remote-revoke]').first.click()
+                page.click('[data-action=remote-confirm]')
+                page.wait_for_selector('.status-notification')
+                page.wait_for_timeout(350)
+                for target in ('.remote-back', '.remote-bar'):
+                    if target == '.remote-bar':
+                        page.click('.remote-back')
+                        page.wait_for_selector('.remote-qr-image')
+                    assert page.evaluate("""selector=>{
+                      const toast=document.querySelector('.status-notification');
+                      return toast && getComputedStyle(toast).backgroundColor.startsWith('rgb(')
+                        && toast.getBoundingClientRect().bottom+6<=document.querySelector(selector).getBoundingClientRect().top;
+                    }""", target), 'notification overlaps ' + target
+            except Exception as error:
+                errors.append(str(error))
+            finally:
+                page.close()
+            results.append({'name': 'remote/notification-and-focus', 'appearance': palette,
+                            'passed': not errors, 'errors': errors})
             for width, height in ((311, 455), (312, 458)):
                 context = engine.new_context(viewport={'width': width, 'height': height},
                                              color_scheme=palette, reduced_motion='reduce')

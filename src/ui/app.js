@@ -948,6 +948,7 @@
     ui.resumeClearConfirm=false;paintResumeClearControl();return true;
   }
   app.addEventListener('pointerdown',event=>{
+    app.removeAttribute('data-keyboard');
     if(ui.resumeClearConfirm&&!event.target.closest('[data-action="resume-clear"]'))cancelResumeClear();
   },true);
   app.addEventListener('focusout',event=>{
@@ -1354,6 +1355,7 @@
   app.addEventListener('mousemove',e=>{const el=e.target.closest('[data-float-tip]');if(el)floatTip(el);});
   for(const event of ['mouseout','focusout'])app.addEventListener(event,e=>{if(e.target.closest('[data-float-tip]')){const tip=$('#float-tip');if(tip){if(window.NXDisclosure)window.NXDisclosure.popup(tip,'');else tip.hidden=true;}}});
   document.addEventListener('keydown',async e=>{
+    if(e.key==='Tab'||e.key.startsWith('Arrow'))app.setAttribute('data-keyboard','');
     if(e.key==='Escape'&&ui.resumeClearConfirm){e.preventDefault();cancelResumeClear();return;}
     if(ui.recording){
       e.preventDefault();e.stopPropagation();
