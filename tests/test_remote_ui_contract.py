@@ -69,7 +69,8 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         self.assertIn('--remote-qr-ink:#252932', card)
         self.assertIn('border-radius:var(--remote-pair-radius)', card)
         expired = css.split('.remote-qr-expired {', 1)[1].split('}', 1)[0]
-        self.assertIn('border-radius:var(--remote-pair-radius)', expired)
+        self.assertIn('border-radius:calc(var(--remote-pair-radius) - 1px)', expired)
+        self.assertNotIn('border-radius:var(--remote-pair-radius)', expired)
         slot = css.split('.remote-qr-slot {', 1)[1].split('}', 1)[0]
         self.assertIn('width:166px', slot)
         self.assertNotIn('border-radius:4px', slot)
@@ -164,6 +165,18 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         ys = [y for y in range(height) for x in range(width) if pixels[x, y] < 128]
         self.assertEqual((min(xs), min(ys), max(xs), max(ys)), (0, 0, width - 1, height - 1))
         self.assertEqual(zxingcpp.read_barcodes(gray)[0].text, url)
+
+    def test_pairing_qr_image_rejects_all_white_bitmap(self):
+        from unittest.mock import patch
+        from PIL import Image
+        from nx.remote import qr_image
+
+        def blank(mode, size, data, *args, **kwargs):
+            return Image.new('L', size, 255)
+
+        with patch.object(Image, 'frombytes', side_effect=blank):
+            with self.assertRaisesRegex(ValueError, '^empty qr image$'):
+                qr_image('https://remote.example.invalid/')
 
     def test_offline_explorer_matches_current_sources(self):
         with tempfile.TemporaryDirectory() as folder:

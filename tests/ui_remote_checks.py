@@ -161,13 +161,16 @@ CASES = [
         && !!document.querySelector('.remote-qr-image');
     }'''),
     ('remote/error-retry-stable-every-frame', 'open=remote', r'''async () => {
-      const real=NXDemo.call, heights=[];
+      const real=NXDemo.call, heights=[], floats=[];
       const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+      const stable=values=>Math.max(...values)-Math.min(...values)<0.05;
+      if(!stable([391.499939,391.5,391.500061]) || stable([391.5,392.5]))
+        throw Error('Stability threshold self-check failed');
       let failed=false, done=false, first=true;
       function sample(){
         const card=document.querySelector('.remote-session');
-        const pixels=Math.round(card.getBoundingClientRect().height * devicePixelRatio);
-        heights.push([card.offsetHeight,pixels].join('/'));
+        heights.push(card.offsetHeight);
+        floats.push(card.getBoundingClientRect().height);
         if(!done) requestAnimationFrame(sample);
       }
       NXDemo.call=async(method,action,...args)=>{
@@ -185,8 +188,9 @@ CASES = [
       await wait(360);
       done=true;
       NXDemo.call=real;
-      if(new Set(heights).size!==1) throw Error('Layout/device heights: '+[...new Set(heights)]);
-      return reason && heights.length>3 && !!document.querySelector('.remote-qr-image');
+      if(new Set(heights).size!==1) throw Error('Layout heights: '+[...new Set(heights)]);
+      if(!stable(floats)) throw Error('Layout floats: '+[...new Set(floats)]);
+      return reason && floats.length>3 && !!document.querySelector('.remote-qr-image');
     }'''),
     ('remote/direct-pair-and-pause', 'open=remote', r'''async () => {
       const qr = () => document.querySelector('.remote-qr-image')?.offsetHeight > 0;

@@ -88,8 +88,9 @@ def qr_image(value):
         mask = image.point(lambda pixel: 255 if pixel < 128 else 0)
         bounds = mask.getbbox()
         mask.close()
-        if bounds:
-            image = image.crop(bounds)
+        if not bounds:
+            raise ValueError('empty qr image')
+        image = image.crop(bounds)
         image.save(data, format='PNG')
     return 'data:image/png;base64,' + base64.b64encode(data.getvalue()).decode('ascii')
 

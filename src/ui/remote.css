@@ -113,7 +113,7 @@
 }
 .remote-qr-expired {
   position:absolute; inset:0; display:none; place-content:center; justify-items:center; gap:var(--space-3);
-  padding:var(--space-4); border-radius:var(--remote-pair-radius); background:rgba(255,255,255,.62); color:#1b1b1f;
+  padding:var(--space-4); border-radius:calc(var(--remote-pair-radius) - 1px); background:rgba(255,255,255,.62); color:#1b1b1f;
   backdrop-filter:blur(9px) saturate(1.1); -webkit-backdrop-filter:blur(9px) saturate(1.1);
   font-size:var(--font-small); line-height:1.5; text-align:center; cursor:pointer; z-index:1;
 }
