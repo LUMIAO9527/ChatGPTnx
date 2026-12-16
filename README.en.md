@@ -23,7 +23,7 @@ Requires 64-bit Windows 10 or 11, the ChatGPT desktop app with a signed-in accou
 
 Enable **Task continuation** in Settings to resume local tasks in the ChatGPT desktop app and Codex CLI. NX tracks remaining quotas and reset times across accounts in real time.
 
-In Orca, use system credentials and turn off automatic account selection and the shared Codex server. When a conversation hits a quota limit and you switch accounts manually or automatically, NX verifies the new account and sends one continuation message to the uniquely identified idle conversation. This applies to regular chats only, excluding bots, orchestration tasks, and background sessions.
+In Orca, use system credentials and turn off automatic account selection and the shared Codex server. When a conversation hits a quota limit and you switch accounts manually or automatically, NX verifies the new account and sends one continuation message to the uniquely identified idle conversation. Orchestration tasks and external bot conversations are not continued.
 
 ## Screenshots
 
@@ -45,10 +45,10 @@ On your PC, open **Remote** and choose trusted local Wi-Fi (unencrypted HTTP), a
 
 From your phone browser, check quotas, switch accounts, and adjust continuation settings without installing a mobile app. After a restart or update, reopen the same URL in the paired browser.
 
-Under **Windows**, switch between displays or control a single window. The display area, separate touchpad, and bottom toolbar adapt to portrait and landscape. When a window opens a system file picker, you can use it on your phone. Selecting a file or canceling returns you to the original window with the same zoom and control mode. Phone control resumes automatically once the PC keyboard and mouse are idle. [User guide (Chinese)](USAGE.md#远程连接)
+Under **Windows**, switch between displays or control a single window. The display area, separate touchpad, and bottom toolbar adapt to portrait and landscape. When a window opens a system file picker, you can use it on your phone. Selecting a file or canceling returns you to the original window with the same zoom and control mode. About two seconds after the PC keyboard and mouse go idle, the phone shows that the PC is idle; tap **Resume control** to take control again. [User guide (Chinese)](USAGE.md#远程连接)
 
 ## Data and source
 
-Manage account passwords and generate 2FA codes in account details. To move your data to another PC, create an encrypted, password-protected backup under **Settings → Accounts and data → Import and export**. The top-right icon in account details imports or exports just that account’s sign-in credentials.
+Manage account passwords and generate 2FA codes in account details. To move your data to another PC, create an encrypted, password-protected backup under **Settings → Accounts and data → Import and export**. The top-right icon in account details imports or exports just that account's sign-in credentials.
 
 Download the source package, run `setup.cmd` to install dependencies, then run `build.cmd`. [Releases](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest) · [Changelog](CHANGELOG.md) · [License](LICENSE)
