@@ -1,5 +1,7 @@
 """Distinct control and frames WS threads. JPEG stop-and-wait, bounded H.264 ACKs."""
 import io
+from collections import deque
+from queue import Empty
 import threading
 from contextlib import ExitStack
 from .remote_control import State
@@ -25,6 +27,30 @@ def packet(image, header, edge):
         if len(data)+16 <= 256*1024:
             return data
     raise ValueError('frame budget')
+
+
+def jpeg_ack(ws, g, binding, number, timeout, retired):
+    """Only an outstanding ACK from a retired binding can be skipped, once."""
+    deadline = time.monotonic()+timeout
+    while True:
+        remaining = deadline-time.monotonic()
+        if remaining<=0:
+            raise TimeoutError
+        try:
+            raw = ws.recv(timeout=min(.1,remaining) if getattr(g,'follow',None) else remaining)
+        except (TimeoutError,Empty):
+            if not getattr(g,'follow',None):
+                raise
+            if binding != (g.item,g.epoch,g.authority.protection):
+                retired.append(number)
+                return False
+            continue
+        msg = json.loads(raw)
+        require(isinstance(msg,dict) and set(msg)=={'ack'} and type(msg['ack']) is int)
+        if msg['ack']==number:
+            return True
+        require(msg['ack'] in retired)
+        retired.remove(msg['ack'])
 
 
 def window_rows(choices):
@@ -364,6 +390,7 @@ class Streams:
             g.epoch = token()
         start = time.monotonic()
         edge, counter = 960,0
+        retired = deque(maxlen=4)
         screen = isinstance(g.item[0],Display)
         cached = None
         a = g.authority
@@ -473,7 +500,8 @@ class Streams:
                 if (item,epoch,protection) != (g.item,g.epoch,a.protection) or a.state == State.TERMINATED:
                     continue
                 ws.send(data)
-                require(json.loads(ws.recv(timeout=6+len(data)/131072))=={'ack':counter})
+                if not jpeg_ack(ws,g,(item,epoch,protection),counter,6+len(data)/131072,retired):
+                    continue
                 if attempt:
                     attempt = False
                     with self.lock:
