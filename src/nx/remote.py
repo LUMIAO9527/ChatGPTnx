@@ -43,7 +43,7 @@ def system_dll_search():
         dll_directory(sys._MEIPASS)
 
 
-def start_child(args, **kwargs):
+def start_child(args, *, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, **kwargs):
     import win32job
 
     job = win32job.CreateJobObject(None, '')
@@ -51,7 +51,7 @@ def start_child(args, **kwargs):
     limits['BasicLimitInformation']['LimitFlags'] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, limits)
     with system_dll_search():
-        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        process = subprocess.Popen(args, stdin=stdin, stdout=stdout,
                                    stderr=subprocess.DEVNULL, creationflags=NO_WINDOW, **kwargs)
     try:
         win32job.AssignProcessToJobObject(job, int(process._handle))

@@ -2,6 +2,7 @@
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 import copy
 import hashlib
 import json
@@ -23,6 +24,11 @@ from .storage import (Accounts, Paths, State, atomic_bytes, content_fingerprint,
 from .credentials import (CredentialProtectionError, read_credential_bytes, write_credential_bytes,
                           credential_store_lock)
 from .quota import Query
+from .quota_http import credential_fingerprint
+from .storage import strict_login_identity
+from .isolated_login import Session, cleanup
+
+
 NO_WINDOW = 0x08000000 if os.name == 'nt' else 0
 from .continuation import Continuation, stage_timings
 
@@ -41,6 +47,19 @@ from .relay_scope import (OrcaProfiles, ScopeUnavailable, SelfManaging, Terminal
 # Operation keys kept for local diagnostics only. They are never serialized to
 # the panel bridge or the mobile status.
 OPERATION_LOCAL_ONLY = ('timings',)
+
+
+@dataclass
+class IsolatedLoginFlow:
+    kind: str
+    email: str | None
+    session: Session
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    cancel: threading.Event = field(default_factory=threading.Event)
+    raw: bytes | None = field(default=None, repr=False)
+    baseline: tuple | None = None
+    retry: bool = False
+    failure: bool = False
 
 
 class SaveFailure(RuntimeError):
@@ -258,6 +277,10 @@ class Service:
         self.desktop_gate = threading.Lock()
         self.login_progress = None
         self.login_result = None
+        self._isolated = None
+        if self.state.get('login') is not None:
+            self.state.update(login=None)
+        cleanup(paths.data / 'isolated-login')
         self._login_observation = None
         self._login_cancel = threading.Event()
         self._login_commit = threading.RLock()
@@ -331,6 +354,14 @@ class Service:
 
     def begin(self, kind, target, job, allow_adding=False, allow_reauth=False, refresh_after=False,
               background=False, interruptible=False, cancel_event=None, source=None, previous=None):
+        def blocked():
+            flow = self._isolated
+            return flow and not (
+                kind in (flow.kind + '_cancel', flow.kind + '_finish') or
+                kind == 'switch' and source in ('auto', 'auto-limit', 'recovery') or
+                kind == 'refresh' and background or kind == 'terminal-relay')
+        if blocked():
+            return {'ok': False, 'error': '请先完成或取消当前登录'}
         if self.state.get('adding') and not allow_adding:
             return {'ok': False, 'error': '请先完成或取消添加账号'}
         if self.state.get('reauth') and not allow_reauth:
@@ -348,7 +379,7 @@ class Service:
                 return {'ok': False, 'error': '当前操作尚未完成'}
         # Recheck after acquiring the gate: another workflow may have started
         # while this request was waiting for interruptible maintenance.
-        if self.stop.is_set() or (self.state.get('adding') and not allow_adding) or (self.state.get('reauth') and not allow_reauth):
+        if blocked() or self.stop.is_set() or (self.state.get('adding') and not allow_adding) or (self.state.get('reauth') and not allow_reauth):
             self.gate.release()
             return {'ok': False, 'error': '状态已变化，请重新打开操作页'}
         changing = kind in ('switch','add_start','add_cancel','add_finish','adopt',
@@ -498,7 +529,7 @@ class Service:
         excluded = set(settings.get('auto_relay_excluded') or [])
         ranked_all = relay_candidates(accounts, None)
         # One exclusion set for both the suggestion and the automatic action.
-        recommended, automatic = relay_choices(accounts, current_email, settings, self.model_relay)
+        recommended, automatic = relay_choices(self._relay_roster(accounts), current_email, settings, self.model_relay)
         origin = next((a for a in accounts if a['email'] == current_email), {})
         unavailable = (current_email and settings.get('auto_relay') and current_email not in excluded
                        and not raw_op and not add_state and not self.state.get('reauth')
@@ -513,6 +544,7 @@ class Service:
                 'switching': op['target'] if op and op['kind'] == 'switch' else None,
                 'refreshing': bool(op and op['kind'] == 'refresh'),
                 'background_refreshing': bool(raw_op and raw_op.get('background')),
+                'login': self.state.get('login'),
                 'adding': bool(add_state), 'add_state': add_state,
                 'add_login_status': add_login_status,
                 'reauth': self.state.get('reauth'),
@@ -953,6 +985,8 @@ class Service:
 
     def desktop_transitioning(self):
         operation = self.operation
+        if self._isolated_login_active():
+            return bool(operation and operation['kind'] in ('switch', 'adopt'))
         return bool(self.state.get('adding') or self.state.get('reauth') or
                     operation and operation['kind'] in
                     ('switch', 'add_start', 'add_cancel', 'add_finish', 'adopt',
@@ -1012,6 +1046,23 @@ class Service:
         retries, and leave cancelled/denied workflows for deliberate user action.
         """
         now = time.monotonic() if now is None else now
+        flow = self._isolated
+        if flow:
+            if flow.cancel.is_set() and not self.operation:
+                return bool(self._cancel_isolated(flow).get('accepted'))
+            if self.operation or flow.retry or self.stop.is_set():
+                return False
+            with self._login_commit:
+                if flow is not self._isolated or self.operation:
+                    return False
+                if not flow.raw and not flow.failure:
+                    try:
+                        flow.raw = flow.session.poll()
+                    except Exception:
+                        flow.failure = True
+                if not flow.raw and not flow.failure:
+                    return False
+            return bool(self._finish_isolated(flow, True).get('accepted'))
         kind, pending = self._login_pending()
         if not pending:
             self._login_observation = None
@@ -1085,20 +1136,7 @@ class Service:
                 if identity(self.paths.snapshot(expected[0])) != expected:
                     raise RuntimeError('保存后的账号身份不一致，请保留登录流程并重试')
             if kind == 'adding':
-                self.accounts.activate(expected[0])
-                # Participation is selected on first verified addition; the
-                # global automation switches keep the user's existing values.
-                def participate(settings):
-                    email = expected[0]
-                    settings['auto_relay_excluded'] = [
-                        value for value in settings.get('auto_relay_excluded', []) if value != email]
-                    auth = claims(self.paths.snapshot(email)).get('https://api.openai.com/auth') or {}
-                    selected = list(settings.get('early_anchor_accounts') or [])
-                    if auth.get('chatgpt_plan_type') == 'plus' and email not in selected:
-                        selected.append(email)
-                    settings['early_anchor_accounts'] = selected
-                    return settings
-                self.state.change('settings', participate)
+                self._activate_login(expected[0])
             self.state.update(**{key: None})
         if checked.get('ok'):
             checked.update(email=expected[0], **credential_metadata(self.paths.auth))
@@ -1131,7 +1169,7 @@ class Service:
         committed = False
         try:
             resume = self.resumer.summary() or {}
-            if (not desktop_locked or self.operation or self.state.get('adding') or self.state.get('reauth')
+            if (not desktop_locked or self._isolated_login_active() or self.operation or self.state.get('adding') or self.state.get('reauth')
                     or resume.get('phase') in ('switching', 'resuming') or self.stop.is_set()):
                 return {'ok': False, 'error': '请完成登录、切号或任务接续后再更新'}
             result = self.updater.install(self.update_parent_pid or os.getpid())
@@ -1227,15 +1265,18 @@ class Service:
                         result = future.result()
                     except Exception:
                         result = {'email': email, 'ok': False, 'err': '查询失败', 'error_code': 'unexpected'}
-                    digest = fingerprint(paths[email])
-                    if result.get('ok') and (not digest or digest != credentials[email]):
-                        result = {'email': email, 'ok': False, 'err': '查询期间账号已变化',
-                                  'error_code': 'identity_mismatch'}
-                    if not result.get('ok'):
-                        result['attempted_at'] = int(time.time())
-                    result['quota_credential'] = digest if result.get('ok') else None
-                    result.update(credential_metadata(paths[email]))
-                    result = self._store_quota(result)
+                    with self._login_commit:
+                        if fingerprint(paths[email]) != credentials[email]:
+                            continue
+                        digest = fingerprint(paths[email])
+                        if result.get('ok') and (not digest or digest != credentials[email]):
+                            result = {'email': email, 'ok': False, 'err': '查询期间账号已变化',
+                                      'error_code': 'identity_mismatch'}
+                        if not result.get('ok'):
+                            result['attempted_at'] = int(time.time())
+                        result['quota_credential'] = digest if result.get('ok') else None
+                        result.update(credential_metadata(paths[email]))
+                        result = self._store_quota(result)
                     self.early_anchor.observe_limits(result)
                     results[email] = copy.deepcopy(result)
                     count += 1
@@ -1314,7 +1355,7 @@ class Service:
         target = results.get(email) or {}
         code = target.get('error_code')
         scoped = code in self.FALLBACK_CODES
-        if code == 'reauth_required':
+        if code == 'reauth_required' and not self._isolated_login_active() and not self._login_pending()[1]:
             self.state.update(reauth={'email': email, 'previous': previous, 'phase': 'ready'})
             raise self._preflight_fault('目标账号需要重新登录；当前账号没有切换',
                                         target=True, code=code)
@@ -1345,7 +1386,7 @@ class Service:
         user already started (any later phase, another origin) stays untouched.
         """
         pending = self.state.get('reauth')
-        if not pending or pending.get('email') != email:
+        if self._isolated_login_active() or not pending or pending.get('email') != email:
             return
         if pending.get('phase') != 'ready' or pending.get('previous') != previous:
             return
@@ -1602,7 +1643,7 @@ class Service:
         if (self.operation or data.get('adding') or data.get('reauth')
                 or self.stop.is_set()):
             return {'ok': True, 'accepted': False, 'reason': 'busy'}
-        if not self._query_ready_or_known(waiting['email'], data['current'], target):
+        if not self._relay_roster([target]) or not self._query_ready_or_known(waiting['email'], data['current'], target):
             return {'ok': True, 'accepted': False, 'reason': 'query_paused'}
         if not relay_candidates([target], None):
             if (not fresh_windows(target) and
@@ -1676,7 +1717,7 @@ class Service:
                 return {'ok': True, 'accepted': False, 'reason': 'source_rejected'}
             if time.monotonic() < self._balance_after.get('desktop', 0):
                 return {'ok': True, 'accepted': False, 'reason': 'cooldown'}
-        targets = automatic_targets(data['accounts'], current, settings, balance=balance,
+        targets = automatic_targets(self._relay_roster(data['accounts']), current, settings, balance=balance,
                                     model_relay=self.model_relay)
         if not targets:
             return {'ok': True, 'accepted': False, 'reason': 'not_exhausted' if balance else 'no_candidate'}
@@ -1787,7 +1828,7 @@ class Service:
             if taken:
                 self.resumer.note_external_avoidance(events, observed_current, taken.reason)
                 return {'ok': True, 'accepted': False, 'reason': taken.reason}
-            ranked = relay_candidates(data['accounts'], observed_current,
+            ranked = relay_candidates(self._relay_roster(data['accounts']), observed_current,
                                       settings.get('auto_relay_excluded') or ())
             compatible = [a for a in ranked if self.model_relay.available(a, models)
                           and paid_target(a, time.time())]
@@ -1804,7 +1845,7 @@ class Service:
                                            observed_current, 'model_no_candidate')
                 return {'ok': True, 'accepted': False, 'reason': 'model_no_candidate'}
         else:
-            targets = automatic_targets(data['accounts'], observed_current, settings, model_relay=self.model_relay)
+            targets = automatic_targets(self._relay_roster(data['accounts']), observed_current, settings, model_relay=self.model_relay)
         observed_at = max((int(event.get('created_at') or 0) for event in events), default=0)
         auth_digest = fingerprint(self.paths.auth)
         confirmed = (account and fresh_windows(account) and auth_digest
@@ -1916,7 +1957,7 @@ class Service:
             balance = relay_plan(source) != 'free' and not relay_exhaustion(source)
             if balance and time.monotonic() < self._balance_after.get(client, 0):
                 return [], balance
-            return automatic_targets(roster, origin, self.state.get('settings'), balance=balance, model_relay=self.model_relay), balance
+            return automatic_targets(self._relay_roster(roster), origin, self.state.get('settings'), balance=balance, model_relay=self.model_relay), balance
 
         def idle():
             if not relay_idle(self.paths.home):
@@ -2013,24 +2054,183 @@ class Service:
                 resets.append(now)
         return min(resets) if resets else None
 
+    def _isolated_login_active(self):
+        return self._isolated is not None
+
+    def _relay_roster(self, accounts):
+        flow = self._isolated
+        if not flow or flow.kind != 'reauth':
+            return accounts
+        return [a for a in accounts if a['email'] != flow.email]
+
+    def _activate_login(self, email):
+        self.accounts.activate(email)
+        # Participation is selected on first verified addition; the
+        # global automation switches keep the user's existing values.
+        def participate(settings):
+            settings['auto_relay_excluded'] = [
+                value for value in settings.get('auto_relay_excluded', []) if value != email]
+            auth = claims(self.paths.snapshot(email)).get('https://api.openai.com/auth') or {}
+            selected = list(settings.get('early_anchor_accounts') or [])
+            if auth.get('chatgpt_plan_type') == 'plus' and email not in selected:
+                selected.append(email)
+            settings['early_anchor_accounts'] = selected
+            return settings
+        self.state.change('settings', participate)
+
+    def _login_phase(self, flow, phase, message):
+        self.state.update(login=dict(id=flow.id, mode='isolated', kind=flow.kind,
+                                     email=flow.email, phase=phase))
+        self.login_progress = dict(kind=flow.kind, status='retry' if flow.retry else phase, message=message)
+        self.phase(message)
+
+    def _end_isolated(self, flow):
+        with self._login_commit:
+            if flow is self._isolated:
+                self._isolated = None
+                self.login_progress = None
+                try:
+                    flow.session.close()
+                finally:
+                    self.state.update(login=None)
+
+    def _login_target(self, email):
+        existing = next((a for a in self.accounts.all() if a.casefold() == email.casefold()), None)
+        if existing and existing == self.accounts.current():
+            raise RuntimeError('这是当前账号，请使用重新登录')
+        path = self.paths.snapshot(existing or email)
+        digest = fingerprint(path)
+        if path.exists() and (not existing or not digest):
+            raise RuntimeError('账号快照已变化，请重试')
+        return existing, digest, identity(path)
+
+    def _start_isolated(self, kind, email):
+        flow = IsolatedLoginFlow(kind, email, Session(self.paths.data))
+        if email:
+            flow.baseline = self._login_target(email)
+            if kind == 'reauth':
+                existing, digest, (who, workspace) = flow.baseline
+                if not existing or not digest or not workspace or (who or '').casefold() != email.casefold():
+                    raise RuntimeError('账号快照不完整，无法安全重新登录')
+        self._isolated = flow
+        try:
+            self._login_phase(flow, 'starting', '正在打开登录窗口')
+            flow.session.start()
+            self._login_phase(flow, 'waiting', '等待登录')
+        except Exception as error:
+            self._end_isolated(flow)
+            if isinstance(error, RuntimeError):
+                raise
+            raise RuntimeError('无法打开登录窗口，请重试') from None
+
+    def _cancel_isolated(self, flow):
+        with self._login_commit:
+            if flow is not self._isolated:
+                return dict(ok=True, accepted=False)
+            flow.cancel.set()
+        return self.begin(flow.kind + '_cancel', flow.email, lambda: self._end_isolated(flow))
+
+    def _finish_isolated(self, flow, automatic):
+        if not flow.raw and not flow.failure:
+            return dict(ok=False, error='尚未完成登录')
+
+        def work():
+            if flow is not self._isolated or (automatic and flow.retry):
+                return
+            flow.retry = False
+            try:
+                if flow.cancel.is_set():
+                    return
+                if flow.failure:
+                    raise RuntimeError('登录未完成')
+                self._login_phase(flow, 'checking', '正在验证…')
+                try:
+                    who, workspace = strict_login_identity(flow.raw)
+                except (ValueError, OSError, TypeError):
+                    raise RuntimeError('登录账号与目标账号不一致') from None
+                if flow.email and who.casefold() != flow.email.casefold():
+                    raise RuntimeError('登录账号与目标账号不一致')
+                if flow.baseline is None:
+                    flow.baseline = self._login_target(who)
+                existing, _, (old_email, old_id) = flow.baseline
+                email = existing or who
+                if existing and ((old_email and old_email.casefold() != who.casefold())
+                                 or (old_id and old_id != workspace)):
+                    raise RuntimeError('账号信息与现有快照不一致')
+                checked = self.query.verify_candidate(email, workspace, flow.raw, flow.cancel)
+                if flow.cancel.is_set():
+                    return
+                if not (checked.get('ok') and checked.get('identity_verified') and checked.get('windows')):
+                    code = checked.get('error_code')
+                    if code in ('network', 'timeout', 429, 500, 502, 503, 504):
+                        flow.retry = True
+                        self._login_phase(flow, 'waiting', '验证未完成，请重试')
+                        return
+                    if code == 'identity_mismatch':
+                        raise RuntimeError('登录账号与目标账号不一致')
+                    raise RuntimeError('登录未完成')
+                with self._login_commit:
+                    self._commit_isolated(flow, email, checked, not existing)
+            finally:
+                if not flow.retry or flow.cancel.is_set():
+                    self._end_isolated(flow)
+
+        return self.begin(flow.kind + '_finish', flow.email, work, background=automatic,
+                          interruptible=True, cancel_event=flow.cancel)
+
+    def _commit_isolated(self, flow, email, checked, created):
+        path = self.paths.snapshot(email)
+        with credential_store_lock(self.paths.snapshots):
+            if (flow is not self._isolated or flow.cancel.is_set() or self.stop.is_set()
+                    or (self.state.get('login') or {}).get('id') != flow.id):
+                return
+            if self._login_target(email) != flow.baseline:
+                raise RuntimeError('账号快照已变化，请重试')
+            with self.lock:
+                self.operation['interruptible'] = False
+            write_credential_bytes(path, flow.raw)
+            if read_credential_bytes(path) != flow.raw:
+                raise RuntimeError('保存后的账号身份不一致')
+        if created:
+            self._activate_login(email)
+        message = '登录已验证并保存'
+        if flow.kind == 'add':
+            message = '账号已添加' if created else '账号已在清单中，已更新。'
+        quota_ok = True
+        try:
+            self.query.policy.succeeded(email, credential_fingerprint(flow.raw))
+            checked.update(email=email, quota_credential=fingerprint(path), **credential_metadata(path))
+            self._store_quota(checked)
+        except Exception:
+            quota_ok = False
+            message = '登录已保存，额度待刷新'
+        self.login_result = dict(id=flow.id, kind=flow.kind, email=email, created=created,
+                                 updated=not created, quota_ok=quota_ok, message=message)
+        self._end_isolated(flow)
+
     def reauth_start(self, email):
         if email not in self.accounts.all():
             return {'ok': False, 'error': '账号不在清单中'}
         pending = self.state.get('reauth')
         if pending and (pending.get('email') != email or pending.get('phase') != 'ready'):
             return {'ok': False, 'error': '已在重新登录流程中'}
-        previous = pending.get('previous') if pending else self.accounts.current()
-        self._login_cancel.clear()
         workflow_id = uuid.uuid4().hex
-        expected_email, expected_id = identity(self.paths.snapshot(email))
-        if not expected_email or not expected_id:
-            return {'ok': False, 'error': '账号快照不完整，无法安全重新登录'}
         def work():
+            previous = self.accounts.current()
+            if email not in self.accounts.all():
+                raise RuntimeError('账号不在清单中')
+            if previous != email:
+                self.state.update(reauth=None)
+                return self._start_isolated('reauth', email)
+            if not all(identity(self.paths.snapshot(email))):
+                raise RuntimeError('账号快照不完整，无法安全重新登录')
+            self._login_cancel.clear()
+            self._serialize_desktop(lambda: park(previous))
+
+        def park(previous):
             self.state.update(reauth={'id': workflow_id, 'email': email, 'previous': previous, 'phase': 'parking'})
             self.phase('保存当前账号 · 打开登录窗口')
             try:
-                # Reuse the add-account transaction: preserve the current
-                # snapshot, remove only live auth, then open a clean login.
                 self.runner('-Park')
                 self.state.update(reauth={'id': workflow_id, 'email': email, 'previous': previous, 'phase': 'login'})
                 self._record_current()
@@ -2039,9 +2239,12 @@ class Service:
                                           'phase': 'needs_recovery'})
                 raise
         return self.begin('reauth_start', email,
-                          lambda: self._serialize_desktop(work), allow_reauth=True)
+                          work, allow_reauth=True)
 
     def reauth_cancel(self):
+        flow = self._isolated
+        if flow and flow.kind == 'reauth':
+            return self._cancel_isolated(flow)
         with self._login_commit:
             self._login_cancel.set()
             pending = self.state.get('reauth')
@@ -2064,6 +2267,9 @@ class Service:
                           lambda: self._serialize_desktop(work), allow_reauth=True)
 
     def reauth_finish(self, automatic=False):
+        flow = self._isolated
+        if flow and flow.kind == 'reauth':
+            return self._finish_isolated(flow, automatic)
         pending = self.state.get('reauth')
         if not pending:
             return {'ok': False, 'error': '请先开始重新登录'}
@@ -2086,26 +2292,11 @@ class Service:
 
     def add_start(self, email=None):
         target = str(email or '').strip()
+        if target and target.casefold() == (self.accounts.current() or '').casefold():
+            return dict(ok=False, error='这是当前账号，请使用重新登录')
         if target and (self.vault is None or self.vault.get(target) is None):
             return {'ok': False, 'error': '请先保存这个账号的登录资料'}
-        if target and any(target.lower() == value.lower() for value in self.accounts.all()):
-            return self.reauth_start(next(value for value in self.accounts.all() if value.lower() == target.lower()))
-        if self.state.get('adding'):
-            return {'ok': False, 'error': '已在添加流程中'}
-        previous = identity(self.paths.auth)[0]
-        self._login_cancel.clear()
-        workflow_id = uuid.uuid4().hex
-        def work():
-            self.state.update(adding={'id': workflow_id, 'target': target, 'previous': previous, 'phase': 'parking'})
-            self.phase('保存当前账号 · 打开登录窗口')
-            try:
-                self.runner('-Park')
-                self.state.update(adding={'id': workflow_id, 'target': target, 'previous': previous, 'phase': 'login'})
-                self._record_current()
-            except Exception:
-                self.state.update(adding={'previous': previous, 'phase': 'needs_recovery'})
-                raise
-        return self.begin('add_start', None, lambda: self._serialize_desktop(work))
+        return self.begin('add_start', target, lambda: self._start_isolated('add', target or None))
 
     def _recommended_location(self):
         try:
@@ -2436,6 +2627,9 @@ class Service:
                           refresh_after=True)
 
     def add_cancel(self):
+        flow = self._isolated
+        if flow and flow.kind == 'add':
+            return self._cancel_isolated(flow)
         with self._login_commit:
             self._login_cancel.set()
             pending = self.state.get('adding')
@@ -2453,6 +2647,9 @@ class Service:
                           allow_adding=True, refresh_after=True)
 
     def add_finish(self, automatic=False):
+        flow = self._isolated
+        if flow and flow.kind == 'add':
+            return self._finish_isolated(flow, automatic)
         pending = self.state.get('adding')
         if not pending:
             return {'ok': False, 'error': '请先开始添加账号'}
@@ -2924,6 +3121,9 @@ class Service:
                     # No raw paths, credentials or exception text enter logs.
                     self.log.warning('login_watch_failed')
                     self.stop.wait(2)
+            with self.gate:
+                if self._isolated:
+                    self._end_isolated(self._isolated)
         threading.Thread(target=watch_login, name='nx-login-watch', daemon=True).start()
 
         def watch_usage_limit():

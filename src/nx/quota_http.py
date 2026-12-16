@@ -485,6 +485,28 @@ class Query:
                 failed += 1
         return removed, failed
 
+    def verify_candidate(self, email, expected_id, raw, cancel):
+        """A single primary read, without touching the registered credential policy."""
+        from .storage import strict_login_identity
+        from .credentials import decode_credential_bytes
+        who, workspace = strict_login_identity(raw)
+        if who.casefold() != email.casefold() or workspace != expected_id:
+            return dict(ok=False, identity_verified=False, error_code='identity_mismatch')
+        token = json.loads(decode_credential_bytes(raw).decode('utf-8-sig'))['tokens']['access_token']
+        try:
+            timeout = float(self.settings().get('query_timeout', 45))
+            response = self.client.get(PRIMARY_ENDPOINT, token, workspace, timeout, cancel)
+            if (response.get('account_id') != workspace or
+                    str(response.get('email')).casefold() != email.casefold()):
+                raise RPCError('登录账号与目标账号不一致', 'identity_mismatch')
+            result = normalize_limits(limits_payload(response), email)
+            result.update(identity_verified=True, fetched_at=self.clock(), retry_at=None)
+            return result
+        except (RPCError, OSError, ValueError, TypeError, AttributeError) as error:
+            code = getattr(error, 'code', 'network' if isinstance(error, OSError) else 'invalid_response')
+            return dict(ok=False, identity_verified=False, error_code=code,
+                        retry_at=failure_details(error, 'quota').get('retry_after_at'))
+
     def run(self, email, current, usage=False, subscription=False, cancel=None, preflight=False):
         """Read one account. `preflight` waits only for the verified primary read.
 

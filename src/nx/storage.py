@@ -148,6 +148,31 @@ def _token_claims(data):
         return {}
 
 
+MAX_LOGIN_BYTES = 2 * 1024 * 1024
+
+
+def strict_login_identity(raw: bytes) -> tuple[str, str]:
+    if not raw or len(raw) > MAX_LOGIN_BYTES:
+        raise ValueError('登录凭据大小异常')
+    data = json.loads(decode_credential_bytes(raw).decode('utf-8-sig'))
+    tokens = data.get('tokens') if isinstance(data, dict) else None
+    if not isinstance(tokens, dict):
+        raise ValueError('登录凭据不完整')
+    payload = _token_claims(data)
+    email = safe_email(payload.get('email'))
+    workspace = tokens.get('account_id')
+    if not isinstance(workspace, str) or not workspace.strip():
+        raise ValueError('登录凭据不完整')
+    access = tokens.get('access_token')
+    if not isinstance(access, str) or not access.strip():
+        raise ValueError('登录凭据不完整')
+    for jwt in (payload, _token_claims({'tokens': {'id_token': access}})):
+        auth = jwt.get('https://api.openai.com/auth', {})
+        if not isinstance(auth, dict) or auth.get('chatgpt_account_id', workspace) != workspace:
+            raise ValueError('账号信息与现有快照不一致')
+    return email, workspace
+
+
 def _credential_record(path: Path) -> tuple[dict, dict]:
     try:
         stat = path.stat()
@@ -316,7 +341,7 @@ class State:
         existing, self.recovery_path = load_owned_document(self.path)
         original = copy.deepcopy(existing)
         allowed_state = {'settings', 'cache', 'account_meta', 'usage', 'usage_revision', 'usage_archive',
-                         'adding', 'reauth', 'subscriptions', 'hotkeys', 'reset_expiry_notices',
+                         'login', 'adding', 'reauth', 'subscriptions', 'hotkeys', 'reset_expiry_notices',
                          'relay_wait', 'relay_pick', 'model_refusals'}
         self.value = {key: value for key, value in existing.items() if key in allowed_state}
         saved_settings = existing.get('settings', {})
@@ -329,6 +354,7 @@ class State:
         self.value.setdefault('usage', {})
         self.value.setdefault('usage_archive', {})
         self.value.setdefault('usage_revision', 0)
+        self.value.setdefault('login', None)
         self.value.setdefault('adding', None)
         self.value.setdefault('reauth', None)
         picked = self.value.get('relay_pick')

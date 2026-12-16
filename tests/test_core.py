@@ -604,44 +604,34 @@ class TransactionTests(Fixture):
     def test_foreground_refresh_preempts_background_cleanup(self):
         self.query.delay=.25;self.service.refresh(background=True);time.sleep(.03)
         result=self.service.refresh();self.assertTrue(result['accepted']);self.wait()
-    def test_add_cancel_restores_original(self):
-        self.service.add_start();self.wait();self.assertFalse(self.paths.auth.exists());self.assertTrue(self.service.get_data()['adding'])
-        self.service.add_cancel();self.wait();self.assertEqual(self.accounts.current(),'a@example.com');self.assertFalse(self.service.get_data()['adding'])
-    def test_add_login_waits_for_inflight_desktop_continuation(self):
-        original=self.service.runner;called=[]
-        def runner(*args):
-            called.append(args)
-            return original(*args)
-        self.service.runner=runner
-        with self.service.desktop_gate:
-            result=self.service.add_start();self.assertTrue(result['accepted'])
-            time.sleep(.05)
-            self.assertEqual(called,[])
-        self.wait()
-        self.assertEqual(called[0],('-Park',))
-    def test_add_finish_snapshots_and_appends(self):
-        self.service.add_start();self.wait();atomic_bytes(self.paths.auth,auth('new@example.com'));self.service.add_finish();self.wait()
-        self.assertIn('new@example.com',self.accounts.all());self.assertTrue(self.paths.snapshot('new@example.com').exists());self.assertFalse(self.service.get_data()['adding'])
-    def test_finish_without_login_is_recoverable(self):
-        self.service.add_start();self.wait();result=self.service.add_finish();self.assertFalse(result['ok']);self.assertTrue(self.service.get_data()['adding'])
-    def test_add_blocks_switch(self):
-        self.service.add_start();self.wait();self.assertFalse(self.service.switch('b@example.com')['ok'])
-    def test_add_state_survives_service_restart(self):
-        self.service.add_start();self.wait();state=State(self.paths);self.assertEqual(state.get('adding')['previous'],'a@example.com')
+    def test_add_leaves_desktop_free_and_blocks_manual_switch(self):
+        original = self.paths.auth.read_bytes()
+        with self.service.desktop_gate, patch('nx.core.Session') as session:
+            session.return_value.poll.return_value = None
+            self.service.add_start()
+            self.wait()
+            self.assertEqual(State(self.paths).get('login')['phase'], 'waiting')
+            self.assertFalse(self.service.add_finish()['ok'])
+            self.assertFalse(self.service.switch('b@example.com')['ok'])
+            self.assertFalse(self.service.desktop_transitioning())
+            self.service.add_cancel()
+            self.wait()
+            session.return_value.close.assert_called_once()
+        self.assertEqual(self.paths.auth.read_bytes(), original)
+        self.assertIsNone(self.service.state.get('login'))
+
     def test_reauth_cancel_before_login_does_not_switch(self):
         self.service.state.update(reauth={'email':'b@example.com','previous':'a@example.com','phase':'ready'})
         result=self.service.reauth_cancel();self.assertFalse(result['accepted'])
         self.assertIsNone(self.service.get_data()['reauth']);self.assertEqual(self.accounts.current(),'a@example.com')
-    def test_reauth_flow_verifies_identity_and_saves_snapshot(self):
-        self.service.reauth_start('b@example.com');self.wait();self.assertFalse(self.paths.auth.exists())
-        atomic_bytes(self.paths.auth,auth('b@example.com'))
-        self.service.reauth_finish();self.wait()
-        self.assertIsNone(self.service.get_data()['reauth']);self.assertEqual(self.accounts.current(),'b@example.com')
-    def test_reauth_wrong_account_never_overwrites_target(self):
-        original=self.paths.snapshot('b@example.com').read_bytes()
-        self.service.reauth_start('b@example.com');self.wait();atomic_bytes(self.paths.auth,auth('other@example.com'))
-        self.service.reauth_finish();self.wait()
-        self.assertIsNotNone(self.service.get_data()['reauth']);self.assertEqual(self.paths.snapshot('b@example.com').read_bytes(),original)
+    def test_current_reauth_still_parks_and_restores(self):
+        self.service.reauth_start('a@example.com')
+        self.wait()
+        self.assertFalse(self.paths.auth.exists())
+        self.service.reauth_cancel()
+        self.wait()
+        self.assertEqual(self.accounts.current(), 'a@example.com')
+
     def test_unknown_switch_rejected(self):self.assertFalse(self.service.switch('other@example.com')['ok'])
     def test_add_login_status_tracks_external_login(self):
         self.service.state.update(adding={'previous':'a@example.com','phase':'login'})

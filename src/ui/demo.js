@@ -80,7 +80,23 @@ window.NXDemo = (() => {
     return {code:String(100000+(Math.floor(moment/30)+offset)%900000),remain,code_expires_at:moment+remain};
   }
   const nextVersion=()=>{const parts=window.NX_CONFIG.version.split('.').map(Number);parts[2]=(parts[2]||0)+1;return parts.join('.');};
-  const loginSaved=(kind)=>{state.login_result={id:'demo-login-'+(++serial),kind,email:state.current,message:'登录已验证并保存',quota_ok:true};};
+  function isolated(kind,email,phase='waiting',message='等待登录'){
+    state.login={mode:'isolated',kind,email,phase};
+    state.login_progress={status:phase,message};
+  }
+  function finishLogin(){
+    const {kind,email}=state.login;
+    const id=state.accounts.length+1,who=email||`new-${id}@example.com`;
+    let account=state.accounts.find(a=>a.email===who);
+    const created=!account;
+    if(created){
+      account={...clone(state.accounts[0]||{}),email:who,identity_key:`new-${id}`,alias:`新账号 ${id}`,plan:'plus',bucket:'codex',windows:[]};
+      state.accounts.push(account);
+    }
+    Object.assign(account,{ok:true,error_code:null,err:null,fetched_at:sec()});
+    state.login_result={id:'demo-login-'+(++serial),kind,email:who,created,updated:!created,message:kind==='add'?(created?'账号已添加':'账号已更新'):'登录已验证并保存',quota_ok:true};
+    state.login=state.login_progress=null;
+  }
   function demoRelayOrder() {
     const usable=a=>window.NXComponents.planLabel(a.plan)!=='Free'&&Number.isFinite(a.fetched_at)&&a.fetched_at>=0&&a.fetched_at<=sec()+60&&window.NXComponents.displayWindows(a).length>0&&window.NXComponents.displayWindows(a).every(w=>w.used<100&&w.resets_at>sec());
     const rank=a=>{
@@ -388,7 +404,7 @@ window.NXDemo = (() => {
       case 'remove':return operation('remove',email,()=>{if(email===state.current)throw new Error('请先切换，再归档当前账号');const a=state.accounts.find(a=>a.email===email);if(!a)throw new Error('账号不存在');archives.push({key:'archived-'+serial,email,archived_at:sec(),account:a});state.accounts=state.accounts.filter(a=>a.email!==email);});
       case 'get_archives':return clone(archives);
       case 'restore':return operation('restore',null,()=>{const a=archives.find(a=>a.key===email);if(a){state.accounts.push(a.account);archives=archives.filter(x=>x.key!==email);}});
-      case 'add_start':return operation('add_start',null,()=>{previous=state.current;state.current=null;state.adding=true;state.add_state={previous,target:email||'',phase:'login'};state.add_login_status='waiting';});
+      case 'add_start':return operation('add_start',email,()=>isolated('add',email));
       case 'adopt_current':{
         if(!state.pending)return {ok:false,error:'桌面端尚未登录；请先在 ChatGPT 桌面端完成登录'};
         const who=state.pending;return operation('adopt',null,()=>{state.pending=null;
@@ -399,11 +415,18 @@ window.NXDemo = (() => {
       case 'choose_program_folder':return {ok:true,path:'D:\\Apps\\ChatGPTnx'};
       case 'keep_current_location':state.location=null;return {ok:true};
       case 'install_location':if(!state.location)return {ok:false,error:'程序文件夹已确认'};state.location=null;state.last_error=null;return {ok:true,accepted:true};
-      case 'add_cancel':return operation('add_cancel',null,()=>{state.current=previous;state.adding=false;state.add_state=null;state.add_login_status=null;});
-      case 'add_finish':if(state.add_login_status!=='ready')return {ok:false,error:'请先完成新账号登录'};return operation('add_finish',null,()=>{const id=state.accounts.length+1;const a={email:`new-${id}@example.com`,alias:`新账号 ${id}`,identity_key:`new-${id}`,plan:'plus',ok:true,bucket:'codex',windows:[{label:'5h',used:0,resets_at:sec()+18000,duration_mins:300},{label:'周',used:0,resets_at:sec()+604800,duration_mins:10080}],fetched_at:sec(),membership:{status:'not_provided',date:null,verified:false}};state.accounts.push(a);state.settings.early_anchor_accounts.push(a.email);state.current=a.email;state.adding=false;state.add_state=null;state.add_login_status=null;loginSaved('adding');});
-      case 'reauth_start':return operation('reauth_start',email,()=>{previous=state.current;state.current=null;state.reauth={email,previous,phase:'login'};});
-      case 'reauth_cancel':return operation('reauth_cancel',null,()=>{state.current=state.reauth?.previous||previous;state.reauth=null;});
-      case 'reauth_finish':return operation('reauth_finish',state.reauth?.email,()=>{state.current=state.reauth.email;const a=state.accounts.find(a=>a.email===state.current);if(a){a.ok=true;a.err=null;a.error_code=null;a.fetched_at=sec();}state.reauth=null;loginSaved('reauth');});
+      case 'reauth_start':return operation('reauth_start',email,()=>{
+        if(state.current!==email)return isolated('reauth',email);
+        previous=state.current;state.current=null;state.reauth={email,previous,phase:'login'};
+      });
+      case 'add_cancel':case 'reauth_cancel':return operation(method,null,()=>{
+        if(state.reauth)state.current=previous;
+        state.login=state.reauth=state.login_progress=null;
+      });
+      case 'add_finish':case 'reauth_finish':return operation(method,null,()=>{
+        if(state.reauth){state.current=previous;isolated('reauth',previous);state.reauth=null;}
+        finishLogin();
+      });
       case 'set_preferences':{
         const update={...args[0]};
         if(state.demo_preference_error)return {ok:false,error:'设置写入失败，请重试'};
@@ -568,8 +591,10 @@ window.NXDemo = (() => {
     if(which==='expired')state.accounts[0].windows[1].resets_at=sec()-1;
     if(which==='fail-switch')failNext=true;
     if(which==='empty'){state.accounts=[];state.current=null;usages={};state.pending='fresh-login@example.com';}
-    if(which==='adding-home'){previous=state.current;state.current=null;state.adding=true;state.add_state={previous,target:'',phase:'login'};state.add_login_status='waiting';}
-    if(which==='adding-ready'){previous=state.current;state.current=null;state.adding=true;state.add_state={previous,target:'',phase:'login'};state.add_login_status='ready';}
+    if(which==='adding-home')isolated('add',null);
+    if(which==='adding-ready')isolated('add',null,'retry','验证未完成，请重试');
+    if(which==='isolated-waiting')isolated('reauth',state.accounts[1].email);
+    if(which==='add-complete-no-current')state.current=null;
     if(which==='relay-week-priority'){
       state.current=state.accounts[0].email;
       state.accounts[1]={...state.accounts[1],alias:'上方账号',ok:true,windows:[{label:'5h',duration_mins:300,used:0,resets_at:sec()+18000},{label:'周',duration_mins:10080,used:88,resets_at:sec()+604800}]};
@@ -665,17 +690,16 @@ window.NXDemo = (() => {
     if(which==='terminal-avoided'){state.settings.auto_relay=true;state.terminal_relay={notice:'检测到外部工具正在自行选号，自动接力已避让'};}
     if(which==='notify-low')state.settings.notify_low=true;
     if(which==='hotkey-conflict')state.hotkeys[0].registered=false;
-    if(which==='adding-unchanged'||which==='adding-existing'||which==='adding-opening'||which==='adding-saving'||which==='adding-cancelling'){
-      previous=state.current;state.current=null;state.adding=true;state.add_state={previous,target:'',phase:'login'};
-      state.add_login_status=which==='adding-existing'?'existing':which==='adding-unchanged'?'unchanged':'waiting';
-      if(which==='adding-opening')state.operation={kind:'add_start',phase:'正在打开登录窗口'};
-      if(which==='adding-saving'){state.add_login_status='ready';state.operation={kind:'add_finish',phase:'正在保存新账号'};}
-      if(which==='adding-cancelling')state.operation={kind:'add_cancel',phase:'正在恢复添加前的账号'};
-    }
-    if(which==='reauth-login'||which==='reauth-saving'||which==='reauth-cancelling'){
-      const a=state.accounts[4];a.ok=false;a.error_code='reauth_required';previous=state.current;state.current=null;state.reauth={email:a.email,previous,phase:'login'};
-      if(which==='reauth-saving')state.operation={kind:'reauth_finish',phase:'正在验证并保存登录'};
-      if(which==='reauth-cancelling')state.operation={kind:'reauth_cancel',phase:'正在恢复原账号'};
+    if(which.startsWith('adding-')||which.startsWith('reauth-')&&['login','saving','cancelling'].includes(which.split('-')[1])){
+      const kind=which.startsWith('adding-')?'add':'reauth';
+      const step=which.split('-')[1];
+      const message={opening:'正在打开登录窗口',saving:'正在验证…',cancelling:'正在取消…'}[step];
+      if(message){
+        isolated(kind,kind==='add'?null:'remote@example.com',step==='opening'?'starting':'checking',message);
+        state.operation={kind:kind+'_'+({opening:'start',saving:'finish',cancelling:'cancel'}[step]),phase:message};
+      }else if(step==='login')isolated(kind,'remote@example.com');
+      else if(step==='existing')isolated(kind,'work-02@example.com');
+      else if(step==='unchanged')isolated(kind,null,'retry','验证未完成，请重试');
     }
     if(which==='detail-timeout'){state.accounts[0].ok=false;state.accounts[0].error_code='timeout';}
     if(which==='detail-timeout-empty'){state.accounts[0].ok=false;state.accounts[0].error_code='timeout';state.accounts[0].windows=[];}
@@ -728,7 +752,7 @@ window.NXDemo = (() => {
       button.click();
     }else if(event==='login'){
       state.chatgpt_running=true;
-      if(state.adding){state.add_login_status='ready';call('add_finish');}
+      if(state.login)call(state.login.kind+'_finish');
       else if(state.reauth){state.reauth.demo_login_complete=true;call('reauth_finish',state.reauth.email);}
       else if(!state.accounts.length)state.pending='first-account@example.com';
     }else if(event==='complete-resume'){

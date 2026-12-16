@@ -180,7 +180,7 @@
     const exhausted=data.accounts.filter(item=>item.email!==data.current);
     const waiting=exhausted.length>0&&exhausted.every(item=>displayWindows(item).some(w=>w.used>=100));
     if (!a) return `<button class="relay" data-action="refresh" ${disabled()}><span><strong class="relay-label">${icon('baton')}等待可用接力账号</strong><small>${waiting?'等待额度恢复 · 点击刷新':'点击刷新账号额度'}</small></span>${icon('refresh')}</button>`;
-    return `<button class="relay" data-action="relay" ${busy()||data.adding?'disabled':''} aria-label="下一棒，切换到${esc(name(a))}"><span><strong class="relay-label">${icon('baton')}下一棒 · ${esc(name(a))}</strong><small>${esc(plan(a.plan))} · ${displayWindows(a).map(w=>`${esc(w.label)} 剩 ${remaining(w)}%`).join('　')}</small></span><span class="relay-arrow">${icon('arrow')}</span></button>`;
+    return `<button class="relay" data-action="relay" ${busy()||data.login||data.adding?'disabled':''} aria-label="下一棒，切换到${esc(name(a))}"><span><strong class="relay-label">${icon('baton')}下一棒 · ${esc(name(a))}</strong><small>${esc(plan(a.plan))} · ${displayWindows(a).map(w=>`${esc(w.label)} 剩 ${remaining(w)}%`).join('　')}</small></span><span class="relay-arrow">${icon('arrow')}</span></button>`;
   }
   function accountRow(a) {
     return `<button class="row" data-action="detail" data-email="${esc(a.email)}">${avatar(a)}<span class="meta"><strong class="account-name" title="${esc(name(a))}">${esc(name(a))}</strong><small>${esc(plan(a.plan))}</small></span>${quotaColumns(a)}</button>`;
@@ -201,6 +201,7 @@
   }
   function notice() {
     if(bridgeError)return statusBar({text:'本地连接中断 · 点击重新连接',tone:'warning',action:'refresh-state'});
+    if(data.login)return statusBar({text:data.login_progress?.message||'等待登录',action:data.login.kind,symbol:'user',attrs:`data-email="${esc(data.login.email||'')}"`});
     if(data.reauth)return statusBar({text:data.login_progress?.message||'等待重新登录',action:'reauth',symbol:'user',attrs:`data-email="${esc(data.reauth.email)}"`});
     if(data.adding)return statusBar({text:'正在添加账号，返回完成',action:'add',symbol:'user'});
     if(data.operation&&data.operation.kind!=='refresh')return statusBar({text:data.operation.phase,tone:'progress'});
@@ -549,7 +550,7 @@
         const pickIcon=waiting||picked?'close':exhausted?'clock':'baton';
         const actionArea=isCurrent?
           `<div class="detail-actions is-current"><button class="control control--large primary current-status" data-action="home" aria-label="当前使用，返回首页">${icon('check')}当前使用</button></div>`:
-          `<div class="detail-actions"><button class="control control--large primary" data-action="pick" ${attr} ${!waiting&&!picked&&(free||busy()||data.adding||data.reauth)?'disabled':''} aria-pressed="${waiting||picked}" title="${exhausted&&!waiting&&!free?'额度恢复并核验后自动接力':pickLabel}">${icon(pickIcon)}${pickLabel}</button><button class="control control--large secondary" data-action="switch" ${attr} ${busy()||data.adding?'disabled':''}>切换到此账号 ${icon('arrow')}</button></div>`;
+          `<div class="detail-actions"><button class="control control--large primary" data-action="pick" ${attr} ${!waiting&&!picked&&(free||busy()||data.login||data.adding||data.reauth)?'disabled':''} aria-pressed="${waiting||picked}" title="${exhausted&&!waiting&&!free?'额度恢复并核验后自动接力':pickLabel}">${icon(pickIcon)}${pickLabel}</button><button class="control control--large secondary" data-action="switch" ${attr} ${busy()||data.login||data.adding?'disabled':''}>切换到此账号 ${icon('arrow')}</button></div>`;
         const archive=isCurrent?`<button class="danger-row unavailable" disabled title="切换到其他账号后可归档">${icon('archive')}归档账号</button>`:`<button class="danger-row" data-action="remove" ${attr}>${icon('archive')}归档账号</button>`;
         body=`${accountCard(a,true,isCurrent?'正在使用':'')}${actionArea}<div class="detail-compact"><button class="link-row detail-item detail-usage" data-action="usage-account" ${attr}>${icon('chart')}<span>个人用量</span>${icon('chevron')}</button>${window.NXEditors.account(viewContext(),a)}${resetCredits(a)}${window.NXVault.row(viewContext(),a)}<div class="detail-archive">${archive}<div class="detail-expiry-note">${esc(expiryNote)}</div></div></div>`;
         cls=`detail-body ${isCurrent?'is-current':''} has-credits${ui.resetExpanded.has(a.email)?' reset-expanded':''}${ui.vaultExpanded.has(a.email)?' vault-expanded':''}`;break;}
@@ -574,7 +575,26 @@
         title='任务接续';body=resumeContent();cls='resume-body';headActions=`<span class="resume-inline-clear-slot">${window.NXSettingsContent.resumeClearControl(viewContext())}</span>`;break;
       case 'remove':
         title='归档账号';body=`<div class="confirm-mark">${icon('archive')}</div><h3 class="confirm-title">收起 ${esc(name(a))}？</h3><p class="note">凭据归档保留，可以恢复；该账号的快捷键分配也会保留。</p>`;foot=`<button class="control control--large secondary" data-action="back">保留</button><button class="control control--large primary control--confirmation" data-action="execute-remove" ${attr} ${disabled()}>确认归档</button>`;break;
-      case 'add': {
+      case 'add':
+      case 'reauth': {
+        const flow=data.login;
+        if(flow?.kind===ui.page){
+          title=flow.kind==='add'?'添加账号':'重新登录';
+          const account=data.accounts.find(item=>item.email===flow.email)||{email:flow.email};
+          const card=flow.email?`<div class="detail-compact flow-credential-card">${window.NXVault.row(viewContext(),account)}</div>`:'';
+          body=`<h3 class="confirm-title">${esc(flow.email?name(account):title)}</h3>${card}${statusRegion(statusBar({text:data.login_progress?.message||'等待登录',tone:'neutral',className:'flow-status'}))}`;
+          foot=`<button class="control control--large secondary" data-action="cancel-${flow.kind}" ${flow.phase==='starting'?'disabled':''}>取消登录</button><button class="control control--large primary" data-action="finish-${flow.kind}" ${busy()||data.login_progress?.status!=='retry'?'disabled':''}>重试验证</button>`;
+          break;
+        }
+        if(ui.page==='reauth'){
+          if(!a){closeSheet();return;}
+          title='重新登录';const pending=data.reauth?.email===a.email,started=pending&&data.reauth.phase!=='ready';
+          // The account's own saved login material travels with the flow: one
+          // click opens the e-mail, password and the live 2FA code. The title
+          // replaces the decorative mark so all three rows fit without scrolling.
+          body=`<h3 class="confirm-title">重新登录<br>${esc(name(a))}。</h3>${started?'':a.email===data.current?'<p class="note">将重启 ChatGPT 桌面端。</p>':'<p class="note">仅更新此账号。</p>'}<div class="detail-compact flow-credential-card">${window.NXVault.row(viewContext(),a)}</div>${statusRegion(started||data.operation?statusBar({text:data.operation?.phase||data.login_progress?.message||'等待登录',tone:data.operation?'progress':'neutral',className:'flow-status'}):'')}`;
+          foot=started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:`<button class="control control--large secondary" data-action="${pending?'cancel-reauth':'back'}">返回</button><button class="control control--large primary control--confirmation" data-action="start-reauth" ${attr} ${disabled()}>打开登录窗口</button>`;break;
+        }
         footClass='add-footer';
         title='添加账号'; cls='add-body';
         const button=(action,label,tone='secondary',off=false)=>actionButton({
@@ -582,8 +602,10 @@
         const draft=addDraft??={fields:{email:data.add_state?.target||ui.email||'',password:'',material:''},problem:''};
         if(draft.completed){
           title='添加账号';
-          body=`<div class="confirm-mark">${icon('check')}</div><h3 class="confirm-title">账号已添加</h3><p class="note">${esc(draft.completed)}</p>`;
-          foot=button('finish-add-view','完成','primary');
+          body=`<div class="confirm-mark">${icon('check')}</div><h3 class="confirm-title">${draft.updated?'账号已更新':'账号已添加'}</h3><p class="note">${esc(draft.completed)}</p>`;
+          const same=data.current?.toLowerCase()===draft.completed.toLowerCase();
+          foot=button('finish-add-view','完成',data.current?'primary':'secondary')+
+            (same?'':button('switch-added','切换到此账号',data.current?'secondary':'primary'));
           break;
         }
         const locked=!!(data.adding||ui.email||addPending||busy());
@@ -596,7 +618,7 @@
         const expanded=draft.expanded??!!entry;
         const savingForm=expanded&&!entry&&!data.adding;
         body=`<div class="confirm-mark">${icon('plus')}</div>
-          <h3 class="confirm-title">添加新账号</h3><p class="note">将重启 ChatGPT 桌面端。</p>
+          <h3 class="confirm-title">添加新账号</h3><p class="note">仅添加此账号。</p>
           <section class="add-material" aria-label="账号资料">
             <div class="confirm-account add-card interaction-row">
               <button class="add-import control--embedded" data-action="add-paste" aria-label="从剪贴板导入账号资料" ${data.adding||busy()||addPending?'disabled':''}>
@@ -616,14 +638,6 @@
             :button('start-add','打开登录窗口 '+icon('arrow'),'primary'));
         break;
       }
-      case 'reauth': {
-        if(!a){closeSheet();return;}
-        title='重新登录';const pending=data.reauth?.email===a.email,started=pending&&data.reauth.phase!=='ready';
-        // The account's own saved login material travels with the flow: one
-        // click opens the e-mail, password and the live 2FA code. The title
-        // replaces the decorative mark so all three rows fit without scrolling.
-        body=`<h3 class="confirm-title">重新登录<br>${esc(name(a))}。</h3>${started?'':'<p class="note">将重启 ChatGPT 桌面端。</p>'}<div class="detail-compact flow-credential-card">${window.NXVault.row(viewContext(),a)}</div>${statusRegion(started||data.operation?statusBar({text:data.operation?.phase||data.login_progress?.message||'等待登录',tone:data.operation?'progress':'neutral',className:'flow-status'}):'')}`;
-        foot=started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:`<button class="control control--large secondary" data-action="${pending?'cancel-reauth':'back'}">返回</button><button class="control control--large primary control--confirmation" data-action="start-reauth" ${attr} ${disabled()}>打开登录窗口</button>`;break;}
       case 'scenarios':
         title='演示场景';body=`<div class="menu-list">${[['default','正常 · 含 1 个失败账号'],['detail-dense','详情含双额度与 Credits'],['banked-partial','重置次数有部分详情'],['banked-unknown','重置次数未提供'],['resume-progress','任务接续中'],['resume-waiting','等待可用接力账号'],['resume-failed','任务接续失败'],['reauth','账号需要重新登录'],['chatgpt-off','ChatGPT 桌面端未运行'],['complete','所有账号用量可读'],['usage-empty','所有用量均未提供'],['stale','额度缓存过期'],['expired','窗口到点待核验'],['fail-switch','下一次接力失败'],['many','14 个账号'],['empty','空账号清单'],['member-none','会员日期未提供']].map(([key,label])=>`<button class="control control--large secondary" data-action="scenario" data-value="${key}">${label}</button>`).join('')}</div>`;break;
       case 'error':
@@ -697,7 +711,7 @@
     check_update:'正在检查…',download_update:'正在准备下载…',cancel_update_download:'正在取消下载…',install_update:'正在重启…',
     set_preferences:'正在保存…',set_account_meta:'正在保存…',set_auto_relay_account:'正在保存…',
     set_relay_pick:'正在设置…',cancel_relay_pick:'正在取消…',consume_reset:'正在重置…',set_account_hotkey:'正在保存…',adopt_current:'正在保存…',
-    add_start:'正在打开登录窗口',add_finish:'正在保存…',add_cancel:'正在恢复…',
+    add_start:'正在打开登录窗口',add_finish:'正在验证…',add_cancel:'正在恢复…',
     reauth_start:'正在打开登录窗口',reauth_finish:'正在验证…',reauth_cancel:'正在恢复…',
     switch:'正在切换…',relay:'正在接力…',remove:'正在归档…',restore:'正在恢复…',
     clear_resume_history:'正在清理…',open_resume_task:'正在定位…',retry_resume_task:'正在排队…',copy_text:'正在复制…'
@@ -709,7 +723,7 @@
     if(['set_preferences','set_account_meta'].includes(method)){const error=$('#form-error');if(error)error.textContent='';}
     acting=true;
     const dockAction=new Set(['launch_chatgpt','adopt_current','add_start','add_finish','add_cancel','reauth_start','reauth_finish','reauth_cancel','switch','relay','consume_reset','remove','restore','open_resume_task']);
-    const usesDock=dockAction.has(method),operation={text:actionLabels[method]||'处理中…',ticket};
+    const usesDock=dockAction.has(method),operation={text:data.login&&method.endsWith('_cancel')?'正在取消…':actionLabels[method]||'处理中…',ticket};
     if(usesDock)controlOperation=operation;
     const token=usesDock?null:feedback.begin(source,actionLabels[method]||'处理中…');render();
     try {
@@ -765,10 +779,16 @@
       }
       if(prev!==JSON.stringify(data)||extraChanged||recovered)render();
       if(navigation.current(ticket)&&data.adding&&(revealAdd||data.add_login_status==='ready'&&previousAddStatus!=='ready')&&ui.page!=='add')show('add');
+      if(revealAdd&&data.login&&ui.page!==data.login.kind)show(data.login.kind,data.login.email);
       if(revealAdd&&data.reauth&&ui.page!=='reauth')show('reauth',data.reauth.email);
       if(data.login_result?.id&&data.login_result.id!==lastLoginResult){
         lastLoginResult=data.login_result.id;
-        if(ui.page==='add'&&addDraft&&data.login_result.kind==='adding'&&!data.adding){addDraft.completed=data.login_result.email||data.current||data.login_result.message;renderSheet();}
+        if(data.login_result.kind==='add'){
+          if(ui.page!=='add')show('add');
+          addDraft.updated=data.login_result.updated;
+          addDraft.completed=data.login_result.email;
+          renderSheet();
+        }else if(ui.page==='add'&&addDraft&&data.login_result.kind==='adding'&&!data.adding){addDraft.completed=data.login_result.email||data.current||data.login_result.message;renderSheet();}
         else if(ui.page==='reauth')closeSheet();
         notify(data.login_result.message,{tone:data.login_result.quota_ok?'success':'warning'});
       }
@@ -907,12 +927,12 @@
   // save or refresh cannot rebuild an accordion using its previous state.
   app.addEventListener('toggle',event=>syncDisclosure(event.target),true);
   async function requestSwitch(target, kind='manual') {
-    if(!target||target===data.current||busy()||data.adding)return;
+    if(!target||target===data.current||busy()||data.login||data.adding)return;
     ui.switchKind=kind;
     show('confirm',target);
   }
   async function executeSwitch(target,source=null) {
-    if(ui.page!=='confirm')show('confirm',target);
+    if(ui.page!=='confirm'&&ui.page!=='add')show('confirm',target);
     ui.submittedEpoch=navigation.ticket();
     const r=await actionFrom(source,ui.switchKind==='relay'?'relay':'switch',target);
     if(r?.already_current){closeSheet();return;}
@@ -1267,11 +1287,12 @@
         finally{feedback.finish(token);}
         break;}
       case 'cancel-add':if(await run('add_cancel')&&navigation.current(ticket))closeSheet();break;
+      case 'switch-added':ui.switchKind='manual';await executeSwitch(addDraft.completed,b);break;
       case 'finish-add-view':closeSheet();break;
       case 'finish-add':await run('add_finish');break;
       case 'start-reauth':await run('reauth_start',target);break;
       case 'cancel-reauth':if(await run('reauth_cancel')&&navigation.current(ticket))closeSheet();break;
-      case 'finish-reauth':if(await run('reauth_finish')&&navigation.current(ticket))closeSheet();break;
+      case 'finish-reauth':await run('reauth_finish');break;
       case 'archives':show('archives');await loadInline('archives');break;
       case 'restore':if(await run('restore',val)&&navigation.current(ticket)){const archives=await api('get_archives');if(navigation.current(ticket)){ui.archives=archives;renderSheet();}}break;
       case 'scenarios':show('scenarios');break;
@@ -1360,7 +1381,7 @@
     if(e.key==='Escape'){e.preventDefault();if(ui.page)back();else api('hide').catch(()=>{});}
     if(e.key==='Tab'&&ui.page&&sheet.getAttribute('aria-modal')==='true'){const items=[...sheet.querySelectorAll('button:not(:disabled),input,textarea,summary,[tabindex="0"]')].filter(n=>n.offsetParent!==null);if(!items.length)return;const first=items[0],last=items.at(-1);if(e.shiftKey&&(document.activeElement===first||document.activeElement.id==='sheet-title')){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}
   });
-  window.addEventListener('blur',()=>{if(!config.demo&&ui.page!=='add'&&!remoteOpen&&!credentialsExpanded&&!nativeDialog&&!data.adding&&!data.reauth&&!data.operation&&!document.hasFocus())api('hide','blur').catch(()=>{});});
+  window.addEventListener('blur',()=>{if(!config.demo&&ui.page!=='add'&&!remoteOpen&&!credentialsExpanded&&!nativeDialog&&!data.login&&!data.adding&&!data.reauth&&!data.operation&&!document.hasFocus())api('hide','blur').catch(()=>{});});
   function refreshVerifierCountdown() {
     if(panelVisible&&!window.NXVault.updateCountdown(sheet))poll(true);
   }
@@ -1402,7 +1423,7 @@
   function schedulePoll(delay=null){
     clearTimeout(pollTimer);pollTimer=null;
     if(!panelVisible && !config.demo) return;
-    const wait=delay ?? ((ui.vaultExpanded.size)?1000:(busy()||ui.submitted||data.adding||data.reauth||['checking','downloading','installing'].includes(data.update?.status))?800:5000);
+    const wait=delay ?? ((ui.vaultExpanded.size)?1000:(busy()||ui.submitted||data.login||data.adding||data.reauth||['checking','downloading','installing'].includes(data.update?.status))?800:5000);
     pollTimer=setTimeout(()=>poll(),wait);
   }
   applyAppearance(data.settings.appearance);
@@ -1422,6 +1443,9 @@
         const target=['detail','edit','remove','reauth','account-transfer','account-fill'].includes(page)?data.accounts.find(a=>a.email===params.get('email'))||current()||data.accounts.find(a=>a.error_code==='reauth_required'):page==='confirm'?relay():null;
         if(page==='confirm')ui.switchKind=params.get('kind')==='relay'?'relay':'manual';
         show(page,target?.email||null,true,null,params.get('expand')||'');
+        if(page==='add'&&params.get('scenario')?.startsWith('add-complete')){
+          addDraft.completed=data.accounts[1].email;renderSheet();
+        }
         if(page==='settings'&&params.get('expand')==='resume-history'){ui.disclosures.add('resume-history');await loadInline('resume-history');}
         if(page==='archives')await loadInline('archives');
       },
@@ -1429,7 +1453,7 @@
       refresh:()=>poll(true),
       appearance:async value=>{window.NXDemo.appearance(value);applyAppearance(value);},
       material:value=>{if(['glass','solid'].includes(value))preferences.set('window_material',value);},
-      info:()=>({page:ui.page||(home.classList.contains('is-onboarding')?'onboarding':'home'),width:app.clientWidth,height:app.clientHeight,version:config.version,update_state:data.update?.status||'idle',login_state:data.adding?'adding':data.reauth?'reauth':'idle'})
+      info:()=>({page:ui.page||(home.classList.contains('is-onboarding')?'onboarding':'home'),width:app.clientWidth,height:app.clientHeight,version:config.version,update_state:data.update?.status||'idle',login_state:data.login?.kind||(data.adding?'adding':data.reauth?'reauth':'idle')})
     };
     window.NXPreviewReady=window.NXPreview.open(new URLSearchParams(window.NX_PREVIEW_QUERY??location.search));
   }

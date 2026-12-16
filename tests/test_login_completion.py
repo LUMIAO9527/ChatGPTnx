@@ -22,7 +22,11 @@ class LoginCompletionTests(unittest.TestCase):
         self.fixture.tearDown()
 
     def ready(self, kind='reauth', email='b@example.com'):
-        self.s.reauth_start(email) if kind == 'reauth' else self.s.add_start()
+        # Upgrade compatibility for an already parked desktop from an older build.
+        pending = dict(id='legacy', previous=self.s.accounts.current(), phase='login')
+        if kind == 'reauth':
+            pending['email'] = email
+        self.s.state.update(**{kind: pending})
         self.wait()
         atomic_bytes(self.paths.auth, test_core.auth(email))
         return time.monotonic()

@@ -24,7 +24,12 @@ def route_body(name):
     """One renderSheet case body, so assertions cannot match another page."""
     marker = f"case '{name}':"
     assert marker in APP, marker
-    return APP.split(marker)[1].split("case '")[0]
+    body = APP.split(marker)[1].split("case '")[0]
+    if name == 'reauth':
+        # The shared case continues into the add-only view after re-login exits.
+        body, separator, _ = body.partition("footClass='add-footer'")
+        assert separator and "if(ui.page==='reauth')" in body
+    return body
 
 
 class ReloginCardTests(unittest.TestCase):
@@ -39,6 +44,8 @@ class ReloginCardTests(unittest.TestCase):
         self.assertNotIn('confirm-mark', body)
         self.assertIn("data-action=\"start-reauth\"", body)
         self.assertIn("data-action=\"finish-reauth\"", body)
+        self.assertIn('仅更新此账号。', body)
+        self.assertIn('data-action="finish-${flow.kind}"', body)
 
     def test_vault_actions_are_enabled_on_the_relogin_page(self):
         self.assertIn("const credentialPages = new Set(['detail', 'reauth']);", APP)

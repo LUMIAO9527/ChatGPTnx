@@ -1,0 +1,169 @@
+"""A private Codex app-server and browser, owned by one login attempt."""
+import json
+import os
+from pathlib import Path
+import queue
+import shutil
+import subprocess
+import threading
+import time
+from urllib.parse import urlsplit
+import uuid
+
+from .credentials import assert_safe_path, secure_path
+from .remote import start_child, stop_child
+from .storage import MAX_LOGIN_BYTES
+from .version import APP_VERSION
+
+
+def locate_codex():
+    path = shutil.which('codex.exe') or shutil.which('codex.cmd')
+    if not path:
+        raise RuntimeError('未找到 Codex CLI')
+    return path
+
+
+def locate_browser():
+    for relative in ('Microsoft/Edge/Application/msedge.exe', 'Google/Chrome/Application/chrome.exe'):
+        for key in ('ProgramFiles(x86)', 'ProgramFiles', 'ProgramW6432'):
+            base = os.environ.get(key)
+            if base and Path(base).is_absolute() and (path := Path(base) / relative).is_file():
+                return str(path)
+    raise RuntimeError('请安装 Microsoft Edge 或 Google Chrome')
+
+
+def cleanup(root):
+    for delay in (0, .1, .3, .6):
+        time.sleep(delay)
+        try:
+            shutil.rmtree(assert_safe_path(root))
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            continue
+
+
+class Session:
+    def __init__(self, data):
+        self.root = data / 'isolated-login' / uuid.uuid4().hex
+        self.server = self.browser = self.login_id = None
+        self.messages = queue.Queue()
+        self.completed = False
+        self.exited = None
+
+    def _read(self, stream):
+        try:
+            for line in stream:
+                message = json.loads(line)
+                if isinstance(message, dict) and ('id' in message or
+                        message.get('method') == 'account/login/completed'):
+                    self.messages.put(message)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.messages.put(None)
+
+    def _send(self, method, params, ident=None):
+        request = dict(method=method, params=params)
+        if ident is not None:
+            request['id'] = ident
+        stream = self.server[0].stdin
+        stream.write((json.dumps(request) + '\n').encode())
+        stream.flush()
+
+    def _request(self, ident, method, params):
+        self._send(method, params, ident)
+        while time.monotonic() < self.deadline:
+            try:
+                message = self.messages.get(timeout=.2)
+            except queue.Empty:
+                continue
+            if message is None:
+                break
+            if message.get('id') == ident:
+                if isinstance(message.get('result'), dict):
+                    return message['result']
+                break
+        raise RuntimeError('无法打开登录窗口，请重试')
+
+    def start(self):
+        codex, browser = locate_codex(), locate_browser()
+        home, cwd, profile = (self.root / name for name in ('home', 'cwd', 'browser'))
+        for path in (self.root.parent, self.root, home, cwd, profile):
+            assert_safe_path(path).mkdir(exist_ok=path == self.root.parent)
+            secure_path(path)
+        (home / 'config.toml').write_text('cli_auth_credentials_store = "file"\n', encoding='utf8')
+        env = os.environ.copy()
+        for key in ('OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN', 'OPENAI_ACCESS_TOKEN',
+                    'OPENAI_IDENTITY_TOKEN_FILE', 'OPENAI_FEDERATION_RULE_ID', 'CHATGPT_ACCESS_TOKEN'):
+            env.pop(key, None)
+        env['CODEX_HOME'] = str(home)
+        self.deadline = time.monotonic() + 20
+        self.server = start_child([codex, 'app-server', '--listen', 'stdio://', '--strict-config'],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=cwd, env=env, shell=False)
+        threading.Thread(target=self._read, args=(self.server[0].stdout,), daemon=True).start()
+        self._request(1, 'initialize', {'clientInfo': {'name': 'chatgptnx', 'version': APP_VERSION}})
+        self._send('initialized', {})
+        result = self._request(2, 'account/login/start', {'type': 'chatgpt'})
+        login_id, url = result.get('loginId'), result.get('authUrl')
+        if result.get('type') != 'chatgpt' or not isinstance(login_id, str) or not login_id.strip():
+            raise RuntimeError('登录未完成')
+        self.login_id = login_id
+        parsed = urlsplit(url) if isinstance(url, str) else None
+        if not parsed or parsed.scheme != 'https' or parsed.netloc.lower() not in ('auth.openai.com', 'chatgpt.com'):
+            raise RuntimeError('登录地址无效')
+        self.browser = start_child([browser, f'--user-data-dir={profile}', '--no-first-run',
+                                    '--no-default-browser-check', '--new-window', url],
+                                   cwd=cwd, env=env, shell=False)
+        self.deadline = time.monotonic() + 600
+
+    def poll(self):
+        now = time.monotonic()
+        while not self.completed:
+            try:
+                message = self.messages.get_nowait()
+            except queue.Empty:
+                break
+            if message is None:
+                raise RuntimeError('登录未完成')
+            params = message.get('params') or {}
+            if message.get('method') == 'account/login/completed' and params.get('loginId') == self.login_id:
+                if params.get('success') is not True:
+                    raise RuntimeError('登录未完成')
+                self.completed = True
+                self.deadline = now + 3
+        if now >= self.deadline:
+            raise RuntimeError('登录未完成')
+        if self.completed:
+            path = assert_safe_path(self.root / 'home' / 'auth.json')
+            if path.is_file():
+                with path.open('rb') as stream:
+                    raw = stream.read(MAX_LOGIN_BYTES + 1)
+                if len(raw) > MAX_LOGIN_BYTES:
+                    raise RuntimeError('登录凭据大小异常')
+                json.loads(raw)
+                return raw
+        elif self.browser[0].poll() is not None:
+            self.exited = self.exited or now
+            if now - self.exited >= 1:
+                raise RuntimeError('登录未完成')
+
+    def close(self):
+        if self.login_id and not self.completed:
+            try:
+                self._send('account/login/cancel', {'loginId': self.login_id}, 3)
+            except (OSError, ValueError):
+                pass
+        for child in (self.browser, self.server):
+            try:
+                stop_child(child)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if self.server:
+            for stream in (self.server[0].stdin, self.server[0].stdout):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        cleanup(self.root)

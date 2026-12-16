@@ -1153,7 +1153,7 @@ class Desktop:
         state = getattr(self.service, 'state', None)
         if not state:
             return None
-        pending = state.get('reauth') or state.get('adding')
+        pending = state.get('login') or state.get('reauth') or state.get('adding')
         if not pending or pending.get('phase') == 'ready':
             return None
         return pending.get('id') or ('login', pending.get('email'), pending.get('previous'))
@@ -1681,6 +1681,9 @@ class Desktop:
     def quit(self, *args):
         if self._setup_busy():
             self._refuse_setup_close()
+            return
+        if self.service.state.get('login'):
+            self.icon.notify('请先取消登录。', 'ChatGPTnx')
             return
         if self.service.operation or self.service.state.get('adding') or self.service.state.get('reauth'):
             self.icon.notify('请先完成当前操作，或取消登录以恢复原账号。', 'ChatGPTnx')

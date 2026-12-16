@@ -190,6 +190,21 @@ class RelayOptimizationTests(unittest.TestCase):
         # The skipped target's re-login prompt never outlives the round.
         self.assertIsNone(self.service.state.get('reauth'))
 
+    def test_isolated_wait_keeps_relay_running_and_skips_login_target(self):
+        self.exhaust()
+        with patch('nx.core.Session'):
+            self.service.reauth_start('b@example.com')
+            self.wait()
+            pending = self.service.state.get('login')
+            self.assertTrue(self.service.auto_relay_if_needed()['accepted'])
+            self.wait()
+            self.assertEqual(self.accounts.current(), 'c@example.com')
+            self.assertEqual(self.preflights(), ['c@example.com'])
+            self.assertEqual(self.service.state.get('login'), pending)
+            self.assertFalse(self.service.desktop_transitioning())
+            self.service.reauth_cancel()
+            self.wait()
+
     def test_skipped_target_leaves_no_re_login_parked_on_the_old_source(self):
         self.exhaust()
         self.query.errors['b@example.com'] = 'reauth_required'
@@ -200,9 +215,10 @@ class RelayOptimizationTests(unittest.TestCase):
         self.assertIsNone(self.service.state.get('reauth'))
         # A re-login for b starts from the account that is current now, so
         # cancelling it can never restore the previous source.
-        self.assertTrue(self.service.reauth_start('b@example.com')['accepted'])
-        self.wait()
-        self.assertEqual(self.service.state.get('reauth')['previous'], 'c@example.com')
+        with patch('nx.core.Session'):
+            self.assertTrue(self.service.reauth_start('b@example.com')['accepted'])
+            self.wait()
+        self.assertEqual(self.service.state.get('login')['email'], 'b@example.com')
         self.assertTrue(self.service.reauth_cancel()['accepted'])
         self.wait()
         self.assertEqual(self.accounts.current(), 'c@example.com')
