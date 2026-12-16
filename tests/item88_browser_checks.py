@@ -32,7 +32,7 @@ def check(browser, output, theme):
                     result.pair=null;result.issuing=true;result.routes.relay='relay_connecting';
                 }
                 else if(result.pair?.mode==='relay')result.pair.url=result.relay_url;
-                if(result.pair?.mode==='wifi')result.pair.qr=NX_DEMO_IMAGES['phone:remote@example.com'];
+                if(result.pair?.mode==='wifi')result.pair.qr=NX_DEMO_IMAGES['remote:pair'];
                 result.devices[0].lastActive=String(Date.now());
             }
             return result;
@@ -55,6 +55,22 @@ def check(browser, output, theme):
     capture('remote-connecting')
     page.evaluate("window.phase='ready'")
     page.wait_for_selector('.remote-qr-image')
+    assert page.evaluate("""()=>{
+        const desktop=document.querySelector('.remote-desktop');
+        const copy=desktop.querySelector('.remote-copy');
+        const hint=copy.querySelector('small');
+        const mark=desktop.querySelector('.remote-mark');
+        const icon=mark.querySelector('.icon');
+        const range=document.createRange();range.selectNodeContents(hint);
+        const lines=[...range.getClientRects()].filter(rect=>rect.width).length;
+        const d=desktop.getBoundingClientRect(),m=mark.getBoundingClientRect(),c=copy.getBoundingClientRect();
+        return hint.textContent==='允许后可在手机端切号与远程控屏。' && lines===1
+          && Math.abs(m.width-40)<.5 && Math.abs(m.height-40)<.5
+          && Math.abs(icon.getBoundingClientRect().width-20)<.5
+          && getComputedStyle(desktop).alignItems==='center'
+          && Math.abs((m.top+m.height/2)-(c.top+c.height/2))<1
+          && Math.abs(d.height-54)<.5;
+    }""")
     capture('remote-clean')
     page.evaluate("""()=>{
         window.card=document.querySelector('.remote-qr-card');

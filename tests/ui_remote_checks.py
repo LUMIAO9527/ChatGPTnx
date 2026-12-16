@@ -254,22 +254,55 @@ CASES = [
       const card = document.querySelector('.remote-qr-card');
       const slot = card.querySelector('.remote-qr-slot');
       const address = document.querySelector('.remote-address');
+      const stage = document.querySelector('.remote-stage');
+      const pair = document.querySelector('.remote-pair-content');
       const style = getComputedStyle(card);
-      const padding = getComputedStyle(card).paddingTop;
+      const cardBox = card.getBoundingClientRect();
+      const slotBox = slot.getBoundingClientRect();
+      const paddingTop = parseFloat(style.paddingTop);
+      const paddingX = parseFloat(style.paddingLeft);
+      const border = parseFloat(style.borderLeftWidth);
+      const slotFills = Math.abs(slotBox.width - (cardBox.width - 2 * border - 2 * paddingX)) < .5;
+      const quietBalanced = Math.abs((slotBox.left - cardBox.left) - (border + paddingX)) < .5
+        && Math.abs((cardBox.right - slotBox.right) - (border + paddingX)) < .5;
       const corners = node => ['TopLeft','TopRight','BottomLeft','BottomRight'].map(corner => getComputedStyle(node)['border'+corner+'Radius']);
       const radius = corners(card);
       return !!card.querySelector('.remote-qr-badge') && card.querySelector('.remote-qr-badge').textContent.includes('Tailscale')
         && style.borderTopLeftRadius === '14px' && style.borderTopColor === 'rgb(82, 86, 99)'
         && radius.every(value => value === '14px')
         && corners(address).every((value, index) => value === radius[index])
-        && Math.abs(parseFloat(padding) - 10) < .1
+        && Math.abs(paddingTop - 7) < .1
+        && Math.abs(paddingX - 10) < .1
+        && slotFills && quietBalanced
         && !!card.querySelector('.remote-qr-image')
-        && Math.abs(slot.getBoundingClientRect().width - 152) < .5
+        && Math.abs(slotBox.width - 166) < .5
+        && cardBox.height < 240
+        && Math.abs(stage.getBoundingClientRect().height - pair.getBoundingClientRect().height) < .5
         && !!card.querySelector('.remote-duration') && !!card.querySelector('.remote-duration [data-action="remote-pair"]')
         && !!card.querySelector('[data-remote-seconds]')
         && !document.querySelector('.remote-pair-tools')
-        && Math.abs(address.getBoundingClientRect().width - card.getBoundingClientRect().width) < .5
+        && Math.abs(address.getBoundingClientRect().width - cardBox.width) < .5
         && getComputedStyle(card.querySelector('.remote-qr-image')).animationName === 'none';
+    }'''),
+    ('remote/header-copy-single-line-and-icon-proportion', 'open=remote',
+     r'''async () => {
+      const desktop=document.querySelector('.remote-desktop');
+      const copy=desktop.querySelector('.remote-copy');
+      const hint=copy.querySelector('small');
+      const mark=desktop.querySelector('.remote-mark');
+      const icon=mark.querySelector('.icon');
+      const range=document.createRange();range.selectNodeContents(hint);
+      const lines=[...range.getClientRects()].filter(rect=>rect.width).length;
+      const d=desktop.getBoundingClientRect(),m=mark.getBoundingClientRect(),c=copy.getBoundingClientRect();
+      const radius=getComputedStyle(mark).borderTopLeftRadius;
+      const round=radius==='50%'||Math.abs(parseFloat(radius)-m.width/2)<.5;
+      return hint.textContent==='允许后可在手机端切号与远程控屏。' && lines===1
+        && getComputedStyle(desktop).alignItems==='center'
+        && Math.abs(m.width-40)<.5 && Math.abs(m.height-40)<.5 && round
+        && Math.abs(icon.getBoundingClientRect().width-20)<.5
+        && Math.abs(icon.getBoundingClientRect().height-20)<.5
+        && Math.abs((m.top+m.height/2)-(c.top+c.height/2))<1
+        && Math.abs(d.height-54)<.5;
     }'''),
     ('remote/qr-failure-copy-and-real-refresh', 'open=remote', r'''async () => {
       const wait=ms=>new Promise(r=>setTimeout(r,ms));
@@ -577,22 +610,41 @@ FIT = """() => {
     const box = node.getBoundingClientRect();
     return {left:box.left,top:box.top,right:box.right,bottom:box.bottom,width:box.width,height:box.height};
   };
+  const hint = document.querySelector('.remote-desktop .remote-copy small');
+  let hintLines = 0;
+  if (hint) {
+    const range = document.createRange();
+    range.selectNodeContents(hint);
+    hintLines = [...range.getClientRects()].filter(rect => rect.width).length;
+  }
   return {app:rect('#app'),trust:rect('#remote-trust'),session:rect('.remote-session'),
     card:rect('.remote-qr-card'),address:rect('.remote-address'),slot:rect('.remote-qr-slot'),
+    header:rect('.remote-desktop'),mark:rect('.remote-mark'),icon:rect('.remote-mark .icon'),
+    headerCopy:rect('.remote-desktop .remote-copy'),hint:hint?.textContent||'',hintLines,
     radius:getComputedStyle(document.querySelector('#app')).borderTopLeftRadius,
     trustLabel:document.querySelector('#remote-trust button')?.textContent.trim()||''};
 }"""
 
 
 def panel_fits(metrics, width, height):
+    mark, copy = metrics['mark'], metrics['headerCopy']
     return (metrics['app']['left'] >= -.5 and metrics['app']['top'] >= -.5
             and metrics['app']['right'] <= width + .5 and metrics['app']['bottom'] <= height + .5
-            and metrics['trust']['bottom'] <= metrics['app']['bottom'] - 8
+            and metrics['trust']['bottom'] <= metrics['app']['bottom'] - 12
             and metrics['session']['bottom'] <= metrics['app']['bottom'] - 1
-            and abs(metrics['slot']['width'] - 152) < .5
+            and abs(metrics['slot']['width'] - 166) < .5
             and abs(metrics['card']['width'] - 188) < .5
+            and metrics['card']['height'] < 240
+            and abs((metrics['card']['width'] - metrics['slot']['width']) - 22) < 1
             and abs(metrics['address']['width'] - 188) < .5
             and abs(metrics['card']['width'] - metrics['address']['width']) < .5
+            and abs(metrics['mark']['width'] - 40) < .5
+            and abs(metrics['mark']['height'] - 40) < .5
+            and abs(metrics['icon']['width'] - 20) < .5
+            and abs((mark['top'] + mark['height'] / 2) - (copy['top'] + copy['height'] / 2)) < 1
+            and abs(metrics['header']['height'] - 54) < .5
+            and metrics['hint'] == '允许后可在手机端切号与远程控屏。'
+            and metrics['hintLines'] == 1
             and metrics['trustLabel'] == '中继设置')
 
 

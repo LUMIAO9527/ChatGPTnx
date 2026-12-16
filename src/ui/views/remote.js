@@ -4,7 +4,7 @@ window.NXRemote = (() => {
   const desktopLabels = {
     paused:['远程连接已暂停',''],
     connecting:['正在读取设备',''],
-    connected:['手机扫码连接','允许后可切号、修改接续设置，操控窗口或整个屏幕。'],
+    connected:['手机扫码连接','允许后可在手机端切号与远程控屏。'],
     switching:['正在切换账号',''],
     package:['远程组件缺失','重新安装 ChatGPTnx。']
   };

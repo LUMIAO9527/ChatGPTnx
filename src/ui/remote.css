@@ -13,17 +13,19 @@
 .remote-desktop, .remote-route-detail, .remote-device, .remote-device-copy {
   display:flex; align-items:center; gap:var(--space-4); min-width:0;
 }
-.remote-desktop { padding:var(--space-5) var(--space-6); height:54px; }
+.remote-desktop { padding:7px var(--space-6); height:54px; }
 .remote-mark {
-  display:grid; place-items:center; flex:0 0 var(--height-icon); height:var(--height-icon);
-  background:var(--surface-2); border-radius:var(--radius-control); color:var(--muted);
+  display:grid; place-items:center; flex:0 0 40px; width:40px; height:40px;
+  background:var(--surface-2); border-radius:50%; color:var(--muted);
 }
+.remote-mark .icon { width:20px; height:20px; }
 .remote-desktop[data-state="connected"] .remote-mark {
   color:var(--ok); background:color-mix(in srgb, var(--ok) 13%, transparent);
 }
 .remote-copy { flex:1; display:grid; gap:3px; min-width:0; }
 .remote-copy strong { font-size:var(--font-title); font-weight:650; line-height:var(--line-tight); }
 .remote-copy small { color:var(--muted); font-size:var(--font-small); line-height:1.35; }
+.remote-desktop .remote-copy small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .remote-picker-content {
   margin-inline:var(--space-6);
   padding-block:0 var(--space-3);
@@ -63,7 +65,7 @@
 .remote-retry { justify-content:center; }
 .remote-desktop > .control, .remote-route-detail > .control, .remote-route-actions > .control { flex:none; }
 
-.remote-stage { display:grid; grid-template-rows:270px; align-items:center; }
+.remote-stage { display:grid; align-items:center; }
 .remote-stage > * { grid-area:1/1; }
 .remote-pair-content[aria-hidden] { visibility:hidden; }
 #remote-trust { height:16px; margin-top:var(--space-2); font-size:var(--font-caption); }
@@ -81,8 +83,8 @@
   gap:var(--space-2); margin-inline:auto;
 }
 .remote-qr-card {
-  position:relative; display:grid; justify-items:center; gap:5px;
-  padding:var(--space-5); border:1px solid var(--remote-qr-frame);
+  position:relative; display:grid; justify-items:center; gap:4px;
+  padding:7px 10px 5px; border:1px solid var(--remote-qr-frame);
   border-radius:var(--remote-pair-radius); background:var(--remote-quiet); color:#252932;
   --remote-qr-ink:#252932; --remote-qr-muted:#5b6170; --remote-qr-warn:#9a6415;
 }
@@ -94,7 +96,7 @@
 }
 .remote-qr-badge .segment-dot { background:#3a3f4b; opacity:.8; }
 .remote-qr-slot {
-  width:152px; aspect-ratio:1; display:grid; padding:0; border-radius:4px;
+  width:166px; aspect-ratio:1; display:grid; padding:0;
   background:var(--remote-quiet); overflow:hidden;
 }
 .remote-qr-image {

@@ -79,10 +79,17 @@ def qr_image(value):
     from PIL import Image
     import zxingcpp
 
-    bitmap = zxingcpp.create_barcode(value, zxingcpp.BarcodeFormat.QRCode).to_image(scale=4)
+    bitmap = zxingcpp.create_barcode(value, zxingcpp.BarcodeFormat.QRCode).to_image(scale=12)
     pixels = memoryview(bitmap)
     data = io.BytesIO()
     with Image.frombytes('L', (pixels.shape[1], pixels.shape[0]), bytes(pixels)) as image:
+        # The pairing card supplies one clean white quiet zone; keep the PNG
+        # itself borderless so the slot does not stack a second white margin.
+        mask = image.point(lambda pixel: 255 if pixel < 128 else 0)
+        bounds = mask.getbbox()
+        mask.close()
+        if bounds:
+            image = image.crop(bounds)
         image.save(data, format='PNG')
     return 'data:image/png;base64,' + base64.b64encode(data.getvalue()).decode('ascii')
 

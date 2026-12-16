@@ -64,13 +64,15 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         self.assertIn('gap:var(--space-2)', pair_content)
         self.assertIn('--remote-pair-radius:14px', pair_content)
         card = css.split('.remote-qr-card {', 1)[1].split('}', 1)[0]
-        self.assertIn('gap:5px', card)
+        self.assertIn('gap:4px', card)
+        self.assertIn('padding:7px 10px 5px', card)
         self.assertIn('--remote-qr-ink:#252932', card)
         self.assertIn('border-radius:var(--remote-pair-radius)', card)
         expired = css.split('.remote-qr-expired {', 1)[1].split('}', 1)[0]
         self.assertIn('border-radius:var(--remote-pair-radius)', expired)
         slot = css.split('.remote-qr-slot {', 1)[1].split('}', 1)[0]
-        self.assertIn('width:152px', slot)
+        self.assertIn('width:166px', slot)
+        self.assertNotIn('border-radius:4px', slot)
         address = css.split('\n.remote-address {', 1)[1].split('}', 1)[0]
         self.assertIn('width:100%', address)
         self.assertIn('justify-content:flex-start', address)
@@ -89,16 +91,43 @@ class RemoteDesktopPageContracts(unittest.TestCase):
             self.assertIn(marker, text)
         self.assertIn('.remote-address-copy {', css)
         self.assertIn('.remote-qr-failed {', css)
-        self.assertIn('grid-template-rows:270px', css)
+        stage = css.split('.remote-stage {', 1)[1].split('}', 1)[0]
+        self.assertIn('display:grid', stage)
+        self.assertIn('align-items:center', stage)
+        self.assertNotIn('grid-template-rows', stage)
+        self.assertNotIn('grid-template-rows:270px', css)
         self.assertIn('#remote-trust { height:16px; margin-top:var(--space-2);', css)
         self.assertNotIn('remote-pair-tools', css)
         routes = css.split('.remote-routes .control {', 1)[1].split('}', 1)[0]
         self.assertIn('padding-inline:4px', routes)
 
+    def test_remote_header_matches_icon_and_single_line_copy(self):
+        source = (ROOT / 'src/ui/views/remote.js').read_text(encoding='utf-8')
+        self.assertIn("connected:['手机扫码连接','允许后可在手机端切号与远程控屏。']", source)
+        self.assertNotIn('允许后可切号、修改接续设置，操控窗口或整个屏幕。', source)
+        css = (ROOT / 'src/ui/remote.css').read_text(encoding='utf-8')
+        shared = css.split('.remote-desktop, .remote-route-detail', 1)[1].split('}', 1)[0]
+        self.assertIn('align-items:center', shared)
+        desktop = css.split('\n.remote-desktop {', 1)[1].split('}', 1)[0]
+        self.assertIn('height:54px', desktop)
+        self.assertIn('padding:7px var(--space-6)', desktop)
+        mark = css.split('\n.remote-mark {', 1)[1].split('}', 1)[0]
+        for marker in ('width:40px', 'height:40px', 'flex:0 0 40px', 'border-radius:50%'):
+            self.assertIn(marker, mark)
+        mark_icon = css.split('\n.remote-mark .icon {', 1)[1].split('}', 1)[0]
+        self.assertIn('width:20px', mark_icon)
+        self.assertIn('height:20px', mark_icon)
+        hint = css.split('\n.remote-desktop .remote-copy small {', 1)[1].split('}', 1)[0]
+        for marker in ('overflow:hidden', 'text-overflow:ellipsis', 'white-space:nowrap'):
+            self.assertIn(marker, hint)
+
     def test_demo_fragment_ticket_and_viewport_fit_contracts(self):
         demo = (ROOT / 'src/ui/demo.js').read_text(encoding='utf-8')
         self.assertIn("remote.pair={url:site+'#pair=demo-pair-ticket&k=demo-slot-key'", demo)
+        self.assertIn("qr:window.NX_DEMO_IMAGES['remote:pair']", demo)
         self.assertIn("remote.relay_url.replace(/\\/+$/,'')+'/h/demo-host/demo-slot/'", demo)
+        images = (ROOT / 'src/ui/demo-qr-images.js').read_text(encoding='utf-8')
+        self.assertIn('"remote:pair": "data:image/png;base64,', images)
         app = (ROOT / 'src/ui/app.js').read_text(encoding='utf-8')
         self.assertIn('app.style.width=Math.min(width, Math.max(280, window.innerWidth))', app)
         self.assertIn('app.style.height=Math.min(size[1], Math.max(96, window.innerHeight))', app)
@@ -117,6 +146,24 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         app = (ROOT / 'src/ui/app.js').read_text(encoding='utf-8')
         for marker in ("r.phase==='queued'", '暂无可用接力账号', "['switching','resuming','queued','waiting_account']"):
             self.assertIn(marker, app)
+
+    def test_pairing_qr_image_is_borderless_and_decodes(self):
+        import base64
+        import io
+        from PIL import Image
+        import zxingcpp
+        from nx.remote import qr_image
+        url = 'https://remote.example.invalid/'
+        uri = qr_image(url)
+        self.assertTrue(uri.startswith('data:image/png;base64,'))
+        with Image.open(io.BytesIO(base64.b64decode(uri.split(',', 1)[1]))) as image:
+            gray = image.convert('L')
+        width, height = gray.size
+        pixels = gray.load()
+        xs = [x for y in range(height) for x in range(width) if pixels[x, y] < 128]
+        ys = [y for y in range(height) for x in range(width) if pixels[x, y] < 128]
+        self.assertEqual((min(xs), min(ys), max(xs), max(ys)), (0, 0, width - 1, height - 1))
+        self.assertEqual(zxingcpp.read_barcodes(gray)[0].text, url)
 
     def test_offline_explorer_matches_current_sources(self):
         with tempfile.TemporaryDirectory() as folder:
