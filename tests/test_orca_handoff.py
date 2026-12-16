@@ -314,8 +314,55 @@ class Handoff(base.ChatTests):
         self.assertEqual(self.sends(),0)
         self.assertEqual(self.flow.rows()[0]['state'],'blocked')
 
+    def test_chain_cancel_boolean_timestamp(self):
+        self.setup_chain(cancel=True)
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.execute("""UPDATE journal_items SET payload_json=json_set(payload_json,
+                '$.body.failure.usageLimit.resetsAt',json('true')) WHERE kind='status'""")
+            db.execute("""UPDATE agent_session_records SET record_json=json_set(record_json,
+                '$.usageLimitContinueCancel.resetsAt',json('true'))""")
+        self.flow.tick()
+        row = self.flow.rows()[0]
+        self.assertFalse(self.bridge.retry_resume_task(row['revision'], row['thread_id'])['ok'])
+        self.assertEqual(self.sends(), 0)
+
+    def test_chain_late_cancel_retry(self):
+        self.after_claim(self.cancel_native)
+        row = self.flow.rows()[0]
+        self.assertTrue(self.bridge.retry_resume_task(row['revision'], row['thread_id'])['ok'])
+        self.dispatch_twice()
+
+    def test_chain_late_cancel_new_input(self):
+        self.after_claim(self.cancel_native)
+        row = self.flow.rows()[0]
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.execute("INSERT INTO journal_items(session_id,epoch,item_id,ordinal,message_role,live_work) "
+                       "VALUES (?, 'ep', 'user2', 4, 'user', 0)", (self.sid,))
+        self.assertFalse(self.bridge.retry_resume_task(row['revision'], row['thread_id'])['ok'])
+        self.flow.tick()
+        self.assertEqual(self.sends(), 0)
+
+    def released_reset(self, fence):
+        self.setup_chain(reset=True)
+        self.lease.update(claimStatus='released', runtimeFence=3, ownerProcess=None,
+                          deathEvidence=dict(kind='pid-absent', ownerFence=fence))
+        self.save_lease()
+        self.restart()
+
+    def test_chain_released_reset(self):
+        self.released_reset(2)
+        self.done()
+
+    def test_chain_released_wrong_turn(self):
+        self.released_reset(1)
+        self.flow.tick()
+        self.assertEqual(self.sends(), 0)
+
     def test_chain_manual_claim_concurrent_dispatch(self):
         self.setup_chain(manual=True)
+        self.dispatch_twice()
+
+    def dispatch_twice(self):
         row = self.flow.rows()[0]
         gate = Barrier(2)
         def dispatch():

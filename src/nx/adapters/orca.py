@@ -235,11 +235,14 @@ def _system_account(client):
 
 def _limit_310(client, binding, item):
     # A provider reset time is not a promise that Orca cannot run earlier.
+    required_fence = binding.runtime if binding.expect_evict else binding.released_turn_fence or None
     with read_only(client.root / 'agent-session-domain.db') as db:
         rows = db.execute("""
             SELECT json_extract(s.payload_json,'$.body.failure.usageLimit.resetsAt'), t.item_id,
                    json_extract(r.record_json,'$.usageLimitContinueCancel.turnItemId'),
-                   json_extract(r.record_json,'$.usageLimitContinueCancel.resetsAt')
+                   json_extract(r.record_json,'$.usageLimitContinueCancel.resetsAt'),
+                   json_type(s.payload_json,'$.body.failure.usageLimit.resetsAt'),
+                   json_type(r.record_json,'$.usageLimitContinueCancel.resetsAt')
             FROM journal_items t JOIN journal_items s USING(session_id,epoch)
             JOIN agent_session_records r USING(session_id)
             JOIN journal_submission_attempts a USING(session_id,epoch)
@@ -253,15 +256,17 @@ def _limit_310(client, binding, item):
               AND json_extract(s.payload_json,'$.turnScope.turnItemId')=t.item_id
               AND json_extract(s.payload_json,'$.body.failure.kind')='usageLimitReached'
         """, (binding.session, binding.epoch, item['turn_id'], item['thread_id'],
-              binding.runtime if binding.expect_evict else None, binding.runtime)).fetchall()
+              required_fence, required_fence)).fetchall()
     if len(rows) != 1:
         raise Excluded('orca_limit_unverified')
-    reset, turn, cancelled, deadline = rows[0]
+    reset, turn, cancelled, deadline, reset_type, deadline_type = rows[0]
     settings = client.profile_settings()
     if (settings.get('automaticAccountSwitching', False) is not False
             or settings.get('experimentalSharedCodexServers', False) is not False):
         raise Excluded(SKIP[1])
-    if (cancelled == turn and type(reset) is int and reset > 0
+    # SQLite json_extract also returns integers for JSON booleans.
+    if (cancelled == turn and reset_type == deadline_type == 'integer'
+            and type(reset) is int and reset > 0
             and type(deadline) is int and deadline == reset):
         # Cancellation alone is not consent. Only a fresh, explicit NX retry
         # may take over this exact cut, after both journal checks.
@@ -282,7 +287,10 @@ def _limit_310(client, binding, item):
 def inspect(home, item, *, evict=False, source=False):
     client = OrcaProfiles()
     binding = _binding(client.root, home, item, automatic_limit=evict)
-    if (source or item.get('source') == 'reset') and not binding.current_account_turn:
+    if source and not binding.current_account_turn:
+        raise Excluded(STALE[1])
+    if (item.get('source') == 'reset' and not binding.current_account_turn
+            and not binding.released_turn_fence):
         raise Excluded(STALE[1])
     if not client.executable:
         raise Excluded('orca_cli_missing')

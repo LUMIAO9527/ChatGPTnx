@@ -555,6 +555,8 @@ class Continuation:
                     with self.store.transaction() as data:
                         live = data['work'][row['thread_id']]
                         if live['revision'] == row['revision'] and self.store.append(live, aborted=True):
+                            if isinstance(exc, orca.Excluded) and exc.args == ('orca_cancelled',):
+                                live['require_cancel'] = True
                             stamp(live, state='blocked', note=explain(exc), chain=live['chain'][:-1],
                                   retry_until=0, claim=None)
                     return
