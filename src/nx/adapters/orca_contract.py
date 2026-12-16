@@ -103,13 +103,13 @@ def millis(value):
     return value
 
 
-def failure(db, sid, epoch, thread, provider_turn, required=None):
+def failure(db, sid, epoch, thread, provider_turn, required=None, *, bounds=False):
     columns = {r[1] for r in db.execute('PRAGMA table_info(journal_submission_attempts)')}
     rank = ['ordinal'] + [k for k in ('attempt_sequence', 'attempt_index') if k in columns]
     def ordering(alias):
         return ','.join(alias + '.' + column for column in rank)
     rows = db.execute(f"""
-        SELECT t.item_id,t.owner_fence,s.owner_fence,s.root,s.hidden,s.payload_json,a.dispatch_fence
+        SELECT t.item_id,t.owner_fence,s.owner_fence,s.root,s.hidden,s.payload_json,a.dispatch_fence,t.ordinal,s.ordinal
         FROM journal_items t JOIN journal_items s USING(session_id,epoch)
         JOIN journal_submission_attempts a USING(session_id,epoch)
         WHERE t.session_id=? AND t.epoch=? AND t.provider_turn_id=?
@@ -125,7 +125,7 @@ def failure(db, sid, epoch, thread, provider_turn, required=None):
           AND json_extract(s.payload_json,'$.body.failure.kind')='usageLimitReached'
     """, (sid, epoch, provider_turn, thread)).fetchall()
     facts = set()
-    for turn, owner, status_owner, root, hidden, raw, accepted in rows:
+    for turn, owner, status_owner, root, hidden, raw, accepted, _, _ in rows:
         if (not turn or type(owner) is not int or owner <= 0 or type(status_owner) is not int
                 or type(accepted) is not int or owner != status_owner or owner != accepted
                 or required is not None and owner != required):
@@ -134,7 +134,11 @@ def failure(db, sid, epoch, thread, provider_turn, required=None):
         facts.add((turn, owner, millis(limit['resetsAt'])))
     if len(facts) != 1 or not any(r[3:5] == (1, 0) for r in rows):
         raise Excluded('orca_limit_unverified')
-    return facts.pop()
+    cut = facts.pop()
+    if bounds:
+        # Duplicate status projections cannot extend the input window.
+        return cut[0], rows[0][-2], min(r[-1] for r in rows)
+    return cut
 
 
 def decode(settings, record, cut, asleep, visible, plan=None):

@@ -319,6 +319,57 @@ class ChatTests(test_core.Fixture):
     def sends(self):
         return sum(c.args[1] == 'send' for c in self.client.run.call_args_list)
 
+    def steer_journal(self, case):
+        if case == 'KaoGong':
+            first, old, fence, steers, failed, attempt = 1355, 45, 46, [1363], 1367, 72
+        else:
+            first, old, fence, steers, failed, attempt = 42, 2, 4, [56, 63, 70], 74, 1
+        self.lease['runtimeFence'] = fence
+        self.save_lease()
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.executescript("""
+                ALTER TABLE journal_submission_attempts ADD COLUMN steer_turn_item_id;
+                ALTER TABLE journal_submission_attempts ADD COLUMN signed_out DEFAULT 0;
+                ALTER TABLE journal_items ADD COLUMN signed_out DEFAULT 0;
+            """)
+            db.execute("UPDATE journal_submission_attempts SET dispatch_fence=?,ordinal=?", (fence, attempt))
+            db.execute("UPDATE journal_items SET owner_fence=?,ordinal=CASE kind WHEN 'turn' THEN ? ELSE ? END",
+                       (fence, first+1, failed))
+            db.execute("UPDATE journal_items SET kind='message',owner_fence=?,ordinal=? WHERE item_id='user1'",
+                       (old, first))
+            for n, ordinal in enumerate(steers, 1):
+                key = 'steer' + str(n)
+                db.execute("""INSERT INTO journal_items(session_id,epoch,item_id,ordinal,message_role,live_work,
+                    kind,owner_fence,payload_json) VALUES (?,'ep',?,?,'user',0,'message',?,?)""",
+                    (self.sid, key, ordinal, fence, json.dumps(dict(turnScope=dict(turnItemId='turn1')))))
+                db.execute("""INSERT INTO journal_submission_attempts(session_id,epoch,item_id,ordinal,message_id,
+                    codex_thread_id,codex_turn_id,dispatch_fence,current,dispatch_state,steer_turn_item_id)
+                    VALUES (?,'ep',?,?,?,?,?,?,1,'accepted','turn1')""",
+                    (self.sid, key, attempt+n, key, self.item['thread_id'], self.item['turn_id'], fence))
+
+    def test_steer_guards(self):
+        self.old_limit()
+        self.steer_journal('Me')
+        with closing(sqlite3.connect(self.domain)) as original:
+            snapshot = original.serialize()
+        for sql, reason in [
+                ("UPDATE journal_items SET ordinal=75 WHERE item_id='steer3'", 'orca_new_input'),
+                ("UPDATE journal_items SET payload_json='{}' WHERE ordinal=63", 'orca_new_input'),
+                ("UPDATE journal_items SET signed_out=1 WHERE ordinal=63", 'orca_new_input'),
+                ("UPDATE journal_submission_attempts SET current=0 WHERE ordinal=3", 'orca_new_input'),
+                ("UPDATE journal_submission_attempts SET dispatch_fence=5 WHERE ordinal=3", 'orca_new_input'),
+                ("UPDATE journal_submission_attempts SET steer_turn_item_id='other' WHERE ordinal=3", 'orca_new_input'),
+                ("INSERT INTO journal_queue_cards VALUES ('" + self.sid + "','ep','queued','q')", 'orca_queue_pending'),
+                ("UPDATE journal_chat_state SET queue_manual_stop_json=json_object('event',json_object("
+                 "'reason','user-stop'),'sequence',999)", 'user_stop')]:
+            with self.subTest(sql=sql):
+                self.domain.write_bytes(snapshot)
+                with closing(sqlite3.connect(self.domain)) as db, db:
+                    db.execute(sql)
+                with self.assertRaisesRegex(orca.Excluded, reason):
+                    orca.inspect(self.home, self.item, evict=True)
+                self.assertEqual(self.sends(), 0)
+
     def test_limit_send_retires_old_owner(self):
         self.old_limit()
         def retire(*args):
@@ -730,6 +781,31 @@ class ChatTests(test_core.Fixture):
             db.execute("UPDATE thread_turns SET status='failed',started_at=?,completed_at=?", (start, start+5))
         self.limit_journal(native,busy)
         self.flow.note_limit_events([self.item], B, True)
+
+    def same_second_limit(self, fresh):
+        self.old_limit(journal=False)
+        self.prepare_flow(True)
+        switch = self.flow.store.data['switches'][-1]
+        start = int(switch['switch_at'])
+        if fresh:
+            self.owner['processStartTimeMs'] = switch['commit_fence'] + 100
+            self.save_lease()
+        self.item.update(started_at=start, completed_at=start)
+        with closing(sqlite3.connect(self.hist)) as db, db:
+            db.execute("UPDATE thread_turns SET status='failed',started_at=?,completed_at=?", (start, start))
+        self.limit_journal()
+        self.flow.note_limit_events([self.item], B, True, active_since=switch['switch_at'])
+        row, = self.flow.rows()
+        self.assertEqual(row['state'], 'queued', row['note'])
+        self.assertEqual(bool(row.get('crossed')), not fresh)
+        self.assertEqual(row.get('target'), None if fresh else B)
+        self.assertEqual(self.sends(), 0)
+
+    def test_same_second_fresh_owner(self):
+        self.same_second_limit(True)
+
+    def test_same_second_prior_owner(self):
+        self.same_second_limit(False)
 
     def test_switch_gap_does_not_retire_origin(self):
         from nx.storage import fingerprint

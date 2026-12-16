@@ -146,8 +146,27 @@ class Flow(fixture.Handoff):
         self.assertTrue(self.flow.store.consumed(row))
         self.assertEqual(self.sends(), 0)
 
-    def role_flow(self, expected):
+    def test_contract_recheck(self):
+        self.setup_chain()
+        for reason in ('orca_live_work', 'orca_end_pending'):
+            with patch.object(orca, 'recheck_limit', side_effect=orca.Excluded(reason)) as check:
+                self.flow.tick()
+                check.assert_called_once()
+            self.restart()
+            row, = self.flow.rows()
+            self.assertEqual((row['state'], row['chain'], row['claim'], self.sends()), ('queued', [], None, 0))
+            self.assertFalse(self.flow.store.consumed(row))
+            self.flow._change(row, wake_at=0)
+        self.done()
+
+    def role_flow(self, expected, case=None, extra=None):
         def configure():
+            if case:
+                self.steer_journal(case)
+                if extra:
+                    with closing(sqlite3.connect(self.domain)) as db, db:
+                        db.execute("""INSERT INTO journal_items(session_id,epoch,item_id,ordinal,message_role,live_work)
+                                      VALUES (?,'ep','unknown',?,'user',0)""", (self.sid, extra))
             with closing(sqlite3.connect(self.orch)) as db, db:
                 db.execute("INSERT INTO runs VALUES (?,datetime('now'))", (self.sid,))
                 if expected == 'structworker':
@@ -169,11 +188,32 @@ class Flow(fixture.Handoff):
         self.setup_chain({**fixture.OFF, fixture.NATIVE: True}, before_poll=configure)
         self.target()
         self.assertEqual(self.flow.rows()[0]['orca_role'], expected)
-        if expected in ('structworker', 'external_bot_thread'):
+        if extra or expected in ('structworker', 'external_bot_thread'):
             self.flow.tick()
             self.assertEqual(self.sends(), 0)
         else:
-            self.done()
+            if case:
+                fresh = self.lease['runtimeFence'] + 1
+                command = self.command
+                def send(*args):
+                    if args[:2] == ('agent', 'send'):
+                        self.lease['runtimeFence'] = fresh
+                        self.save_lease()
+                    result = command(*args)
+                    if args[:2] == ('agent', 'send'):
+                        with closing(sqlite3.connect(self.domain)) as db, db:
+                            db.execute("UPDATE journal_submission_attempts SET ordinal=100 WHERE item_id='user2'")
+                    return result
+                with patch.object(self, 'command', send):
+                    self.flow.tick()
+                    self.restart()
+                    self.flow.tick()
+                    self.flow.tick()
+                self.assertEqual(self.sends(), 1, self.flow.rows()[0]['note'])
+                self.assertEqual(self.flow.rows()[0]['state'], 'done')
+            else:
+                self.done()
+        subprocess.run.assert_not_called()
 
     def late_source(self, source):
         original = self.service.resumer.committed
@@ -189,6 +229,11 @@ class Flow(fixture.Handoff):
 
 for role in ('ordinary_chat', 'local_bot_home', 'external_bot_thread', 'structworker'):
     setattr(Flow, 'test_contract_' + role, lambda self, r=role: self.role_flow(r))
+    for case in ('KaoGong', 'Me'):
+        setattr(Flow, 'test_contract_' + role + '_' + case, lambda self, r=role, c=case: self.role_flow(r, c))
+for case, ordinal in [('KaoGong', 1368), ('Me', 75), ('Me', 60)]:
+    setattr(Flow, 'test_contract_extra_' + str(ordinal),
+            lambda self, c=case, n=ordinal: self.role_flow('ordinary_chat', c, n))
 for source in ('auto', 'auto-limit', 'manual', 'relay', 'recovery'):
     setattr(Flow, 'test_contract_' + source, lambda self, s=source: self.late_source(s))
 

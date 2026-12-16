@@ -68,20 +68,40 @@ def _idle_journal(root, sid, epoch, item, fence):
         stops = [c if c in chat else 'NULL' for c in ('queue_manual_stop_json', 'queue_latest_stop_json')]
         sequence = 'a.accepted_sequence' if 'accepted_sequence' in attempts else 'NULL'
         pending = 'original.unverified_end' if 'unverified_end' in items else '0'
+        limited = item.get('failure_kind') == 'usage_limit'
+        steer = 'a.steer_turn_item_id' if limited and 'steer_turn_item_id' in attempts else 'NULL'
+        scope = "json_extract(original.payload_json,'$.turnScope.turnItemId')" if limited else 'NULL'
+        owner = 'original.owner_fence' if limited else 'NULL'
         flags = ''.join(f' AND NOT {alias}.{field}' for alias, fields, field in
                         [('a', attempts, 'signed_out'), ('original', items, 'signed_out')] if field in fields)
         rows = db.execute(f"""
-            SELECT {','.join(stops)}, {sequence}, original.ordinal, {pending} FROM journal_submission_attempts a
+            SELECT {','.join(stops)}, {sequence}, original.ordinal, {pending},
+                   original.item_id, {steer}, {scope}, {owner}
+            FROM journal_submission_attempts a
             JOIN journal_items original USING(session_id, epoch, item_id)
             JOIN journal_chat_state USING(session_id,epoch)
             WHERE a.session_id=?1 AND a.epoch=?2 AND a.codex_thread_id=?3
               AND a.codex_turn_id=?4 AND a.dispatch_fence=?5 {flags}
-              AND a.current=1 AND a.dispatch_state='accepted' AND original.message_role='user'
+              AND a.current=1 AND a.dispatch_state='accepted' AND original.message_role='user' ORDER BY original.ordinal
         """, (sid, epoch, item['thread_id'], item['turn_id'], fence)).fetchall()
         if not rows:
             raise Excluded('orca_submission_unverified')
-        if db.execute("""SELECT 1 FROM journal_items WHERE session_id=? AND epoch=?
-                         AND message_role='user' AND ordinal>?""", (sid, epoch, min(row[3] for row in rows))).fetchone():
+        first = rows[0][3]
+        owned = {(first, rows[0][5])}
+        if limited and rows[0][6:8] != (None, None):
+            raise Excluded('orca_new_input')
+        if limited and len(rows) > 1:
+            turn, opened, failed = failure(db, sid, epoch, item['thread_id'], item['turn_id'], fence, bounds=True)
+            # The opener can precede the owner handoff. Only steers share the turn fence.
+            if first >= opened:
+                raise Excluded('orca_new_input')
+            for _, _, _, ordinal, _, key, target, scope_id, owner_fence in rows[1:]:
+                if not (opened < ordinal < failed and target == scope_id == turn and owner_fence == fence):
+                    raise Excluded('orca_new_input')
+                owned.add((ordinal, key))
+        users = db.execute("""SELECT ordinal,item_id FROM journal_items WHERE session_id=? AND epoch=?
+                              AND message_role='user' AND ordinal>=?""", (sid, epoch, first))
+        if any(user not in owned for user in users):
             raise Excluded('orca_new_input')
         if db.execute("""SELECT 1 FROM journal_queue_cards WHERE session_id=? AND epoch=?
                          AND COALESCE(state,'') NOT IN ('dispatched','withdrawn')""", (sid, epoch)).fetchone():
@@ -89,7 +109,7 @@ def _idle_journal(root, sid, epoch, item, fence):
         if db.execute('SELECT 1 FROM journal_items WHERE session_id=? AND epoch=? AND live_work',
                       (sid, epoch)).fetchone():
             raise Excluded('orca_live_work')
-        for manual, latest, accepted, _, unverified in rows:
+        for manual, latest, accepted, _, unverified, *_ in rows:
             for raw in (manual, latest):
                 if raw:
                     stop = json.loads(raw)

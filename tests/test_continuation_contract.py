@@ -224,5 +224,14 @@ class BridgeCatalogTests(unittest.TestCase):
             pipe.request.assert_called_once()
 
 
+class TimestampPrecision(unittest.TestCase):
+    def test_account_boundary(self):
+        from nx.continuation import _before
+        self.assertTrue(_before(99, 100.501))
+        self.assertFalse(_before(100, 100.501))
+        self.assertTrue(_before(100.500, 100.501))
+        self.assertFalse(_before(100.502, 100.501))
+
+
 if __name__ == '__main__':
     unittest.main()

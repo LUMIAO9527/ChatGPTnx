@@ -43,6 +43,20 @@ RECHECK = {'orca_live_work', 'orca_end_pending'}
 ACTIVE = ('sending', 'sent', 'queued')
 
 
+def _before(value, boundary):
+    # Integer history timestamps describe [s, s+1). Keep subsecond evidence when available.
+    return value < (int(boundary) if type(value) is int else boundary)
+
+
+def _recheck(row, exc):
+    if isinstance(exc, orca.Excluded) and exc.args[0] in RECHECK and row['failure_kind'] == 'usage_limit':
+        now = time.time()
+        until = row.get('recheck_until', now + 30)
+        if now < until:
+            return dict(wake_at=now + 3, recheck_until=until)
+    return {}
+
+
 def explain(exc):
     if isinstance(exc, orca.ScopeUnavailable):
         return '未能核实 Orca 状态，恢复后可重试'
@@ -198,7 +212,9 @@ class Continuation:
                     and last['source'] in SWITCHES and last['origin'] != last['target']
                     and self.settings()['task_continuation'] and row['origin'] == last['target']
                     and row['origin_auth_sha'] == last['target_auth_sha']
-                    and row['started_at'] > last['switch_at']):
+                    and (row['started_at'] > last['switch_at'] or
+                         type(row['started_at']) is int and not _before(row['started_at'], last['switch_at'])
+                         and not _before(row['created_at'], last['switch_at']))):
                 raise
             with LOCK:
                 switches = self.store.data['switches']
@@ -267,17 +283,20 @@ class Continuation:
                 if kind == 'model_not_supported' and not row.get('rejected_model'):
                     raise Blocked(NOTES['model_unknown'])
                 start = row.get('started_at') or 0
-                if last and start <= last['switch_at'] and row['origin_auth_sha'] == last['target_auth_sha']:
+                same_second = (last and kind == 'usage_limit' and row['route'] == 'orca'
+                               and type(start) is int and start == int(last['switch_at']))
+                if (last and start <= last['switch_at'] and not same_second
+                        and row['origin_auth_sha'] == last['target_auth_sha']):
                     if len(switches) > 1 and start <= switches[-2]['switch_at']:
                         raise Blocked('跨多次切换，未确认原账号')
                     if kind == 'interrupted' and row.get('operation') != last['operation_id']:
                         raise Blocked('未确认中断原因')
                     if kind != 'interrupted' and (route(home, info) != 'orca' or not start or
-                            row['created_at'] < int(last['switch_at'])):
+                            _before(row['created_at'], last['switch_at'])):
                         raise Blocked('未确认跨切换任务归属')
                     self._ready_account(row, last)
                     row['crossed'] = True
-                elif kind == 'interrupted' or not origin or start < int(active_since):
+                elif kind == 'interrupted' or not origin or _before(start, active_since):
                     raise Blocked('未确认原账号')
                 else:
                     self._check_source(row, last)
@@ -543,13 +562,9 @@ class Continuation:
                 if isinstance(exc, orca.Excluded) and exc.args[0] == 'orca_cancelled':
                     self._change(row, state='blocked', note=explain(exc), require_cancel=True)
                     return
-                if (isinstance(exc, orca.Excluded) and exc.args[0] in RECHECK
-                        and row['failure_kind'] == 'usage_limit'):
-                    now = time.time()
-                    until = row.get('recheck_until', now+30)
-                    if now < until:
-                        self._change(row, note=explain(exc), wake_at=now+3, recheck_until=until)
-                        return
+                if retry := _recheck(row, exc):
+                    self._change(row, note=explain(exc), **retry)
+                    return
                 if not self.service.desktop_transitioning():
                     self._change(row, state='blocked', note=explain(exc))
                 return
@@ -591,8 +606,9 @@ class Continuation:
                         if live['revision'] == row['revision'] and self.store.append(live, aborted=True):
                             if isinstance(exc, orca.Excluded) and exc.args == ('orca_cancelled',):
                                 live['require_cancel'] = True
-                            stamp(live, state='blocked', note=explain(exc), chain=live['chain'][:-1],
-                                  retry_until=0, claim=None)
+                            retry = _recheck(live, exc)
+                            stamp(live, state='queued' if retry else 'blocked', note=explain(exc),
+                                  chain=live['chain'][:-1], retry_until=0, claim=None, **retry)
                     return
             state, note = 'failed', '发送结果待核实'
             request = None
