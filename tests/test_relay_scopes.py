@@ -108,18 +108,18 @@ class RelayScopeTests(test_core.Fixture):
         self.assertNotIn('Orca', str(raised.exception))
         self.assertEqual(calls, [])
 
-    def test_native_continuation_needs_an_orca_managed_account(self):
+    def test_native_continuation_independent_of_managed_account(self):
         auto, _, calls = self.orca_fixture(auto=True, name='orca-auto')
         self.assertTrue(native_continuation(auto))
         self.assertEqual(calls, [])
         manual, selected, _ = self.orca_fixture()
-        for selector, expected in (('first', True), ('system', False), (None, False)):
+        for selector, expected in (('first', True), ('system', True), (None, True)):
             with self.subTest(selector=selector):
                 selected[0] = selector
                 self.assertIs(native_continuation(manual), expected)
         with patch.object(auto, 'profile_settings', return_value={
                 'automaticAccountSwitching': True, 'nativeChatAutoContinueAfterUsageLimit': False}):
-            self.assertFalse(native_continuation(auto))
+            self.assertTrue(native_continuation(auto))
 
     def test_self_managed_external_tool_is_reported_generically_and_cleared(self):
         connector, _, calls = self.orca_fixture(auto=True)
@@ -251,7 +251,7 @@ class RelayScopeTests(test_core.Fixture):
                            [(event['thread_id'], origin, 'vscode', thread_source)
                             for event, origin, thread_source in zip(events, origins, threads)])
         db.close()
-        with patch('nx.core.native_continuation', return_value=False):
+        with patch('nx.core.selection_source', return_value='system'):
             self.service._record_usage_limit_events(events)
         self.assertFalse(self.service.resumer.has_limit_origin('a@example.com'))
         self.assertTrue(all(row['state']=='blocked' for row in self.service.resumer.rows()))

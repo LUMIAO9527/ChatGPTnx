@@ -67,18 +67,28 @@ def takeover(client=None):
     return None
 
 
+def native_policy_enabled(settings):
+    if settings.get('automaticAccountSwitching') is True:
+        return True
+    flag = settings.get('nativeChatAutoContinueAfterUsageLimit')
+    return flag if type(flag) is bool else None
+
+
+def selection_source(client=None):
+    try:
+        result = (client or OrcaProfiles()).run('account', 'list', '--agent', 'codex')
+        host = result['activeAccountIdsByRuntime']['host']
+        if host is None:
+            return 'system'
+        return 'managed' if isinstance(host, str) and host else 'unknown'
+    except (ScopeUnavailable, TypeError, KeyError):
+        return 'unknown'
+
+
 def native_continuation(client=None):
-    """Whether this client continues its own usage-limited chats by itself."""
     client = client or OrcaProfiles()
     try:
-        if not client.available():
-            return False
-        settings = client.profile_settings()
-        if settings.get('nativeChatAutoContinueAfterUsageLimit') is not True:
-            return False
-        if settings.get('automaticAccountSwitching') is True:
-            return True
-        return client.read().current is not None
+        return client.available() and native_policy_enabled(client.profile_settings()) is True
     except ScopeUnavailable:
         return False
 
@@ -172,18 +182,24 @@ class OrcaProfiles:
                     env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     timeout=8, creationflags=0x08000000 if os.name == 'nt' else 0)
                 reply = json.loads(result.stdout)
+                timeout_reply = False
                 failed = result.returncode != 0
             except subprocess.TimeoutExpired as timeout:
                 # A timed-out CLI may already have flushed its structured error.
                 # Never infer an ID from a partial frame or free-form diagnostics.
                 reply = json.loads(timeout.stdout or b'{}')
-                failed = True
+                failed = timeout_reply = True
+            if not failed and args == ('agent-context',) and isinstance(reply, dict) and 'commands' in reply:
+                return reply
             if failed or not isinstance(reply, dict) or reply.get('ok') is not True:
                 if args[:2] == ('agent', 'send') and isinstance(reply, dict):
                     error = reply.get('error')
                     data = error.get('data') if isinstance(error, dict) else None
                     request = data.get('orchestrationRequestId') if isinstance(data, dict) else None
-                    if isinstance(request, str) and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}', request):
+                    ambiguous = timeout_reply or isinstance(error, dict) and (
+                        error.get('code') in ('operation_unknown', 'timeout', 'connection_lost')
+                        or isinstance(data, dict) and data.get('reason') == 'operation_unknown')
+                    if ambiguous and isinstance(request, str) and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}', request):
                         failure = ScopeUnavailable('Orca send outcome unknown')
                         failure.request_id = request
                         raise failure
@@ -195,6 +211,9 @@ class OrcaProfiles:
     def run(self, *args):
         """One read-only or explicitly requested Orca command, JSON validated."""
         return self._command(*args)
+
+    def capability_registry(self):
+        return self.run('agent-context')
 
     def profile_settings(self):
         """The active profile's settings document; read-only."""

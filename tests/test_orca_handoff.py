@@ -23,13 +23,13 @@ OFF = {AUTO:False, NATIVE:False, MIGRATED:True}
 
 
 class Handoff(base.ChatTests):
-    def setup_chain(self, settings=OFF, cancel=False, busy=False, manual=False, reset=False):
+    def setup_chain(self, settings=OFF, cancel=False, busy=False, manual=False, reset=False, before_poll=None):
         self.external.stop()
         self.old_limit(journal=False)
         self.flow = self.service.resumer
         self.bridge = Bridge(self.service, None)
         self.profile = self.paths.root/'profiles'/'test'/'profile-state.db'
-        self.profile.parent.mkdir(parents=True)
+        self.profile.parent.mkdir(parents=True, exist_ok=True)
         (self.paths.root/'orca-profile-index.json').write_text('{"activeProfileId":"test"}')
         self.settings_doc(settings)
         profile = relay_scope.OrcaProfiles(self.paths.root, 'fixture')
@@ -39,7 +39,6 @@ class Handoff(base.ChatTests):
                   patch.object(orca,'latest_turn',turns.latest_turn)):
             p.start()
             self.addCleanup(p.stop)
-        orca.subprocess.run.return_value.stdout = b'1.4.310'
         now = int(time.time())
         os.utime(self.paths.auth, (now-100, now-100))
         self.owner['processStartTimeMs'] = (now-80)*1000
@@ -75,9 +74,12 @@ class Handoff(base.ChatTests):
                 (self.sid, busy, self.item['turn_id'], self.sid, json.dumps(dict(
                     turnScope=dict(turnItemId='turn1'), body=dict(failure=dict(
                         kind='usageLimitReached',usageLimit=dict(resetsAt=(now+3600)*1000)))))))
+            self.finish_schema(db)
         if cancel:
             self.cancel_native()
         self.client.run.side_effect = self.respond
+        if before_poll:
+            before_poll()
         self.watch.poll(self.service._record_usage_limit_events)
         self.assertEqual(len(self.flow.rows()),1)
         if reset:
@@ -105,7 +107,7 @@ class Handoff(base.ChatTests):
     def settings_doc(self, settings):
         with closing(sqlite3.connect(self.profile)) as db,db:
             db.execute('CREATE TABLE IF NOT EXISTS profile_state_documents(domain,payload)')
-            db.execute('DELETE FROM profile_state_documents')
+            db.execute("DELETE FROM profile_state_documents WHERE domain='settings'")
             db.execute("INSERT INTO profile_state_documents VALUES('settings',?)",
                        (json.dumps(settings) if settings is not None else 'broken',))
 
@@ -146,9 +148,9 @@ class Handoff(base.ChatTests):
         self.restart()
         self.done()
 
-    def test_chain_manual_older_host(self):
+    def test_chain_manual_missing_commands(self):
         self.setup_chain(manual=True)
-        orca.subprocess.run.return_value.stdout = b'1.4.308'
+        self.client.capability_registry.return_value['commands'].clear()
         self.flow.tick()
         self.assertEqual(self.sends(), 0)
 
@@ -202,13 +204,13 @@ class Handoff(base.ChatTests):
         self.flow.tick()
         self.assertEqual(self.sends(), 0)
 
-    def test_chain_manual_native_pending(self):
+    def test_chain_manual_native_window(self):
         self.setup_chain({**OFF, NATIVE:True}, manual=True)
         self.assertEqual(self.accounts.current(), B)
         self.flow.tick()
         self.restart()
         self.flow.tick()
-        self.assertEqual(self.sends(), 0)
+        self.assertEqual(self.sends(), 1)
 
     def test_chain_reset_native(self):
         self.setup_chain({**OFF, NATIVE:True}, reset=True)
@@ -218,7 +220,8 @@ class Handoff(base.ChatTests):
 
     def test_chain_reset_off(self):
         self.setup_chain(reset=True)
-        self.done()
+        self.flow.tick()
+        self.assertEqual(self.sends(), 0)
 
     def test_chain_auto(self):
         self.setup_chain()
@@ -263,7 +266,7 @@ class Handoff(base.ChatTests):
     def test_chain_source_busy(self):
         self.setup_chain(busy=True)
         row=self.flow.rows()[0]
-        self.assertFalse(row.get('target'))
+        self.assertEqual(row.get('target'), B)
         self.assertEqual(row['state'],'queued')
         with closing(sqlite3.connect(self.domain)) as db,db:
             db.execute('UPDATE journal_items SET live_work=0')
@@ -276,10 +279,10 @@ class Handoff(base.ChatTests):
     def test_chain_busy_timeout_retry(self):
         self.setup_chain(busy=True)
         self.flow._change(self.flow.rows()[0], wake_at=0, recheck_until=1)
-        self.flow.relay_due()
+        self.flow.tick()
         row=self.flow.rows()[0]
         self.assertEqual(row['state'],'blocked')
-        self.assertFalse(row.get('target'))
+        self.assertEqual(row.get('target'), B)
         with closing(sqlite3.connect(self.domain)) as db,db:
             db.execute('UPDATE journal_items SET live_work=0')
         self.restart()
@@ -288,7 +291,7 @@ class Handoff(base.ChatTests):
         item=self.bridge.get_resume_details()[0]['items'][0]
         self.assertEqual(item['retry_action'],'retry',item['note'])
         self.assertTrue(self.bridge.retry_resume_task(item['revision'],item['thread_id'])['ok'])
-        self.assertFalse(self.flow.rows()[0].get('target'))
+        self.assertEqual(self.flow.rows()[0].get('target'), B)
         self.flow.relay_due()
         self.wait()
         self.target()
@@ -351,7 +354,8 @@ class Handoff(base.ChatTests):
 
     def test_chain_released_reset(self):
         self.released_reset(2)
-        self.done()
+        self.flow.tick()
+        self.assertEqual(self.sends(), 0)
 
     def test_chain_released_wrong_turn(self):
         self.released_reset(1)
@@ -403,7 +407,7 @@ class Handoff(base.ChatTests):
             self.service.switch(target)
             self.wait()
             self.assertEqual(self.accounts.current(), target)
-        self.owner['processStartTimeMs'] = time.time()*1000+100
+        self.owner['processStartTimeMs'] = int(time.time()*1000)+100
         self.save_lease()
         self.restart()
         self.flow.tick()
@@ -412,7 +416,7 @@ class Handoff(base.ChatTests):
 
     def test_chain_reset_stale_owner(self):
         self.setup_chain(reset=True)
-        self.owner['processStartTimeMs'] = 1
+        self.owner['processStartTimeMs'] = int(time.time()*1000)-60000
         self.save_lease()
         self.flow.tick()
         self.assertEqual(self.sends(), 0)
@@ -435,7 +439,7 @@ class Handoff(base.ChatTests):
         self.assertEqual(self.sends(), 0)
 
     def test_chain_native_flip_after_claim(self):
-        self.after_claim(lambda:self.settings_doc({**OFF,NATIVE:True}))
+        self.after_claim(lambda:self.settings_doc({**OFF,NATIVE:None}))
 
     def test_chain_cancel_revoked_after_claim(self):
         self.after_claim(lambda:self.cancel_native(1), retry=True)
@@ -469,11 +473,11 @@ class Handoff(base.ChatTests):
         return self.bridge.get_resume_details()[0]['items'][0]
 
     def test_chain_no_target_never_rebinds(self):
-        self.setup_chain(busy=True)
+        self.setup_chain(None)
         self.flow._change(self.flow.rows()[0],wake_at=0,recheck_until=1)
         self.flow.relay_due()
         with closing(sqlite3.connect(self.domain)) as db,db:
-            db.execute('UPDATE journal_items SET live_work=0')
+            self.settings_doc(OFF)
         self.runner('-To',B)
         item=self.retry_item()
         self.assertIsNone(item['retry_action'])
@@ -525,11 +529,11 @@ class Handoff(base.ChatTests):
     def claim_race(self, mode, change):
         def mutate():
             if change == 'native':
-                self.settings_doc({**OFF, NATIVE:True})
+                self.settings_doc({**OFF, NATIVE:None})
             elif change == 'cancel':
                 self.cancel_native()
-            elif change == 'version':
-                orca.subprocess.run.return_value.stdout = b'1.4.308'
+            elif change == 'contract':
+                self.client.capability_registry.return_value['commands'].clear()
             elif change == 'account':
                 self.runner('-To', B if mode == 'reset' else A)
             elif change == 'input':
@@ -545,7 +549,7 @@ class Handoff(base.ChatTests):
         self.setup_chain(settings, manual=mode == 'manual', reset=mode == 'reset')
         self.assertEqual(self.flow.rows()[0]['source'], mode)
         self.restart()
-        if settings == OFF:
+        if mode != 'reset' and settings.get(NATIVE) is not None:
             self.done()
         else:
             self.flow.tick()
@@ -563,13 +567,13 @@ class Handoff(base.ChatTests):
             self.assertEqual(self.accounts.current(),A)
 
 for key, doc in dict(on_on={**OFF,AUTO:True,NATIVE:True}, on_off={**OFF,AUTO:True},
-                     off_on={**OFF,NATIVE:True}, absent={}, missing_default={AUTO:False,NATIVE:False},
+                     absent={},
                      missing_native={AUTO:False,MIGRATED:True}, malformed=None).items():
     setattr(Handoff,'test_chain_'+key,lambda self,d=doc:self.no_send(d))
 
 
 for mode in ('reset', 'manual', 'auto-limit'):
-    for change in ('native', 'cancel', 'version', 'account', 'input', 'worker', 'isBot', 'background'):
+    for change in ('native', 'cancel', 'contract', 'account', 'input', 'worker', 'isBot', 'background'):
         setattr(Handoff, 'test_chain_claim_' + mode.replace('-', '_') + '_' + change,
                 lambda self,m=mode,c=change:self.claim_race(m,c))
     for active in (True, False):

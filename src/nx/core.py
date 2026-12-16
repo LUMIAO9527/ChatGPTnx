@@ -36,7 +36,7 @@ from .diagnostics import Diagnostics, query_summary
 from .diagnostics_http import safe_code
 from .reset_credits import ResetCredits, MESSAGES as RESET_MESSAGES
 from .relay_scope import (OrcaProfiles, ScopeUnavailable, SelfManaging, TerminalProfiles,
-                          choose, native_continuation, takeover)
+                          choose, selection_source, takeover)
 
 # Operation keys kept for local diagnostics only. They are never serialized to
 # the panel bridge or the mobile status.
@@ -2852,14 +2852,12 @@ class Service:
 
     def _client_owned_events(self, events):
         """Split off limit failures another client already continues itself."""
-        if not native_continuation():
-            return [], events
         from .task_metadata import task_metadata
         info = task_metadata(self.paths.home, [event['thread_id'] for event in events])
         owned = [event for event in events
                  if event.get('failure_kind') == 'usage_limit' and (info.get(event['thread_id'], {}).get('originator') or '').casefold()
                  .startswith('orca')]
-        if not owned:
+        if not owned or not takeover() and selection_source() != 'managed':
             return [], events
         return owned, [event for event in events if event not in owned]
 

@@ -198,7 +198,7 @@ class ChatTests(test_core.Fixture):
             """)
             db.execute("INSERT INTO journal_chat_state VALUES (?, 'ep')", (self.sid,))
             db.execute('INSERT INTO agent_session_tabs VALUES (?)', (self.sid,))
-            db.execute("INSERT INTO journal_submission_attempts VALUES (?, 'ep', 2, ?, ?, 1, 'accepted', 1, 'original', 'user1')",
+            db.execute("INSERT INTO journal_submission_attempts(session_id,epoch,dispatch_fence,codex_thread_id,codex_turn_id,current,dispatch_state,ordinal,message_id,item_id) VALUES (?, 'ep', 2, ?, ?, 1, 'accepted', 1, 'original', 'user1')",
                        (self.sid, self.item['thread_id'], self.item['turn_id']))
         with closing(sqlite3.connect(self.orch)) as db, db:
             db.executescript("""
@@ -215,7 +215,7 @@ class ChatTests(test_core.Fixture):
         self.stop.is_set.return_value = False
         self.stop.wait.return_value = True
         for p in (patch.object(orca, 'OrcaProfiles', return_value=self.client),
-                  patch.object(orca.subprocess, 'run', return_value=Mock(stdout=b'1.4.310',returncode=0)),
+                  patch.object(orca.subprocess, 'run', return_value=Mock(stdout=b'{}',returncode=0)),
                   patch.object(orca, 'latest_turn', side_effect=lambda h, t, u=None:
                       self.after if u else dict(turn_id=self.item['turn_id'], status='failed', error=self.error))):
             p.start()
@@ -244,7 +244,7 @@ class ChatTests(test_core.Fixture):
                               processStartTimeMs=int(time.time()*1000)))
             self.save_lease()
         with closing(sqlite3.connect(self.domain)) as db, db:
-            db.execute("INSERT INTO journal_submission_attempts VALUES (?, 'ep', ?, ?, ?, 1, 'accepted', 2, 'op', 'user2')",
+            db.execute("INSERT INTO journal_submission_attempts(session_id,epoch,dispatch_fence,codex_thread_id,codex_turn_id,current,dispatch_state,ordinal,message_id,item_id) VALUES (?, 'ep', ?, ?, ?, 1, 'accepted', 2, 'op', 'user2')",
                        (self.sid, self.lease['runtimeFence'], self.item['thread_id'], self.turn))
         return self.receipt
 
@@ -280,12 +280,40 @@ class ChatTests(test_core.Fixture):
         (self.home / 'auth.json').write_bytes(self.paths.auth.read_bytes())
         self.paths.auth = self.home / 'auth.json'
         self.error = {'codexErrorInfo': 'usageLimitExceeded'}
-        self.owner['processStartTimeMs'] = 1
+        self.owner['processStartTimeMs'] = int(time.time()*1000)-60000
         self.save_lease()
         self.evict = source == 'auto-limit'
+        self.limit_profile()
         self.item.update(failure_kind='usage_limit')
         if journal:
             self.limit_journal()
+
+    def limit_profile(self):
+        profile = self.paths.root / 'profiles' / 'test' / 'profile-state.db'
+        if profile.exists():
+            return
+        profile.parent.mkdir(parents=True)
+        self.client.capability_registry.return_value = dict(commands=[
+            dict(command='account list', flags=['json', 'agent'], positionalArgs=[]),
+            dict(command='agent list', flags=['json'], positionalArgs=[]),
+            dict(command='agent wait', flags=['json'], positionalArgs=['request-id']),
+            dict(command='agent send', flags=['retry-request', 'json'], positionalArgs=['id', 'text']),
+            dict(command='agent show', flags=['json'], positionalArgs=['id'])])
+        self.client._profile_settings.return_value = ('test', {})
+        with closing(sqlite3.connect(profile)) as db, db:
+            db.executescript("""
+                CREATE TABLE profile_state_documents(domain,payload);
+                INSERT INTO profile_state_documents VALUES ('bots','[]'),('folderWorkspaces','[]'),('worktreeMeta','{}');
+            """)
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.executescript("""
+                CREATE TABLE agent_session_command_receipts(session_id,operation_id,caller_key,status);
+                CREATE TABLE journal_connector_replies(session_id,sent_at);
+                ALTER TABLE journal_chat_state ADD COLUMN queue_manual_stop_json;
+                ALTER TABLE journal_chat_state ADD COLUMN queue_latest_stop_json;
+                ALTER TABLE journal_submission_attempts ADD COLUMN accepted_sequence;
+                ALTER TABLE journal_queue_cards ADD COLUMN message_id;
+            """)
 
     def sends(self):
         return sum(c.args[1] == 'send' for c in self.client.run.call_args_list)
@@ -399,7 +427,7 @@ class ChatTests(test_core.Fixture):
         self.assertEqual(self.sends(), 1)
 
     def test_old_process_not_charged_or_sent(self):
-        self.owner['processStartTimeMs'] = 1
+        self.owner['processStartTimeMs'] = int(time.time()*1000)-60000
         self.save_lease()
         with self.assertRaises(orca.Excluded):
             orca.inspect(self.home, self.item, source=True)
@@ -417,7 +445,7 @@ class ChatTests(test_core.Fixture):
         def race(*args):
             result = self.command(*args)
             if args[1] == 'send':
-                self.owner['processStartTimeMs'] = 1
+                self.owner['processStartTimeMs'] = int(time.time()*1000)-60000
                 self.save_lease()
             return result
         self.client.run.side_effect = race
@@ -526,7 +554,7 @@ class ChatTests(test_core.Fixture):
             self.assertEqual(recovered.exception.request_id, 'id-from-timeout')
             run.side_effect = None
             run.return_value = Mock(returncode=1, stdout=json.dumps(
-                {'ok': False, 'error': {'data': {'orchestrationRequestId': 'req'}}}))
+                {'ok': False, 'error': {'code':'operation_unknown','data': {'orchestrationRequestId': 'req'}}}))
             with self.assertRaises(ScopeUnavailable) as unknown:
                 profile.run('agent', 'send', 'fixture', 'fixture')
             self.assertEqual(unknown.exception.request_id, 'req')
@@ -594,11 +622,12 @@ class ChatTests(test_core.Fixture):
             self.assertTrue(orca.inspect(self.home,self.item)[1].current_account_turn)
 
     def prepare_flow(self, crossed=False):
+        self.limit_profile()
         from nx.storage import fingerprint
         self.service.set_preferences(dict(task_continuation=True,resume_message='继续工作'))
         self.flow = self.service.resumer
         self.home = self.paths.home
-        self.native = patch('nx.core.native_continuation', return_value=False)
+        self.native = patch('nx.core.selection_source', return_value='system')
         self.native.start()
         self.addCleanup(self.native.stop)
         with closing(sqlite3.connect(self.home/'state_5.sqlite')) as db,db:
@@ -621,7 +650,7 @@ class ChatTests(test_core.Fixture):
         self.flow.committed(A,B,'auto-limit',before,fingerprint(self.paths.auth),[self.item],False)
         if not crossed:
             self.lease['runtimeFence']=3
-            self.owner['processStartTimeMs']=time.time()*1000+100
+            self.owner['processStartTimeMs']=int(time.time()*1000)+100
             self.save_lease()
 
     def test_withdrawn_after_idempotent_recovery(self):
@@ -650,7 +679,6 @@ class ChatTests(test_core.Fixture):
         self.assertEqual(flow.rows()[0]['note'],'排队中')
         self.assertEqual(flow.summary()['done'],0)
         with closing(sqlite3.connect(self.domain)) as db,db:
-            db.execute('ALTER TABLE journal_queue_cards ADD COLUMN message_id')
             db.execute("INSERT INTO journal_queue_cards VALUES (?,'ep','withdrawn','op')",(self.sid,))
         flow.tick()
         item=flow.details()[0]['items'][0]
@@ -680,9 +708,16 @@ class ChatTests(test_core.Fixture):
                 (self.sid, busy, self.item['turn_id'], self.sid, json.dumps(dict(
                     turnScope=dict(turnItemId='turn1'), body=dict(failure=dict(
                         kind='usageLimitReached', usageLimit=dict(resetsAt=int((time.time()+3600)*1000))))))))
-        orca.subprocess.run.return_value.stdout = b'1.4.310'
+            self.finish_schema(db)
         self.client.profile_settings.return_value = dict(nativeChatAutoContinueAfterUsageLimit=native,
             nativeChatAutoContinueAfterUsageLimitDefaultedOn=True)
+
+    def finish_schema(self, db):
+        db.executescript("""
+            ALTER TABLE journal_items ADD COLUMN root DEFAULT 1;
+            ALTER TABLE journal_items ADD COLUMN hidden DEFAULT 0;
+            ALTER TABLE journal_items ADD COLUMN unverified_end DEFAULT 0;
+        """)
 
     def late_limit(self, native=False, busy=False):
         self.old_limit(journal=False)
@@ -700,7 +735,7 @@ class ChatTests(test_core.Fixture):
         self.prepare_flow(True)
         with closing(sqlite3.connect(self.hist)) as db, db:
             db.execute("UPDATE thread_turns SET status='failed',completed_at=?", (self.item['completed_at'],))
-        self.owner['processStartTimeMs'] = time.time()*1000+100
+        self.owner['processStartTimeMs'] = int(time.time()*1000)+100
         self.save_lease()
         self.item['started_at'] = time.time()+1
         with closing(sqlite3.connect(self.hist)) as db, db:
@@ -716,6 +751,7 @@ class ChatTests(test_core.Fixture):
 
     def test_late_limit_settles_then_sends_once(self):
         self.late_limit(busy=True)
+        self.flow.tick()
         row = self.flow.rows()[0]
         self.assertIn('仍有工作', row['note'])
         with closing(sqlite3.connect(self.domain)) as db, db:
@@ -726,7 +762,7 @@ class ChatTests(test_core.Fixture):
         def retire(*args):
             if args[1] == 'send':
                 self.lease['runtimeFence'] += 1
-                self.owner['processStartTimeMs'] = time.time()*1000+100
+                self.owner['processStartTimeMs'] = int(time.time()*1000)+100
                 self.save_lease()
             return self.command(*args)
         self.client.run.side_effect = retire
@@ -737,16 +773,19 @@ class ChatTests(test_core.Fixture):
 
     def test_native_timer_then_new_submission_never_sends(self):
         self.late_limit(native=True)
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.execute("UPDATE journal_items SET payload_json=json_set(payload_json,"
+                       "'$.body.failure.usageLimit.resetsAt',?) WHERE kind='status'", (int(time.time()*1000)+90000,))
         self.flow.tick()
         row = self.flow.rows()[0]
         self.assertIn('重置时间未到', row['note'])
         with closing(sqlite3.connect(self.domain)) as db, db:
-            db.execute("""INSERT INTO journal_submission_attempts VALUES
+            db.execute("""INSERT INTO journal_submission_attempts(session_id,epoch,dispatch_fence,codex_thread_id,codex_turn_id,current,dispatch_state,ordinal,message_id,item_id) VALUES
                 (?, 'ep', 3, ?, ?, 1, 'accepted', 2, 'native', 'user2')""",
                 (self.sid, self.item['thread_id'], self.turn))
         self.flow._change(row, wake_at=0)
         self.flow.tick()
-        self.assertIn('后续提交', self.flow.rows()[0]['note'])
+        self.assertEqual(self.flow.rows()[0]['state'], 'blocked')
         self.assertEqual(self.sends(), 0)
 
     def cancel_native(self, offset=0):
@@ -766,7 +805,7 @@ class ChatTests(test_core.Fixture):
         def replace_owner(*args):
             if args[1] == 'send':
                 self.lease['runtimeFence'] = 42
-                self.owner['processStartTimeMs'] = time.time()*1000+100
+                self.owner['processStartTimeMs'] = int(time.time()*1000)+100
                 self.save_lease()
             return self.command(*args)
         self.client.run.side_effect = replace_owner
@@ -786,7 +825,7 @@ class ChatTests(test_core.Fixture):
         self.cancel_native(1)
         self.flow.tick()
         row = self.flow.rows()[0]
-        self.assertIn('重置时间未到', row['note'])
+        self.assertIn('无法排除', row['note'])
         self.assertFalse(self.flow.retry_task(row['revision'], row['thread_id'])['ok'])
         self.assertEqual(self.sends(), 0)
 
@@ -807,7 +846,7 @@ class ChatTests(test_core.Fixture):
                 '$.body.failure.usageLimit.resetsAt',1) WHERE kind='status'""")
         self.flow.tick()
         row = self.flow.rows()[0]
-        self.assertIn('无法排除', row['note'])
+        self.assertIn('限额记录', row['note'])
         self.flow._change(row, wake_at=0, recheck_until=1)
         self.flow.tick()
         self.assertEqual(self.flow.rows()[0]['state'], 'blocked')
@@ -816,7 +855,7 @@ class ChatTests(test_core.Fixture):
     def test_end_not_verified_is_temporary(self):
         self.late_limit()
         with closing(sqlite3.connect(self.domain)) as db, db:
-            db.execute('ALTER TABLE journal_items ADD COLUMN unverified_end DEFAULT 1')
+            db.execute('UPDATE journal_items SET unverified_end=1')
         self.flow.tick()
         row = self.flow.rows()[0]
         self.assertEqual(row['state'], 'queued')
@@ -826,14 +865,14 @@ class ChatTests(test_core.Fixture):
     def test_queue_card_is_not_idle_or_a_user_message(self):
         self.late_limit()
         with closing(sqlite3.connect(self.domain)) as db, db:
-            db.execute("INSERT INTO journal_queue_cards VALUES (?, 'ep', 'queued')", (self.sid,))
+            db.execute("INSERT INTO journal_queue_cards(session_id,epoch,state) VALUES (?, 'ep', 'queued')", (self.sid,))
         self.flow.tick()
         self.assertIn('队列消息', self.flow.rows()[0]['note'])
         self.assertEqual(self.sends(), 0)
 
     def test_owner_older_than_two_switches_is_unverified(self):
         self.late_limit()
-        self.flow._change(self.flow.rows()[0], prior_commit_fence=2)
+        self.flow._change(self.flow.rows()[0], prior_commit_fence=self.owner['processStartTimeMs'] + 1)
         self.flow.tick()
         self.assertIn('未确认 Orca 进程', self.flow.rows()[0]['note'])
         self.assertEqual(self.sends(), 0)
@@ -889,7 +928,7 @@ class ChatTests(test_core.Fixture):
         def evict(*args):
             if args[1]=='send':
                 self.lease['runtimeFence']+=1
-                self.owner['processStartTimeMs']=time.time()*1000+100
+                self.owner['processStartTimeMs']=int(time.time()*1000)+100
                 self.save_lease()
             return self.command(*args)
         self.client.run.side_effect=evict

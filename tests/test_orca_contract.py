@@ -1,0 +1,194 @@
+"""Synthetic contracts, role routing and durable claims."""
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from nx.adapters import orca
+from nx.adapters.orca_contract import capabilities, decode, failure
+from nx.continuation_store import Store
+import test_orca_handoff as fixture
+
+
+class Contracts(unittest.TestCase):
+    def test_window(self):
+        now = 1800000000000
+        cut = ('turn', 2, now + 3600000)
+        with patch('time.time', return_value=now / 1000):
+            for delta in [-1, 0, 179999, 180000, 180001]:
+                plan = decode({fixture.NATIVE: True}, {}, cut, False, True, dict(continueAt=now + delta))
+                if delta > 180000:
+                    orca.permit(plan, {})
+                else:
+                    with self.assertRaisesRegex(orca.Excluded, 'orca_reset_pending'):
+                        orca.permit(plan, {})
+            for data in [dict(state='failed'), dict(state='off'), dict(chain=5), dict(state='unknown')]:
+                with self.assertRaises(orca.Excluded):
+                    orca.permit(decode({fixture.NATIVE: True}, {}, cut, False, True, data), {})
+            for bad in (True, 1800000000, float(now)):
+                with self.assertRaises(orca.Excluded):
+                    decode({}, {}, ('turn', 1, bad), False, True)
+            orca.permit(decode(fixture.OFF, {}, cut, False, True), {})
+
+    def test_cross_process(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = Store(root)
+            program = """
+import sys, os
+from pathlib import Path
+from nx.continuation_store import Store
+s = Store(Path(sys.argv[1]))
+with s.transaction():
+    ok = s.append(dict(thread_id=sys.argv[2], turn_id='t', failure_kind='usage_limit',
+                       cut_key=['profile','sid','epoch','turn']))
+    if ok:
+        os._exit(23)
+"""
+            workers = [subprocess.Popen([sys.executable, '-B', '-c', program, tmp, alias])
+                       for alias in ('a', 'b')]
+            self.assertEqual(sorted(p.wait(timeout=20) for p in workers), [0, 23])
+            with store.transaction():
+                self.assertFalse(store.append(dict(thread_id='c', turn_id='t', failure_kind='usage_limit',
+                                                  cut_key=['profile','sid','epoch','turn'])))
+                row = dict(thread_id='x', turn_id='old', failure_kind='usage_limit')
+                self.assertTrue(store.append(row))
+            self.assertTrue(Store(root).consumed(dict(row, cut_key=['p','s','e','t'])))
+
+
+class Flow(fixture.Handoff):
+    def test_contract_versions(self):
+        self.setup_chain()
+        registry = self.client.capability_registry.return_value
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.execute('ALTER TABLE journal_items ADD COLUMN future')
+            for version in ('1.4.310', '1.4.311', '1.5.0', '2.0.0'):
+                registry.update(version=version, future={})
+                registry['commands'].reverse()
+                capabilities(self.client)
+            db.execute('ALTER TABLE journal_items RENAME COLUMN root TO unknown')
+            with self.assertRaises(orca.Excluded):
+                capabilities(self.client)
+            db.execute('ALTER TABLE journal_items RENAME COLUMN unknown TO root')
+            capabilities(self.client)
+
+    def test_contract_duplicates(self):
+        self.setup_chain()
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.execute("INSERT INTO journal_items SELECT session_id,epoch,'copy',4,NULL,0,'status',"
+                       "owner_fence,NULL,NULL,payload_json,0,0,0 FROM journal_items WHERE kind='status'")
+            args = db, self.sid, 'ep', self.item['thread_id'], self.item['turn_id']
+            self.assertEqual(failure(*args)[0], 'turn1')
+            db.execute("UPDATE journal_items SET owner_fence=3 WHERE root=0")
+            with self.assertRaises(orca.Excluded):
+                failure(*args)
+            db.execute("UPDATE journal_items SET owner_fence=2,payload_json=json_set(payload_json,"
+                       "'$.body.failure.usageLimit.resetsAt',1800000000000) WHERE root=0")
+            with self.assertRaises(orca.Excluded):
+                failure(*args)
+
+    def test_contract_released_worker(self):
+        def released():
+            with closing(sqlite3.connect(self.orch)) as db, db:
+                db.execute("INSERT INTO dispatch_contexts VALUES (?,NULL,'dispatched',NULL,NULL)", (self.sid,))
+            with closing(sqlite3.connect(self.domain)) as db, db:
+                db.execute("ALTER TABLE journal_submission_attempts ADD COLUMN submitted_at")
+                db.execute("UPDATE journal_submission_attempts SET submitted_at=?",
+                           (self.owner['processStartTimeMs'] + 1000,))
+            self.lease.update(claimStatus='released', runtimeFence=3, ownerProcess=None,
+                              deathEvidence=dict(kind='exit-observed', ownerFence=2))
+            self.save_lease()
+        self.setup_chain({**fixture.OFF, fixture.NATIVE: True}, before_poll=released)
+        self.target()
+        self.flow.tick()
+        self.assertEqual(self.flow.rows()[0]['orca_role'], 'structworker')
+        self.assertEqual(self.sends(), 0)
+
+    def test_contract_window_closes_after_claim(self):
+        def approaching():
+            import time
+            with closing(sqlite3.connect(self.domain)) as db, db:
+                db.execute("UPDATE agent_session_records SET record_json=json_set(record_json,"
+                           "'$.usageLimitContinue',json_object('state','scheduled','continueAt',?))",
+                           (int(time.time()*1000) + 90000,))
+        self.after_claim(approaching, settings={**fixture.OFF, fixture.NATIVE: True})
+        self.assertIn('等待 Orca', self.flow.rows()[0]['note'])
+
+    def test_contract_external_link(self):
+        self.setup_chain({**fixture.OFF, fixture.NATIVE: True})
+        with closing(sqlite3.connect(self.profile)) as db, db:
+            space = dict(id='folder', externalConversations=[dict(sessionId=self.sid, source='slack')])
+            db.execute("UPDATE profile_state_documents SET payload=? WHERE domain='folderWorkspaces'",
+                       (json.dumps([space]),))
+        self.flow.tick()
+        self.assertEqual(self.sends(), 0)
+
+    def test_contract_crash_after_claim(self):
+        self.setup_chain()
+        def crash(*args):
+            raise SystemExit()
+        with patch.object(orca, 'recheck_limit', crash), self.assertRaises(SystemExit):
+            self.flow.tick()
+        self.restart()
+        self.flow.tick()
+        row, = self.flow.rows()
+        self.assertTrue(row['unresolved'])
+        self.assertEqual(len(row['cut_key']), 4)
+        self.assertTrue(self.flow.store.consumed(row))
+        self.assertEqual(self.sends(), 0)
+
+    def role_flow(self, expected):
+        def configure():
+            with closing(sqlite3.connect(self.orch)) as db, db:
+                db.execute("INSERT INTO runs VALUES (?,datetime('now'))", (self.sid,))
+                if expected == 'structworker':
+                    db.execute("INSERT INTO dispatch_contexts VALUES (?,NULL,'dispatched',NULL,NULL)", (self.sid,))
+                elif expected != 'ordinary_chat':
+                    db.execute('INSERT INTO bot_conversation_acts_for VALUES (?)', (self.sid,))
+            if expected in ('external_bot_thread', 'local_bot_home'):
+                with closing(sqlite3.connect(self.profile)) as db, db:
+                    bot = dict(id='bot', hostId='local', chatSessionId=self.sid)
+                    link = dict(sessionId=self.sid, bot=dict(kind='bot-chat', botId='bot'))
+                    db.execute("UPDATE profile_state_documents SET payload=? WHERE domain='bots'", (json.dumps([bot]),))
+                    db.execute("UPDATE profile_state_documents SET payload=? WHERE domain='folderWorkspaces'",
+                               (json.dumps([dict(id='folder', externalConversations=[link])]),))
+                if expected == 'external_bot_thread':
+                    with closing(sqlite3.connect(self.domain)) as db, db:
+                        db.execute("INSERT INTO journal_connector_replies VALUES (?,NULL)", (self.sid,))
+                self.client.run.side_effect = lambda *a: (
+                    dict(chats=[dict(id=self.sid, home=True, closed=False)]) if a[0] == 'bot' else self.respond(*a))
+        self.setup_chain({**fixture.OFF, fixture.NATIVE: True}, before_poll=configure)
+        self.target()
+        self.assertEqual(self.flow.rows()[0]['orca_role'], expected)
+        if expected in ('structworker', 'external_bot_thread'):
+            self.flow.tick()
+            self.assertEqual(self.sends(), 0)
+        else:
+            self.done()
+
+    def late_source(self, source):
+        original = self.service.resumer.committed
+        def commit(a, b, _, *args):
+            return original(a, b, source, *args)
+        with patch.object(self.service.resumer, 'committed', commit):
+            self.late_limit(native=True)
+        row, = self.flow.rows()
+        self.assertTrue(row['crossed'])
+        self.assertEqual(row['source'], source)
+        self.assertEqual(self.flow.inspect(row)[0], 'orca')
+
+
+for role in ('ordinary_chat', 'local_bot_home', 'external_bot_thread', 'structworker'):
+    setattr(Flow, 'test_contract_' + role, lambda self, r=role: self.role_flow(r))
+for source in ('auto', 'auto-limit', 'manual', 'relay', 'recovery'):
+    setattr(Flow, 'test_contract_' + source, lambda self, s=source: self.late_source(s))
+
+
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite([loader.loadTestsFromTestCase(Contracts)] + [
+        Flow(n) for n in loader.getTestCaseNames(Flow) if n.startswith('test_contract_')])

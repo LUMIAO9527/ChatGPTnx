@@ -1,4 +1,4 @@
-"""Single-instance writer. The append-only ledger wins over the JSON projection."""
+"""Process-serialized writer. The append-only ledger wins over the JSON projection."""
 import copy
 import hashlib
 import json
@@ -12,6 +12,23 @@ from contextlib import contextmanager
 from .storage import atomic_bytes, load_owned_document
 
 LOCK = threading.RLock()
+
+
+@contextmanager
+def exclusive(path):
+    with path.open('a+b') as stream:
+        stream.seek(0)
+        if os.name == 'nt':
+            import msvcrt
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        yield  # Closing the descriptor releases the lock even on exceptions.
+
+
+def claim_key(row):
+    return tuple(row.get('cut_key') or (row['thread_id'], row['turn_id']))
 
 
 def digest(turn):
@@ -30,7 +47,10 @@ class Store:
         self.data = dict(version=1, work={}, history=[], switches=[], legacy=[], size=0)
         self.recovery_path = None
         self.claims = {}
-        with LOCK:
+        self.aliases = {}
+        self.lock_path = folder / 'continuation.lock'
+        self.depth = 0
+        with self._locked():
             try:
                 saved, self.recovery_path = load_owned_document(self.path)
                 if self.recovery_path:
@@ -53,7 +73,12 @@ class Store:
                 with self.transaction():
                     self._read()
                     for row in self.data['work'].values():
-                        key = row['thread_id'], row['turn_id']
+                        key = claim_key(row)
+                        # A crash between ledger fsync and projection replacement
+                        # leaves a queued row with only the old provider IDs.
+                        if 'cut_key' not in row and key in self.aliases:
+                            key = self.aliases[key]
+                            row['cut_key'] = list(key)
                         if row['state'] == 'sending' or (
                                 row['state'] == 'queued' and key in self.claims):
                             stamp(row, state='failed', note='发送结果待核实', unresolved=True,
@@ -99,20 +124,46 @@ class Store:
         if self.end < self.data['size']:
             raise ValueError()
         self.claims.clear()
+        self.aliases.clear()
         for line in raw[:self.end].splitlines():
             event = json.loads(line)
-            key = event['thread_id'], event['failed_turn_id']
+            key = tuple(event.get('cut_key') or (event['thread_id'], event['failed_turn_id']))
+            alias = event['thread_id'], event['failed_turn_id']
             if event['cause'] in ('manual_ack', 'pre_send_abort'):
                 if self.claims.get(key) != event['claim']:
                     raise ValueError()
                 del self.claims[key]
+                if self.aliases.get(alias) == key:
+                    del self.aliases[alias]
             else:
                 self.claims[key] = event['claim']
+                if event.get('cut_key'):
+                    self.aliases[alias] = key
         self.data['size'] = self.end
 
     @contextmanager
-    def transaction(self):
+    def _locked(self):
         with LOCK:
+            if self.depth:
+                yield True
+                return
+            with exclusive(self.lock_path):
+                self.depth += 1
+                try:
+                    yield False
+                finally:
+                    self.depth -= 1
+
+    @contextmanager
+    def transaction(self):
+        with self._locked() as nested:
+            if not nested and self.path.exists():
+                saved, recovery = load_owned_document(self.path)
+                if recovery or saved.get('version') != 1:
+                    self.blocked = True
+                elif saved != self.data:
+                    self.data.update(saved)
+                    self._read()
             if self.blocked:
                 raise RuntimeError('continuation storage')
             previous = copy.deepcopy(self.data)
@@ -130,19 +181,19 @@ class Store:
 
     def consumed(self, row):
         return (digest(row['turn_id']) in self.data['legacy']
-                or (row['thread_id'], row['turn_id']) in self.claims)
+                or claim_key(row) in self.claims or (row['thread_id'], row['turn_id']) in self.claims)
 
     def append(self, row, *, ack=False, aborted=False):
         """Call inside transaction. A crash after fsync can only lose a send."""
         self._read()
-        key = row['thread_id'], row['turn_id']
+        key = claim_key(row)
         if ack or aborted:
             if not row.get('claim') or self.claims.get(key) != row['claim']:
                 return False
         elif self.consumed(row):
             return False
         claim = row['claim'] if ack or aborted else uuid.uuid4().hex
-        event = dict(thread_id=key[0], failed_turn_id=key[1], occupied_at=time.time(),
+        event = dict(thread_id=row['thread_id'], failed_turn_id=row['turn_id'], cut_key=row.get('cut_key'), occupied_at=time.time(),
                      claim=claim, cause='pre_send_abort' if aborted else 'manual_ack' if ack else row['failure_kind'])
         try:
             with self.ledger.open('r+b') as stream:
