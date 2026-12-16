@@ -234,8 +234,8 @@
     if (config.demo) {
       const requested=Number(new URLSearchParams(window.NX_PREVIEW_QUERY??location.search).get('width'));
       const width=[300,312,327].includes(requested)?requested:size[0];
-      app.style.width=Math.min(width, Math.max(280, window.innerWidth-16))+'px';
-      app.style.height=size[1]+'px';
+      app.style.width=Math.min(width, Math.max(280, window.innerWidth))+'px';
+      app.style.height=Math.min(size[1], Math.max(96, window.innerHeight))+'px';
     } else api('resize_panel',view).catch(()=>{});
   }
   function notify(message,{tone='neutral',duration=5000}={}) {

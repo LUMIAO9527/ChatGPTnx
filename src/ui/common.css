@@ -3,7 +3,7 @@
 html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: transparent; }
 /* Windows shapes the live panel. The browser demo draws its own backdrop. */
 body.live { background: var(--bg); }
-body.demo { min-height: 100vh; padding: 24px; display: grid; place-items: center; isolation: isolate; }
+body.demo { min-height: 100vh; padding: 0; display: grid; place-items: center; isolation: isolate; }
 body.demo::before { content: ''; position: fixed; inset: 0; z-index: -1; background: var(--surface-2); pointer-events: none; }
 :root[data-panel-capture] body.demo { clip-path: inset(var(--panel-capture-inset) round var(--radius-window)); }
 /* Fields and controls inherit the single design family, never a UA default. */
@@ -440,8 +440,6 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 :is(.sheet-body, .account-list, .onboarding-main) { scrollbar-width: none; overscroll-behavior: contain; overflow-anchor: none; }
 :is(.sheet-body, .account-list, .onboarding-main)::-webkit-scrollbar { width: 0; height: 0; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
-@media (max-width: 430px) { body.demo { padding: 8px; } }
-@media (max-width: 312px), (max-height: 458px) { body.demo { padding: 0; } }
 
 /* Relay home: one action-first visual system. */
 .current-card { --quota-slot-height:29px; --quota-slot-gap:9px; position:relative; isolation:isolate; height:var(--account-card-height); min-height:var(--account-card-height); flex:0 0 var(--account-card-height); padding:10px 12px; }

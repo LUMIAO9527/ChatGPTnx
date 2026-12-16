@@ -26,7 +26,7 @@
 .remote-copy small { color:var(--muted); font-size:var(--font-small); line-height:1.35; }
 .remote-picker-content {
   margin-inline:var(--space-6);
-  padding-block:0 var(--space-4);
+  padding-block:0 var(--space-3);
 }
 /* One sliding selection with a real-time state dot per route. */
 .remote-routes.segmented {
@@ -63,10 +63,10 @@
 .remote-retry { justify-content:center; }
 .remote-desktop > .control, .remote-route-detail > .control, .remote-route-actions > .control { flex:none; }
 
-.remote-stage { display:grid; grid-template-rows:274px; align-items:center; }
+.remote-stage { display:grid; grid-template-rows:270px; align-items:center; }
 .remote-stage > * { grid-area:1/1; }
 .remote-pair-content[aria-hidden] { visibility:hidden; }
-#remote-trust { height:16px; font-size:var(--font-caption); }
+#remote-trust { height:16px; margin-top:var(--space-2); font-size:var(--font-caption); }
 .remote-sharing { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .remote-sharing .control { flex:none; }
 .remote-access + .remote-session { margin-top:8px; }
@@ -77,10 +77,10 @@
    14px radius and a dark frame. The address box below shares its width. */
 .remote-pair-content {
   display:grid; grid-template-columns:minmax(0,1fr); width:min(100%,188px);
-  gap:var(--space-3); margin-inline:auto;
+  gap:var(--space-2); margin-inline:auto;
 }
 .remote-qr-card {
-  position:relative; display:grid; justify-items:center; gap:var(--space-3);
+  position:relative; display:grid; justify-items:center; gap:5px;
   padding:var(--space-5); border:1px solid var(--remote-qr-frame);
   border-radius:14px; background:var(--remote-quiet); color:#252932;
   --remote-qr-ink:#252932; --remote-qr-muted:#5b6170; --remote-qr-warn:#9a6415;
@@ -98,6 +98,10 @@
 }
 .remote-qr-image {
   display:block; width:100%; height:100%; min-height:0; object-fit:contain;
+}
+.remote-qr-failed {
+  place-self:center; max-width:100%; padding:0 var(--space-4);
+  color:#303441; font-size:var(--font-small); line-height:1.5; text-align:center;
 }
 .remote-pair-content[data-issuing] .remote-qr-image { filter:blur(10px); opacity:.2; }
 .remote-issuing {

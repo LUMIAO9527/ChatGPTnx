@@ -227,7 +227,7 @@ window.NXRemote = (() => {
         <div id="remote-pair" class="remote-pair-content"${placeholder?' inert data-issuing':pair?'':' inert aria-hidden="true"'}>
           <div class="remote-qr-card" data-expired="${expired}" data-warn="${warn}">
             ${laneBadge()}
-            <div class="remote-qr-slot">${pending?confirmation(pending,locked):qr?`<img class="remote-qr-image" alt="配对二维码" src="${esc(qr)}">`:'二维码生成失败，请复制网址或刷新'}</div>
+            <div class="remote-qr-slot">${pending?confirmation(pending,locked):qr?`<img class="remote-qr-image" alt="配对二维码" src="${esc(qr)}">`:'<span class="remote-qr-failed" role="status">二维码生成失败，请刷新后重新扫码。</span>'}</div>
             <div class="remote-duration" data-warn="${warn}">${tool('refresh','remote-pair','刷新二维码',refreshLocked)}
               <span data-remote-seconds aria-label="配对码有效时间">${seconds()}</span></div>
             ${placeholder?'<span class="remote-issuing" role="status">正在连接中继…</span>':''}
@@ -244,7 +244,7 @@ window.NXRemote = (() => {
           </button>
         </div>
       </div>
-      <div id="remote-trust" class="remote-route-note">${mode==='relay'?'<button type="button" data-action="remote-config">中继地址</button>':localHint?'HTTP 明文，仅限可信局域网。':'手机和电脑需加入同一 Tailscale 私网。'}</div>
+      <div id="remote-trust" class="remote-route-note">${mode==='relay'?'<button type="button" data-action="remote-config">中继设置</button>':localHint?'HTTP 明文，仅限可信局域网。':'手机和电脑需加入同一 Tailscale 私网。'}</div>
     </div>`;
   }
 

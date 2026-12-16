@@ -115,8 +115,9 @@ CASES = [
       settings.click();await wait(60);
       const field=document.querySelector('#relay-url');
       const editing=!!field&&field.value==='https://relay.example.com';
+      const label=document.querySelector('#remote-trust button')?.textContent.trim()==='中继设置';
       document.querySelector('[data-action="remote-cancel-config"]').click();await wait(80);
-      return editing && before==='https://relay.example.com/h/demo-host/demo-slot/'
+      return label && editing && before==='https://relay.example.com/h/demo-host/demo-slot/'
         && document.querySelector('.remote-address-text').textContent===before
         && !!document.querySelector('.remote-qr-image');
     }'''),
@@ -264,6 +265,33 @@ CASES = [
         && !document.querySelector('.remote-pair-tools')
         && Math.abs(document.querySelector('.remote-address').getBoundingClientRect().width - card.getBoundingClientRect().width) < .5
         && getComputedStyle(card.querySelector('.remote-qr-image')).animationName === 'none';
+    }'''),
+    ('remote/qr-failure-copy-and-real-refresh', 'open=remote', r'''async () => {
+      const wait=ms=>new Promise(r=>setTimeout(r,ms));
+      const real=NXDemo.call,pairs=[];
+      let fail=true;
+      NXDemo.call=async(method,action,payload)=>{
+        const result=await real(method,action,payload);
+        if(method!=='remote_connection')return result;
+        if(action==='pair')pairs.push(payload?.mode);
+        if(result.pair&&fail){fail=false;result.pair={...result.pair,qr:''};}
+        return result;
+      };
+      document.querySelector('[data-action="remote-mode"][data-value="wifi"]').click();
+      for(let i=0;i<30&&!document.querySelector('.remote-qr-failed');i++)await wait(50);
+      const slot=document.querySelector('.remote-qr-slot');
+      const message=slot?.querySelector('.remote-qr-failed')?.textContent.trim();
+      const failed=!!message&&!slot.querySelector('.remote-qr-image');
+      const refresh=document.querySelector('.remote-qr-card .remote-duration [data-action="remote-pair"]');
+      const enabled=!!refresh&&!refresh.disabled;
+      refresh?.click();
+      for(let i=0;i<30&&!document.querySelector('.remote-qr-image');i++)await wait(50);
+      const recovered=!!document.querySelector('.remote-qr-image')&&!document.querySelector('.remote-qr-failed');
+      const card=document.querySelector('.remote-qr-card').getBoundingClientRect();
+      NXDemo.call=real;
+      return message==='二维码生成失败，请刷新后重新扫码。' && failed && enabled
+        && recovered && pairs.length===2 && pairs.join(',')==='wifi,wifi'
+        && card.height>0 && Math.abs(document.querySelector('.remote-address').getBoundingClientRect().width-card.width)<.5;
     }'''),
     ('remote/address-box-copies-full-site-without-ticket', 'open=remote',
      'Object.defineProperty(navigator, "clipboard", {value: {writeText: async () => {}}, configurable: true});',
@@ -465,6 +493,31 @@ CASES = [
     }'''),
 ]
 
+FIT = """() => {
+  const rect = selector => {
+    const node = document.querySelector(selector);
+    if (!node) return null;
+    const box = node.getBoundingClientRect();
+    return {left:box.left,top:box.top,right:box.right,bottom:box.bottom,width:box.width,height:box.height};
+  };
+  return {app:rect('#app'),trust:rect('#remote-trust'),session:rect('.remote-session'),
+    card:rect('.remote-qr-card'),address:rect('.remote-address'),slot:rect('.remote-qr-slot'),
+    radius:getComputedStyle(document.querySelector('#app')).borderTopLeftRadius,
+    trustLabel:document.querySelector('#remote-trust button')?.textContent.trim()||''};
+}"""
+
+
+def panel_fits(metrics, width, height):
+    return (metrics['app']['left'] >= -.5 and metrics['app']['top'] >= -.5
+            and metrics['app']['right'] <= width + .5 and metrics['app']['bottom'] <= height + .5
+            and metrics['trust']['bottom'] <= metrics['app']['bottom'] - 8
+            and metrics['session']['bottom'] <= metrics['app']['bottom'] - 1
+            and abs(metrics['slot']['width'] - 152) < .5
+            and abs(metrics['card']['width'] - 188) < .5
+            and abs(metrics['address']['width'] - 188) < .5
+            and abs(metrics['card']['width'] - metrics['address']['width']) < .5
+            and metrics['trustLabel'] == '中继设置')
+
 
 def main(browser_path: Path, output: Path) -> int:
     results = []
@@ -551,6 +604,47 @@ def main(browser_path: Path, output: Path) -> int:
                     errors.append(str(error).splitlines()[0])
                 results.append({'name': name, 'appearance': palette, 'passed': passed and not errors,
                                 'errors': errors})
+                context.close()
+            for width, height in ((311, 455), (312, 458)):
+                context = engine.new_context(viewport={'width': width, 'height': height},
+                                             color_scheme=palette, reduced_motion='reduce')
+                page = context.new_page()
+                errors = []
+                page.on('pageerror', lambda error: errors.append(str(error)))
+                passed = False
+                try:
+                    page.set_content(demo_html('open=remote&appearance=' + palette))
+                    page.wait_for_function('window.NX_CASE_READY', timeout=6000)
+                    page.evaluate('async () => { await NXPreview.refresh(); }')
+                    page.wait_for_selector('.remote-qr-image', timeout=3000)
+                    page.click('[data-value="relay"]')
+                    page.fill('#relay-url', 'https://relay.example.com')
+                    page.click('[data-action="remote-configure-relay"]')
+                    page.wait_for_function(
+                        "document.querySelector('.remote-address-text')?.textContent.startsWith('https://relay.example.com/h/')",
+                        timeout=3000)
+                    page.wait_for_timeout(120)
+                    demo = page.evaluate(FIT)
+                    page.evaluate("""() => {
+                      document.body.className = 'live';
+                      const app = document.querySelector('#app');
+                      app.style.removeProperty('width');
+                      app.style.removeProperty('height');
+                    }""")
+                    page.wait_for_timeout(60)
+                    live = page.evaluate(FIT)
+                    passed = (panel_fits(demo, width, height) and panel_fits(live, width, height)
+                              and abs(demo['app']['width'] - min(312, width)) < .5
+                              and abs(demo['app']['height'] - min(458, height)) < .5
+                              and abs(live['app']['width'] - width) < .5
+                              and abs(live['app']['height'] - height) < .5
+                              and demo['radius'] == '16px')
+                    if not passed:
+                        errors.append(json.dumps({'demo': demo, 'live': live}, ensure_ascii=False))
+                except Exception as error:  # noqa: BLE001 - the report carries the reason
+                    errors.append(str(error).splitlines()[0])
+                results.append({'name': f'remote/panel-fit-{width}x{height}', 'appearance': palette,
+                                'passed': passed and not errors, 'errors': errors})
                 context.close()
     failed = [row for row in results if not row['passed']]
     output.parent.mkdir(parents=True, exist_ok=True)

@@ -51,7 +51,7 @@ def check(browser, output, theme):
     page.wait_for_selector('.remote-route-note:has-text("正在连接中继")')
     page.wait_for_timeout(330)
     assert not page.locator('.remote-route-actions button').count()
-    assert page.inner_text('#remote-trust') == '中继地址'
+    assert page.inner_text('#remote-trust') == '中继设置'
     capture('remote-connecting')
     page.evaluate("window.phase='ready'")
     page.wait_for_selector('.remote-qr-image')
