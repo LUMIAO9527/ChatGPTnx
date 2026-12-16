@@ -270,6 +270,10 @@ def main():
     args = parser.parse_args()
     work = ROOT / '_wip/update-windows' / time.strftime('%Y%m%d-%H%M%S')
     work.mkdir(parents=True)
+    # Sandboxed worktrees can propagate Low integrity to every extracted DLL
+    # and EXE. Model a normal desktop installation for this empty batch only.
+    subprocess.run(['icacls.exe', str(work), '/setintegritylevel', '(OI)(CI)M'],
+                   check=True, creationflags=HIDDEN, stdout=subprocess.DEVNULL)
     scratch = work / 'scratch'
     scratch.mkdir()
     environment = dict(os.environ, TEMP=str(scratch), TMP=str(scratch),
