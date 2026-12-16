@@ -102,7 +102,7 @@ class Continuation:
         identity = facts['account_key']
         # Freshness comes from the same handle as the digest and the identity.
         fence = facts['mtime_ns'] // 1000000
-        models = [dict(thread_id=e['thread_id'], failure_kind=e['failure_kind']) for e in events
+        models = [dict(thread_id=e['thread_id'], failure_kind=e['failure_kind']) for e in events or ()
                   if e.get('failure_kind') == 'model_not_supported']
         fact = dict(operation_id=uuid.uuid4().hex, origin=origin, target=target, source=source,
                     origin_auth_sha=before, target_auth_sha=auth, switch_at=fence / 1000,
@@ -110,10 +110,13 @@ class Continuation:
                     enabled=self.settings()['task_continuation'])
         if switch_started_at is not None:
             fact['switch_started_at'] = switch_started_at
-        validated = {event['revision'] for event in events} if source == 'auto-limit' else None
+        # None denotes quota-only switching. An empty validated subset means
+        # every trigger went stale and must be quarantined.
+        quota_only = source == 'auto-limit' and events is None
+        validated = {event['revision'] for event in events or ()} if source == 'auto-limit' else None
         with self.store.transaction() as data:
             data['switches'].append(fact)
-            for row in data['work'].values():
+            for row in data['work'].values() if not quota_only else ():
                 if (row['state'] == 'queued' and not row.get('target') and row['origin'] == origin
                         and row['origin_auth_sha'] == before):
                     if validated is not None and row['revision'] not in validated:

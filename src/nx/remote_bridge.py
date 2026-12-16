@@ -26,7 +26,7 @@ ACCOUNT_ID = re.compile(r'[0-9a-f]{16}')
 # part accepts every RFC-legal character (including '/', '+', '=' and quotes),
 # so an address is never skipped just for its spelling.
 ADDRESS = re.compile(r'[^\s@]{1,64}@[^\s@,;:<>()\[\]{}"]{1,255}')
-RESUME_STATES = {'resuming': '正在接续', 'waiting_account': '等待账号',
+RESUME_STATES = {'queued': '排队中', 'resuming': '正在接续', 'waiting_account': '等待账号',
                  'failed': '接续失败', 'done': '接续完成'}
 PLAN_LABELS = {'plus': 'Plus', 'pro': 'Pro', 'prolite': 'Pro', 'free': 'Free', 'go': 'Go',
                'team': 'Team', 'business': 'Business', 'enterprise': 'Enterprise', 'edu': 'Edu'}
@@ -86,7 +86,7 @@ def resume_activity(summary):
     if state not in RESUME_STATES:
         return None
     counts = {k: count(summary.get(k)) for k in ('done','failed','blocked','waiting')}
-    if sum(counts.values()) != summary.get('total') or state not in ('done','failed','resuming','waiting_account'):
+    if sum(counts.values()) != summary.get('total') or state not in ('done','failed','resuming','queued','waiting_account'):
         return None
     stamp = summary.get('updated_at')
     return dict(counts, total=sum(counts.values()), phase=state,

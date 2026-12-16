@@ -388,6 +388,8 @@ const sectionRadius=getComputedStyle(document.querySelector('.section-link')).bo
   const resumeScroll=stableScrollRegion(document.querySelector('.settings-body'));
   check('resume/scroll-keeps-width',resumeScroll.every(Boolean),resumeScroll);
   await scenario('resume-waiting');
+  check('resume/home-no-duplicate',!document.querySelector('#home .resume-notice')&&document.querySelector('.relay-label').textContent.includes('等待可用接力账号'));
+  document.querySelector('.account-list .row').click();await wait(150);
   const waitingNotice=document.querySelector('.resume-notice');
   check('resume/waiting-account-banner',waitingNotice?.textContent.includes('暂无可用接力账号'));
   waitingNotice.click();await wait(100);
@@ -395,7 +397,9 @@ const sectionRadius=getComputedStyle(document.querySelector('.section-link')).bo
   expandHistory();await wait(50);
   check('resume/waiting-history-collapses',!historyDisclosure().open);
   NXPreview.home();
-  check('resume/viewing-waiting-does-not-clear-banner',!!document.querySelector('.resume-notice'));
+  check('resume/home-still-no-duplicate',!document.querySelector('#home .resume-notice'));
+  document.querySelector('.account-list .row').click();await wait(150);
+  check('resume/viewing-waiting-keeps-detail-banner',!!document.querySelector('#sheet .resume-notice'));
   await scenario('resume-failed');
   const failure=document.querySelector('.resume-notice');
   check('resume/failure-banner-is-visible',failure?.textContent.includes('任务接续失败 1/3'));

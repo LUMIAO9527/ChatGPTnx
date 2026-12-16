@@ -162,7 +162,10 @@
   const waitForRest=()=>new Promise(resolve=>{
     const start=performance.now();
     function frame(){
-      const active=window.NXLocalMotion?.active()||window.NXUsageMotion?.active()||[...document.getElementById('app').querySelectorAll('*')].some(n=>n.__nxMotionOwned||n.__nxMotionPlaceholder||n.__nxDisclosureOwned||n.__nxMotionRetained||n.__nxPopupActive);
+      const entering=document.getElementById('sheet').getAnimations({subtree:true}).some(a=>
+        (a.pending||a.playState==='running')&&a.effect?.getTiming().iterations!==Infinity&&
+        a.effect.getKeyframes().some(k=>'transform' in k||'translate' in k));
+      const active=entering||window.NXLocalMotion?.active()||window.NXUsageMotion?.active()||[...document.getElementById('app').querySelectorAll('*')].some(n=>n.__nxMotionOwned||n.__nxMotionPlaceholder||n.__nxDisclosureOwned||n.__nxMotionRetained||n.__nxPopupActive);
       if(!active||performance.now()-start>1800)resolve();else requestAnimationFrame(frame);
     }
     requestAnimationFrame(frame);

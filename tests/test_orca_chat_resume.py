@@ -83,9 +83,10 @@ class ModelTests(test_core.Fixture):
             self.assertTrue(policy.available(a, [MODEL]))
 
     def test_switch_and_enqueue_despite_remaining_quota(self):
+        refusal = event()
         self.refresh()
         self.service.set_preferences(dict(auto_relay=True, task_continuation=True))
-        e = register(self.service,event())
+        e = register(self.service, refusal)
         self.assertTrue(self.service.auto_relay_on_usage_limit(A, [e])['accepted'])
         self.wait()
         self.assertEqual(self.accounts.current(), B)

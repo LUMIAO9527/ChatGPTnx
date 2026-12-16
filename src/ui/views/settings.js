@@ -137,7 +137,7 @@ window.NXViews.supportQr = () => ({
 window.NXViews.update = c => {
   const {data,esc,icon}=c,u=data.update||{},status=u.status||'idle';
   const working=['checking','downloading','installing'].includes(status);
-  const blocked=!!(data.adding||data.reauth||data.operation||['switching','resuming'].includes(data.resume?.phase));
+  const blocked=!!(data.adding||data.reauth||data.operation||['switching','resuming','queued'].includes(data.resume?.phase));
   const action=status==='ready'?'install-update':status==='available'||status==='error'&&u.available?'download-update':'check-update';
   const label={checking:'正在检查…',downloading:`下载中 ${Number(u.progress)||0}%`,installing:'正在重启…',ready:'重启并更新',available:'下载更新'}[status]||(status==='error'?'重试':'检查更新');
   const disabled=working||status==='ready'&&blocked||action==='download-update'&&u.installable===false;

@@ -1493,7 +1493,8 @@ class Service:
                     if self.accounts.current() != email:
                         raise RuntimeError('切换后账号身份未匹配；没有标记为成功')
                     operation = self.resumer.committed(previous, email, source, before, expected,
-                                                       valid_events, balance, switch_started_at=switch_started_at)
+                                                       valid_events if failure_events else None, balance,
+                                                       switch_started_at=switch_started_at)
                     if self.state.get('settings')['task_continuation']:
                         self.operation['resume_session_id'] = operation
                     if automatic and valid_events:

@@ -35,7 +35,7 @@
 }
 .remote-routes.segmented::before { transition:transform 230ms var(--ease),width 230ms var(--ease); }
 .remote-routes.segmented[style*="--segment-x"]::before { transition:none; }
-.remote-routes .control { --control-size:var(--height-icon); gap:5px; min-width:0; padding-inline:3px; white-space:nowrap; }
+.remote-routes .control { --control-size:var(--height-icon); gap:5px; min-width:0; padding-inline:4px; white-space:nowrap; }
 .remote-routes .control .icon { width:15px; height:15px; opacity:.85; }
 .segment-dot {
   width:6px; height:6px; flex:0 0 6px; border-radius:50%; background:var(--muted);

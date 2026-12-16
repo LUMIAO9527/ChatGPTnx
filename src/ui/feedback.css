@@ -13,8 +13,9 @@
 .status-bar.success { color: var(--ok); }
 .status-bar > .icon:last-child:not(:first-child) { margin-left: auto; }
 .status-dock { position:absolute; left:16px; right:16px; z-index:12; pointer-events:none; }
+#home:has(> .status-dock:not([hidden])) .roster .account-list:not(:has(> .roster-empty)) { padding-bottom:2px; }
 #home:not(.is-onboarding) > .status-dock:not([hidden]) {
-  --status-height:var(--home-row-height,44px);
+  --status-height:36px; margin-block:-3px;
   position:static; flex:0 0 var(--status-height); height:var(--status-height);
 }
 .status-notification { --status-radius:calc(var(--status-height) * var(--control-radius-ratio));

@@ -92,6 +92,7 @@ def run(browser, baseline, output):
             frame = page.frame_locator('#frame')
             panel = frame.locator('#app')
             expect(frame.locator('#home .current-card')).to_be_visible()
+            expect(frame.locator('html')).to_have_attribute('data-appearance', theme)
             previous_home = capture(panel)
 
             page.goto(next(ROOT.glob('ChatGPTnx-v*.html')).as_uri() + '#home')

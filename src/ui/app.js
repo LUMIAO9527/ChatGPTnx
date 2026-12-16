@@ -195,7 +195,7 @@
   function resumeNotice() {
     const r=data.resume;if(!r)return '';
     const active=['switching','resuming'].includes(r.phase),waiting=r.phase==='waiting_account';
-    if(r.phase==='queued'||(waiting&&(data.auto_relay_email||data.relay_email||data.operation||data.background_refreshing||!data.settings.auto_relay)))return '';
+    if(r.phase==='queued'||(waiting&&((!ui.page&&data.accounts.length&&!data.adding&&!relay())||data.auto_relay_email||data.relay_email||data.operation||data.background_refreshing||!data.settings.auto_relay)))return '';
     const text=waiting?'暂无可用接力账号':active?`任务接续中 ${r.done}/${r.total}`:r.blocked?`未发送 ${r.blocked}/${r.total}`:r.failed?`任务接续失败 ${r.failed}/${r.total}`:`任务接续完成 ${r.done}/${r.total}`;
     return statusBar({text,tone:waiting?'neutral':active?'progress':r.failed||r.blocked?'error':'success',symbol:waiting?'clock':'',action:'resume-details',className:'resume-notice'});
   }
@@ -965,7 +965,7 @@
       case 'hide':if(config.demo){app.style.opacity='.35';notify('演示：窗口已隐藏，点击任意位置恢复');app.onclick=()=>{app.style.opacity='1';app.onclick=null;};}else await api('hide');break;
       case 'dismiss-status':
         dismissedStatus=activeStatusKey;paintNotifications();
-        if(data.resume&&!['switching','resuming','waiting_account'].includes(data.resume.phase)){
+        if(data.resume&&!['switching','resuming','queued','waiting_account'].includes(data.resume.phase)){
           try{await api('mark_resume_seen',data.resume.id);await poll(true);}
           catch(error){notify(error.message||'提示收起未保存，请稍后重试');}
         }

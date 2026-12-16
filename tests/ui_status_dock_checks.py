@@ -14,7 +14,7 @@ PROBE=r'''()=>{
  const problems=[],near=(a,b)=>Math.abs(a-b)<.75;
  if(home&&row){
    if(r(surface.querySelector('.account-list')).bottom>d.top||d.bottom>r(f).top)problems.push('roster-overlap');
-   if(getComputedStyle(note).borderRadius!==getComputedStyle(row).borderRadius)problems.push('third-row-radius-mismatch');
+   if(!near(d.height/sy,36)||r(surface.querySelector('.account-list')).height/sy<94)problems.push('compact-dock-size');
  }else if(!home){
    const footer=f&&!f.hidden&&r(f).height>0;
    if(!near(d.bottom,footer?r(f).top-8*sy:b.bottom-12*sy))problems.push('footer-or-base-inset-mismatch');

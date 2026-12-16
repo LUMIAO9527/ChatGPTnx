@@ -60,7 +60,7 @@ class RelayBalanceTests(unittest.TestCase):
         self.quota(B, 'plus', 40)
         self.refresh()
         from test_orca_chat_resume import register
-        self.assertTrue(self.service.auto_relay_on_usage_limit(A, [register(self.service,event())])['accepted'])
+        self.assertTrue(self.service.auto_relay_on_usage_limit(A, [register(self.service,dict(event(), completed_at=self.now))])['accepted'])
         self.wait()
         self.assertEqual(self.accounts.current(), B)
         self.assertGreater(self.service._balance_after['desktop'], time.monotonic() + 590)
@@ -269,7 +269,7 @@ class RelayBalanceTests(unittest.TestCase):
         svc = self.service
         self.quota(A, 'plus', 0)
         self.refresh()
-        row = register(svc, dict(event(), failure_kind='usage_limit'))
+        row = register(svc, dict(event(), completed_at=self.now, failure_kind='usage_limit'))
         entered, release = Event(), Event()
         preflight = svc._preflight_target
 
@@ -298,7 +298,7 @@ class RelayBalanceTests(unittest.TestCase):
         svc = self.service
         self.quota(A, 'plus', 0)
         self.refresh()
-        row = register(svc, dict(event(), failure_kind='usage_limit'))
+        row = register(svc, dict(event(), completed_at=self.now, failure_kind='usage_limit'))
         svc.resumer.discard_origin(A)
         self.assertEqual(svc.resumer.validate_sources([row]), [])
         self.assertTrue(svc.auto_relay_on_usage_limit(A, [row])['accepted'])
@@ -337,7 +337,7 @@ class RelayBalanceTests(unittest.TestCase):
         self.quota(A, 'plus', 0)
         self.quota(B, 'plus', 0)
         self.refresh()
-        register(svc, dict(event(), failure_kind='usage_limit'))
+        register(svc, dict(event(), completed_at=self.now, failure_kind='usage_limit'))
         self.assertEqual(svc.get_data()['resume']['phase'], 'waiting_account')
         self.quota(B, 'plus', 65)
         svc._refresh(B)
@@ -351,7 +351,7 @@ class RelayBalanceTests(unittest.TestCase):
         from test_orca_chat_resume import event, register
         self.quota(A, 'pro', 72)
         self.refresh()
-        row = register(self.service, dict(event(), failure_kind='usage_limit'))
+        row = register(self.service, dict(event(), completed_at=self.now, failure_kind='usage_limit'))
         self.assertFalse(self.service.auto_relay_on_usage_limit(A, [row])['accepted'])
         self.assertFalse(self.service._relay_still_needed(self.reads[A], self.reads[B], False, [row]))
 
@@ -361,7 +361,7 @@ class RelayBalanceTests(unittest.TestCase):
         svc = self.service
         self.quota(A, 'plus', 0)
         self.refresh()
-        valid = register(svc, dict(event(), failure_kind='usage_limit'))
+        valid = register(svc, dict(event(), completed_at=self.now, failure_kind='usage_limit'))
         stale = dict(valid, thread_id=event()['thread_id'])
         stamp(stale, state='queued')
         with svc.resumer.store.transaction() as data:

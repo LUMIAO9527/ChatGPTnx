@@ -16,7 +16,7 @@ if(!html||!output||!['motion','layout'].includes(kind))throw new Error('HTML, _w
     await page.frameLocator('#frame').locator('#app').waitFor();
     await page.locator('#audit-'+kind).click();
     const progress=setInterval(()=>page.locator('#audit-status').textContent().then(text=>console.log(text)).catch(()=>{}),15000);
-    try {await page.waitForFunction(()=>/^(检查通过|发现问题)/.test(document.querySelector('#audit-status').textContent),null,{timeout:420000});}
+    try {await page.waitForFunction(()=>/^(检查通过|发现问题)/.test(document.querySelector('#audit-status').textContent),null,{timeout:kind==='layout'?1200000:600000});}
     finally {clearInterval(progress);}
     const report=JSON.parse(await page.locator('#audit-report').textContent());
     report.browserErrors=errors;

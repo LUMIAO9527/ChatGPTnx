@@ -16,7 +16,8 @@ def main(browser: Path, output: Path, gallery: Path | None = None) -> int:
         errors, requests = [], []
         page.on('pageerror', lambda e: errors.append(str(e)))
         page.on('request', lambda r: requests.append(r.url))
-        page.set_content((gallery or ROOT / '_wip/gallery/ui-gallery.html').read_text(encoding='utf-8'))
+        url = (gallery or ROOT / '_wip/gallery/ui-gallery.html').resolve().as_uri()
+        page.goto(url)
         def check(name, passed):
             results.append({'name': name, 'passed': bool(passed), 'errors': list(errors)})
         page.locator('article').first.wait_for()
@@ -54,7 +55,7 @@ def main(browser: Path, output: Path, gallery: Path | None = None) -> int:
         check('gallery/scroll-only-filter', count>0 and count<len(CASES) and page.locator('article [data-mode="full"]').count()==count)
         page.locator('article [data-mode="full"]').first.click()
         check('gallery/scroll-image-labelled', '不表示原生窗口会变高' in page.locator('#viewerNote').inner_text())
-        check('gallery/no-external-network', not requests)
+        check('gallery/no-external-network', requests == [url])
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding='utf-8')
     print(f"Gallery: {sum(r['passed'] for r in results)}/{len(results)}")
