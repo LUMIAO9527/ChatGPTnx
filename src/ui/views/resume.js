@@ -15,7 +15,7 @@ window.NXViews.resume = context => {
     const sessions=[...(ui.resumeDetails||[])].sort((a,b)=>b.updated_at-a.updated_at);
     if(!sessions.length)return '<div class="empty"><h3>暂无接续记录</h3></div>';
     const day=new Date();day.setHours(0,0,0,0);
-    const activePhases=['switching','resuming','waiting_account'];
+    const activePhases=['switching','resuming','queued','waiting_account'];
     const groups=[['进行中',sessions.filter(s=>activePhases.includes(s.phase))],
       ['今天',sessions.filter(s=>!activePhases.includes(s.phase)&&s.updated_at*1000>=day.getTime())],
       ['近 7 天',sessions.filter(s=>!activePhases.includes(s.phase)&&s.updated_at*1000<day.getTime())]];

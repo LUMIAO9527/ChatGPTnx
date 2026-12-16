@@ -110,11 +110,15 @@ class Continuation:
                     enabled=self.settings()['task_continuation'])
         if switch_started_at is not None:
             fact['switch_started_at'] = switch_started_at
+        validated = {event['revision'] for event in events} if source == 'auto-limit' else None
         with self.store.transaction() as data:
             data['switches'].append(fact)
             for row in data['work'].values():
                 if (row['state'] == 'queued' and not row.get('target') and row['origin'] == origin
                         and row['origin_auth_sha'] == before):
+                    if validated is not None and row['revision'] not in validated:
+                        stamp(row, state='blocked', note='任务来源已变化')
+                        continue
                     self._ready_account(row, fact)
         self.wake.set()
         return fact['operation_id']
@@ -201,15 +205,21 @@ class Continuation:
             row['crossed'] = True
 
     def validate_sources(self, events):
+        valid = []
         for event in events:
-            if not event.get('revision'):
-                return False
             with LOCK:
-                live = self.store.data['work'].get(event['thread_id'])
-                if not live or live['revision'] != event['revision'] or not self.waiting(live, event['origin']):
-                    return False
-            self._source(event)
-        return True
+                live = self.store.data['work'].get(event.get('thread_id'))
+                if (not live or live.get('paused') or not event.get('revision')
+                        or live['revision'] != event['revision'] or not self.waiting(live, event['origin'])):
+                    continue
+                row = copy.deepcopy(live)
+            try:
+                self._source(row)
+            except Exception as error:
+                self.log.info('relay_source_skipped type=%s', type(error).__name__)
+                continue
+            valid.append(row)
+        return valid
 
     def note_limit_events(self, events, origin, auto_enabled, *, active_since=0, obstacle=None):
         home = self.paths.home
@@ -389,15 +399,13 @@ class Continuation:
         svc = self.service
         result = svc.auto_relay_on_usage_limit(origin, events)
         reason = result.get('reason')
+        if result.get('accepted') or reason == 'busy':
+            return
         changes = {}
         delay = 5
         if reason == 'confirm_quota':
             delay = 15 if svc.refresh(origin, background=True).get('accepted') else 5
         elif reason == 'no_candidate':
-            with self.store.transaction() as data:
-                for row in data['work'].values():
-                    if self.waiting(row, origin) and row['route'] == 'orca':
-                        stamp(row, note='暂无可用账号，等待 Orca 原生接续')
             if not all(e.get('refreshed') for e in events):
                 changes['refreshed'] = bool(svc.refresh(background=True).get('accepted'))
             else:
@@ -408,8 +416,12 @@ class Continuation:
             changes['paused'] = True
         elif reason in ('quota_available', 'source_rejected'):
             delay = 60
-        if not result.get('accepted'):
-            self.update_wait(origin, wake_at=time.time()+delay, **changes)
+        with self.store.transaction() as data:
+            for event in events:
+                row = data['work'].get(event['thread_id'])
+                if (row and self.waiting(row, origin) and row['revision'] == event.get('revision')
+                        and row['wake_at'] == event.get('wake_at')):
+                    stamp(row, wake_at=time.time()+delay, **changes)
 
     def _limit_switch(self, item):
         with LOCK:
@@ -743,19 +755,23 @@ class Continuation:
             if details:
                 group['items'].append(self._display(r, meta.get(r['thread_id'], {})))
         for g in groups.values():
-            g['phase'] = (('resuming' if g['target'] else 'waiting_account') if g['waiting'] else
+            g['phase'] = (('resuming' if g['target'] else 'queued') if g['waiting'] else
                           'failed' if g['failed'] or g['blocked'] else 'done')
         return list(groups.values())
 
     def details(self):
         return self.groups(True)
 
-    def summary(self):
+    def summary(self, unavailable_origin=None):
         groups = self.groups()
         for g in groups:
             if g['waiting']:
+                if g['phase'] == 'queued':
+                    if not unavailable_origin or g['origin'] != unavailable_origin or g['seen']:
+                        continue
+                    g['phase'] = 'waiting_account'
                 return g
-        if groups and not groups[0]['seen'] and time.time()-groups[0]['updated_at'] < 300:
+        if groups and not groups[0]['waiting'] and not groups[0]['seen'] and time.time()-groups[0]['updated_at'] < 300:
             return groups[0]
 
     def mark_seen(self, key):

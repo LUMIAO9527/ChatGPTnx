@@ -62,9 +62,6 @@ window.NXFeedback = (() => {
     function clear() {for(const entry of entries.values())clock.clearTimeout(entry.timer);entries.clear();paint();}
     return {begin,finish,paint,clear};
   }
-  /* A single out-of-flow dock. Home uses the third roster row's whole box.
-     Other pages clear their actual action footer or use the base inset.
-     Only scroll reachability is extended. No content node is inserted in flow. */
   function createDock({root,changed=()=>{}}) {
     const host=document.createElement('div');
     host.className='status-region status-dock';host.hidden=true;
@@ -100,19 +97,18 @@ window.NXFeedback = (() => {
       const footer=surface.querySelector(':scope > footer');
       if(footerTarget!==footer){if(footerTarget)resize.unobserve(footerTarget);footerTarget=footer;if(footerTarget)resize.observe(footerTarget,{box:'border-box'});}
       const footerVisible=footer&&!footer.hidden&&footer.getBoundingClientRect().height>0;
-      if(surface.id==='home'&&!surface.classList.contains('is-onboarding')&&footerVisible) {
-        bottom=number('--status-home-bottom',52);
-        host.style.setProperty('--status-height',number('--home-row-height',44)+'px');
-        const row=surface.querySelector('.account-list > .row:nth-child(3)');
-        if(row&&viewport) {
-          const r=row.getBoundingClientRect(),sx=bounds.width/surface.offsetWidth,sy=bounds.height/surface.offsetHeight;
-          // Preserve the third row's unscrolled box, including preview scaling.
-          bottom=(bounds.bottom-r.bottom)/sy-viewport.scrollTop;
-          host.style.left=(r.left-bounds.left)/sx+'px';
-          host.style.right=(bounds.right-r.right)/sx+'px';
-          host.style.setProperty('--status-height',row.offsetHeight+'px');
-        }
-      }else if(footerVisible) {
+      if(surface.id==='home'&&!surface.classList.contains('is-onboarding')) {
+        host.style.removeProperty('bottom');
+        host.style.removeProperty('left');
+        host.style.removeProperty('right');
+        host.classList.remove('yields-to-focus');
+        host.removeAttribute('aria-hidden');
+        const focused=document.activeElement;
+        if(!host.hidden&&viewport?.contains(focused)&&focused!==viewport)
+          focused.scrollIntoView({block:'nearest'});
+        return;
+      }
+      if(footerVisible) {
         // Every persistent footer owns its space; footerless pages use the base inset.
         bottom=(bounds.bottom-footer.getBoundingClientRect().top)/(bounds.height/surface.offsetHeight)+8;
       }
@@ -120,6 +116,7 @@ window.NXFeedback = (() => {
       revealFocus();
     }
     function reserveScroll() {
+      if(surface?.matches('#home:not(.is-onboarding)'))return;
       if(!viewport||viewport.querySelector(':scope > .roster-empty'))return;
       if(host.hidden||host.inert||!host.querySelector('.status-notification')){clearRunway();return;}
       if(fixedDetail()){clearRunway(true);return;}
@@ -140,7 +137,8 @@ window.NXFeedback = (() => {
       const moved=next!==surface||viewport!==nextViewport;
       const held=holdRunway&&next===surface;
       if(moved){clearRunway(true);surface=next;viewport=nextViewport;}
-      if(host.parentElement!==next)next.append(host);
+      const footer=next.matches('#home:not(.is-onboarding)')?next.querySelector(':scope > footer'):null;
+      if(host.parentElement!==next||host.nextElementSibling!==footer)next.insertBefore(host,footer);
       const wasHidden=host.hidden;
       if(window.NXDisclosure)window.NXDisclosure.popup(host,html,{reappear:moved});
       else {if(host.innerHTML!==html)host.innerHTML=html;host.hidden=!html;}

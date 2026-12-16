@@ -241,6 +241,7 @@ class Service:
         self.last_result = None
         self.recent_results = []
         self._relay_wait_refresh_after = 0.0
+        self._roster_schedule = None
         self._relay_wait_attempt_after = 0.0
         self.model_relay = ModelRelay(self.state)
         self.auto_relay_attempt = None
@@ -498,6 +499,14 @@ class Service:
         ranked_all = relay_candidates(accounts, None)
         # One exclusion set for both the suggestion and the automatic action.
         recommended, automatic = relay_choices(accounts, current_email, settings, self.model_relay)
+        origin = next((a for a in accounts if a['email'] == current_email), {})
+        unavailable = (current_email and settings.get('auto_relay') and current_email not in excluded
+                       and not raw_op and not add_state and not self.state.get('reauth')
+                       and not recommended and not automatic and fresh_windows(origin)
+                       and relay_exhaustion(origin) and origin.get('quota_credential')
+                       and origin['quota_credential'] == fingerprint(self.paths.auth)
+                       and all(a['email'] in excluded or fresh_windows(a) or a.get('paused')
+                               or a.get('error_code') == 'reauth_required' for a in accounts))
         return {'version': APP_VERSION, 'updated': cache.get('updated'), 'accounts': accounts,
                 'monitor_health': self.diagnostics.snapshot()['monitor'],
                 'current': current_email, 'operation': op,
@@ -525,7 +534,7 @@ class Service:
                 'vault': self.vault_public(),
                 'vault_error': self.vault_error,
                 'mfa_pending': self.mfa_public(),
-                'resume': self.resumer.summary()}
+                'resume': self.resumer.summary(current_email if unavailable else None)}
 
     # ---- account vault -------------------------------------------------
     def vault_public(self):
@@ -1165,7 +1174,19 @@ class Service:
         self.state.change('cache', merge)
         return copy.deepcopy(stored)
 
-    def _refresh(self, targets=None, cancel=None, recover_network=False, preflight=False):
+    def _roster_due(self, interval, updated):
+        now = time.monotonic()
+        schedule = self._roster_schedule
+        if not schedule or schedule[0] != interval:
+            elapsed = max(0, time.time() - (updated or 0))
+            self._roster_schedule = (interval, now + max(0, interval - elapsed))
+        return now >= self._roster_schedule[1]
+
+    def _schedule_roster(self, success):
+        interval = max(60, int(self.state.get('settings')['poll_minutes']) * 60)
+        self._roster_schedule = (interval, time.monotonic() + (interval if success else min(interval, 300)))
+
+    def _refresh(self, targets=None, cancel=None, recover_network=False, preflight=False, *, roster=False):
         emails = self.accounts.all()
         current = self.accounts.current()
         if targets is None:
@@ -1223,10 +1244,13 @@ class Service:
                 # Recover the connection once before querying the remaining roster.
                 if (cancel and cancel.is_set()) or (probe and not results.get(probe, {}).get('ok')):
                     break
-        full = set(targets) == set(emails) and len(results) == len(targets) and not (cancel and cancel.is_set())
+        full = (roster and len(results) == len(targets) and not (cancel and cancel.is_set())
+                and any(a.get('ok') for a in results.values()))
         self.state.change('cache', lambda cache: {**cache, 'current': self.accounts.current(),
-            'updated': int(time.time()) if full and any(a.get('ok') for a in results.values())
+            'updated': int(time.time()) if full
                        else cache.get('updated')})
+        if full:
+            self._schedule_roster(True)
         if current in targets and self.resumer.has_limit_origin(current):
             self.resumer.update_wait(current, wake_at=0, refreshed=True)
         return results
@@ -1242,10 +1266,15 @@ class Service:
             targets = [e for e in ([email] if email else self.accounts.all())
                        if self._query_ready(e, current)]
             if not targets:
+                if email is None:
+                    self._schedule_roster(False)
                 return {'ok': True, 'accepted': False, 'reason': 'query_paused'}
         cancel = threading.Event()
         def work():
-            results = self._refresh(targets, cancel, recover_network=not background)
+            if email is None:
+                # Reserve a retry even if the batch is interrupted or raises.
+                self._schedule_roster(False)
+            results = self._refresh(targets, cancel, recover_network=not background, roster=email is None)
             if results and not any(a.get('ok') for a in results.values()):
                 raise RuntimeError('额度查询未完成，请稍后刷新')
         return self.begin('refresh', email, work,
@@ -1428,8 +1457,7 @@ class Service:
                     # a protected snapshot must be hashed after unwrapping or the
                     # post-switch check can never match the live plaintext auth.json.
                     expected = content_fingerprint(self.paths.snapshot(email))
-                    if automatic and failure_events and not self.resumer.validate_sources(failure_events):
-                        raise RuntimeError('任务来源已变化')
+                    valid_events = self.resumer.validate_sources(failure_events) if failure_events else ()
                     if relay_wait_id:
                         # Cancellation remains effective during online preflight.
                         with self.lock:
@@ -1446,8 +1474,9 @@ class Service:
                                        if a.get('email') == previous), {})
                         if (not expected_auth or origin.get('quota_credential') != expected_auth
                                 or fingerprint(self.paths.auth) != expected_auth
+                                or (failure_events and not valid_events and not relay_exhaustion(origin))
                                 or not fresh_windows(origin)
-                                or not self._relay_still_needed(origin, target, balance, failure_events)):
+                                or not self._relay_still_needed(origin, target, balance, valid_events)):
                             raise RuntimeError('当前账号或额度已变化')
                         valid_until = min(
                             min(account['fetched_at'] + 600,
@@ -1464,13 +1493,13 @@ class Service:
                     if self.accounts.current() != email:
                         raise RuntimeError('切换后账号身份未匹配；没有标记为成功')
                     operation = self.resumer.committed(previous, email, source, before, expected,
-                                                       failure_events, balance, switch_started_at=switch_started_at)
+                                                       valid_events, balance, switch_started_at=switch_started_at)
                     if self.state.get('settings')['task_continuation']:
                         self.operation['resume_session_id'] = operation
-                    if automatic and failure_events:
-                        self.model_relay.switched(failure_events)
+                    if automatic and valid_events:
+                        self.model_relay.switched(valid_events)
                     if balance or (automatic and any(e.get('failure_kind') == 'model_not_supported'
-                                                    for e in failure_events or ())):
+                                                    for e in valid_events or ())):
                         self._balance_after['desktop'] = time.monotonic() + 600
                     self._observe_desktop_account()
                     self._record_current()
@@ -1492,6 +1521,8 @@ class Service:
     def _relay_still_needed(self, origin, target, balance, events):
         if balance:
             return balance_target(origin, target, time.time(), self.model_relay) and relay_idle(self.paths.home)
+        if relay_plan(origin) == 'pro' and relay_plan(target) == 'plus' and not relay_exhaustion(origin):
+            return False
         models = [e.get('rejected_model') for e in events
                   if e.get('failure_kind') == 'model_not_supported']
         if models:
@@ -1781,6 +1812,9 @@ class Service:
         # A model refusal is independent of the source quota percentage.
         # Keep credential identity and quota freshness guards for every switch.
         exhausted = relay_exhaustion(account) if confirmed else []
+        if confirmed and relay_plan(account) == 'pro' and not exhausted:
+            peers = {a['email'] for a in data['accounts'] if relay_plan(a) == 'pro'}
+            targets = [email for email in targets if email in peers]
         limited = confirmed and (bool(models) or exhausted or pro_limit(account, events) or relay_plan(account) == 'free')
         if confirmed and not limited and refused(account):
             self._record_rejection(account)
@@ -2935,7 +2969,7 @@ class Service:
                 relay = self.auto_relay_if_needed() if settings.get('auto_relay') else {}
                 if self.operation or relay.get('accepted') or relay.get('reason') == 'refreshing_candidates':
                     pass
-                elif now - (cache.get('updated') or 0) >= interval:
+                elif self._roster_due(interval, cache.get('updated')):
                     self.refresh(background=True)
                 elif (settings.get('auto_relay') and account and account.get('ok')
                       and any(isinstance(w.get('used'), (int, float))

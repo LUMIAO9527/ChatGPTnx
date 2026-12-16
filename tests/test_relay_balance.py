@@ -247,8 +247,136 @@ class RelayBalanceTests(unittest.TestCase):
         self.wait()
         self.assertEqual(self.accounts.current(), B)
 
+    def test_week_only_prolite_is_paid_but_never_balanced(self):
+        from nx.core import automatic_targets
+        from nx.quota_policy import balance_target, paid_target
+        self.quota(B, 'prolite', 55)
+        target = self.reads[B]
+        target['windows'] = target['windows'][1:]
+        self.assertTrue(paid_target(target, self.now))
+        for plan in ('plus', 'free', 'pro'):
+            self.quota(A, plan, 10)
+            self.assertEqual(automatic_targets(list(self.reads.values()), A, {}), [B])
+            self.assertFalse(automatic_targets(list(self.reads.values()), A, {'auto_relay_excluded': [B]}))
+            self.assertFalse(balance_target(self.reads[A], target, self.now))
+            self.assertFalse(balance_target(target, self.reads[A], self.now))
+        target['windows'][0]['used'] = 100
+        self.assertFalse(paid_target(target, self.now))
+
+    def test_preflight_reentry_and_refresh_do_not_revoke_source(self):
+        from threading import Event
+        from test_orca_chat_resume import event, register
+        svc = self.service
+        self.quota(A, 'plus', 0)
+        self.refresh()
+        row = register(svc, dict(event(), failure_kind='usage_limit'))
+        entered, release = Event(), Event()
+        preflight = svc._preflight_target
+
+        def barrier(*args):
+            entered.set()
+            release.wait(5)
+            return preflight(*args)
+
+        with patch.object(svc, '_preflight_target', barrier), patch.object(svc, 'runner', wraps=svc.runner) as run:
+            self.assertTrue(svc.auto_relay_on_usage_limit(A, [row])['accepted'])
+            try:
+                self.assertTrue(entered.wait(3))
+                time.sleep(1)
+                svc.resumer.relay_due()
+                svc.resumer.update_wait(A, wake_at=0, refreshed=True)
+                self.assertEqual(svc.resumer.rows()[0]['revision'], row['revision'])
+                self.assertIsNone(svc.get_data()['resume'])
+            finally:
+                release.set()
+            self.wait()
+            self.assertEqual(self.accounts.current(), B, svc.last_error)
+            self.assertEqual(sum('-To' in c.args for c in run.call_args_list), 1)
+
+    def test_retired_source_only_switches_on_independent_exhaustion(self):
+        from test_orca_chat_resume import event, register
+        svc = self.service
+        self.quota(A, 'plus', 0)
+        self.refresh()
+        row = register(svc, dict(event(), failure_kind='usage_limit'))
+        svc.resumer.discard_origin(A)
+        self.assertEqual(svc.resumer.validate_sources([row]), [])
+        self.assertTrue(svc.auto_relay_on_usage_limit(A, [row])['accepted'])
+        self.wait()
+        self.assertEqual(self.accounts.current(), B, svc.last_error)
+        self.assertFalse(svc.resumer.rows()[0].get('target'))
+
+    def test_roster_clock_skips_paused_and_backs_off(self):
+        svc = self.service
+        for i in range(8):
+            self.quota(f'extra{i}@example.com', 'plus', 90)
+        with patch.object(svc, '_query_ready', side_effect=lambda email, current: email != B):
+            self.assertTrue(svc.refresh(background=True)['accepted'])
+            self.wait()
+            cache = svc.state.get('cache')
+            self.assertTrue(cache['updated'])
+            self.assertEqual(len(cache['accounts']), 9)
+            interval, due = svc._roster_schedule
+            self.assertEqual(interval, 600)
+            with patch('nx.core.time.monotonic', return_value=due-1):
+                self.assertFalse(svc._roster_due(interval, 0))
+            with patch('nx.core.time.monotonic', return_value=due):
+                self.assertTrue(svc._roster_due(interval, 0))
+            svc.state.change('cache', lambda old: dict(old, updated=123))
+            svc._refresh(list(self.reads))
+            self.assertEqual(svc.state.get('cache')['updated'], 123)
+            self.query.run = lambda email, *args, **kw: dict(email=email, ok=False)
+            self.assertTrue(svc.refresh(background=True)['accepted'])
+            self.wait()
+            self.assertEqual(svc.state.get('cache')['updated'], 123)
+            self.assertGreater(svc._roster_schedule[1], time.monotonic()+60)
+
+    def test_wait_notice_requires_verified_empty_pool_and_clears_on_recovery(self):
+        from test_orca_chat_resume import event, register
+        svc = self.service
+        self.quota(A, 'plus', 0)
+        self.quota(B, 'plus', 0)
+        self.refresh()
+        register(svc, dict(event(), failure_kind='usage_limit'))
+        self.assertEqual(svc.get_data()['resume']['phase'], 'waiting_account')
+        self.quota(B, 'plus', 65)
+        svc._refresh(B)
+        self.assertIsNone(svc.get_data()['resume'])
+        self.quota(B, 'plus', 0)
+        self.quota(A, 'plus', 0, allowed=True)
+        self.refresh()
+        self.assertIsNone(svc.get_data()['resume'])
+
+    def test_recent_pro_event_cannot_downgrade_to_plus(self):
+        from test_orca_chat_resume import event, register
+        self.quota(A, 'pro', 72)
+        self.refresh()
+        row = register(self.service, dict(event(), failure_kind='usage_limit'))
+        self.assertFalse(self.service.auto_relay_on_usage_limit(A, [row])['accepted'])
+        self.assertFalse(self.service._relay_still_needed(self.reads[A], self.reads[B], False, [row]))
+
+    def test_mixed_sources_only_bind_valid_revisions(self):
+        from test_orca_chat_resume import event, register
+        from nx.continuation_store import stamp
+        svc = self.service
+        self.quota(A, 'plus', 0)
+        self.refresh()
+        valid = register(svc, dict(event(), failure_kind='usage_limit'))
+        stale = dict(valid, thread_id=event()['thread_id'])
+        stamp(stale, state='queued')
+        with svc.resumer.store.transaction() as data:
+            data['work'][stale['thread_id']] = stale
+        self.assertEqual(svc.resumer.validate_sources([stale, valid]), [valid])
+        self.assertTrue(svc.auto_relay_on_usage_limit(A, [stale, valid])['accepted'])
+        self.wait()
+        rows = {row['thread_id']: row for row in svc.resumer.rows()}
+        self.assertEqual(rows[valid['thread_id']]['target'], B)
+        self.assertEqual(rows[stale['thread_id']]['state'], 'blocked')
+        self.assertFalse(rows[stale['thread_id']].get('target'))
+
     def test_recent_pro_limit_can_precede_percentages(self):
         self.quota(A, 'pro', 72)
+        self.quota(B, 'pro', 100)
         self.refresh()
         event = {'thread_id': '67cc833f-6330-5bae-a638-9232b5ddfa21',
                  'turn_id': '42d1e863-8084-556e-a03c-d7c800c7055b', 'completed_at': self.now - 900}

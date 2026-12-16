@@ -647,7 +647,7 @@ class ChatTests(test_core.Fixture):
             self.assertEqual(self.flow.rows()[0]['state'],'queued')
         before = fingerprint(self.paths.auth)
         self.runner('-To',B)
-        self.flow.committed(A,B,'auto-limit',before,fingerprint(self.paths.auth),[self.item],False)
+        self.flow.committed(A,B,'auto-limit',before,fingerprint(self.paths.auth),self.flow.rows(),False)
         if not crossed:
             self.lease['runtimeFence']=3
             self.owner['processStartTimeMs']=int(time.time()*1000)+100

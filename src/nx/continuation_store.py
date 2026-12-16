@@ -36,7 +36,10 @@ def digest(turn):
 
 
 def stamp(row, **changes):
-    row.update(changes, updated_at=time.time(), revision=uuid.uuid4().hex)
+    # Scheduling and display changes do not revoke a source checked by preflight.
+    if changes.keys() - {'wake_at', 'refreshed', 'scheduled_at', 'seen', 'note'} or 'revision' not in row:
+        row['revision'] = uuid.uuid4().hex
+    row.update(changes, updated_at=time.time())
 
 
 class Store:

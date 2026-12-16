@@ -389,7 +389,7 @@ const sectionRadius=getComputedStyle(document.querySelector('.section-link')).bo
   check('resume/scroll-keeps-width',resumeScroll.every(Boolean),resumeScroll);
   await scenario('resume-waiting');
   const waitingNotice=document.querySelector('.resume-notice');
-  check('resume/waiting-account-banner',waitingNotice?.textContent.includes('等待可用接力账号 0/2'));
+  check('resume/waiting-account-banner',waitingNotice?.textContent.includes('暂无可用接力账号'));
   waitingNotice.click();await wait(100);
   check('resume/waiting-task-rows',historyDisclosure().open&&records().length===2&&records().every(row=>row.querySelector('.state-waiting')));
   expandHistory();await wait(50);

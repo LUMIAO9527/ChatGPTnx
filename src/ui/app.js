@@ -195,7 +195,8 @@
   function resumeNotice() {
     const r=data.resume;if(!r)return '';
     const active=['switching','resuming'].includes(r.phase),waiting=r.phase==='waiting_account';
-    const text=waiting?`等待可用接力账号 ${r.done}/${r.total}`:active?`任务接续中 ${r.done}/${r.total}`:r.blocked?`未发送 ${r.blocked}/${r.total}`:r.failed?`任务接续失败 ${r.failed}/${r.total}`:`任务接续完成 ${r.done}/${r.total}`;
+    if(r.phase==='queued'||(waiting&&(data.auto_relay_email||data.relay_email||data.operation||data.background_refreshing||!data.settings.auto_relay)))return '';
+    const text=waiting?'暂无可用接力账号':active?`任务接续中 ${r.done}/${r.total}`:r.blocked?`未发送 ${r.blocked}/${r.total}`:r.failed?`任务接续失败 ${r.failed}/${r.total}`:`任务接续完成 ${r.done}/${r.total}`;
     return statusBar({text,tone:waiting?'neutral':active?'progress':r.failed||r.blocked?'error':'success',symbol:waiting?'clock':'',action:'resume-details',className:'resume-notice'});
   }
   function notice() {
@@ -204,7 +205,7 @@
     if(data.adding)return statusBar({text:'正在添加账号，返回完成',action:'add',symbol:'user'});
     if(data.operation&&data.operation.kind!=='refresh')return statusBar({text:data.operation.phase,tone:'progress'});
     if(data.monitor_health?.state==='degraded')return statusBar({text:'任务监控暂不可用 · 正在延迟重试',tone:'warning'});
-    if(data.resume)return resumeNotice();
+    const resume=resumeNotice();if(resume)return resume;
     if(data.last_error)return statusBar({text:data.last_error.message||'上次操作未完成',tone:'error'});
     if(data.relay_wait&&!(ui.page==='detail'&&ui.email===data.relay_wait.email)){
       const waiting=data.accounts.find(a=>a.email===data.relay_wait.email);

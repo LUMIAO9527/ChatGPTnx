@@ -13,8 +13,7 @@ PROBE=r'''()=>{
  const f=surface.querySelector(':scope > footer'),row=surface.querySelector('.account-list > .row:nth-child(3)'),home=surface.id==='home'&&!surface.classList.contains('is-onboarding');
  const problems=[],near=(a,b)=>Math.abs(a-b)<.75;
  if(home&&row){
-   const a=r(row),scroll=surface.querySelector('.account-list').scrollTop*sy;
-   if(!near(d.left,a.left)||!near(d.width,a.width)||!near(d.top,a.top+scroll)||!near(d.height,a.height))problems.push('third-row-box-mismatch');
+   if(r(surface.querySelector('.account-list')).bottom>d.top||d.bottom>r(f).top)problems.push('roster-overlap');
    if(getComputedStyle(note).borderRadius!==getComputedStyle(row).borderRadius)problems.push('third-row-radius-mismatch');
  }else if(!home){
    const footer=f&&!f.hidden&&r(f).height>0;
@@ -64,7 +63,7 @@ async def run(browser,output,all_cases):
                         await page.evaluate('NXPreview.refresh()');record['problems']+=(await page.evaluate(PROBE))['problems']
                     footer=page.locator('#sheet:not([hidden]) > footer')
                     if await footer.count():
-                        await footer.evaluate("n=>n.style.paddingTop='26px'");await page.wait_for_timeout(70)
+                        await footer.evaluate("n=>n.style.paddingTop='26px'");await page.evaluate('()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))')
                         record['problems']+=['footer-resize:'+x for x in (await page.evaluate(PROBE))['problems']]
                     record['problems']+=errors
                 except Exception as e:record['problems'].append(str(e))

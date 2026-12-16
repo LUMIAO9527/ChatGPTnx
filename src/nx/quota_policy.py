@@ -189,6 +189,8 @@ def paid_target(account, now):
     if (refused(account) or account.get('paused') or account.get('locked')
             or (number(retry) and retry > now)):
         return False
+    if str(account.get('plan')).strip().casefold() == 'prolite' and not quota_window(account, 300):
+        return len(account['windows']) == 1 and (quota_window(account, 10080) or {}).get('used', 100) < 100
     return all((quota_window(account, minutes) or {}).get('used', 100) < 100
                for minutes in (300, 10080))
 
@@ -199,6 +201,7 @@ def balance_target(origin, target, now, model_relay=None):
         return False
     plan = relay_plan(origin)
     if (relay_plan(target) != plan or not paid_target(origin, now) or not paid_target(target, now)
+            or not all(quota_window(a, m) for a in (origin, target) for m in (300, 10080))
             or quota_window(target, 300)['used'] > 80):
         return False
     current = quota_window(origin, 10080)

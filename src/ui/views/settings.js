@@ -45,7 +45,7 @@ window.NXSettingsContent = (()=>{
       +'<span id="form-error" class="field-feedback" role="alert"></span>';
   }
 
-  const activeResumePhases=new Set(['switching','resuming','waiting_account']);
+  const activeResumePhases=new Set(['switching','resuming','queued','waiting_account']);
   function resumeClearControl(c) {
     const {ui,icon,actionButton}=c;
     if(!(ui.resumeDetails||[]).some(s=>!activeResumePhases.has(s.phase)))return '';

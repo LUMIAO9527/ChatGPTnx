@@ -337,7 +337,7 @@ window.NXDemo = (() => {
         return {ok:true,removed:before-state.vault.length};
       }
       case 'dismiss_error':if(state.last_error?.id===email)state.last_error=null;return {ok:true};
-      case 'clear_resume_history':resumeDetails=resumeDetails.filter(s=>['switching','resuming','waiting_account'].includes(s.phase));if(state.resume&&!['switching','resuming','waiting_account'].includes(state.resume.phase))state.resume=null;return {ok:true};
+      case 'clear_resume_history':resumeDetails=resumeDetails.filter(s=>['switching','resuming','queued','waiting_account'].includes(s.phase));if(state.resume&&!['switching','resuming','queued','waiting_account'].includes(state.resume.phase))state.resume=null;return {ok:true};
       case 'get_resume_details':return clone(resumeDetails).map(s=>{
         for(const i of s.items){
           i.revision=s.id+'-'+i.thread_id+'-'+i.state;
@@ -350,7 +350,7 @@ window.NXDemo = (() => {
         s.waiting=s.items.length-s.done-s.failed-s.blocked;
         return s;
       });
-      case 'mark_resume_seen':if(state.resume?.id===email&&!['switching','resuming','waiting_account'].includes(state.resume.phase))state.resume=null;return {ok:true};
+      case 'mark_resume_seen':if(state.resume?.id===email&&!['switching','resuming','queued','waiting_account'].includes(state.resume.phase))state.resume=null;return {ok:true};
       case 'open_resume_task':return {ok:true};
       case 'retry_resume_task':{
         const session=resumeDetails.find(s=>s.items.some(i=>s.id+'-'+i.thread_id+'-'+i.state===email));
@@ -525,6 +525,7 @@ window.NXDemo = (() => {
     if(which==='resume-waiting'){
       const origin=state.accounts[0].email;
       state.settings.auto_relay=true;
+      for(const account of state.accounts)for(const w of account.windows||[])w.used=100;
       state.resume={id:'waiting:'+origin,phase:'waiting_account',done:0,failed:0,total:2};
       resumeDetails=[{id:state.resume.id,origin,target:null,phase:'waiting_account',updated_at:sec(),scheduled_at:sec()+5*3600,items:[
         {thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa21',title:'等待账号的任务 A',state:'waiting',reason:''},

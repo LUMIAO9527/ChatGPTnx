@@ -44,7 +44,9 @@ def check(browser, quota):
     assert header[:3] == [45, 0, '8px'] and '6px' in header[3], header
     for route in ('purchase', 'update', 'relay-accounts'):
         show(route)
-        assert origin() == header, (route, origin())
+        # Fade opacity depends on overflow. Compare the shared geometry.
+        actual = origin()
+        assert actual[:3] == header[:3] and '6px' in actual[3] and '8px' in actual[3], (route, actual)
     show('')
     page.evaluate("""quota=>{
       const original=NXDemo.call;
@@ -57,7 +59,7 @@ def check(browser, quota):
           await held;
           const managed=r.rows.filter(row=>row.platform==='antigravity');
           if(quota)managed.find(row=>row.active).quota=quota;
-          if(window.hasHistory)managed.find(row=>!row.active).quota=managed.find(row=>row.active).quota;
+          managed.find(row=>!row.active).quota=window.hasHistory?managed.find(row=>row.active).quota:null;
           if(window.official)Object.assign(r.rows.find(row=>row.platform==='dsh'),
             {route:'official',balances:[{currency:'CNY',amount:'12.00'},{currency:'USD',amount:'2.00'}]});
         }

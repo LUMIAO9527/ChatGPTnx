@@ -94,7 +94,7 @@ def run(browser, baseline, output):
             expect(frame.locator('#home .current-card')).to_be_visible()
             previous_home = capture(panel)
 
-            page.goto((ROOT / 'ChatGPTnx-v2.0.1.html').as_uri() + '#home')
+            page.goto(next(ROOT.glob('ChatGPTnx-v*.html')).as_uri() + '#home')
             page.locator(f'[data-theme="{theme}"]').click()
             page.locator('#focus-panel').click()
             expect(frame.locator('html')).to_have_attribute('data-appearance', theme)

@@ -82,6 +82,9 @@
     }
     const roster=surface?.querySelector('.account-list'),heading=surface?.querySelector('.section-link');
     if(roster&&heading&&roster.getBoundingClientRect().top<heading.getBoundingClientRect().bottom-1)problems.push('账号列表侵入标题行');
+    const dock=surface?.querySelector(':scope > .status-dock:not([hidden])');
+    if(roster&&dock&&roster.getBoundingClientRect().bottom>dock.getBoundingClientRect().top)
+      problems.push('状态条遮挡账号列表');
     const selectHead=surface?.querySelector('.transfer-select-head'),selectAll=selectHead?.querySelector('button');
     if(selectAll&&selectHead.getBoundingClientRect().height){const a=selectHead.getBoundingClientRect(),b=selectAll.getBoundingClientRect();if(Math.abs(a.top+a.height/2-b.top-b.height/2)>.75)problems.push('全选按钮未垂直居中');}
     if(document.documentElement.dataset.material==='glass')for(const bar of surface?.querySelectorAll('.quota-overview-toolbar')||[])if(getComputedStyle(bar).backgroundColor!=='rgba(0, 0, 0, 0)')problems.push('玻璃材质栏位背景叠加');
@@ -154,7 +157,7 @@
       const node=surface?.querySelector(selector);
       if(node&&node.getBoundingClientRect().height)regions[selector]=bounds(node);
     }
-    return {id,theme:document.documentElement.dataset.appearance,page:info.page,problems,regions,controls};
+    return {id,theme:document.documentElement.dataset.appearance,page:info.page,problems,regions,controls,rosterDock:!!(roster&&dock)};
   }
   const waitForRest=()=>new Promise(resolve=>{
     const start=performance.now();
@@ -224,7 +227,7 @@
         const body=app.querySelector('#sheet').hidden?app.querySelector('#home'):app.querySelector('#sheet .sheet-body');
         const secondary=[...app.querySelectorAll('#sheet .sheet-foot > .secondary')].filter(n=>n.getBoundingClientRect().height>0&&!n.closest('[hidden]')).map(n=>{const range=document.createRange();range.selectNodeContents(n);const text=range.getBoundingClientRect(),base=app.getBoundingClientRect();return {text:n.textContent,box:bounds(n),textBox:{x:text.x-base.x,y:text.y-base.y,w:text.width,h:text.height},flex:getComputedStyle(n).flex,opacity:Number(getComputedStyle(n).opacity)};});
         const entryContent=step.entry?[...body.querySelectorAll('.settings-group,.usage-summary,.usage-accounts,.roster,.footer,.relay')].map(n=>{let opacity=1;for(let e=n;e&&e!==app;e=e.parentElement)opacity*=Number(getComputedStyle(e).opacity);return {className:n.className,opacity};}):[];
-        frames.push({time:performance.now()-start,card:step.cardBackdrop?cardSurface():null,secondary,entryContent,moving:moving.map(n=>({role:n.__nxMotionRole||(n.matches('.primary,.relay')?'primary':n.matches('.motion-surface')?'surface':'avatar'),...bounds(n),transform:getComputedStyle(n).transform})),slots:[...app.querySelectorAll('*')].filter(n=>n.__nxMotionPlaceholder).length,reveals:[...app.querySelectorAll('*')].filter(n=>n.__nxMotionRole==='reveal').map(n=>({opacity:Number(getComputedStyle(n).opacity),clip:getComputedStyle(n).clipPath,transform:getComputedStyle(n).transform})),bodyMotion:!!body?.getAnimations().length,local:step.shared?inspectLocalState():null,range:step.report||step.range||step.rangeSelection||step.immediate?rangeState():null,popups:[...app.querySelectorAll('*')].filter(n=>n.__nxPopupActive).length,disclosures:[...app.querySelectorAll('[data-disclosure]')].filter(n=>n.__nxDisclosureIntent!==undefined).map(n=>{const head=n.querySelector('summary,[aria-expanded]'),body=n.querySelector('.disclosure-body,.reset-credit-details,.resume-tasks,#update-notes-body'),css=head&&getComputedStyle(head);return {key:n.dataset.disclosure,...bounds(n),open:n.__nxDisclosureIntent,headHeight:head?.getBoundingClientRect().height||0,leftRadius:parseFloat(css?.borderBottomLeftRadius)||0,rightRadius:parseFloat(css?.borderBottomRightRadius)||0,bodyOpacity:body?Number(getComputedStyle(body).opacity):1};})});
+        frames.push({time:performance.now()-start,card:step.cardBackdrop?cardSurface():null,secondary,entryContent,moving:moving.map(n=>({role:n.__nxMotionRole||(n.matches('.primary,.relay')?'primary':n.matches('.motion-surface')?'surface':'avatar'),...bounds(n),transform:getComputedStyle(n).transform})),slots:[...app.querySelectorAll('*')].filter(n=>n.__nxMotionPlaceholder).length,reveals:[...app.querySelectorAll('*')].filter(n=>n.__nxMotionRole==='reveal').map(n=>({opacity:Number(getComputedStyle(n).opacity),clip:getComputedStyle(n).clipPath,transform:getComputedStyle(n).transform})),bodyMotion:body?.getAnimations().some(a=>a.effect.getKeyframes().some(k=>'opacity' in k||'transform' in k||'translate' in k)),local:step.shared?inspectLocalState():null,range:step.report||step.range||step.rangeSelection||step.immediate?rangeState():null,popups:[...app.querySelectorAll('*')].filter(n=>n.__nxPopupActive).length,disclosures:[...app.querySelectorAll('[data-disclosure]')].filter(n=>n.__nxDisclosureIntent!==undefined).map(n=>{const head=n.querySelector('summary,[aria-expanded]'),body=n.querySelector('.disclosure-body,.reset-credit-details,.resume-tasks,#update-notes-body'),css=head&&getComputedStyle(head);return {key:n.dataset.disclosure,...bounds(n),open:n.__nxDisclosureIntent,headHeight:head?.getBoundingClientRect().height||0,leftRadius:parseFloat(css?.borderBottomLeftRadius)||0,rightRadius:parseFloat(css?.borderBottomRightRadius)||0,bodyOpacity:body?Number(getComputedStyle(body).opacity):1};})});
         if(recording)requestAnimationFrame(capture);
       };
       capture();
@@ -241,7 +244,9 @@
         if(frames.some(f=>f.moving.length))problems.push('数据刷新重播切页动画');
         for(const [key,old] of Object.entries(before.regions)){
           const current=after.regions[key];
-          if(current&&['x','y','w','h','font'].some(k=>Math.abs(current[k]-old[k])>.5))problems.push('原位操作改变布局：'+key);
+          const resize=key==='.account-list'&&before.rosterDock!==after.rosterDock;
+          if(resize&&current&&(current.h<old.h)!==after.rosterDock)problems.push('账号列表未随状态条调整');
+          if(current&&['x','y','w','font',...(resize?[]:['h'])].some(k=>Math.abs(current[k]-old[k])>.5))problems.push('原位操作改变布局：'+key);
         }
       }
       if(step.hero&&!frames.some(f=>f.moving.some(n=>n.role===step.hero)))problems.push('主要元素没有衔接动画');
@@ -250,7 +255,7 @@
         const end=values.at(-1);
         if(end&&values.some(n=>Math.abs(n.box.w-end.box.w)>.5||Math.abs(n.textBox.x-end.textBox.x)>.5||Math.abs(n.textBox.y-end.textBox.y)>.5))problems.push('返回或取消文字随占位释放跳变');
       }
-      if(step.accountLink&&!frames.some(f=>f.moving.some(n=>n.role==='primary')&&f.moving.some(n=>n.role==='avatar')))problems.push('账号身份没有伴随主按钮衔接');
+      if(step.accountLink&&!frames.some(f=>f.moving.some(n=>n.role==='primary')&&f.moving.some(n=>n.role==='avatar'||n.role==='identity')))problems.push('账号身份没有伴随主按钮衔接');
       if(step.navigationEntry&&window.NXMotion.enabled()){
         const positions=frames.flatMap(f=>f.moving.filter(n=>n.role==='entry'));
         if(!positions.length)problems.push('导航入口没有连续移动');

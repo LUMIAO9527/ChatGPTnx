@@ -20,9 +20,14 @@ window.nxCheckGlassRendering = async () => {
         temporary:app.querySelectorAll('.motion-identity-plate').length});
       if(recording)requestAnimationFrame(frame);
     };
+    // WebView2 can load before its first visible frame on a busy desktop.
+    await Promise.race([new Promise(resolve=>requestAnimationFrame(resolve)),wait(1800)]);
     action();requestAnimationFrame(frame);
     if(interrupt){await wait(75);interrupt();}
-    await rest();recording=false;
+    await rest();
+    const deadline=performance.now()+3200;
+    while(performance.now()<deadline&&(frames.length<3||app.querySelector('.motion-identity-plate')))await wait(30);
+    recording=false;
     assert(frames.length>=3,label+': captured intermediate frames');
     assert(frames.every(f=>f.plate<.7),label+': identity protection stays translucent');
     assert(frames.every(f=>f.homeHidden),label+': home never paints through the page');
@@ -47,8 +52,8 @@ window.nxCheckGlassRendering = async () => {
         ||[...body.children].find(node=>node.getBoundingClientRect().height>0);
       const header=bounds(head),first=bounds(firstNode);
       layouts.push({appearance,page,header,first});
-      assert(Math.abs(header.h-42)<.6,appearance+'/'+page+': compact shared title row');
-      const origin={'settings':45,'quota-overview':48}[page]??53;
+      assert(Math.abs(header.h-45)<.6,appearance+'/'+page+': compact shared title row');
+      const origin=header.h+8;
       assert(Math.abs(first.y-origin)<1,appearance+'/'+page+': expected body origin');
       assert(body.scrollWidth<=body.clientWidth+1,appearance+'/'+page+': no horizontal overflow');
       if(page==='usage'){
