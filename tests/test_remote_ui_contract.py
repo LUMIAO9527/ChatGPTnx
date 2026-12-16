@@ -1,0 +1,114 @@
+"""Pure Python contracts for the desktop remote pairing page and offline preview."""
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'src'))
+sys.path.insert(0, str(ROOT / 'tools'))
+from build import APP_VERSION, panel, ui_source_digest
+from build_explorer import build_explorer
+
+
+class RemoteDesktopPageContracts(unittest.TestCase):
+    def test_qr_card_owns_refresh_countdown_and_concise_failure_copy(self):
+        source = (ROOT / 'src/ui/views/remote.js').read_text(encoding='utf-8')
+        card = source[source.index('<div class="remote-qr-card"'):source.index('<button type="button" class="control secondary remote-address"')]
+        for marker in (
+            '<div class="remote-qr-slot">',
+            '<span class="remote-qr-failed" role="status">二维码生成失败，请刷新后重新扫码。</span>',
+            '<div class="remote-duration" data-warn="${warn}">',
+            "tool('refresh','remote-pair','刷新二维码',refreshLocked)",
+            '<span data-remote-seconds aria-label="配对码有效时间">${seconds()}</span>',
+            '<div class="remote-qr-expired" data-action="remote-pair">',
+        ):
+            self.assertIn(marker, card)
+        self.assertNotIn('二维码生成失败，请复制链接或刷新', source)
+        self.assertNotIn('remote-pair-tools', source)
+        self.assertIn("if (action==='pair') {", source)
+        self.assertIn("return perform(ctx,'pair',{mode});", source)
+        self.assertIn('data-action="remote-config">中继设置</button>', source)
+        self.assertNotIn('data-action="remote-config">中继地址</button>', source)
+
+    def test_address_box_shows_and_copies_site_url_without_pairing_ticket(self):
+        source = (ROOT / 'src/ui/views/remote.js').read_text(encoding='utf-8')
+        for marker in (
+            'function siteAddress(value) {',
+            'url.hash = \'\';',
+            'return url.href;',
+            'const address = siteAddress(pair?.url);',
+            'await ctx.copy(button,address);',
+            '<button type="button" class="control secondary remote-address" data-action="remote-copy"',
+            '<span class="remote-address-text">${esc(address)}</span>',
+            '<span class="remote-address-copy" aria-hidden="true">${icon(\'copy\')}</span>',
+        ):
+            self.assertIn(marker, source)
+        self.assertNotIn('ctx.copy(button,pair.url)', source)
+        self.assertNotIn('new URL(pair.url).host', source)
+        self.assertNotIn("document.querySelector('.remote-address')", source)
+        live = panel(demo=False)
+        self.assertIn('二维码生成失败，请刷新后重新扫码。', live)
+        self.assertIn('中继设置', live)
+        self.assertIn('siteAddress', live)
+        self.assertNotIn('demo-pair-ticket', live)
+
+    def test_remote_css_keeps_equal_width_card_address_and_in_card_tools(self):
+        css = (ROOT / 'src/ui/remote.css').read_text(encoding='utf-8')
+        pair_content = css.split('.remote-pair-content {', 1)[1].split('}', 1)[0]
+        self.assertIn('width:min(100%,188px)', pair_content)
+        self.assertIn('gap:var(--space-2)', pair_content)
+        card = css.split('.remote-qr-card {', 1)[1].split('}', 1)[0]
+        self.assertIn('gap:5px', card)
+        self.assertIn('--remote-qr-ink:#252932', card)
+        slot = css.split('.remote-qr-slot {', 1)[1].split('}', 1)[0]
+        self.assertIn('width:152px', slot)
+        address = css.split('\n.remote-address {', 1)[1].split('}', 1)[0]
+        self.assertIn('width:100%', address)
+        self.assertIn('justify-content:flex-start', address)
+        text = css.split('.remote-address-text {', 1)[1].split('}', 1)[0]
+        for marker in ('overflow:hidden', 'text-overflow:ellipsis', 'white-space:nowrap'):
+            self.assertIn(marker, text)
+        self.assertIn('.remote-address-copy {', css)
+        self.assertIn('.remote-qr-failed {', css)
+        self.assertIn('grid-template-rows:270px', css)
+        self.assertIn('#remote-trust { height:16px; margin-top:var(--space-2);', css)
+        self.assertNotIn('remote-pair-tools', css)
+        routes = css.split('.remote-routes .control {', 1)[1].split('}', 1)[0]
+        self.assertIn('padding-inline:4px', routes)
+
+    def test_demo_fragment_ticket_and_viewport_fit_contracts(self):
+        demo = (ROOT / 'src/ui/demo.js').read_text(encoding='utf-8')
+        self.assertIn("remote.pair={url:site+'#pair=demo-pair-ticket&k=demo-slot-key'", demo)
+        self.assertIn("remote.relay_url.replace(/\\/+$/,'')+'/h/demo-host/demo-slot/'", demo)
+        app = (ROOT / 'src/ui/app.js').read_text(encoding='utf-8')
+        self.assertIn('app.style.width=Math.min(width, Math.max(280, window.innerWidth))', app)
+        self.assertIn('app.style.height=Math.min(size[1], Math.max(96, window.innerHeight))', app)
+        common = (ROOT / 'src/ui/common.css').read_text(encoding='utf-8')
+        self.assertIn('body.demo { min-height: 100vh; padding: 0; display: grid;', common)
+        self.assertNotIn('@media (max-width: 430px) { body.demo', common)
+
+    def test_latest_main_home_status_dock_and_resume_fixes_remain(self):
+        common = (ROOT / 'src/ui/common.css').read_text(encoding='utf-8')
+        self.assertIn('#home:has(> .status-dock:not([hidden])) .roster,', common)
+        self.assertIn('#home:has(> .status-dock:not([hidden])) .account-list { margin-bottom:0; scroll-padding-bottom:8px; }', common)
+        self.assertIn('.roster ~ .footer.slim { margin-top: 3px; }', common)
+        feedback = (ROOT / 'src/ui/feedback.css').read_text(encoding='utf-8')
+        self.assertIn('#home:has(> .status-dock:not([hidden])) .roster .account-list:not(:has(> .roster-empty))', feedback)
+        self.assertIn('#home:not(.is-onboarding) > .status-dock:not([hidden])', feedback)
+        app = (ROOT / 'src/ui/app.js').read_text(encoding='utf-8')
+        for marker in ("r.phase==='queued'", '暂无可用接力账号', "['switching','resuming','queued','waiting_account']"):
+            self.assertIn(marker, app)
+
+    def test_offline_explorer_matches_current_sources(self):
+        with tempfile.TemporaryDirectory() as folder:
+            built = build_explorer(Path(folder) / 'explorer.html')
+        root = ROOT / f'ChatGPTnx-v{APP_VERSION}.html'
+        self.assertEqual(root.read_text(encoding='utf-8'), built)
+        self.assertIn(f'sourceDigest="{ui_source_digest()}"', built)
+        for marker in ('二维码生成失败，请刷新后重新扫码。', '中继设置', 'siteAddress', 'remote-address-copy'):
+            self.assertIn(marker, built)
+
+
+if __name__ == '__main__':
+    unittest.main()
