@@ -204,8 +204,65 @@ class Flow(fixture.Handoff):
             self.flow._change(row, wake_at=0)
         self.done()
 
-    def role_flow(self, expected, case=None, extra=None):
+    def test_contract_unexpected_inspect_error(self):
+        self.setup_chain()
+        self.target()
+        private = 'secret-token private message private@example.com'
+        with patch.object(orca, 'inspect', side_effect=TypeError(private)):
+            with self.assertLogs(self.flow.log, level='WARNING') as logs:
+                self.flow.tick()
+        row, = self.flow.rows()
+        self.assertEqual((row['state'], row['reason'], row['note'], self.sends()),
+                         ('blocked', 'orca_adapter_error', 'Orca 接续出错', 0))
+        logged = '\n'.join(logs.output)
+        self.assertRegex(logged, r'stage=dispatch\.inspect reason=orca_adapter_error type=TypeError location=continuation\.py:\d+')
+        for text in ('secret-token', 'private message', 'private@example.com'):
+            self.assertNotIn(text, logged)
+
+    def test_contract_sqlite_lock_rechecks_before_sending(self):
+        self.setup_chain()
+        self.target()
+        for method, message in (('inspect', 'database is locked'), ('recheck_limit', 'database is busy')):
+            with self.subTest(method=method):
+                with patch.object(orca, method, side_effect=sqlite3.OperationalError(message)) as check:
+                    self.flow.tick()
+                check.assert_called_once()
+                row, = self.flow.rows()
+                self.assertEqual((row['state'], row['reason'], row.get('claim'), self.sends()),
+                                 ('queued', 'orca_unavailable', None, 0))
+                self.assertFalse(self.flow.store.consumed(row))
+                self.assertGreater(row['wake_at'], 0)
+                self.flow._change(row, wake_at=0)
+        self.done()
+
+    def test_contract_null_profile_document_fails_closed(self):
+        self.setup_chain()
+        self.target()
+        with closing(sqlite3.connect(self.profile)) as db, db:
+            db.execute("UPDATE profile_state_documents SET payload='null' WHERE domain='bots'")
+        self.flow.tick()
+        row, = self.flow.rows()
+        self.assertEqual((row['state'], row['reason'], self.sends()), ('blocked', 'orca_schema_drift', 0))
+
+    def test_contract_null_limit_payload_fails_closed(self):
+        self.setup_chain()
+        self.target()
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.execute("""UPDATE journal_items SET payload_json=json_set(payload_json,'$.body.failure.usageLimit',NULL)
+                          WHERE kind='status'""")
+        self.flow.tick()
+        row, = self.flow.rows()
+        self.assertEqual((row['state'], row['reason'], self.sends()), ('blocked', 'orca_schema_drift', 0))
+
+    def test_contract_bot_home_null_stop(self):
+        self.role_flow('local_bot_home', null_stop=True)
+
+    def role_flow(self, expected, case=None, extra=None, *, null_stop=False):
         def configure():
+            if null_stop:
+                with closing(sqlite3.connect(self.domain)) as db, db:
+                    db.execute("UPDATE journal_chat_state SET queue_manual_stop_json='null', queue_latest_stop_json=?",
+                               (json.dumps(dict(sequence=1, event=dict(reason='host-stop'))),))
             if case:
                 self.steer_journal(case)
                 if extra:
@@ -258,6 +315,7 @@ class Flow(fixture.Handoff):
                 self.assertEqual(self.flow.rows()[0]['state'], 'done')
             else:
                 self.done()
+                self.assertEqual(self.flow.rows()[0]['orca_role'], expected)
         subprocess.run.assert_not_called()
 
     def late_source(self, source):

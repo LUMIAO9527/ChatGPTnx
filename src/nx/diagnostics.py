@@ -8,7 +8,7 @@ import time
 from .diagnostics_http import safe_fields, safe_code
 
 SAFE_FILES = frozenset({'core.py', 'turns.py', 'history_store.py',
-    'continuation.py', 'continuation_store.py', 'quota_http.py', 'query_policy.py',
+    'continuation.py', 'continuation_store.py', 'orca.py', 'orca_contract.py', 'quota_http.py', 'query_policy.py',
     'isolated_login.py', 'storage.py', 'credentials.py', 'diagnostics.py'})
 SAFE_ERRORS = frozenset({'TypeError', 'ValueError', 'RuntimeError', 'OSError',
     'PermissionError', 'FileNotFoundError', 'TimeoutError', 'KeyError',

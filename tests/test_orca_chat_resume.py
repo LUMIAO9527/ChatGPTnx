@@ -637,13 +637,15 @@ class ChatTests(test_core.Fixture):
                 db.execute('INSERT INTO agent_session_tabs VALUES (?)', (self.sid,))
                 db.execute('UPDATE journal_chat_state SET queue_manual_stop_json=?',
                            (json.dumps(dict(sequence=6,event=dict(turnId=self.item['turn_id']))),))
-            self.assertEqual(self.resume()[1], 'user_stop')
+            with self.assertRaisesRegex(orca.Excluded, '^user_stop$'):
+                orca.inspect(self.home, self.item)
             with db:
-                db.execute('UPDATE journal_chat_state SET queue_manual_stop_json=NULL,queue_latest_stop_json=?',
-                           (json.dumps(dict(sequence=8,event=dict(reason='user-stop'))),))
-            self.assertEqual(self.resume()[1], 'user_stop')
+                db.execute('UPDATE journal_chat_state SET queue_manual_stop_json=?,queue_latest_stop_json=?',
+                           ('null', json.dumps(dict(sequence=8,event=dict(reason='user-stop')))))
+            with self.assertRaisesRegex(orca.Excluded, '^user_stop$'):
+                orca.inspect(self.home, self.item)
             with db:
-                db.execute('UPDATE journal_chat_state SET queue_latest_stop_json=NULL')
+                db.execute('UPDATE journal_chat_state SET queue_manual_stop_json=NULL,queue_latest_stop_json=NULL')
         with closing(sqlite3.connect(self.orch)) as db:
             for status in ('pending','dispatched','circuit_broken','unexpected'):
                 with db:
@@ -652,6 +654,26 @@ class ChatTests(test_core.Fixture):
                                (self.sid,status))
                 self.assertEqual(self.resume(),orca.SKIP)
         self.assertEqual(self.sends(),0)
+
+    def test_null_stop_documents_send_once(self):
+        self.limit_profile()
+        with closing(sqlite3.connect(self.domain)) as db, db:
+            db.execute("UPDATE journal_chat_state SET queue_manual_stop_json='null', queue_latest_stop_json='null'")
+        self.assertEqual(self.resume(), ('done', 'orca_chat_resumed'))
+        self.assertEqual(self.sends(), 1)
+
+    def test_invalid_stop_documents_fail_closed(self):
+        self.limit_profile()
+        for column in ('queue_manual_stop_json', 'queue_latest_stop_json'):
+            for raw in ('{', '[]', '{"sequence":1}', '{"sequence":"x","event":{}}',
+                        '{"sequence":true,"event":{}}', '{"sequence":1,"event":null}'):
+                with self.subTest(column=column, raw=raw):
+                    with closing(sqlite3.connect(self.domain)) as db, db:
+                        db.execute('UPDATE journal_chat_state SET queue_manual_stop_json=NULL, queue_latest_stop_json=NULL')
+                        db.execute(f'UPDATE journal_chat_state SET {column}=?', (raw,))
+                    with self.assertRaisesRegex(orca.Excluded, '^orca_schema_drift$'):
+                        orca.inspect(self.home, self.item)
+        self.assertEqual(self.sends(), 0)
 
     def test_generations_paths_and_attempts(self):
         with closing(sqlite3.connect(self.domain)) as db,db:

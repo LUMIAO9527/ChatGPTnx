@@ -10,6 +10,16 @@ class Excluded(Exception):
     pass
 
 
+def json_document(raw, expected=dict, *, nullable=False):
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        raise Excluded('orca_schema_drift') from None
+    if not (isinstance(value, expected) or nullable and value is None):
+        raise Excluded('orca_schema_drift')
+    return value
+
+
 def require(db, tables):
     for name, fields in tables.items():
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone():
@@ -57,9 +67,12 @@ def role(client, sid, record):
     profile, _ = client._profile_settings()
     with read_only(client.root / 'profiles' / profile / 'profile-state.db') as db:
         require(db, {'profile_state_documents': 'domain payload'})
-        docs = {name: json.loads(raw) for name, raw in db.execute(
+        docs = {name: json_document(raw, list if name in ('bots', 'folderWorkspaces') else dict)
+                for name, raw in db.execute(
             "SELECT domain,payload FROM profile_state_documents WHERE domain IN "
             "('bots','folderWorkspaces','worktreeMeta','worktreeMetaByIdentity')")}
+    if not {'bots', 'folderWorkspaces', 'worktreeMeta'} <= docs.keys():
+        raise Excluded('orca_schema_drift')
     folders = {'folder:' + f['id']: f for f in docs['folderWorkspaces']}
     spaces = [*folders.items(), *docs['worktreeMeta'].items(), *docs.get('worktreeMetaByIdentity', {}).items()]
     workspace = record['location'].get('workspaceId')
@@ -130,8 +143,12 @@ def failure(db, sid, epoch, thread, provider_turn, required=None, *, bounds=Fals
                 or type(accepted) is not int or owner != status_owner or owner != accepted
                 or required is not None and owner != required):
             raise Excluded('orca_limit_unverified')
-        limit = json.loads(raw)['body']['failure']['usageLimit']
-        facts.add((turn, owner, millis(limit['resetsAt'])))
+        limit = json_document(raw)
+        for key in ('body', 'failure', 'usageLimit'):
+            limit = limit.get(key)
+            if not isinstance(limit, dict):
+                raise Excluded('orca_schema_drift')
+        facts.add((turn, owner, millis(limit.get('resetsAt'))))
     if len(facts) != 1 or not any(r[3:5] == (1, 0) for r in rows):
         raise Excluded('orca_limit_unverified')
     cut = facts.pop()

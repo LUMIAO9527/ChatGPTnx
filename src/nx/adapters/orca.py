@@ -1,7 +1,6 @@
 """Read-only correlation for Orca. Only the official CLI may send."""
 from __future__ import annotations
 
-import json
 import logging
 import subprocess
 import sqlite3
@@ -12,7 +11,7 @@ from typing import NamedTuple
 from ..turns import THREAD_ID, latest_turn, turn_failure_reason
 from ..history_store import normalized_path, read_only
 from ..relay_scope import OrcaProfiles, ScopeUnavailable
-from .orca_contract import Excluded, capabilities, decode, failure, millis, role
+from .orca_contract import Excluded, capabilities, decode, failure, json_document, millis, role
 
 SKIP = ('skipped', 'owned_by_orca_native')
 STALE = ('skipped', 'orca_credentials_unconfirmed')
@@ -57,6 +56,15 @@ def _same_home(value, home):
 
 def _columns(db, table):
     return {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
+
+
+def _stop_document(raw):
+    if raw is None or isinstance(raw, str) and not raw.strip():
+        return None
+    stop = json_document(raw, nullable=True)
+    if stop is not None and (not isinstance(stop.get('event'), dict) or type(stop.get('sequence')) is not int):
+        raise Excluded('orca_schema_drift')
+    return stop
 
 
 def _idle_journal(root, sid, epoch, item, fence):
@@ -110,13 +118,14 @@ def _idle_journal(root, sid, epoch, item, fence):
                       (sid, epoch)).fetchone():
             raise Excluded('orca_live_work')
         for manual, latest, accepted, _, unverified, *_ in rows:
-            for raw in (manual, latest):
-                if raw:
-                    stop = json.loads(raw)
-                    event = stop['event']
-                    if (raw == manual or event.get('reason') == 'user-stop') and (
-                            event.get('turnId') == item['turn_id'] or not accepted or stop['sequence'] >= accepted):
-                        raise Excluded('user_stop')
+            for is_manual, raw in ((True, manual), (False, latest)):
+                stop = _stop_document(raw)
+                if stop is None:
+                    continue
+                event = stop['event']
+                if (is_manual or event.get('reason') == 'user-stop') and (
+                        event.get('turnId') == item['turn_id'] or not accepted or stop['sequence'] >= accepted):
+                    raise Excluded('user_stop')
             if unverified != 0:
                 raise Excluded('orca_end_pending')
         if _columns(db, 'journal_ended_turn_counts'):
@@ -162,7 +171,7 @@ def _binding(root, home, item, *, automatic_limit=False, observing=False, client
         raise Excluded('orca_no_binding')
     sid, epoch, fence, raw, tabs, background, newer = rows[0]
     limited = item.get('failure_kind') == 'usage_limit'
-    record = json.loads(raw)
+    record = json_document(raw)
     details = {}
     if limited and not observing:
         try:
@@ -284,8 +293,10 @@ def limit_plan(client, binding, item, plan=None):
     with read_only(client.root / 'agent-session-domain.db') as db:
         db.execute('BEGIN')
         cut = failure(db, binding.session, binding.epoch, item['thread_id'], item['turn_id'], required)
-        raw, = db.execute('SELECT record_json FROM agent_session_records WHERE session_id=?',
-                          (binding.session,)).fetchone()
+        session = db.execute('SELECT record_json FROM agent_session_records WHERE session_id=?',
+                             (binding.session,)).fetchone()
+        if session is None:
+            raise Excluded('orca_no_binding')
         latest = db.execute("""SELECT item_id FROM journal_items WHERE session_id=? AND epoch=?
                                AND kind='turn' AND root=1 AND hidden=0 ORDER BY ordinal DESC LIMIT 1""",
                             (binding.session, binding.epoch)).fetchone()
@@ -302,7 +313,7 @@ def limit_plan(client, binding, item, plan=None):
             chain += 1
         if latest != (cut[0],):
             raise Excluded('orca_turn_not_latest')
-    record = json.loads(raw)
+    record = json_document(session[0])
     stored = record.get('usageLimitContinue') or {}
     if plan and any(k in plan and plan[k] != v for k, v in stored.items()):
         raise Excluded('orca_native_unknown')
