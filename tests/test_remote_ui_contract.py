@@ -20,10 +20,11 @@ class RemoteDesktopPageContracts(unittest.TestCase):
             '<span class="remote-qr-failed" role="status">二维码生成失败，请刷新后重新扫码。</span>',
             '<div class="remote-duration" data-warn="${warn}">',
             "tool('refresh','remote-pair','刷新二维码',refreshLocked)",
-            '<span data-remote-seconds aria-label="配对码有效时间">${seconds()}</span>',
+            '<span data-remote-seconds aria-label="配对码有效时间"${failed?\' hidden\':\'\'}>${seconds()}</span>',
             '<div class="remote-qr-expired" data-action="remote-pair">',
         ):
             self.assertIn(marker, card)
+        self.assertIn('const failed = Boolean(pair) && !qr && !pending;', source)
         self.assertNotIn('二维码生成失败，请复制链接或刷新', source)
         self.assertNotIn('remote-pair-tools', source)
         self.assertIn("if (action==='pair') {", source)
@@ -35,6 +36,9 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         source = (ROOT / 'src/ui/views/remote.js').read_text(encoding='utf-8')
         for marker in (
             'function siteAddress(value) {',
+            "if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';",
+            "if (url.username || url.password) return '';",
+            "url.search = '';",
             'url.hash = \'\';',
             'return url.href;',
             'const address = siteAddress(pair?.url);',
@@ -58,14 +62,28 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         pair_content = css.split('.remote-pair-content {', 1)[1].split('}', 1)[0]
         self.assertIn('width:min(100%,188px)', pair_content)
         self.assertIn('gap:var(--space-2)', pair_content)
+        self.assertIn('--remote-pair-radius:14px', pair_content)
         card = css.split('.remote-qr-card {', 1)[1].split('}', 1)[0]
         self.assertIn('gap:5px', card)
         self.assertIn('--remote-qr-ink:#252932', card)
+        self.assertIn('border-radius:var(--remote-pair-radius)', card)
+        expired = css.split('.remote-qr-expired {', 1)[1].split('}', 1)[0]
+        self.assertIn('border-radius:var(--remote-pair-radius)', expired)
         slot = css.split('.remote-qr-slot {', 1)[1].split('}', 1)[0]
         self.assertIn('width:152px', slot)
         address = css.split('\n.remote-address {', 1)[1].split('}', 1)[0]
         self.assertIn('width:100%', address)
         self.assertIn('justify-content:flex-start', address)
+        self.assertIn('border-radius:var(--remote-pair-radius)', address)
+        duration = css.split('\n.remote-duration {', 1)[1].split('}', 1)[0]
+        self.assertIn('justify-content:center', duration)
+        self.assertIn('gap:6px', duration)
+        tool = css.split('\n.remote-duration .tool {', 1)[1].split('}', 1)[0]
+        self.assertIn('--interaction-shadow:none', tool)
+        self.assertIn('color:var(--remote-qr-ink)', tool)
+        tool_focus = css.split('\n.remote-duration .tool:focus-visible {', 1)[1].split('}', 1)[0]
+        self.assertIn('outline:2px solid var(--remote-qr-ink)', tool_focus)
+        self.assertIn('outline-offset:1px', tool_focus)
         text = css.split('.remote-address-text {', 1)[1].split('}', 1)[0]
         for marker in ('overflow:hidden', 'text-overflow:ellipsis', 'white-space:nowrap'):
             self.assertIn(marker, text)

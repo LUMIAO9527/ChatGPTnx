@@ -68,11 +68,26 @@ def check(browser, output, theme):
         sample();
     }""")
     for lane, label in [('wifi','Wi-Fi'), ('tailscale','Tailscale'), ('relay','云中继')]:
+        if lane == 'relay':
+            page.evaluate("""()=>{
+                window.issuing={appeared:0,disappeared:0,active:!!document.querySelector('.remote-issuing')};
+                const sync=()=>{
+                    const present=!!document.querySelector('.remote-issuing');
+                    if(present===window.issuing.active)return;
+                    window.issuing.active=present;
+                    if(present)window.issuing.appeared++;
+                    else window.issuing.disappeared++;
+                };
+                window.issuingObserver=new MutationObserver(sync);
+                window.issuingObserver.observe(document.getElementById('app'),{
+                    subtree:true,childList:true,attributes:true,attributeFilter:['inert','aria-hidden','class']
+                });
+            }""")
         page.click(f'[data-action=remote-mode][data-value={lane}]')
         page.wait_for_selector(f'.remote-qr-badge:has-text("{label}")')
         if lane == 'relay':
-            page.wait_for_selector('.remote-issuing')
-            page.wait_for_selector('.remote-issuing',state='detached',timeout=800)
+            page.wait_for_function('() => window.issuing.appeared > 0 && window.issuing.disappeared > 0', timeout=3000)
+            assert page.evaluate("() => !document.querySelector('.remote-issuing')")
     page.wait_for_timeout(1150)
     assert page.evaluate("""()=>{cancelAnimationFrame(sampleId);
         return !blanks && card===document.querySelector('.remote-qr-card') && img===card.querySelector('img');

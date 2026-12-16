@@ -75,11 +75,15 @@ window.NXRemote = (() => {
     return min+':'+sec;
   }
   function seconds() { return secondsText(remainingSeconds()); }
-  // The site is shareable; the pairing ticket in the fragment is not.
+  // The site is shareable; query strings, credentials and the pairing ticket
+  // in the fragment are not.
   function siteAddress(value) {
     if (!value) return '';
     try {
       const url = new URL(value);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
+      if (url.username || url.password) return '';
+      url.search = '';
       url.hash = '';
       return url.href;
     } catch { return ''; }
@@ -213,6 +217,7 @@ window.NXRemote = (() => {
     const pair = configuring?null:currentPair();
     const placeholder = !configuring && !pair && pendingImage;
     const qr = pair?.qr || placeholder, pending=state.pending?.[0];
+    const failed = Boolean(pair) && !qr && !pending;
     const secondsLeft = remainingSeconds();
     const expired = Boolean(pair) && secondsLeft<=0;
     const warn = Boolean(pair) && !expired && secondsLeft<=30;
@@ -229,7 +234,7 @@ window.NXRemote = (() => {
             ${laneBadge()}
             <div class="remote-qr-slot">${pending?confirmation(pending,locked):qr?`<img class="remote-qr-image" alt="配对二维码" src="${esc(qr)}">`:'<span class="remote-qr-failed" role="status">二维码生成失败，请刷新后重新扫码。</span>'}</div>
             <div class="remote-duration" data-warn="${warn}">${tool('refresh','remote-pair','刷新二维码',refreshLocked)}
-              <span data-remote-seconds aria-label="配对码有效时间">${seconds()}</span></div>
+              <span data-remote-seconds aria-label="配对码有效时间"${failed?' hidden':''}>${seconds()}</span></div>
             ${placeholder?'<span class="remote-issuing" role="status">正在连接中继…</span>':''}
             <div class="remote-qr-expired" data-action="remote-pair">
               <strong>${pair?.paired?'已配对':'配对码已过期'}</strong>

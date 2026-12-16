@@ -253,17 +253,22 @@ CASES = [
      r'''async () => {
       const card = document.querySelector('.remote-qr-card');
       const slot = card.querySelector('.remote-qr-slot');
+      const address = document.querySelector('.remote-address');
       const style = getComputedStyle(card);
       const padding = getComputedStyle(card).paddingTop;
+      const corners = node => ['TopLeft','TopRight','BottomLeft','BottomRight'].map(corner => getComputedStyle(node)['border'+corner+'Radius']);
+      const radius = corners(card);
       return !!card.querySelector('.remote-qr-badge') && card.querySelector('.remote-qr-badge').textContent.includes('Tailscale')
         && style.borderTopLeftRadius === '14px' && style.borderTopColor === 'rgb(82, 86, 99)'
+        && radius.every(value => value === '14px')
+        && corners(address).every((value, index) => value === radius[index])
         && Math.abs(parseFloat(padding) - 10) < .1
         && !!card.querySelector('.remote-qr-image')
         && Math.abs(slot.getBoundingClientRect().width - 152) < .5
         && !!card.querySelector('.remote-duration') && !!card.querySelector('.remote-duration [data-action="remote-pair"]')
         && !!card.querySelector('[data-remote-seconds]')
         && !document.querySelector('.remote-pair-tools')
-        && Math.abs(document.querySelector('.remote-address').getBoundingClientRect().width - card.getBoundingClientRect().width) < .5
+        && Math.abs(address.getBoundingClientRect().width - card.getBoundingClientRect().width) < .5
         && getComputedStyle(card.querySelector('.remote-qr-image')).animationName === 'none';
     }'''),
     ('remote/qr-failure-copy-and-real-refresh', 'open=remote', r'''async () => {
@@ -282,15 +287,27 @@ CASES = [
       const slot=document.querySelector('.remote-qr-slot');
       const message=slot?.querySelector('.remote-qr-failed')?.textContent.trim();
       const failed=!!message&&!slot.querySelector('.remote-qr-image');
-      const refresh=document.querySelector('.remote-qr-card .remote-duration [data-action="remote-pair"]');
+      const cardNode=document.querySelector('.remote-qr-card');
+      const duration=cardNode.querySelector('.remote-duration');
+      const refresh=duration.querySelector('[data-action="remote-pair"]');
       const enabled=!!refresh&&!refresh.disabled;
+      const hiddenSeconds=cardNode.querySelector('[data-remote-seconds]');
+      const countdownHidden=!hiddenSeconds||getComputedStyle(hiddenSeconds).display==='none';
+      const gap=parseFloat(getComputedStyle(duration).columnGap||getComputedStyle(duration).gap||'0');
+      const failedCard=cardNode.getBoundingClientRect();
+      const refreshBox=refresh.getBoundingClientRect();
+      const centered=Math.abs(refreshBox.left+refreshBox.width/2-(failedCard.left+failedCard.width/2))<1;
       refresh?.click();
       for(let i=0;i<30&&!document.querySelector('.remote-qr-image');i++)await wait(50);
       const recovered=!!document.querySelector('.remote-qr-image')&&!document.querySelector('.remote-qr-failed');
       const card=document.querySelector('.remote-qr-card').getBoundingClientRect();
+      const recoveredSeconds=document.querySelector('.remote-qr-card [data-remote-seconds]');
+      const countdownBack=!!recoveredSeconds&&getComputedStyle(recoveredSeconds).display!=='none'
+        &&/^01:5[89]$|^02:00$/.test(recoveredSeconds.textContent);
       NXDemo.call=real;
       return message==='二维码生成失败，请刷新后重新扫码。' && failed && enabled
-        && recovered && pairs.length===2 && pairs.join(',')==='wifi,wifi'
+        && countdownHidden && gap>=6 && centered && Math.abs(card.height-failedCard.height)<.5
+        && recovered && countdownBack && pairs.length===2 && pairs.join(',')==='wifi,wifi'
         && card.height>0 && Math.abs(document.querySelector('.remote-address').getBoundingClientRect().width-card.width)<.5;
     }'''),
     ('remote/address-box-copies-full-site-without-ticket', 'open=remote',
@@ -349,6 +366,66 @@ CASES = [
       return shown===expected && clipped && box.title===expected
         && copied.length===1 && copied[0]===expected
         && !box.title.includes('#pair')&&!box.title.includes('secret');
+    }'''),
+    ('remote/address-box-strips-query-and-rejects-userinfo-scheme-empty', 'open=remote',
+     'Object.defineProperty(navigator, "clipboard", {value: {writeText: async () => {}}, configurable: true});',
+     r'''async () => {
+      const wait=ms=>new Promise(r=>setTimeout(r,ms));
+      const real=NXDemo.call;
+      let current=null;
+      NXDemo.call=async(method,action,payload,...rest)=>{
+        const result=await real(method,action,payload,...rest);
+        if(method==='remote_connection'&&result.pair)
+          result.pair={...result.pair,url:current};
+        return result;
+      };
+      const copied=[];
+      Object.defineProperty(navigator,'clipboard',{configurable:true,
+        value:{writeText:async value=>{copied.push(value);}}});
+      const cases=[
+        ['https://relay.example.test:8443/h/demo/?token=secret#pair=ticket&k=slot',
+         'https://relay.example.test:8443/h/demo/'],
+        ['http://192.168.1.8:8767/?token=secret#pair=ticket',
+         'http://192.168.1.8:8767/'],
+        ['https://user:pw@relay.example.test/site?token=secret#pair=ticket', ''],
+        ['https://user@relay.example.test/site', ''],
+        ['https://:pw@relay.example.test/site', ''],
+        ['ftp://relay.example.test/site?token=secret', ''],
+        ['', ''],
+        [null, '']
+      ];
+      const failures=[];
+      for(const [value,expected] of cases){
+        current=value;
+        copied.length=0;
+        document.querySelector('.remote-duration [data-action="remote-pair"]').click();
+        await wait(60);
+        let box,text;
+        for(let i=0;i<40;i++){
+          box=document.querySelector('.remote-address');
+          text=box?.querySelector('.remote-address-text')?.textContent;
+          if(expected ? text===expected : box?.hasAttribute('data-empty')) break;
+          await wait(25);
+        }
+        const label=box?.getAttribute('aria-label')||'';
+        const title=box?.getAttribute('title')||'';
+        const key=box?.dataset.key||'';
+        const attrsOk=expected
+          ? text===expected&&title===expected&&label==='复制网址 '+expected&&key===expected
+            &&!title.includes('secret')&&!title.includes('token')&&!label.includes('secret')
+            &&!text.includes('secret')&&!text.includes('token')&&!box.hasAttribute('data-empty')
+          : text===''&&!box?.hasAttribute('title')&&label==='复制网址'&&key==='empty'&&box?.hasAttribute('data-empty');
+        box?.click();await wait(40);
+        box?.querySelector('.remote-address-copy')?.click();await wait(50);
+        const clicksOk=expected
+          ? copied.length===2&&copied.every(v=>v===expected&&!v.includes('secret')&&!v.includes('token')&&!v.includes('#pair'))
+          : copied.length===0;
+        if(!attrsOk||!clicksOk)failures.push(JSON.stringify({value,expected,text,label,title,key,copied:[...copied]}));
+        if(expected)for(let i=0;i<40&&document.querySelector('.remote-address')?.classList.contains('has-feedback');i++)await wait(50);
+      }
+      NXDemo.call=real;
+      if(failures.length)throw Error(failures.join(' | '));
+      return true;
     }'''),
     ('remote/in-card-refresh-and-countdown-use-real-refresh-action', 'open=remote',
      r'''async () => {

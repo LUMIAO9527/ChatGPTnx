@@ -76,13 +76,14 @@
 /* QR card: route badge, 10px white quiet zone, in-card refresh/countdown,
    14px radius and a dark frame. The address box below shares its width. */
 .remote-pair-content {
+  --remote-pair-radius:14px;
   display:grid; grid-template-columns:minmax(0,1fr); width:min(100%,188px);
   gap:var(--space-2); margin-inline:auto;
 }
 .remote-qr-card {
   position:relative; display:grid; justify-items:center; gap:5px;
   padding:var(--space-5); border:1px solid var(--remote-qr-frame);
-  border-radius:14px; background:var(--remote-quiet); color:#252932;
+  border-radius:var(--remote-pair-radius); background:var(--remote-quiet); color:#252932;
   --remote-qr-ink:#252932; --remote-qr-muted:#5b6170; --remote-qr-warn:#9a6415;
 }
 .remote-qr-badge {
@@ -110,7 +111,7 @@
 }
 .remote-qr-expired {
   position:absolute; inset:0; display:none; place-content:center; justify-items:center; gap:var(--space-3);
-  padding:var(--space-4); border-radius:14px; background:rgba(255,255,255,.62); color:#1b1b1f;
+  padding:var(--space-4); border-radius:var(--remote-pair-radius); background:rgba(255,255,255,.62); color:#1b1b1f;
   backdrop-filter:blur(9px) saturate(1.1); -webkit-backdrop-filter:blur(9px) saturate(1.1);
   font-size:var(--font-small); line-height:1.5; text-align:center; cursor:pointer; z-index:1;
 }
@@ -120,18 +121,24 @@
 .remote-qr-card[data-expired="true"] .remote-qr-expired { display:grid; }
 .remote-qr-card[data-expired="true"] .remote-qr-image { opacity:.35; }
 .remote-duration {
-  display:flex; align-items:center; justify-content:center; gap:var(--space-1);
+  display:flex; align-items:center; justify-content:center; gap:6px;
   min-height:var(--height-small); color:var(--remote-qr-muted);
   font-size:var(--font-small); line-height:1.4; font-variant-numeric:tabular-nums;
 }
 .remote-duration [data-remote-seconds] { font-variant-numeric:tabular-nums; }
 .remote-duration[data-warn="true"], .remote-duration[data-warn="true"] [data-remote-seconds] { color:var(--remote-qr-warn); }
-.remote-duration .tool { --control-size:var(--height-small); --interaction-ink:var(--remote-qr-ink); color:inherit; }
-.remote-duration .tool:focus-visible { outline-color:var(--remote-qr-ink); }
+.remote-duration .tool {
+  --control-size:var(--height-small); --interaction-ink:var(--remote-qr-ink);
+  --interaction-shadow:none; color:var(--remote-qr-ink);
+}
+.remote-duration .tool:focus-visible {
+  outline:2px solid var(--remote-qr-ink); outline-offset:1px;
+}
 .remote-address {
   --control-size:var(--height-icon);
   width:100%; justify-content:flex-start; gap:var(--space-3);
   padding:0 var(--space-2) 0 var(--space-5);
+  border-radius:var(--remote-pair-radius);
   color:var(--muted); text-align:left;
 }
 .remote-address[data-empty] { visibility:hidden; }
