@@ -102,7 +102,7 @@ export function windows(socket,command,note){
   function finishList(text){
     clearTimeout(listTimer);
     refresh.removeAttribute('aria-busy');
-    refresh.textContent='刷新';
+    refresh.setAttribute('aria-label','刷新窗口列表');
     if(![reasons.empty,'请选择窗口',reasons.unknown].includes(text)){
       note(text);text='请选择窗口';
     }
@@ -112,7 +112,7 @@ export function windows(socket,command,note){
     if(page.hidden)return;
     clearTimeout(listTimer);
     refresh.setAttribute('aria-busy','true');
-    refresh.textContent='读取中';
+    refresh.setAttribute('aria-label','读取中');
     listHint(reasons.unknown);
     listTimer=setTimeout(()=>finishList('读取超时，请刷新重试'),6000);
     command({type:'windows'});
