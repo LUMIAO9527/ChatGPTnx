@@ -38,10 +38,11 @@ def capabilities(client):
     commands = {c['command']: c for c in client.capability_registry()['commands']}
     for name, flags, args in (
             ('account list', {'agent'}, []), ('agent list', set(), []),
-            ('agent show', set(), ['id']), ('agent send', {'retry-request'}, ['id', 'text']),
-            ('agent wait', set(), ['request-id'])):
+            ('agent show', set(), ['id']), ('agent send', {'retry-request'}, ['id', 'text'])):
         cmd = commands.get(name, {})
-        if not (flags | {'json'}) <= set(cmd.get('flags', [])) or cmd.get('positionalArgs') != args:
+        actual = cmd.get('positionalArgs')
+        if (not (flags | {'json'}) <= set(cmd.get('flags', []))
+                or not isinstance(actual, list) or actual[:len(args)] != args):
             raise Excluded('orca_schema_drift')
     with read_only(client.root / 'agent-session-domain.db') as db:
         require(db, DOMAIN)

@@ -8,6 +8,7 @@ import subprocess
 import sys
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from nx.history_store import read_only
 from nx.relay_scope import OrcaProfiles
 from test_orca_handoff import A, Handoff, NATIVE, OFF, orca
@@ -19,7 +20,7 @@ FAKE = r'''
 import json, sqlite3, sys, time
 from pathlib import Path
 root = Path(__file__).parent
-cfg = json.loads((root/'fixture.json').read_text())
+cfg = json.loads((root/'fixture.json').read_text(encoding='utf-8-sig'))
 args = sys.argv[1:]
 assert args[-1] == '--json'
 place = cfg['place']
@@ -90,7 +91,7 @@ def main():
                        "owner_fence,NULL,NULL,payload_json,0,0,0 FROM journal_items WHERE kind='status'")
         mirror(t.domain, ROOT/t.domain.name)
         mirror(t.orch, ROOT/t.orch.name)
-        profile = json.loads((ROOT/'orca-profile-index.json').read_text())['activeProfileId']
+        profile = json.loads((ROOT/'orca-profile-index.json').read_text(encoding='utf-8-sig'))['activeProfileId']
         mirror(t.profile, ROOT/'profiles'/profile/t.profile.name)
         cfg = dict(place=t.place, receipt=t.receipt, thread=t.item['thread_id'], turn=t.turn,
                    registry=t.client.capability_registry.return_value)

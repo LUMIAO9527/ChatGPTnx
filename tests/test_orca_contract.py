@@ -71,6 +71,10 @@ class Flow(fixture.Handoff):
                 registry.update(version=version, future={})
                 registry['commands'].reverse()
                 capabilities(self.client)
+            registry['commands'] = [c for c in registry['commands'] if c['command'] != 'agent wait']
+            send = next(c for c in registry['commands'] if c['command'] == 'agent send')
+            send['positionalArgs'].append('optional')
+            self.assertIsNone(capabilities(self.client))
             db.execute('ALTER TABLE journal_items RENAME COLUMN root TO unknown')
             with self.assertRaises(orca.Excluded):
                 capabilities(self.client)
