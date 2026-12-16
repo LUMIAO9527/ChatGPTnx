@@ -49,6 +49,11 @@ class MobileAssetTests(unittest.TestCase):
                       '.typing #trackpad{display:none}', '#notice{position:absolute',
                       'min-width:44px'):
             self.assertIn(token, css)
+        for token in ('@container (aspect-ratio < 1)', '#work[data-fit="wide"] #stage',
+                      '#work[data-fit="wide"] #trackpad',
+                      '.typing #work[data-fit="wide"] #stage',
+                      '#screen:is(:fullscreen,.immersive) #work[data-fit="wide"] #stage'):
+            self.assertIn(token, css)
         self.assertNotIn('url(data:', css)  # CSP default-src 'self'
 
 

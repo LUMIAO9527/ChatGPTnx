@@ -180,15 +180,21 @@ textarea{position:absolute;bottom:16px;left:14px;height:1px;width:1px;opacity:.0
   #trackpad svg{display:block}
   #bar button{font-size:11px}
 }
+@container (aspect-ratio < 1){
+  #work[data-fit="wide"] #stage{flex:0 0 var(--stage-h);height:var(--stage-h);max-height:none}
+  #work[data-fit="wide"] #trackpad{flex:1 1 0;min-height:96px}
+}
 .typing #trackpad{display:none}
 .typing #work{flex:1}
 .typing #stage{flex:1;width:100%;height:auto;aspect-ratio:auto}
+.typing #work[data-fit="wide"] #stage{flex:1 1 auto;height:auto}
 .typing #deck{flex:none}
 #screen:is(:fullscreen,.immersive){position:fixed;inset:var(--offset) 0 auto;height:var(--visible-height);width:100%;max-width:none;z-index:15;background:var(--bg);
   display:flex;flex-direction:column;gap:4px;
   padding:max(4px,env(safe-area-inset-top)) max(8px,env(safe-area-inset-right)) max(6px,env(safe-area-inset-bottom)) max(8px,env(safe-area-inset-left))}
 #screen:is(:fullscreen,.immersive) #work{flex:1;min-height:0;flex-direction:column}
 #screen:is(:fullscreen,.immersive) #stage{flex:1;width:100%;height:auto;max-height:none;aspect-ratio:auto;border-radius:0;box-shadow:none}
+#screen:is(:fullscreen,.immersive) #work[data-fit="wide"] #stage{flex:1;height:auto}
 #screen:is(:fullscreen,.immersive):not(.choosing) #picker,
 #screen:is(:fullscreen,.immersive) :is(#trackpad,#link,#home){display:none}
 #screen:is(:fullscreen,.immersive){--m-bar-h:52px}
