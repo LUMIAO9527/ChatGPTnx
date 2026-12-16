@@ -12,6 +12,14 @@ from .task_metadata import task_metadata
 from .turns import THREAD_ID, classify, continuation_guard, latest_turn, live_credential, route
 
 NOTES = {
+    'orca_no_binding': '未找到对应的 Orca 会话绑定',
+    'orca_ambiguous_place': 'Orca 会话位置不唯一或不一致',
+    'orca_account_home': 'Orca 凭据目录与系统账号不符',
+    'orca_no_death_evidence': 'Orca 进程交接中，尚未确认原进程退出',
+    'orca_launch_unknown': '未确认 Orca 进程启动时的账号',
+    'orca_unconfirmed': 'Orca 发送结果待核实',
+    'orca_state_pending': '等待 Orca 会话转为空闲',
+    'orca_unavailable': '未能核实 Orca 状态，恢复后可重试',
     'orca_closed': '未在 Orca 中打开，请先打开该会话',
     'orca_submission_unverified': '未确认 Orca 原提交或结束状态',
     'orca_turn_not_latest': 'Orca 已有后续提交',
@@ -39,8 +47,27 @@ NOTES = {
     'desktop_bridge_unavailable': '桌面连接不可用',
 }
 SWITCHES = {'auto', 'auto-limit', 'manual', 'relay', 'recovery'}
-RECHECK = {'orca_live_work', 'orca_end_pending'}
+RECHECK = {'orca_live_work', 'orca_end_pending', 'orca_state_pending', 'orca_no_death_evidence'}
+NATIVE_ROLES = ('structworker', 'external_bot_thread')
+DELEGATED = dict(state='delegated', reason='owned_by_orca_native', note='已换号，等待 Orca 原生自动继续')
 ACTIVE = ('sending', 'sent', 'queued')
+
+
+def _legacy_native(row):
+    return (row['state'] == 'blocked' and row.get('orca_role') in NATIVE_ROLES
+            and row.get('note') == '已换号，等待 Orca 原生接续')
+
+
+def _code(value):
+    return value if isinstance(value, str) and value in NOTES else 'unknown'
+
+
+def _reason(exc):
+    if isinstance(exc, orca.ScopeUnavailable):
+        return 'orca_unavailable'
+    if isinstance(exc, orca.sqlite3.Error) and 'no such' in str(exc):
+        return 'orca_schema_drift'
+    return _code(exc.args[0] if exc.args else None)
 
 
 def _before(value, boundary):
@@ -48,11 +75,15 @@ def _before(value, boundary):
     return value < (int(boundary) if type(value) is int else boundary)
 
 
+def _expired(row):
+    return row.get('reason') in RECHECK and time.time() > row.get('recheck_until', float('inf'))
+
+
 def _recheck(row, exc):
     if isinstance(exc, orca.Excluded) and exc.args[0] in RECHECK and row['failure_kind'] == 'usage_limit':
         now = time.time()
         until = row.get('recheck_until', now + 30)
-        if now < until:
+        if now + 3 <= until:
             return dict(wake_at=now + 3, recheck_until=until)
     return {}
 
@@ -146,10 +177,10 @@ class Continuation:
             stamp(row, state='blocked', note='未启用本次接续')
             return
         row.update({k: v for k, v in fact.items() if k not in ('models','balance','enabled')})
-        if row.get('orca_role') in ('structworker', 'external_bot_thread'):
-            stamp(row, state='blocked', note='已换号，等待 Orca 原生接续')
+        if row.get('orca_role') in NATIVE_ROLES:
+            stamp(row, **DELEGATED)
             return
-        stamp(row, state='queued', note='等待接续', wake_at=0)
+        stamp(row, state='queued', note='等待接续', wake_at=row.get('wake_at', 0) if row.get('recheck_until') else 0)
 
     def recover_current(self, origin):
         with self.store.transaction() as data:
@@ -310,12 +341,11 @@ class Continuation:
             except Exception as exc:
                 if (auto_enabled and row.get('route') == 'orca' and row.get('failure_kind') == 'usage_limit'
                         and isinstance(exc, orca.ScopeUnavailable)):
-                    stamp(row, state='blocked', note=explain(exc), retry_source=True)
-                elif (auto_enabled and row.get('failure_kind') == 'usage_limit' and isinstance(exc, orca.Excluded)
-                        and exc.args[0] in RECHECK):
-                    stamp(row, note=explain(exc), wake_at=now+2, recheck_until=now+30)
+                    stamp(row, state='blocked', reason=_reason(exc), note=explain(exc), retry_source=True)
+                elif auto_enabled and (retry := _recheck(row, exc)):
+                    stamp(row, reason=_reason(exc), note=explain(exc), **retry)
                 else:
-                    stamp(row, state='blocked', note=explain(exc))
+                    stamp(row, state='blocked', reason=_reason(exc), note=explain(exc))
             with self.store.transaction() as data:
                 if data['work'].get(thread, {}) != previous:
                     raise RuntimeError('stale revision')
@@ -332,7 +362,7 @@ class Continuation:
             for event in events:
                 row = data['work'].get(event['thread_id'])
                 if row and self.waiting(row, origin) and event.get('turn_id') == row['turn_id']:
-                    stamp(row, state='blocked', note=NOTES.get(reason, '未发送'))
+                    stamp(row, state='blocked', reason=_code(reason), note=NOTES.get(reason, '未发送'))
 
     def note_external_avoidance(self, events, origin, reason):
         self.note_limit_events(events, origin, False, obstacle=reason)
@@ -391,6 +421,9 @@ class Continuation:
                 continue
             if not self.waiting(row, origin) or row.get('paused') or row['wake_at'] > time.time():
                 continue
+            if _expired(row):
+                self._change(row, state='blocked', retry_source=True)
+                continue
             try:
                 with LOCK:
                     switches = self.store.data['switches']
@@ -405,16 +438,15 @@ class Continuation:
                     continue
                 events.append(row)
             except Exception as error:
-                if (isinstance(error, orca.Excluded) and error.args[0] in RECHECK
-                        and time.time() < row.get('recheck_until', 0)):
-                    self._change(row, note=explain(error), wake_at=time.time()+2)
+                if retry := _recheck(row, error):
+                    self._change(row, reason=_reason(error), note=explain(error), **retry)
                     continue
                 if (row.get('route') == 'orca' and row.get('failure_kind') == 'usage_limit'
                         and (isinstance(error, orca.ScopeUnavailable) or isinstance(error, orca.Excluded)
-                             and error.args[0] in ('orca_live_work', 'orca_end_pending'))):
-                    self._change(row, state='blocked', note=explain(error), retry_source=True)
+                             and error.args[0] in RECHECK)):
+                    self._change(row, state='blocked', reason=_reason(error), note=explain(error), retry_source=True)
                     continue
-                self.retire_events([row], origin, error.args[0] if isinstance(error, orca.Excluded) else '')
+                self.retire_events([row], origin, _reason(error))
         return events
 
     def _relay(self, origin, events):
@@ -537,7 +569,7 @@ class Continuation:
                                   receipt=None, manual=True)
                             self.log.info('continuation manual_ack claim=%s', live['claim'])
                             return {'ok': True}
-                if row['state'] == 'blocked' and not confirm:
+                if row['state'] == 'blocked' and not confirm and not _legacy_native(row):
                     retry_until = time.time() + 30
                     try:
                         self._retry_probe(row, retry_until)
@@ -548,7 +580,8 @@ class Continuation:
                             # Retry only the source. Only committed() may assign a new target.
                             return {'ok': self._change(row, state='queued', note='等待可用账号',
                                                        wake_at=0, retry_source=False, recheck_until=retry_until)}
-                        if self._change(row, state='queued', note='等待接续', wake_at=0, retry_until=retry_until):
+                        if self._change(row, state='queued', note='等待接续', wake_at=0, retry_until=retry_until,
+                                        recheck_until=retry_until):
                             self.wake.set()
                             return {'ok': True}
         return {'ok': False, 'error': '接续条件已变化，请刷新记录'}
@@ -556,17 +589,20 @@ class Continuation:
     def dispatch(self, row):
         home = self.paths.home
         with self.service.desktop_gate:
+            if _expired(row):
+                self._change(row, state='blocked')
+                return
             try:
                 channel, item, action, message = self.inspect(row)
             except Exception as exc:
                 if isinstance(exc, orca.Excluded) and exc.args[0] == 'orca_cancelled':
-                    self._change(row, state='blocked', note=explain(exc), require_cancel=True)
+                    self._change(row, state='blocked', reason=_reason(exc), note=explain(exc), require_cancel=True)
                     return
                 if retry := _recheck(row, exc):
-                    self._change(row, note=explain(exc), **retry)
+                    self._change(row, reason=_reason(exc), note=explain(exc), **retry)
                     return
                 if not self.service.desktop_transitioning():
-                    self._change(row, state='blocked', note=explain(exc))
+                    self._change(row, state='blocked', reason=_reason(exc), note=explain(exc))
                 return
             with self.store.transaction() as data:
                 live = data['work'][row['thread_id']]
@@ -579,7 +615,7 @@ class Continuation:
                 if not self.store.append(live):
                     stamp(live, state='blocked', note='该回合已有发送记录')
                     return
-                stamp(live, state='sending', channel=channel, occupied_at=time.time(),
+                stamp(live, state='sending', reason=None, channel=channel, occupied_at=time.time(),
                       chain=live['chain'] + [live['failure_kind']], note='正在发送')
                 row = live.copy()
             if channel == 'orca' and row['failure_kind'] == 'usage_limit':
@@ -603,15 +639,15 @@ class Continuation:
                     # No send was invoked. Never release a claim on a CLI send error.
                     with self.store.transaction() as data:
                         live = data['work'][row['thread_id']]
-                        if live['revision'] == row['revision'] and self.store.append(live, aborted=True):
+                        if live['revision'] == row['revision'] and self.store.append(live, aborted=True, reason=_reason(exc)):
                             if isinstance(exc, orca.Excluded) and exc.args == ('orca_cancelled',):
                                 live['require_cancel'] = True
                             retry = _recheck(live, exc)
-                            stamp(live, state='queued' if retry else 'blocked', note=explain(exc),
+                            stamp(live, state='queued' if retry else 'blocked', reason=_reason(exc), note=explain(exc),
                                   chain=live['chain'][:-1], retry_until=0, claim=None, **retry)
                     return
             state, note = 'failed', '发送结果待核实'
-            request = None
+            request = reason = None
             try:
                 if channel == 'orca':
                     item['receipt'] = orca.send_once(*action, message)
@@ -620,6 +656,9 @@ class Continuation:
                 else:
                     state, note = cli.send_once(home, action)
             except Exception as error:
+                reason = _reason(error)
+                if reason == 'orca_unconfirmed':
+                    note = NOTES[reason]
                 request = getattr(error, 'request_id', None) if isinstance(error, orca.ScopeUnavailable) else None
         # Replay is only a lookup on the same caller/host, outside the switch gate.
         if request and channel == 'orca' and not action[1].expect_evict and not self.stop.is_set():
@@ -636,7 +675,7 @@ class Continuation:
             # Only the same outstanding claim can accept this late receipt.
             if live and live.get('claim') == row['claim'] and (
                     live['revision'] == row['revision'] or live.get('unresolved') and not live.get('receipt')):
-                stamp(live, state=state, note=note, receipt=receipt, request_id=request, unresolved=not receipt)
+                stamp(live, state=state, note=note, reason=None if receipt else reason, receipt=receipt, request_id=request, unresolved=not receipt)
 
     def observe(self, row):
         receipt = row['receipt']
@@ -752,7 +791,7 @@ class Continuation:
                     retry = 'retry'
             except Exception:
                 pass
-        return dict(thread_id=thread, revision=row['revision'], state=state, note=row['note'],
+        return dict(thread_id=thread, revision=row['revision'], state=state, reason=_code(row.get('reason')), note=row['note'],
                     title=info.get('title'), is_subagent=sub, parent_thread_id=info.get('parent_id'),
                     open_target=target, retry_action=retry, can_ack=bool(row.get('unresolved')),
                     remaining=max(0, 3-len(row.get('chain', []))))
@@ -765,10 +804,12 @@ class Continuation:
         meta = task_metadata(self.paths.home, [r['thread_id'] for r in rows]) if details else {}
         groups = {}
         for r in sorted(rows, key=lambda r: r['updated_at'], reverse=True):
+            if _legacy_native(r):
+                r = dict(r, **DELEGATED)
             key = r.get('operation_id', r['revision'])
             group = groups.setdefault(key, dict(id=key, origin=r.get('origin'), target=r.get('target'),
                 scheduled_at=r.get('scheduled_at'), updated_at=r['updated_at'], total=0, done=0,
-                failed=0, blocked=0, waiting=0, items=[], seen=r.get('seen')))
+                failed=0, blocked=0, delegated=0, waiting=0, items=[], seen=r.get('seen')))
             group['total'] += 1
             group['waiting' if r['state'] in ACTIVE else r['state']] += 1
             if details:
@@ -782,7 +823,9 @@ class Continuation:
         return self.groups(True)
 
     def summary(self, unavailable_origin=None):
-        groups = self.groups()
+        groups = [g for g in self.groups() if g['total'] > g['delegated']]
+        for g in groups:
+            g['total'] -= g['delegated']
         for g in groups:
             if g['waiting']:
                 if g['phase'] == 'queued':

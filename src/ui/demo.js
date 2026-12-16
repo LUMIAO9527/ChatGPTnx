@@ -732,6 +732,13 @@ window.NXDemo = (() => {
       resumeDetails=[{id:'single-resume',target:state.accounts[1].email,phase,updated_at:sec(),items:[{thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa21',title:'继续处理项目中的任务',state:status,note:reason,can_ack:which==='resume-unknown'}]}];
       state.resume={id:'single-resume',phase,done:status==='done'?1:0,failed:status==='failed'?1:0,attention:0,total:1};
     }
+    if(which==='resume-delegated'){
+      state.resume={id:'mixed',phase:'done',done:1,delegated:1,failed:0,blocked:0,waiting:0,total:1};
+      resumeDetails=[{...state.resume,total:2,target:state.current,updated_at:sec(),items:[
+        {thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa21',title:'后台资料核对',state:'delegated',note:'已换号，等待 Orca 原生自动继续'},
+        {thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa22',title:'整理研究资料',state:'done',note:'已在原任务启动新回合'}
+      ]}];
+    }
     if(which==='resume-subagent-history'){
       const parents=['67cc833f-6330-5bae-a638-9232b5ddfa21','ea10a953-d3a4-53b9-b010-6361794c2a22'];
       const child=(suffix,label,state,reason,parent=parents[0])=>({thread_id:`10000000-0000-4000-8000-0000${suffix}`,title:'后台子任务：'+label,is_subagent:true,parent_thread_id:parent,parent_title:parent?'整理研究资料':null,state,note:reason});

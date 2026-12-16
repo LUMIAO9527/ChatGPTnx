@@ -111,7 +111,47 @@ class Flow(fixture.Handoff):
         self.target()
         self.flow.tick()
         self.assertEqual(self.flow.rows()[0]['orca_role'], 'structworker')
+        self.assertEqual(self.flow.rows()[0]['state'], 'delegated')
+        self.assertIsNone(self.flow.summary())
         self.assertEqual(self.sends(), 0)
+
+    def test_contract_pending_place(self):
+        self.setup_chain()
+        ledger = self.flow.store.ledger
+        before = ledger.read_bytes() if ledger.exists() else b''
+        for state in ('working', 'waiting'):
+            self.place['state'] = state
+            self.flow.tick()
+            row, = self.flow.rows()
+            self.assertEqual((row['state'], row['reason'], self.sends()), ('queued', 'orca_state_pending', 0))
+            self.assertEqual(ledger.read_bytes() if ledger.exists() else b'', before)
+            self.flow._change(row, wake_at=0)
+        self.place['state'] = 'done'
+        self.done()
+
+    def test_contract_expired_handoff(self):
+        self.setup_chain()
+        for reason in ('orca_state_pending', 'orca_no_death_evidence'):
+            self.flow._change(self.flow.rows()[0], state='queued', reason=reason, recheck_until=1, wake_at=0)
+            self.flow.tick()
+            self.assertEqual(self.flow.rows()[0]['state'], 'blocked')
+            self.assertEqual(self.sends(), 0)
+
+    def test_contract_native_summary(self):
+        self.setup_chain()
+        row, = self.flow.rows()
+        old = dict(row, orca_role='external_bot_thread', state='blocked', note='已换号，等待 Orca 原生接续')
+        with self.flow.store.transaction() as data:
+            data['work'][row['thread_id']] = old
+        self.assertIsNone(self.flow.summary())
+        item, = self.flow.details()[0]['items']
+        self.assertEqual((item['state'], item['retry_action']), ('delegated', None))
+        for state in ('done', 'blocked', 'failed'):
+            with self.flow.store.transaction() as data:
+                data['work']['other'] = dict(row, thread_id='other', state=state)
+            summary = self.flow.summary()
+            self.assertEqual((summary['total'], summary[state], summary['delegated']), (1, 1, 1))
+            self.assertEqual(summary['phase'], 'done' if state == 'done' else 'failed')
 
     def test_contract_window_closes_after_claim(self):
         def approaching():
@@ -148,7 +188,8 @@ class Flow(fixture.Handoff):
 
     def test_contract_recheck(self):
         self.setup_chain()
-        for reason in ('orca_live_work', 'orca_end_pending'):
+        deadline = None
+        for reason in ('orca_live_work', 'orca_end_pending', 'orca_state_pending', 'orca_no_death_evidence'):
             with patch.object(orca, 'recheck_limit', side_effect=orca.Excluded(reason)) as check:
                 self.flow.tick()
                 check.assert_called_once()
@@ -156,6 +197,10 @@ class Flow(fixture.Handoff):
             row, = self.flow.rows()
             self.assertEqual((row['state'], row['chain'], row['claim'], self.sends()), ('queued', [], None, 0))
             self.assertFalse(self.flow.store.consumed(row))
+            self.assertEqual(row['reason'], reason)
+            self.assertEqual(json.loads(self.flow.store.ledger.read_bytes().splitlines()[-1])['reason'], reason)
+            deadline = deadline or row['recheck_until']
+            self.assertEqual(deadline, row['recheck_until'])
             self.flow._change(row, wake_at=0)
         self.done()
 

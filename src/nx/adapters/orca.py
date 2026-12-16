@@ -262,10 +262,10 @@ def _binding(root, home, item, *, automatic_limit=False, observing=False, client
     return Binding(sid, epoch, fence == runtime, True, runtime, **details)
 
 
-def _idle(place, sid):
+def _eligible_place(place, sid):
     return (place.get('orcaSessionId') == sid and place.get('hostId') == 'local'
             and place.get('kind') == 'chat' and place.get('agent') == 'codex'
-            and place.get('state') == 'done' and not any(place.get(key) for key in
+            and place.get('state') in ('done', 'working', 'waiting') and not any(place.get(key) for key in
                 ('botId', 'isBot', 'background', 'worker', 'subagent', 'subagents', 'dispatchId', 'runId')))
 
 
@@ -349,7 +349,7 @@ def inspect(home, item, *, evict=False, source=False):
     listing = client.run('agent', 'list')
     matches = [p for p in listing['agents'] if p.get('orcaSessionId') == sid]
 
-    def idle(place):
+    def eligible(place):
         if limited:
             place = dict(place)
             if binding.role == 'local_bot_home':
@@ -358,16 +358,16 @@ def inspect(home, item, *, evict=False, source=False):
             if place.get('background') and binding.background:
                 place.pop('background')
             place.pop('runId', None)
-        return _idle(place, sid)
+        return _eligible_place(place, sid)
 
-    if listing['truncated'] is not False or len(matches) != 1 or not idle(matches[0]):
+    if listing['truncated'] is not False or len(matches) != 1 or not eligible(matches[0]):
         raise Excluded('orca_ambiguous_place')
     show = client.run('agent', 'show', 'orca_session_id:' + sid)
     if not _system_account(client):
         raise Excluded(SKIP[1])
     places = show['places']
     if (show['orcaSessionId'] != sid or show['kind'] != 'chat' or len(places) != 1
-            or not idle(places[0]) or places[0]['paneKey'] != matches[0]['paneKey']
+            or not eligible(places[0]) or places[0]['paneKey'] != matches[0]['paneKey']
             or _binding(client.root, home, item, automatic_limit=evict, client=client) != binding):
         raise Excluded('orca_ambiguous_place')
     if limited:
@@ -381,6 +381,8 @@ def inspect(home, item, *, evict=False, source=False):
         if item.get('cut_key', key) != key:
             raise Excluded('orca_limit_unverified')
         item['cut_key'] = key
+    if any(p['state'] != 'done' for p in (matches[0], places[0])):
+        raise Excluded('orca_state_pending')
     return client, binding
 
 

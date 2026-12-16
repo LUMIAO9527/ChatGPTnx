@@ -193,7 +193,7 @@
   const resetValue=(a,minutes)=>displayWindows(a).find(w=>duration(w)===minutes)?.resets_at ?? Number.MAX_SAFE_INTEGER;
   const quotaOverviewContent=()=>window.NXViews.accounts(viewContext());
   function resumeNotice() {
-    const r=data.resume;if(!r)return '';
+    const r=data.resume;if(!r||(r.delegated&&!r.done&&!r.failed&&!r.blocked&&!r.waiting))return '';
     const active=['switching','resuming'].includes(r.phase),waiting=r.phase==='waiting_account';
     if(r.phase==='queued'||(waiting&&((!ui.page&&data.accounts.length&&!data.adding&&!relay())||data.auto_relay_email||data.relay_email||data.operation||data.background_refreshing||!data.settings.auto_relay)))return '';
     const text=waiting?'暂无可用接力账号':active?`任务接续中 ${r.done}/${r.total}`:r.blocked?`未发送 ${r.blocked}/${r.total}`:r.failed?`任务接续失败 ${r.failed}/${r.total}`:`任务接续完成 ${r.done}/${r.total}`;

@@ -536,7 +536,7 @@ class ChatTests(test_core.Fixture):
         for key, value in [('kind', 'structworker'), ('state', 'working'), ('botId', 'bot')]:
             old = self.place.get(key)
             self.place[key] = value
-            self.assertEqual(self.resume()[1], 'orca_ambiguous_place')
+            self.assertEqual(self.resume()[1], 'orca_state_pending' if key == 'state' else 'orca_ambiguous_place')
             self.place[key] = old
         self.client.run.side_effect = ScopeUnavailable()
         self.assertEqual(self.resume()[1], 'orca_unavailable')

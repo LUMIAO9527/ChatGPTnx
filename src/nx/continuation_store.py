@@ -186,7 +186,7 @@ class Store:
         return (digest(row['turn_id']) in self.data['legacy']
                 or claim_key(row) in self.claims or (row['thread_id'], row['turn_id']) in self.claims)
 
-    def append(self, row, *, ack=False, aborted=False):
+    def append(self, row, *, ack=False, aborted=False, reason=None):
         """Call inside transaction. A crash after fsync can only lose a send."""
         self._read()
         key = claim_key(row)
@@ -198,6 +198,8 @@ class Store:
         claim = row['claim'] if ack or aborted else uuid.uuid4().hex
         event = dict(thread_id=row['thread_id'], failed_turn_id=row['turn_id'], cut_key=row.get('cut_key'), occupied_at=time.time(),
                      claim=claim, cause='pre_send_abort' if aborted else 'manual_ack' if ack else row['failure_kind'])
+        if aborted and reason:
+            event['reason'] = reason
         try:
             with self.ledger.open('r+b') as stream:
                 stream.seek(self.end)
