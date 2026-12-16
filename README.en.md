@@ -14,7 +14,7 @@
 
 <h1>ChatGPTnx</h1>
 
-<p><strong>Windows tray workspace for multi-account ChatGPT quota relay, task continuation, and phone browser remote control</strong></p>
+<p><strong>Track quotas, switch accounts, resume tasks from the system tray, and control your PC from a phone.</strong></p>
 
 <p>
   <a href="https://github.com/LUMIAO9527/ChatGPTnx/releases/latest/download/ChatGPTnx.exe"><b>Download ChatGPTnx.exe</b></a>
@@ -27,7 +27,7 @@
 </p>
 
 <p>
-  <img src="docs/images/badges/platform.svg" alt="Windows 10 and 11" height="20">
+  <img src="docs/images/badges/platform.svg" alt="Supported operating systems" height="20">
   &nbsp;
   <img src="docs/images/badges/version.svg" alt="Current release" height="20">
 </p>
@@ -42,13 +42,19 @@
 
 <br>
 
+## Video Introduction
+
+Chinese narration and subtitles.
+
+https://github.com/user-attachments/assets/e1d24f80-0716-4bba-a024-7058e5c0b2e0
+
 ## Key Capabilities
 
 <table>
   <tr>
     <td width="50%" valign="top">
       <h3>Real-Time Multi-Account Quotas &amp; Relay</h3>
-      <p>Monitor 5-hour and weekly remaining quotas with reset countdowns directly from the Windows tray. Pin the next account, enable automatic handoff when limits are reached, schedule recovery switches, warm up standby timers, and track cross-platform token usage.</p>
+      <p>Monitor 5-hour and weekly remaining quotas with reset countdowns directly from the system tray. Pin the next account, enable automatic handoff when limits are reached, schedule recovery switches, warm up standby timers, and track cross-platform token usage.</p>
     </td>
     <td width="50%" valign="top">
       <h3>Isolated Sign-In Without Interrupting Work</h3>
@@ -57,18 +63,18 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>Task Continuation Across Desktop, CLI &amp; Orca</h3>
-      <p>Automatically continues local tasks in the ChatGPT desktop app, Codex CLI sessions using standard <code>~/.codex/auth.json</code>, and Orca conversations using system credentials once the switched account is verified.</p>
+      <h3>Resume Tasks After Switching Accounts</h3>
+      <p>After verifying the new account, ChatGPTnx can resume tasks in supported desktop and command-line sessions. In a collaboration window, it sends a prompt only when it can identify a single eligible idle conversation.</p>
     </td>
     <td width="50%" valign="top">
-      <h3>Clientless Phone Browser Remote Control</h3>
-      <p>Pair from any phone browser to check quotas, switch accounts, and control individual windows or full displays. Adaptive portrait/landscape layout with a dedicated touchpad, shortcut bar, system file picker following, and desktop-first input yielding.</p>
+      <h3>Control Your PC from a Phone Browser</h3>
+      <p>Approve pairing on your PC to check quotas, switch accounts, and control a window or an entire display from your phone. The touchpad and shortcuts work in portrait and landscape. Local mouse and keyboard input takes priority.</p>
     </td>
   </tr>
   <tr>
     <td colspan="2" valign="top">
       <h3>Local DPAPI Encryption &amp; Portable Backups</h3>
-      <p>Credentials, saved passwords, TOTP 2FA secrets, and paired device keys are encrypted locally via Windows DPAPI. Generate live 6-digit 2FA codes, import authenticator QR codes, export single-account credentials, or migrate with password-protected <code>.nxbackup</code> archives.</p>
+      <p>Credentials, saved passwords, TOTP 2FA secrets, and paired device keys are encrypted locally using DPAPI. Generate live 6-digit 2FA codes, import authenticator QR codes, export single-account credentials, or migrate with password-protected <code>.nxbackup</code> archives.</p>
     </td>
   </tr>
 </table>
@@ -92,31 +98,31 @@
 ## Remote Connection & Screen Control
 
 <div align="center">
-  <img src="docs/images/remote-pairing.png" width="220" alt="ChatGPTnx Remote panel with Cloud Relay, Tailscale, and Wi-Fi pairing">
+  <img src="docs/images/remote-pairing.png" width="220" alt="ChatGPTnx Remote panel with cloud relay, private network, and Wi-Fi pairing">
 </div>
 
 <br>
 
-Open **Remote** on your PC, choose a connection route, scan the QR code or copy the clean site URL into your phone browser, verify the 6-digit confirmation code on both screens, and approve the device on your PC. Paired browsers stay authorized across restarts and updates.
+Open **Remote** on your PC and choose a route. Scan the QR code or open the copied URL in your phone browser. Compare the codes on both screens and approve the connection on your PC. After a restart or update, use the same URL with the original browser and its pairing data intact.
 
 | Route | Best For | Transport &amp; Security |
 | :--- | :--- | :--- |
 | **Cloud Relay (Self-Hosted)** | Access across public, campus, or cellular networks | HTTPS with end-to-end encrypted payloads ([setup guide](tools/nx-relay/README.md)) |
-| **Tailscale** | Private mesh network access | Tailscale Serve HTTPS (port 10000) across devices in the same tailnet |
+| **Private network** | Both devices on the same supported virtual private network | Enable the private HTTPS service on the PC (port 10000) |
 | **Wi-Fi** | Low-latency access on a trusted LAN | Plaintext local HTTP (port 8767), intended for trusted local networks only |
 
-- **Single-Window & Full-Display Control**: Switch between individual application windows or full monitors under **Windows** on your phone.
+- **Single-Window & Full-Display Control**: Switch between individual application windows or full monitors in the **window list** on your phone.
 - **System File Picker Following**: During single-window control, system file pickers opened by the target window appear automatically on your phone; confirming or canceling returns smoothly to the original window with your zoom and control mode intact.
 - **Desktop-First Input**: Moving your PC mouse or typing immediately yields control back to the desktop. After roughly two seconds of desktop idle time, the phone offers **Resume control**. See the [Remote section in the User Guide](USAGE.md#远程连接).
 
 ---
 
-## Cross-Terminal & Orca Continuation
+## Resume Tasks After Switching Accounts
 
 Enable **Automatic handoff** and **Task continuation** under **Settings → Handoff and continuation**:
 
-- **ChatGPT Desktop & Codex CLI**: Triggers native continuation or sends your configured resume prompt in the desktop app, and resumes Codex CLI sessions with full local history.
-- **Orca Integration**: Configure Orca to use system credentials and disable automatic account selection and the shared Codex server. When a conversation hits a quota limit, manual or automatic handoff verifies the new account and sends one continuation message to the uniquely identified idle conversation (orchestration tasks and external bot conversations remain untouched).
+- **Desktop and command line** The desktop app uses its built-in continuation action or sends your configured prompt. Supported command-line sessions use the default credentials file and resume from local history with the native resume command.
+- **Collaboration windows** Use system credentials and disable automatic account selection and server sharing. After a quota limit triggers a manual or automatic switch, ChatGPTnx verifies the new account and sends one prompt if it can identify a single eligible idle conversation. It skips orchestration tasks and external bot sessions.
 
 ---
 
@@ -126,13 +132,13 @@ Enable **Automatic handoff** and **Task continuation** under **Settings → Hand
 
 | Component | Requirement |
 | :--- | :--- |
-| Operating System | 64-bit Windows 10 or Windows 11 |
-| Desktop Client | ChatGPT desktop app signed in to at least one account |
-| Runtimes | Microsoft .NET Framework 4.6.2+ and Microsoft Edge WebView2 Runtime |
+| Operating System | Windows 10 / 11 (64-bit) |
+| Desktop client | A supported desktop app with at least one signed-in account |
+| Runtimes | .NET Framework 4.6.2 or later and WebView2 Runtime |
 
 ### Setup
 
-1. **Launch**: Run `ChatGPTnx.exe` and select a program folder. Open NX anytime from the Windows system tray.
+1. **Launch**: Run `ChatGPTnx.exe` and select a program folder. Open NX anytime from the system tray.
 2. **Add Accounts**: Click **Add account** to sign in and refresh quotas in an isolated window, then select **Done** or **Switch to this account**.
 3. **Configure Relay**: Click **Next account** on the home panel for manual handoff, or turn on **Automatic handoff** and **Task continuation** in Settings.
 4. **Stay Updated**: Check for and install releases under **Settings → About → Version update** while preserving accounts, usage history, and settings.
@@ -141,7 +147,7 @@ Enable **Automatic handoff** and **Task continuation** under **Settings → Hand
 
 ## Security & Building from Source
 
-- **Local Protection**: Login credentials, passwords, 2FA secrets, and paired device sessions are protected locally with Windows DPAPI. Create password-encrypted `.nxbackup` archives under **Settings → Accounts and data → Import and export**, or import/export a single account's credentials from its detail header.
+- **Local Protection**: Login credentials, passwords, 2FA secrets, and paired device sessions are protected locally with DPAPI. Create password-encrypted `.nxbackup` archives under **Settings → Accounts and data → Import and export**, or import/export a single account's credentials from its detail header.
 - **Build from Source**:
 
 ```cmd

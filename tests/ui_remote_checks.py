@@ -527,6 +527,9 @@ CASES = [
     }'''),
     ('remote/rename-and-remove-swap-inline', 'open=remote', r'''async () => {
       document.querySelector('.remote-dock').click();
+      const sheet = document.querySelector('#sheet');
+      if (!sheet.querySelector('.sheet-head').innerText.includes('已配对设备（2）')
+          || sheet.innerText.split('已配对设备').length !== 2) return false;
       const actions = () => document.querySelector('.remote-device-actions');
       document.querySelector('[data-action="remote-rename"]').click();
       await new Promise(r => setTimeout(r, 60));

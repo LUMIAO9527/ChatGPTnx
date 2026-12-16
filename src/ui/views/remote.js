@@ -144,9 +144,8 @@ window.NXRemote = (() => {
     const base = {headActions, cls:'remote-body'};
     if (viewingDevices) {
       const rows = devices.map(device=>deviceRow(device,state.deviceManagementReady&&!locked)).join('');
-      return {...base, title:'已配对设备', backAction:'remote-devices-close',
+      return {...base, title:`已配对设备（${devices.length}）`, backAction:'remote-devices-close',
         body:access()+alert+`<div class="remote-devices-view">
-          <div class="remote-devices-head"><strong>已配对设备</strong><span>${count}</span></div>
           <ul class="remote-device-list">${rows||'<li class="remote-device remote-empty">暂无设备</li>'}</ul>
           ${command(icon('qr')+'返回扫码配对','devices-close','',{tone:'primary',className:'remote-back'})}
         </div>`};
