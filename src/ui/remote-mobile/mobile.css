@@ -172,10 +172,10 @@ textarea{position:absolute;bottom:16px;left:14px;height:1px;width:1px;opacity:.0
   #bar button{height:44px}
   #stage{border-radius:14px}
 }
-@container (aspect-ratio > 6/5) and (width >= 600px){
-  #screen:not(:fullscreen,.immersive) #work{flex-direction:row}
-  #screen:not(:fullscreen,.immersive) #stage{flex:1;width:auto;height:100%}
-  #screen:not(:fullscreen,.immersive) #trackpad{flex:0 0 clamp(240px,32%,360px);width:auto;height:100%}
+@container (aspect-ratio > 6/5) and (width >= 480px){
+  body:not(.typing) #screen:not(:fullscreen,.immersive) #work{flex-direction:row}
+  body:not(.typing) #screen:not(:fullscreen,.immersive) #stage{flex:1;width:auto;height:100%}
+  body:not(.typing) #screen:not(:fullscreen,.immersive) #trackpad{flex:0 0 clamp(200px,32%,360px);width:auto;height:100%}
   #trackpad small{display:block}
   #trackpad svg{display:block}
   #bar button{font-size:11px}

@@ -331,6 +331,86 @@ def deferred_size_change(browser, out):
         harness.Demo.frames = original
 
 
+def small_landscape(browser, out):
+    for width, height, name in ((568, 320, 'landscape-568x320'),
+                                (480, 320, 'landscape-480x320')):
+        with sized_fixture(960, 540) as remote:
+            page = browser.new_page(viewport=dict(width=width, height=height),
+                                    has_touch=True, is_mobile=True, color_scheme='light')
+            page.set_default_timeout(6000)
+            errors = []
+            page.on('pageerror', lambda error: errors.append(str(error)))
+            try:
+                page.goto(remote.url)
+                page.wait_for_selector('#choices button')
+                page.select_option('#windows', 'fixture')
+                page.wait_for_selector('#keyboard:enabled')
+                page.wait_for_timeout(250)
+                s = state(page)
+                assert s['fit'] == '' and s['stageVar'] == '', s
+                assert s['stage']['x'] + s['stage']['w'] <= s['trackpad']['x'] + .5, s
+                near(s['stage']['h'], s['trackpad']['h'], .75)
+                assert s['stage']['h'] >= 200, s
+                assert s['stage']['h'] > 134, s
+                assert s['trackpad']['w'] >= 199, s
+                complete_image(s)
+                assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+                controls = touch_controls(page)
+                assert all(w >= 44 and h >= 44 for _, w, h in controls), controls
+                page.screenshot(path=str(out / f'{name}-light.png'))
+                assert not errors, errors
+            finally:
+                page.close()
+
+
+def portrait_keyboard_guard(browser, out):
+    with sized_fixture(960, 540) as remote:
+        page = browser.new_page(viewport=dict(width=568, height=700),
+                                has_touch=True, is_mobile=True, color_scheme='light')
+        page.set_default_timeout(6000)
+        errors = []
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        try:
+            page.goto(remote.url)
+            page.wait_for_selector('#choices button')
+            page.select_option('#windows', 'fixture')
+            page.wait_for_selector('#keyboard:enabled')
+            page.wait_for_timeout(250)
+            portrait = state(page)
+            assert portrait['fit'] == 'wide', portrait
+            assert portrait['stage']['y'] + portrait['stage']['h'] <= portrait['trackpad']['y'] + .5
+            page.click('#keyboard')
+            page.wait_for_selector('textarea:focus', state='attached')
+            page.wait_for_timeout(100)
+            page.set_viewport_size(dict(width=568, height=320))
+            page.wait_for_timeout(250)
+            assert page.evaluate('document.body.classList.contains("typing")')
+            direction = page.evaluate(
+                "getComputedStyle(document.querySelector('#work')).flexDirection")
+            assert direction == 'column', direction
+            assert page.evaluate("document.querySelector('#trackpad').offsetHeight") == 0
+            shrunk = state(page)
+            near(shrunk['stage']['w'], shrunk['work']['w'], 1.0)
+            assert shrunk['stage']['h'] >= 200, shrunk
+            page.screenshot(path=str(out / 'portrait-keyboard-shrunk-568x320.png'))
+            page.evaluate('document.activeElement.blur()')
+            page.wait_for_timeout(200)
+            assert not page.evaluate('document.body.classList.contains("typing")')
+            relaxed = state(page)
+            assert relaxed['trackpad']['h'] > 0, relaxed
+            assert relaxed['stage']['x'] + relaxed['stage']['w'] <= relaxed['trackpad']['x'] + .5, relaxed
+            page.set_viewport_size(dict(width=568, height=700))
+            page.wait_for_timeout(300)
+            restored = state(page)
+            assert restored['fit'] == 'wide', restored
+            assert restored['stage']['y'] + restored['stage']['h'] <= restored['trackpad']['y'] + .5
+            near(restored['stage']['h'], portrait['stage']['h'], 1.0)
+            near(restored['trackpad']['h'], portrait['trackpad']['h'], 1.0)
+            assert not errors, errors
+        finally:
+            page.close()
+
+
 if __name__ == '__main__':
     out = Path(os.environ.get('NX_SCREENSHOTS', ROOT / '_wip/fit-design'))
     out.mkdir(parents=True, exist_ok=True)
@@ -343,3 +423,7 @@ if __name__ == '__main__':
         print('size-triggered update passed')
         deferred_size_change(browser, out)
         print('gesture-deferred size update passed')
+        small_landscape(browser, out)
+        print('small landscape split passed')
+        portrait_keyboard_guard(browser, out)
+        print('portrait keyboard guard passed')

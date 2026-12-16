@@ -54,6 +54,10 @@ class MobileAssetTests(unittest.TestCase):
                       '.typing #work[data-fit="wide"] #stage',
                       '#screen:is(:fullscreen,.immersive) #work[data-fit="wide"] #stage'):
             self.assertIn(token, css)
+        for token in ('(aspect-ratio > 6/5) and (width >= 480px)',
+                      'body:not(.typing) #screen:not(:fullscreen,.immersive) #work',
+                      'clamp(200px,32%,360px)'):
+            self.assertIn(token, css)
         self.assertNotIn('url(data:', css)  # CSP default-src 'self'
 
 
