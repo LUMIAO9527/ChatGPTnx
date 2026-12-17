@@ -80,7 +80,6 @@ export function windows(socket,command,note){
   let closing,leaving=false,frames,frame,lease,seq=0,choices=[],active='',ack,watch;
   let suspended=false,selected='',caps={},route,privateMode=false,permitted=false,pipeline,rate,started=0,count=0;
   const video=$('video'),catalog=directory(select,refresh),receipts=new Map();
-  const {close,openDiagnostics}=tools(()=>view.cancel(),catalog.film,diagnose);
   async function diagnose(){
     const sample=frame,rtt=rtcLive?await player.rtt():undefined;
     if(!sample||!frame||sample.epoch!==frame.epoch){
@@ -99,7 +98,7 @@ export function windows(socket,command,note){
     const state=control?.state;
     const text=privateMode?'隐私遮罩':masked?'受保护暂停':state==='LOCAL_BUSY'?'本机接管':
       state==='LOCAL_READY'?'本机接管 · 点此恢复':frame?.depth?'文件对话框':permitted?'操控中':'仅观看';
-    for(const b of document.querySelectorAll('.c-state-pill,.ls-pill:last-child')){
+    for(const b of document.querySelectorAll('[aria-controls=overlaySheet]')){
       b.lastElementChild.textContent=text;
       b.firstElementChild.className='dot '+(permitted?'ok pulse':'warn');
       b.onclick=()=>{if(!resume.hidden&&!privateMode)resume.click();else openDiagnostics()};
@@ -219,11 +218,12 @@ export function windows(socket,command,note){
   }
   let screenLease;
   const keyboardUI=keyboard(send,()=>permitted,note),view=viewport(send,()=>takeMove()?.before,release),reset=view.reset;
+  const {close,openDiagnostics}=tools(()=>view.cancel(),catalog.film,diagnose,keyboardUI);
   function enableInput(enabled){
     permitted=enabled=enabled&&!privateMode&&!suspended;
     view.control(enabled);badge();capabilities();
-    $('#keyboard').disabled=$('#shortcuts').disabled=!enabled;
-    for(const b of document.querySelectorAll('.draft-actions button,#shortcutSheet button,.micro-anchor-hit'))b.disabled=!enabled;
+    $('#voice').disabled=$('#keyboard').disabled=$('#shortcuts').disabled=!enabled;
+    for(const b of document.querySelectorAll('.draft-actions button,#more,.micro-anchor-hit'))b.disabled=!enabled;
     if(!enabled)for(const n of receipts.keys())settle(n,false);
     if(!enabled)keyboardUI.clear();
   }
@@ -543,7 +543,7 @@ export function windows(socket,command,note){
     route=line;catalog.bind(session);caps=session.capabilities||{};capabilities();
   },suspend(value){
     suspended=value;
-    if(value){catalog.clear();view.cancel()}
+    if(value)view.cancel();
     enableInput(!!lease&&!masked&&!screenLease?.paused);
   },pipeline:()=>pipeline,open(){requestList();open()},leave,message(m){
     if(m.type==='rtc-v1'){

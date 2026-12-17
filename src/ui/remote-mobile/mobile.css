@@ -436,7 +436,7 @@ svg.refresh-icon { stroke-width: 1.85; }
 /* Workspace Split — MORE SPACE FOR CANVAS + CLEAN PAD! */
 .c-main {
   flex: 1; min-height: 0;
-  padding: 2px 12px 76px; /* room for floating capsule dock */
+  padding: 2px 12px 70px; /* room for floating capsule dock */
   display: flex; flex-direction: column; gap: 10px;
   position: relative;
 }
@@ -471,12 +471,14 @@ svg.refresh-icon { stroke-width: 1.85; }
 
 .ls-hud {
   display: none;
-  position: absolute; top: 0; left: 16px; z-index: 14;
-  align-items: center; gap: 6px;
+  position: absolute; top: 3px; left: 10px; z-index: 14;
+  align-items: center; border-radius: var(--r-pill); overflow:hidden;
+  background: rgba(16,18,22,.84); backdrop-filter:blur(10px);
+  -webkit-backdrop-filter:blur(10px); box-shadow:inset 0 0 0 1px var(--hud-line);
 }
 .ls-pill {
   height: 26px; padding: 0 8px; border-radius: 999px;
-  background: rgba(16,18,22,.62); color: #f4f4f4; border: 1px solid var(--hud-line);
+  color: #f4f4f4;
   font-size: 11.5px; font-weight: 600;
   display: inline-flex; align-items: center; gap: 6px;
 }
@@ -491,7 +493,6 @@ svg.refresh-icon { stroke-width: 1.85; }
   box-shadow: var(--shadow-card);
   padding: 8px;
   display: flex; flex-direction: column; gap: 6px;
-  position: relative;
 }
 .c-main.direct .pad-card { flex: 0 0 auto; min-height: 0; }
 
@@ -647,8 +648,8 @@ svg.refresh-icon { stroke-width: 1.85; }
 }
 .c-dock {
   pointer-events: auto;
-  width: 100%; max-width: 264px; height: 54px;
-  padding: 4px 6px;
+  width: 100%; max-width: 246px; height: 48px;
+  padding: 1px 4px;
   border-radius: var(--r-pill);
   background: var(--glass-bg);
   backdrop-filter: blur(22px) saturate(160%);
@@ -669,13 +670,21 @@ svg.refresh-icon { stroke-width: 1.85; }
   color: var(--brand);
   font-weight: 700;
 }
-.ls-only { display: none; }
+#voice[aria-pressed="true"] {background:var(--brand-soft);color:var(--brand)}
+#voice[aria-pressed="true"] svg {animation:listen 1.6s ease-in-out infinite alternate}
+@keyframes listen {from {opacity:.65} to {opacity:1;filter:drop-shadow(0 0 4px var(--brand-glow))}}
+.shortcut-panel {flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:8px}
+.shortcut-panel .k-row:not(.combos),.shortcut-panel .dpad {flex:1}
+.shortcut-panel .combos {flex:2}
+.pad-card:has(.shortcut-panel:not(.hidden)) .aux-strip {display:none}
+.pad-bar button {padding-inline:5px}
+.pad-bar .aux-strip {gap:5px}
 
 /* ==========================================================================
    05 BOTTOM HORIZONTAL FILMSTRIP WINDOW SWITCHER
    ========================================================================== */
 .filmstrip-tray {
-  position: absolute; left: 12px; right: 12px; bottom: 74px; z-index: 45;
+  position: absolute; left: 12px; right: 12px; bottom: 68px; z-index: 45;
   background: var(--glass-bg);
   backdrop-filter: blur(24px) saturate(160%);
   -webkit-backdrop-filter: blur(24px) saturate(160%);
@@ -743,7 +752,7 @@ svg.refresh-icon { stroke-width: 1.85; }
    06 KEYBOARD DRAFT & FULL SHORTCUTS OVERLAY
    ========================================================================== */
 .kbd-sheet {
-  position: absolute; left: 12px; right: 12px; bottom: 74px; z-index: 45;
+  position: absolute; left: 12px; right: 12px; bottom: 68px; z-index: 45;
   background: var(--surface);
   border: 1px solid var(--glass-border);
   border-radius: 22px; padding: 12px;
@@ -845,23 +854,30 @@ svg.refresh-icon { stroke-width: 1.85; }
 .c-top { display: none; }
 .ls-hud { display: inline-flex; }
 .console-shell { flex-direction: row; }
-.c-main { flex: 1; flex-direction: row; padding: 10px 72px 10px 10px; gap: 10px; }
+.c-main { flex: 1; flex-direction: row; padding: 10px; gap: 10px; }
 .stage { flex: 1 1 auto; height: 100%; min-height: 0; }
-.pad-card { flex: 0 0 264px; height: 100%; min-height: 0; }
-.aux-strip .aux-ls-hide { display: none; }
+.pad-card,.c-main.direct .pad-card {flex:0 0 max(216px,29%);height:100%;min-height:0}
+.pad-bar {flex-direction:column;align-items:stretch}
+.pad-bar .seg,.pad-bar .aux-strip {justify-content:space-between}
+.pad-bar .seg-btn {flex:1}
+.pad-bar .aux-btn {padding-inline:4px;flex:1}
+.shortcut-panel .k-cap {padding:0 2px;font-size:11px;min-height:34px}
+.shortcut-panel .dpad-k {min-height:34px}
+.shortcut-panel .k-row,.shortcut-panel .dpad {gap:4px}
+#end {color:#ffaaa6}
 
-.dock-wrap {
-  left: auto; right: 10px; top: 10px; bottom: 10px; width: 54px;
-  align-items: center;
-}
+
+.dock-wrap {position:static;margin-top:auto;flex:none}
 .c-dock {
-  width: 54px; height: 100%; max-width: none;
-  padding: 6px 4px;
-  grid-template-columns: 1fr; grid-template-rows: repeat(4, 1fr);
+  height:44px;max-width:none;padding:0;background:transparent;
+  border:none;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none;
 }
-.ls-only { display: flex; color: var(--danger); }
-.filmstrip-tray,
-.kbd-sheet { left: 10px; right: 74px; bottom: 10px; }
+.filmstrip-tray {left:10px;right:10px;bottom:64px}
+.kbd-sheet {left:10px;right:calc(29% + 18px);bottom:10px}
+.console-shell:has(#kbdSheet:not(.hidden)) .dock-wrap {
+  position:absolute;left:auto;right:10px;bottom:16px;width:29%;
+}
+.ime-open #kbdSheet {right:10px}
 
 }
 /* Floating Toast */
@@ -922,14 +938,15 @@ html,body,:root[data-appearance="dark"] body {background:var(--bg)}
 #anchorScroll:first-child {margin-left:0;margin-right:auto}
 .ls-hud {max-width:calc(100% - 20px)}
 .ls-pill:first-child,#lsTargetName {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ls-pill:last-child {flex:none}
+.ls-pill:not(:first-child) {flex:none}
+.ls-pill+.ls-pill::before {content:"";width:1px;height:12px;background:var(--hud-line);margin:0 2px 0 -8px}
 .ls-hud:has(+ #zoomPill:not(.hidden)) {top:60px}
 .kbd-sheet {max-height:calc(100% - 84px);overflow:auto;background:var(--surface);box-shadow:0 -8px 22px rgba(0,0,0,.10),var(--shadow-sheet)}
 .kbd-sheet>* {flex:none}
-.console-shell:has(#shortcutSheet:not(.hidden)) .pad-card {visibility:hidden}
-.console-shell:has(#kbdSheet:not(.hidden)) .pad-card {display:none}
+.console-shell:has(#kbdSheet:not(.hidden)) .pad-card {display:contents}
+.console-shell:has(#kbdSheet:not(.hidden)) .pad-card>:not(.dock-wrap) {display:none}
 .console-shell:has(#kbdSheet:not(.hidden)) .stage {flex:1;height:auto;background:linear-gradient(var(--surface-2),var(--surface-inset))}
-.console-shell:has(#kbdSheet:not(.hidden)) .c-main {padding-bottom:140px}
+.console-shell:has(#kbdSheet:not(.hidden)) .c-main {padding-bottom:134px}
 .ime-open .console-shell:has(#kbdSheet:not(.hidden)) .c-main {padding-bottom:70px}
 .stats {flex-wrap:wrap;gap:4px 8px}
 .stats small {white-space:nowrap;font-size:inherit}
@@ -947,8 +964,6 @@ html,body,:root[data-appearance="dark"] body {background:var(--bg)}
  .kbd-sheet {max-height:calc(100% - 20px)}
  .console-shell:has(#kbdSheet:not(.hidden)) .c-main {padding-bottom:76px}
  .direct-row {flex-wrap:wrap}
- .pad-bar {gap:6px}
- .pad-bar button {padding-inline:5px}
 }
 
 #panel {gap:10px}

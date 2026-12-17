@@ -41,7 +41,6 @@ async function api(path,data){
   return r.json();
 }
 function status(s){
-  if(last&&last.current?.id!==s.current?.id)win.suspend(true);
   win.suspend(switching||s.switching.active);
   last=s;
   render(s,online&&session.write&&!writing,post,refreshStatus,{

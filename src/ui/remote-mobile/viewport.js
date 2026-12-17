@@ -6,9 +6,12 @@ export function viewport(send,discardMove,release){
   const fingers=new Map(),track=$('#trackpad'),stage=$('#screen'),work=$('#work');
   let origin,fullMode,fullSession;
   const isDirect=()=>fullMode??direct;
-  function updateMode(){
+  function updateMode(shortcuts=false){
     if(fingers.size)cancel();
-    mode.classList.toggle('active',!isDirect());
+    mode.classList.toggle('active',!isDirect()&&!shortcuts);
+    $('#shortcuts').classList.toggle('active',shortcuts);
+    $('#shortcutSheet').classList.toggle('hidden',!shortcuts);
+    track.classList.toggle('hidden',shortcuts);
     $('#mDirect').classList.toggle('active',isDirect());
     work.classList.toggle('direct',isDirect());
     visibility();
@@ -91,11 +94,12 @@ export function viewport(send,discardMove,release){
     cancel();zoom=1;x=y=0;meta=null;px=py=.5;direct=false;fullMode=undefined;fullSession=null;
     updateMode();draw();
   }
-  function setMode(value){
+  function setMode(value,shortcuts=false){
     cancel();
     if(fullSession)fullMode=value;else direct=value;
-    updateMode();
+    updateMode(shortcuts);
   }
+  $('#shortcuts').onclick=()=>setMode(false,true);
   mode.onclick=()=>setMode(false);
   $('#mDirect').onclick=()=>setMode(true);
   let anchor,slow=false;
@@ -278,10 +282,10 @@ export function viewport(send,discardMove,release){
   }};
 }
 
-export function tools(cancel,film,diagnose){
-  const page=$('#screen'),layers={pick:'filmstripTray',keyboard:'kbdSheet',shortcuts:'shortcutSheet'};
+export function tools(cancel,film,diagnose,keyboard){
+  const page=$('#screen'),layers={pick:'filmstripTray',keyboard:'kbdSheet'};
   function close(){
-    cancel();
+    cancel();keyboard.cancelVoice();
     for(const [btn,id] of Object.entries(layers)){
       $('#'+btn).classList.remove('active');
       $('#'+id).classList.add('hidden');
@@ -292,12 +296,18 @@ export function tools(cancel,film,diagnose){
     for(const b of document.querySelectorAll('.confirm-bar'))b.hidden=true;
   }
   for(const [btn,id] of Object.entries(layers))$('#'+btn).onclick=()=>{
-    const open=$('#'+id).classList.contains('hidden');
+    const open=!$('#'+btn).classList.contains('active');
     close();
     if(!open)return;
     $('#'+id).classList.remove('hidden');$('#'+btn).classList.add('active');
     if(btn==='keyboard')$('#draftInput').focus({preventScroll:true});
     if(btn==='pick'){page.classList.add('choosing');film()}
+  };
+  $('#voice').onclick=()=>{
+    if(keyboard.listening())return keyboard.stopVoice();
+    close();
+    $('#kbdSheet').classList.remove('hidden');
+    keyboard.dictate();
   };
   function openDiagnostics(){
     close();

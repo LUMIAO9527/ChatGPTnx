@@ -70,6 +70,7 @@
                 <span class="dot ok pulse"></span>
                 <span>操控中</span>
               </button>
+              <button class="ls-pill" id="end"><span class="stop-sq"></span>停止</button>
             </div>
 
             <button class="stage-zoom-pill hidden" id="zoomPill">
@@ -95,12 +96,13 @@
               <div class="seg">
                 <button class="seg-btn active" id="mode">触控板</button>
                 <button class="seg-btn" id="mDirect">直触</button>
+                <button class="seg-btn" id="shortcuts" aria-controls="shortcutSheet">快捷键</button>
               </div>
               <div class="aux-strip">
                 <button class="aux-btn">双击</button>
                 <button class="aux-btn">右键</button>
-                <button class="aux-btn aux-ls-hide">中键</button>
-                <button class="aux-btn aux-ls-hide">后退</button>
+                <button class="aux-btn">中键</button>
+                <button class="aux-btn">后退</button>
                 <button class="aux-btn" id="slowBtn">慢速</button>
               </div>
             </div>
@@ -155,31 +157,52 @@
               </div>
             </div>
 
+            <div class="shortcut-panel hidden" id="shortcutSheet">
+              <div class="k-row">
+                <button class="k-cap">Esc</button>
+                <button class="k-cap">Tab</button>
+                <button class="k-cap">Enter</button>
+                <button class="k-cap">⌫</button>
+                <button class="k-cap">Del</button>
+              </div>
+
+              <div class="k-row combos">
+                <button id="copy" class="k-cap danger" title="长按发送 Ctrl+C">Ctrl+C</button>
+                <button class="k-cap">Ctrl+V</button>
+                <button class="k-cap">Ctrl+Z</button>
+                <button class="k-cap">Ctrl+A</button>
+                <button class="k-cap">Ctrl+S</button>
+                <button class="k-cap">Alt+Tab</button>
+              </div>
+
+              <div class="dpad">
+                <button id="more" class="k-cap ok">继续</button>
+                <button class="dpad-k">←</button>
+                <button class="dpad-k">↑</button>
+                <button class="dpad-k">↓</button>
+                <button class="dpad-k">→</button>
+              </div>
+            </div>
             <div class="direct-row">
               <span>直触模式：直接在画面点击与拖动</span>
               <button class="btn-soft" style="min-height:30px;padding:0 10px">复原</button>
             </div>
+            <div class="dock-wrap"><footer class="c-dock" id="bar">
+              <button class="dock-btn" id="pick">
+                <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="5" width="13" height="11" rx="2.5"/><path d="M8 19h10a3 3 0 0 0 3-3V9"/></svg>
+                <span>切窗</span>
+              </button>
+              <button class="dock-btn" id="voice" aria-pressed="false">
+                <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4m-4 0h8"/></svg>
+                <span>语音</span>
+              </button>
+              <button class="dock-btn" id="keyboard">
+                <svg class="ico" viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="2.5"/><path d="M6.5 9.5h.01M10 9.5h.01M13.5 9.5h.01M17 9.5h.01M7 15h10"/></svg>
+                <span>键盘</span>
+              </button>
+            </footer></div>
           </div>
         </div>
-
-        <div class="dock-wrap"><footer class="c-dock" id="bar">
-          <button class="dock-btn" id="pick">
-            <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="5" width="13" height="11" rx="2.5"/><path d="M8 19h10a3 3 0 0 0 3-3V9"/></svg>
-            <span>切窗</span>
-          </button>
-          <button class="dock-btn" id="keyboard">
-            <svg class="ico" viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="2.5"/><path d="M6.5 9.5h.01M10 9.5h.01M13.5 9.5h.01M17 9.5h.01M7 15h10"/></svg>
-            <span>键盘</span>
-          </button>
-          <button class="dock-btn" id="shortcuts">
-            <svg class="ico" viewBox="0 0 24 24"><path d="M9 9H6a3 3 0 1 1 3-3v12a3 3 0 1 1-3-3h12a3 3 0 1 1-3 3V6a3 3 0 1 1 3 3H9"/></svg>
-            <span>快捷键</span>
-          </button>
-          <button class="dock-btn ls-only" id="end">
-            <span class="stop-sq" style="width:12px;height:12px;border-radius:3px"></span>
-            <span>停止</span>
-          </button>
-        </footer></div>
 
         <div class="filmstrip-tray hidden" id="filmstripTray">
           <div class="filmstrip-head">
@@ -196,33 +219,6 @@
             <button class="btn-draft-send">发送</button>
           </div>
         </div>
-        <div class="kbd-sheet hidden" id="shortcutSheet">
-          <div class="k-row">
-            <button class="k-cap">Esc</button>
-            <button class="k-cap">Tab</button>
-            <button class="k-cap">Enter</button>
-            <button class="k-cap">⌫</button>
-            <button class="k-cap">Del</button>
-          </div>
-
-          <div class="k-row combos">
-            <button id="copy" class="k-cap danger" title="长按发送 Ctrl+C">Ctrl+C</button>
-            <button class="k-cap">Ctrl+V</button>
-            <button class="k-cap">Ctrl+Z</button>
-            <button class="k-cap">Ctrl+A</button>
-            <button class="k-cap">Ctrl+S</button>
-            <button class="k-cap">Alt+Tab</button>
-          </div>
-
-          <div class="dpad">
-            <button id="more" class="k-cap ok">继续</button>
-            <button class="dpad-k">←</button>
-            <button class="dpad-k">↑</button>
-            <button class="dpad-k">↓</button>
-            <button class="dpad-k">→</button>
-          </div>
-        </div>
-
         <div class="overlay-sheet hidden" id="overlaySheet">
           <div class="sh-handle"></div>
           <div class="sh-head">

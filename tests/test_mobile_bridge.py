@@ -65,6 +65,38 @@ def account(email, used=40, minutes=300):
 
 
 class StatusTests(unittest.TestCase):
+    def test_switch_completion_between_credential_read_and_status_publication(self):
+        service = Service(others=['backup@example.com'])
+        service.remote.lock = threading.RLock()
+        bridge = MobileBridge(service)
+        bridge.status()
+        service.recent_results = [dict(id='completed', kind='switch', ok=True,
+                                       previous=service.accounts.current(), target='backup@example.com')]
+        bridge.status()
+        service.accounts._current = 'backup@example.com'
+        bridge.status()
+        service.remote.stop_window.assert_not_called()
+
+    def test_expected_switch_survives_polling_but_external_changes_stop_sharing(self):
+        service = Service(others=['backup@example.com'])
+        service.remote.lock = threading.RLock()
+        bridge = MobileBridge(service)
+        bridge.status()
+        service.operation = dict(id='work', kind='switch', previous=service.accounts.current(),
+                                 target='backup@example.com')
+        service.accounts._current = service.operation['target']
+        bridge.status()
+        service.recent_results = [dict(service.operation, ok=True)]
+        service.operation = None
+        bridge.status()
+        service.remote.stop_window.assert_not_called()
+        service.accounts._current = 'work-01@example.com'
+        bridge.status()
+        service.remote.stop_window.assert_called_once()
+        service.accounts._current = 'backup@example.com'
+        bridge.status()
+        self.assertEqual(service.remote.stop_window.call_count, 2)
+
     def test_usage_projects_only_published_weekly_totals(self):
         service = Service()
         bridge = MobileBridge(service)

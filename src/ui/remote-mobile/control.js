@@ -72,7 +72,7 @@ export function render(s,write,post,refresh,info){
       bar.hidden=true;
       actions.append(button('btn-cfm-cancel','取消',()=>bar.hidden=true),
         button('btn-cfm-ok','确认',()=>{if(!bar.hidden&&bar.isConnected)post('accounts/switch',{id:other.id,revision:s.revision})}));
-      bar.append(el('confirm-msg','切至「'+other.name+'」将重置当前远控连接'),actions);
+      bar.append(el('confirm-msg','确认切换至「'+other.name+'」？'),actions);
       const change=button('btn-sw'+(next?'':' alt'),'切换',()=>{
         for(const b of document.querySelectorAll('.confirm-bar'))b.hidden=true;
         bar.hidden=false;

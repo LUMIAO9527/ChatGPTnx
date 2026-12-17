@@ -86,6 +86,7 @@ def run_theme(browser, theme, out):
             assert page.locator('#panel .stats strong').all_text_contents()==['2','1','1','1']
             page.locator('#panel .btn-sw').first.click()
             assert page.locator('.confirm-bar:visible').count()==1
+            assert page.inner_text('.confirm-bar:visible .confirm-msg')=='确认切换至「日常」？'
             page.eval_on_selector('#panel','e=>e.scrollTop=e.scrollHeight')
             last=rect(page,'#panel .kv-grid')
             assert last['y']+last['height']<=844
@@ -101,9 +102,9 @@ def run_theme(browser, theme, out):
             page.wait_for_selector('#keyboard:enabled')
             page.wait_for_timeout(350)
             stage,track,bar=(rect(page,q) for q in ('#stage','#trackpad','#bar'))
-            assert stage['y']==48 and abs(stage['height']-388.8)<1
+            assert stage['y']==48 and abs(stage['height']-392.04)<1
             assert stage['y']+stage['height']<=track['y']<track['y']+track['height']<=bar['y']
-            assert bar['height']==54 and bar['y']==778
+            assert bar['height']==48 and bar['y']==784
             assert abs(rect(page,'#plane canvas')['width']-stage['width'])<1
             assert all(rect(page,q)['width']>=72 and rect(page,q)['height']>=44 for q in ('#anchorDrag','#anchorScroll'))
             assert all(page.is_visible('#'+i) for i in ('pick','mode','keyboard','shortcuts'))
@@ -112,7 +113,7 @@ def run_theme(browser, theme, out):
             assert page.evaluate('getComputedStyle(document.body).backgroundColor')=={
                 'light':'rgb(241, 243, 245)','dark':'rgb(10, 11, 14)'}[theme]
             assert 'transform' in page.eval_on_selector('#keyboard','e=>getComputedStyle(e).transitionProperty')
-            assert page.locator('#bar button:visible').all_inner_texts()==['切窗','键盘','快捷键']
+            assert page.locator('#bar button:visible').all_inner_texts()==['切窗','语音','键盘']
             assert rect(page,'.c-target svg')['width']==20
             assert page.locator('#bar svg').evaluate_all('els=>els.length===3 && els.every(e=>e.getBoundingClientRect().width===22)')
             snap('03-portrait')
@@ -205,6 +206,57 @@ def run_theme(browser, theme, out):
             assert page.locator('.fs-preview.placeholder').count()==3
             snap('05-filmstrip')
             assert layout(page)==before
+            # A deterministic recognizer exercises the API without capturing audio.
+            page.evaluate("""()=>{
+              window.SpeechRecognition=class {
+                start(){window.mic=this}
+                result(...parts){this.onresult({results:parts.map(transcript=>[{transcript}])})}
+                stop(){this.stopped=true;this.onend()}
+                abort(){this.aborted=true}
+              };
+              draftInput.value='请';
+            }""")
+            page.click('#voice')
+            assert page.evaluate("isSecureContext && mic.lang==='zh-CN' && mic.interimResults && mic.continuous")
+            page.evaluate("mic.result('继续','执')")
+            assert page.input_value('#draftInput')=='请继续执'
+            page.evaluate("mic.result('继续','执行回归测试')")
+            assert page.input_value('#draftInput')=='请继续执行回归测试'
+            assert page.is_visible('#voice[aria-pressed=true]') and page.inner_text('#voice')=='聆听中'
+            assert not page.is_visible('#trackpad') and not page.is_visible('#draftInput:focus')
+            snap('04-voice-listening')
+            page.click('#voice')
+            assert page.evaluate('mic.stopped') and page.inner_text('#voice')=='语音'
+            page.evaluate("mic.result('过期结果')")
+            assert page.input_value('#draftInput')=='请继续执行回归测试'
+            page.click('#voice')
+            page.evaluate("mic.onerror({error:'not-allowed'})")
+            page.wait_for_selector('#notice:has-text("请允许使用麦克风")')
+            assert page.inner_text('#voice')=='语音' and page.input_value('#draftInput')=='请继续执行回归测试'
+            page.wait_for_selector('#notice',state='hidden')
+            page.click('#voice')
+            page.click('#pick')
+            assert page.evaluate('mic.aborted') and page.inner_text('#voice')=='语音'
+            page.evaluate('''()=>{
+              window.webkitSpeechRecognition=SpeechRecognition;
+              window.SpeechRecognition=undefined;
+              Object.defineProperty(window,'isSecureContext',{configurable:true,value:false});
+            }''')
+            page.click('#voice')
+            assert page.is_visible('#draftInput:focus') and page.inner_text('#voice')=='语音'
+            assert not page.inner_text('#notice')
+            page.evaluate("Object.defineProperty(window,'isSecureContext',{configurable:true,value:true})")
+            page.click('#voice')
+            assert page.inner_text('#voice')=='聆听中'
+            page.click('#voice')
+            page.evaluate('window.webkitSpeechRecognition=undefined')
+            page.click('#voice')
+            assert page.is_visible('#draftInput:focus') and not page.inner_text('#notice')
+            assert page.get_attribute('#draftInput','placeholder')=='点键盘麦克风语音输入…'
+            assert page.input_value('#draftInput')=='请继续执行回归测试'
+            assert not any(m['type'] in ('text','key') for m in remote.messages)
+            page.fill('#draftInput','')
+            page.click('#keyboard')
             page.click('#keyboard')
             assert page.is_visible('#draftInput:focus') and not page.is_visible('#shortcutSheet')
             assert rect(page,'#kbdSheet')['height']==56
@@ -254,11 +306,18 @@ def run_theme(browser, theme, out):
             page.wait_for_selector('#notice:has-text("草稿已保留")')
             assert page.input_value('#draftInput')=='拒收保留'
             assert [m['value'] for m in remote.messages if m['type'] in ('text','key')][-1]=='拒收保留'
+            page.click('#keyboard')
+            assert page.locator('.pad-bar .seg-btn').all_inner_texts()==['触控板','直触','快捷键']
+            original=rect(page,'.pad-card')
             page.click('#shortcuts')
+            assert rect(page,'.pad-card')==original and not page.is_visible('#trackpad')
+            assert page.is_visible('.pad-card #shortcutSheet') and page.is_visible('#shortcuts.active')
             assert not page.is_visible('#kbdSheet') and not page.locator('textarea:focus').count()
             assert page.locator('#shortcutSheet [data-key]').count()==15
             page.wait_for_selector('#notice',state='hidden')
             snap('05-shortcuts')
+            page.click('#mode')
+            assert page.is_visible('#trackpad') and not page.is_visible('#shortcutSheet')
             page.click('[aria-controls=overlaySheet]:visible')
             assert page.inner_text('#full')=='全屏'
             snap('06-overlay')
@@ -294,10 +353,19 @@ def run_theme(browser, theme, out):
             assert not page.evaluate("document.querySelector('#screen').matches(':fullscreen,.immersive')")
             page.set_viewport_size(dict(width=844,height=390))
             page.wait_for_selector('#end')
-            assert page.locator('#bar button:visible').all_inner_texts()==['切窗','键盘','快捷键','停止']
+            assert page.locator('#bar button:visible').all_inner_texts()==['切窗','语音','键盘']
             hud=rect(page,'.ls-hud')
-            assert hud['height']==26 and hud['y']+hud['height']<=rect(page,'#plane')['y']
+            assert hud['height']==26 and page.is_visible('.ls-hud #end')
+            stage,card,bar=(rect(page,q) for q in ('#stage','.pad-card','#bar'))
+            assert .70<=stage['width']/(stage['width']+card['width'])<=.72
+            assert stage['width']>550 and card['x']+card['width']==834
+            assert bar['height']==44 and bar['x']>=card['x'] and bar['y']>=card['y']
+            assert bar['x']+bar['width']<=834 and bar['y']+bar['height']<=380
             snap('07-landscape')
+            page.click('#shortcuts')
+            assert rect(page,'#stage')==stage and rect(page,'#bar')==bar
+            snap('07a-landscape-shortcuts')
+            page.click('#mode')
             page.click('[aria-controls=overlaySheet]:visible')
             assert page.eval_on_selector('#ovBodyDiag','''e=>{
               e.scrollTop=e.scrollHeight;
@@ -310,7 +378,7 @@ def run_theme(browser, theme, out):
             }''')
             page.click('.sh-close')
             assert not page.is_visible('.c-top')
-            assert rect(page,'.pad-card')['width']==264 and rect(page,'#bar')['width']==54
+            assert rect(page,'.pad-card')==card and rect(page,'#bar')==bar
             assert rect(page,'#stage')['height']==370 and page.is_visible('#end')
             assert rect(page,'#pillDrag')['height']==28
             assert all(rect(page,q)['width']>=72 and rect(page,q)['height']>=44 for q in ('#anchorDrag','#anchorScroll'))

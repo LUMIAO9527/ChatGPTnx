@@ -29,14 +29,16 @@ class MobileAssetTests(unittest.TestCase):
         html = (ROOT / 'src/ui/remote-mobile/index.html').read_text(encoding='utf-8')
         for control in ('refresh', 'control', 'home', 'view', 'work', 'stage',
                         'pad', 'pointer', 'hint', 'authority', 'trackpad', 'kbdSheet',
-                        'overlaySheet', 'filmstripTray', 'hubShell', 'consoleShell', 'anchorDrag', 'anchorScroll', 'link', 'bar', 'pick', 'mode', 'keyboard', 'full',
+                        'overlaySheet', 'filmstripTray', 'hubShell', 'consoleShell', 'anchorDrag', 'anchorScroll', 'link', 'bar', 'pick', 'mode', 'shortcuts', 'voice', 'keyboard', 'full',
                         'end', 'choices', 'notice', 'panel'):
             self.assertIn(f'id="{control}"', html)
         for token in ('__NXV__', '__SRI_tokens.css__', '__SRI_mobile.css__', '__SRI_app.js__'):
             self.assertIn(token, html)
-        # The bottom bar owns the thumb actions; shortcuts stay an overlay row.
+        # The bottom bar owns the thumb actions; shortcuts share the touchpad card.
         self.assertLess(html.index('id="work"'), html.index('id="trackpad"'))
         self.assertLess(html.index('id="trackpad"'), html.index('id="bar"'))
+        self.assertLess(html.index('id="shortcuts"'), html.index('id="trackpad"'))
+        self.assertLess(html.index('id="shortcutSheet"'), html.index('id="bar"'))
         self.assertNotIn('<select', html)
         self.assertEqual(html.count('<canvas'), 1)
         self.assertEqual(html.count('<video'), 1)
@@ -49,7 +51,7 @@ class MobileAssetTests(unittest.TestCase):
         for token in ('button:active:not(:disabled)', 'prefers-reduced-motion',
                       'aspect-ratio > 6/5', '#screen:is(:fullscreen,.immersive)',
                       'text-wrap:balance', 'min-width:44px', 'position:absolute',
-                      '(aspect-ratio > 6/5) and (width >= 480px)', '264px', '54px',
+                      '(aspect-ratio > 6/5) and (width >= 480px)', 'max(216px,29%)', 'height: 48px',
                       '.micro-pill.active-drag', 'var(--glass-bg)', 'height: 55%'):
             self.assertIn(token, css)
         self.assertNotIn('url(data:', css)  # CSP default-src 'self'

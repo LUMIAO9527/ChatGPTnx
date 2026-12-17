@@ -40,7 +40,7 @@ def state(page):
 
 def expected_stage(s, image_w, image_h):
     work = s['work']
-    return s['stage']['w'] * image_h / image_w, (work['h']-78)*.54
+    return s['stage']['w'] * image_h / image_w, (work['h']-72)*.54
 
 
 def near(a, b, tolerance=1.0):
@@ -112,10 +112,10 @@ def wide_formula(browser, out):
             near(s['stage']['w'], 366)
             near(s['work']['h'], 798)
             near(fit, 205.875, .05)
-            near(target, 388.8, .1)
-            near(s['stage']['h'], 388.8, .75)
-            near(s['trackpad']['h'], s['work']['h'] - 143 - s['stage']['h'], .75)
-            near(s['trackpad']['h'], 266.2, 1.0)
+            near(target, 392.04, .1)
+            near(s['stage']['h'], 392.04, .75)
+            near(s['trackpad']['h'], s['work']['h'] - 137 - s['stage']['h'], .75)
+            near(s['trackpad']['h'], 268.96, 1.0)
             assert s['trackpad']['h'] >= 96
             near(s['plane']['w'], s['stage']['w'], .75)
             near(s['plane']['h'], fit, .75)
@@ -142,7 +142,7 @@ def wide_formula(browser, out):
             page.wait_for_timeout(120)
             typing = state(page)
             assert typing['trackpad']['h'] == 0, typing
-            near(typing['stage']['h'], typing['work']['h']-142, 1.0)
+            near(typing['stage']['h'], typing['work']['h']-136, 1.0)
             assert typing['fit'] == '' and typing['stageVar'] == s['stageVar'], typing
             assert page.evaluate("document.querySelector('#pad').offsetHeight") > 0
             page.evaluate('document.activeElement.blur()')
@@ -184,7 +184,7 @@ def wide_formula(browser, out):
             fit_small, target_small = expected_stage(small, 960, 540)
             assert small['fit'] == '', small
             near(small['stage']['h'], target_small, .75)
-            near(small['stage']['h'], 239.76, 1.0)
+            near(small['stage']['h'], 243, 1.0)
             assert small['stage']['h'] >= fit_small and small['trackpad']['h'] >= 96
             assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
             assert all(w >= 44 and h >= 44 for _, w, h in touch_controls(page))
@@ -245,7 +245,7 @@ def size_change_only(browser, out):
             page, errors = open_active(browser, remote)
             try:
                 initial = state(page)
-                near(initial['stage']['h'], 388.8, .75)
+                near(initial['stage']['h'], 392.04, .75)
                 observe_work(page)
                 page.wait_for_timeout(400)
                 assert page.evaluate('fitWrites') == [], page.evaluate('fitWrites')
@@ -257,7 +257,7 @@ def size_change_only(browser, out):
                     raise AssertionError('size change did not apply')
                 page.wait_for_timeout(120)
                 changed = state(page)
-                near(changed['stage']['h'], 388.8, .75)
+                near(changed['stage']['h'], 392.04, .75)
                 near(changed['plane']['h'], 237.9, .75)
                 complete_image(changed)
                 writes = page.evaluate('fitWrites')
@@ -295,7 +295,7 @@ def deferred_size_change(browser, out):
             page, errors = open_active(browser, remote)
             try:
                 initial = state(page)
-                near(initial['stage']['h'], 388.8, .75)
+                near(initial['stage']['h'], 392.04, .75)
                 observe_work(page)
                 cdp = page.context.new_cdp_session(page)
                 box = page.locator('#trackpad').bounding_box()
@@ -313,14 +313,14 @@ def deferred_size_change(browser, out):
                 sizes['value'] = (800, 520)
                 page.wait_for_timeout(400)
                 during = state(page)
-                near(during['stage']['h'], 388.8, .75)
-                near(during['trackpad']['h'], 266.2, .75)
+                near(during['stage']['h'], 392.04, .75)
+                near(during['trackpad']['h'], 268.96, .75)
                 assert page.evaluate('fitWrites') == [], page.evaluate('fitWrites')
                 touch('End')
                 page.wait_for_timeout(280)
                 after = state(page)
-                near(after['stage']['h'], 388.8, .75)
-                near(after['trackpad']['h'], after['work']['h'] - 143 - after['stage']['h'], .75)
+                near(after['stage']['h'], 392.04, .75)
+                near(after['trackpad']['h'], after['work']['h'] - 137 - after['stage']['h'], .75)
                 writes = page.evaluate('fitWrites')
                 assert writes == [], writes
                 assert after['plane']['h'] > initial['plane']['h']

@@ -172,6 +172,7 @@ def mobile(browser,theme,out):
             page.click('#copy')
             page.wait_for_timeout(750)
             assert not any(m.get('value')=='Ctrl+C' for m in remote.messages)
+            page.click('#mode')
             for w,h in [(320,568),(412,915),(366,810),(366,643),(366,480),(810,390),(844,390)]:
                 page.set_viewport_size(dict(width=w,height=h))
                 page.wait_for_timeout(100)
@@ -215,6 +216,7 @@ def mobile(browser,theme,out):
                   return [top,height];
                 })""")
             page.wait_for_timeout(350)
+            page.click('#keyboard')
             page.click('#shortcuts')
             page.wait_for_timeout(150)
             before=layout()
@@ -224,7 +226,7 @@ def mobile(browser,theme,out):
             assert layout()==before
             page.wait_for_selector('#notice',state='hidden')
             assert layout()==before
-            page.click('#shortcuts')
+            page.click('#mode')
             def authority(state,revision,masked=False):
                 page.evaluate("""m=>testControl.onmessage({data:JSON.stringify(m)})""",
                               dict(type='authority',state=state,revision=revision,masked=masked,
