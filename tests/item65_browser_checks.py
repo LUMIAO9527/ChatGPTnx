@@ -115,6 +115,8 @@ def check(browser, quota):
         if theme == 'light':
             click('.sheet-head [data-action=remote-toggle]')
             assert not page.locator('.remote-guide').count()
+            assert page.locator('.remote-qr-card .remote-qr-overlay [data-action=remote-toggle]').is_visible()
+            assert page.locator('.remote-address').is_disabled()
             snap('light-remote-paused')
             click('.sheet-head [data-action=remote-toggle]')
         page.evaluate("""()=>{

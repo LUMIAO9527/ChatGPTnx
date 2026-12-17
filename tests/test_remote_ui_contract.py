@@ -16,9 +16,9 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         source = (ROOT / 'src/ui/views/remote.js').read_text(encoding='utf-8')
         for marker in ('remote-qr-meta', 'remote-qr-timer', 'remote-qr-overlay', 'remote-power',
                        'remote-glass-panel', 'remote-devices', '暂无已配对设备',
-                       'remote-device-list', 'remote-pin-code', 'remote-sharing-bar'):
+                       'remote-device-list', 'remote-pin-code', 'remote-sharing-stop', 'remote-scrim', 'aria-modal="true"'):
             self.assertIn(marker, source)
-        for marker in ('remote-gear-btn', 'remote-devices-open', 'remote-devices-close', 'viewingDevices', 'remote-session', 'remote-desktop', 'remote-qr-badge'):
+        for marker in ('remote-sharing-bar', 'remote-gear-btn', 'remote-devices-open', 'remote-devices-close', 'viewingDevices', 'remote-session', 'remote-desktop', 'remote-qr-badge'):
             self.assertNotIn(marker, source)
 
     def test_address_box_shows_and_copies_site_url_without_pairing_ticket(self):
@@ -52,7 +52,7 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         for marker in ('176px', 'padding: 12px', 'var(--remote-qr-shadow)', 'var(--remote-qr-bg)'):
             self.assertIn(marker, card)
         self.assertNotIn('border:', card)
-        self.assertIn('width: 158px; height: 158px; padding: 10px', css)
+        self.assertNotIn('158px', css)
 
     def test_demo_fragment_ticket_and_viewport_fit_contracts(self):
         demo = (ROOT / 'src/ui/demo.js').read_text(encoding='utf-8')

@@ -6,6 +6,21 @@ ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'tools'))
 from browser_session import browser_session,demo_html
 
 CASES = [
+('status/remote-bottom', 'open=remote', r'''async()=>{
+ const $=s=>document.querySelector(s),wait=ms=>new Promise(r=>setTimeout(r,ms));
+ await wait(400);
+ const body=$('.remote-body');
+ body.scrollTop=body.scrollHeight;
+ const geometry=()=>JSON.stringify([body.scrollTop,body.scrollHeight,...[
+   '.remote-routes','.remote-qr-card','.remote-qr-meta','.remote-bar','#remote-devices-title','.remote-device-list'
+ ].map(s=>$(s).getBoundingClientRect())]);
+ const before=geometry();
+ NXDemo.simulate('start-resume');await NXPreview.refresh();await wait(350);
+ const dock=$('#sheet .status-dock'),b=$('#sheet').getBoundingClientRect(),d=dock.getBoundingClientRect();
+ if(dock.hidden||b.bottom-d.bottom!==12||d.left-b.left!==16||b.right-d.right!==16||geometry()!==before)return false;
+ dock.querySelector('.status-dismiss').click();await wait(400);
+ return dock.hidden && geometry()===before;
+}'''),
 ('detail/date-presence-does-not-move-any-action', 'open=detail', r'''async()=>{
  const box=()=>[...document.querySelectorAll('#sheet button')].map(n=>[n.dataset.action,n.getBoundingClientRect().y,n.getBoundingClientRect().height]);const before=box();
  NXDemo.scenario('member-none');await NXPreview.refresh();return JSON.stringify(before)===JSON.stringify(box())&&document.querySelector('.detail-expiry-note').textContent.includes('未录入到期时间');

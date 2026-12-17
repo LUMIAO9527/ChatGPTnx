@@ -9,8 +9,6 @@
   --remote-seg-thumb: rgb(255 255 255 / .76);
   --remote-field-bg: rgb(255 255 255 / .46);
   --remote-overlay-bg: rgb(255 255 255 / .80);
-  --remote-sharing-bg: color-mix(in srgb, var(--ok) 13%, var(--surface));
-  --remote-sharing-edge: color-mix(in srgb, var(--ok) 28%, transparent);
 }
 
 :root[data-appearance="dark"] .sheet[data-page="remote"] {
@@ -22,8 +20,6 @@
   --remote-seg-thumb: rgb(210 225 245 / .18);
   --remote-field-bg: rgb(18 22 30 / .42);
   --remote-overlay-bg: rgb(255 255 255 / .84);
-  --remote-sharing-bg: color-mix(in srgb, var(--ok) 15%, var(--surface));
-  --remote-sharing-edge: color-mix(in srgb, var(--ok) 32%, transparent);
 }
 
 :root[data-material="solid"] .sheet[data-page="remote"] {
@@ -39,6 +35,7 @@
 .sheet[data-page="remote"] .demo-tag { display:none; }
 .remote-power {
   height: 26px; padding: 0 9px 0 8px;
+  transition:background-color 180ms var(--ease), border-color 180ms var(--ease);
   display: inline-flex; align-items: center; gap: 6px;
   border-radius: 9.75px;
   background: var(--remote-pill-bg);
@@ -59,6 +56,13 @@
   background: var(--ok); opacity: 1;
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 22%, transparent);
 }
+.remote-power[data-controlling="true"] {
+  --remote-pill-bg:color-mix(in srgb,var(--ok) 15%,var(--surface));
+  --remote-pill-edge:color-mix(in srgb,var(--ok) 30%,transparent);
+}
+@media (prefers-reduced-motion:no-preference) {
+  .remote-power[data-controlling="true"] .remote-power-dot { animation:remote-pulse 1.8s ease-in-out infinite; }
+}
 .remote-power[data-enabled="false"] { color: var(--muted); }
 
 /* 4.2 主体容器：单层通透布局，零多余嵌套，严格 14px 边线 */
@@ -70,27 +74,24 @@
 }
 .remote-body > * { flex-shrink: 0; }
 
-/* 4.3 控屏实况条（仅 sharing 态显示） */
-.remote-sharing-bar {
-  display: flex; align-items: center; gap: 8px;
-  height: 36px; min-height: 36px; padding: 0 6px 0 11px;
-  border-radius: 13.5px;
-  background: var(--remote-sharing-bg);
-  border: 1px solid var(--remote-sharing-edge);
-  flex-shrink: 0;
+/* Live access controls stay inside the first device row. */
+.remote-identity .remote-sharing-text { color:var(--ok); }
+.remote-sharing-text i {
+  display:inline-block; width:6px; height:6px; margin-right:5px;
+  border-radius:50%; background:currentColor; vertical-align:middle;
 }
-.remote-sharing-pulse {
-  width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: 0 0 7px;
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 24%, transparent);
-  animation: remote-pulse 1.8s ease-in-out infinite;
+.remote-scrim {
+  position:absolute; inset:0; z-index:20; display:grid; place-items:center;
+  padding:18px; background:rgb(9 16 28 / .36);
 }
-@keyframes remote-pulse { 0%,100% { opacity: 1; } 50% { opacity: .4; } }
-.remote-sharing-text {
-  flex: 1; min-width: 0; font-size: var(--font-small); font-weight: 550;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+.remote-scrim .remote-glass-panel {
+  width:100%; height:auto; min-height:0; padding:18px 16px;
+  background:color-mix(in srgb,var(--status-surface) 92%,transparent);
+  backdrop-filter:blur(20px); box-shadow:var(--status-shadow);
 }
+.remote-address:disabled { opacity:.6; }
 .remote-sharing-stop {
-  height: 24px; padding: 0 9px; border-radius: 9px;
+  height: 24px; padding: 0 9px; border-radius: 999px;
   font-size: var(--font-small); font-weight: 550; color: var(--danger);
   background: color-mix(in srgb, var(--danger) 12%, transparent);
 }
@@ -112,9 +113,10 @@
   background: var(--muted); opacity: .45;
 }
 .segment-dot[data-state="ready"] { background: var(--ok); opacity: 1; }
+@keyframes remote-pulse { 0%,100% { opacity:1; } 50% { opacity:.4; } }
 .segment-dot[data-state="checking"] { background: var(--remote-warn); opacity: 1; animation: remote-pulse 1.5s infinite; }
 
-/* 4.5 核心展台 (.remote-stage)：居中，承载二维码 / 确认码 / 中继配置 / 异常 / 暂停 */
+/* 4.5 核心展台 (.remote-stage)：居中，承载二维码 / 中继配置 / 异常 / 暂停 */
 .remote-stage {
   flex: none; padding-block: 6px;
   display: flex; flex-direction: column;
@@ -139,9 +141,6 @@
   box-shadow: var(--remote-qr-shadow);
   display: grid; place-items: center;
   transition: width 180ms var(--ease), height 180ms var(--ease), padding 180ms var(--ease);
-}
-.remote-body:has(.remote-sharing-bar) .remote-qr-card {
-  width: 158px; height: 158px; padding: 10px; border-radius: 16px;
 }
 .remote-qr-slot {
   width: 100%; height: 100%;
@@ -205,7 +204,7 @@ button.remote-refresh-btn {
 .remote-refresh-btn:active:not(:disabled) { background: color-mix(in srgb, var(--ink) 10%, transparent); }
 .remote-refresh-btn .icon { width: 14px; height: 14px; }
 
-/* 4.5b 统一玻璃状态卡（用于：待批准确认码 / 中继配置 / 线路不可用 / 已暂停） */
+/* 4.5b 统一玻璃状态卡（用于：待批准确认码 / 中继配置 / 线路不可用） */
 .remote-glass-panel {
   width: 100%;
   padding: 16px 14px;
@@ -298,7 +297,6 @@ button.remote-refresh-btn {
 .remote-actions-row .control:not(.primary) { background:var(--surface-2); border:1px solid var(--line); }
 .remote-pin-source .segment-dot { margin-right:5px; vertical-align:middle; }
 .remote-pin-source { display:block; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.remote-body:has(.remote-sharing-bar) .remote-glass-panel { padding-block:8px; gap:5px; }
 .remote-address { position:relative; }
 .sheet[data-page="remote"] :is(button,input):focus-visible { outline:2px solid var(--ink); outline-offset:1px; }
 @media (prefers-reduced-motion: reduce) {

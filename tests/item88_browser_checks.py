@@ -63,6 +63,7 @@ def check(browser, output, theme):
             .every(s=>document.querySelector(s).offsetWidth===284)
           && document.querySelector('.remote-power').textContent.trim()==='已开启';
     }""")
+    assert page.locator('.remote-qr-card').bounding_box()['width'] == 176
     capture('remote-clean')
     page.evaluate("""()=>{
         window.card=document.querySelector('.remote-qr-card');

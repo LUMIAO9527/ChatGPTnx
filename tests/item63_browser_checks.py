@@ -63,6 +63,8 @@ def desktop(browser, theme):
     page.locator('.sheet-head [data-action=remote-toggle]').click()
     page.wait_for_selector('.remote-power[data-enabled=false]')
     assert page.locator('.remote-guide').count() == 0
+    assert page.locator('.remote-qr-card .remote-qr-overlay [data-action=remote-toggle]').is_visible()
+    assert page.locator('.remote-address').is_disabled()
     assert page.locator('.sheet-head [data-action=remote-toggle]').count() == 1
     if theme == 'light':
         snap('remote-paused')

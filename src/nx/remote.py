@@ -689,5 +689,5 @@ class Remote(Streams):
                 pending=[dict(id=r['id'],ip='云中继' if self.auth.ticket['mode']=='relay' else r['ip'],ua=r['ua']) for r in self.auth.pending.values() if 'write' not in r],
                 devices=[dict(r,live=r['id'] in live,retry=r['id'] in self.devices_retry)
                          for r in self.devices.values()],
-                sharing=dict(name=self.devices[g.device]['name'],window=g.item[-2],
+                sharing=dict(id=g.device,name=self.devices[g.device]['name'],window=g.item[-2],
                              control=bool(g.lease)) if g else None)

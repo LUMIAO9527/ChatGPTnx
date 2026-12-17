@@ -83,7 +83,9 @@ class Lifecycle(unittest.TestCase):
             r.devices['p'] = dict(id='p', name='手机')
             r.grant = Mock(device='p', item=(11,1,2,3,'Orca',r'C:\Program Files\X\orca.exe'),
                            lease=None)
-            self.assertEqual(r.snapshot('')['sharing']['window'], 'Orca')
+            sharing = r.snapshot('')['sharing']
+            self.assertEqual(sharing['id'], 'p')
+            self.assertEqual(sharing['window'], 'Orca')
 
     def test_last_revocation_closes_port(self):
         with fixture() as r:
