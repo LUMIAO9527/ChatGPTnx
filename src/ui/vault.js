@@ -65,10 +65,10 @@ window.NXVault = (() => {
   function credentialDetails(c, account, manage=true) {
     const {data, ui, esc, icon, actionButton} = c;
     const entry = find(data, account.email);
-    const bindingActive = ui.binding?.email === account.email;
+    const bindingActive = manage && ui.binding?.email === account.email;
     const pending = bindingActive ? window.NXBinding.preview(ui.binding, data) : null;
     const verifier = pending ? {...pending, has_secret: true} : entry;
-    const editorState = ui.vaultEditor?.email === account.email ? ui.vaultEditor : null;
+    const editorState = manage && ui.vaultEditor?.email === account.email ? ui.vaultEditor : null;
     const editing = !!editorState;
     const revealing = ui.vaultReveal?.email === account.email;
     const tool = (action, symbol, label, attrs = '') => actionButton({
@@ -134,11 +134,11 @@ window.NXVault = (() => {
       ${actions}${binding}</div>`;
   }
 
-  function row(c, account) {
+  function row(c, account, manage=true) {
     const {ui, data, esc, icon} = c;
     const expanded = ui.vaultExpanded.has(account.email);
     const entry = find(data, account.email);
-    const body = expanded ? credentialDetails(c, account) : '';
+    const body = expanded ? credentialDetails(c, account, manage) : '';
     const state = stateText(entry);
     return `<div class="detail-vault detail-item control-container${expanded ? ' is-open' : ''}"
         data-disclosure="vault:${esc(account.email)}">

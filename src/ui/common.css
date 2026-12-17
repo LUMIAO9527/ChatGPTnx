@@ -1032,6 +1032,11 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 }
 
 .add-body:has(#add-fields:not([hidden]) > .vault-details) { padding-bottom:0; }
+.add-body:has(#add-fields:not([hidden])) .add-intro {
+  display:flex; align-items:center; gap:var(--space-5);
+}
+.add-body:has(#add-fields:not([hidden])) .add-intro .confirm-mark { flex:0 0 56px; margin:0; }
+.add-body:has(#add-fields:not([hidden])) .add-intro .note { margin-top:2px; }
 .add-material .vault-details { padding-bottom:0; }
 /* Re-login carries the account's own password and 2FA card, on the same row
    geometry and column as every other flow card. */

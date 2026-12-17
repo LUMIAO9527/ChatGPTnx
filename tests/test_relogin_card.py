@@ -36,7 +36,7 @@ class ReloginCardTests(unittest.TestCase):
     def test_relogin_renders_the_account_credential_card(self):
         body = route_body('reauth')
         self.assertIn('flow-credential-card', body)
-        self.assertIn('window.NXVault.row(viewContext(),a)', body)
+        self.assertIn('window.NXVault.row(viewContext(),a,manage)', body)
 
     def test_relogin_keeps_title_and_actions_without_a_decorative_mark(self):
         body = route_body('reauth')

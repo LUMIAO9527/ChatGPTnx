@@ -91,6 +91,24 @@ CASES = [
 ('status/anatomy-home-waiting', 'scenario=resume-waiting', r'''()=>{const bars=[...document.querySelectorAll('.status-dock:not([hidden]) .status-bar')];return bars.length===0&&document.querySelector('#home .relay-label').textContent.includes('等待可用接力账号');}'''),
 ('status/anatomy-home-error', 'scenario=error-home', r'''()=>{const bars=[...document.querySelectorAll('.status-dock:not([hidden]) .status-bar')];return bars.length===1&&bars.every(n=>n.offsetHeight===n.parentElement.offsetHeight-2&&parseFloat(getComputedStyle(n).borderRadius)===n.parentElement.offsetHeight*.375&&n.querySelector('.status-text')&&n.scrollWidth<=n.clientWidth+1);}'''),
 ('status/anatomy-add', 'scenario=adding-home&open=add', r'''()=>{const bars=[...document.querySelectorAll('.status-dock:not([hidden]) .status-bar')];return bars.length===1&&bars.every(n=>n.offsetHeight===n.parentElement.offsetHeight-2&&parseFloat(getComputedStyle(n).borderRadius)===n.parentElement.offsetHeight*.375&&n.querySelector('.status-text')&&n.scrollWidth<=n.clientWidth+1);}'''),
+('status/add-with-saved-credentials', 'scenario=adding-credentials&open=add&width=312', r'''async ()=>{
+ const sheet=document.querySelector('#sheet');
+ const docks=sheet.querySelectorAll('.status-dock:not([hidden])');
+ const footer=sheet.querySelector('.sheet-foot');
+ const code=sheet.querySelector('#add-fields:not([hidden]) [data-action=vault-copy][data-value=code]');
+ const positioned=docks.length===1&&docks[0].getBoundingClientRect().bottom<=footer.getBoundingClientRect().top&&
+   !!code&&!code.disabled&&code.getBoundingClientRect().bottom<docks[0].getBoundingClientRect().top&&
+   sheet.querySelectorAll('#add-fields [data-action=vault-copy]:not(:disabled)').length===3&&
+   sheet.querySelector('[data-action=add-paste]').disabled;
+ if(!positioned)return false;
+ const copied=[];
+ Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{copied.push(text);}}});
+ for(const field of ['email','password','code']){
+   sheet.querySelector(`[data-action=vault-copy][data-value=${field}]`).click();
+   await new Promise(r=>setTimeout(r,30));
+ }
+ return copied.length===3&&copied[0]==='new@example.com'&&copied[1]==='Demo password'&&/^\d{6}$/.test(copied[2]);
+}'''),
 ('status/anatomy-reauth', 'scenario=reauth-login&open=reauth&email=remote@example.com', r'''()=>{const bars=[...document.querySelectorAll('.status-dock:not([hidden]) .status-bar')];return bars.length===1&&bars.every(n=>n.offsetHeight===n.parentElement.offsetHeight-2&&parseFloat(getComputedStyle(n).borderRadius)===n.parentElement.offsetHeight*.375&&n.querySelector('.status-text')&&n.scrollWidth<=n.clientWidth+1);}'''),
 ('status/anatomy-onboarding', 'scenario=first-saving', r'''()=>{const bars=[...document.querySelectorAll('.status-dock:not([hidden]) .status-bar')];return bars.length===1&&bars.every(n=>n.offsetHeight===n.parentElement.offsetHeight-2&&parseFloat(getComputedStyle(n).borderRadius)===n.parentElement.offsetHeight*.375&&n.querySelector('.status-text')&&n.scrollWidth<=n.clientWidth+1);}'''),
 ('status/anatomy-switch', 'scenario=switching&open=confirm', r'''()=>{const bars=[...document.querySelectorAll('.status-dock:not([hidden]) .status-bar')];return bars.length===1&&bars.every(n=>n.offsetHeight===n.parentElement.offsetHeight-2&&parseFloat(getComputedStyle(n).borderRadius)===n.parentElement.offsetHeight*.375&&n.querySelector('.status-text')&&n.scrollWidth<=n.clientWidth+1);}'''),

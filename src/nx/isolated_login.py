@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import subprocess
 import threading
@@ -23,7 +24,44 @@ def locate_codex():
     return path
 
 
+def default_browser():
+    if os.name != 'nt':
+        return None
+    import winreg
+
+    associations = r'Software\Microsoft\Windows\Shell\Associations\UrlAssociations'
+    for protocol in ('https', 'http'):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, f'{associations}\\{protocol}\\UserChoice') as key:
+                prog_id, _ = winreg.QueryValueEx(key, 'ProgId')
+            if not isinstance(prog_id, str) or not re.fullmatch(r'[\w.-]+', prog_id):
+                continue
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, fr'{prog_id}\shell\open\command') as key:
+                command, kind = winreg.QueryValueEx(key, '')
+        except OSError:
+            continue
+        if not isinstance(command, str) or kind not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
+            return None
+        if kind == winreg.REG_EXPAND_SZ:
+            command = os.path.expandvars(command)
+        match = re.match(r'^\s*(?:"([^"]+)"|([^\s"]+))(?=\s|$)', command)
+        if not match:
+            return None
+        executable = match[1] or match[2]
+        path = Path(executable)
+        if (re.match(r'^[A-Za-z]:[\\/]', executable)
+                and path.name.lower() in ('chrome.exe', 'msedge.exe', 'brave.exe')
+                and path.is_file()):
+            return str(path)
+        # A resolved HTTPS handler owns the authorization URL, even if it
+        # cannot use our private profile. In that case use our known fallback.
+        return None
+    return None
+
+
 def locate_browser():
+    if browser := default_browser():
+        return browser
     for relative in ('Microsoft/Edge/Application/msedge.exe', 'Google/Chrome/Application/chrome.exe'):
         for key in ('ProgramFiles(x86)', 'ProgramFiles', 'ProgramW6432'):
             base = os.environ.get(key)

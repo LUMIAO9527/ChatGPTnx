@@ -5,16 +5,61 @@ import os
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import test_core
 from nx.core import Service
 from nx.credentials import read_credential_bytes
-from nx.isolated_login import Session
+from nx.isolated_login import Session, locate_browser
 from nx.quota import Query, RPCError
 from nx.storage import atomic_bytes, fingerprint, strict_login_identity
 
 A, B, C = 'a@example.com', 'b@example.com', 'new@example.com'
+
+
+@unittest.skipUnless(os.name == 'nt', 'Windows browser associations')
+class BrowserSelectionTests(unittest.TestCase):
+    chrome = r'C:\Apps With Spaces\Chrome\chrome.exe'
+    edge = r'C:\Apps With Spaces\Edge\msedge.exe'
+    fallback = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+
+    def selection(self, command, *, protocol='https', installed=None):
+        import winreg
+
+        def registry_key(hive, key):
+            if key.endswith(fr'\{protocol}\UserChoice'):
+                value = ('TestBrowser', winreg.REG_SZ)
+            elif key == r'TestBrowser\shell\open\command':
+                value = (command, winreg.REG_SZ)
+            else:
+                raise FileNotFoundError(key)
+            return MagicMock(__enter__=Mock(return_value=value))
+
+        installed = installed if installed is not None else [self.chrome, self.edge, self.fallback]
+        with patch.dict(os.environ, {'ProgramFiles(x86)': r'C:\Program Files (x86)'}), \
+                patch.object(winreg, 'OpenKey', side_effect=registry_key), \
+                patch.object(winreg, 'QueryValueEx', side_effect=lambda key, _: key), \
+                patch('pathlib.Path.is_file', autospec=True, side_effect=lambda path: str(path) in installed):
+            return locate_browser()
+
+    def test_default_chrome_wins_even_with_edge_installed(self):
+        self.assertEqual(self.selection(f'"{self.chrome}" --single-argument %1'), self.chrome)
+
+    def test_default_edge_wins_over_fallback_path(self):
+        self.assertEqual(self.selection(f'"{self.edge}" "%1"'), self.edge)
+
+    def test_http_association_when_https_is_missing(self):
+        self.assertEqual(self.selection(f'"{self.chrome}" "%1"', protocol='http'), self.chrome)
+
+    def test_unsupported_or_ambiguous_commands_use_known_fallback(self):
+        for command in (r'"C:\Apps\firefox.exe" "%1"', f'{self.chrome} "%1"',
+                        r'cmd.exe /c "C:\Apps\chrome.exe" "%1"',
+                        r'"\\untrusted\share\chrome.exe" "%1"'):
+            with self.subTest(command=command):
+                self.assertEqual(self.selection(command), self.fallback)
+
+    def test_missing_default_executable_uses_known_fallback(self):
+        self.assertEqual(self.selection(f'"{self.chrome}" "%1"', installed=[self.fallback]), self.fallback)
 
 
 class IsolationTests(unittest.TestCase):
@@ -194,7 +239,11 @@ class IsolationTests(unittest.TestCase):
                 env = start.call_args_list[0].kwargs['env']
                 self.assertNotIn('OPENAI_API_KEY', env)
                 self.assertEqual(env['CODEX_HOME'], str(session.root / 'home'))
-                self.assertIn('--user-data-dir=' + str(session.root / 'browser'), start.call_args.args[0])
+                self.assertEqual(start.call_args.args[0], [
+                    'msedge.exe', '--user-data-dir=' + str(session.root / 'browser'),
+                    '--no-first-run', '--no-default-browser-check', '--new-window', result['authUrl'],
+                ])
+                self.assertFalse(start.call_args.kwargs['shell'])
                 methods = [json.loads(line)['method'] for line in server.stdin.getvalue().splitlines()]
                 self.assertEqual(methods, ['initialize', 'initialized', 'account/login/start'])
                 if success:

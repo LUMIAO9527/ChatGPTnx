@@ -435,6 +435,38 @@ const sectionRadius=getComputedStyle(document.querySelector('.section-link')).bo
         !!document.querySelector('#sheet .status-dock [data-action="dismiss-status"]'));
   check('add/no-snapshot-preservation-copy',!document.querySelector('#sheet').textContent.includes('现有账号与快照会保留'));
 
+  await scenario('default');
+  const findAdd=action=>document.querySelector(`#sheet [data-action="${action}"]`);
+  document.querySelector('#home [data-action="add"]').click();await wait(100);
+  const card=document.querySelector('#sheet .add-material');
+  const input=document.querySelector('#add-email');
+  const content=document.querySelector('#sheet .sheet-body');
+  const boxBefore=card.getBoundingClientRect();
+  const scrollBefore=content.scrollTop;
+  findAdd('start-add').click();await wait(650);await NXPreview.refresh();
+  const boxAfter=card.getBoundingClientRect();
+  check('add/start-keeps-page-card-fields-and-scroll',NXPreview.info().page==='add'&&
+        card===document.querySelector('#sheet .add-material')&&input===document.querySelector('#add-email')&&
+        document.querySelector('#add-fields').hidden&&input.matches(':disabled')&&
+        findAdd('add-paste').disabled&&findAdd('finish-add').disabled&&
+        content.scrollTop===scrollBefore&&Math.abs(boxBefore.y-boxAfter.y)<.5);
+  const priorAccount=NXDemo.state().current;
+  NXDemo.simulate('login');await wait(650);await NXPreview.refresh();
+  check('add/completes-in-place-and-offers-explicit-switch',NXPreview.info().page==='add'&&
+        !!findAdd('finish-add-view')&&!!findAdd('switch-added')&&NXDemo.state().current===priorAccount);
+
+  await scenario('reauth-saved');
+  await NXPreview.open(new URLSearchParams('open=reauth&email=work-02@example.com'));
+  findAdd('toggle-vault').click();
+  const reauthCard=document.querySelector('#sheet .flow-credential-card');
+  const reauthTop=reauthCard.getBoundingClientRect().top;
+  findAdd('start-reauth').click();await wait(650);await NXPreview.refresh();
+  check('reauth/start-keeps-open-card-and-copy-tools',NXPreview.info().page==='reauth'&&
+        reauthCard===document.querySelector('#sheet .flow-credential-card')&&
+        Math.abs(reauthCard.getBoundingClientRect().top-reauthTop)<.5&&
+        reauthCard.querySelectorAll('[data-action="vault-copy"]:not(:disabled)').length===3&&
+        !reauthCard.querySelector('[data-action="vault-edit"]')&&NXDemo.state().current===priorAccount);
+
   // Shared controls retain their persisted choices across navigation.
   await scenario('default');
   document.querySelector('[data-action="settings"]').click();await wait(60);

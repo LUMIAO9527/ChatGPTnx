@@ -580,6 +580,7 @@ check('add-account demo scenes initialize the expected isolated login',()=>{
     ['adding-saving','checking',null,'add_finish'],
     ['adding-cancelling','checking',null,'add_cancel'],
     ['adding-existing','waiting','work-02@example.com',null],
+    ['adding-credentials','waiting','new@example.com',null],
     ['adding-unchanged','retry',null,null],
   ]){
     const window={NX_CONFIG:{version:'1.0.0'}};
@@ -587,6 +588,10 @@ check('add-account demo scenes initialize the expected isolated login',()=>{
     const state=window.NXDemo.state();
     assert.deepStrictEqual({...state.login},{mode:'isolated',kind:'add',phase,email},scenario);
     assert.strictEqual(state.operation && state.operation.kind,operation,scenario);
+    if(scenario==='adding-credentials'){
+      const entry=state.vault.find(account=>account.email===email);
+      assert(entry?.has_password && entry?.has_secret);
+    }
   }
 });
 console.log(checks+' UI/motion checks passed');

@@ -128,6 +128,7 @@ add(G,'add-done','添加账号 · 完成',route='add',
     steps=[click('start-add',wait=1100),{'simulate':'login','wait':750},{'waitFor':'[data-action="finish-add-view"]'}])
 add(G,'add-card','添加账号 · 账密 2FA 卡片',route='add',steps=[click('toggle-add-fields')],
     note='同一张账号资料卡展开邮箱、密码和 2FA 密钥；左右边缘与底部双按钮同宽。')
+add(G,'add-waiting-credentials','添加账号 · 等待登录与复制资料',route='add',scenario='adding-credentials')
 for key,label,sc in [('reauth','重新登录 · 更新确认','reauth'),('reauth-login','重新登录 · 等待验证','reauth-login'),('reauth-saving','重新登录 · 验证中','reauth-saving'),('reauth-cancelling','重新登录 · 取消登录','reauth-cancelling')]:add(G,key,label,route='reauth',scenario=sc,email='remote@example.com')
 add(G,'add-complete','添加账号 · 已添加',route='add',scenario='add-complete')
 add(G,'add-complete-no-current','添加账号 · 尚无当前账号',route='add',scenario='add-complete-no-current')

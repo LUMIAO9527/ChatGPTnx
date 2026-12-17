@@ -84,6 +84,11 @@ window.NXDemo = (() => {
     state.login={mode:'isolated',kind,email,phase};
     state.login_progress={status:phase,message};
   }
+  function openLogin(kind,email){
+    const result=operation(kind+'_start',email,()=>isolated(kind,email));
+    if(result.accepted)isolated(kind,email,'starting','正在打开登录窗口');
+    return result;
+  }
   function finishLogin(){
     const {kind,email}=state.login;
     const id=state.accounts.length+1,who=email||`new-${id}@example.com`;
@@ -409,7 +414,7 @@ window.NXDemo = (() => {
       case 'remove':return operation('remove',email,()=>{if(email===state.current)throw new Error('请先切换，再归档当前账号');const a=state.accounts.find(a=>a.email===email);if(!a)throw new Error('账号不存在');archives.push({key:'archived-'+serial,email,archived_at:sec(),account:a});state.accounts=state.accounts.filter(a=>a.email!==email);});
       case 'get_archives':return clone(archives);
       case 'restore':return operation('restore',null,()=>{const a=archives.find(a=>a.key===email);if(a){state.accounts.push(a.account);archives=archives.filter(x=>x.key!==email);}});
-      case 'add_start':return operation('add_start',email,()=>isolated('add',email));
+      case 'add_start':return openLogin('add',email);
       case 'adopt_current':{
         if(!state.pending)return {ok:false,error:'桌面端尚未登录；请先在 ChatGPT 桌面端完成登录'};
         const who=state.pending;return operation('adopt',null,()=>{state.pending=null;
@@ -420,8 +425,9 @@ window.NXDemo = (() => {
       case 'choose_program_folder':return {ok:true,path:'D:\\Apps\\ChatGPTnx'};
       case 'keep_current_location':state.location=null;return {ok:true};
       case 'install_location':if(!state.location)return {ok:false,error:'程序文件夹已确认'};state.location=null;state.last_error=null;return {ok:true,accepted:true};
-      case 'reauth_start':return operation('reauth_start',email,()=>{
-        if(state.current!==email)return isolated('reauth',email);
+      case 'reauth_start':
+        if(state.current!==email)return openLogin('reauth',email);
+        return operation('reauth_start',email,()=>{
         previous=state.current;state.current=null;state.reauth={email,previous,phase:'login'};
       });
       case 'add_cancel':case 'reauth_cancel':return operation(method,null,()=>{
@@ -704,6 +710,11 @@ window.NXDemo = (() => {
         state.operation={kind:kind+'_'+({opening:'start',saving:'finish',cancelling:'cancel'}[step]),phase:message};
       }else if(step==='login')isolated(kind,'remote@example.com');
       else if(step==='existing')isolated(kind,'work-02@example.com');
+      else if(step==='credentials'){
+        const email='new@example.com';
+        call('vault_save',{email,password:'Demo password',material:'JBSWY3DPEHPK3PXP',create_only:true});
+        isolated(kind,email);
+      }
       else if(step==='unchanged')isolated(kind,null,'retry','验证未完成，请重试');
     }
     if(which==='detail-timeout'){state.accounts[0].ok=false;state.accounts[0].error_code='timeout';}
