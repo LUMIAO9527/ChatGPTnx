@@ -61,13 +61,11 @@ export function directory(select,refresh){
   const isScreen=w=>w.kind?w.kind==='display':/^(整个桌面|屏幕)/.test(w.label);
   const name=w=>w.label.replace(/^整个桌面 · /,'').replace(/（主屏）$/,'');
   const key=id=>JSON.stringify([session?.hostName,session?.csrf,id,revision]);
-  function icon(w){
-    return $(isScreen(w)?'#screenIcon svg':'.c-target svg').cloneNode(true);
-  }
   function expire(id){
     const record=cache.get(id);
     if(!record)return;
     clearTimeout(record.timer);
+    for(const canvas of record.copies||[])canvas.width=0;
     record.image.width=0;
     cache.delete(id);
   }
@@ -81,7 +79,7 @@ export function directory(select,refresh){
   function clear(){
     for(const id of cache.keys())expire(id);
     rail.replaceChildren();hero.replaceChildren();hero.hidden=true;last=null;
-    list.querySelectorAll('.last').forEach(e=>e.remove());
+    list.querySelectorAll('canvas').forEach(c=>c.remove());
   }
   function snapshot(source,meta){
     if(!current||document.hidden||meta.depth>0)return;
@@ -91,7 +89,7 @@ export function directory(select,refresh){
     if(now-cache.get(id)?.time<400)return;
     const [l,t,w,h]=meta.contentRect||[0,0,source.videoWidth||source.width,source.videoHeight||source.height];
     const existing=cache.get(id);
-    const scale=Math.min(1,240/Math.max(w,h)),image=existing?.image||document.createElement('canvas');
+    const scale=Math.min(1,560/Math.max(w,h)),image=existing?.image||document.createElement('canvas');
     image.width=Math.max(1,Math.round(w*scale));image.height=Math.max(1,Math.round(h*scale));
     try{image.getContext('2d').drawImage(source,l,t,w,h,0,0,image.width,image.height)}catch{return}
     clearTimeout(existing?.timer);cache.delete(id);
@@ -105,28 +103,39 @@ export function directory(select,refresh){
   function render(){
     list.replaceChildren();hero.replaceChildren();hero.hidden=true;
     const screens=rows.filter(isScreen),apps=rows.filter(w=>!isScreen(w));
-    const previous=rows.find(w=>last===key(w.id));
-    if(previous&&!current){
-      hero.hidden=false;
-      const box=el('resume-box'),info=el('resume-info'),thumb=el('resume-thumb');
-      const record=cached(last);
-      if(record){thumb.append(record.image);box.append(thumb)}
-      info.append(el('resume-name',name(previous)));
-      box.append(info,button('btn-brand','继续上次',()=>enter(previous)));hero.append(box);
+    const previous=rows.find(w=>last===key(w.id)),focus=previous||apps[0]||screens[0];
+    function preview(w){
+      const box=el('preview art'+(rows.indexOf(w)%4)),record=cached(key(w.id));
+      if(record){
+        const image=record.image.cloneNode();
+        image.getContext('2d').drawImage(record.image,0,0);
+        record.copies=(record.copies||[]).filter(c=>c.isConnected);
+        record.copies.push(image);box.append(image);
+      }else{
+        const mock=el('mock');
+        mock.append(el('traffic'),el('mock-title',name(w)));
+        for(const width of [71,56,76,42,65,48]){
+          const line=el('stroke');line.style.width=width+'%';mock.append(line);
+        }
+        box.append(mock);
+      }
+      return box;
     }
-    $('#stateCard').append(refresh);
-    for(const group of [screens,apps]){
+    if(focus&&!current){
+      hero.hidden=false;
+      const info=el('hero-info'),title=el('');
+      title.append(el('target-name',name(focus)),el('target-sub',previous?'最近操控':'可用窗口'));
+      info.append(title,button('btn-brand',readOnly?'进入观看 →':'进入操控 →',()=>enter(focus)));
+      hero.append(preview(focus),info);
+    }
+    for(const group of [apps,screens]){
       if(!group.length)continue;
-      const section=el(''),head=el('sec-head'),title=el('sec-title',group===screens?'整个屏幕':'应用窗口'),card=el('list-card');
-      title.append(el('sec-cnt',String(group.length)));head.append(title);
-      if(!list.childElementCount)head.append(refresh);
+      const section=el(''),head=el('sec-head'),card=el('tiles');
+      head.append(el('sec-title',group===screens?'整个屏幕':'活跃窗口'),el('target-sub',group.length+(group===screens?' 个屏幕':' 个窗口')));
       for(const w of group){
-        const b=button('target-item','',()=>enter(w)),ico=el('target-ico'+(isScreen(w)?'':' win')),body=el('target-body'),line=el('target-row-top');
-        b.dataset.target=w.id;ico.append(icon(w));line.append(el('target-name',name(w)));
-        if(readOnly)line.append(el('tag','只读'));
-        body.append(line);
-        if(isScreen(w))body.append(el('target-sub',(w.primary??w.label.includes('（主屏）'))?'主屏桌面':'扩展屏幕'));
-        b.append(ico,body,el('target-act','进入'));card.append(b);
+        const b=button('target-item','',()=>enter(w));
+        b.dataset.target=w.id;
+        b.append(preview(w),el('target-name',name(w)));card.append(b);
       }
       section.append(head,card);list.append(section);
     }
@@ -135,19 +144,12 @@ export function directory(select,refresh){
   function film(){
     const offset=rail.scrollLeft;
     rail.replaceChildren();
-    for(const w of [...rows].sort((a,b)=>(b.id===current)-(a.id===current)||Number(cache.has(key(b.id)))-Number(cache.has(key(a.id))))){
-      const active=w.id===current,record=cached(key(w.id));
-      const b=button('fs-card'+(active?' current':''),'',()=>enter(w)),preview=el('fs-preview'),info=el('fs-meta');
-      b.dataset.target=w.id;
-      if(record)preview.append(record.image);
-      else{preview.classList.add('placeholder');preview.append(icon(w),'未打开')}
-      if(active||record||w.primary)preview.append(el('fs-corner'+(active||w.primary?' ok':''),active?'当前':record?'已看':'主屏'));
-      const age=record&&Math.floor((performance.now()-record.time)/1000);
-      info.append(el('fs-name',name(w)),el('fs-sub',(isScreen(w)?'整个桌面':'窗口')+(record?' · '+(age?age+'s 前':'刚刚'):'')));
-      b.append(preview,info);rail.append(b);
+    for(const w of rows){
+      const b=button('fs-card'+(w.id===current?' current':''),name(w),()=>enter(w));
+      b.dataset.target=w.id;rail.append(b);
     }
-    const reload=button('fs-refresh-card','刷新',()=>refresh.click());
-    reload.prepend(refresh.querySelector('svg').cloneNode(true));rail.append(reload);rail.scrollLeft=offset;
+    rail.append(button('fs-refresh-card','刷新',()=>refresh.click()));
+    rail.scrollLeft=offset;
   }
   return {clear,snapshot,film,bind(next){
     if(session?.csrf!==next.csrf||session?.hostName!==next.hostName)clear();
@@ -157,7 +159,7 @@ export function directory(select,refresh){
     for(const id of cache.keys())if(!rows.some(w=>key(w.id)===id))expire(id);
     if(!rows.some(w=>key(w.id)===last))last=null;
     const label=rows.find(w=>w.id===selected)?.label||'';
-    $('#cTargetName').textContent=$('#lsTargetName').textContent=label;
+    $('#cTargetName').textContent=label;
     $('#hubShell').classList.toggle('hidden',!!selected);
     $('#consoleShell').classList.toggle('hidden',!selected);
     render();

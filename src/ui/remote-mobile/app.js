@@ -43,11 +43,7 @@ async function api(path,data){
 function status(s){
   win.suspend(switching||s.switching.active);
   last=s;
-  render(s,online&&session.write&&!writing,post,refreshStatus,{
-    '当前线路':online?route()||'—':'离线','会话权限':session?.write?'可操控':'仅观看',
-    'Wi-Fi 监听':s.wifiListening==null?'—':s.wifiListening?'已开启':'已关闭',
-    '视频管线':win.pipeline()||'—'
-  });
+  render(s,online&&session.write&&!writing,post,refreshStatus);
 }
 function route(){return {relay:'云中继',tailscale:'Tailscale',wifi:'Wi-Fi'}[session?.route]}
 async function refreshStatus(){
@@ -113,12 +109,12 @@ function connect(){
     const m=JSON.parse(e.data);
     if(m.status){
       for(const key of ['hostName','route','capabilities'])if(m[key]!=null)session[key]=m[key];
-      win.bind(session,route());
+      win.bind(session);
       $('#hubTitle').textContent=session.hostName||'ChatGPTnx';
       if(!online&&last)note('连接已恢复');
       if(!online&&!$('#screen').hidden)win.open();
       online=true;
-      $('#link span:last-child').textContent='在线'+(route()?' · '+route():'');
+      $('#link span:last-child').textContent='已连接'+(route()?' · '+route():'');
       $('#link').classList.add('live');
       status(m.status);
     }

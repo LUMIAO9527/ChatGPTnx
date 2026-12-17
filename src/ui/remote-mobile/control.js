@@ -9,38 +9,35 @@ export function button(cls,text,click){
   node.onclick=click;
   return node;
 }
-const clock=t=>t?new Date(t*1000).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}):'—';
 const $=s=>document.querySelector(s);
 const percent=w=>Number.isFinite(w?.remaining)?w.remaining+'%':'—';
 function quota(w,mini){
   const track=el(mini?'m-track':'q-track'),fill=el(mini?'m-fill':'q-fill');
   fill.style.width=Number.isFinite(w.remaining)?percent(w):'0';
+  if(w.remaining!=null&&w.remaining<=10)fill.style.background='var(--danger)';
   track.append(fill);
   if(mini){
     const line=el('m-bar',w.label);
     line.append(track,percent(w));return line;
   }
   const head=el('q-head'),box=el('');
-  head.append(el('q-lbl',w.label+' 额度'),el('q-pct',percent(w)));
+  head.append(el('q-lbl',w.label+' 剩余'),el('q-pct',percent(w)));
   box.append(head,track,el('q-reset',w.resetsAt?new Date(w.resetsAt*1000).toLocaleString('zh-CN',
     {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})+' 重置':'—'));
   return box;
 }
 function usageCard(usage){
   const card=el('card usage-summary'),number=n=>n?.toLocaleString('zh-CN')??'—';
-  const names={codex:'Codex',claude:'Claude',dsh:'DSH',antigravity:'Antigravity',
-    zcode:'ZCode',opencode:'OpenCode',copilot:'Copilot',gemini:'Gemini'};
-  const costs=usage?.costs.map(c=>(c.currency==='USD'?'$':'¥')+c.min+
+  const costs=usage?.costs?.map(c=>(c.currency==='USD'?'$':'¥')+c.min+
     (c.min===c.max?'':'–'+c.max)+(c.partial?'（部分）':'')).join(' · ');
-  for(const [label,value] of [['今日 Token',number(usage?.today)],['近 7 日 Token',number(usage?.week)],['近 7 日估算费用',costs||'—']]){
+  for(const [label,value] of [['今日 Token',number(usage?.today)],['近 7 日',number(usage?.week)],['估算费用',costs||'—']]){
     const line=el('');
     line.append(el('',label,'span'),el('',value,'strong'));
     card.append(line);
   }
-  if(usage)card.append(el('',Object.entries(usage.agents).map(([k,v])=>names[k]+' '+number(v)).join(' · '),'small'));
   return card;
 }
-export function render(s,write,post,refresh,info){
+export function render(s,write,post,refresh){
   const a=s.current,r=s.resume;
   const peek=$('#accountPeek');
   peek.replaceChildren(el('',a?.name||'暂无账号','strong'),
@@ -49,7 +46,6 @@ export function render(s,write,post,refresh,info){
   function dashboard(panel,overview){
     const hero=el('card','','article'),top=el('acct-top'),name=el(''),tags=el('acct-tags');
     if(a)tags.append(el('tag ok','当前主用'),el('tag',a.plan||'—'));
-    tags.append(el('acct-time',clock(s.quotaUpdatedAt)+' 同步'));
     name.append(el('acct-title',a?.name||'暂无主用账号'),tags);
     const sync=button('btn-refresh','刷新',refresh);
     sync.prepend($('#refresh svg').cloneNode(true));
@@ -59,7 +55,7 @@ export function render(s,write,post,refresh,info){
     if(!stack.childElementCount)stack.append(el('q-reset','额度暂不可用'));
     hero.append(top,stack);
     panel.replaceChildren(hero);
-    const pool=el('card pool-list'),section=el(''),title=el('sec-title','账号池与接力'),heading=el('sec-head');
+    const pool=el('card pool-list'),section=el(''),title=el('sec-title','账号池'),heading=el('sec-head');
     for(const other of s.accounts.filter(o=>!o.current&&o.id!==a?.id).sort((x,y)=>(y.id===s.nextId)-(x.id===s.nextId))){
       const next=other.id===s.nextId,item=el('pool-item'),row=el('pool-main'),box=el(''),bars=el('pool-bars');
       box.append(el('pool-name',other.name,'span'));
@@ -80,13 +76,14 @@ export function render(s,write,post,refresh,info){
       change.disabled=!write||s.switching.active;
       row.append(box,change);item.append(row,bar);pool.append(item);
     }
-    title.append(el('sec-cnt',String(pool.childElementCount)));heading.append(title);
+    heading.append(title);
     section.append(heading,pool);
-    if(pool.childElementCount)panel.append(section);
-    if(s.switching.active)panel.append(el('card','正在切换至 '+s.switching.target));
-    else if(s.lastSwitch)panel.append(el('acct-time',s.lastSwitch.ok?'上次切换成功':'上次切换未完成'));
+    if(!pool.childElementCount)pool.append(el('target-sub','暂无其他账号'));
+    panel.append(section);
+    if(s.switching.active)tags.append(el('tag','切换中'));
+    if(overview)panel.append(usageCard(s.usage));
     const card=el('card'),line=el('pool-main'),desc=el('');
-    desc.append(el('pool-name','自动接续'),el('target-sub','切号后继续任务 · 自动换号'+(r.autoRelay?'已开':'已关')));
+    desc.append(el('pool-name','自动接续'));
     const toggle=button('toggle'+(r.enabled?' on':''),'',()=>{
       if(r.enabled&&(r.active||r.latest?.waiting)&&!confirm('关闭将取消等待中的接续，确定关闭？'))return;
       post('resume/toggle',{enabled:!r.enabled});
@@ -94,22 +91,14 @@ export function render(s,write,post,refresh,info){
     toggle.disabled=!write;toggle.setAttribute('role','switch');toggle.setAttribute('aria-label','自动接续');
     toggle.setAttribute('aria-checked',String(r.enabled));toggle.append(el('toggle-knob'));
     line.append(desc,toggle);card.append(line);
-    for(const g of [r.active,r.latest].filter(Boolean)){
-      const stats=el('handoff-note stats',clock(g.updatedAt)+' · '+g.label);
-      for(const [k,v] of Object.entries({done:'完成',failed:'失败',blocked:'受阻',waiting:'等待'})){
-        const stat=el('','· '+v+' ','small');stat.append(el('',String(g[k]),'strong'));stats.append(stat);
-      }
-      card.append(stats);
-    }
-    if(!r.active&&!r.latest)card.append(el('handoff-note',r.unavailable?'暂时无法读取':'暂无接续记录'));
     panel.append(card);
     if(overview){
-      panel.append(el('sec-title','用量统计'),usageCard(s.usage));
-      const grid=el('card kv-grid');
-      for(const [key,value] of Object.entries(info)){
-        const cell=el('kv');cell.append(el('kv-k',key),el('kv-v',value));grid.append(cell);
-      }
-      panel.append(el('sec-title','连接与安全概况'),grid);
+      const compact=hero.cloneNode(true),next=s.accounts.find(o=>o.id===s.nextId);
+      compact.querySelector('.btn-refresh').replaceWith(button('btn-soft','切号  ›',()=>$('#home').click()));
+      compact.querySelector('.acct-top').prepend(el('avatar',Array.from(a?.name||'—')[0]));
+      compact.querySelector('.acct-tags').replaceChildren(el('target-sub',a?'正在使用'+(next?' · 下一棒 '+next.name:''):'暂无账号'));
+      compact.querySelector('.acct-title').append(el('tag',a?.plan||'—'));
+      $('#primary').replaceChildren(compact);
     }
   }
   dashboard($('#panel'),true);dashboard($('#ovBodyAcct'),false);

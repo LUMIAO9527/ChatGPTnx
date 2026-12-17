@@ -34,12 +34,11 @@ class MobileAssetTests(unittest.TestCase):
             self.assertIn(f'id="{control}"', html)
         for token in ('__NXV__', '__SRI_tokens.css__', '__SRI_mobile.css__', '__SRI_app.js__'):
             self.assertIn(token, html)
-        # The bottom bar owns the thumb actions; shortcuts share the touchpad card.
-        self.assertLess(html.index('id="work"'), html.index('id="trackpad"'))
-        self.assertLess(html.index('id="trackpad"'), html.index('id="bar"'))
-        self.assertLess(html.index('id="shortcuts"'), html.index('id="trackpad"'))
-        self.assertLess(html.index('id="shortcutSheet"'), html.index('id="bar"'))
-        self.assertNotIn('<select', html)
+        order = ['work', 'stage', 'grip', 'bar', 'pick', 'keyboard', 'shortcuts', 'filmstripTray', 'trackpad']
+        positions = [html.index(f'id="{name}"') for name in order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn('id="shortcutSheet"', html)
+        self.assertIn('id="addShortcut"', html)
         self.assertEqual(html.count('<canvas'), 1)
         self.assertEqual(html.count('<video'), 1)
 
@@ -51,8 +50,8 @@ class MobileAssetTests(unittest.TestCase):
         for token in ('button:active:not(:disabled)', 'prefers-reduced-motion',
                       'aspect-ratio > 6/5', '#screen:is(:fullscreen,.immersive)',
                       'text-wrap:balance', 'min-width:44px', 'position:absolute',
-                      '(aspect-ratio > 6/5) and (width >= 480px)', 'max(216px,29%)', 'height: 48px',
-                      '.micro-pill.active-drag', 'var(--glass-bg)', 'height: 55%'):
+                      '(aspect-ratio > 6/5) and (width >= 480px)', '64% 36%', '218px',
+                      '.drag-on #anchorDrag', 'var(--glass-bg)', 'height: 55%'):
             self.assertIn(token, css)
         self.assertNotIn('url(data:', css)  # CSP default-src 'self'
 

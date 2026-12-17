@@ -1,7 +1,7 @@
-export function keyboard(send,can,note){
-  const draft=document.querySelector('#draftInput'),copy=document.querySelector('#copy'),more=document.querySelector('#more');
-  let hold,auto=false,continued=false,height,width,shrank;
-  const key=k=>send('key',k);
+import {el,button} from './control.js?v=__NXV__';
+export function keyboard(send,can,note,refreshKeys){
+  const draft=document.querySelector('#draftInput');
+  let auto=false,height,width,shrank;
   const voice=document.querySelector('#voice'),placeholder=draft.placeholder;
   let recognition,finishing;
   function indicator(active){
@@ -79,13 +79,64 @@ export function keyboard(send,can,note){
     if(v.height<height-80){shrank=true;document.body.classList.add("ime-open")};
     if(shrank&&v.height>=height-40)draft.blur();
   });
-  const keys=['Esc','Tab','Enter','Backspace','Delete','Ctrl+C','Ctrl+V','Ctrl+Z','Ctrl+A','Ctrl+S','Alt+Tab',
-    'ArrowLeft','ArrowUp','ArrowDown','ArrowRight'];
-  document.querySelectorAll('.k-row button,.dpad-k').forEach((b,i)=>{
-    b.dataset.key=keys[i];
-    if(b!==copy)b.onclick=()=>key(keys[i]);
-  });
-  copy.onclick=()=>note('长按发送 Ctrl+C');
+  const $=id=>document.getElementById(id);
+  const storage='chatgptnx.remote.shortcuts.v1';
+  const keys=['Esc','Ctrl+C','Ctrl+V','Tab','Enter','Backspace','Delete','Ctrl+Z','Ctrl+Y','Ctrl+X','Ctrl+A','Ctrl+S','Alt+Tab',
+    'PageUp','PageDown','Home','End','ArrowLeft','ArrowUp','ArrowDown','ArrowRight'];
+  const chord=label=>label.split('+').map(k=>k==='Esc'?'Escape':k==='Ctrl'?'Control':k.length===1?k.toLowerCase():k);
+  const entry=(label,kind='keys')=>({id:crypto.getRandomValues(new Uint32Array(3)).join('-'),label,kind,
+    ...(kind==='keys'?{keys:chord(label)}:{text:label})});
+  const defaults=()=>[...keys.slice(0,4).map(k=>entry(k)),entry('继续','text')];
+  const valid=item=>typeof item?.id==='string'&&typeof item.label==='string'&&item.label.trim()&&
+    item.label.length<=100&&!/[\x00-\x1f]/.test(item.label)&&
+    (item.kind==='text'?item.text===item.label:item.kind==='keys'&&keys.includes(item.label)&&
+      JSON.stringify(item.keys)===JSON.stringify(chord(item.label)));
+  let entries=defaults();
+  try{
+    const saved=JSON.parse(localStorage.getItem(storage));
+    if(saved?.version===1&&Array.isArray(saved.items)&&saved.items.length<=40&&saved.items.every(valid))entries=saved.items;
+  }catch{}
+  function draw(save=true){
+    if(save)try{localStorage.setItem(storage,JSON.stringify({version:1,items:entries}))}
+    catch{note('浏览器未保存快捷键')}
+    $('items').replaceChildren();$('keys').replaceChildren();
+    entries.forEach((item,i)=>{
+      const cap=button('',item.label,()=>{
+        if(!can())return;
+        if(item.kind==='keys')send('key',item.label);
+        else send('text',item.text,{follow:item.text==='继续'&&auto});
+      });
+      if(item.kind==='keys')cap.dataset.key=item.label;
+      $('keys').append(cap);
+      const row=el('shortcut-row');
+      row.append(el('',item.label,'span'));
+      for(const [label,delta] of [['↑',-1],['↓',1],['删除',0]]){
+        const action=button('',label,()=>{
+          entries.splice(i,1);
+          if(delta)entries.splice(i+delta,0,item);
+          draw();
+        });
+        action.disabled=i+delta<0||i+delta>=entries.length;
+        row.append(action);
+      }
+      $('items').append(row);
+    });
+    if(save)refreshKeys();
+  }
+  for(const k of keys)$('combo').append(new Option(k,k));
+  $('kind').onchange=()=>{
+    $('phrase').hidden=$('kind').value!=='text';
+    $('combo').hidden=!$('phrase').hidden;
+  };
+  $('restore').onclick=()=>{entries=defaults();draw()};
+  $('addShortcut').onsubmit=e=>{
+    e.preventDefault();
+    const item=entry($('phrase').hidden?$('combo').value:$('phrase').value,$('kind').value);
+    if(!valid(item)||entries.length>=40)return note('请输入有效快捷项，最多 40 项');
+    entries.push(item);draw();$('phrase').value='';
+    $('items').scrollTop=$('items').scrollHeight;
+  };
+  draw(false);
   // Dictation and candidate edits belong to the system IME until explicit submission.
   let job,editing=false;
   draft.oncompositionstart=()=>{editing=true;stop()};
@@ -124,15 +175,7 @@ export function keyboard(send,can,note){
   for(const b of document.querySelectorAll('.draft-actions button'))b.onmousedown=e=>e.preventDefault();
   document.querySelector('.btn-draft-fill').onclick=()=>submit(false);
   document.querySelector('.btn-draft-send').onclick=()=>submit(true);
-  more.onclick=()=>{if(!continued)send('text','继续',{follow:auto});continued=false};
-  more.onpointerdown=()=>{continued=false;hold=setTimeout(()=>{continued=true;send('text','继续',{follow:false})},700)};
-  copy.onpointerdown=()=>{hold=setTimeout(()=>key('Ctrl+C'),700)};
-  const cancel=()=>clearTimeout(hold);
-  addEventListener('blur',()=>{cancel();stop();cancelVoice();draft.blur()});
-  for(const b of [copy,more]){
-    b.onpointerup=b.onpointercancel=b.onpointerleave=cancel;
-    b.oncontextmenu=e=>e.preventDefault();
-  }
+  addEventListener('blur',()=>{stop();cancelVoice();draft.blur()});
   return {dictate,cancelVoice,stopVoice,listening:()=>voice.getAttribute('aria-pressed')==='true',
-    clear(){cancelVoice();cancel();stop();draft.blur()},option(on){auto=on;more.textContent=auto?'继续 ↵':'继续'}};
+    clear(){cancelVoice();stop();draft.blur()},option(on){auto=on}};
 }

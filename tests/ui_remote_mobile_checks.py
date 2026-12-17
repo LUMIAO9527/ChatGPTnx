@@ -49,7 +49,7 @@ def canvas_boundaries(page):
       return !stale && oldImage.width===0;
     }"""), 'late JPEG must be closed without painting'
     assert page.is_visible('#plane canvas')
-    page.click('#control:visible,#end:visible')
+    page.click('#control:visible')
     assert page.evaluate('blank()'), 'stop left pixels in the hidden canvas'
     page.click('#choices [data-target=fixture]')
     page.wait_for_selector('#keyboard:enabled')
@@ -95,7 +95,7 @@ def mobile(browser,theme,out):
                     break
             else:
                 raise AssertionError('missing control watchdog reconnect')
-            assert page.locator('#panel .stats strong').all_text_contents()==['2','1','1','1']
+            assert page.locator('#panel .usage-summary strong').all_text_contents()==['12,345','84,321','$1.23']
             page.screenshot(path=out/f'mobile-console-{theme}.png')
             remote.empty=True
             page.click('#view')
@@ -144,19 +144,25 @@ def mobile(browser,theme,out):
             tip = pointer.bounding_box()
             assert white_pixels()>40
             page.screenshot(path=out/f'mobile-window-{theme}.png')
+            page.tap('[aria-controls=overlaySheet]:visible')
             page.tap('#mDirect')
+            page.wait_for_timeout(300)
             page.wait_for_timeout(100)
             page.tap('#pad')
             pointer.wait_for(state='hidden')
             assert white_pixels()==0
+            page.tap('[aria-controls=overlaySheet]:visible')
             page.tap('#mode')
+            page.wait_for_timeout(300)
             page.wait_for_timeout(100)
             page.tap('#trackpad')
             pointer.wait_for(state='visible')
             page.wait_for_timeout(150)
             assert [m['value'] for m in remote.messages if m['type']=='tap']==['left','left']
             # Stop and reselect in one turn, before the old frame channel closes.
+            page.tap('[aria-controls=overlaySheet]:visible')
             page.tap('#mDirect')
+            page.wait_for_timeout(300)
             page.wait_for_timeout(100)
             page.tap('#pad')
             pointer.wait_for(state='hidden')
@@ -168,16 +174,12 @@ def mobile(browser,theme,out):
             pointer.wait_for(state='visible')
             assert page.locator('#mode').text_content()=='触控板'
             assert page.locator('#pointer').count()==1
-            page.click('#shortcuts')
-            page.click('#copy')
-            page.wait_for_timeout(750)
-            assert not any(m.get('value')=='Ctrl+C' for m in remote.messages)
-            page.click('#mode')
+            assert page.locator('#keys button').count()==5
             for w,h in [(320,568),(412,915),(366,810),(366,643),(366,480),(810,390),(844,390)]:
                 page.set_viewport_size(dict(width=w,height=h))
                 page.wait_for_timeout(100)
                 assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
-                assert page.evaluate('''()=>[...document.querySelectorAll('.micro-anchor-hit,.dock-btn,#trackpad')]
+                assert page.evaluate('''()=>[...document.querySelectorAll('.micro-anchor-hit,#trackpad')]
                     .filter(e=>e.offsetWidth).every(e=>e.offsetWidth>=44&&e.offsetHeight>=44)''')
                 stage=page.locator('#stage').bounding_box()
                 track=page.locator('#trackpad').bounding_box()
@@ -216,17 +218,18 @@ def mobile(browser,theme,out):
                   return [top,height];
                 })""")
             page.wait_for_timeout(350)
-            page.click('#keyboard')
-            page.click('#shortcuts')
+            page.click('#hideKeyboard')
             page.wait_for_timeout(150)
             before=layout()
-            page.click('#more')
+            page.click('#keys button:text-is("继续")')
             page.wait_for_selector('#notice:has-text("未提交")')
             assert page.eval_on_selector('#notice','e=>getComputedStyle(e).position')=='absolute'
             assert layout()==before
             page.wait_for_selector('#notice',state='hidden')
             assert layout()==before
+            page.click('[aria-controls=overlaySheet]:visible')
             page.click('#mode')
+            page.wait_for_timeout(300)
             def authority(state,revision,masked=False):
                 page.evaluate("""m=>testControl.onmessage({data:JSON.stringify(m)})""",
                               dict(type='authority',state=state,revision=revision,masked=masked,
@@ -248,7 +251,7 @@ def mobile(browser,theme,out):
             assert not page.locator('#plane canvas').is_visible()
             assert not pointer.is_visible()
             assert page.locator('#control').is_enabled()
-            page.click('#control:visible,#end:visible')
+            page.click('#control:visible')
             page.click('#home')
             page.wait_for_timeout(100)
             assert any(m['type']=='leave' for m in remote.messages)

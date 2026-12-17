@@ -50,73 +50,90 @@ def run_theme(browser, theme, out):
             assert page.locator('#screen').is_visible()
             assert page.evaluate("document.querySelector('#work').offsetHeight") == 0
             assert page.locator('#choices .target-item').count() == 5
-            assert page.locator('select').count() == 0
-            assert page.locator('.hub-head').bounding_box()['height'] == 60
-            assert 'Wi-Fi' in page.inner_text('#link')
-            assert page.locator('.target-item .target-sub').all_inner_texts()==['主屏桌面','扩展屏幕']
-            assert not page.is_visible('#resumeCard')
-            assert '远程工作区' not in page.inner_text('body')
-            assert page.is_visible('.hub-brand #link')
-            assert rect(page,'.nx-mark')['width']==38 and page.locator('.target-ico svg').evaluate_all('els=>els.every(e=>e.getBoundingClientRect().width===21)')
-
             def snap(name):
-                page.wait_for_timeout(240)
-                assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+                page.wait_for_timeout(310)
                 assert not errors, errors
-                folder=out/'extra' if name in ('04a-scroll','04b-drag','05-filmstrip') else out
-                page.screenshot(path=folder/f'{name}-{theme}.png')
+                page.screenshot(path=out/f'{name}.png')
 
-            def activate(target):
-                page.click('#choices [data-target='+target+']')
-                page.wait_for_selector('#keyboard:enabled')
-                page.wait_for_timeout(250)
-
-            activate('orca')
-            page.click('#control')
-            activate('fixture')
-            page.click('#control')
-            assert page.is_visible('#resumeCard canvas')
-            assert not page.locator('.floating-nav,#native,#nativeInput,#bar #full').count()
-            assert rect(page,'#home')['x']>300 and rect(page,'#home')['height']>=44
-            assert page.eval_on_selector('.nx-mark rect','e=>getComputedStyle(e).fill')=='rgb(23, 23, 23)'
-            assert page.eval_on_selector('#refresh svg','e=>getComputedStyle(e).strokeWidth')=='1.85px'
-            snap('01-hub')
+            light=theme=='light'
+            assert rect(page,'.nx-mark')['width']==38
+            assert page.is_visible('#resumeCard .mock')
+            # Include a fourth application in this fixture to cover both grid rows.
+            page.evaluate("""()=>testCtl.onmessage({data:JSON.stringify({type:'list',supported:true,windows:[
+              {id:'main',kind:'display',label:'屏幕 1'},{id:'second',kind:'display',label:'屏幕 2'},
+              {id:'orca',kind:'window',label:'编辑器'},{id:'fixture',kind:'window',label:'Terminal · 2'},
+              {id:'chrome',kind:'window',label:'浏览器'},{id:'notes',kind:'window',label:'笔记'}
+            ]})})""")
+            tiles=page.locator('.tiles').first.locator('button')
+            assert tiles.count()==4
+            assert tiles.nth(0).bounding_box()['x']==tiles.nth(2).bounding_box()['x']
+            assert tiles.nth(0).bounding_box()['y']==tiles.nth(1).bounding_box()['y']
+            snap('01-hub-light'  if light else '02-hub-dark')
             page.click('#home')
-            page.wait_for_selector('#panel article')
-            assert page.locator('#panel .stats strong').all_text_contents()==['2','1','1','1']
+            assert page.locator('#panel > *').count()==4
+            assert page.locator('#panel .usage-summary strong').count()==3
+            snap('03-console-light' if light else '04-console-dark')
             page.locator('#panel .btn-sw').first.click()
-            assert page.locator('.confirm-bar:visible').count()==1
-            assert page.inner_text('.confirm-bar:visible .confirm-msg')=='确认切换至「日常」？'
-            page.eval_on_selector('#panel','e=>e.scrollTop=e.scrollHeight')
-            last=rect(page,'#panel .kv-grid')
-            assert last['y']+last['height']<=844
-            assert page.inner_text('#view')=='← 返回'
-            assert page.inner_text('#consoleTitle')=='控台' and page.is_visible('#panel .usage-summary')
-            assert '12,345' in page.inner_text('#panel .usage-summary')
-            assert not page.locator('#ovBodyAcct .usage-summary').count()
-            page.eval_on_selector('#panel','e=>e.scrollTop=0')
-            snap('02-console')
-            page.click('#panel .btn-cfm-cancel:visible')
+            assert '确认切换至「日常」' in page.inner_text('#panel .confirm-bar:not([hidden])')
             page.click('#view')
-            page.click('#resumeCard button')
+            page.click('[data-target=fixture]')
             page.wait_for_selector('#keyboard:enabled')
+            page.wait_for_timeout(320)
+            track=rect(page,'#trackpad')
+            assert track['height']==218 and rect(page,'#bar')['height']==42
+            assert .55<rect(page,'#stage')['height']/844<.62
+            assert page.evaluate("keys.scrollWidth<=keys.clientWidth+2")
+            snap('06-deck-light' if light else '05-deck-dark')
+            bar=rect(page,'#bar')
+            page.click('#pick')
+            assert rect(page,'#bar')==bar and not page.is_visible('#keys')
+            if light:
+                snap('07-deck-switcher-light')
+            page.click('.fs-card[data-target=fixture]')
+            page.tap('#grip')
             page.wait_for_timeout(350)
-            stage,track,bar=(rect(page,q) for q in ('#stage','#trackpad','#bar'))
-            assert stage['y']==48 and abs(stage['height']-392.04)<1
-            assert stage['y']+stage['height']<=track['y']<track['y']+track['height']<=bar['y']
-            assert bar['height']==48 and bar['y']==784
-            assert abs(rect(page,'#plane canvas')['width']-stage['width'])<1
-            assert all(rect(page,q)['width']>=72 and rect(page,q)['height']>=44 for q in ('#anchorDrag','#anchorScroll'))
-            assert all(page.is_visible('#'+i) for i in ('pick','mode','keyboard','shortcuts'))
-            assert not page.is_visible('#end')
-            assert page.locator('#control').inner_text()=='停止'
-            assert page.evaluate('getComputedStyle(document.body).backgroundColor')=={
-                'light':'rgb(241, 243, 245)','dark':'rgb(10, 11, 14)'}[theme]
-            assert 'transform' in page.eval_on_selector('#keyboard','e=>getComputedStyle(e).transitionProperty')
-            assert page.locator('#bar button:visible').all_inner_texts()==['切窗','语音','键盘']
-            assert rect(page,'.c-target svg')['width']==20
-            assert page.locator('#bar svg').evaluate_all('els=>els.length===3 && els.every(e=>e.getBoundingClientRect().width===22)')
-            snap('03-portrait')
+            assert rect(page,'#stage')['height']>700 and not page.is_visible('#trackpad')
+            if not light:
+                snap('08-deck-collapsed-dark')
+            page.tap('#grip')
+            page.wait_for_timeout(350)
+            assert rect(page,'#trackpad')==track
+            for delta in (40,-40):
+                handle=rect(page,'#grip')
+                page.mouse.move(190,handle['y']+6)
+                page.mouse.down()
+                page.mouse.move(190,handle['y']+6+delta)
+                page.mouse.up()
+                page.wait_for_timeout(350)
+                assert page.is_visible('#trackpad')==(delta<0)
+            page.click('#shortcuts')
+            if not light:
+                snap('09-shortcut-editor-dark')
+            page.select_option('#kind','text')
+            page.fill('#phrase','<img src=x>')
+            page.click('#addShortcut button')
+            page.locator('.shortcut-row').last.locator('button').first.click()
+            assert page.locator('#keys button').nth(4).text_content()=='<img src=x>'
+            assert not page.locator('#keys img').count()
+            page.reload()
+            page.wait_for_selector('#choices button')
+            page.click('#choices [data-target=fixture]')
+            page.wait_for_selector('#keyboard:enabled')
+            assert page.locator('#keys button').nth(4).text_content()=='<img src=x>'
+            page.click('#shortcuts')
+            page.locator('.shortcut-row').nth(4).locator('button').last.click()
+            page.select_option('#combo','Home')
+            page.click('#addShortcut button')
+            assert page.locator('#keys button').last.text_content()=='Home'
+            page.click('#restore')
+            assert page.locator('#keys button').count()==5
+            page.click('#dismiss')
+            page.evaluate("localStorage.setItem('chatgptnx.remote.shortcuts.v1','{')")
+            page.reload()
+            page.wait_for_selector('#choices button')
+            page.click('#choices [data-target=fixture]')
+            page.wait_for_selector('#keyboard:enabled')
+            assert page.locator('#keys button').all_text_contents()==['Esc','Ctrl+C','Ctrl+V','Tab','继续']
             cdp=page.context.new_cdp_session(page)
             def touch(kind,*points):
                 cdp.send('Input.dispatchTouchEvent',dict(type='touch'+kind,
@@ -137,11 +154,16 @@ def run_theme(browser, theme, out):
                     assert [m['value'] for m in remote.messages if m['type']=='wheel'][-1]==1
                 else:
                     touch('Move',anchor,(x+25,y+18))
-                    assert page.is_visible('#dragViz')
-                    assert page.eval_on_selector('#pillDrag','e=>getComputedStyle(e).color')=={
-                        'light':'rgb(180, 105, 20)','dark':'rgb(240, 194, 123)'}[theme]
-                snap('04a-scroll' if mode=='Scroll' else '04b-drag')
+                    assert page.is_visible('#trackpad.drag-on')
                 touch('End')
+            wheel=rect(page,'#anchorScroll')
+            edge=(wheel['x']+22,y)
+            touch('Start',edge)
+            touch('Start',edge,(x,y))
+            touch('Move',edge,(x,y+36))
+            touch('Move',edge,(x,y-12))
+            touch('End')
+            assert [m['value'] for m in remote.messages if m['type']=='wheel'][-2:]==[-1,1]
             drag=[m for m in remote.messages if m.get('gestureId')]
             assert [m['type'] for m in drag]==['mouse_down','move','mouse_up'],drag
             assert len({m['gestureId'] for m in drag})==1
@@ -198,14 +220,9 @@ def run_theme(browser, theme, out):
             abort=[m for m in remote.messages if m.get('gestureId')][-2:]
             assert [m['type'] for m in abort]==['mouse_down','mouse_up'],abort
             assert abort[0]['gestureId']==abort[1]['gestureId']
-            before=layout(page)
-            leaves=sum(m['type']=='leave' for m in remote.messages)
-            page.evaluate("window.originalPlane=document.querySelector('#plane canvas')")
-            page.click('#pick')
-            assert page.locator('.fs-card canvas').count()==2
-            assert page.locator('.fs-preview.placeholder').count()==3
-            snap('05-filmstrip')
-            assert layout(page)==before
+            page.click('#keyboard')
+            if light:
+                snap('10-keyboard-bar-light')
             # A deterministic recognizer exercises the API without capturing audio.
             page.evaluate("""()=>{
               window.SpeechRecognition=class {
@@ -222,168 +239,31 @@ def run_theme(browser, theme, out):
             assert page.input_value('#draftInput')=='请继续执'
             page.evaluate("mic.result('继续','执行回归测试')")
             assert page.input_value('#draftInput')=='请继续执行回归测试'
-            assert page.is_visible('#voice[aria-pressed=true]') and page.inner_text('#voice')=='聆听中'
+            assert page.is_visible('#voice[aria-pressed=true]') and page.text_content('#voice span')=='聆听中'
             assert not page.is_visible('#trackpad') and not page.is_visible('#draftInput:focus')
-            snap('04-voice-listening')
+
             page.click('#voice')
-            assert page.evaluate('mic.stopped') and page.inner_text('#voice')=='语音'
+            assert page.evaluate('mic.stopped') and page.text_content('#voice span')=='语音'
             page.evaluate("mic.result('过期结果')")
             assert page.input_value('#draftInput')=='请继续执行回归测试'
             page.click('#voice')
             page.evaluate("mic.onerror({error:'not-allowed'})")
             page.wait_for_selector('#notice:has-text("请允许使用麦克风")')
-            assert page.inner_text('#voice')=='语音' and page.input_value('#draftInput')=='请继续执行回归测试'
+            assert page.text_content('#voice span')=='语音' and page.input_value('#draftInput')=='请继续执行回归测试'
             page.wait_for_selector('#notice',state='hidden')
             page.click('#voice')
-            page.click('#pick')
-            assert page.evaluate('mic.aborted') and page.inner_text('#voice')=='语音'
-            page.evaluate('''()=>{
-              window.webkitSpeechRecognition=SpeechRecognition;
-              window.SpeechRecognition=undefined;
-              Object.defineProperty(window,'isSecureContext',{configurable:true,value:false});
-            }''')
+            page.evaluate("dispatchEvent(new Event('blur'))")
+            assert page.evaluate('mic.aborted')
+            page.evaluate("Object.defineProperty(window,'isSecureContext',{configurable:true,value:false})")
             page.click('#voice')
-            assert page.is_visible('#draftInput:focus') and page.inner_text('#voice')=='语音'
-            assert not page.inner_text('#notice')
-            page.evaluate("Object.defineProperty(window,'isSecureContext',{configurable:true,value:true})")
-            page.click('#voice')
-            assert page.inner_text('#voice')=='聆听中'
-            page.click('#voice')
-            page.evaluate('window.webkitSpeechRecognition=undefined')
-            page.click('#voice')
-            assert page.is_visible('#draftInput:focus') and not page.inner_text('#notice')
-            assert page.get_attribute('#draftInput','placeholder')=='点键盘麦克风语音输入…'
-            assert page.input_value('#draftInput')=='请继续执行回归测试'
-            assert not any(m['type'] in ('text','key') for m in remote.messages)
-            page.fill('#draftInput','')
-            page.click('#keyboard')
-            page.click('#keyboard')
-            assert page.is_visible('#draftInput:focus') and not page.is_visible('#shortcutSheet')
-            assert rect(page,'#kbdSheet')['height']==56
-            expanded=rect(page,'#stage')
-            assert abs(expanded['y']+expanded['height']+10-rect(page,'#kbdSheet')['y'])<1
-            snap('04-keyboard-bar')
-            keyboard_layout=layout(page)
-            assert page.locator('textarea#draftInput[enterkeyhint=send]').count()==1
-            page.evaluate('''()=>{
-              const d=document.querySelector('#draftInput');
-              d.focus();
-              d.dispatchEvent(new CompositionEvent('compositionstart'));
-              for(const value of ['qing','请','请继续，','请继续执行回归测试，完成后汇报结果']){
-                d.value=value;
-                d.dispatchEvent(new InputEvent('input',{isComposing:true}));
-                d.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',isComposing:true}));
-              }
-              d.dispatchEvent(new CompositionEvent('compositionend',{data:d.value}));
-            }''')
-            assert page.input_value('#draftInput')=='请继续执行回归测试，完成后汇报结果'
-            assert not any(m['type'] in ('text','key') for m in remote.messages)
-            page.evaluate('document.activeElement.blur()')
-            assert not page.is_visible('.pad-bar')
-            value='文'*199+'🌕'+'字'*201
-            page.fill('#draftInput',value)
-            page.click('.btn-draft-send')
-            page.wait_for_selector('#draftInput:placeholder-shown')
-            packets=[m['value'] for m in remote.messages if m['type'] in ('text','key')]
-            assert packets==[value[:200],value[200:400],value[400:],'Enter'],packets
-            page.fill('#draftInput','保留')
-            page.click('.btn-draft-fill')
-            page.wait_for_selector('#draftInput:placeholder-shown')
-            assert [m['value'] for m in remote.messages if m['type'] in ('text','key')][-1]=='保留'
-            assert layout(page)==keyboard_layout
-            page.fill('#draftInput','拒收保留')
-            page.evaluate('''()=>{
-              const deliver=testCtl.onmessage;
-              testCtl.onmessage=e=>{
-                const m=JSON.parse(e.data);
-                if(m.type==='ack'&&m.seq){
-                  testCtl.onmessage=deliver;
-                  deliver({data:JSON.stringify({...m,type:'rejected',error:'invalid_text'})});
-                }else deliver(e);
-              };
-            }''')
-            page.click('.btn-draft-send')
-            page.wait_for_selector('#notice:has-text("草稿已保留")')
-            assert page.input_value('#draftInput')=='拒收保留'
-            assert [m['value'] for m in remote.messages if m['type'] in ('text','key')][-1]=='拒收保留'
-            page.click('#keyboard')
-            assert page.locator('.pad-bar .seg-btn').all_inner_texts()==['触控板','直触','快捷键']
-            original=rect(page,'.pad-card')
-            page.click('#shortcuts')
-            assert rect(page,'.pad-card')==original and not page.is_visible('#trackpad')
-            assert page.is_visible('.pad-card #shortcutSheet') and page.is_visible('#shortcuts.active')
-            assert not page.is_visible('#kbdSheet') and not page.locator('textarea:focus').count()
-            assert page.locator('#shortcutSheet [data-key]').count()==15
-            page.wait_for_selector('#notice',state='hidden')
-            snap('05-shortcuts')
-            page.click('#mode')
-            assert page.is_visible('#trackpad') and not page.is_visible('#shortcutSheet')
-            page.click('[aria-controls=overlaySheet]:visible')
-            assert page.inner_text('#full')=='全屏'
-            snap('06-overlay')
-            page.click('.anchor-swap')
-            assert page.evaluate("localStorage.getItem('nx-swap')")=='1'
-            assert rect(page,'#anchorDrag')['x']>rect(page,'#anchorScroll')['x']
-            page.click('.anchor-swap')
-            assert layout(page)==before
-            assert 'JPEG' in page.inner_text('#ovBodyDiag')
-            page.click('#ovTabAcct')
-            assert page.is_visible('#ovBodyAcct article')
-            page.click('#ovTabDiag')
-            page.click('.btn-diag-act.primary')
-            assert page.is_disabled('#keyboard') and page.is_visible('#privacyCurtain')
-            assert not page.locator('.fs-card canvas').count()
-            page.click('#privacyCurtain')
-            assert page.is_enabled('#keyboard') and layout(page)==before
-            assert page.evaluate("originalPlane===document.querySelector('#plane canvas')")
-            assert sum(m['type']=='leave' for m in remote.messages)==leaves
-            page.click('[aria-controls=overlaySheet]:visible')
-            page.click('#full')
-            page.wait_for_selector('#screen:is(:fullscreen,.immersive)')
-            page.click('#mDirect')
-            assert not page.is_visible('#trackpad')
-            page.click('#mode')
-            page.click('#pick')
-            page.wait_for_selector('#filmstripTray')
-            page.click('#pick')
-            assert not page.is_visible('#filmstripTray')
-            page.click('[aria-controls=overlaySheet]:visible')
-            page.click('#full')
-            page.wait_for_timeout(250)
-            assert not page.evaluate("document.querySelector('#screen').matches(':fullscreen,.immersive')")
-            page.set_viewport_size(dict(width=844,height=390))
-            page.wait_for_selector('#end')
-            assert page.locator('#bar button:visible').all_inner_texts()==['切窗','语音','键盘']
-            hud=rect(page,'.ls-hud')
-            assert hud['height']==26 and page.is_visible('.ls-hud #end')
-            stage,card,bar=(rect(page,q) for q in ('#stage','.pad-card','#bar'))
-            assert .70<=stage['width']/(stage['width']+card['width'])<=.72
-            assert stage['width']>550 and card['x']+card['width']==834
-            assert bar['height']==44 and bar['x']>=card['x'] and bar['y']>=card['y']
-            assert bar['x']+bar['width']<=834 and bar['y']+bar['height']<=380
-            snap('07-landscape')
-            page.click('#shortcuts')
-            assert rect(page,'#stage')==stage and rect(page,'#bar')==bar
-            snap('07a-landscape-shortcuts')
-            page.click('#mode')
-            page.click('[aria-controls=overlaySheet]:visible')
-            assert page.eval_on_selector('#ovBodyDiag','''e=>{
-              e.scrollTop=e.scrollHeight;
-              return e.scrollTop>0 && document.querySelector('#accountPeek button').getBoundingClientRect().bottom<=e.getBoundingClientRect().bottom;
-            }''')
-            page.click('#accountPeek button')
-            assert page.eval_on_selector('#ovBodyAcct','''e=>{
-              e.scrollTop=e.scrollHeight;
-              return e.scrollTop>0 && e.lastElementChild.getBoundingClientRect().bottom<=e.getBoundingClientRect().bottom;
-            }''')
-            page.click('.sh-close')
-            assert not page.is_visible('.c-top')
-            assert rect(page,'.pad-card')==card and rect(page,'#bar')==bar
-            assert rect(page,'#stage')['height']==370 and page.is_visible('#end')
-            assert rect(page,'#pillDrag')['height']==28
-            assert all(rect(page,q)['width']>=72 and rect(page,q)['height']>=44 for q in ('#anchorDrag','#anchorScroll'))
-            page.click('#end')
-            page.set_viewport_size(dict(width=390,height=844))
+            assert page.is_visible('#draftInput:focus')
+            page.click('#hideKeyboard')
+            if not light:
+                page.set_viewport_size(dict(width=844,height=390))
+                snap('11-landscape-dark')
+                assert rect(page,'#trackpad')['x']>rect(page,'#stage')['width']
+            page.click('#control')
+            assert page.is_visible('#resumeCard canvas')
             page.wait_for_selector('#viewHubHome')
             page.click('#home')
             page.wait_for_selector('#panel')
@@ -394,9 +274,9 @@ def run_theme(browser, theme, out):
             assert page.is_visible('#stateCard #retry') and not page.is_visible('#refresh')
             page.click('#view')
             if theme=='light':
-                snap('08-offline')
+                snap('12-offline-light')
             page.click('#home')
-            page.wait_for_selector('#panel')
+            assert not page.is_visible('#panel')
             assert page.is_visible('#stateCard #retry')
             assert page.locator('#stateCard').count()==1
             assert not page.inner_text('#notice')

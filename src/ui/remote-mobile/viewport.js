@@ -6,12 +6,9 @@ export function viewport(send,discardMove,release){
   const fingers=new Map(),track=$('#trackpad'),stage=$('#screen'),work=$('#work');
   let origin,fullMode,fullSession;
   const isDirect=()=>fullMode??direct;
-  function updateMode(shortcuts=false){
+  function updateMode(){
     if(fingers.size)cancel();
-    mode.classList.toggle('active',!isDirect()&&!shortcuts);
-    $('#shortcuts').classList.toggle('active',shortcuts);
-    $('#shortcutSheet').classList.toggle('hidden',!shortcuts);
-    track.classList.toggle('hidden',shortcuts);
+    mode.classList.toggle('active',!isDirect());
     $('#mDirect').classList.toggle('active',isDirect());
     work.classList.toggle('direct',isDirect());
     visibility();
@@ -34,7 +31,7 @@ export function viewport(send,discardMove,release){
     return {cx:a.left+a.width/2,cy:a.top+a.height/2,w:w*k,h:h*k};
   }
   function zoomHome(){zoom=1;x=y=0;draw()}
-  $('#zoomPill').onclick=$('.direct-row button').onclick=zoomHome;
+  $('#zoomPill').onclick=zoomHome;
   function visibility(){
     // SVG does not reflect the HTML hidden property. Only replace an omitted OS cursor.
     cursor.toggleAttribute('hidden',!controlled||isDirect()||meta?.overlay!==true);
@@ -94,12 +91,12 @@ export function viewport(send,discardMove,release){
     cancel();zoom=1;x=y=0;meta=null;px=py=.5;direct=false;fullMode=undefined;fullSession=null;
     updateMode();draw();
   }
-  function setMode(value,shortcuts=false){
+  function setMode(value){
     cancel();
     if(fullSession)fullMode=value;else direct=value;
-    updateMode(shortcuts);
+    updateMode();
   }
-  $('#shortcuts').onclick=()=>setMode(false,true);
+
   mode.onclick=()=>setMode(false);
   $('#mDirect').onclick=()=>setMode(true);
   let anchor,slow=false;
@@ -129,6 +126,7 @@ export function viewport(send,discardMove,release){
       if(!controlled||anchor||fingers.size)return;
       b.setPointerCapture(e.pointerId);
       anchor={kind,id:e.pointerId,total:0,rest:0,dir:0};
+      if(kind==='drag')dragTo(null);
       visual();
     };
     b.onpointerup=b.onpointercancel=b.onlostpointercapture=e=>{if(anchor?.id===e.pointerId)cancel()};
@@ -143,10 +141,18 @@ export function viewport(send,discardMove,release){
   let lastTick=-Infinity;
   function rotate(e){
     const x=e.clientX-start.clientX,y=e.clientY-start.clientY,a=anchor;
+    if(Math.abs(x)>14)a.circular=true;
+    if(!a.circular){
+      const ticks=Math.trunc((a.line-e.clientY)/24);
+      if(ticks&&performance.now()-lastTick>=80&&send('wheel',Math.sign(ticks),{x:px,y:py})){
+        lastTick=performance.now();a.line=e.clientY;
+      }
+      return;
+    }
     if(Math.hypot(x,y)<18){a.angle=null;a.rest=0;return}
     const angle=Math.atan2(y,x),delta=angle-(a.angle??angle);
     a.angle=angle;
-    $('#scrollArc > svg').style.transform='rotate('+(angle+.43)+'rad)';
+
     const diff=Math.atan2(Math.sin(delta),Math.cos(delta)),dir=Math.sign(diff);
     if(!dir)return;
     if(a.dir&&dir!==a.dir){
@@ -160,14 +166,14 @@ export function viewport(send,discardMove,release){
     if(now-lastTick<1000/12){a.rest=0;return}
     if(!send('wheel',-dir,{x:px,y:py}))return;
     lastTick=now;a.total++;
-    $('.scroll-micro-dir svg').style.transform=dir>0?'':'rotate(180deg)';
+
   }
   function dragTo(next){
     const a=anchor;
     a.next=next;
     function commit(){
       clearTimeout(a.timeout);a.timeout=setTimeout(cancel,8200);
-      if(send('move',null,{...a.next,gestureId:a.gestureId},[px,py])){
+      if(a.next&&send('move',null,{...a.next,gestureId:a.gestureId},[px,py])){
         px=a.next.x;py=a.next.y;draw();
       }
     }
@@ -187,7 +193,7 @@ export function viewport(send,discardMove,release){
     if(!meta||e.clientX<10||e.clientX>innerWidth-10)return;
     if(fingers.size&&(origin!==target||fingers.size>=2))return;
     if(anchor&&(target!==track||fingers.size))return;
-    if(anchor){anchor.angle=null;anchor.rest=0}
+    if(anchor){anchor.angle=null;anchor.rest=0;anchor.line=e.clientY;anchor.circular=false}
 
     origin=target;
     origin.setPointerCapture(e.pointerId);
@@ -282,8 +288,8 @@ export function viewport(send,discardMove,release){
   }};
 }
 
-export function tools(cancel,film,diagnose,keyboard){
-  const page=$('#screen'),layers={pick:'filmstripTray',keyboard:'kbdSheet'};
+export function tools(cancel,film,keyboard){
+  const page=$('#screen'),layers={pick:'filmstripTray',keyboard:'kbdSheet',shortcuts:'shortcutSheet'};
   function close(){
     cancel();keyboard.cancelVoice();
     for(const [btn,id] of Object.entries(layers)){
@@ -303,26 +309,44 @@ export function tools(cancel,film,diagnose,keyboard){
     if(btn==='keyboard')$('#draftInput').focus({preventScroll:true});
     if(btn==='pick'){page.classList.add('choosing');film()}
   };
+  $('#dismiss').onclick=$('#hideKeyboard').onclick=close;
+  const grip=$('#grip');
+  let startY,lastTap=-Infinity;
+  function collapse(value){
+    cancel();page.classList.toggle('collapsed',value);
+    grip.setAttribute('aria-expanded',String(!value));
+  }
+  grip.onpointerdown=e=>{startY=e.clientY;grip.setPointerCapture(e.pointerId)};
+  grip.onpointercancel=()=>{startY=null};
+  grip.onpointerup=e=>{
+    if(startY==null)return;
+    const delta=e.clientY-startY;
+    startY=null;
+    if(Math.abs(delta)>10)collapse(delta>0);
+    else if(e.timeStamp-lastTap>300)collapse(!page.classList.contains('collapsed'));
+    lastTap=e.timeStamp;
+  };
+  grip.onclick=e=>{if(!e.detail)collapse(!page.classList.contains('collapsed'))};
   $('#voice').onclick=()=>{
     if(keyboard.listening())return keyboard.stopVoice();
     close();
     $('#kbdSheet').classList.remove('hidden');
     keyboard.dictate();
   };
-  function openDiagnostics(){
+  function openOptions(){
     close();
     $('#overlaySheet').classList.remove('hidden');
     $('#ovTabDiag').click();
-    diagnose();
   }
   $('.sh-close').onclick=close;
+  for(const id of ['mode','mDirect','zoomPill'])$('#'+id).addEventListener('click',close);
   for(const tab of ['Diag','Acct'])$('#ovTab'+tab).onclick=()=>{
     for(const name of ['Diag','Acct']){
       $('#ovTab'+name).classList.toggle('active',name===tab);
       $('#ovBody'+name).classList.toggle('hidden',name!==tab);
     }
   };
-  $('.ls-pill').onclick=()=>$('#pick').click();
+
   $('#full').onclick=async()=>{
     close();
     if(document.fullscreenElement){await document.exitFullscreen();return}
@@ -330,5 +354,5 @@ export function tools(cancel,film,diagnose,keyboard){
     try{await page.requestFullscreen()}
     catch{page.classList.add('immersive')}
   };
-  return {close,openDiagnostics};
+  return {close,openOptions};
 }
