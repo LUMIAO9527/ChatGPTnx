@@ -31,7 +31,16 @@ def ui_source_digest():
         ROOT/'tools/screen_catalog.py', ROOT/'src/nx/design.py',
         ROOT/'src/nx/version.py', ROOT/'src/nx/account_meta.py',
         ROOT/'src/assets/nx-mark.svg', ROOT/'src/assets/support-alipay.png', ROOT/'tools/build.py']
-    return hashlib.sha256(b''.join(p.read_bytes() for p in sources if p.is_file())).hexdigest()
+    text_extensions = {'.css', '.html', '.js', '.license', '.py', '.svg'}
+    digest = hashlib.sha256()
+    for path in sources:
+        if not path.is_file():
+            continue
+        data = path.read_bytes()
+        if path.suffix.lower() in text_extensions:
+            data = data.replace(b'\r\n', b'\n').replace(b'\r', b'\n')
+        digest.update(data)
+    return digest.hexdigest()
 
 
 def panel(*, demo=False, proposal=None):

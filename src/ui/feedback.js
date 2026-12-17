@@ -118,6 +118,7 @@ window.NXFeedback = (() => {
     function reserveScroll() {
       if(surface?.matches('#home:not(.is-onboarding)'))return;
       if(!viewport||viewport.querySelector(':scope > .roster-empty'))return;
+      if(viewport.classList.contains('remote-body')){clearRunway(true);return;}
       if(host.hidden||host.inert||!host.querySelector('.status-notification')){clearRunway();return;}
       if(fixedDetail()){clearRunway(true);return;}
       const clearance=Math.max(0,viewport.getBoundingClientRect().bottom-host.getBoundingClientRect().top+8);
@@ -147,7 +148,10 @@ window.NXFeedback = (() => {
       if(!html&&!held)clearRunway();
       holdRunway=held;
     }
-    root.addEventListener('scroll',event=>{if(event.target===viewport&&host.hidden)clearRunway();},true);
+    root.addEventListener('scroll',event=>{
+      if(event.target!==viewport)return;
+      if(host.hidden)clearRunway();
+    },true);
     root.addEventListener('focusin',event=>{
       if(!host.hidden&&viewport?.contains(event.target)&&event.target!==viewport&&!fixedDetail()) {
         const node=event.target.getBoundingClientRect(),dock=host.getBoundingClientRect();

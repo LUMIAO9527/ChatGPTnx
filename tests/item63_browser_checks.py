@@ -61,18 +61,22 @@ def desktop(browser, theme):
         snap('usage-archived-detail')
     show('remote')
     page.locator('.sheet-head [data-action=remote-toggle]').click()
-    page.wait_for_selector('.remote-desktop[data-state=paused]')
+    page.wait_for_selector('.remote-power[data-enabled=false]')
     assert page.locator('.remote-guide').count() == 0
-    assert page.locator('[data-action=remote-toggle]').count() == 1
+    assert page.locator('.remote-qr-card .remote-qr-overlay [data-action=remote-toggle]').is_visible()
+    assert page.locator('.remote-qr-card .remote-qr-slot').evaluate(
+        "e=>getComputedStyle(e).filter==='blur(6px)' && getComputedStyle(e).transitionDuration==='0s'")
+    assert page.locator('.remote-address').is_disabled()
+    assert page.locator('.sheet-head [data-action=remote-toggle]').count() == 1
     if theme == 'light':
         snap('remote-paused')
-    page.locator('[data-action=remote-toggle]').click()
+    page.locator('.sheet-head [data-action=remote-toggle]').click()
     page.locator('[data-action=remote-mode][data-value=tailscale]').click()
     page.wait_for_selector('.remote-qr-image')
     if theme == 'dark':
         snap('remote-active')
     page.locator('[data-action=remote-mode][data-value=wifi]').click()
-    page.wait_for_selector('#remote-trust')
+    page.wait_for_selector('.remote-qr-hint[data-tone=warn]')
     page.locator('[data-action=remote-revoke]').first.click()
     page.locator('[data-action=remote-confirm]').click()
     page.wait_for_function("document.querySelectorAll('.remote-device').length===1")

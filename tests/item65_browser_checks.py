@@ -111,19 +111,22 @@ def check(browser, quota):
 
     for theme in ('light', 'dark'):
         show('remote', theme)
-        assert origin() == header
+        assert origin()[:3] == [44, 0, '4px']
         if theme == 'light':
             click('.sheet-head [data-action=remote-toggle]')
             assert not page.locator('.remote-guide').count()
+            assert page.locator('.remote-qr-card .remote-qr-overlay [data-action=remote-toggle]').is_visible()
+            assert page.locator('.remote-qr-card .remote-qr-overlay[data-active=true]').evaluate(
+                "e=>e.offsetWidth===176 && e.offsetHeight===176 && getComputedStyle(e).opacity==='1'")
+            assert page.locator('.remote-address').is_disabled()
             snap('light-remote-paused')
             click('.sheet-head [data-action=remote-toggle]')
         page.evaluate("""()=>{
           window.samples=[];
-          const fixed=['.sheet-head','.sheet-head h2','.remote-desktop','.remote-mark',
-                       '.remote-desktop strong','.remote-routes'];
+          const fixed=['.sheet-head','.sheet-head h2','.remote-power','.remote-routes'];
           function sample(){
             const boxes=fixed.map(s=>document.querySelector(s).getBoundingClientRect());
-            const card=document.querySelector('.remote-session').getBoundingClientRect();
+            const card=document.querySelector('.remote-body').getBoundingClientRect();
             samples.push([...boxes.flatMap(b=>[b.x,b.y,b.width,b.height]),card.x,card.y,card.width,card.height]);
             requestAnimationFrame(sample);
           }

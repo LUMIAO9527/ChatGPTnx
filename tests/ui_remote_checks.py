@@ -17,12 +17,67 @@ sys.path.insert(0, str(ROOT / 'tools'))
 from browser_session import browser_session, demo_html
 
 CASES = [
+    ('remote/stable-skeleton', 'open=remote', r'''async () => {
+      const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)), $=s=>document.querySelector(s);
+      await wait(450);
+      const selectors=['.sheet-head','.sheet-head h2','.remote-power','.remote-routes','.remote-qr-card','.remote-qr-meta','.remote-bar',
+        '#remote-devices-title','.remote-device-list','.remote-device'];
+      const snapshot=()=>JSON.stringify(selectors.map(sel=>{
+        const {x,y,width,height}=$(sel).getBoundingClientRect();
+        return [x,y,width,height];
+      }));
+      const initial=snapshot(), real=NXDemo.call;
+      const image=$('.remote-qr-image'), layer=$('.remote-qr-overlay'), fades=[];
+      layer.addEventListener('transitionstart',event=>{
+        if(event.target===layer && event.propertyName==='opacity')
+          fades.push([layer.dataset.active,!!layer.querySelector('.remote-confirmation')]);
+      });
+      let phase='', mismatch='',done=false;
+      function sample(){
+        if(done)return;
+        try {if(snapshot()!==initial)mismatch=phase+snapshot();} catch {mismatch='missing '+phase;}
+        requestAnimationFrame(sample);
+      }
+      sample();
+      NXDemo.call=async(...args)=>{
+        const result=await real(...args);
+        if(args[0]==='remote_connection'){
+          if(phase==='sharing')result.sharing={...result.devices[1],control:true,window:'Orca'};
+          if(phase==='pending')result.pending=[{id:'12345678',ua:'手机'}];
+        }
+        return result;
+      };
+      for(phase of ['sharing','idle','pending','idle','paused','resume']){
+        if(phase==='paused'||phase==='resume')$('.remote-power').click();
+        else await NXPreview.refresh();
+        await wait(phase==='paused'||phase==='resume'?500:1400);
+        if(phase==='sharing' && (!$('.remote-device:first-child[data-sharing] .remote-sharing-stop')
+          || $('.remote-power').innerText.trim()!=='操控中'
+          || $('.remote-power').title!=='正在操控 Orca · 点击暂停远程连接'))return false;
+        if(phase==='idle' && $('.remote-power').innerText.trim()!=='已开启')return false;
+        if(phase==='pending'){
+          const pin=$('.remote-qr-card .remote-pin-code');
+          if(image!==$('.remote-qr-image')||!pin||pin.textContent!=='1234 5678'||pin.scrollWidth>148||$('.remote-body').inert||
+             $('.remote-scrim')||getComputedStyle($('.remote-qr-slot')).filter!=='blur(6px)')return false;
+        }
+        if(phase==='idle' && $('.remote-confirmation,[data-sharing]'))return false;
+        if(phase==='paused' && (!$('.remote-qr-overlay [data-action=remote-toggle]')||
+           !$('.remote-address').disabled||$('.remote-routes button:enabled')))return false;
+      }
+      done=true;
+      if(mismatch)throw Error(initial+' -> '+mismatch);
+      if(JSON.stringify(fades.slice(0,2))!==JSON.stringify([['true',true],['false',true]]))
+        throw Error('Missing confirmation fade: '+JSON.stringify(fades));
+      document.documentElement.dataset.motion='off';
+      if([layer,$('.remote-qr-slot')].some(n=>getComputedStyle(n).transitionDuration!=='0s'))return false;
+      return !!$('.remote-qr-image');
+    }'''),
     ('remote/approval-in-place-and-stop', 'open=remote', r'''async () => {
       const real=NXDemo.call, sizes=new Set(), wait=ms=>new Promise(r=>setTimeout(r,ms));
       let phase='pending',done=false;
       function sample(){
-        const box=document.querySelector('.remote-qr-card').getBoundingClientRect();
-        sizes.add([box.top,box.height,document.querySelector('.remote-session').offsetHeight].join('/'));
+        const box=document.querySelector('.remote-routes').getBoundingClientRect();
+        sizes.add([box.top,box.height,document.querySelector('.remote-body').offsetHeight].join('/'));
         if(!done)requestAnimationFrame(sample);
       }
       // Start at a stationary QR, after the initial page slide has finished.
@@ -31,23 +86,25 @@ CASES = [
       NXDemo.call=async(method,action,payload)=>{
         const result=await real(method,action,payload);
         if(method!=='remote_connection')return result;
-        if(action==='allow'&&payload.id==='12345678')phase='paired';
+        if(action==='allow'&&payload.id==='a23c957b')phase='paired';
         if(action==='stop')phase='stopped';
-        if(phase==='pending')result.pending=[{id:'12345678',ua:'iPhone'}];
+        if(phase==='pending')result.pending=[{id:'a23c957b',ua:'iPhone'}];
         else {
           result.devices.push({id:'test',name:'iPhone'});
           result.pair=null;
-          if(phase==='sharing')result.sharing={name:'iPhone',control:true,window:'Orca'};
+          if(phase==='sharing')result.sharing={id:'unlisted',name:'iPhone',control:true,window:'Orca'};
         }
         return result;
       };
       await wait(1250);
+      if(!document.querySelector('.remote-bar')||document.querySelector('.remote-pin-code')?.textContent!=='a23c 957b')return false;
       document.querySelector('[data-action="remote-allow"]').click();await wait(400);
       done=true;
       if(phase!=='paired'||sizes.size!==1)throw Error([...sizes].join(','));
       phase='sharing';await wait(1250);
-      document.querySelector('.remote-sharing [data-action="remote-stop"]').click();await wait(250);
-      return phase==='stopped'&&!document.querySelector('.remote-sharing');
+      if(document.querySelector('.remote-qr-card')?.offsetWidth!==176)return false;
+      document.querySelector('[data-sharing=true] [data-action="remote-stop"]').click();await wait(250);
+      return phase==='stopped'&&!document.querySelector('[data-sharing=true]');
     }'''),
     ('remote/no-per-app-approval', 'open=remote', r'''async () => {
       return !document.querySelector('.remote-apps,[data-action="remote-allow-app"]');
@@ -57,7 +114,7 @@ CASES = [
       document.querySelector('[data-value="wifi"]').click();await wait();
       document.querySelector('.sheet-head [data-action="back"]').click();
       document.querySelector('#home [data-action="remote"]').click();await wait();
-      return document.querySelector('.remote-qr-badge').textContent.includes('Wi-Fi');
+      return document.querySelector('.remote-routes .active').textContent.includes('Wi-Fi');
     }'''),
     ('remote/retries-offline-relay-on-entry', 'open=remote', r'''async () => {
       const real=NXDemo.call, attempts=[];
@@ -75,16 +132,16 @@ CASES = [
       document.querySelector('.sheet-head [data-action="back"]').click();
       document.querySelector('#home [data-action="remote"]').click();
       await wait(100);
-      const connecting=document.querySelector('.remote-route-status').textContent.includes('正在连接中继');
+      const connecting=document.querySelector('.remote-stage').textContent.includes('正在连接中继');
       await wait(1500);
       return connecting && attempts.join(',')==='relay'
-        && !!document.querySelector('.remote-route-actions [data-action="remote-pair"]');
+        && !!document.querySelector('.remote-actions-row [data-action="remote-pair"]');
     }'''),
     ('remote/relay-configuration-stable-every-frame','open=remote', r"""async () => {
       const heights=new Set(), wait=()=>new Promise(resolve=>setTimeout(resolve,180));
       let done=false;
       function sample(){
-        const dimensions=['.remote-session','#remote-picker'].flatMap(sel=>{
+        const dimensions=['.remote-body','.remote-routes'].flatMap(sel=>{
           const e=document.querySelector(sel);
           return [e.offsetHeight,Math.round(e.getBoundingClientRect().height*devicePixelRatio)];
         });
@@ -97,28 +154,25 @@ CASES = [
       document.querySelector('[data-action="remote-configure-relay"]').click();await wait();
 
       const relay=document.querySelector('.remote-address-text').textContent==='https://relay.example.com/h/demo-host/demo-slot/'
-        && Math.abs(document.querySelector('.remote-address').getBoundingClientRect().width
-          -document.querySelector('.remote-qr-card').getBoundingClientRect().width)<.5;
+        && Math.abs(document.querySelector('.remote-bar').getBoundingClientRect().width
+          -document.querySelector('.remote-routes').getBoundingClientRect().width)<.5;
       document.querySelector('[data-value="wifi"]').click();await wait();
       done=true;
       if(heights.size!==1)throw Error([...heights].join(','));
-      return relay && document.querySelector('.remote-qr-badge').textContent.includes('Wi-Fi');
+      return relay && document.querySelector('.remote-routes .active').textContent.includes('Wi-Fi');
     }"""),
-    ('remote/relay-address-settings-stay-reachable-with-pair', 'open=remote', r'''async () => {
+    ('remote/relay-setup-then-full-width-address', 'open=remote', r'''async () => {
       const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
       document.querySelector('[data-value="relay"]').click();await wait(120);
+      if(!document.querySelector('.remote-glass-panel').innerText.includes('自有服务器'))return false;
       document.querySelector('#relay-url').value='https://relay.example.com';
       document.querySelector('[data-action="remote-configure-relay"]').click();await wait(260);
       const before=document.querySelector('.remote-address-text').textContent;
-      const settings=document.querySelector('#remote-trust [data-action="remote-config"]');
-      if(!settings)return false;
-      settings.click();await wait(60);
-      const field=document.querySelector('#relay-url');
-      const editing=!!field&&field.value==='https://relay.example.com';
-      const label=document.querySelector('#remote-trust button')?.textContent.trim()==='中继设置';
-      document.querySelector('[data-action="remote-cancel-config"]').click();await wait(80);
-      return label && editing && before==='https://relay.example.com/h/demo-host/demo-slot/'
-        && document.querySelector('.remote-address-text').textContent===before
+      const address=document.querySelector('.remote-address');
+      return before==='https://relay.example.com/h/demo-host/demo-slot/'
+        && !document.querySelector('.remote-bar [data-action="remote-config"]')
+        && address.offsetWidth===document.querySelector('.remote-routes').offsetWidth
+        && address.offsetWidth===document.querySelector('.remote-devices').offsetWidth
         && !!document.querySelector('.remote-qr-image');
     }'''),
     ('remote/disabled-entry-falls-back-on-serve-failure', 'open=remote', r'''async () => {
@@ -138,7 +192,7 @@ CASES = [
       await wait(500);
       NXDemo.call=real;
       return modes.join(',')==='tailscale,wifi' && !!document.querySelector('.remote-qr-image')
-        && document.querySelector('.remote-qr-badge').textContent.includes('Wi-Fi');
+        && document.querySelector('.remote-routes .active').textContent.includes('Wi-Fi');
     }'''),
     ('remote/slow-switch-close-reopen-prefers-available-lane', 'open=remote', r'''async () => {
       const real=NXDemo.call, calls=[];
@@ -156,7 +210,7 @@ CASES = [
       await wait(600);
       NXDemo.call=real;
       return calls.filter(x=>x!=='status').join(',')==='pair,close,enter,pair'
-        && document.querySelector('.remote-qr-badge').textContent.includes('Wi-Fi')
+        && document.querySelector('.remote-routes .active').textContent.includes('Wi-Fi')
         && document.querySelector('.remote-address-text').textContent==='https://remote.example.invalid/'
         && !!document.querySelector('.remote-qr-image');
     }'''),
@@ -168,7 +222,7 @@ CASES = [
         throw Error('Stability threshold self-check failed');
       let failed=false, done=false, first=true;
       function sample(){
-        const card=document.querySelector('.remote-session');
+        const card=document.querySelector('.remote-body');
         heights.push(card.offsetHeight);
         floats.push(card.getBoundingClientRect().height);
         if(!done) requestAnimationFrame(sample);
@@ -183,7 +237,7 @@ CASES = [
       sample();
       document.querySelector('[data-action="remote-mode"][data-value="wifi"]').click();
       await wait(320);
-      const reason=document.querySelector('.remote-route-status').innerText.includes('8767');
+      const reason=document.querySelector('.remote-stage').innerText.includes('8767');
       document.querySelector('[data-action="remote-check"]').click();
       await wait(360);
       done=true;
@@ -198,7 +252,13 @@ CASES = [
       if (!qr() || /开始配对|启用|收起/.test(document.querySelector('#sheet').innerText)) return false;
       toggle();
       await new Promise(r => setTimeout(r, 1200));
-      if (qr() || !document.querySelector('[aria-label="恢复远程连接"]')) return false;
+      if (!qr() || !document.querySelector('[aria-label="恢复远程连接"]')
+          || getComputedStyle(document.querySelector('.remote-qr-slot')).filter!=='blur(6px)') return false;
+      if(!document.querySelector('.remote-bar')||document.querySelector('.remote-power').dataset.enabled!=='false')return false;
+      document.querySelector('[data-action="remote-revoke"]').click();
+      document.querySelector('[data-action="remote-confirm"]').click();
+      await new Promise(r => setTimeout(r, 120));
+      if(document.querySelectorAll('.remote-device').length!==1)return false;
       toggle();
       await new Promise(r => setTimeout(r, 150));
       return qr();
@@ -213,7 +273,7 @@ CASES = [
       return style.display === 'flex' && buttons.length === 3
         && Math.abs(boxes[0].width - boxes[1].width) < 1
         && dots.length === 3 && dots[0].dataset.state==='off' && dots.slice(1).every(dot => dot.dataset.state === 'ready'
-             && Math.abs(dot.getBoundingClientRect().width - 6) < .2)
+             && Math.abs(dot.getBoundingClientRect().width - 5.5) < .2)
         && buttons[1].getAttribute('aria-pressed') === 'true'
         && getComputedStyle(group, '::before').transitionDuration.includes('0.23s');
     }'''),
@@ -242,71 +302,23 @@ CASES = [
     }'''),
     ('remote/wifi-explains-trust', 'open=remote', r'''async () => {
       await new Promise(r => setTimeout(r, 60));
-      const height = () => document.querySelector('.remote-session').offsetHeight;
+      const height = () => document.querySelector('.remote-body').offsetHeight;
       const before = height();
       document.querySelector('[data-action="remote-mode"][data-value="wifi"]').click();
       const loading = height();
       await new Promise(r => setTimeout(r, 80));
-      return before === loading && loading === height() && document.querySelector('.remote-qr-badge').textContent.includes('Wi-Fi')
-        && document.querySelector('#remote-trust').textContent.includes('HTTP 明文')
+      return before === loading && loading === height() && document.querySelector('.remote-routes .active').textContent.includes('Wi-Fi')
+        && document.querySelector('.remote-qr-hint').textContent.includes('HTTP 明文')
         && document.querySelector('.remote-address-text').textContent==='https://remote.example.invalid/'
-        && Math.abs(document.querySelector('.remote-address').getBoundingClientRect().width
-          -document.querySelector('.remote-qr-card').getBoundingClientRect().width)<.5;
+        && Math.abs(document.querySelector('.remote-bar').getBoundingClientRect().width
+          -document.querySelector('.remote-routes').getBoundingClientRect().width)<.5;
     }'''),
-    ('remote/qr-card-has-badge-quiet-zone-and-frame', 'open=remote',
-     r'''async () => {
-      const card = document.querySelector('.remote-qr-card');
-      const slot = card.querySelector('.remote-qr-slot');
-      const address = document.querySelector('.remote-address');
-      const stage = document.querySelector('.remote-stage');
-      const pair = document.querySelector('.remote-pair-content');
-      const style = getComputedStyle(card);
-      const cardBox = card.getBoundingClientRect();
-      const slotBox = slot.getBoundingClientRect();
-      const paddingTop = parseFloat(style.paddingTop);
-      const paddingX = parseFloat(style.paddingLeft);
-      const border = parseFloat(style.borderLeftWidth);
-      const slotFills = Math.abs(slotBox.width - (cardBox.width - 2 * border - 2 * paddingX)) < .5;
-      const quietBalanced = Math.abs((slotBox.left - cardBox.left) - (border + paddingX)) < .5
-        && Math.abs((cardBox.right - slotBox.right) - (border + paddingX)) < .5;
-      const corners = node => ['TopLeft','TopRight','BottomLeft','BottomRight'].map(corner => getComputedStyle(node)['border'+corner+'Radius']);
-      const radius = corners(card);
-      return !!card.querySelector('.remote-qr-badge') && card.querySelector('.remote-qr-badge').textContent.includes('Tailscale')
-        && style.borderTopLeftRadius === '14px' && style.borderTopColor === 'rgb(82, 86, 99)'
-        && radius.every(value => value === '14px')
-        && corners(address).every((value, index) => value === radius[index])
-        && Math.abs(paddingTop - 7) < .1
-        && Math.abs(paddingX - 10) < .1
-        && slotFills && quietBalanced
-        && !!card.querySelector('.remote-qr-image')
-        && Math.abs(slotBox.width - 166) < .5
-        && cardBox.height < 240
-        && Math.abs(stage.getBoundingClientRect().height - pair.getBoundingClientRect().height) < .5
-        && !!card.querySelector('.remote-duration') && !!card.querySelector('.remote-duration [data-action="remote-pair"]')
-        && !!card.querySelector('[data-remote-seconds]')
-        && !document.querySelector('.remote-pair-tools')
-        && Math.abs(address.getBoundingClientRect().width - cardBox.width) < .5
-        && getComputedStyle(card.querySelector('.remote-qr-image')).animationName === 'none';
-    }'''),
-    ('remote/header-copy-single-line-and-icon-proportion', 'open=remote',
-     r'''async () => {
-      const desktop=document.querySelector('.remote-desktop');
-      const copy=desktop.querySelector('.remote-copy');
-      const hint=copy.querySelector('small');
-      const mark=desktop.querySelector('.remote-mark');
-      const icon=mark.querySelector('.icon');
-      const range=document.createRange();range.selectNodeContents(hint);
-      const lines=[...range.getClientRects()].filter(rect=>rect.width).length;
-      const d=desktop.getBoundingClientRect(),m=mark.getBoundingClientRect(),c=copy.getBoundingClientRect();
-      const radius=getComputedStyle(mark).borderTopLeftRadius;
-      const round=radius==='50%'||Math.abs(parseFloat(radius)-m.width/2)<.5;
-      return hint.textContent==='允许后可在手机端切号与远程控屏。' && lines===1
-        && getComputedStyle(desktop).alignItems==='center'
-        && Math.abs(m.width-40)<.5 && Math.abs(m.height-40)<.5 && round
-        && Math.abs(icon.getBoundingClientRect().width-20)<.5
-        && Math.abs(icon.getBoundingClientRect().height-20)<.5
-        && Math.abs((m.top+m.height/2)-(c.top+c.height/2))<1
-        && Math.abs(d.height-54)<.5;
+    ('remote/optical-card-and-power', 'open=remote', r'''async () => {
+      const card=document.querySelector('.remote-qr-card'), style=getComputedStyle(card);
+      return style.borderWidth==='0px' && style.backgroundColor==='rgb(255, 255, 255)'
+        && style.boxShadow!=='none' && !document.querySelector('.remote-qr-badge,.remote-desktop,.remote-session')
+        && !card.querySelector('[data-remote-seconds]') && !!document.querySelector('.remote-qr-meta [data-remote-seconds]')
+        && document.querySelector('.remote-power').getAttribute('aria-pressed')==='true';
     }'''),
     ('remote/qr-failure-copy-and-real-refresh', 'open=remote', r'''async () => {
       const wait=ms=>new Promise(r=>setTimeout(r,ms));
@@ -320,15 +332,15 @@ CASES = [
         return result;
       };
       document.querySelector('[data-action="remote-mode"][data-value="wifi"]').click();
-      for(let i=0;i<30&&!document.querySelector('.remote-qr-failed');i++)await wait(50);
+      for(let i=0;i<30&&!document.querySelector('.remote-qr-overlay[data-active=true]');i++)await wait(50);
       const slot=document.querySelector('.remote-qr-slot');
-      const message=slot?.querySelector('.remote-qr-failed')?.textContent.trim();
+      const message=document.querySelector('.remote-qr-overlay strong')?.textContent.trim();
       const failed=!!message&&!slot.querySelector('.remote-qr-image');
       const cardNode=document.querySelector('.remote-qr-card');
-      const duration=cardNode.querySelector('.remote-duration');
+      const duration=cardNode.querySelector('.remote-qr-overlay');
       const refresh=duration.querySelector('[data-action="remote-pair"]');
       const enabled=!!refresh&&!refresh.disabled;
-      const hiddenSeconds=cardNode.querySelector('[data-remote-seconds]');
+      const hiddenSeconds=document.querySelector('[data-remote-seconds]');
       const countdownHidden=!hiddenSeconds||getComputedStyle(hiddenSeconds).display==='none';
       const gap=parseFloat(getComputedStyle(duration).columnGap||getComputedStyle(duration).gap||'0');
       const failedCard=cardNode.getBoundingClientRect();
@@ -336,16 +348,16 @@ CASES = [
       const centered=Math.abs(refreshBox.left+refreshBox.width/2-(failedCard.left+failedCard.width/2))<1;
       refresh?.click();
       for(let i=0;i<30&&!document.querySelector('.remote-qr-image');i++)await wait(50);
-      const recovered=!!document.querySelector('.remote-qr-image')&&!document.querySelector('.remote-qr-failed');
+      const recovered=!!document.querySelector('.remote-qr-image')&&!document.querySelector('.remote-qr-overlay[data-active=true]');
       const card=document.querySelector('.remote-qr-card').getBoundingClientRect();
-      const recoveredSeconds=document.querySelector('.remote-qr-card [data-remote-seconds]');
+      const recoveredSeconds=document.querySelector('.remote-qr-meta [data-remote-seconds]');
       const countdownBack=!!recoveredSeconds&&getComputedStyle(recoveredSeconds).display!=='none'
         &&/^01:5[89]$|^02:00$/.test(recoveredSeconds.textContent);
       NXDemo.call=real;
-      return message==='二维码生成失败，请刷新后重新扫码。' && failed && enabled
+      return message==='二维码生成失败' && failed && enabled
         && countdownHidden && gap>=6 && centered && Math.abs(card.height-failedCard.height)<.5
         && recovered && countdownBack && pairs.length===2 && pairs.join(',')==='wifi,wifi'
-        && card.height>0 && Math.abs(document.querySelector('.remote-address').getBoundingClientRect().width-card.width)<.5;
+        && card.height>0 && Math.abs(document.querySelector('.remote-bar').getBoundingClientRect().width-284)<.5;
     }'''),
     ('remote/address-box-copies-full-site-without-ticket', 'open=remote',
      'Object.defineProperty(navigator, "clipboard", {value: {writeText: async () => {}}, configurable: true});',
@@ -359,7 +371,7 @@ CASES = [
       const card=document.querySelector('.remote-qr-card');
       const shown=box.querySelector('.remote-address-text').textContent;
       const before=box.getBoundingClientRect().toJSON();
-      const cardRect=card.getBoundingClientRect();
+      const cardRect=document.querySelector('.remote-routes').getBoundingClientRect();
       box.click();await wait(80);
       const feedback=box.querySelector('.control-feedback');
       const during=box.getBoundingClientRect().toJSON();
@@ -396,7 +408,7 @@ CASES = [
       const card=document.querySelector('.remote-qr-card'),body=document.querySelector('.sheet-body');
       const shown=text.textContent;
       const clipped=text.scrollWidth>text.clientWidth&&box.scrollWidth<=box.clientWidth+1
-        && Math.abs(box.getBoundingClientRect().width-card.getBoundingClientRect().width)<.5
+        && Math.abs(box.getBoundingClientRect().width-284)<.5
         && body.scrollWidth<=body.clientWidth+1;
       box.click();await wait(100);
       NXDemo.call=real;
@@ -435,7 +447,7 @@ CASES = [
       for(const [value,expected] of cases){
         current=value;
         copied.length=0;
-        document.querySelector('.remote-duration [data-action="remote-pair"]').click();
+        document.querySelector('.remote-qr-timer [data-action="remote-pair"]').click();
         await wait(60);
         let box,text;
         for(let i=0;i<40;i++){
@@ -464,13 +476,13 @@ CASES = [
       if(failures.length)throw Error(failures.join(' | '));
       return true;
     }'''),
-    ('remote/in-card-refresh-and-countdown-use-real-refresh-action', 'open=remote',
+    ('remote/meta-refresh-and-countdown-use-real-refresh-action', 'open=remote',
      r'''async () => {
       const wait=ms=>new Promise(r=>setTimeout(r,ms));
       await wait(80);
       const card=document.querySelector('.remote-qr-card');
-      const duration=card.querySelector('.remote-duration');
-      const seconds=card.querySelector('[data-remote-seconds]');
+      const duration=document.querySelector('.remote-qr-timer');
+      const seconds=document.querySelector('[data-remote-seconds]');
       const refresh=duration.querySelector('[data-action="remote-pair"]');
       if(!duration||!seconds||!refresh||seconds.textContent!=='02:00')return false;
       const real=NXDemo.call,calls=[];
@@ -483,7 +495,7 @@ CASES = [
       NXDemo.simulate('expire-pair');
       await NXPreview.refresh();
       for(let i=0;i<30&&document.querySelector('.remote-qr-card')?.dataset.expired!=='true';i++)await wait(50);
-      const overlay=document.querySelector('.remote-qr-card .remote-qr-refresh');
+      const overlay=document.querySelector('.remote-qr-card .remote-qr-overlay-btn');
       const expired=document.querySelector('.remote-qr-card')?.dataset.expired==='true';
       overlay?.click();await wait(320);
       NXDemo.call=real;
@@ -501,10 +513,10 @@ CASES = [
       };
       document.querySelector('[data-action="remote-pair"]').click();
       await new Promise(r => setTimeout(r, 1500));
-      const duration = document.querySelector('.remote-duration');
+      const duration = document.querySelector('.remote-qr-timer');
       const card = document.querySelector('.remote-qr-card');
       NXDemo.call = real;
-      return duration.dataset.warn === 'true' && card.dataset.warn === 'true'
+      return duration.dataset.warn === 'true'
         && document.querySelector('[data-remote-seconds]').textContent.match(/^00:(1[0-9]|20)$/) !== null
         && getComputedStyle(duration).fontVariantNumeric === 'tabular-nums';
     }'''),
@@ -516,8 +528,8 @@ CASES = [
       for (let i = 0; i < 40 && document.querySelector('.remote-qr-card')?.dataset.expired !== 'true'; i++)
         await new Promise(r => setTimeout(r, 100));
       const card = document.querySelector('.remote-qr-card');
-      const overlay = card.querySelector('.remote-qr-expired');
-      const shown = getComputedStyle(overlay).display === 'grid';
+      const overlay = card.querySelector('.remote-qr-overlay');
+      const shown = getComputedStyle(overlay).display === 'flex';
       const frosted = getComputedStyle(overlay).backdropFilter.includes('blur');
       const text = overlay.textContent;
       const copy = document.querySelector('[data-action="remote-copy"]');
@@ -526,7 +538,7 @@ CASES = [
       await new Promise(r => setTimeout(r, 1200));
       const kept = document.querySelector('.remote-qr-card')?.dataset.expired === 'true';
       const refreshable = !document.querySelector('[data-action="remote-pair"]').disabled;
-      return shown && frosted && text.includes('配对码已过期') && text.includes('点击刷新')
+      return shown && frosted && text.includes('配对码已过期') && text.includes('刷新二维码')
         && copy.disabled && kept && refreshable && document.querySelector('[data-remote-seconds]').textContent === '00:00';
     }'''),
     ('remote/copy-reports-copied-with-a-check', 'open=remote',
@@ -552,7 +564,7 @@ CASES = [
                 devices: [...state.devices, {id: 'watch', name: '手表', lastActive: '刚刚', mode: 'tailscale'}]};
       });
       await new Promise(r => setTimeout(r, 1200));
-      const open = document.querySelector('#remote-picker').offsetHeight > 200;
+      const counted = document.querySelector('.remote-devices h3 span').textContent === '3 台';
       const dock = document.querySelector('.status-dock:not([hidden]) .status-text');
       const notice = dock ? dock.textContent : '';
       const row = document.querySelector('.remote-device[data-key="watch"]');
@@ -560,10 +572,13 @@ CASES = [
       await new Promise(r => setTimeout(r, 2100));
       const cleared = document.querySelector('.remote-device[data-key="watch"]')?.dataset.new !== 'true';
       NXDemo.call = real;
-      return open && notice === '已配对：手表' && highlighted && cleared
+      return counted && notice === '已配对：手表' && highlighted && cleared
         && row.querySelector('.remote-identity small').textContent.includes('最近活跃 刚刚');
     }'''),
     ('remote/rename-and-remove-swap-inline', 'open=remote', r'''async () => {
+      const sheet = document.querySelector('#sheet');
+      if (!(sheet.querySelector('.remote-devices h3 span').textContent === '2 台')
+          || sheet.innerText.split('已配对设备').length !== 2) return false;
       const actions = () => document.querySelector('.remote-device-actions');
       document.querySelector('[data-action="remote-rename"]').click();
       await new Promise(r => setTimeout(r, 60));
@@ -584,7 +599,32 @@ CASES = [
       await new Promise(r => setTimeout(r, 60));
       const back = actions().dataset.motionIdentity.endsWith(':idle')
         && document.querySelectorAll('.remote-device').length === 2;
-      return renameMode && renamed && removeMode && back;
+      return renameMode && renamed && removeMode && back && !!document.querySelector('.remote-qr-image');
+    }'''),
+    ('remote/inline-empty-and-long-list', 'open=remote', r'''async () => {
+      const real=NXDemo.call, wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+      let count=0;
+      NXDemo.call=async(method,...args)=>{
+        const result=await real(method,...args);
+        if(method==='remote_connection')result.devices=Array.from({length:count},(_,i)=>({id:String(i),name:'手机'+i}));
+        return result;
+      };
+      await wait(1250);
+      if(document.querySelector('.remote-empty')?.innerText!=='暂无已配对设备')return false;
+      count=16;
+      await wait(1250);
+      const body=document.querySelector('.remote-body');
+      body.scrollTop=body.scrollHeight;
+      document.querySelector('.remote-device:last-child [data-action="remote-revoke"]').click();
+      count--;
+      document.querySelector('[data-action="remote-confirm"]').click();
+      await wait(350);
+      const toast=document.querySelector('.status-notification').getBoundingClientRect();
+      const bounds=body.getBoundingClientRect();
+      NXDemo.call=real;
+      return body.scrollTop>body.clientHeight && toast.top>=bounds.top && toast.bottom<=bounds.bottom
+        && toast.right===document.querySelector('#sheet').getBoundingClientRect().right-16
+        && toast.bottom===document.querySelector('#sheet').getBoundingClientRect().bottom-12;
     }'''),
     ('remote/device-without-metadata-keeps-one-line', 'open=remote', r'''async () => {
       const real = NXDemo.call;
@@ -598,9 +638,9 @@ CASES = [
       return small.length === 0 && height <= 46;
     }'''),
     ('remote/motion-is-quiet-when-reduced', 'open=remote', r'''async () => {
-      const expand = document.querySelector('#remote-picker');
+      const expand = document.querySelector('.remote-routes');
       const dot = document.querySelector('.segment-dot');
-      const actions = document.querySelector('.remote-device-actions');
+      const actions = document.querySelector('.remote-qr-card');
       return getComputedStyle(expand).transitionDuration.split(',').every(value => parseFloat(value) < 0.002)
         && parseFloat(getComputedStyle(actions).animationDuration) < 0.002
         && getComputedStyle(dot).animationName === 'none';
@@ -614,42 +654,56 @@ FIT = """() => {
     const box = node.getBoundingClientRect();
     return {left:box.left,top:box.top,right:box.right,bottom:box.bottom,width:box.width,height:box.height};
   };
-  const hint = document.querySelector('.remote-desktop .remote-copy small');
-  let hintLines = 0;
-  if (hint) {
-    const range = document.createRange();
-    range.selectNodeContents(hint);
-    hintLines = [...range.getClientRects()].filter(rect => rect.width).length;
-  }
-  return {app:rect('#app'),trust:rect('#remote-trust'),session:rect('.remote-session'),
-    card:rect('.remote-qr-card'),address:rect('.remote-address'),slot:rect('.remote-qr-slot'),
-    header:rect('.remote-desktop'),mark:rect('.remote-mark'),icon:rect('.remote-mark .icon'),
-    headerCopy:rect('.remote-desktop .remote-copy'),hint:hint?.textContent||'',hintLines,
-    radius:getComputedStyle(document.querySelector('#app')).borderTopLeftRadius,
-    trustLabel:document.querySelector('#remote-trust button')?.textContent.trim()||''};
+  const body=document.querySelector('.remote-body');
+  return {app:rect('#app'),radius:getComputedStyle(document.querySelector('#app')).borderRadius,
+    overflow:body.scrollWidth-body.clientWidth,card:rect('.remote-qr-card'),slot:rect('.remote-qr-slot'),
+    rows:['.remote-routes','.remote-stage','.remote-bar'].map(rect)};
 }"""
 
 
 def panel_fits(metrics, width, height):
-    mark, copy = metrics['mark'], metrics['headerCopy']
-    return (metrics['app']['left'] >= -.5 and metrics['app']['top'] >= -.5
-            and metrics['app']['right'] <= width + .5 and metrics['app']['bottom'] <= height + .5
-            and metrics['trust']['bottom'] <= metrics['app']['bottom'] - 12
-            and metrics['session']['bottom'] <= metrics['app']['bottom'] - 1
-            and abs(metrics['slot']['width'] - 166) < .5
-            and abs(metrics['card']['width'] - 188) < .5
-            and metrics['card']['height'] < 240
-            and abs((metrics['card']['width'] - metrics['slot']['width']) - 22) < 1
-            and abs(metrics['address']['width'] - 188) < .5
-            and abs(metrics['card']['width'] - metrics['address']['width']) < .5
-            and abs(metrics['mark']['width'] - 40) < .5
-            and abs(metrics['mark']['height'] - 40) < .5
-            and abs(metrics['icon']['width'] - 20) < .5
-            and abs((mark['top'] + mark['height'] / 2) - (copy['top'] + copy['height'] / 2)) < 1
-            and abs(metrics['header']['height'] - 54) < .5
-            and metrics['hint'] == '允许后可在手机端切号与远程控屏。'
-            and metrics['hintLines'] == 1
-            and metrics['trustLabel'] == '中继设置')
+    return (metrics['overflow'] <= 0
+            and all(abs(row['width']-(width-28)) < .5 and abs(row['left']-14) < .5
+                    and row['bottom'] <= height for row in metrics['rows'])
+            and metrics['rows'][0]['height'] == 36 and metrics['rows'][-1]['height'] == 36
+            and metrics['card']['width'] == metrics['card']['height'] == 176
+            and metrics['slot']['width'] == metrics['slot']['height'] == 152)
+
+
+GEOMETRY = r"""() => {
+  const body=document.querySelector('.remote-body');
+  const selectors=['.sheet-head','.sheet-head h2','.remote-power','.remote-body','.remote-routes','.remote-qr-card','.remote-qr-meta',
+    '.remote-qr-timer','.remote-refresh-btn','.remote-bar','.remote-address','#remote-devices-title','.remote-device-list','.remote-device'];
+  const initial=new Map();
+  let frames=0, delta=0, stopped=false, worst='';
+  function check(label,values){
+    if(!initial.has(label))initial.set(label,values);
+    values.forEach((value,i)=>{
+      const diff=Math.abs(value-initial.get(label)[i]);
+      if(diff>delta){delta=diff;worst=label+'['+i+'] '+initial.get(label)[i]+' -> '+value;}
+    });
+  }
+  function sample(){
+    if(stopped)return;
+    frames++;
+    check('scroll',[body.scrollTop,body.scrollHeight,body.clientHeight,body.scrollWidth]);
+    for(const selector of selectors){
+      const node=document.querySelector(selector);
+      if(!node)continue;
+      const {x,y,width,height}=node.getBoundingClientRect();
+      // The list alone loses a row on removal.
+      check(selector,selector==='.remote-device-list'?[x,y,width]:[x,y,width,height]);
+    }
+    requestAnimationFrame(sample);
+  }
+  sample();
+  window.finishGeometry=()=>{stopped=true;return {frames,delta,worst};};
+}"""
+
+
+def check_geometry(page):
+    result = page.evaluate('finishGeometry()')
+    assert result['frames'] > 2 and result['delta'] <= .5, result
 
 
 def main(browser_path: Path, output: Path) -> int:
@@ -686,7 +740,8 @@ def main(browser_path: Path, output: Path) -> int:
                 page.wait_for_selector('.remote-qr-image')
                 page.wait_for_timeout(350)
                 bounds = lambda: [page.locator(sel).bounding_box() for sel in
-                                  ('.remote-session','.remote-qr-card','.remote-qr-slot','.remote-address')]
+                                  ('.remote-body','.remote-routes','.remote-qr-card','.remote-qr-meta','.remote-bar','#remote-devices-title','.remote-device-list')]
+                page.locator('.remote-power').focus()
                 before = bounds()
                 page.screenshot(path=Path(os.environ['NX_SCREENSHOTS'])/f'desktop-qr-{palette}.png')
                 page.evaluate("""async()=>{
@@ -694,7 +749,7 @@ def main(browser_path: Path, output: Path) -> int:
                   NXDemo.call=async(method,...args)=>{
                     const result=await call(method,...args);
                     if(method==='remote_connection')Object.assign(result,{
-                      pending:args[0]==='deny'?[]:[{id:'a23c957b',ip:'云中继',ua:'鸿蒙手机'}]});
+                      pending:args[0]==='deny'?[]:[{id:'482910',ip:'云中继',ua:'鸿蒙手机'}]});
                     if(args[0]==='deny')NXDemo.call=call;
                     return result;
                   };
@@ -702,12 +757,19 @@ def main(browser_path: Path, output: Path) -> int:
                 }""")
                 page.wait_for_selector('[data-action="remote-allow"]',timeout=4000)
                 assert page.locator('[data-action="remote-deny"]').is_visible()
-                assert '云中继 · 鸿蒙手机' in page.locator('.remote-confirm').inner_text()
+                assert '云中继 · 鸿蒙手机' in page.locator('.remote-pin-source').inner_text()
                 assert not page.locator('.remote-body input[type=checkbox]').count()
                 assert before==bounds(),(before,bounds())
                 page.screenshot(path=Path(os.environ['NX_SCREENSHOTS'])/f'desktop-pending-inplace-{palette}.png')
-                page.click('[data-action="remote-deny"]')
-                page.wait_for_selector('.remote-qr-image')
+                assert page.locator('.remote-pin-code').inner_text() == '482 910'
+                assert page.evaluate('document.activeElement.dataset.action') == 'remote-toggle'
+                page.focus('[data-action=remote-deny]')
+                page.keyboard.press('Tab')
+                assert page.evaluate('document.activeElement.dataset.action') == 'remote-allow'
+                page.keyboard.press('Tab')
+                assert not page.evaluate("!!document.activeElement.closest('.remote-confirmation')")
+                page.click('[data-action=remote-deny]')
+                page.wait_for_selector('.remote-confirmation',state='detached')
                 assert before==bounds()
                 print(palette,'QR/pending/QR delta 0px')
                 page.close()
@@ -727,17 +789,105 @@ def main(browser_path: Path, output: Path) -> int:
                     page.wait_for_function('window.NX_CASE_READY', timeout=6000)
                     page.evaluate('async () => { await NXPreview.refresh(); }')
                     page.wait_for_selector('.remote-qr-image', timeout=3000)
+                    track = name.startswith(('remote/qr-failure-', 'remote/expired-code-'))
+                    if track:
+                        page.wait_for_timeout(350)
+                        page.evaluate(GEOMETRY)
                     if setup:
                         page.evaluate('async () => { ' + setup + '; }')
                         page.wait_for_timeout(220)
                     passed = page.evaluate('() => Promise.race([Promise.resolve().then(() => (' + script + ')()),'
                                            'new Promise((_, reject) => setTimeout(() => reject(new Error('
                                            '"断言超时")), 9000))])') is True
+                    if track:
+                        page.wait_for_timeout(120)
+                        check_geometry(page)
                 except Exception as error:  # noqa: BLE001 - the report carries the reason
                     errors.append(str(error).splitlines()[0])
                 results.append({'name': name, 'appearance': palette, 'passed': passed and not errors,
                                 'errors': errors})
                 context.close()
+            page = engine.new_page(viewport={'width': 312, 'height': 458},
+                                   color_scheme=palette, reduced_motion='reduce')
+            errors = []
+            try:
+                page.set_default_timeout(4000)
+                page.set_content(demo_html('open=remote&material=glass&appearance=' + palette))
+                page.wait_for_selector('.remote-qr-image')
+                refresh = page.locator('.remote-refresh-btn')
+                refresh.hover()
+                for hovered in (True, False):
+                    if not hovered:
+                        refresh.click()
+                        page.mouse.move(2, 2)
+                        page.wait_for_timeout(350)
+                    assert refresh.evaluate("""(b,hovered)=>{
+                      const r=b.getBoundingClientRect(), i=b.querySelector('svg').getBoundingClientRect();
+                      const style=getComputedStyle(b);
+                      return Math.abs(r.x+r.width/2-i.x-i.width/2)<=.5
+                        && Math.abs(r.y+r.height/2-i.y-i.height/2)<=.5
+                        && style.boxShadow==='none' && b.matches(':hover')===hovered
+                        && (hovered || style.backgroundColor==='rgba(0, 0, 0, 0)');
+                    }""", hovered), 'refresh geometry or shadow'
+                page.wait_for_timeout(350)
+                page.evaluate(GEOMETRY)
+                page.click('[data-value=relay]')
+                page.fill('#relay-url','https://relay.example.com')
+                page.click('[data-action=remote-configure-relay]')
+                page.wait_for_selector('.remote-qr-image')
+                page.evaluate("""()=>Object.defineProperty(navigator,'clipboard',{
+                    value:{writeText:async()=>{}},configurable:true})""")
+                for mode in ('wifi','tailscale','relay'):
+                    page.click(f'[data-action=remote-mode][data-value={mode}]')
+                    page.wait_for_selector('.remote-qr-image')
+                    page.wait_for_timeout(320)
+                before = page.locator('[data-remote-seconds]').inner_text()
+                page.click('.remote-address')
+                page.wait_for_selector('.remote-address.has-feedback')
+                page.wait_for_selector('.remote-address.has-feedback',state='detached')
+                assert before != page.locator('[data-remote-seconds]').inner_text()
+                check_geometry(page)
+                page.locator('.remote-device').last.scroll_into_view_if_needed()
+                page.wait_for_timeout(200)
+                page.evaluate(GEOMETRY)
+                page.locator('[data-action=remote-rename]').first.click()
+                page.fill('#remote-name','')
+                page.click('[data-action=remote-save]')
+                page.wait_for_selector('.status-notification')
+                page.click('.status-dismiss:visible')
+                page.wait_for_selector('.status-notification',state='hidden')
+                page.fill('#remote-name','测试设备')
+                page.click('[data-action=remote-save]')
+                page.wait_for_selector('.status-notification:has-text("设备名称已更新")')
+                page.click('.status-dismiss:visible')
+                page.wait_for_selector('.status-notification',state='hidden')
+                page.locator('[data-action=remote-revoke]').first.click()
+                page.click('[data-action=remote-cancel]')
+                back = page.locator('.sheet-head button').first
+                back.focus()
+                assert back.evaluate("b=>getComputedStyle(b).outlineStyle==='none'"), 'pointer ring'
+                page.keyboard.press('Tab')
+                page.keyboard.press('Shift+Tab')
+                assert back.evaluate("b=>b.matches(':focus-visible') && getComputedStyle(b).outlineStyle==='solid'"), 'keyboard ring'
+                page.locator('[data-action=remote-revoke]').first.click()
+                page.click('[data-action=remote-confirm]')
+                page.wait_for_selector('.status-notification')
+                page.wait_for_timeout(350)
+                assert page.evaluate("""()=>{
+                  const toast=document.querySelector('.status-notification');
+                  return toast && getComputedStyle(toast).backgroundColor.startsWith('rgb(')
+                    && document.querySelector('#sheet').getBoundingClientRect().bottom-toast.getBoundingClientRect().bottom===12;
+                }"""), 'notification bottom inset'
+                page.wait_for_selector('.status-notification',state='hidden',timeout=6500)
+                check_geometry(page)
+                back.click()
+                page.wait_for_selector('.remote-body',state='hidden')
+            except Exception as error:
+                errors.append(str(error))
+            finally:
+                page.close()
+            results.append({'name': 'remote/notification-and-focus', 'appearance': palette,
+                            'passed': not errors, 'errors': errors})
             for width, height in ((311, 455), (312, 458)):
                 context = engine.new_context(viewport={'width': width, 'height': height},
                                              color_scheme=palette, reduced_motion='reduce')

@@ -2,14 +2,12 @@
 window.NXRemote = (() => {
   const {esc, icon, tool, actionButton, segmented} = window.NXComponents;
   const desktopLabels = {
-    paused:['远程连接已暂停',''],
     connecting:['正在读取设备',''],
-    connected:['手机扫码连接','允许后可在手机端切号与远程控屏。'],
     switching:['正在切换账号',''],
     package:['远程组件缺失','重新安装 ChatGPTnx。']
   };
   const routeLabels = {
-    relay_empty:['配置中继地址','使用自己的 HTTPS 服务连接手机和电脑。'],
+    relay_empty:['配置中继地址','请先在自有服务器上部署自托管 HTTPS 中继服务。'],
     relay_idle:['正在连接中继',''],
     relay_connecting:['正在连接中继',''],
     relay_offline:['电脑与中继已断开','请检查网络和服务状态。'],
@@ -25,18 +23,14 @@ window.NXRemote = (() => {
     wifi_busy:['端口 8767 已被占用','请关闭占用该端口的程序再重试。'],
     wifi_error:['无法连接局域网','请检查网络和防火墙后重试。']
   };
-  const laneNames = {
-    relay:['云中继','自托管'],
-    tailscale:['Tailscale','私网'],
-    wifi:['Wi-Fi','局域网']
-  };
+  const laneNames = {relay:'云中继', tailscale:'Tailscale', wifi:'Wi-Fi'};
   let state = {enabled:false, reason:'starting', devices:[], pair:null};
   let expiredPair = null, pendingImage = null;
   let editing = null, removing = null, running = null, polling = false, generation = 0;
   let error = '', mode = 'tailscale', waitingForRoute = false;
   let freshDevice = '', freshTimer = 0;
-  let configuring=false;
-  const methods = [['relay','云中继'],['tailscale','Tailscale'],['wifi','Wi-Fi']];
+  let configuring=false, pausedAddress='';
+  const methods = Object.entries(laneNames);
   const routeActions = {tailscale_disabled:['启用','enable-tailscale']};
 
   function command(label, action, attrs='', options={}) {
@@ -58,7 +52,7 @@ window.NXRemote = (() => {
     return expiredPair?.mode===mode ? expiredPair : null;
   }
   function enter(ctx) {
-    state = {...state, desktop:'connecting', routes:{relay:'network',tailscale:'network',wifi:'network'},pair:null};
+    if (state.enabled) state = {...state, desktop:'connecting', routes:{relay:'network',tailscale:'network',wifi:'network'},pair:null};
     mode = state.preferred_mode || mode;
     configuring=false;
     waitingForRoute = true;
@@ -74,7 +68,6 @@ window.NXRemote = (() => {
     const sec=String(remaining%60).padStart(2,'0');
     return min+':'+sec;
   }
-  function seconds() { return secondsText(remainingSeconds()); }
   // The site is shareable; query strings, credentials and the pairing ticket
   // in the fragment are not.
   function siteAddress(value) {
@@ -91,8 +84,8 @@ window.NXRemote = (() => {
   // One dot state per route: green ready, amber checking, gray not ready.
   function routeDot(id) {
     const reason = state.routes?.[id];
-    if (desktopStatus()==='connecting') return 'checking';
     if (!state.enabled) return 'off';
+    if (desktopStatus()==='connecting') return 'checking';
     if (reason==='ready') return 'ready';
     if (reason==='network'||reason==='relay_connecting'||reason==='relay_idle') return 'checking';
     return 'off';
@@ -101,11 +94,7 @@ window.NXRemote = (() => {
     const options = methods.map(([id,label])=>[id,label,routeDot(id)]);
     const disabled = state.enabled ? locked : 'disabled';
     return segmented({label:'选择连接方式', action:'remote-mode', options,
-      value: mode || 'tailscale', className:'remote-routes', disabled});
-  }
-  function laneBadge() {
-    const [title, scope] = laneNames[mode] || ['配对',''];
-    return `<span class="remote-qr-badge"><i class="segment-dot" data-state="${routeDot(mode)}" aria-hidden="true"></i>${esc(title)} · ${esc(scope)}</span>`;
+      value: mode || 'tailscale', className:'remote-routes', attrs:`data-disabled="${!state.enabled}"`, disabled});
   }
   // Metadata is optional: a device without it keeps its single-line row.
   function deviceMeta(device) {
@@ -113,10 +102,18 @@ window.NXRemote = (() => {
     if (device.retry) parts.push('<span class="remote-retry">保存失败，请再次移除</span>');
     if (device.lastActive) parts.push('最近活跃 ' + esc(device.lastActive));
     else if (device.lastSeen) parts.push('最近活跃 ' + esc(device.lastSeen));
-    if (device.mode && laneNames[device.mode]) parts.push(esc(laneNames[device.mode][0]));
+    if (device.mode && laneNames[device.mode]) parts.push(esc(laneNames[device.mode]));
     return parts.length ? `<small>${parts.join(' · ')}</small>` : '';
   }
-  function deviceRow(device, usable) {
+  function deviceRow(device, usable, sharing=null) {
+    if (sharing) {
+      const summary = '正在'+(sharing.control?'操控':'查看')+' '+esc(sharing.window);
+      return `<li class="remote-device" data-key="${esc(device.id)}" data-sharing="true">
+        <div class="remote-device-copy"><span class="remote-device-icon">${icon('phone')}</span>
+          <span class="remote-identity"><strong>${esc(device.name)}</strong>
+            <small class="remote-sharing-text" title="${summary}"><i></i>${summary}</small></span></div>
+        <button type="button" class="remote-sharing-stop" data-action="remote-stop">停止</button></li>`;
+    }
     const id = esc(device.id), attr = 'data-device="'+id+'"';
     const stateName = editing === device.id ? 'rename' : removing === device.id ? 'remove' : 'idle';
     const buttons = editing === device.id
@@ -134,123 +131,135 @@ window.NXRemote = (() => {
       +icon('phone')+'</span>'+copy+'</div><div class="remote-device-actions" data-motion-identity="remote-actions:'
       +id+':'+stateName+'">'+buttons+'</div></li>';
   }
-  function access() {
-    const g=state.sharing;
-    return g?`<section class="remote-card remote-access remote-sharing"><strong>${esc(g.name)} 正在${g.control?'操控':'查看'} ${esc(g.window)}</strong>
-      ${command('立即停止','stop','',{tone:'danger'})}</section>`:'';
-  }
-
-  function confirmation(r,locked) {
-    const attr='data-device="'+esc(r.id)+'" '+locked;
-    return `<div class="remote-confirm">
-      <span>${state.alert?'多次请求，请核对确认码':'核对手机确认码'}</span>
-      <strong>${esc(r.id)}</strong>
-      <span>${esc(laneNames[mode][0])} · ${esc(r.ua)}</span>
-      <small>允许后，手机可查看并操控电脑上的窗口和整个屏幕。</small>
-      <div>${command('允许连接','allow',attr,{tone:'primary'})}${command('拒绝','deny',attr)}</div>
-    </div>`;
-  }
-
   function view() {
-    const {enabled, devices} = state;
-    const desktop = desktopStatus();
-    const [label, hint] = desktopLabels[desktop] || desktopLabels.connecting;
-    const locked = running || desktop==='switching' ? 'disabled' : '';
-    const desktopCard = `<section class="remote-card remote-session" id="remote-session" aria-label="桌面连接与配对">
-      <div class="remote-desktop" data-state="${esc(desktop)}">
-        <span class="remote-mark">${icon('desktop')}</span>
-        <div class="remote-copy"><strong>${esc(label)}</strong>${hint?'<small>'+esc(hint)+'</small>':''}</div>
-      </div>
-      ${pairingPanel(locked)}
-    </section>`;
-    const count = devices.length ? '<span>'+devices.length+' 台</span>' : '';
+    const {enabled, devices, sharing} = state;
+    const controlling = !!sharing?.control;
+    const powerTitle = controlling ? '正在操控 '+esc(sharing.window)+' · 点击暂停远程连接'
+      : enabled ? '点击暂停远程连接' : '点击恢复远程连接';
+    const locked = running || desktopStatus()==='switching' ? 'disabled' : '';
+    const headActions = `<button type="button" class="remote-power" data-action="remote-toggle"
+      data-enabled="${enabled}" aria-pressed="${enabled}" aria-label="${enabled?'暂停':'恢复'}远程连接"
+      data-controlling="${controlling}" title="${powerTitle}" ${locked}>
+      <i class="remote-power-dot" aria-hidden="true"></i>${controlling?'操控中':enabled?'已开启':'已暂停'}</button>`;
+    const base = {headActions, cls:'remote-body'};
+    const active = sharing && devices.find(d=>sharing.id ? d.id===sharing.id : d.name===sharing.name);
+    const first = sharing ? deviceRow(active || {...sharing,id:sharing.id || 'live'},false,sharing) : '';
+    const rows = first + devices.filter(d=>d!==active).map(d=>deviceRow(d,state.deviceManagementReady&&!locked)).join('');
     const list = `<section class="remote-devices" aria-labelledby="remote-devices-title">
-      <div class="section-head"><h3 id="remote-devices-title">已配对设备</h3>${count}</div>
-      <ul class="remote-card">${devices.length
-        ? devices.map(device=>deviceRow(device,state.deviceManagementReady&&!locked)).join('')
-        : '<li class="remote-device remote-empty"><span class="remote-device-icon">'+icon('phone')+'</span>暂无设备</li>'}
-      </ul></section>`;
-    const headActions = tool(enabled?'pause':'play','remote-toggle',
-      enabled?'暂停远程连接':'恢复远程连接',locked);
-    return {title:'远程连接', body:access()+desktopCard
-      +(error?'<p class="remote-error" role="alert">'+esc(error)+'</p>':'')+list, cls:'remote-body', headActions};
+      <h3 id="remote-devices-title">已配对设备<span>${devices.length} 台</span></h3>
+      <ul class="remote-device-list">${rows||'<li class="remote-device remote-empty">暂无已配对设备</li>'}</ul>
+    </section>`;
+    return {...base, title:'远程连接', body:routeChoices(locked)+pairingPanel(locked)+list};
   }
 
-  function routeDetail(pair, locked) {
-    if (desktopStatus()==='connecting' || !state.enabled)
-      return '<p class="remote-route-note">'+(running?'正在检查线路…':'点击右上角恢复连接')+'</p>';
-    const reason = state.routes?.[mode];
-    if(pair && !configuring)return '';
-    if(mode==='relay' && (configuring||reason!=='ready')){
-      const failed=['relay_offline','relay_denied','relay_certificate','relay_identity','disconnected','error'].includes(reason);
-      const [title,hint]=routeLabels[reason]||routeLabels.relay_offline;
-      if(configuring||!state.relay_url)return `<div class="remote-route-detail remote-config">
-        <strong>配置中继地址</strong>
-        <input id="relay-url" class="field" type="url" maxlength="265" aria-label="中继地址" placeholder="https://relay.example.com" value="${esc(state.relay_url||'')}">
-        <small>仅使用可信服务。更改地址后需重新登记电脑。</small>
-        <div class="remote-route-actions">${state.relay_url?command('取消','cancel-config',locked):''}
-        ${command('保存地址','configure-relay',locked,{tone:'primary'})}</div></div>`;
-      if(!failed || (locked&&!error))return '<p class="remote-route-note">正在连接中继…</p>';
-      return `<div class="remote-route-detail remote-config"><strong>${esc(title)}</strong>
-        <small title="${esc(state.relay_url)}">${esc(state.relay_url)}</small>
-        <small>${esc(hint)}</small>
-        <div class="remote-route-actions">
-        ${state.registration?command('复制登记信息','registration',locked):''}
-        ${state.registration?command('重新连接','pair',locked,{tone:'primary'}):''}</div></div>`;
-    }
-    if (reason==='ready') {
-      if (!canPair()) return '<p class="remote-route-note" role="status">'
-        +(state.deviceManagementReady?'配对服务暂不可用':'正在连接配对服务…')+'</p>';
-      if (locked || state.issuing) return '<p class="remote-route-note" role="status">正在生成二维码…</p>';
-      return '<div class="remote-route-detail remote-retry">'+command('生成二维码','pair','',{className:'secondary'})+'</div>';
-    }
-    const [label, hint] = routeLabels[reason] || ['正在检查线路',''];
-    const pending = routeActions[reason];
-    return `<div class="remote-route-detail">
-      <div class="remote-copy" role="status"><strong>${esc(label)}</strong>${hint?'<small>'+esc(hint)+'</small>':''}</div>
-      <div class="remote-route-actions">${pending?command(...pending,locked,{className:'secondary'}):''}
-      ${command('重新检测','check',locked,{className:'secondary'})}</div>
-    </div>`;
+  function panel(symbol,title,content,actions='') {
+    return `<div class="remote-stage"><div class="remote-glass-panel">
+      <span class="remote-state-icon" data-tone="${symbol==='warning'?'warn':''}">${icon(symbol)}</span>
+      <h3>${esc(title)}</h3>${content}
+      ${actions?'<div class="remote-actions-row">'+actions+'</div>':''}
+    </div></div>`;
+  }
+
+  function confirmation(locked) {
+    const pending = state.pending?.[0];
+    if (!pending || !state.enabled) return '';
+    const attr = 'data-device="'+esc(pending.id)+'" '+locked;
+    const code = String(pending.id);
+    const half = code.length / 2;
+    const pin = half===3 || half===4 ? code.slice(0,half)+' '+code.slice(half) : code;
+    const permission = '允许后，手机可查看并操控电脑上的窗口和整个屏幕。';
+    return `<section class="remote-confirmation" role="group" aria-labelledby="remote-confirm-title">
+      <h3 id="remote-confirm-title">${state.alert?'多次请求，请核对':'核对手机确认码'}</h3>
+      <strong class="remote-pin-code">${esc(pin)}</strong>
+      <span class="remote-pin-source">${esc(laneNames[mode])} · ${esc(pending.ua)}</span>
+      <span class="sr-only" id="remote-permissions">${permission}</span>
+      <div class="remote-decisions">
+        <button type="button" data-action="remote-deny" ${attr}>拒绝</button>
+        <button type="button" data-action="remote-allow" aria-describedby="remote-permissions" title="${permission}" ${attr}>允许</button>
+      </div>
+    </section>`;
+  }
+
+  // Keep the outgoing controls visible only for the opacity transition.
+  function fadeOut(layer,content) {
+    const fade = layer.getAnimations().find(a=>a.transitionProperty==='opacity');
+    if (!fade) return;
+    layer.replaceChildren(...content);
+    for (const button of layer.querySelectorAll('button')) button.disabled=true;
+    fade.finished.then(()=>{
+      if (layer.dataset.active==='false') layer.replaceChildren();
+    },()=>{}); // Reversing the transition cancels this fade.
   }
 
   function pairingPanel(locked) {
-    const pair = configuring?null:currentPair();
-    const placeholder = !configuring && !pair && pendingImage;
-    const qr = pair?.qr || placeholder, pending=state.pending?.[0];
-    const failed = Boolean(pair) && !qr && !pending;
-    const secondsLeft = remainingSeconds();
-    const expired = Boolean(pair) && secondsLeft<=0;
-    const warn = Boolean(pair) && !expired && secondsLeft<=30;
-    const address = siteAddress(pair?.url);
-    const localHint = mode==='wifi';
-    const refreshLocked = pair ? locked : 'disabled';
-    const copyLocked = pair && !expired ? locked : 'disabled';
-    return `<div id="remote-picker" class="remote-picker-content">
-      ${routeChoices(locked)}
-      <div class="remote-stage">
-        <div class="remote-route-status">${placeholder?'':routeDetail(pair,locked)}</div>
-        <div id="remote-pair" class="remote-pair-content"${placeholder?' inert data-issuing':pair?'':' inert aria-hidden="true"'}>
-          <div class="remote-qr-card" data-expired="${expired}" data-warn="${warn}">
-            ${laneBadge()}
-            <div class="remote-qr-slot">${pending?confirmation(pending,locked):qr?`<img class="remote-qr-image" alt="配对二维码" src="${esc(qr)}">`:'<span class="remote-qr-failed" role="status">二维码生成失败，请刷新后重新扫码。</span>'}</div>
-            <div class="remote-duration" data-warn="${warn}">${tool('refresh','remote-pair','刷新二维码',refreshLocked)}
-              <span data-remote-seconds aria-label="配对码有效时间"${failed?' hidden':''}>${seconds()}</span></div>
-            ${placeholder?'<span class="remote-issuing" role="status">正在连接中继…</span>':''}
-            <div class="remote-qr-expired" data-action="remote-pair">
-              <strong>${pair?.paired?'已配对':'配对码已过期'}</strong>
-              ${actionButton({content:'点击刷新',action:'remote-pair',className:'remote-qr-refresh secondary'})}
-            </div>
-          </div>
-          <button type="button" class="control secondary remote-address" data-action="remote-copy"
-            data-key="${expired?'expired':address||'empty'}"
-            aria-label="${address?'复制网址 '+esc(address):'复制网址'}"${address?` title="${esc(address)}"`:''} ${copyLocked}${address?'':' data-empty'}>
-            <span class="remote-address-text">${esc(address)}</span>
-            <span class="remote-address-copy" aria-hidden="true">${icon('copy')}</span>
-          </button>
-        </div>
+    if (!state.enabled) return scan(null,locked);
+    if (state.pending?.length) return scan(currentPair() || state.pair,locked);
+    const primary = {tone:'primary'};
+    const desktop = desktopStatus();
+    if (['connecting','switching','package'].includes(desktop)) {
+      const [title,hint] = desktopLabels[desktop];
+      return panel('desktop',title,esc(hint));
+    }
+    const relay = mode==='relay';
+    if (relay && (configuring || !state.relay_url)) {
+      return panel('globe','配置中继地址',
+        `<p>请先在自有服务器上部署自托管 HTTPS 中继服务，再填写服务地址。</p>
+        <input id="relay-url" class="remote-field" type="url" maxlength="265" aria-label="中继地址"
+          placeholder="https://relay.example.com" value="${esc(state.relay_url||'')}">`,
+        (state.relay_url?command('取消','cancel-config',locked):'')+command('保存地址','configure-relay',locked,primary));
+    }
+    const pair = currentPair();
+    const reason = state.routes?.[mode];
+    if (pair || state.issuing || (relay && reason==='relay_connecting') || (locked && reason==='ready'))
+      return scan(pair,locked);
+    const [title,hint] = reason==='ready' ? [canPair()?'生成配对码':'配对服务暂不可用','']
+      : routeLabels[reason] || (relay?routeLabels.relay_offline:['正在检查线路','']);
+    let actions;
+    if (relay) {
+      actions = (state.registration?command('复制登记信息','registration',locked):'')
+        +command('重新连接','pair',locked,primary);
+    } else if (canPair()) actions = command('生成二维码','pair',locked,primary);
+    else actions = (routeActions[reason]?command(...routeActions[reason],locked):'')+command('重新检测','check',locked,primary);
+    return panel('warning',title,'<p>'+esc(hint)+'</p>'+(relay?command('修改地址','config',locked):''),actions);
+  }
+
+  function scan(pair,locked) {
+    const qr = pair?.qr || pendingImage;
+    const left = remainingSeconds();
+    const expired = !!pair && (pair.paired || left<=0);
+    const failed = !!pair && !qr;
+    const warn = !!pair && !expired && left<=30;
+    const address = state.enabled ? siteAddress(pair?.url) : pausedAddress;
+    const hint = {relay:'自托管加密中继',wifi:'HTTP 明文 · 仅限可信局域网',tailscale:'需加入同一 Tailscale 私网'}[mode];
+    let overlay = confirmation(locked);
+    if (!state.enabled) overlay = `
+      ${icon('pause')}<strong>远程连接已暂停</strong>
+      <button type="button" class="remote-qr-overlay-btn" data-action="remote-toggle" ${locked}>恢复远程连接</button>`;
+    else if (!overlay && !pair) overlay = `<div class="remote-issuing">${mode==='relay'?'正在连接中继…':'正在生成二维码…'}</div>`;
+    else if (!overlay && (expired || failed)) overlay = `
+      <strong>${expired?(pair.paired?'已配对':'配对码已过期'):'二维码生成失败'}</strong>
+      ${failed?'<small>请刷新后重新扫码</small>':''}
+      <button type="button" class="remote-qr-overlay-btn" data-action="remote-pair" ${locked}>
+        ${icon('refresh')}${failed?'重新生成':'刷新二维码'}</button>`;
+    return `<div class="remote-stage"><div class="remote-qr-wrap">
+      <div class="remote-qr-card" data-expired="${expired}" data-issuing="${!pair}">
+        <div class="remote-qr-slot">${qr?`<img class="remote-qr-image" alt="配对二维码" src="${esc(qr)}">`:''}</div>
+        <div class="remote-qr-overlay" role="status" data-active="${!!overlay}" aria-hidden="${!overlay}">${overlay}</div>
       </div>
-      <div id="remote-trust" class="remote-route-note">${mode==='relay'?'<button type="button" data-action="remote-config">中继设置</button>':localHint?'HTTP 明文，仅限可信局域网。':'手机和电脑需加入同一 Tailscale 私网。'}</div>
-    </div>`;
+      <div class="remote-qr-meta">
+        <span class="remote-qr-hint" data-tone="${mode==='wifi'?'warn':''}">${hint}</span>
+        <span class="remote-qr-timer" data-warn="${warn}">
+          <span data-remote-seconds aria-label="配对码有效时间"${!pair||failed?' hidden':''}>${secondsText(left)}</span>
+          <button type="button" class="remote-refresh-btn" data-action="remote-pair" aria-label="刷新二维码" ${pair?locked:'disabled'}>${icon('refresh')}</button>
+        </span>
+      </div></div></div>
+      <div class="remote-bar">
+        <button type="button" class="remote-address" data-action="remote-copy" data-key="${expired?'expired':address||'empty'}"
+          aria-label="${address?'复制网址 '+esc(address):'复制网址'}"${address?` title="${esc(address)}"`:''} ${address&&state.enabled&&!expired&&!failed?locked:'disabled'}${address?'':' data-empty'}>
+          <span class="remote-address-text">${esc(address)}</span>
+          <span class="remote-address-copy" aria-hidden="true">${icon('copy')}</span>
+        </button>
+      </div>`;
   }
 
   function newlyPaired(previous, next) {
@@ -262,9 +271,9 @@ window.NXRemote = (() => {
   function setState(next, ctx) {
     const fresh = newlyPaired(state, next);
     const previousPair = state.pair;
-    // A relay ticket is published asynchronously after the slot is bound.
-    // Obscure the invalid image in place until the new data URL arrives.
-    pendingImage = mode==='relay' && next.enabled && next.issuing && !next.pair
+    if (state.enabled && !next.enabled) pausedAddress=siteAddress(previousPair?.url);
+    // Preserve the image behind the frosted card until the next ticket arrives.
+    pendingImage = !next.enabled || (!next.pair && (next.pending?.length || next.issuing))
       ? previousPair?.qr || pendingImage : null;
     if (next.pair || !next.enabled) expiredPair = null;
     else if (state.pair?.expiresAt && state.pair.expiresAt<=Date.now()/1000) expiredPair = state.pair;
@@ -300,10 +309,9 @@ window.NXRemote = (() => {
       const card = root.querySelector('.remote-qr-card');
       const expired = Boolean(pair) && left<=0;
       const warn = Boolean(pair) && !expired && left<=30;
-      if (card && card.dataset.expired!==String(expired)) card.dataset.expired = String(expired);
-      if (card && card.dataset.warn!==String(warn)) card.dataset.warn = String(warn);
-      const duration = root.querySelector('.remote-duration');
-      if (duration && duration.dataset.warn!==String(warn)) duration.dataset.warn = String(warn);
+      if (card && card.dataset.expired!==String(expired)) ctx.render();
+      const timer = root.querySelector('.remote-qr-timer');
+      if (timer) timer.dataset.warn = String(warn);
     }
     if (running || polling || configuring || document.activeElement?.id==='relay-url') return;
     const epoch = generation;
@@ -323,23 +331,25 @@ window.NXRemote = (() => {
         await perform(ctx,'pair',{mode});
       }
     } catch {
-      if (epoch===generation && ctx.active() && !error) {error='无法读取远程连接状态';ctx.render();}
+      if (epoch===generation && ctx.active() && !error) {error='无法读取远程连接状态';ctx.notify(error,{tone:'error'});ctx.render();}
     } finally {polling=false;checkIssuance(ctx);}
   }
 
   function leave(api) {
+    configuring=false;
     clearTimeout(pollTimer);
     ++generation;
     const close = state.pair || running || mode==='relay';
     state={...state,pair:null};
     waitingForRoute=false;
+    pausedAddress='';
     pendingImage=null;
     expiredPair=null;
     editing=removing=null;
     error='';
     freshDevice = '';
     clearTimeout(freshTimer);
-    document.querySelector('#remote-pair .remote-qr-image')?.remove();
+    document.querySelector('.remote-qr-image')?.remove();
     if (close) {
       running = Promise.resolve(running).catch(()=>{}).then(()=>api('remote_connection','close')).catch(()=>{});
       const closing = running;
@@ -362,6 +372,7 @@ window.NXRemote = (() => {
       return perform(ctx,action,{relay_url});
     }
     if (action==='toggle') {
+      configuring=false;
       expiredPair=null;
       if (!state.enabled) return enter(ctx);
       waitingForRoute=false;
@@ -411,7 +422,7 @@ window.NXRemote = (() => {
       return;
     }
     const name = root.querySelector('#remote-name')?.value.trim();
-    if (action==='save' && !name) {error='请输入设备名称';ctx.render();return;}
+    if (action==='save' && !name) {ctx.notify('请输入设备名称',{tone:'error'});return;}
     const operation = action==='save'?'rename':action==='confirm'?'revoke':action;
     const payload = ({save:{deviceId:id,name},confirm:{deviceId:id}})[action] ?? null;
     await perform(ctx,operation,payload);
@@ -454,6 +465,7 @@ window.NXRemote = (() => {
       if (running===request) running=null;
     }
     if (epoch!==generation || !ctx.active()) return;
+    if (error) ctx.notify(error,{tone:'error'});
     if (!error && reconnectRelay) return perform(ctx,'pair',{mode:'relay',automatic:action==='enter'});
     // Only initial setup may fall back. Keep an explicit route choice on errors.
     if (autoSelect && !error && !state.pair && mode==='tailscale' && state.routes?.wifi==='ready') {
@@ -465,5 +477,5 @@ window.NXRemote = (() => {
     checkIssuance(ctx);
   }
 
-  return {view, enter, tick, leave, handle};
+  return {view, fadeOut, enter, tick, leave, handle};
 })();

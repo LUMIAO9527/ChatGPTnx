@@ -5,8 +5,8 @@ window.NXDemo = (() => {
   const recordedPasswords=new Map();
   let remote = {enabled:true,reason:'ready',desktop:'connected',pairingReady:true,deviceManagementReady:true,
     relay_url:'',registration:'',routes:{relay:'relay_empty',tailscale:'ready',wifi:'ready'},
-    devices:[{id:'pad',name:'平板',lastActive:'2 小时前',mode:'tailscale'},
-             {id:'phone',name:'手机',lastActive:'昨天',mode:'wifi'}],pair:null};
+    devices:[{id:'pad',name:'iPhone 16 Pro · Safari',lastActive:'2 分钟前',mode:'relay'},
+             {id:'phone',name:'iPad Air · 浏览器',lastActive:'昨天',mode:'tailscale'}],pair:null};
   let holdExpiredPair = false;
   let state, usages, archives=[], resumeDetails=[], serial=0, failNext=false, previous=null, generation=0;
   const sec=()=>Math.floor(Date.now()/1000);
@@ -179,7 +179,7 @@ window.NXDemo = (() => {
     const [email,force]=args;
     switch(method){
       case 'remote_connection':{
-        if (email==='toggle' || (email==='enter' && !remote.enabled)) {remote.enabled=!remote.enabled;remote.pairingReady=remote.deviceManagementReady=remote.enabled;remote.reason=remote.enabled?'ready':'paused';remote.desktop=remote.enabled?'connected':'paused';remote.pair=null;}
+        if (email==='toggle' || (email==='enter' && !remote.enabled)) {remote.enabled=!remote.enabled;remote.pairingReady=remote.enabled;remote.reason=remote.enabled?'ready':'paused';remote.desktop=remote.enabled?'connected':'paused';remote.pair=null;}
         if (email==='enable-tailscale') remote.routes={...remote.routes,tailscale:'ready'};
         if (email==='recheck') remote.routes={...remote.routes,tailscale:'ready',wifi:'ready'};
         if(email==='configure-relay'){
@@ -193,7 +193,8 @@ window.NXDemo = (() => {
           const site=force.mode==='relay'
             ? remote.relay_url.replace(/\/+$/,'')+'/h/demo-host/demo-slot/'
             : 'https://remote.example.invalid/';
-          remote.pair={url:site+'#pair=demo-pair-ticket&k=demo-slot-key',qr:window.NX_DEMO_IMAGES['remote:pair'],expiresAt:sec()+120,mode:force?.mode||'tailscale'};
+          remote.pair={url:site+'#pair=demo-pair-ticket&k=demo-slot-key',qr:window.NX_DEMO_IMAGES[
+            site==='https://relay.example.com/h/demo-host/demo-slot/'?'remote:relay':'remote:pair'],expiresAt:sec()+120,mode:force?.mode||'tailscale'};
         }
         remote.routes??={relay:'relay_empty',tailscale:'ready',wifi:'ready'};
         if(email==='clear'||(email==='pair'&&!force.automatic))remote.preferred_mode=force.mode;

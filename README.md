@@ -1,52 +1,158 @@
+<div align="right">
+
 **简体中文** · [English](README.en.md)
 
-<div align="center">
-  <img src="docs/images/nx-mark.png" width="72" alt="">
-  <h1>ChatGPTnx</h1>
-  <p>从 Windows 托盘实时查看多个 ChatGPT 账号的额度，切号后自动接续桌面端、Codex CLI 和 Orca 任务，也可用手机浏览器远程控屏。</p>
-  <p><a href="https://github.com/LUMIAO9527/ChatGPTnx/releases/latest/download/ChatGPTnx.exe"><b>下载 ChatGPTnx.exe</b></a> · <a href="https://github.com/LUMIAO9527/ChatGPTnx/releases/latest">版本说明与离线演示</a> · <a href="USAGE.md">使用说明</a></p>
-  <p><img src="docs/images/badges/platform.svg" alt="Windows 10 和 11" height="20"> <img src="docs/images/badges/version.svg" alt="当前发布版本" height="20"></p>
-  <img src="docs/images/home-dark.png" width="220" alt="深色首页，显示当前账号、剩余额度和下一棒">
-  <img src="docs/images/home-light.png" width="220" alt="浅色首页，显示全部账号的额度">
 </div>
 
-## 开始使用
+<div align="center">
 
-需要 Windows 10 或 11（64 位）、已登录的 ChatGPT 桌面应用、Microsoft .NET Framework 4.6.2 或更新版本，以及 Microsoft Edge WebView2 Runtime。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/nx-mark-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/nx-mark-light.png">
+  <img src="docs/images/nx-mark.png" width="76" alt="ChatGPTnx">
+</picture>
 
-1. 启动 `ChatGPTnx.exe`，选择程序文件夹。以后可从 Windows 托盘打开 NX。
-2. 点击「添加账号」。NX 在独立窗口中完成登录并刷新额度，当前账号和会话可继续使用。添加后点「完成」保留当前账号，或点「切换到此账号」立即切换。重新登录其他账号时也使用独立窗口。
-3. 点击首页「下一棒」手动切号，或在设置中开启「自动接力」并选择参与账号，额度用尽时自动切换。
-4. 从「设置 → 关于 → 版本更新」安装新版。
+<h1>ChatGPTnx</h1>
 
-## 切号后接续任务
+<p><strong>从系统托盘查看账号额度、切换账号、接续任务，也能用手机控制电脑</strong></p>
 
-在「设置 → 接力与接续」开启「任务接续」，切号后即可自动接续 ChatGPT 桌面端的本机任务和 Codex CLI 会话。首页可实时查看各账号的剩余额度和重置时间。
+<p>
+  <a href="https://github.com/LUMIAO9527/ChatGPTnx/releases/latest/download/ChatGPTnx.exe"><b>下载 ChatGPTnx.exe</b></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/LUMIAO9527/ChatGPTnx/releases/latest">版本说明与离线演示</a>
+  &nbsp;·&nbsp;
+  <a href="USAGE.md">使用说明</a>
+  &nbsp;·&nbsp;
+  <a href="CHANGELOG.md">更新记录</a>
+</p>
 
-在 Orca 中使用系统凭据，关闭自动选号和共享 Codex 服务器。对话触发额度限制后，自动接力或手动切号均可触发接续。NX 核实新账号后，向唯一可确认的空闲对话发送一次接续消息。编排任务和外部 Bot 会话不参与接续。
+<p>
+  <img src="docs/images/badges/platform.svg" alt="支持的操作系统" height="20">
+  &nbsp;
+  <img src="docs/images/badges/version.svg" alt="当前发布版本" height="20">
+</p>
+
+<br>
+
+<img src="docs/images/home-dark.png" width="236" alt="深色液态毛玻璃首页，展示当前账号、5h 与周剩余额度及下一棒">
+&nbsp;&nbsp;&nbsp;
+<img src="docs/images/home-light.png" width="236" alt="浅色液态毛玻璃首页，展示全部账号的实时剩余额度">
+
+</div>
+
+<br>
+
+## 视频介绍
+
+https://github.com/user-attachments/assets/e1d24f80-0716-4bba-a024-7058e5c0b2e0
+
+## 核心能力
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>多账号实时额度与智能接力</h3>
+      <p>从系统托盘查看所有账号的 5 小时与周剩余额度及重置倒计时。支持手动指定「下一棒」、额度耗尽自动接力、预约恢复后切换与提前预热计时，并提供跨平台 Token 用量趋势统计。</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>在独立窗口添加账号或重新登录</h3>
+      <p>添加新账号或重新登录其他账号时，在独立登录窗口中完成授权并即时刷新额度，当前工作中的账号与对话保持运行。完成后可即时切换，也可留在当前账号继续工作。</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>切号后接续任务</h3>
+      <p>切换账号并验证登录后，可在支持的桌面应用和命令行会话中继续原任务。协作窗口需要能唯一确定一条空闲对话。</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>用手机浏览器控制电脑</h3>
+      <p>扫码并在电脑上批准配对后，可查看额度、切换账号、单窗或全屏远程操控电脑。横竖屏自适应独立触控板与快捷工具栏，单窗控屏自动跟随系统文件选择器，电脑键鼠操作优先让权并在空闲约 2 秒后支持一键恢复。</p>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" valign="top">
+      <h3>本地 DPAPI 加密与完整迁移能力</h3>
+      <p>登录凭据、账号密码、2FA 验证器密钥与已配对设备密钥均由系统通过 DPAPI 加密保存在本机。内置实时 TOTP 动态验证码与二维码导入，支持单账号凭据导入导出及整库密码加密 <code>.nxbackup</code> 迁移备份。</p>
+    </td>
+  </tr>
+</table>
+
+---
 
 ## 界面速览
 
-| 确认账号接力 | 查阅接续记录 | 比较账号额度 |
+| 确认账号接力 | 查阅接续记录 | 比较全部额度 |
 | :---: | :---: | :---: |
-| <img src="docs/images/handoff-confirm.png" width="205" alt="确认当前账号和下一棒后开始接力"> | <img src="docs/images/continue-history.png" width="205" alt="任务接续时间、结果和重试入口"> | <img src="docs/images/quota-overview.png" width="205" alt="所有账号的额度与重置时间"> |
+| <img src="docs/images/handoff-confirm.png" width="210" alt="确认当前账号和下一棒后开始接力"> | <img src="docs/images/continue-history.png" width="210" alt="任务接续时间、结果和重试入口"> | <img src="docs/images/quota-overview.png" width="210" alt="所有账号的额度与重置时间"> |
 
-| 查看用量趋势 | 管理密码与 2FA | 检查版本更新 |
+| 用量与多平台统计 | 密码与 2FA 验证器 | 应用内版本更新 |
 | :---: | :---: | :---: |
-| <img src="docs/images/personal-usage.png" width="205" alt="用量的时间范围、统计和趋势"> | <img src="docs/images/account-security.png" width="205" alt="账号详情内的密码、验证器和动态码"> | <img src="docs/images/version-update.png" width="205" alt="当前版本、检查更新按钮和检查结果"> |
+| <img src="docs/images/personal-usage.png" width="210" alt="用量的时间范围、统计和趋势"> | <img src="docs/images/account-security.png" width="210" alt="账号详情内的密码、验证器和动态码"> | <img src="docs/images/version-update.png" width="210" alt="当前版本、检查更新按钮和检查结果"> |
 
-## 远程连接
+---
 
-<p align="center"><img src="docs/images/remote-pairing.png" width="205" alt="选择 Tailscale 或局域网 Wi-Fi 后扫码配对"></p>
+## 手机远程连接与控屏
 
-在电脑上打开「远程连接」，选择可信的局域网 Wi-Fi（HTTP 明文）或 Tailscale 私网。跨校园网或公网访问时，可使用[自托管云中继](tools/nx-relay/README.md)。二维码卡片显示有效期倒计时，可一键刷新。用手机扫码或单独复制网址到手机浏览器，核对两端确认码后在电脑上允许连接。
+<div align="center">
+  <img src="docs/images/remote-pairing.png" width="220" alt="ChatGPTnx 远程连接页，可通过云中继、私网或 Wi-Fi 扫码配对">
+</div>
 
-手机浏览器可直接查看额度、切换账号、调整接续设置和控屏，无需安装手机客户端。电脑重启或升级后，用已配对的浏览器打开原网址即可继续使用。
+<br>
 
-在「窗口」页可切换整块屏幕或单独控制一个窗口。画面与触控板分区显示，底部工具栏提供常用快捷键，布局随横竖屏自动调整。单窗口模式下，手机会跟随显示系统文件选择器，可直接选取文件或取消，随后自动回到原窗口，恢复视图比例和操作模式。电脑键鼠停止操作约 2 秒后，手机显示「电脑已空闲」，点「恢复控制」即可重新接管。[使用说明](USAGE.md#远程连接)
+在电脑上打开「远程连接」，选择线路。用手机扫码，或将网址复制到手机浏览器。核对两端的确认码，在电脑上点击「允许连接」。只要保留配对记录和浏览器站点数据，重启或升级后就能用原网址重新连接。
 
-## 数据与源码
+| 连接方式 | 适用场景 | 传输与安全机制 |
+| :--- | :--- | :--- |
+| **云中继（自托管）** | 跨公网、校园网或移动网络远程访问 | HTTPS + 端到端业务加密，需先[部署中继并登记电脑](tools/nx-relay/README.md) |
+| **私网** | 手机和电脑加入同一个受支持的虚拟私网 | 电脑需开启私网 HTTPS 服务（端口 10000） |
+| **Wi-Fi** | 同一可信局域网内直连 | 局域网 HTTP 明文（8767 端口），仅限可信本地网络 |
 
-在账号详情中保管密码和 2FA 密钥、查看动态验证码。迁移到另一台电脑时，可在「设置 → 账号与数据 → 导入与导出」设置密码并生成加密备份。账号详情右上角的图标用于单独导入或导出该账号的登录凭据。
+- **单窗与全屏控屏**：在手机「窗口」页自由选择单个应用窗口或整块屏幕，并在多显示器间切换。
+- **系统文件选择器跟随**：单窗控屏期间，应用弹出的系统文件选择器会自动同步到手机画面，选定文件或取消后自动回到原窗口并恢复视图比例与操作模式。
+- **桌面键鼠优先**：本地操作电脑键鼠时手机自动暂停输入；停止操作约 2 秒后，手机显示「电脑已空闲」，点击「恢复控制」即可重新接管。详细操作见[远程连接使用说明](USAGE.md#远程连接)。
 
-下载源码包后，运行 `setup.cmd` 安装依赖，再运行 `build.cmd` 构建。 [发布页](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest) · [更新记录](CHANGELOG.md) · [许可](LICENSE)
+---
+
+## 切换账号后继续任务
+
+在「设置 → 接力与接续」中开启「自动接力」与「切号后自动接续任务」：
+
+- **桌面应用与命令行**  桌面应用优先使用「继续」，也可发送设定的接续消息。支持的命令行会话需使用默认凭据文件，通过原生恢复命令读取本机对话记录。
+- **协作窗口**  使用系统凭据，关闭自动选号与共享服务器。对话达到额度上限并完成切号验证后，只有在能唯一确定空闲对话时才发送一次接续消息。编排任务与外部机器人会话会自动跳过。
+
+---
+
+## 快速开始
+
+### 运行环境
+
+| 组件 | 要求 |
+| :--- | :--- |
+| 操作系统 | Windows 10 / 11（64 位） |
+| 桌面客户端 | 已安装并登录与 ChatGPTnx 兼容的桌面应用 |
+| 运行时 | .NET Framework 4.6.2 或更高版本，以及 WebView2 Runtime |
+
+### 使用步骤
+
+1. **首次启动**：运行 `ChatGPTnx.exe` 并选择程序目录，后续直接从系统托盘打开主面板。
+2. **添加账号**：点击「添加账号」在独立窗口中登录并刷新额度，完成后选择「完成」或「切换到此账号」。
+3. **开启接力**：点击首页「下一棒」手动切号，或在「设置 → 接力与接续」启用「自动接力」与「任务接续」。
+4. **保持最新**：在「设置 → 关于 → 版本更新」一键检查并安装新版，原有账号、用量与配置完整保留。
+
+---
+
+## 数据安全与源码构建
+
+- **本地加密**：账号凭据、密码、2FA 密钥与远程设备授权均使用 DPAPI 加密存储在本地。整库迁移可通过「设置 → 账号与数据 → 导入与导出」生成密码保护的 `.nxbackup` 文件；账号详情右上角支持单账号凭据与账密导入导出。
+- **从源码构建**：
+
+```cmd
+setup.cmd
+build.cmd
+```
+
+<div align="center">
+
+[下载最新版](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest) · [使用说明](USAGE.md) · [自托管云中继](tools/nx-relay/README.md) · [更新记录](CHANGELOG.md) · [MIT 许可](LICENSE)
+
+</div>
