@@ -577,23 +577,21 @@
         title='归档账号';body=`<div class="confirm-mark">${icon('archive')}</div><h3 class="confirm-title">收起 ${esc(name(a))}？</h3><p class="note">凭据归档保留，可以恢复；该账号的快捷键分配也会保留。</p>`;foot=`<button class="control control--large secondary" data-action="back">保留</button><button class="control control--large primary control--confirmation" data-action="execute-remove" ${attr} ${disabled()}>确认归档</button>`;break;
       case 'add':
       case 'reauth': {
-        const flow=data.login;
-        if(flow?.kind===ui.page){
-          title=flow.kind==='add'?'添加账号':'重新登录';
-          const account=data.accounts.find(item=>item.email===flow.email)||{email:flow.email};
-          const card=flow.email?`<div class="detail-compact flow-credential-card">${window.NXVault.row(viewContext(),account)}</div>`:'';
-          body=`<h3 class="confirm-title">${esc(flow.email?name(account):title)}</h3>${card}${statusRegion(statusBar({text:data.login_progress?.message||'等待登录',tone:'neutral',className:'flow-status'}))}`;
-          foot=`<button class="control control--large secondary" data-action="cancel-${flow.kind}" ${flow.phase==='starting'?'disabled':''}>取消登录</button><button class="control control--large primary" data-action="finish-${flow.kind}" ${busy()||data.login_progress?.status!=='retry'?'disabled':''}>重试验证</button>`;
-          break;
-        }
+        const flow=data.login?.kind===ui.page?data.login:null;
+        const progress=data.login_progress;
+        const flowStatus=flow?statusRegion(statusBar({
+          text:progress?.message||'等待登录',tone:data.operation?'progress':'neutral',className:'flow-status'
+        })):'';
+        const flowFooter=flow?`<button class="control control--large secondary" data-action="cancel-${flow.kind}" ${flow.phase==='starting'?'disabled':''}>取消登录</button><button class="control control--large primary" data-action="finish-${flow.kind}" ${busy()||progress?.status!=='retry'?'disabled':''}>重试验证</button>`:'';
         if(ui.page==='reauth'){
           if(!a){closeSheet();return;}
           title='重新登录';const pending=data.reauth?.email===a.email,started=pending&&data.reauth.phase!=='ready';
           // The account's own saved login material travels with the flow: one
           // click opens the e-mail, password and the live 2FA code. The title
           // replaces the decorative mark so all three rows fit without scrolling.
-          body=`<h3 class="confirm-title">重新登录<br>${esc(name(a))}。</h3>${started?'':a.email===data.current?'<p class="note">将重启 ChatGPT 桌面端。</p>':'<p class="note">仅更新此账号。</p>'}<div class="detail-compact flow-credential-card">${window.NXVault.row(viewContext(),a)}</div>${statusRegion(started||data.operation?statusBar({text:data.operation?.phase||data.login_progress?.message||'等待登录',tone:data.operation?'progress':'neutral',className:'flow-status'}):'')}`;
-          foot=started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:`<button class="control control--large secondary" data-action="${pending?'cancel-reauth':'back'}">返回</button><button class="control control--large primary control--confirmation" data-action="start-reauth" ${attr} ${disabled()}>打开登录窗口</button>`;break;
+          const manage=!flow&&(a.email===data.current||controlOperation?.method!=='reauth_start');
+          body=`<h3 class="confirm-title">重新登录<br>${esc(name(a))}。</h3>${started?'':a.email===data.current?'<p class="note">将重启 ChatGPT 桌面端。</p>':'<p class="note">仅更新此账号。</p>'}<div class="detail-compact flow-credential-card">${window.NXVault.row(viewContext(),a,manage)}</div>${flowStatus||statusRegion(started||data.operation?statusBar({text:data.operation?.phase||progress?.message||'等待登录',tone:data.operation?'progress':'neutral',className:'flow-status'}):'')}`;
+          foot=flowFooter||(started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:`<button class="control control--large secondary" data-action="${pending?'cancel-reauth':'back'}">返回</button><button class="control control--large primary control--confirmation" data-action="start-reauth" ${attr} ${disabled()}>打开登录窗口</button>`);break;
         }
         footClass='add-footer';
         title='添加账号'; cls='add-body';
@@ -608,20 +606,20 @@
             (same?'':button('switch-added','切换到此账号',data.current?'secondary':'primary'));
           break;
         }
-        const locked=!!(data.adding||ui.email||addPending||busy());
+        const locked=!!(flow||data.adding||ui.email||addPending||busy());
         const ready=data.add_login_status==='ready';
         const messages={existing:'这个账号已经在清单里',unchanged:'仍是原账号'};
-        const progress=data.operation?.phase||data.login_progress?.message||messages[data.add_login_status]||(ready?'正在验证账号':'等待桌面端登录');
-        const message=data.adding?progress:draft.problem||draft.message||'等待打开登录窗口';
-        const email=ui.email||data.add_state?.target||'';
+        const legacyProgress=data.operation?.phase||progress?.message||messages[data.add_login_status]||(ready?'正在验证账号':'等待桌面端登录');
+        const message=data.adding?legacyProgress:draft.problem||draft.message||'等待打开登录窗口';
+        const email=ui.email||flow?.email||data.add_state?.target||'';
         const entry=window.NXVault.find(data,email);
         const expanded=draft.expanded??!!entry;
         const savingForm=expanded&&!entry&&!data.adding;
-        body=`<div class="confirm-mark">${icon('plus')}</div>
-          <h3 class="confirm-title">添加新账号</h3><p class="note">仅添加此账号。</p>
+        body=`<div class="add-intro"><div class="confirm-mark">${icon('plus')}</div>
+          <div><h3 class="confirm-title">添加新账号</h3><p class="note">仅添加此账号。</p></div></div>
           <section class="add-material" aria-label="账号资料">
             <div class="confirm-account add-card interaction-row">
-              <button class="add-import control--embedded" data-action="add-paste" aria-label="从剪贴板导入账号资料" ${data.adding||busy()||addPending?'disabled':''}>
+              <button class="add-import control--embedded" data-action="add-paste" aria-label="从剪贴板导入账号资料" ${flow||data.adding||busy()||addPending?'disabled':''}>
                 <span class="avatar">${icon('copy')}</span>
                 <span class="confirm-account-copy"><span class="identity-title"><strong>${esc(email||'从剪贴板导入')}</strong></span>
                   <span class="confirm-account-quota"><span class="unavailable">${email?esc(draft.savedNotice||'已存登录资料'):'邮箱、密码和 2FA 密钥'}</span></span></span>
@@ -629,13 +627,13 @@
               <button class="confirm-account-more add-toggle control--embedded" data-action="toggle-add-fields" aria-expanded="${expanded}" aria-controls="add-fields">${expanded?'收起':locked?'查看':'填写'} ${icon('chevron')}</button>
             </div>
             <div id="add-fields" ${expanded?'':'hidden'}>${entry?window.NXVault.credentialDetails(viewContext(),entry,false):window.NXVault.addForm(draft,esc,locked)}</div></section>
-          ${data.adding||draft.problem||draft.message?statusRegion(statusBar({text:message,className:'flow-status',
+          ${flowStatus||(data.adding||draft.problem||draft.message?statusRegion(statusBar({text:message,className:'flow-status',
             tone:draft.problem?'error':data.operation?'progress':ready||ui.email&&!data.adding?'success':'neutral',
-            symbol:draft.problem?'info':ready||ui.email&&!data.adding?'check':'clock'})):''}`;
-        foot=data.adding?button('cancel-add','取消并恢复')+button('finish-add','重试验证','primary',!ready)
+            symbol:draft.problem?'info':ready||ui.email&&!data.adding?'check':'clock'})):'')}`;
+        foot=flowFooter||(data.adding?button('cancel-add','取消并恢复')+button('finish-add','重试验证','primary',!ready)
           :button('import-credential-open','导入已有凭据')+(savingForm
             ?button('add-save','保存资料','primary')
-            :button('start-add','打开登录窗口 '+icon('arrow'),'primary'));
+            :button('start-add','打开登录窗口 '+icon('arrow'),'primary')));
         break;
       }
       case 'scenarios':
@@ -728,7 +726,7 @@
     if(['set_preferences','set_account_meta'].includes(method)){const error=$('#form-error');if(error)error.textContent='';}
     acting=true;
     const dockAction=new Set(['launch_chatgpt','adopt_current','add_start','add_finish','add_cancel','reauth_start','reauth_finish','reauth_cancel','switch','relay','consume_reset','remove','restore','open_resume_task']);
-    const usesDock=dockAction.has(method),operation={text:data.login&&method.endsWith('_cancel')?'正在取消…':actionLabels[method]||'处理中…',ticket};
+    const usesDock=dockAction.has(method),operation={method,text:data.login&&method.endsWith('_cancel')?'正在取消…':actionLabels[method]||'处理中…',ticket};
     if(usesDock)controlOperation=operation;
     const token=usesDock?null:feedback.begin(source,actionLabels[method]||'处理中…');render();
     try {
