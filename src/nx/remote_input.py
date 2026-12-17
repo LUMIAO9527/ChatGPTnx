@@ -3,6 +3,14 @@ import ctypes as c
 from ctypes import wintypes as w
 import time
 from .remote_observer import MARK
+from .remote_control import Drag, cleanup_pending
+
+BUTTONS = {'left':(1,2), 'right':(2,8), 'middle':(4,32)}
+CHORDS = {'Enter':[13],'Esc':[27],'Tab':[9],'Backspace':[8],'Delete':[46],
+          'Home':[36],'End':[35],'PageUp':[33],'PageDown':[34],'ArrowLeft':[37],
+          'ArrowUp':[38],'ArrowRight':[39],'ArrowDown':[40],'Alt+Tab':[18,9],
+          **{'Ctrl+'+k:[17,ord(k)] for k in 'CVZYASX'}}
+POINTER = ('move','tap','wheel','mouse_down','middle_click','double_click','triple_click','xbutton')
 import win32gui
 from .remote_windows import u, require, physical_pixels, Display, safe_desktop_target, fresh_frame
 
@@ -54,6 +62,7 @@ def hit(hwnd,point,client,foreground=None):
 
 @physical_pixels
 def check(grant):
+    require(not cleanup_pending())
     grant.check()
     hwnd,tid = grant.item[:2]
     require(u.AreDpiAwarenessContextsEqual(w.HANDLE(u.GetThreadDpiAwarenessContext()),w.HANDLE(-4)))
@@ -65,7 +74,10 @@ def check(grant):
             if target:
                 require(u.GetAncestor(w.HWND(target),2)==hwnd or
                         (info.flags & 28 and u.GetAncestor(w.HWND(target),3)==hwnd))
-    require(not any(u.GetAsyncKeyState(k)&0x8000 for k in (1,2,4,16,17,18,91,92,67,8,9,13,27)))
+    drag = grant.authority.drag
+    owned = BUTTONS[drag.button][0] if drag else None
+    require(not any(u.GetAsyncKeyState(k)&0x8000 for k in (1,2,4,5,6,16,17,18,91,92,67,8,9,13,27)
+                    if k != owned))
 
 
 def send(events):
@@ -86,24 +98,28 @@ def dispatch(events, inject=send):
                 held.pop()
             else:
                 held.append(Input(1,Data(key=Key(key.vk,key.scan,key.flags|2))))
-        elif event.data.mouse.flags in (2,8):
-            held.append(Input(0,Data(mouse=Mouse(0,0,0,event.data.mouse.flags*2))))
-        elif event.data.mouse.flags in (4,16):
+        elif event.data.mouse.flags in (2,8,32,128):
+            held.append(Input(0,Data(mouse=Mouse(0,0,event.data.mouse.data,event.data.mouse.flags*2))))
+        elif event.data.mouse.flags in (4,16,64,256):
             held.pop()
     if held:
         inject(held[::-1])
     raise PermissionError
 
 
+def valid_text(text):
+    return isinstance(text,str) and 0<len(text)<=256 and all(ch.isprintable() or ch=='\u200d' for ch in text)
+
+
 def keys(msg):
     if msg['type']=='text':
         text = msg['value']
-        require(isinstance(text,str) and 0<len(text)<=256 and all(ch.isprintable() or ch=='\u200d' for ch in text))
+        require(valid_text(text))
         raw = text.encode('utf-16-le')
         return [Input(1,Data(key=Key(0,unit,flag))) for unit in memoryview(raw).cast('H') for flag in (4,6)]
     k = msg['value']
-    codes = [17,67] if k=='Ctrl+C' else [{'Enter':13,'Esc':27,'Tab':9,'Backspace':8}[k]]
-    return [Input(1,Data(key=Key(v,0,flag))) for flag,group in ((0,codes),(2,codes[::-1])) for v in group]
+    codes = CHORDS[k]
+    return [Input(1,Data(key=Key(v,0,flag | int(33<=v<=46)))) for flag,group in ((0,codes),(2,codes[::-1])) for v in group]
 
 
 @physical_pixels
@@ -120,11 +136,26 @@ def execute(grant,msg):
     pos = win32gui.GetCursorPos()
     pointer = None
     kind = msg['type']
+    token = msg.get('gestureId')
+    drag = guard.drag
+    if kind=='mouse_down' or drag or 'gestureId' in msg:
+        require(isinstance(token,str) and 0<len(token)<=64 and
+                type(msg.get('protection')) is int and
+                type(msg.get('mask_rev',0)) is int and msg.get('mask_rev',stamp[1].version)==stamp[1].version)
+        if kind=='mouse_down':
+            require(msg['button'] in BUTTONS and 'x' in msg and 'y' in msg)
+            if drag:
+                require((drag.token,drag.button)==(token,msg['button']))
+                grant.seq += 1
+                return True
+            require(token not in guard.gestures and len(guard.gestures)<65536)
+        else:
+            require(kind=='move' and drag and drag.token==token)
     if kind in ('key','text'):
         events = keys(msg)
         check(grant)
     else:
-        require(kind in ('move','tap','wheel'))
+        require(kind in POINTER)
         events = []
         if 'x' in msg or 'y' in msg:
             pos = point(msg['x'],msg['y'],client)
@@ -137,9 +168,19 @@ def execute(grant,msg):
             events.append(move_to(pos))
         if kind=='tap':
             events.extend(Input(0,Data(mouse=Mouse(0,0,0,f))) for f in {'left':(2,4),'right':(8,16)}[msg['value']])
+        elif kind=='mouse_down':
+            events.append(mouse(BUTTONS[msg['button']][1]))
+        elif kind in ('middle_click','double_click','triple_click'):
+            flag,count = {'middle_click':(32,1),'double_click':(2,2),'triple_click':(2,3)}[kind]
+            events.extend(mouse(f) for f in (flag,2*flag)*count)
+        elif kind=='xbutton':
+            data = {'back':1,'forward':2}[msg['value']]
+            events.extend(mouse(f,data) for f in (128,256))
         elif kind=='wheel':
-            require(msg['value'] in (-1,1))
-            events.append(Input(0,Data(mouse=Mouse(0,0,120*msg['value'],0x800))))
+            value = msg['value']
+            require(type(value) is int and 1<=abs(value)<=4)
+            flag = {'vertical':0x800,'horizontal':0x1000}[msg.get('axis','vertical')]
+            events.append(mouse(flag,120*value))
         check(grant)
         try:
             target = hit(hwnd,pos,client,stamp[1].foreground)
@@ -156,10 +197,15 @@ def execute(grant,msg):
     return sent
 
 
+def mouse(flag,data=0):
+    return Input(0,Data(mouse=Mouse(0,0,data,flag)))
+
+
 def inject(grant,events,stamp,*,msg=None,pointer=None):
     guard = grant.authority
     grant.check()
     with guard.gate:
+        require(not cleanup_pending())
         require(stamp == (guard.generation,guard.protection) and guard.protection.safe)
         hwnd = grant.item[0]
         if pointer:
@@ -178,7 +224,23 @@ def inject(grant,events,stamp,*,msg=None,pointer=None):
             now = time.monotonic()
             require(grant.lease and msg['leaseId']==grant.lease and msg['epoch']==grant.epoch
                     and fresh_frame(grant,msg,stamp[1],now) and now-grant.used<60)
+        kind = msg and msg['type']
+        if kind=='wheel':
+            require(guard.wheel_at is None or now-guard.wheel_at>=.016)
+            guard.wheel_at = now
+        if kind=='mouse_down':
+            require(not guard.drag and msg['gestureId'] not in guard.gestures)
+            button = msg['button']
+            up = mouse(BUTTONS[button][1]*2)
+            drag = Drag(msg['gestureId'],button,lambda: dispatch([up]),guard.clock(),msg['seq'])
+        elif guard.drag or (msg and 'gestureId' in msg):
+            require(kind=='move' and guard.drag and guard.drag.token==msg.get('gestureId'))
         dispatch(events)
+        if kind=='mouse_down':
+            guard.drag = drag
+            guard.gestures.add(drag.token)
+        elif guard.drag:
+            guard.drag.touched = guard.clock()
         return True
 
 

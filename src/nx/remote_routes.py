@@ -279,6 +279,15 @@ class Route:
             return self.reply(400)
 
 
+def session_fields(mode):
+    import hashlib
+    import socket
+    short = socket.gethostname().split('.')[0]
+    return dict(route=mode, hostName='PC-'+hashlib.sha256(short.encode()).hexdigest()[:8],
+                capabilities=dict(sustainedMouse=True, extendedKeys=True, middleButton=True,
+                                  xButtons=True, horizontalWheel=True, multiClick=True))
+
+
 def dispatch(owner, mode, origin, path, post, data, secret, csrf, ip, ua, *, slot=None, current=None):
     """One business boundary for listeners and authenticated virtual requests."""
     with owner.lock:
@@ -299,7 +308,7 @@ def dispatch(owner, mode, origin, path, post, data, secret, csrf, ip, ua, *, slo
         if post and (not session['write'] or csrf != session['csrf']):
             raise PermissionError
         if path=='/v2/session' and not post:
-            return 200,dict(csrf=session['csrf'],write=session['write'],autoEnter=session['autoEnter']),None
+            return 200,dict(csrf=session['csrf'],write=session['write'],autoEnter=session['autoEnter'],**session_fields(mode)),None
     if path=='/v2/status' and not post:
         return 200,owner.bridge.status(),None
     if post and path in ('/v2/accounts/switch','/v2/resume/toggle'):

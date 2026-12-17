@@ -5,6 +5,7 @@ from queue import Empty
 import threading
 from contextlib import ExitStack
 from .remote_control import State
+from .remote_routes import session_fields
 from .remote_observer import observe
 import json
 import struct
@@ -62,7 +63,9 @@ def window_rows(choices):
         if not isinstance(item[0],Display):
             number += 1
             name += ' · '+str(number)
-        rows.append(dict(id=key,label=name,control=True))
+        display = isinstance(item[0],Display)
+        rows.append(dict(id=key,label=name,control=True,kind='display' if display else 'window',
+                         primary=display and item[0].primary))
     return rows
 
 
@@ -76,6 +79,7 @@ class Streams:
     def stop_window(self):
         grant,self.grant = self.grant,None
         if grant:
+            grant.authority.terminate()
             if grant.peer:
                 grant.peer.close()
                 grant.peer = None
@@ -91,6 +95,8 @@ class Streams:
                 require(g.authority.state != State.TERMINATED)
                 if isinstance(g.item[0],Display):
                     g.authority.watchdog()
+                else:
+                    g.authority.drag_watchdog()
                 if g.lease:
                     require(time.monotonic()-g.used<60)
                     if not isinstance(g.item[0],Display):
@@ -158,7 +164,7 @@ class Streams:
                     choices = self.window_choices(s)
                     scan = time.monotonic()+3
                 rows = window_rows(choices)
-                state = dict(type='list', windows=rows, autoEnter=s['autoEnter'],
+                state = dict(type='list', **session_fields(s.get('mode')), windows=rows, autoEnter=s['autoEnter'],
                              supported=self.supported, controlled=bool(shared and g.lease),
                              stopped=bool(s.get('windowsStopped')),
                              note='' if rows else s.get('windowsNote') or 'unknown')
@@ -273,6 +279,19 @@ class Streams:
             return dict(type='released',left=True)
         if not g or g.session is not s:
             return dict(type='busy')
+        # Cleanup cannot depend on a current frame, focus or transport.
+        if kind=='mouse_up':
+            a = g.authority
+            token = msg.get('gestureId')
+            with a.gate:
+                if (not g.lease or msg.get('leaseId')!=g.lease or not token or
+                        token != (a.drag.token if a.drag else a.last_up)):
+                    return dict(type='rejected',error='gesture',seq=g.seq)
+                if not a.end_drag():
+                    return dict(type='rejected',error='cleanup_pending',seq=g.seq)
+                if type(msg.get('seq')) is int and msg['seq']==g.seq+1:
+                    g.seq += 1
+                return dict(type='ack',gestureId=token,seq=g.seq)
         follow = getattr(g,'follow',None)
         if kind in ('release','leave'):
             if follow and kind=='release' and (not follow.matches(msg) or msg.get('leaseId')!=g.lease):
@@ -339,14 +358,29 @@ class Streams:
                     follow.started = True
                 return dict(type='acquired',leaseId=lease,windowId=g.wid,epoch=g.epoch,
                             **remote_picker.fields(g),**a.status())
+        if kind=='mouse_down':
+            with a.gate:
+                drag = a.drag
+                if (drag and msg.get('seq')==drag.seq and msg.get('gestureId')==drag.token
+                        and msg.get('button')==drag.button and msg.get('leaseId')==g.lease
+                        and msg.get('epoch')==g.epoch and msg.get('windowId')==g.wid
+                        and msg.get('protection')==a.protection.version
+                        and msg.get('mask_rev',a.protection.version)==a.protection.version
+                        and fresh_frame(g,msg,a.protection,time.monotonic())):
+                    return dict(type='ack',gestureId=drag.token,seq=drag.seq)
         if (not g.lease or msg.get('leaseId') != g.lease or msg.get('epoch') != g.epoch
                 or msg.get('windowId') != g.wid or type(msg.get('seq')) != int
                 or msg['seq'] != g.seq+1):
             return reject('stale')
         require(time.monotonic()-g.used<60)
+        if kind=='text' and not inputs.valid_text(msg.get('value')):
+            g.seq = msg['seq']
+            return reject('invalid_text')
         receipt = (dict(windowId=g.wid,epoch=g.epoch,leaseId=g.lease,generation=a.generation,
                         **follow.fields()) if follow else {})
         try:
+            if kind=='mouse_down':
+                receipt['gestureId'] = msg.get('gestureId')
             trigger = follow.before(msg) if follow else None
             if inputs.execute(g,msg) is False:
                 return dict(type='obscured',seq=g.seq,**receipt)
@@ -357,7 +391,11 @@ class Streams:
                 g.refresh()
                 if follow.waiting or not follow.matches(msg):
                     return reject('changed')
-            if not screen and a.state == State.CONTROLLING:
+            if kind=='move' and a.drag and a.drag.token==msg.get('gestureId'):
+                a.end_drag()
+            elif not screen and a.state == State.CONTROLLING and not (
+                    a.drag or 'gestureId' in msg or kind in ('wheel','mouse_down','middle_click',
+                                                            'double_click','triple_click','xbutton')):
                 raise
             g.check_identity()
             g.seq = msg['seq']
