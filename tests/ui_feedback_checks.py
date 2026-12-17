@@ -6,6 +6,50 @@ ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'tools'))
 from browser_session import browser_session,demo_html
 
 CASES = [
+('status/single-refresh', 'open=detail', r'''async()=>{
+ document.querySelector('#sheet [data-action=refresh-one]').click();
+ await new Promise(r=>setTimeout(r,80));
+ return document.querySelector('#sheet .status-dock')?.textContent.includes('准备中');
+}'''),
+('status/dismiss-does-not-ack-unrelated-resume', 'scenario=resume-failed', r'''async()=>{
+ const real=NXDemo.call;let seen=0;
+ NXDemo.call=async(m,...a)=>{
+   if(m==='mark_resume_seen')seen++;
+   const d=await real(m,...a);
+   return m==='get_data'?{...d,operation:{kind:'refresh',phase:'准备中',id:'explicit'}}:d;
+ };
+ await NXPreview.refresh();document.querySelector('.status-dismiss').click();
+ return seen===0&&!!NXDemo.state().resume;
+}'''),
+('status/manual-refresh', '', r'''async()=>{
+ const dock=document.querySelector('.status-dock'),list=document.querySelector('.account-list');
+ const size=()=>[list.scrollHeight,list.clientHeight,list.scrollTop].join(),before=size();
+ document.querySelector('[data-action=refresh]').click();
+ if(dock.hidden||!dock.textContent.includes('刷新'))return false;
+ await new Promise(r=>setTimeout(r,80));
+ if(!dock.textContent.includes('准备中')||size()!==before)return false;
+ await new Promise(r=>setTimeout(r,600));await NXPreview.refresh();
+ return dock.textContent.includes('已刷新')&&size()===before&&dock===document.querySelector('.status-dock');
+}'''),
+('status/refresh-event-identity', '', r'''async()=>{
+ const real=NXDemo.call,dock=document.querySelector('.status-dock');
+ let op={kind:'refresh',phase:'准备中',id:'a'},error=null;
+ NXDemo.call=async(m,...a)=>{const d=await real(m,...a);return m==='get_data'?{...d,operation:structuredClone(op),last_error:error,last_result:error}:d;};
+ await NXPreview.refresh();dock.querySelector('.status-dismiss').click();
+ op.phase='更新中';await NXPreview.refresh();if(!dock.hidden)return false;
+ op.id='b';await NXPreview.refresh();if(dock.hidden)return false;
+ op=null;error={id:'b',ok:false,message:'刷新失败'};await NXPreview.refresh();
+ if(!dock.textContent.includes('刷新失败'))return false;
+ dock.querySelector('.status-dismiss').click();await NXPreview.refresh();return dock.hidden;
+}'''),
+('status/bridge-in-sheet', 'open=settings', r'''async()=>{
+ const real=NXDemo.call;
+ NXDemo.call=(m,...a)=>m==='get_data'?Promise.reject(Error('offline')):real(m,...a);
+ await NXPreview.refresh();
+ const dock=document.querySelector('#sheet .status-dock');
+ if(dock.hidden||!dock.textContent.includes('重新连接'))return false;
+ NXDemo.call=real;await NXPreview.refresh();return dock.hidden;
+}'''),
 ('status/remote-bottom', 'open=remote', r'''async()=>{
  const $=s=>document.querySelector(s),wait=ms=>new Promise(r=>setTimeout(r,ms));
  await wait(400);
@@ -17,7 +61,7 @@ CASES = [
  const before=geometry();
  NXDemo.simulate('start-resume');await NXPreview.refresh();await wait(350);
  const dock=$('#sheet .status-dock'),b=$('#sheet').getBoundingClientRect(),d=dock.getBoundingClientRect();
- if(dock.hidden||dock.inert||body.inert||b.bottom-d.bottom!==12||d.left-b.left!==16||b.right-d.right!==16||geometry()!==before)return false;
+ if(dock.hidden||dock.inert||body.inert||b.bottom-d.bottom!==16||d.left-b.left!==16||b.right-d.right!==16||geometry()!==before)return false;
  dock.querySelector('.status-dismiss').click();await wait(400);
  return dock.hidden && geometry()===before;
 }'''),
@@ -111,7 +155,7 @@ CASES = [
  const docks=sheet.querySelectorAll('.status-dock:not([hidden])');
  const footer=sheet.querySelector('.sheet-foot');
  const code=sheet.querySelector('#add-fields:not([hidden]) [data-action=vault-copy][data-value=code]');
- const positioned=docks.length===1&&docks[0].getBoundingClientRect().bottom<=footer.getBoundingClientRect().top&&
+ const positioned=docks.length===1&&Math.abs(footer.getBoundingClientRect().top-docks[0].getBoundingClientRect().bottom-12)<=1&&
    !!code&&!code.disabled&&code.getBoundingClientRect().bottom<docks[0].getBoundingClientRect().top&&
    sheet.querySelectorAll('#add-fields [data-action=vault-copy]:not(:disabled)').length===3&&
    sheet.querySelector('[data-action=add-paste]').disabled;

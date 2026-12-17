@@ -552,7 +552,8 @@ check('reduced motion and explicit stop commit the intended disclosure state',()
 check('floating popup refresh never replays its entrance and reverses on dismissal',()=>{
   const e=disclosureFixture(),node=e.el('div','status-dock',16,400,295,40);node.hidden=true;node.innerHTML='';e.app.append(node);
   e.disclosure.popup(node,'Ready');const first=node.animateCalls[0];for(let i=0;i<10;i++){e.tick(5);e.disclosure.popup(node,'Ready');}assert.equal(node.animateCalls.length,1);assert(!first.cancelled);
-  e.disclosure.popup(node,'');assert(first.cancelled);assert.equal(node.inert,true);e.tick(50);e.disclosure.popup(node,'Again');e.tick(180);assert.equal(node.hidden,false);assert.equal(node.innerHTML,'Again');assert.equal(node.__nxPopupActive,undefined);
+  e.disclosure.popup(node,'Next phase');assert.equal(node.animateCalls.length,1);
+  e.disclosure.popup(node,'');assert(first.cancelled);assert.equal(node.inert,true);e.tick(50);e.disclosure.popup(node,'Again');assert(!node.inert);assert.equal(node.getAttribute('aria-hidden'),null);e.tick(180);assert.equal(node.hidden,false);assert.equal(node.innerHTML,'Again');assert.equal(node.__nxPopupActive,undefined);
   e.disclosure.popup(node,'');e.tick(140);assert.equal(node.hidden,true);assert.equal(node.innerHTML,'');assert.equal(e.inspect.popups.size,0);
 });
 const viewCtx={window:{NX_CONFIG:require('./ui_config_fixture.cjs'),NX_BRAND_MARK:'<svg viewBox="0 0 32 32"></svg>'}};vm.createContext(viewCtx);

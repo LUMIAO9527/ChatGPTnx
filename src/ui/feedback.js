@@ -62,106 +62,53 @@ window.NXFeedback = (() => {
     function clear() {for(const entry of entries.values())clock.clearTimeout(entry.timer);entries.clear();paint();}
     return {begin,finish,paint,clear};
   }
-  function createDock({root,changed=()=>{}}) {
+  function createDock() {
     const host=document.createElement('div');
     host.className='status-region status-dock';host.hidden=true;
     host.setAttribute('role','region');host.setAttribute('aria-label','状态提示');
-    let surface=null,viewport=null,footerTarget=null,runway=null,baseRange=0,scheduled=0,holdRunway=false;
-    const number=(key,fallback)=>parseFloat(getComputedStyle(root).getPropertyValue(key))||fallback;
-    const request=()=>{if(!scheduled)scheduled=requestAnimationFrame(()=>{scheduled=0;layout();});};
-    const resize=new ResizeObserver(request);resize.observe(root);
-    const intersects=(a,b)=>a.bottom>b.top-6&&a.top<b.bottom+6&&a.left<b.right&&a.right>b.left;
-    const fixedDetail=()=>viewport?.classList.contains('detail-body')&&!viewport.classList.contains('reset-expanded')&&!viewport.classList.contains('vault-expanded')&&!viewport.querySelector('.account-editor details[open]');
-    function clearRunway(force=false) {
-      if(!runway)return;
-      if(!force&&viewport?.scrollTop>baseRange+1){holdRunway=true;return;}
-      runway.remove();runway=null;holdRunway=false;changed();
-    }
-    const visibility=new MutationObserver(()=>{if(host.hidden)clearRunway();});
-    visibility.observe(host,{attributes:true,attributeFilter:['hidden']});
-    function revealFocus() {
-      const node=document.activeElement;
-      const overlaps=!host.hidden&&node&&surface?.contains(node)&&!host.contains(node)
-        &&node!==viewport&&intersects(node.getBoundingClientRect(),host.getBoundingClientRect());
-      // A fixed footer cannot scroll. Yield while its control owns focus rather
-      // than moving the footer or raising the notification to a different slot.
-      const yieldFocus=overlaps&&(!viewport?.contains(node)||fixedDetail());
-      host.classList.toggle('yields-to-focus',!!yieldFocus);
-      if(yieldFocus)host.setAttribute('aria-hidden','true');else host.removeAttribute('aria-hidden');
-    }
-    function layout() {
-      if(!surface?.isConnected||!host.isConnected)return;
-      const bounds=surface.getBoundingClientRect();
-      let bottom=number('--status-bottom',12);
-      host.style.left='16px';host.style.right='16px';host.style.removeProperty('--status-height');
-      const footer=surface.querySelector(':scope > footer');
-      if(footerTarget!==footer){if(footerTarget)resize.unobserve(footerTarget);footerTarget=footer;if(footerTarget)resize.observe(footerTarget,{box:'border-box'});}
-      const footerVisible=footer&&!footer.hidden&&footer.getBoundingClientRect().height>0;
-      if(surface.id==='home'&&!surface.classList.contains('is-onboarding')) {
-        host.style.removeProperty('bottom');
-        host.style.removeProperty('left');
-        host.style.removeProperty('right');
-        host.classList.remove('yields-to-focus');
-        host.removeAttribute('aria-hidden');
-        const focused=document.activeElement;
-        if(!host.hidden&&viewport?.contains(focused)&&focused!==viewport)
-          focused.scrollIntoView({block:'nearest'});
-        return;
+    let surface,rail,frame,bottom;
+    const schedule=()=>{frame??=requestAnimationFrame(()=>{frame=null;layout();});};
+    const resize=new ResizeObserver(schedule);
+    const changes=new MutationObserver(schedule);
+    function layout(){
+      if(!surface?.isConnected||!surface.offsetHeight)return;
+      const next=surface.querySelector('[data-action-rail]');
+      if(next!==rail){
+        if(rail)resize.unobserve(rail);
+        rail=next;
+        changes.disconnect();
+        changes.observe(surface,{childList:true,attributes:true,attributeFilter:['class','hidden','style']});
+        if(rail){
+          resize.observe(rail,{box:'border-box'});
+          changes.observe(rail,{attributes:true,attributeFilter:['class','hidden','style']});
+        }
       }
-      if(footerVisible) {
-        // Every persistent footer owns its space; footerless pages use the base inset.
-        bottom=(bounds.bottom-footer.getBoundingClientRect().top)/(bounds.height/surface.offsetHeight)+8;
+      const css=getComputedStyle(surface),bounds=surface.getBoundingClientRect();
+      const rect=rail?.getBoundingClientRect();
+      const visible=rect?.height>0&&rect.width>0&&rail.checkVisibility({visibilityProperty:true});
+      const offset=visible
+        ? (bounds.bottom-rect.top)/(bounds.height/surface.offsetHeight)-parseFloat(css.borderBottomWidth)
+          +parseFloat(css.getPropertyValue('--toast-gap-above-actions'))
+        : parseFloat(css.getPropertyValue('--toast-bottom-overlay'));
+      if(Number.isFinite(offset)&&(bottom==null||Math.abs(offset-bottom)>.5)){
+        bottom=offset;
+        host.style.setProperty('--status-dock-bottom',offset+'px');
       }
-      host.style.bottom=bottom+'px';
-      revealFocus();
     }
-    function reserveScroll() {
-      if(surface?.matches('#home:not(.is-onboarding)'))return;
-      if(!viewport||viewport.querySelector(':scope > .roster-empty'))return;
-      if(viewport.classList.contains('remote-body')){clearRunway(true);return;}
-      if(host.hidden||host.inert||!host.querySelector('.status-notification')){clearRunway();return;}
-      if(fixedDetail()){clearRunway(true);return;}
-      const clearance=Math.max(0,viewport.getBoundingClientRect().bottom-host.getBoundingClientRect().top+8);
-      if(clearance<1){clearRunway();return;}
-      const scroll=viewport.scrollTop;
-      if(runway)runway.remove();
-      const extent=viewport.scrollHeight;
-      baseRange=Math.max(0,extent-viewport.clientHeight);
-      runway=document.createElement('span');runway.className='status-runway';
-      runway.setAttribute('aria-hidden','true');runway.style.top=extent+'px';runway.style.height=clearance+'px';
-      viewport.classList.add('dock-scroll-target');viewport.style.scrollPaddingBottom=clearance+'px';
-      viewport.append(runway);viewport.scrollTop=scroll;changed();
-    }
-    function paint(next,html='') {
+    function paint(next,html=''){
       if(!next)return;
-      const nextViewport=next.querySelector('.quota-overview-list')||next.querySelector('.sheet-body,.onboarding-main,.account-list');
-      const moved=next!==surface||viewport!==nextViewport;
-      const held=holdRunway&&next===surface;
-      if(moved){clearRunway(true);surface=next;viewport=nextViewport;}
-      const footer=next.matches('#home:not(.is-onboarding)')?next.querySelector(':scope > footer'):null;
-      if(host.parentElement!==next||host.nextElementSibling!==footer)next.insertBefore(host,footer);
-      const wasHidden=host.hidden;
-      if(window.NXDisclosure)window.NXDisclosure.popup(host,html,{reappear:moved});
-      else {if(host.innerHTML!==html)host.innerHTML=html;host.hidden=!html;}
-      layout();
-      if((html||held)&&(moved||wasHidden||!runway||fixedDetail()))reserveScroll();
-      if(!html&&!held)clearRunway();
-      holdRunway=held;
-    }
-    root.addEventListener('scroll',event=>{
-      if(event.target!==viewport)return;
-      if(host.hidden)clearRunway();
-    },true);
-    root.addEventListener('focusin',event=>{
-      if(!host.hidden&&viewport?.contains(event.target)&&event.target!==viewport&&!fixedDetail()) {
-        const node=event.target.getBoundingClientRect(),dock=host.getBoundingClientRect();
-        if(intersects(node,dock))viewport.scrollTop+=node.bottom-dock.top+8;
+      if(surface!==next){
+        resize.disconnect();changes.disconnect();rail=undefined;
+        surface=next;
+        resize.observe(surface);
       }
-      revealFocus();
-    });
-    root.addEventListener('focusout',request);
-    function refresh(){layout();reserveScroll();}
-    return {paint,layout,refresh,host};
+      if(host.parentElement!==surface)surface.append(host);
+      window.NXDisclosure.popup(host,html);
+      layout();
+      schedule();
+    }
+    window.addEventListener('resize',schedule);
+    return {paint,refresh:schedule,host};
   }
   return {status,controlKey,create,createDock};
 })();

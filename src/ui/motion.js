@@ -373,7 +373,7 @@
       // Keep this content motion even while a shared card follows its own path.
       const body=surface.id==='home'?surface:surface.querySelector('.sheet-body');
       const sections=[...(body?.querySelectorAll('.settings-section')||[])];
-      const groups=surface.id==='home'?[...surface.children].filter(node=>!node.matches('.header, .status-region, .status-stack')):sections.length?sections:[...(body?.children||[])];
+      const groups=surface.id==='home'?[...surface.children].filter(node=>!node.matches('.header, .status-region')):sections.length?sections:[...(body?.children||[])];
       let index=0;
       const revealGroup=node=>{
         if(!visible(node,surface)||node.__nxMotionPlaceholder||node===page.sharedCard&&page.stationaryCard)return;
@@ -507,7 +507,7 @@
     const frames = [{opacity:0,transform:`translateY(${distance}px)`},{opacity:1,transform:'translateY(0)'}];
     let section = 0;
     const entrance = (node,clip=viewport) => {
-      if (node.hidden || node.__nxMotionPlaceholder || node.matches('.header, .status-region, .status-stack')) return;
+      if (node.hidden || node.__nxMotionPlaceholder || node.matches('.header, .status-region')) return;
       if(page.reportNodes.has(node))return;
       if (node===page.sharedCard && page.stationaryCard) return;
       // Never translate or fade the parent of a moving real control. Animate
@@ -535,10 +535,6 @@
     run(surface.querySelector('.sheet-head h2, .header .brand'),fade,page.entryMoving?90:140,elapsed,page.entryMoving?210:0);
     const footer=surface.querySelector('.sheet-foot');
     if(footer){if(page.sharedPath.has(footer))entrance(footer,surface.getBoundingClientRect());else run(footer,fade,page.linkedIdentity?80:duration,elapsed,page.linkedIdentity?220:page.endElapsed-duration);}
-    if(models.has('primary-action')){
-      const notification=surface.querySelector('.status-dock .status-notification');
-      if(notification){run(notification,fade,80,elapsed,220);style(notification,'pointer-events','none');}
-    }
     if (!frameId) frameId = requestAnimationFrame(frame);
   };
   window.NXMotion = {

@@ -109,22 +109,26 @@ window.NXDisclosure=(()=>{
     }
     paint();schedule();
   }
-  function popup(node,html,{reappear=false}={}){
+  function popup(node,html){
     const visible=!!html,old=popups.get(node),wasVisible=old?old.visible:!node.hidden;
-    if(old&&visible===old.visible&&!reappear){if(visible&&node.innerHTML!==html)node.innerHTML=html;return;}
-    if(!old&&visible===wasVisible&&!reappear){if(node.innerHTML!==html)node.innerHTML=html;node.hidden=!visible;return;}
-    const css=getComputedStyle(node),from=old?Number(css.opacity):wasVisible&&!reappear?1:0,transform=old?css.transform:wasVisible&&!reappear?'translateY(0)':'translateY(4px)';
+    if(visible===wasVisible){
+      if(visible&&node.__nxPopupHTML!==html){node.innerHTML=html;node.__nxPopupHTML=html;}
+      return;
+    }
+    const css=getComputedStyle(node),from=old?Number(css.opacity):wasVisible?1:0,transform=old?css.transform:wasVisible?'translateY(0)':'translateY(4px)';
     old?.animation?.cancel();
     const entry={node,visible,inert:old?.inert??node.inert,aria:old?old.aria:node.getAttribute('aria-hidden')};
     entry.finish=()=>{
       if(popups.get(node)!==entry)return;
-      node.hidden=!visible;if(!visible)node.innerHTML='';node.inert=entry.inert;
+      node.hidden=!visible;if(!visible){node.innerHTML='';delete node.__nxPopupHTML;}node.inert=entry.inert;
       if(entry.aria===null)node.removeAttribute('aria-hidden');else node.setAttribute('aria-hidden',entry.aria);
       delete node.__nxPopupActive;popups.delete(node);entry.animation?.cancel();
     };
     popups.set(node,entry);node.__nxPopupActive=true;
-    if(visible&&node.innerHTML!==html)node.innerHTML=html;
-    node.hidden=false;node.inert=visible?entry.inert:true;if(!visible)node.setAttribute('aria-hidden','true');
+    if(visible&&node.__nxPopupHTML!==html){node.innerHTML=html;node.__nxPopupHTML=html;}
+    node.hidden=false;node.inert=visible?entry.inert:true;
+    if(!visible)node.setAttribute('aria-hidden','true');
+    else if(entry.aria===null)node.removeAttribute('aria-hidden');
     if(!enabled()){entry.finish();return;}
     try{entry.animation=node.animate([{opacity:from,transform},{opacity:visible?1:0,transform:visible?'translateY(0)':'translateY(4px)'}],{duration:visible?180:140,easing:'cubic-bezier(.2,.7,.25,1)',fill:'both'});entry.animation.onfinish=entry.finish;}
     catch{entry.finish();}

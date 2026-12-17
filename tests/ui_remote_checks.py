@@ -624,7 +624,7 @@ CASES = [
       NXDemo.call=real;
       return body.scrollTop>body.clientHeight && toast.top>=bounds.top && toast.bottom<=bounds.bottom
         && toast.right===document.querySelector('#sheet').getBoundingClientRect().right-16
-        && toast.bottom===document.querySelector('#sheet').getBoundingClientRect().bottom-12;
+        && toast.bottom===document.querySelector('#sheet').getBoundingClientRect().bottom-16;
     }'''),
     ('remote/device-without-metadata-keeps-one-line', 'open=remote', r'''async () => {
       const real = NXDemo.call;
@@ -876,7 +876,7 @@ def main(browser_path: Path, output: Path) -> int:
                 assert page.evaluate("""()=>{
                   const toast=document.querySelector('.status-notification');
                   return toast && getComputedStyle(toast).backgroundColor.startsWith('rgb(')
-                    && document.querySelector('#sheet').getBoundingClientRect().bottom-toast.getBoundingClientRect().bottom===12;
+                    && document.querySelector('#sheet').getBoundingClientRect().bottom-toast.getBoundingClientRect().bottom===16;
                 }"""), 'notification bottom inset'
                 page.wait_for_selector('.status-notification',state='hidden',timeout=6500)
                 check_geometry(page)

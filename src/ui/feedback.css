@@ -12,11 +12,9 @@
 .status-bar.error,.status-bar.warning { color: var(--danger); }
 .status-bar.success { color: var(--ok); }
 .status-bar > .icon:last-child:not(:first-child) { margin-left: auto; }
-.status-dock { position:absolute; left:16px; right:16px; z-index:12; pointer-events:none; }
-#home:has(> .status-dock:not([hidden])) .roster .account-list:not(:has(> .roster-empty)) { padding-bottom:2px; }
-#home:not(.is-onboarding) > .status-dock:not([hidden]) {
-  --status-height:36px; margin-block:-3px;
-  position:static; flex:0 0 var(--status-height); height:var(--status-height);
+.status-dock {
+  position:absolute; left:16px; right:16px; bottom:var(--status-dock-bottom,var(--toast-bottom-overlay));
+  z-index:12; pointer-events:none;
 }
 .status-notification { --status-radius:calc(var(--status-height) * var(--control-radius-ratio));
   position:relative; height:var(--status-height); border:1px solid var(--status-edge); border-radius:var(--detail-row-radius,var(--status-radius));
@@ -28,9 +26,9 @@
 .status-notification > button.status-bar::after { display:none; }
 .status-notification > button.status-bar:hover { box-shadow:none; }
 .status-notification .status-dismiss { position:absolute; right:var(--control-clearance); top:50%; transform:translateY(-50%); color:var(--muted); }
-.status-dock.yields-to-focus { visibility:hidden; }
-.dock-scroll-target { position:relative; }
-.status-runway { position:absolute; left:0; width:1px; pointer-events:none; }
+/* Share the bottom line with the compact inline action while it has focus. */
+#sheet:has(.status-dock:not([hidden])) .detail-archive .danger-row:focus { width:max-content; }
+#sheet:has(.danger-row:focus) .status-notification { margin-inline-start:108px; }
 /* A single control keeps its original box, baseline text, focus and hit area. */
 button.has-feedback { color: transparent !important; cursor: progress; opacity: 1; }
 button.has-feedback > :not(.control-feedback) { opacity: 0; }
