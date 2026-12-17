@@ -68,6 +68,7 @@ def check(browser, output, theme):
     page.evaluate("""()=>{
         window.card=document.querySelector('.remote-qr-card');
         window.img=card.querySelector('img');
+        window.layer=card.querySelector('.remote-qr-overlay');
         window.blanks=0;
         function sample(){
             if(!card.isConnected||!img.isConnected||getComputedStyle(img).visibility!=='visible'
@@ -99,7 +100,7 @@ def check(browser, output, theme):
             assert page.evaluate("() => !document.querySelector('.remote-issuing')")
     page.wait_for_timeout(1150)
     assert page.evaluate("""()=>{cancelAnimationFrame(sampleId);
-        return !blanks && card===document.querySelector('.remote-qr-card') && img===card.querySelector('img');
+        return !blanks && layer===card.querySelector('.remote-qr-overlay[data-active=false]') && card===document.querySelector('.remote-qr-card') && img===card.querySelector('img');
     }""")
     page.keyboard.press('Escape')
     page.wait_for_selector('#sheet',state='hidden')

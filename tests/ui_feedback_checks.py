@@ -17,7 +17,7 @@ CASES = [
  const before=geometry();
  NXDemo.simulate('start-resume');await NXPreview.refresh();await wait(350);
  const dock=$('#sheet .status-dock'),b=$('#sheet').getBoundingClientRect(),d=dock.getBoundingClientRect();
- if(dock.hidden||b.bottom-d.bottom!==12||d.left-b.left!==16||b.right-d.right!==16||geometry()!==before)return false;
+ if(dock.hidden||dock.inert||body.inert||b.bottom-d.bottom!==12||d.left-b.left!==16||b.right-d.right!==16||geometry()!==before)return false;
  dock.querySelector('.status-dismiss').click();await wait(400);
  return dock.hidden && geometry()===before;
 }'''),

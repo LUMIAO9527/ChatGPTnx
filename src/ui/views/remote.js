@@ -149,7 +149,7 @@ window.NXRemote = (() => {
       <h3 id="remote-devices-title">已配对设备<span>${devices.length} 台</span></h3>
       <ul class="remote-device-list">${rows||'<li class="remote-device remote-empty">暂无已配对设备</li>'}</ul>
     </section>`;
-    return {...base, title:'远程连接', modal:confirmation(locked), body:routeChoices(locked)+pairingPanel(locked)+list};
+    return {...base, title:'远程连接', body:routeChoices(locked)+pairingPanel(locked)+list};
   }
 
   function panel(symbol,title,content,actions='') {
@@ -164,21 +164,36 @@ window.NXRemote = (() => {
     const pending = state.pending?.[0];
     if (!pending || !state.enabled) return '';
     const attr = 'data-device="'+esc(pending.id)+'" '+locked;
-    const pin = String(pending.id).replace(/^(\d{3})(\d{3})$/,'$1 $2');
-    return `<div id="remote-confirmation" class="remote-scrim"><section class="remote-glass-panel" role="dialog"
-      aria-modal="true" aria-labelledby="remote-confirm-title" aria-describedby="remote-permissions">
-      <span class="remote-state-icon">${icon('shield')}</span>
-      <h3 id="remote-confirm-title">${state.alert?'多次请求，请核对确认码':'核对手机确认码'}</h3>
+    const code = String(pending.id);
+    const half = code.length / 2;
+    const pin = half===3 || half===4 ? code.slice(0,half)+' '+code.slice(half) : code;
+    const permission = '允许后，手机可查看并操控电脑上的窗口和整个屏幕。';
+    return `<section class="remote-confirmation" role="group" aria-labelledby="remote-confirm-title">
+      <h3 id="remote-confirm-title">${state.alert?'多次请求，请核对':'核对手机确认码'}</h3>
       <strong class="remote-pin-code">${esc(pin)}</strong>
       <span class="remote-pin-source">${esc(laneNames[mode])} · ${esc(pending.ua)}</span>
-      <p id="remote-permissions">允许后，手机可查看并操控电脑上的窗口和整个屏幕。</p>
-      <div class="remote-actions-row">${command('拒绝','deny',attr)}${command('允许连接','allow',attr,{tone:'primary'})}</div>
-    </section></div>`;
+      <span class="sr-only" id="remote-permissions">${permission}</span>
+      <div class="remote-decisions">
+        <button type="button" data-action="remote-deny" ${attr}>拒绝</button>
+        <button type="button" data-action="remote-allow" aria-describedby="remote-permissions" title="${permission}" ${attr}>允许</button>
+      </div>
+    </section>`;
+  }
+
+  // Keep the outgoing controls visible only for the opacity transition.
+  function fadeOut(layer,content) {
+    const fade = layer.getAnimations().find(a=>a.transitionProperty==='opacity');
+    if (!fade) return;
+    layer.replaceChildren(...content);
+    for (const button of layer.querySelectorAll('button')) button.disabled=true;
+    fade.finished.then(()=>{
+      if (layer.dataset.active==='false') layer.replaceChildren();
+    },()=>{}); // Reversing the transition cancels this fade.
   }
 
   function pairingPanel(locked) {
     if (!state.enabled) return scan(null,locked);
-    if (state.pending?.length) return scan(currentPair() || state.pair,'');
+    if (state.pending?.length) return scan(currentPair() || state.pair,locked);
     const primary = {tone:'primary'};
     const desktop = desktopStatus();
     if (['connecting','switching','package'].includes(desktop)) {
@@ -216,20 +231,20 @@ window.NXRemote = (() => {
     const warn = !!pair && !expired && left<=30;
     const address = state.enabled ? siteAddress(pair?.url) : pausedAddress;
     const hint = {relay:'自托管加密中继',wifi:'HTTP 明文 · 仅限可信局域网',tailscale:'需加入同一 Tailscale 私网'}[mode];
-    let overlay = '';
-    if (!state.enabled) overlay = `<div class="remote-qr-overlay" role="status">
+    let overlay = confirmation(locked);
+    if (!state.enabled) overlay = `
       ${icon('pause')}<strong>远程连接已暂停</strong>
-      <button type="button" class="remote-qr-overlay-btn" data-action="remote-toggle" ${locked}>恢复远程连接</button></div>`;
-    else if (!pair) overlay = `<div class="remote-qr-overlay remote-issuing" role="status">${mode==='relay'?'正在连接中继…':'正在生成二维码…'}</div>`;
-    else if (expired || failed) overlay = `<div class="remote-qr-overlay" role="status">
+      <button type="button" class="remote-qr-overlay-btn" data-action="remote-toggle" ${locked}>恢复远程连接</button>`;
+    else if (!overlay && !pair) overlay = `<div class="remote-issuing">${mode==='relay'?'正在连接中继…':'正在生成二维码…'}</div>`;
+    else if (!overlay && (expired || failed)) overlay = `
       <strong>${expired?(pair.paired?'已配对':'配对码已过期'):'二维码生成失败'}</strong>
       ${failed?'<small>请刷新后重新扫码</small>':''}
       <button type="button" class="remote-qr-overlay-btn" data-action="remote-pair" ${locked}>
-        ${icon('refresh')}${failed?'重新生成':'刷新二维码'}</button></div>`;
+        ${icon('refresh')}${failed?'重新生成':'刷新二维码'}</button>`;
     return `<div class="remote-stage"><div class="remote-qr-wrap">
       <div class="remote-qr-card" data-expired="${expired}" data-issuing="${!pair}">
         <div class="remote-qr-slot">${qr?`<img class="remote-qr-image" alt="配对二维码" src="${esc(qr)}">`:''}</div>
-        ${overlay}
+        <div class="remote-qr-overlay" role="status" data-active="${!!overlay}" aria-hidden="${!overlay}">${overlay}</div>
       </div>
       <div class="remote-qr-meta">
         <span class="remote-qr-hint" data-tone="${mode==='wifi'?'warn':''}">${hint}</span>
@@ -240,7 +255,7 @@ window.NXRemote = (() => {
       </div></div></div>
       <div class="remote-bar">
         <button type="button" class="remote-address" data-action="remote-copy" data-key="${expired?'expired':address||'empty'}"
-          aria-label="${address?'复制网址 '+esc(address):'复制网址'}"${address?` title="${esc(address)}"`:''} ${address&&!overlay?locked:'disabled'}${address?'':' data-empty'}>
+          aria-label="${address?'复制网址 '+esc(address):'复制网址'}"${address?` title="${esc(address)}"`:''} ${address&&state.enabled&&!expired&&!failed?locked:'disabled'}${address?'':' data-empty'}>
           <span class="remote-address-text">${esc(address)}</span>
           <span class="remote-address-copy" aria-hidden="true">${icon('copy')}</span>
         </button>
@@ -257,9 +272,8 @@ window.NXRemote = (() => {
     const fresh = newlyPaired(state, next);
     const previousPair = state.pair;
     if (state.enabled && !next.enabled) pausedAddress=siteAddress(previousPair?.url);
-    // A relay ticket is published asynchronously after the slot is bound.
-    // Obscure the invalid image in place until the new data URL arrives.
-    pendingImage = mode==='relay' && next.enabled && next.issuing && !next.pair
+    // Preserve the image behind the frosted card until the next ticket arrives.
+    pendingImage = !next.enabled || (!next.pair && (next.pending?.length || next.issuing))
       ? previousPair?.qr || pendingImage : null;
     if (next.pair || !next.enabled) expiredPair = null;
     else if (state.pair?.expiresAt && state.pair.expiresAt<=Date.now()/1000) expiredPair = state.pair;
@@ -463,5 +477,5 @@ window.NXRemote = (() => {
     checkIssuance(ctx);
   }
 
-  return {view, enter, tick, leave, handle};
+  return {view, fadeOut, enter, tick, leave, handle};
 })();

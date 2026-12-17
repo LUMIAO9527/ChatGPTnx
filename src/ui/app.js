@@ -526,7 +526,7 @@
     const position=preserve?captureScroll(sheet):null;
     const key=preserve?focusKey(document.activeElement):null;
     const a=data.accounts.find(a=>a.email===ui.email), attr=`data-email="${esc(a?.email||'')}"`;
-    let backAction='back',title='',body='',foot='',cls='',headActions='',footClass='',modal='';
+    let backAction='back',title='',body='',foot='',cls='',headActions='',footClass='';
     switch(ui.page){
       case 'usage': {
         const overview=ui.scope==='all', detail=ui.history.at(-1)?.page==='usage';
@@ -564,7 +564,7 @@
         foot=`<button class="control control--large secondary" data-action="back" ${data.switching?'disabled':''}>返回</button><button class="control control--large primary control--confirmation" data-action="execute-switch" ${attr} ${disabled()}>${ui.switchKind==='relay'?'开始接力':'确认切换'} ${icon('arrow')}</button>`;break;
       }
       case 'remote':
-        ({title,body,cls,headActions,backAction,modal}=window.NXRemote.view());break;
+        ({title,body,cls,headActions,backAction}=window.NXRemote.view());break;
       case 'settings':
         ({title,body,cls}=window.NXViews.settings(viewContext()));break;
       case 'purchase':
@@ -652,11 +652,15 @@
     const oldErrors=preserve?[...sheet.querySelectorAll('#form-error,#credential-error')].map(node=>[node.id,node.textContent]):[];
     const oldFields=[...sheet.querySelectorAll('.field')].map(n=>({node:n,id:n.id,value:n.value,invalid:n.getAttribute('aria-invalid'),focused:n===document.activeElement,start:n.selectionStart,end:n.selectionEnd}));
     const bodyClass=foot&&ui.page!=='update'?`${cls} flow-body`:cls;
-    const markup=pageHead(title,headActions,backAction)+`<div class="sheet-body ${bodyClass}">${statusRegion()}${body}</div>`+(foot?`<footer class="sheet-foot ${footClass}">${foot}</footer>`:'')+modal;
+    const markup=pageHead(title,headActions,backAction)+`<div class="sheet-body ${bodyClass}">${statusRegion()}${body}</div>`+(foot?`<footer class="sheet-foot ${footClass}">${foot}</footer>`:'');
     // Keep shared identity nodes alive across routes. New routes reset input
     // nodes and scroll; passive state refreshes preserve both.
+    const outgoing = ui.page==='remote' && sheet.querySelector('.remote-qr-overlay[data-active="true"]');
+    const content = outgoing && [...outgoing.childNodes];
     patchHTML(sheet,markup,{preserveFields:preserve});
-    syncRemoteDialog(sheet,modal);
+    if (outgoing?.isConnected && outgoing.dataset.active==='false')
+      window.NXRemote.fadeOut(outgoing,content);
+
     syncPanelFocusGuard();
     if(window.NXDataTransfer?.busy(ui.page))sheet.querySelector('.sheet-head [data-action="back"]').disabled=true;
     if(!preserve){const body=sheet.querySelector('.sheet-body');if(body)body.scrollTop=0;}
@@ -1355,31 +1359,7 @@
   for(const event of ['mouseover','focusin'])app.addEventListener(event,e=>{const el=e.target.closest('[data-float-tip]');if(el)floatTip(el);});
   app.addEventListener('mousemove',e=>{const el=e.target.closest('[data-float-tip]');if(el)floatTip(el);});
   for(const event of ['mouseout','focusout'])app.addEventListener(event,e=>{if(e.target.closest('[data-float-tip]')){const tip=$('#float-tip');if(tip){if(window.NXDisclosure)window.NXDisclosure.popup(tip,'');else tip.hidden=true;}}});
-  let remoteReturnFocus;
-  function syncRemoteDialog(sheet,modal) {
-    if (!modal && !remoteReturnFocus) return;
-    if (modal && !remoteReturnFocus) remoteReturnFocus=document.activeElement;
-    for (const node of sheet.querySelectorAll(':scope > .sheet-head,:scope > .sheet-body,:scope > .status-dock'))
-      node.inert=!!modal;
-    if (modal) {
-      if (!document.activeElement.closest('.remote-scrim'))
-        sheet.querySelector('[data-action="remote-deny"]')?.focus({preventScroll:true});
-    } else {
-      if (remoteReturnFocus.isConnected) remoteReturnFocus.focus({preventScroll:true});
-      remoteReturnFocus=null;
-    }
-  }
   document.addEventListener('keydown',async e=>{
-    const dialog=document.querySelector('#sheet:not([hidden]) .remote-scrim');
-    if (dialog) {
-      if (e.key==='Escape') {e.preventDefault();dialog.querySelector('[data-action="remote-deny"]').click();}
-      if (e.key==='Tab') {
-        e.preventDefault();
-        const buttons=dialog.querySelectorAll('button');
-        buttons[document.activeElement===buttons[0]?1:0].focus({preventScroll:true});
-      }
-      return;
-    }
     if(e.key==='Tab'||e.key.startsWith('Arrow'))app.setAttribute('data-keyboard','');
     if(e.key==='Escape'&&ui.resumeClearConfirm){e.preventDefault();cancelResumeClear();return;}
     if(ui.recording){

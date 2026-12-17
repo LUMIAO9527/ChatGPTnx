@@ -455,6 +455,9 @@ check('home usage reveals real sections alongside its context card on entry and 
   e.tick(100);assert.equal(Number(computed(back.content).opacity),1);assert(back.content.style.clipPath.startsWith('inset('));e.tick(300);clean(e);
 });
 check('remote phone and back share the live entry motion in both directions',()=>{
+  assert(!html.includes('remote-scrim'));
+  assert(html.includes('--qr-fade: 200ms cubic-bezier(0.22, 1, 0.36, 1)'));
+  for(const target of ['slot','overlay'])assert(html.includes(`:root:not([data-motion="off"]) .remote-qr-${target}`));
   const e=setup(), addControl=(surface,home)=>{
     const button=e.el('button','control tool',home?214:14,12,28,28);
     button.setAttribute('data-action',home?'remote':'back');surface.head.append(button);return button;

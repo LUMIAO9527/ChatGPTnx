@@ -16,6 +16,7 @@ PROBE=r'''()=>{
    if(r(surface.querySelector('.account-list')).bottom>d.top||d.bottom>r(f).top)problems.push('roster-overlap');
    if(!near(d.height/sy,36)||r(surface.querySelector('.account-list')).height/sy<94)problems.push('compact-dock-size');
  }else if(!home){
+   if(surface.querySelector('.remote-body') && dock.inert)problems.push('remote-dock-inert');
    if(surface.querySelector('.remote-body') && (!near(d.left,b.left+16*sx)||!near(d.right,b.right-16*sx)
       ||!near(d.bottom,b.bottom-12*sy)))problems.push('remote-insets');
    const footer=f&&!f.hidden&&r(f).height>0;

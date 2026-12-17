@@ -8,7 +8,7 @@
   --remote-seg-track: rgb(60 75 97 / .08);
   --remote-seg-thumb: rgb(255 255 255 / .76);
   --remote-field-bg: rgb(255 255 255 / .46);
-  --remote-overlay-bg: rgb(255 255 255 / .80);
+  --remote-overlay-bg: rgb(255 255 255 / .62);
 }
 
 :root[data-appearance="dark"] .sheet[data-page="remote"] {
@@ -19,7 +19,6 @@
   --remote-seg-track: rgb(185 205 233 / .09);
   --remote-seg-thumb: rgb(210 225 245 / .18);
   --remote-field-bg: rgb(18 22 30 / .42);
-  --remote-overlay-bg: rgb(255 255 255 / .84);
 }
 
 :root[data-material="solid"] .sheet[data-page="remote"] {
@@ -80,15 +79,6 @@
   display:inline-block; width:6px; height:6px; margin-right:5px;
   border-radius:50%; background:currentColor; vertical-align:middle;
 }
-.remote-scrim {
-  position:absolute; inset:0; z-index:20; display:grid; place-items:center;
-  padding:18px; background:rgb(9 16 28 / .36);
-}
-.remote-scrim .remote-glass-panel {
-  width:100%; height:auto; min-height:0; padding:18px 16px;
-  background:color-mix(in srgb,var(--status-surface) 92%,transparent);
-  backdrop-filter:blur(20px); box-shadow:var(--status-shadow);
-}
 .remote-address:disabled { opacity:.6; }
 .remote-sharing-stop {
   height: 24px; padding: 0 9px; border-radius: 999px;
@@ -133,7 +123,7 @@
   width: 100%;
 }
 .remote-qr-card {
-  position: relative;
+  position: relative; overflow: clip;
   width: 176px; height: 176px;
   padding: 12px;
   border-radius: 18px;
@@ -151,16 +141,30 @@
   display: block; width: 100%; height: 100%;
   image-rendering: pixelated;
 }
-.remote-qr-card[data-issuing="true"] .remote-qr-slot { filter: blur(8px); opacity: .22; }
-.remote-qr-card[data-expired="true"] .remote-qr-slot { opacity: .28; }
-
+.remote-qr-card:has(.remote-qr-overlay[data-active="true"]) .remote-qr-slot {
+  filter: blur(6px); opacity: .46;
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion="off"]) .remote-qr-card {
+    --qr-fade: 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  :root:not([data-motion="off"]) .remote-qr-slot {
+    transition: filter var(--qr-fade), opacity var(--qr-fade);
+  }
+  :root:not([data-motion="off"]) .remote-qr-overlay {
+    transition: opacity var(--qr-fade), transform var(--qr-fade);
+  }
+}
+.remote-qr-overlay[data-active="false"] {
+  opacity: 0; transform: scale(.97); pointer-events: none;
+}
 .remote-qr-overlay {
   position: absolute; inset: 0; border-radius: inherit;
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
   padding: 14px; text-align: center;
   background: var(--remote-overlay-bg);
-  backdrop-filter: blur(8px) saturate(1.1);
-  -webkit-backdrop-filter: blur(8px) saturate(1.1);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
   color: #181a20;
 }
 .remote-qr-overlay strong { font-size: var(--font-control); font-weight: 620; }
@@ -225,15 +229,23 @@ button.remote-refresh-btn {
 .remote-glass-panel p { margin: 0; font-size: var(--font-small); color: var(--muted); line-height: 1.48; max-width: 240px; }
 
 /* 确认码特写 */
-.remote-pin-code {
-  font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
-  font-size: 27px; font-weight: 680; letter-spacing: 3px; line-height: 1.2;
-  color: var(--ink); padding: 4px 12px; border-radius: 10px;
-  background: var(--surface-2); font-variant-numeric: tabular-nums;
+.remote-confirmation {
+  display: grid; width: 100%; gap: 8px; justify-items: center;
+  grid-template-columns: minmax(0, 1fr);
 }
-.remote-pin-source {
-  font-size: var(--font-small); color: var(--muted);
+.remote-confirmation h3 { margin: 0; font-size: 13px; line-height: 18px; font-weight: 600; }
+.remote-confirmation .remote-pin-code {
+  font: 700 25px/32px Consolas, ui-monospace, monospace;
+  white-space: nowrap; color: #111318;
 }
+.remote-pin-source { font-size: 12px; line-height: 16px; color: #50545c; }
+.remote-decisions { display: flex; gap: 8px; width: 100%; margin-top: 6px; }
+.remote-decisions button {
+  flex: 1; height: 32px; border-radius: 11px; white-space: nowrap;
+  background: #e4e5e8; color: #181818; font-size: 13px; font-weight: 550;
+}
+.remote-decisions [data-action="remote-allow"] { background: #181818; color: white; }
+.remote-decisions button:hover { opacity: .85; }
 
 /* 输入框（中继地址配置） */
 .remote-field {
