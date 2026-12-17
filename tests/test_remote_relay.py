@@ -21,12 +21,47 @@ from nx.remote_relay_crypto import Slot, canonical, encode, identity
 from nx.remote_stream import packet
 
 
+class ProfileChecks(unittest.TestCase):
+    def test_tls_upgrade_and_peer_failures(self):
+        from nx.remote_relay import public_socket,probe_relay
+        origin = 'https://relay.example'
+        with patch('socket.getaddrinfo',return_value=[(2,1,6,'',('8.8.8.8',443))]),patch('socket.socket') as sock:
+            sock.return_value.getpeername.return_value = ('127.0.0.1',443)
+            with self.assertRaises(PermissionError):
+                public_socket(origin)
+            sock.return_value.close.assert_called_once()
+        with patch('nx.remote_relay.public_socket'), patch('ssl.create_default_context') as tls, patch('nx.remote_relay.connect') as connect:
+            tls.return_value.wrap_socket.side_effect = OSError
+            self.assertEqual(len(probe_relay(origin,None,'')['steps']),1)
+            connect.assert_not_called()
+            tls.return_value.wrap_socket.side_effect = None
+            connect.side_effect = PermissionError('redirect')
+            self.assertEqual(len(probe_relay(origin,None,'')['steps']),2)
+            self.assertIsNotNone(connect.call_args.kwargs['sock'])
+            connect.assert_called_once()
+
+    def test_legacy_identity_and_concurrent_saves(self):
+        from concurrent.futures import ThreadPoolExecutor
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        r = Remote(SimpleNamespace(data=root))
+        self.addCleanup(r.close)
+        origins = ['https://one.example','https://two.example']
+        r.configure_relay(origins[0])
+        old = r.relay_identity
+        next(r.root.glob('relay-*.dat')).rename(r.root/'relay.dat')
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(r.configure_relay,origins*2))
+        self.assertEqual(json.loads((r.root/'devices.json').read_bytes())['relay_url'],r.relay_identity['origin'])
+        self.assertEqual(old,identity(r.root,origins[0]))
+        self.assertNotEqual(old['host'],identity(r.root,origins[1])['host'])
+
+
 class RelayHandshake(unittest.TestCase):
     def connection(self,channel='frames'):
         from websockets.client import ClientProtocol
         from websockets.sync.client import ClientConnection
         from websockets.uri import parse_uri
-        with patch('nx.remote_relay.connect',return_value=Mock(subprotocol='nx.relay.v1')) as call:
+        with patch('nx.remote_relay.public_socket'), patch('nx.remote_relay.connect',return_value=Mock(subprotocol='nx.relay.v1')) as call:
             dial('https://relay.example.com',channel)
         url, = call.call_args.args
         options = call.call_args.kwargs
@@ -122,9 +157,28 @@ class Relay(unittest.TestCase):
         with patch('nx.remote.threading.Thread'):
             r.start()
         self.assertEqual(json.loads(path.read_text()),
-                         dict(old,id_scheme=3,preferred_mode='',relay_url='',revoked=[]))
+                         dict(old,id_scheme=3,private=None,generations={},relay_profile='default',preferred_mode='',relay_url='',revoked=[]))
         self.assertFalse(r.routes)
         self.assertTrue(r.enabled)
+
+    def test_profile_commit(self):
+        r = self.r
+        with patch('nx.remote.private_json',side_effect=OSError),self.assertRaises(OSError):
+            r.configure_relay('https://new.example')
+        self.assertIs(r.routes['relay'],self.route)
+        self.assertTrue(r.auth.sessions)
+        r.configure_relay('https://new.example')
+        original = r.relay_identity
+        r.configure_relay('')
+        self.assertIsNone(r.relay_identity)
+        r.configure_relay('https://new.example')
+        self.assertEqual(original,r.relay_identity)
+
+    def test_public_only(self):
+        from nx.remote_relay import public_socket
+        for addr in ('127.0.0.1','169.254.169.254','10.0.0.1','::ffff:8.8.8.8','::1','224.0.0.1'):
+            with patch('socket.getaddrinfo',return_value=[(('8.8.8.8',443),),((addr,443),)]),self.assertRaises(PermissionError):
+                public_socket('https://example.org')
 
     def test_origin_and_identity(self):
         for url in ['http://example.com','https://example.com?q','https://x@example.com',
@@ -139,9 +193,23 @@ class Relay(unittest.TestCase):
         # paired against the previous address is released here.
         self.assertFalse(r.auth.sessions)
         self.assertEqual(identity(r.root,origin),r.relay_identity)
-        (r.root/'relay.dat').write_text(json.dumps(r.relay_identity))
+        next(r.root.glob('relay-*.dat')).write_text(json.dumps(r.relay_identity))
         with self.assertRaises(PermissionError):
             identity(r.root,origin)
+
+    def test_turn_scope_and_expiry(self):
+        from nx.remote_relay import issued_turn
+        def check(url,ttl=600):
+            pair = [[dict(urls=[url],username=f'{int(time.time())+ttl}:{i}',credential='fixture')] for i in range(2)]
+            self.assertEqual(issued_turn(self.r.relay_url,pair),pair)
+        tcp = 'turn:relay.example.com:3478?transport=tcp'
+        check(tcp)
+        check('turns:relay.example.com:5349?transport=tcp')
+        for value in ['stun:relay.example.com',tcp.replace('tcp','udp'),tcp.replace('relay.example.com','localhost')]:
+            with self.assertRaises(PermissionError):
+                check(value)
+        with self.assertRaises(PermissionError):
+            check(tcp,-1)
 
     def test_disconnect_revokes_only_window_and_pending(self):
         self.route.issue()

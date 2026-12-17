@@ -4,7 +4,7 @@
 
 ## 安装与登记
 
-1. 在电脑「远程连接 → 云中继」填写独立的 HTTPS 来源（例如 `https://relay.example.com`，可带端口），保存后会自动连接。若服务器尚未登记电脑，在连接失败后复制登记信息。内容是主机 ID 到密钥 SHA-256 摘要的 JSON。原始密钥由当前 Windows 用户的 DPAPI 保护，更改地址后重新登记。不要把二维码、扫码链接或本地凭据文件发送给管理员。
+1. 打开「设置 → 远程连接 → 云中继 → 自建中继」，填写公网 HTTPS 来源（例如 `https://relay.example.com`，可带端口）。测试连接可检查公网地址、证书和 WSS。保存后点击「复制电脑登记信息」。内容是主机 ID 到密钥 SHA-256 摘要的 JSON。原始密钥由当前 Windows 用户的 DPAPI 保护，每个来源独立登记。切换来源或恢复默认会使该线路的旧二维码和配对失效。登记完成后，在扫码页选择云中继，手机扫码后仍须电脑批准。不要把二维码、扫码链接或本地凭据文件发送给管理员。
 2. 在 Linux systemd 主机准备受信的 Node 22、npm、curl、ss 和 runuser。从完整源码目录运行 `sudo sh tools/nx-relay/install.sh https://relay.example.com`。确保 sudo 的 PATH 含相同 Node 和 npm。脚本复制独立 Node，使用锁文件安装 ws，优先使用 npm 缓存。把登记信息合并至 `/opt/nx-relay/etc/hosts.json`，保持 root:nx-relay、0640，以 `sudo systemctl kill --kill-whom=main --signal=HUP nx-relay` 重新读取。空对象拒绝所有主机，移除或替换条目会断开对应连接。非法表保留上一次有效配置。
 3. 设置 DNS、可信证书和 443 入口，按 Caddyfile.example 或 nginx.example 配置专用站点。关闭访问、错误明细和调试日志，禁用缓存及请求体落盘。仅由可信反代覆盖 X-NX-Client-IP，中继忽略转发链。检查环回 `http://127.0.0.1:18767/healthz` 返回 ok，外网不能直连该端口或健康页。在桌面选择「云中继」后自动连接并显示二维码，扫码并比对两端确认码。
 

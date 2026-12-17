@@ -15,6 +15,7 @@ window.NXRemote = (() => {
     relay_certificate:['无法验证中继证书','请检查中继地址与证书。'],
     relay_identity:['请重新保存中继地址','本地登记凭据不可用。'],
     tailscale_disabled:['Tailscale 未启用','手机和电脑需加入同一私网。'],
+    private_offline:['私网未就绪','请检查网卡、地址与端口。'],
     tailscale_missing:['电脑未安装 Tailscale',''],
     tailscale_offline:['Tailscale 私网未就绪','确认两端已加入同一私网，且 10000 端口空闲。'],
     route_busy:['远程端口被占用','请关闭 10000 端口的其他服务或公网访问。'],
@@ -29,7 +30,7 @@ window.NXRemote = (() => {
   let editing = null, removing = null, running = null, polling = false, generation = 0;
   let error = '', mode = 'tailscale', waitingForRoute = false;
   let freshDevice = '', freshTimer = 0;
-  let configuring=false, pausedAddress='';
+  let pausedAddress='';
   const methods = Object.entries(laneNames);
   const routeActions = {tailscale_disabled:['启用','enable-tailscale']};
 
@@ -54,7 +55,7 @@ window.NXRemote = (() => {
   function enter(ctx) {
     if (state.enabled) state = {...state, desktop:'connecting', routes:{relay:'network',tailscale:'network',wifi:'network'},pair:null};
     mode = state.preferred_mode || mode;
-    configuring=false;
+
     waitingForRoute = true;
     return perform(ctx,'enter');
   }
@@ -91,7 +92,7 @@ window.NXRemote = (() => {
     return 'off';
   }
   function routeChoices(locked) {
-    const options = methods.map(([id,label])=>[id,label,routeDot(id)]);
+    const options = methods.map(([id,label])=>[id,id==='tailscale'&&state.private?'自定义私网':label,routeDot(id)]);
     const disabled = state.enabled ? locked : 'disabled';
     return segmented({label:'选择连接方式', action:'remote-mode', options,
       value: mode || 'tailscale', className:'remote-routes', attrs:`data-disabled="${!state.enabled}"`, disabled});
@@ -201,13 +202,9 @@ window.NXRemote = (() => {
       return panel('desktop',title,esc(hint));
     }
     const relay = mode==='relay';
-    if (relay && (configuring || !state.relay_url)) {
-      return panel('globe','配置中继地址',
-        `<p>请先在自有服务器上部署自托管 HTTPS 中继服务，再填写服务地址。</p>
-        <input id="relay-url" class="remote-field" type="url" maxlength="265" aria-label="中继地址"
-          placeholder="https://relay.example.com" value="${esc(state.relay_url||'')}">`,
-        (state.relay_url?command('取消','cancel-config',locked):'')+command('保存地址','configure-relay',locked,primary));
-    }
+    const settings = '<button class="connection-link" data-action="connection" data-value="'+mode+'">打开连接设置</button>';
+    if (relay && !state.relay_url)
+      return panel('globe','配置中继地址','<p>官方中继待开通，可使用自建中继。</p>',settings);
     const pair = currentPair();
     const reason = state.routes?.[mode];
     if (pair || state.issuing || (relay && reason==='relay_connecting') || (locked && reason==='ready'))
@@ -220,7 +217,7 @@ window.NXRemote = (() => {
         +command('重新连接','pair',locked,primary);
     } else if (canPair()) actions = command('生成二维码','pair',locked,primary);
     else actions = (routeActions[reason]?command(...routeActions[reason],locked):'')+command('重新检测','check',locked,primary);
-    return panel('warning',title,'<p>'+esc(hint)+'</p>'+(relay?command('修改地址','config',locked):''),actions);
+    return panel('warning',title,'<p>'+esc(hint)+'</p>'+(mode!=='wifi' && reason!=='ready'?settings:''),actions);
   }
 
   function scan(pair,locked) {
@@ -230,7 +227,7 @@ window.NXRemote = (() => {
     const failed = !!pair && !qr;
     const warn = !!pair && !expired && left<=30;
     const address = state.enabled ? siteAddress(pair?.url) : pausedAddress;
-    const hint = {relay:'自托管加密中继',wifi:'HTTP 明文 · 仅限可信局域网',tailscale:'需加入同一 Tailscale 私网'}[mode];
+    const hint = {relay:'自托管加密中继',wifi:'HTTP 明文 · 仅限可信局域网',tailscale:state.private?'HTTP 明文 · 仅限可信私网':'需加入同一 Tailscale 私网'}[mode];
     let overlay = confirmation(locked);
     if (!state.enabled) overlay = `
       ${icon('pause')}<strong>远程连接已暂停</strong>
@@ -313,7 +310,7 @@ window.NXRemote = (() => {
       const timer = root.querySelector('.remote-qr-timer');
       if (timer) timer.dataset.warn = String(warn);
     }
-    if (running || polling || configuring || document.activeElement?.id==='relay-url') return;
+    if (running || polling) return;
     const epoch = generation;
     polling = true;
     try {
@@ -336,7 +333,7 @@ window.NXRemote = (() => {
   }
 
   function leave(api) {
-    configuring=false;
+
     clearTimeout(pollTimer);
     ++generation;
     const close = state.pair || running || mode==='relay';
@@ -362,17 +359,9 @@ window.NXRemote = (() => {
     if (running) return;
     error = '';
     if (action==='allow'||action==='deny') return perform(ctx,action,{id});
-    if(action==='config'||action==='cancel-config'){
-      configuring=action==='config';waitingForRoute=false;ctx.render();return;
-    }
     if(action==='registration')return ctx.copy(button,state.registration);
-    if(action==='configure-relay'){
-      const relay_url=root.querySelector('#relay-url').value.trim();
-      configuring=false;expiredPair=null;waitingForRoute=false;
-      return perform(ctx,action,{relay_url});
-    }
     if (action==='toggle') {
-      configuring=false;
+
       expiredPair=null;
       if (!state.enabled) return enter(ctx);
       waitingForRoute=false;
@@ -385,11 +374,11 @@ window.NXRemote = (() => {
 
       // Commit the selected lane and its card together when the bridge replies.
       // Until then the previous lane stays labelled correctly and inert.
-      if (!configuring && currentPair() && (state.routes[nextMode]==='ready' ||
+      if (currentPair() && (state.routes[nextMode]==='ready' ||
           (nextMode==='relay' && state.relay_url))) {
         return perform(ctx,'pair',{mode:nextMode});
       }
-      configuring=false;mode=nextMode;
+      mode=nextMode;
       expiredPair=null;
       waitingForRoute=mode!=='relay'&&!canPair();
       if (canPair() || (mode==='relay' && state.relay_url)) return perform(ctx,'pair',{mode});
@@ -449,7 +438,7 @@ window.NXRemote = (() => {
         mode=next.preferred_mode || (next.relay_url?'relay':methods.find(([id])=>next.routes?.[id]==='ready')?.[0]||'relay');
         waitingForRoute=mode!=='relay';
       }
-      reconnectRelay=mode==='relay' && !!next.relay_url && !next.issuing && next.pair?.mode!=='relay' && (['enter','configure-relay'].includes(action) || (action==='deny'&&!next.pair));
+      reconnectRelay=mode==='relay' && !!next.relay_url && !next.issuing && next.pair?.mode!=='relay' && (action==='enter' || (action==='deny'&&!next.pair));
       if(reconnectRelay && !message)next.routes={...next.routes,relay:'relay_connecting'};
       if(mode==='relay')waitingForRoute=false;
       setState(next, ctx);

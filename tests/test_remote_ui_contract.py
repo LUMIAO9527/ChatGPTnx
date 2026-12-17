@@ -12,6 +12,14 @@ from build_explorer import build_explorer
 
 
 class RemoteDesktopPageContracts(unittest.TestCase):
+    def test_settings_entry(self):
+        main = (ROOT/'src/ui/views/remote.js').read_text(encoding='utf-8')
+        self.assertNotIn('relay-url',main)
+        self.assertIn('打开连接设置',main)
+        settings = (ROOT/'src/ui/views/settings.js').read_text(encoding='utf-8')
+        for marker in ('复制电脑登记信息','恢复默认','手动直连','测试连接','远程连接'):
+            self.assertIn(marker,settings)
+
     def test_scan_and_devices_share_one_view(self):
         source = (ROOT / 'src/ui/views/remote.js').read_text(encoding='utf-8')
         for marker in ('remote-qr-meta', 'remote-qr-timer', 'remote-qr-overlay', 'remote-power',

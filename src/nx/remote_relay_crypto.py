@@ -25,6 +25,7 @@ def decode(value):
 
 
 def canonical(url):
+    require(isinstance(url,str) and len(url)<=267 and url.isascii())
     if not url:
         return ''
     parts = urlsplit(url)
@@ -39,8 +40,15 @@ def canonical(url):
 
 
 def identity(root, origin, create=False):
-    path = root/'relay.dat'
-    if create:
+    path = root/('relay-'+hashlib.sha256(origin.encode()).hexdigest()+'.dat')
+    legacy = root/'relay.dat'
+    if not path.exists() and legacy.exists():
+        raw = credentials.assert_safe_path(legacy).read_bytes()
+        require(json.loads(raw).get(credentials.FORMAT_KEY)==1)
+        previous = json.loads(credentials.decode_credential_bytes(raw))
+        if previous['origin']==origin:
+            path = legacy
+    if create and not path.exists():
         row = dict(origin=origin, host=secrets.token_urlsafe(16), secret=secrets.token_urlsafe(32))
         credentials.write_credential_bytes(path,json.dumps(row).encode())
     raw = credentials.assert_safe_path(path).read_bytes()

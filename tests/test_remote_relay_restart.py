@@ -103,6 +103,8 @@ class Restart(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         backend, front = port(), port()
+        self.enterContext(patch('nx.remote_relay.public_socket',
+                                side_effect=lambda _:socket.create_connection(('127.0.0.1',front),4)))
         origin = f'https://127.0.0.1:{front}'
         bridge = Mock()
         remote = self.machine(root, resources, bridge)
