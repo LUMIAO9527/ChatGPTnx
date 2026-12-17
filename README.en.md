@@ -157,6 +157,6 @@ build.cmd
 
 <div align="center">
 
-[Latest Release](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [MIT License](LICENSE)
+[Latest Release](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Offline Demo](ChatGPTnx-v2.2.1.html) · [MIT License](LICENSE)
 
 </div>

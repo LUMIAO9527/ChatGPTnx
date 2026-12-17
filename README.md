@@ -153,6 +153,6 @@ build.cmd
 
 <div align="center">
 
-[下载最新版](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest) · [使用说明](USAGE.md) · [自托管云中继](tools/nx-relay/README.md) · [更新记录](CHANGELOG.md) · [MIT 许可](LICENSE)
+[下载最新版](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest) · [使用说明](USAGE.md) · [自托管云中继](tools/nx-relay/README.md) · [更新记录](CHANGELOG.md) · [离线演示](ChatGPTnx-v2.2.1.html) · [MIT 许可](LICENSE)
 
 </div>
