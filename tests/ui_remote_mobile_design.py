@@ -53,7 +53,11 @@ def run_theme(browser, theme, out):
             assert page.locator('select').count() == 0
             assert page.locator('.hub-head').bounding_box()['height'] == 60
             assert 'Wi-Fi' in page.inner_text('#link')
-            assert page.locator('.target-item .tag.brand').count() == 1
+            assert page.locator('.target-item .target-sub').all_inner_texts()==['主屏桌面','扩展屏幕']
+            assert not page.is_visible('#resumeCard')
+            assert '远程工作区' not in page.inner_text('body')
+            assert page.is_visible('.hub-brand #link')
+            assert rect(page,'.nx-mark')['width']==38 and page.locator('.target-ico svg').evaluate_all('els=>els.every(e=>e.getBoundingClientRect().width===21)')
 
             def snap(name):
                 page.wait_for_timeout(240)
@@ -86,6 +90,10 @@ def run_theme(browser, theme, out):
             last=rect(page,'#panel .kv-grid')
             assert last['y']+last['height']<=844
             assert page.inner_text('#view')=='← 返回'
+            assert page.inner_text('#consoleTitle')=='控台' and page.is_visible('#panel .usage-summary')
+            assert '12,345' in page.inner_text('#panel .usage-summary')
+            assert not page.locator('#ovBodyAcct .usage-summary').count()
+            page.eval_on_selector('#panel','e=>e.scrollTop=0')
             snap('02-console')
             page.click('#panel .btn-cfm-cancel:visible')
             page.click('#view')
@@ -98,13 +106,15 @@ def run_theme(browser, theme, out):
             assert bar['height']==54 and bar['y']==778
             assert abs(rect(page,'#plane canvas')['width']-stage['width'])<1
             assert all(rect(page,q)['width']>=72 and rect(page,q)['height']>=44 for q in ('#anchorDrag','#anchorScroll'))
-            assert all(page.is_visible('#'+i) for i in ('pick','mode','keyboard','shortcuts','keys'))
+            assert all(page.is_visible('#'+i) for i in ('pick','mode','keyboard','shortcuts'))
             assert not page.is_visible('#end')
             assert page.locator('#control').inner_text()=='停止'
             assert page.evaluate('getComputedStyle(document.body).backgroundColor')=={
                 'light':'rgb(241, 243, 245)','dark':'rgb(10, 11, 14)'}[theme]
             assert 'transform' in page.eval_on_selector('#keyboard','e=>getComputedStyle(e).transitionProperty')
-            assert page.locator('#bar button:visible').all_inner_texts()==['切窗','键盘','快捷键','控台']
+            assert page.locator('#bar button:visible').all_inner_texts()==['切窗','键盘','快捷键']
+            assert rect(page,'.c-target svg')['width']==20
+            assert page.locator('#bar svg').evaluate_all('els=>els.length===3 && els.every(e=>e.getBoundingClientRect().width===22)')
             snap('03-portrait')
             cdp=page.context.new_cdp_session(page)
             def touch(kind,*points):
@@ -197,8 +207,11 @@ def run_theme(browser, theme, out):
             assert layout(page)==before
             page.click('#keyboard')
             assert page.is_visible('#draftInput:focus') and not page.is_visible('#shortcutSheet')
-            assert 60<=rect(page,'#kbdSheet')['height']<=76
+            assert rect(page,'#kbdSheet')['height']==56
+            expanded=rect(page,'#stage')
+            assert abs(expanded['y']+expanded['height']+10-rect(page,'#kbdSheet')['y'])<1
             snap('04-keyboard-bar')
+            keyboard_layout=layout(page)
             assert page.locator('textarea#draftInput[enterkeyhint=send]').count()==1
             page.evaluate('''()=>{
               const d=document.querySelector('#draftInput');
@@ -225,7 +238,7 @@ def run_theme(browser, theme, out):
             page.click('.btn-draft-fill')
             page.wait_for_selector('#draftInput:placeholder-shown')
             assert [m['value'] for m in remote.messages if m['type'] in ('text','key')][-1]=='保留'
-            assert layout(page)==before
+            assert layout(page)==keyboard_layout
             page.fill('#draftInput','拒收保留')
             page.evaluate('''()=>{
               const deliver=testCtl.onmessage;
@@ -246,7 +259,7 @@ def run_theme(browser, theme, out):
             assert page.locator('#shortcutSheet [data-key]').count()==15
             page.wait_for_selector('#notice',state='hidden')
             snap('05-shortcuts')
-            page.click('#keys')
+            page.click('[aria-controls=overlaySheet]:visible')
             assert page.inner_text('#full')=='全屏'
             snap('06-overlay')
             page.click('.anchor-swap')
@@ -265,7 +278,7 @@ def run_theme(browser, theme, out):
             assert page.is_enabled('#keyboard') and layout(page)==before
             assert page.evaluate("originalPlane===document.querySelector('#plane canvas')")
             assert sum(m['type']=='leave' for m in remote.messages)==leaves
-            page.click('#keys')
+            page.click('[aria-controls=overlaySheet]:visible')
             page.click('#full')
             page.wait_for_selector('#screen:is(:fullscreen,.immersive)')
             page.click('#mDirect')
@@ -275,15 +288,17 @@ def run_theme(browser, theme, out):
             page.wait_for_selector('#filmstripTray')
             page.click('#pick')
             assert not page.is_visible('#filmstripTray')
-            page.click('#keys')
+            page.click('[aria-controls=overlaySheet]:visible')
             page.click('#full')
             page.wait_for_timeout(250)
             assert not page.evaluate("document.querySelector('#screen').matches(':fullscreen,.immersive')")
             page.set_viewport_size(dict(width=844,height=390))
             page.wait_for_selector('#end')
-            assert page.locator('#bar button:visible').all_inner_texts()==['切窗','键盘','快捷键','控台','停止']
+            assert page.locator('#bar button:visible').all_inner_texts()==['切窗','键盘','快捷键','停止']
+            hud=rect(page,'.ls-hud')
+            assert hud['height']==26 and hud['y']+hud['height']<=rect(page,'#plane')['y']
             snap('07-landscape')
-            page.click('#keys')
+            page.click('[aria-controls=overlaySheet]:visible')
             assert page.eval_on_selector('#ovBodyDiag','''e=>{
               e.scrollTop=e.scrollHeight;
               return e.scrollTop>0 && document.querySelector('#accountPeek button').getBoundingClientRect().bottom<=e.getBoundingClientRect().bottom;
@@ -302,12 +317,17 @@ def run_theme(browser, theme, out):
             page.click('#end')
             page.set_viewport_size(dict(width=390,height=844))
             page.wait_for_selector('#viewHubHome')
-            page.evaluate('''()=>{window.fetch=async()=>{throw Error("Failed to fetch")};testCtl.close()}''')
+            page.evaluate('''()=>{window.savedFetch=fetch;window.fetch=async()=>{throw Error("Failed to fetch")};testCtl.close()}''')
             page.wait_for_selector('#stateCard:has-text("网络连接失败，请稍后重试")')
             assert not page.inner_text('#notice')
             assert page.inner_text('body').count('网络连接失败，请稍后重试')==1
+            assert page.is_visible('#stateCard #retry') and not page.is_visible('#refresh')
             if theme=='light':
-                snap('08-offline-error')
+                snap('08-offline')
+            page.evaluate('window.fetch=window.savedFetch')
+            page.click('#retry')
+            page.wait_for_selector('#link.live')
+            page.wait_for_selector('#choices button')
             assert not errors, errors
         except Exception:
             print(errors, page.locator('body').inner_text()[:300])

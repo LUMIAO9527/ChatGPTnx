@@ -29,6 +29,8 @@ class Demo(Remote):
             for label,remaining,delay in [('5h',quota,7200),('周',quota-10,86400)]])
             for i,(name,quota) in enumerate([('研究',62),('日常',88),('备用',41)])]
         return dict(revision=1,quotaUpdatedAt=now,accounts=accounts,current=accounts[0],nextId='1',
+                    usage=dict(today=12345,week=84321,agents={'codex':60000,'claude':24321},
+                               costs=[dict(currency='USD',min='1.23',max='1.23',partial=False)]),
                     switching={'active':False},resume=dict(enabled=True,autoRelay=True,
                     latest=dict(label='正在接续',updatedAt=now,done=2,failed=1,blocked=1,waiting=1,total=5)))
 

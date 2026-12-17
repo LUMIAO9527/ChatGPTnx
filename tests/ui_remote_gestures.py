@@ -77,7 +77,7 @@ def run(browser, width, height, native):
         msg=messages('move')[-1]
         actual=[msg['x'],msg['y']]
         check('move',near(actual,expected),actual=actual,expected=expected,track=[l,t,w,h],stage=box('pad'))
-        page.tap('#keys')
+        page.tap('[aria-controls=overlaySheet]:visible')
         page.tap('#full')
         page.wait_for_timeout(240)
         assert full()
@@ -91,7 +91,7 @@ def run(browser, width, height, native):
             page.tap('#mode')
         pos=tap_at(.70,.75)
         check('explicit',near(pos,[msg['x'],msg['y']]) and page.locator('#pointer:visible').count()==1,actual=pos)
-        page.tap('#keys')
+        page.tap('[aria-controls=overlaySheet]:visible')
         page.tap('#full')
         page.wait_for_timeout(180)
         check('restore',page.is_visible('#pointer') and not full())
@@ -155,6 +155,7 @@ def run(browser, width, height, native):
             visualViewport.dispatchEvent(new Event('resize'))}""")
         page.wait_for_timeout(80)
         assert page.evaluate("Math.abs(kbdSheet.getBoundingClientRect().bottom-visualViewport.height)<=5")
+        assert page.evaluate("Math.abs(stage.getBoundingClientRect().bottom+10-kbdSheet.getBoundingClientRect().top)<=1")
         page.keyboard.insert_text('test')
         page.evaluate("""()=>{delete visualViewport.height;visualViewport.dispatchEvent(new Event('resize'))}""")
         page.wait_for_timeout(180)
@@ -165,7 +166,7 @@ def run(browser, width, height, native):
         check('keyboard',page.is_visible('#kbdSheet') and not page.is_visible('#trackpad') and
               page.evaluate("document.activeElement.tagName==='BODY'") and not messages('text') and page.input_value('#draftInput')=='test',texts=[m['value'] for m in messages('text')],focus=page.evaluate('document.activeElement.tagName'))
         count=len(messages('acquire'))
-        page.click('#keys')
+        page.click('[aria-controls=overlaySheet]:visible')
         page.click('#ovTabAcct')
         assert page.is_visible('#ovBodyAcct') and len(messages('acquire'))==count
         page.click('.sh-close')
@@ -205,7 +206,7 @@ def run(browser, width, height, native):
         # A Back already queued at selection must not combine with a
         # two-entry traversal and go past the remote page to #prior.
         for order,target in [('select-back','second'),('back-select','fixture')]:
-            page.tap('#keys')
+            page.tap('[aria-controls=overlaySheet]:visible')
             page.tap('#full')
             page.wait_for_timeout(220)
             page.tap('#pick')
@@ -228,7 +229,7 @@ def run(browser, width, height, native):
         page.wait_for_selector('#work.direct')
         page.tap('#pad')
         page.wait_for_selector('#pointer',state='hidden')
-        page.tap('#keys')
+        page.tap('[aria-controls=overlaySheet]:visible')
         page.tap('#full')
         page.wait_for_timeout(220)
         page.tap('#mode')

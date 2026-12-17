@@ -279,13 +279,14 @@ export function viewport(send,discardMove,release){
 }
 
 export function tools(cancel,film,diagnose){
-  const page=$('#screen'),layers={pick:'filmstripTray',keyboard:'kbdSheet',shortcuts:'shortcutSheet',keys:'overlaySheet'};
+  const page=$('#screen'),layers={pick:'filmstripTray',keyboard:'kbdSheet',shortcuts:'shortcutSheet'};
   function close(){
     cancel();
     for(const [btn,id] of Object.entries(layers)){
       $('#'+btn).classList.remove('active');
       $('#'+id).classList.add('hidden');
     }
+    $('#overlaySheet').classList.add('hidden');
     page.classList.remove('choosing');
     $('#draftInput').blur();
     for(const b of document.querySelectorAll('.confirm-bar'))b.hidden=true;
@@ -297,8 +298,13 @@ export function tools(cancel,film,diagnose){
     $('#'+id).classList.remove('hidden');$('#'+btn).classList.add('active');
     if(btn==='keyboard')$('#draftInput').focus({preventScroll:true});
     if(btn==='pick'){page.classList.add('choosing');film()}
-    if(btn==='keys'){$('#ovTabDiag').click();diagnose()}
   };
+  function openDiagnostics(){
+    close();
+    $('#overlaySheet').classList.remove('hidden');
+    $('#ovTabDiag').click();
+    diagnose();
+  }
   $('.sh-close').onclick=close;
   for(const tab of ['Diag','Acct'])$('#ovTab'+tab).onclick=()=>{
     for(const name of ['Diag','Acct']){
@@ -314,5 +320,5 @@ export function tools(cancel,film,diagnose){
     try{await page.requestFullscreen()}
     catch{page.classList.add('immersive')}
   };
-  return close;
+  return {close,openDiagnostics};
 }

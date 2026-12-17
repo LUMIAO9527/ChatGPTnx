@@ -26,6 +26,20 @@ function quota(w,mini){
     {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})+' 重置':'—'));
   return box;
 }
+function usageCard(usage){
+  const card=el('card usage-summary'),number=n=>n?.toLocaleString('zh-CN')??'—';
+  const names={codex:'Codex',claude:'Claude',dsh:'DSH',antigravity:'Antigravity',
+    zcode:'ZCode',opencode:'OpenCode',copilot:'Copilot',gemini:'Gemini'};
+  const costs=usage?.costs.map(c=>(c.currency==='USD'?'$':'¥')+c.min+
+    (c.min===c.max?'':'–'+c.max)+(c.partial?'（部分）':'')).join(' · ');
+  for(const [label,value] of [['今日 Token',number(usage?.today)],['近 7 日 Token',number(usage?.week)],['近 7 日估算费用',costs||'—']]){
+    const line=el('');
+    line.append(el('',label,'span'),el('',value,'strong'));
+    card.append(line);
+  }
+  if(usage)card.append(el('',Object.entries(usage.agents).map(([k,v])=>names[k]+' '+number(v)).join(' · '),'small'));
+  return card;
+}
 export function render(s,write,post,refresh,info){
   const a=s.current,r=s.resume;
   const peek=$('#accountPeek');
@@ -83,13 +97,14 @@ export function render(s,write,post,refresh,info){
     for(const g of [r.active,r.latest].filter(Boolean)){
       const stats=el('handoff-note stats',clock(g.updatedAt)+' · '+g.label);
       for(const [k,v] of Object.entries({done:'完成',failed:'失败',blocked:'受阻',waiting:'等待'})){
-        const stat=el('',v,'small');stat.append(el('',String(g[k]),'strong'));stats.append(stat);
+        const stat=el('','· '+v+' ','small');stat.append(el('',String(g[k]),'strong'));stats.append(stat);
       }
       card.append(stats);
     }
     if(!r.active&&!r.latest)card.append(el('handoff-note',r.unavailable?'暂时无法读取':'暂无接续记录'));
     panel.append(card);
     if(overview){
+      panel.append(el('sec-title','用量统计'),usageCard(s.usage));
       const grid=el('card kv-grid');
       for(const [key,value] of Object.entries(info)){
         const cell=el('kv');cell.append(el('kv-k',key),el('kv-v',value));grid.append(cell);

@@ -186,16 +186,16 @@ def mobile(browser,theme,out):
                 else:
                     assert stage['x']+stage['width']<=track['x']
             page.click('#keyboard')
-            page.click('#keys')
+            page.click('[aria-controls=overlaySheet]:visible')
             page.click('#full')
             page.wait_for_selector('#screen:is(:fullscreen,.immersive)')
             page.wait_for_timeout(250)
             page.screenshot(path=out/f'mobile-immersive-{theme}.png')
-            page.click('#keys')
+            page.click('[aria-controls=overlaySheet]:visible')
             page.click('#full')
             page.wait_for_selector('#bar')
             page.click('#keyboard')
-            assert page.evaluate("document.activeElement.tagName==='TEXTAREA'&&document.querySelector('#trackpad').offsetHeight&&document.querySelector('#pad').offsetHeight>0")
+            assert page.evaluate("document.activeElement.tagName==='TEXTAREA'&&!document.querySelector('#trackpad').offsetHeight&&document.querySelector('#pad').offsetHeight>0")
             page.evaluate("""()=>{
               const f=document.activeElement;
               for(let i=0;i<2;i++){
@@ -215,8 +215,9 @@ def mobile(browser,theme,out):
                   return [top,height];
                 })""")
             page.wait_for_timeout(350)
-            before=layout()
             page.click('#shortcuts')
+            page.wait_for_timeout(150)
+            before=layout()
             page.click('#more')
             page.wait_for_selector('#notice:has-text("未提交")')
             assert page.eval_on_selector('#notice','e=>getComputedStyle(e).position')=='absolute'

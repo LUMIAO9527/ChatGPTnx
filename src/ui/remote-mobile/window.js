@@ -80,7 +80,7 @@ export function windows(socket,command,note){
   let closing,leaving=false,frames,frame,lease,seq=0,choices=[],active='',ack,watch;
   let suspended=false,selected='',caps={},route,privateMode=false,permitted=false,pipeline,rate,started=0,count=0;
   const video=$('video'),catalog=directory(select,refresh),receipts=new Map();
-  const close=tools(()=>view.cancel(),catalog.film,diagnose);
+  const {close,openDiagnostics}=tools(()=>view.cancel(),catalog.film,diagnose);
   async function diagnose(){
     const sample=frame,rtt=rtcLive?await player.rtt():undefined;
     if(!sample||!frame||sample.epoch!==frame.epoch){
@@ -102,7 +102,7 @@ export function windows(socket,command,note){
     for(const b of document.querySelectorAll('.c-state-pill,.ls-pill:last-child')){
       b.lastElementChild.textContent=text;
       b.firstElementChild.className='dot '+(permitted?'ok pulse':'warn');
-      b.onclick=()=>{if(!resume.hidden&&!privateMode)resume.click();else $('#keys').click()};
+      b.onclick=()=>{if(!resume.hidden&&!privateMode)resume.click();else openDiagnostics()};
     }
   }
   function privacy(value){
@@ -135,7 +135,10 @@ export function windows(socket,command,note){
   function listHint(text){
     $('#hint').textContent=text;
     $('#stateCard').hidden=!!choices.length;
-    $('#stateCard').textContent=text;
+    $('#stateText').textContent=text;
+    $('#retry').hidden=true;
+    refresh.hidden=false;
+    if(!choices.length)$('#stateCard').append(refresh);
     refresh.classList.toggle('spin',refresh.hasAttribute('aria-busy'));
   }
   function finishList(text){
@@ -389,7 +392,7 @@ export function windows(socket,command,note){
     pipeline=null;rate=null;started=count=0;
     document.querySelectorAll('.diag-v').forEach(e=>e.textContent='—');
     annex?.reset();annex=null;
-    player.close();rtcLive=false;page.classList.remove('keys','immersive','choosing');
+    player.close();rtcLive=false;page.classList.remove('immersive','choosing');
     if(document.fullscreenElement===page)document.exitFullscreen().catch(()=>{});
     control=target=rendered=followId=attempt=null;bound=false;requested=false;masked=false;capsule.hidden=true;clearInterval(countdown);
     if(page.hidden&&!disconnected){

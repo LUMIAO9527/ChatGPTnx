@@ -16,9 +16,11 @@ function note(message,persistent=false){
   const card=$('#stateCard');
   if(persistent||!online){
     card.hidden=false;
-    card.textContent=text||'正在连接电脑…';
+    $('#stateText').textContent=text||'正在连接电脑…';
+    $('#retry').hidden=text!=='网络连接失败，请稍后重试';
+    $('#refresh').hidden=true;
   }
-  toast.textContent=persistent||(!card.hidden&&card.textContent===text)?'':text;
+  toast.textContent=persistent||!online||(!card.hidden&&$('#stateText').textContent===text)?'':text;
   if(toast.textContent)noticeTimer=setTimeout(()=>toast.textContent='',3500);
 }
 const theme=matchMedia('(prefers-color-scheme: dark)');
@@ -85,7 +87,9 @@ function tab(show){
   $('#view').hidden=show;
   $('#home').hidden=!show;
   $('.hub-brand').hidden=!show;
-  $('#hubSub').textContent=show?'远程工作区':'账号额度与远程会话';
+  $('#consoleTitle').hidden=show;
+  if(show)$('#hubTitle').after($('#link'));
+  else $('#consoleTitle').after($('#link'));
   if(online){if(show)win.open();else refreshStatus()}
 }
 $('#home').onclick=()=>tab(false);$('#view').onclick=()=>tab(true);
@@ -143,6 +147,11 @@ async function recover(){
     else session=null;
   }
 }
+$('#retry').onclick=()=>{
+  clearTimeout(retry);
+  if(session)recover();
+  else start().catch(e=>note(e,true));
+};
 function hide(){disconnect(ws,false)}
 addEventListener('pagehide',hide);
 addEventListener('pageshow',e=>{if(e.persisted&&session)recover()});
@@ -176,5 +185,5 @@ if(/^[0-9a-f]{12}$/.test(revision) && ['app.js','mobile.css','tokens.css'].every
    ['--bg','--ink'].every(key=>styles.getPropertyValue(key).trim())){
   $('#startup').remove();
   $('#screen').hidden=false;
-  start().catch(e=>{note(e,true);$('#link span:last-child').textContent='未连接'});
+  start().catch(e=>{note(e,true);$('#link span:last-child').textContent='离线'});
 }

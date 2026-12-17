@@ -168,6 +168,37 @@ class MobileBridge:
                 self.revision += 1
             return dict(data, revision=self.revision)
 
+    def _usage(self):
+        # Published snapshots are replaced atomically. read() would schedule a scan.
+        cache = getattr(getattr(self.service, 'multi_agent_usage', None), 'reports', None)
+        try:
+            report = (getattr(cache, 'result', None) or {}).get('7') or {}
+            rows = {r['platform']: r for r in report.get('rows', [])}
+            rows['codex'] = report.get('stats', {}).get('codex', {})
+            today = time.strftime('%Y-%m-%d')
+            totals = {}
+            daily = 0
+            for key in ('codex', 'claude', 'dsh', 'antigravity', 'zcode', 'opencode', 'copilot', 'gemini'):
+                row = rows.get(key, {})
+                if not re.fullmatch(r'[0-9]{1,20}', str(row.get('tokens'))):
+                    continue
+                totals[key] = int(row['tokens'])
+                daily += sum(int(d['tokens']) for d in row.get('daily', []) if d['date'] == today)
+            if not totals:
+                return None
+            costs = []
+            for c in report.get('costs', []):
+                low, high = c.get('amount_min'), c.get('amount_max')
+                if c.get('currency') in ('USD', 'CNY') and all(
+                        re.fullmatch(r'[0-9]{1,16}\.[0-9]{2}', str(x)) for x in (low, high)):
+                    costs.append({'currency': c['currency'], 'min': low, 'max': high,
+                                  'partial': c.get('pricing_status') == 'partial'})
+            top = sorted(totals, key=totals.get, reverse=True)[:3]
+            return {'today': daily, 'week': sum(totals.values()), 'costs': costs,
+                    'agents': {key: totals[key] for key in top}}
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            return None
+
     def _snapshot(self):
         now = time.time()
         current = self.service.accounts.current()
@@ -197,7 +228,7 @@ class MobileBridge:
         except Exception:
             groups, failed = [], True
         last = next((r for r in reversed(getattr(self.service,'recent_results',())) if r.get('kind')=='switch'), {})
-        return {'ok': True, 'readAt': int(now),
+        return {'ok': True, 'readAt': int(now), 'usage': self._usage(),
                 'lastSwitch': {'ok':last.get('ok') is True and current == last.get('target'),
                                'target':self.opaque(last.get('target')), 'at':int(last.get('finished_at',0))} if last else None,
                 'quotaUpdatedAt': max((a['updatedAt'] for a in accounts),default=0),

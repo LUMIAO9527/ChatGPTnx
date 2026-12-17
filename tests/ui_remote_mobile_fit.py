@@ -141,23 +141,24 @@ def wide_formula(browser, out):
             page.wait_for_selector('textarea:focus', state='attached')
             page.wait_for_timeout(120)
             typing = state(page)
-            assert typing['trackpad']['h'] == s['trackpad']['h'], typing
-            near(typing['stage']['h'], s['stage']['h'], 1.0)
+            assert typing['trackpad']['h'] == 0, typing
+            near(typing['stage']['h'], typing['work']['h']-142, 1.0)
             assert typing['fit'] == '' and typing['stageVar'] == s['stageVar'], typing
             assert page.evaluate("document.querySelector('#pad').offsetHeight") > 0
             page.evaluate('document.activeElement.blur()')
+            page.click('#keyboard')
             page.wait_for_timeout(180)
             restored = state(page)
             near(restored['stage']['h'], s['stage']['h'], .75)
             near(restored['trackpad']['h'], s['trackpad']['h'], .75)
             assert page.evaluate('fitWrites') == [], page.evaluate('fitWrites')
 
-            page.click('#keys')
+            page.click('[aria-controls=overlaySheet]:visible')
             page.click('#full')
             page.wait_for_selector('#screen:is(:fullscreen,.immersive)')
             page.wait_for_timeout(250)
             assert page.evaluate("document.querySelector('#trackpad').offsetHeight") > 0
-            page.click('#keys')
+            page.click('[aria-controls=overlaySheet]:visible')
             page.click('#full')
             page.wait_for_timeout(200)
             restored = state(page)
@@ -389,7 +390,7 @@ def portrait_keyboard_guard(browser, out):
                 "getComputedStyle(document.querySelector('#work')).flexDirection")
             assert direction == 'row', direction
             assert page.locator('#kbdSheet').bounding_box()['height'] <= 320
-            assert page.evaluate("document.querySelector('#trackpad').offsetHeight") > 0
+            assert not page.is_visible('#trackpad')
             shrunk = state(page)
             assert shrunk['stage']['w'] < shrunk['work']['w']
             assert shrunk['stage']['h'] >= 200, shrunk
@@ -397,6 +398,8 @@ def portrait_keyboard_guard(browser, out):
             page.evaluate('document.activeElement.blur()')
             page.wait_for_timeout(200)
             assert not page.evaluate('document.body.classList.contains("typing")')
+            page.click('#keyboard')
+            page.wait_for_timeout(150)
             relaxed = state(page)
             assert relaxed['trackpad']['h'] > 0, relaxed
             assert relaxed['stage']['x'] + relaxed['stage']['w'] <= relaxed['trackpad']['x'] + .5, relaxed

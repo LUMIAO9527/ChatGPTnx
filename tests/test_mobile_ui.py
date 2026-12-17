@@ -29,7 +29,7 @@ class MobileAssetTests(unittest.TestCase):
         html = (ROOT / 'src/ui/remote-mobile/index.html').read_text(encoding='utf-8')
         for control in ('refresh', 'control', 'home', 'view', 'work', 'stage',
                         'pad', 'pointer', 'hint', 'authority', 'trackpad', 'kbdSheet',
-                        'overlaySheet', 'filmstripTray', 'hubShell', 'consoleShell', 'anchorDrag', 'anchorScroll', 'link', 'bar', 'pick', 'mode', 'keyboard', 'keys', 'full',
+                        'overlaySheet', 'filmstripTray', 'hubShell', 'consoleShell', 'anchorDrag', 'anchorScroll', 'link', 'bar', 'pick', 'mode', 'keyboard', 'full',
                         'end', 'choices', 'notice', 'panel'):
             self.assertIn(f'id="{control}"', html)
         for token in ('__NXV__', '__SRI_tokens.css__', '__SRI_mobile.css__', '__SRI_app.js__'):

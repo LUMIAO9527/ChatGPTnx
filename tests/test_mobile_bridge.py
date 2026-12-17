@@ -65,6 +65,24 @@ def account(email, used=40, minutes=300):
 
 
 class StatusTests(unittest.TestCase):
+    def test_usage_projects_only_published_weekly_totals(self):
+        service = Service()
+        bridge = MobileBridge(service)
+        self.assertIsNone(bridge.status()['usage'])
+        cache = service.multi_agent_usage = Mock()
+        cache.reports.result = {'7': {
+            'stats': {'codex': {'tokens': '123', 'daily': [
+                {'date': time.strftime('%Y-%m-%d'), 'tokens': '23'}]}, 'codex_accounts': {'private': {}}},
+            'rows': [{'platform': 'claude', 'tokens': '42', 'name': 'private/path'},
+                     {'platform': 'private', 'tokens': '500'}],
+            'costs': [{'currency': 'USD', 'amount_min': '1.00', 'amount_max': '2.00',
+                       'pricing_status': 'partial', 'unpriced_models': ['private']}]}}
+        self.assertEqual(bridge.status()['usage'], {
+            'today': 23, 'week': 165, 'agents': {'codex': 123, 'claude': 42},
+            'costs': [{'currency': 'USD', 'min': '1.00', 'max': '2.00', 'partial': True}]})
+        cache.reports.read.assert_not_called()
+        cache.cached_report.assert_not_called()
+
     def test_status_reports_quota_plan_and_continuation_without_credentials(self):
         service = Service(others=['backup@example.com'], cache=[account('work-01@example.com', 38),
                                                               account('backup@example.com', 79, 10080)],
