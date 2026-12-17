@@ -97,7 +97,7 @@ class Lifecycle(unittest.TestCase):
             r.request('revoke',{'deviceId':next(iter(r.devices))})
             self.assertFalse(r.routes)
 
-    def test_switch_revokes_before_work_and_nested_scope(self):
+    def test_private_account_change_revokes_before_work_and_nested_scope(self):
         with fixture() as r:
             g=r.grant=Mock()
             with r.account_change():

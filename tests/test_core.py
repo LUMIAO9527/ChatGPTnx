@@ -297,6 +297,39 @@ class StorageTests(Fixture):
         self.refresh();public=json.dumps(self.service.get_data());self.assertNotIn('synthetic-test-only',public);self.assertNotIn('fixture.',public)
 
 class TransactionTests(Fixture):
+    def test_snapshot_switch_keeps_remote_but_login_flows_revoke_before_work(self):
+        remote = self.service.remote
+        remote.bridge.status()
+        remote.grant = grant = Mock()
+        self.service.runner = self.service._powershell
+
+        def replace_snapshot(args, **kwargs):
+            self.runner(*args)
+            return SimpleNamespace(returncode=0)
+
+        with patch.object(remote, 'revoke_relay') as revoke, patch(
+                'nx.core.subprocess.run', side_effect=replace_snapshot) as run:
+            self.assertTrue(self.service.switch('b@example.com')['accepted'])
+            self.wait()
+            self.assertTrue(self.service.last_result['ok'], self.service.last_error)
+            run.assert_called_once()
+            self.assertEqual(remote.bridge.status()['currentId'], remote.bridge.opaque('b@example.com'))
+            self.assertIs(remote.grant, grant)
+            grant.close.assert_not_called()
+            revoke.assert_not_called()
+            for kind in ('add_start', 'reauth_start'):
+                remote.grant = grant = Mock()
+                observations = []
+                def job():
+                    observations.append((remote.changes, remote.grant, revoke.called))
+                self.assertTrue(self.service.begin(kind, None, job)['accepted'])
+                self.wait()
+                self.assertEqual(observations, [(1, None, True)])
+                grant.close.assert_called_once()
+                revoke.assert_called_once()
+                revoke.reset_mock()
+                self.assertEqual(remote.changes, 0)
+
     def test_manual_switch_without_quota_never_queries_the_network(self):
         with patch.object(self.query, 'run', side_effect=AssertionError('manual switch queried HTTP')) as query:
             self.assertTrue(self.service.switch('b@example.com')['accepted'])

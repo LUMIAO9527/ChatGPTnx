@@ -1,3 +1,4 @@
+import {el,button} from './control.js?v=__NXV__';
 export function surface(){
   const $=id=>document.getElementById(id);
   const page=$('screen');
@@ -7,10 +8,7 @@ export function surface(){
   let depth=0,cleanup,exiting=false;
   function layers(){
     cancelAnimationFrame(cleanup);
-    if(!fullscreen()){
-      exiting=false;
-      if(page.classList.contains('choosing'))page.classList.remove('choosing');
-    }
+    if(!fullscreen())exiting=false;
     if(exiting)return;
     const next=fullscreen()?(page.classList.contains('choosing')?2:1):0;
     // A concurrent browser Back may already be traversing the history.
@@ -27,7 +25,7 @@ export function surface(){
     if(next>=depth)return;
     cancelAnimationFrame(cleanup);
     depth=next;
-    if(page.classList.contains('choosing'))page.classList.remove('choosing');
+    if(page.classList.contains('choosing'))$('pick').click();
     if(!depth){
       page.classList.remove('immersive');
       if(document.fullscreenElement===page){
@@ -39,7 +37,7 @@ export function surface(){
     layers();
   });
   document.addEventListener('fullscreenchange',layers);
-  new MutationObserver(layers).observe(page,{attributeFilter:['class']});
+  new MutationObserver(()=>{layers();resize()}).observe(page,{attributeFilter:['class']});
   function resize(){
     const v=window.visualViewport;
     document.body.style.height=(v?.height||innerHeight)+'px';
@@ -47,52 +45,123 @@ export function surface(){
     page.style.setProperty('--visible-height',document.body.style.height);
     page.style.setProperty('--offset',document.body.style.top);
     $('full').setAttribute('aria-label',fullscreen()?'退出全屏':'全屏');
-    $('full').querySelector('span').textContent=fullscreen()?'退出':'全屏';
+    $('full').querySelector('span').textContent=fullscreen()?'退出全屏':'全屏';
   }
   window.visualViewport?.addEventListener('resize',resize);
   window.visualViewport?.addEventListener('scroll',resize);
   addEventListener('resize',resize);
   document.addEventListener('fullscreenchange',resize);
   resize();
-  new MutationObserver(()=>{
-    $('keys').setAttribute('aria-expanded',page.classList.contains('keys'));
-    resize();
-  }).observe(page,{attributeFilter:['class']});
+}
 
-  // Reuse the native select and its change handler as the single entry
-  // point for switching. List labels come from the computer.
-  const select=$('windows'), choices=$('choices');
-  // Returning from the console must not silently reacquire input. The
-  // server may rotate ids on hideWindows. Never match a reused title.
-  let previous;
-  $('home').addEventListener('click',()=>{
-    if(select.value)previous=select.value;
-    choices.replaceChildren();
-  });
-  function forget(){previous=null}
-  $('control').addEventListener('click',forget);
-  select.addEventListener('change',forget);
-  addEventListener('pagehide',forget);
-  document.addEventListener('visibilitychange',()=>{if(document.hidden)forget()});
-  new MutationObserver(()=>{
-    const options=Array.from(select.options).filter(o=>o.value);
-    const buttons=options.map(o=>{
-      const b=document.createElement('button');
-      b.textContent=o.text;
-      b.onclick=()=>{
-        if(!select.contains(o)||page.hidden||!$('control').disabled)return;
-        select.value=o.value;
-        select.dispatchEvent(new Event('change',{bubbles:true}));
-      };
-      return b;
-    });
-    const index=options.findIndex(o=>o.value===previous);
-    if(index>=0){
-      const b=buttons[index];
-      b.textContent='上次 · '+b.textContent;
-      buttons.splice(index,1);
-      buttons.unshift(b);
+const $=s=>document.querySelector(s);
+export function directory(select,refresh){
+  const list=$('#choices'),rail=$('.filmstrip-rail'),hero=$('#resumeCard'),cache=new Map();
+  let rows=[],current='',last,session,revision,readOnly;
+  const isScreen=w=>w.kind?w.kind==='display':/^(整个桌面|屏幕)/.test(w.label);
+  const name=w=>w.label.replace(/^整个桌面 · /,'').replace(/（主屏）$/,'');
+  const key=id=>JSON.stringify([session?.hostName,session?.csrf,id,revision]);
+  function expire(id){
+    const record=cache.get(id);
+    if(!record)return;
+    clearTimeout(record.timer);
+    for(const canvas of record.copies||[])canvas.width=0;
+    record.image.width=0;
+    cache.delete(id);
+  }
+  function cached(id){
+    const record=cache.get(id);
+    if(!record)return;
+    if(performance.now()-record.time>=60000){expire(id);return}
+    cache.delete(id);cache.set(id,record);
+    return record;
+  }
+  function clear(){
+    for(const id of cache.keys())expire(id);
+    rail.replaceChildren();hero.replaceChildren();hero.hidden=true;last=null;
+    list.querySelectorAll('canvas').forEach(c=>c.remove());
+  }
+  function snapshot(source,meta){
+    if(!current||document.hidden||meta.depth>0)return;
+    if(revision!==meta.protection){clear();revision=meta.protection}
+    const id=key(current),now=performance.now();
+    last=id;
+    if(now-cache.get(id)?.time<400)return;
+    const [l,t,w,h]=meta.contentRect||[0,0,source.videoWidth||source.width,source.videoHeight||source.height];
+    const existing=cache.get(id);
+    const scale=Math.min(1,560/Math.max(w,h)),image=existing?.image||document.createElement('canvas');
+    image.width=Math.max(1,Math.round(w*scale));image.height=Math.max(1,Math.round(h*scale));
+    try{image.getContext('2d').drawImage(source,l,t,w,h,0,0,image.width,image.height)}catch{return}
+    clearTimeout(existing?.timer);cache.delete(id);
+    cache.set(id,{image,time:now,timer:setTimeout(()=>{expire(id);render()},60000)});
+    if(cache.size>8)expire(cache.keys().next().value);
+    if(!existing&&!$('#filmstripTray').classList.contains('hidden'))film();
+  }
+  function enter(w){
+    if(rows.includes(w)&&!document.hidden)select(w.id);
+  }
+  function render(){
+    list.replaceChildren();hero.replaceChildren();hero.hidden=true;
+    const screens=rows.filter(isScreen),apps=rows.filter(w=>!isScreen(w));
+    const previous=rows.find(w=>last===key(w.id)),focus=previous||apps[0]||screens[0];
+    function preview(w){
+      const box=el('preview art'+(rows.indexOf(w)%4)),record=cached(key(w.id));
+      if(record){
+        const image=record.image.cloneNode();
+        image.getContext('2d').drawImage(record.image,0,0);
+        record.copies=(record.copies||[]).filter(c=>c.isConnected);
+        record.copies.push(image);box.append(image);
+      }else{
+        const mock=el('mock');
+        mock.append(el('traffic'),el('mock-title',name(w)));
+        for(const width of [71,56,76,42,65,48]){
+          const line=el('stroke');line.style.width=width+'%';mock.append(line);
+        }
+        box.append(mock);
+      }
+      return box;
     }
-    choices.replaceChildren(...buttons);
-  }).observe(select,{childList:true});
+    if(focus&&!current){
+      hero.hidden=false;
+      const info=el('hero-info'),title=el('');
+      title.append(el('target-name',name(focus)),el('target-sub',previous?'最近操控':'可用窗口'));
+      info.append(title,button('btn-brand',readOnly?'进入观看 →':'进入操控 →',()=>enter(focus)));
+      hero.append(preview(focus),info);
+    }
+    for(const group of [apps,screens]){
+      if(!group.length)continue;
+      const section=el(''),head=el('sec-head'),card=el('tiles');
+      head.append(el('sec-title',group===screens?'整个屏幕':'活跃窗口'),el('target-sub',group.length+(group===screens?' 个屏幕':' 个窗口')));
+      for(const w of group){
+        const b=button('target-item','',()=>enter(w));
+        b.dataset.target=w.id;
+        b.append(preview(w),el('target-name',name(w)));card.append(b);
+      }
+      section.append(head,card);list.append(section);
+    }
+    if(!$('#filmstripTray').classList.contains('hidden'))film();
+  }
+  function film(){
+    const offset=rail.scrollLeft;
+    rail.replaceChildren();
+    for(const w of rows){
+      const b=button('fs-card'+(w.id===current?' current':''),name(w),()=>enter(w));
+      b.dataset.target=w.id;rail.append(b);
+    }
+    rail.append(button('fs-refresh-card','刷新',()=>refresh.click()));
+    rail.scrollLeft=offset;
+  }
+  return {clear,snapshot,film,bind(next){
+    if(session?.csrf!==next.csrf||session?.hostName!==next.hostName)clear();
+    session={hostName:next.hostName,csrf:next.csrf};readOnly=next.write===false;
+  },update(items,selected){
+    rows=items;current=selected;
+    for(const id of cache.keys())if(!rows.some(w=>key(w.id)===id))expire(id);
+    if(!rows.some(w=>key(w.id)===last))last=null;
+    const label=rows.find(w=>w.id===selected)?.label||'';
+    $('#cTargetName').textContent=label;
+    $('#hubShell').classList.toggle('hidden',!!selected);
+    $('#consoleShell').classList.toggle('hidden',!selected);
+    render();
+  }};
 }

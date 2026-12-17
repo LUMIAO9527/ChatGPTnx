@@ -1,3 +1,4 @@
+import {directory} from './surface.js?v=__NXV__';
 import {keyboard} from './keyboard.js?v=__NXV__';
 const $=s=>document.querySelector(s);
 import {viewport,tools} from './viewport.js?v=__NXV__';
@@ -75,9 +76,30 @@ export function annexPlayer(ack,valid,draw){
 }
 
 export function windows(socket,command,note){
-  const page=$('#screen'),selector=$('#windows'),canvas=$('canvas'),stop=$('#control'),refresh=$('#refresh');
+  const page=$('#screen'),canvas=$('#plane canvas'),stop=$('#control'),refresh=$('#refresh');
   let closing,leaving=false,frames,frame,lease,seq=0,choices=[],active='',ack,watch;
-  const video=$('video'),show=tools();
+  let suspended=false,selected='',caps={},privateMode=false,permitted=false;
+  const video=$('video'),catalog=directory(select,refresh),receipts=new Map();
+  function badge(){
+    const state=control?.state;
+    const text=privateMode?'隐私遮罩':masked?'受保护暂停':state==='LOCAL_BUSY'?'本机接管':
+      state==='LOCAL_READY'?'本机接管 · 点此恢复':frame?.depth?'文件对话框':permitted?'操控中':'仅观看';
+    for(const b of document.querySelectorAll('[aria-controls=overlaySheet]')){
+      b.title=text;
+      b.firstElementChild.className='dot '+(permitted?'ok pulse':'warn');
+      b.onclick=()=>{if(!resume.hidden&&!privateMode)resume.click();else openOptions()};
+    }
+  }
+  function privacy(value){
+    privateMode=value;
+    $('#privacyCurtain').classList.toggle('hidden',!value);
+    if(value){catalog.clear();close()}
+    enableInput(!!lease&&!masked&&!screenLease?.paused);
+  }
+  $('.btn-diag-act.primary').onclick=()=>privacy(true);
+  $('#privacyCurtain').onclick=()=>privacy(false);
+  $('.btn-diag-act:not(.primary)').onclick=()=>{if(active){leave(false,true);open()}};
+
   let moving=0,rtcLive=false,annex,offer;
   capability().then(value=>offer=value);
   const player=playback(video,command,m=>present(m,true),m=>api.message(m),()=>{
@@ -97,14 +119,19 @@ export function windows(socket,command,note){
   let listTimer;
   function listHint(text){
     $('#hint').textContent=text;
-    if(!choices.length)selector.replaceChildren(new Option(text,''));
+    $('#stateCard').hidden=!!choices.length;
+    $('#stateText').textContent=text;
+    $('#retry').hidden=true;
+    refresh.hidden=false;
+
+    refresh.classList.toggle('spin',refresh.hasAttribute('aria-busy'));
   }
   function finishList(text){
     clearTimeout(listTimer);
     refresh.removeAttribute('aria-busy');
     refresh.setAttribute('aria-label','刷新窗口列表');
     if(![reasons.empty,'请选择窗口',reasons.unknown].includes(text)){
-      note(text);text='请选择窗口';
+      if(choices.length)note(text);
     }
     listHint(text);
   }
@@ -129,7 +156,7 @@ export function windows(socket,command,note){
     if(batch)transmit('move',null,batch.args);
   }
   function send(type,value,extras={},before){
-    if(document.hidden||page.hidden||masked||!lease||!frame||screenLease?.paused)return;
+    if(privateMode||suspended||!lease||!frameReady(frame)||screenLease?.paused)return;
     if(type==='move'){
       if(!movement){
         // Coalesce the endpoint, but keep the position before the first sample.
@@ -139,21 +166,52 @@ export function windows(socket,command,note){
       movement.args=extras;
       return true;
     }
-    flushMove();transmit(type,value,extras);
+    flushMove();return transmit(type,value,extras);
   }
   function transmit(type,value,extras){
-    if(document.hidden||page.hidden||masked||!lease||!frame||screenLease?.paused)return;
-    const {follow,...args}=extras;
+    if(privateMode||suspended||!lease||!frameReady(frame)||screenLease?.paused)return;
+    const {follow,receipt,...args}=extras;
+    if(receipt){
+      const n=seq+1;
+      const timer=setTimeout(()=>settle(n,false),3000);
+      receipts.set(n,{receipt,timer,token:args.gestureId});
+    }
     if(type==='move')moving++;
-    if(value==='继续')ack={seq:seq+1,follow};
+    if(value==='继续'&&!receipt)ack={seq:seq+1,follow};
     player.send({type,value,...args,leaseId:lease,moveId:moving,seq:rtcLive&&type==='move'?undefined:++seq,generation:control?.generation,protection:frame.protection,windowId:active,epoch:frame.epoch,frameId:frame.frameId,...binding(frame)});
+    return true;
+  }
+  function settle(n,ok){
+    const pending=receipts.get(n);
+    if(!pending)return;
+    receipts.delete(n);clearTimeout(pending.timer);pending.receipt(ok);
+  }
+  function release(gestureId){
+    if(lease)player.send({type:'mouse_up',leaseId:lease,gestureId,moveId:moving});
+  }
+  function capabilities(){
+    for(const b of document.querySelectorAll('#keys button'))b.disabled=!permitted;
+    $('#anchorDrag').hidden=!caps.sustainedMouse;
+    const needed=['multiClick',null,'middleButton','xButtons'];
+    document.querySelectorAll('.aux-btn:not(#slowBtn)').forEach((b,i)=>{
+      b.disabled=!permitted||!!needed[i]&&!caps[needed[i]];
+    });
+    for(const b of document.querySelectorAll('[data-key]')){
+      const unsupported=!caps.extendedKeys&&!['Esc','Tab','Enter','Ctrl+C'].includes(b.dataset.key);
+      b.disabled=!permitted||unsupported;
+      if(unsupported)b.title='电脑端暂不支持';
+    }
+
   }
   let screenLease;
-  const keyboardUI=keyboard(send,()=>lease&&!masked&&!screenLease?.paused),view=viewport(send,()=>takeMove()?.before),reset=view.reset;
+  const keyboardUI=keyboard(send,()=>permitted,note,capabilities),view=viewport(send,()=>takeMove()?.before,release),reset=view.reset;
+  const {close,openOptions}=tools(()=>view.cancel(),catalog.film,keyboardUI);
   function enableInput(enabled){
-    view.control(enabled);
-    $('#keyboard').disabled=!enabled;
-    for(const b of document.querySelectorAll('footer button'))b.disabled=!enabled;
+    permitted=enabled=enabled&&!privateMode&&!suspended;
+    view.control(enabled);badge();capabilities();
+    $('#voice').disabled=$('#keyboard').disabled=$('#shortcuts').disabled=!enabled;
+    for(const b of document.querySelectorAll('.draft-actions button:not(#hideKeyboard),.micro-anchor-hit'))b.disabled=!enabled;
+    if(!enabled)for(const n of receipts.keys())settle(n,false);
     if(!enabled)keyboardUI.clear();
   }
   // The host may keep the same lease during a transient display check.
@@ -177,6 +235,7 @@ export function windows(socket,command,note){
   }
   function setLease(id,receipt){
     view.cancel();
+    for(const n of receipts.keys())settle(n,false);
     if(id)attempt=null;
     lease=id;seq=moving=0;sampled=-1;ack=null;
     screenLease=null;
@@ -270,6 +329,9 @@ export function windows(socket,command,note){
       attempt.generation=m.generation;
       attempt.retry=true;
     }
+    if(m.masked||m.state==='TERMINATED'||(lease&&m.state!=='CONTROLLING')||control&&m.protection!==control.protection){
+      catalog.clear();view.cancel();
+    }
     control=m;
     clearInterval(countdown);
     if(masked!==m.masked)player.mask(m.masked);
@@ -280,7 +342,7 @@ export function windows(socket,command,note){
         view.remember();setLease(null);requested=false;
         player.close();rtcLive=false;
       }
-      view.control(false);
+      enableInput(false);
       view.cancel();ack=null;keyboardUI.clear();
       clearTimeout(watch);
       clearCanvas();
@@ -302,6 +364,7 @@ export function windows(socket,command,note){
       };
       tick();countdown=setInterval(tick,100);
     }
+    badge();
     resume.onclick=()=>{
       if(m!==control||!frame||m.epoch!==frame.epoch)return;
       if(!ready&&(!manual||attempt&&!attempt.retry||m.protection!==frame.protection))return;
@@ -309,16 +372,19 @@ export function windows(socket,command,note){
       if(m.targetId?claim(type,m,m.generation):claimFrame(type,frame,m.generation))resume.disabled=true;
     };
   }
-  function leave(disconnected=false){
+  function leave(disconnected=false,switching=false){
+    close();view.remember();
+    if(!switching){selected='';privateMode=false;$('#privacyCurtain').classList.add('hidden')}
+    if(disconnected){catalog.clear();choices=[]}
     annex?.reset();annex=null;
-    player.close();rtcLive=false;$('#bar').hidden=true;page.classList.remove('keys','immersive','choosing');
+    player.close();rtcLive=false;page.classList.remove('immersive','choosing');
     if(document.fullscreenElement===page)document.exitFullscreen().catch(()=>{});
     control=target=rendered=followId=attempt=null;bound=false;requested=false;masked=false;capsule.hidden=true;clearInterval(countdown);
     if(page.hidden&&!disconnected){
-      choices=[];selector.replaceChildren();
+      choices=[];catalog.clear();
       command({type:'hideWindows'});
     }
-    if(disconnected){closing?.close();closing=null;frames?.close();frames=null;leaving=false;choices=[];selector.replaceChildren()}
+    if(disconnected){closing?.close();closing=null;frames?.close();frames=null;leaving=false;choices=[];catalog.clear()}
     if(page.hidden||disconnected)finishList('请选择窗口');
     clearTimeout(watch);
     if(frames){
@@ -333,7 +399,7 @@ export function windows(socket,command,note){
       leaving=true;command({type:'leave'});
       setTimeout(()=>previous.close(),3500);
     }
-    frames=frame=null;active='';setLease(null);reset();
+    frames=frame=null;active='';setLease(null);reset(disconnected);catalog.update(choices,selected);
     clearCanvas();stop.disabled=true;$('#hint').hidden=false;
   }
   function present(meta,rtc){
@@ -353,13 +419,17 @@ export function windows(socket,command,note){
         if(attempt.retry&&!control?.confirm)capsule.hidden=true;
         attempt=null;
       }
-      setLease(null);if(!meta.viewId)reset();show();$('#bar').hidden=false;
+      setLease(null);
       page.classList.remove('choosing');
     }
     frame=meta;drawnAt=performance.now();
     if(meta.frameBinding===frameBinding)bound=true;
     syncScreenLease();
-    view.frame(meta);view.control(!!lease&&!screenLease?.paused);
+    view.frame({...meta,viewId:meta.depth?meta.viewId:active,depth:meta.depth||0});
+    view.control(permitted);
+    if(!privateMode&&!suspended&&control?.state!=='TERMINATED'&&(!control||control.protection===meta.protection))
+      catalog.snapshot(rtc?video:canvas,rtc?meta:{...meta,contentRect:null});
+    if(first)badge();
     if(meta.targetId){
       if(!lease)painted(meta);
       return;
@@ -376,15 +446,15 @@ export function windows(socket,command,note){
     updateRetry();
   }
   function open(){
-    if(closing||leaving||page.hidden||!selector.value||active)return;
-    active=selector.value;stop.disabled=false;
+    if(closing||leaving||page.hidden||!selected||active)return;
+    active=selected;stop.disabled=false;catalog.update(choices,active);$('#hint').textContent='正在连接画面…';
     const selectedOffer=offer;
     followId=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
     const ws=frames=socket('frames',{...selectedOffer,frameBinding,follow:'picker-v1',followId,pointer:'overlay-v1',cursor:relay?'cursor-v1':undefined,windowId:active,rtc:window.RTCPeerConnection?'rtc-v1':undefined});
     ws.binaryType='arraybuffer';
     const lost=()=>{
       if(ws!==frames)return;
-      selector.value='';leave();note('画面中断或窗口被占用，请重新选择');
+      selected='';catalog.clear();leave();note('画面中断或窗口被占用，请重新选择');
     };
     watch=setTimeout(lost,18000);
     ws.onerror=ws.onclose=lost;
@@ -420,10 +490,18 @@ export function windows(socket,command,note){
       }catch{lost()}
     };
   }
-  selector.onchange=()=>{if(selector.value!==active){leave();open()}};
+  function select(id){
+    if(!choices.some(w=>w.id===id))return;
+    close();
+    if(id===active)return;
+    selected=id;
+    if(active)leave(false,true);
+    else catalog.update(choices,selected);
+    open();
+  }
   refresh.onclick=requestList;
   $('#end').onclick=()=>stop.click();
-  stop.onclick=()=>{selector.value='';leave();listHint('请选择窗口')};
+  stop.onclick=()=>{selected='';leave();listHint('请选择窗口')};
   setLease(null);
   function correct(m){
     const c=m.cursor;
@@ -440,7 +518,13 @@ export function windows(socket,command,note){
     sampled=c.seq;
     if(!movement&&!document.hidden&&!page.hidden)view.correct(c.x,c.y);
   }
-  const api={open(){requestList();open()},leave,message(m){
+  const api={bind(session){
+    catalog.bind(session);caps=session.capabilities||{};capabilities();
+  },suspend(value){
+    suspended=value;
+    if(value)view.cancel();
+    enableInput(!!lease&&!masked&&!screenLease?.paused);
+  },open(){requestList();open()},leave,message(m){
     if(m.type==='rtc-v1'){
       if(active&&m.windowId===active)player.signal(m);
       return;
@@ -448,6 +532,14 @@ export function windows(socket,command,note){
     if(m.targetId&&(!active||m.windowId!==active||!accepts(m)))return;
     if(target&&['ack','obscured'].includes(m.type)&&
        (!m.targetId||!lease||m.leaseId!==lease||m.generation!==control?.generation))return;
+    if(['ack','rejected','obscured'].includes(m.type)&&receipts.has(m.seq)){
+      const p=receipts.get(m.seq);
+      if(m.type!=='ack'||p.token===m.gestureId)settle(m.seq,m.type==='ack');
+    }
+    if(m.type==='rejected'){
+      if(m.error==='cleanup_pending')note('电脑正在释放按键，请稍候');
+      view.cancel();
+    }
     if(m.state&&m.windowId===active){
       // An old rejection cannot claim the new stream's revision or retry UI.
       if(m.type==='rejected'&&m.state==='VIEWING'&&
@@ -470,26 +562,22 @@ export function windows(socket,command,note){
       // complete a refresh or replace a concrete result after a timeout.
       if(page.hidden||m.note==='unknown')return;
       if(!Array.isArray(m.windows))return finishList(reasons.error);
-      const selected=selector.value;
-      if(active&&!m.windows.some(w=>w.id===active)){selector.value='';leave()}
-      if(JSON.stringify(choices)!==JSON.stringify(m.windows)||!m.windows.length){
-        choices=m.windows;
-        selector.replaceChildren(new Option(choices.length?'选择窗口':reasons[m.note]||'暂无可用窗口',''),
-          ...choices.map(w=>new Option(w.label,w.id)));
-        if(choices.some(w=>w.id===selected))selector.value=selected;
-      }
+      if(active&&!m.windows.some(w=>w.id===active)){catalog.clear();leave()}
+      choices=m.windows;
+      if(!choices.some(w=>w.id===selected))selected='';
+      catalog.update(choices,selected);
       keyboardUI.option(m.autoEnter);
       finishList(!choices.length?(reasons[m.note]||reasons.empty):m.stopped?reasons.stopped:m.supported
         ?'请选择窗口'
         :reasons.console_only);
       if(!lease)setLease(null);
     }
-    if(m.type==='released'&&!m.left)setLease(null);
+    if(m.type==='released'&&!m.left){catalog.clear();setLease(null)}
     if(m.type==='released'&&m.left){leaving=false;closing?.close();open()}
     if(!target&&!lease&&m.type==='acquired'&&active&&(!m.windowId||m.windowId===active)&&(!m.epoch||m.epoch===frame?.epoch))setLease(m.leaseId,m);
     if(m.cursor)correct(m);
-    if(m.type==='focus'&&active){selector.value='';leave();note('无法安全激活窗口，请重新选择')}
-    if(!leaving&&(m.type==='revoked'||m.type==='busy')){selector.value='';leave();note('控制已停止，请检查前台、光标和本机操作')}
+    if(m.type==='focus'&&active){selected='';catalog.clear();leave();note('无法安全激活窗口，请重新选择')}
+    if(!leaving&&(m.type==='revoked'||m.type==='busy')){selected='';catalog.clear();leave();note('控制已停止，请检查前台、光标和本机操作')}
     if(m.type==='obscured')note('此处被其他窗口遮挡，请移动光标');
     if(m.type==='ack'&&ack?.seq===m.seq){
       if(ack.follow)send('key','Enter');

@@ -85,8 +85,8 @@ def run(browser,sim,interrupt=False):
             }""")
             page.goto(remote.url)
             page.wait_for_selector('#screen')
-            wait("document.querySelector('#windows option[value=app]')!==null")
-            page.select_option('#windows','app')
+            wait("document.querySelector('#choices [data-target=app]')!==null")
+            page.click('#choices [data-target=app]')
             page.wait_for_selector('#keyboard:enabled')
             assert page.evaluate("paint()")=='root'
             grant=remote.grant
@@ -103,7 +103,7 @@ def run(browser,sim,interrupt=False):
               p('pointerdown',1,-40);p('pointerdown',2,40);p('pointermove',2,105);
               p('pointerup',1,-40);p('pointerup',2,105);
             }""")
-            view="()=>[document.querySelector('#plane').style.transform,document.querySelector('#mode').textContent]"
+            view="()=>[document.querySelector('#plane').style.transform,document.querySelector('.pad-bar .active').textContent]"
             original=page.evaluate(view)
             assert 'scale(1)' not in original[0]
             page.tap('#pad')

@@ -153,17 +153,17 @@ class Restart(unittest.TestCase):
         self.assertTrue(cookie['secure'] and cookie['httpOnly'] and cookie['sameSite'] == 'Strict')
         self.assertGreaterEqual(cookie['expires'] - time.time(), 34400000)
         page.wait_for_selector('#screen')
-        wait(lambda: page.locator('#windows option').count() > 2)
+        wait(lambda: page.locator('#choices .target-item').count() > 1)
         self.assertNotIn('windowApps',remote.request())
-        labels = page.eval_on_selector_all('#windows option',
-                                           "els => els.slice(1).map(e => [e.value, e.textContent])")
+        labels = page.eval_on_selector_all('#choices .target-item',
+                                           "els => els.map(e => [e.dataset.target, e.querySelector('.target-name').textContent])")
         self.assertGreaterEqual(len(labels), 1)
         self.assertTrue(all(label for _, label in labels))
         for _, label in labels:
             self.assertNotIn('\\',label)
             self.assertNotIn('/',label)
             self.assertNotIn(os.sep,label)
-        self.assertNotIn('暂无可用窗口', page.locator('#windows').inner_text())
+        self.assertNotIn('暂无可用窗口', page.locator('#choices').inner_text())
         # 2. Selecting a real window starts the frame stream for that window.
         #    Capture and desktop metrics are stubbed so the assertion does not
         #    depend on the DPI of the machine running the suite.
@@ -175,17 +175,18 @@ class Restart(unittest.TestCase):
              patch('nx.remote_stream.capture', return_value=nullcontext(frame)), \
              patch('nx.remote_stream.geometry', return_value=metrics), \
              patch('nx.remote_windows.geometry', return_value=metrics):
-            page.select_option('#windows', labels[0][0])
-            page.wait_for_selector('canvas', state='visible')
+            page.locator('#choices .target-item').first.click()
+            page.wait_for_selector('#plane canvas', state='visible')
             self.assertEqual(remote.grant.wid, labels[0][0])
             page.wait_for_selector('#keyboard:enabled')
             page.tap('#pad')
             wait(lambda: execute.called)
             for target in (labels[1][0],labels[0][0]):
-                page.select_option('#windows',target)
+                page.click('#pick')
+                page.click(f'.fs-card[data-target="{target}"]')
                 page.wait_for_selector('#keyboard:enabled')
                 self.assertEqual(remote.grant.wid,target)
-            page.click('#control')
+            page.click('#control:visible,#end:visible')
         # 3. A desktop restart keeps the same address and the same consent.
         remote.close()
         wait(lambda: not page.locator('#link.live').count(), 15)
@@ -200,9 +201,9 @@ class Restart(unittest.TestCase):
         page.reload()
         page.wait_for_selector('#link.live', timeout=30000)
         page.wait_for_selector('#screen')
-        wait(lambda: page.locator('#windows option').count() > 1)
-        again = page.eval_on_selector_all('#windows option',
-                                          "els => els.slice(1).map(e => [e.value, e.textContent])")
+        wait(lambda: page.locator('#choices .target-item').count() > 0)
+        again = page.eval_on_selector_all('#choices .target-item',
+                                          "els => els.map(e => [e.dataset.target, e.querySelector('.target-name').textContent])")
         # Labels carry a positional suffix, so compare the application itself.
         app = labels[0][1].split(' \u00b7 ')[0]
         self.assertTrue(any(label.split(' \u00b7 ')[0] == app for _, label in again),
@@ -214,8 +215,8 @@ class Restart(unittest.TestCase):
             # Same window, no new consent, a fresh grant from the restored
             # session: the phone keeps working across the desktop restart.
             chosen = next(value for value, label in again if label==labels[0][1])
-            page.select_option('#windows', chosen)
-            page.wait_for_selector('canvas', state='visible')
+            page.click(f'#choices [data-target="{chosen}"]')
+            page.wait_for_selector('#plane canvas', state='visible')
             self.assertEqual(restarted.grant.wid, chosen)
         self.assertFalse(errors, errors)
         # 4. Removing the device cuts the phone off immediately.

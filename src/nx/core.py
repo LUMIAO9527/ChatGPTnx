@@ -1,7 +1,7 @@
 """One operation coordinator; small stable bridge; no UI dependencies."""
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 import copy
 import hashlib
@@ -326,7 +326,11 @@ class Service:
 
     def _powershell(self, *args):
         neutral_cwd = os.environ.get('WINDIR') or os.environ.get('SystemRoot')
-        with self.remote.account_change():
+        # Only a gated switch restores a known snapshot without opening a login UI.
+        # Other flows also use -To (for rollback), so the flag alone is insufficient.
+        with self.lock:
+            switching = (self.operation or {}).get('kind') == 'switch' and '-To' in args
+        with nullcontext() if switching else self.remote.account_change():
             # The relaunched desktop can inherit output handles and outlive PowerShell.
             result = subprocess.run(['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive',
                                      '-ExecutionPolicy', 'Bypass', '-File', str(self.paths.ps1),
@@ -382,7 +386,7 @@ class Service:
         if blocked() or self.stop.is_set() or (self.state.get('adding') and not allow_adding) or (self.state.get('reauth') and not allow_reauth):
             self.gate.release()
             return {'ok': False, 'error': '状态已变化，请重新打开操作页'}
-        changing = kind in ('switch','add_start','add_cancel','add_finish','adopt',
+        changing = kind in ('add_start','add_cancel','add_finish','adopt',
                             'reauth_start','reauth_cancel','reauth_finish','restore','remove')
         if changing:
             self.remote.begin_change()

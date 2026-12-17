@@ -101,7 +101,7 @@ class ControlTests(unittest.TestCase):
         self.remote.request('revoke',dict(deviceId='test'))
         self.assert_terminated()
 
-    def test_switch_cannot_resume(self):
+    def test_private_account_change_cannot_resume(self):
         self.a.physical()
         self.remote.begin_change()
         self.remote.end_change()

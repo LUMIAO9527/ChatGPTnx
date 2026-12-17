@@ -13,12 +13,19 @@ function note(message,persistent=false){
     text='网络连接失败，请稍后重试';
   else if(text&&!/[\u3400-\u9fff]/.test(text))text='操作未完成，请稍后重试';
   clearTimeout(noticeTimer);
-  toast.textContent=text;
-  if(text&&!persistent)noticeTimer=setTimeout(()=>toast.textContent='',3500);
+  const card=$('#stateCard');
+  if(persistent||!online){
+    card.hidden=false;
+    $('#stateText').textContent=text||'正在连接电脑…';
+    $('#retry').hidden=text!=='网络连接失败，请稍后重试';
+    $('#refresh').hidden=true;
+  }
+  toast.textContent=persistent||!online||(!card.hidden&&$('#stateText').textContent===text)?'':text;
+  if(toast.textContent)noticeTimer=setTimeout(()=>toast.textContent='',3500);
 }
 const theme=matchMedia('(prefers-color-scheme: dark)');
 (theme.onchange=()=>document.documentElement.dataset.appearance=theme.matches?'dark':'light')();
-let session,ws,online=false,writing=false,retry,ping,last;
+let session,ws,online=false,writing=false,switching=false,retry,ping,last;
 async function api(path,data){
   if(relay){
     const epoch=generation;
@@ -34,11 +41,20 @@ async function api(path,data){
   return r.json();
 }
 function status(s){
+  win.suspend(switching||s.switching.active);
   last=s;
-  render(s,online&&session.write&&!writing,post);
+  render(s,online&&session.write&&!writing,post,refreshStatus);
+}
+function route(){return {relay:'云中继',tailscale:'Tailscale',wifi:'Wi-Fi'}[session?.route]}
+async function refreshStatus(){
+  if(!online)return;
+  const epoch=generation;
+  try{const next=await api('status');if(epoch===generation)status(next)}
+  catch(e){if(epoch===generation)note(e)}
 }
 async function post(path,data){
-  if(writing||!online)return;
+  if(writing||!online||!session.write)return;
+  switching=!!data.id;
   const epoch=generation;
   writing=true;status(last);
   if(data.id)data.requestId=crypto.getRandomValues(new Uint32Array(4)).join('-');
@@ -47,7 +63,7 @@ async function post(path,data){
     if(epoch!==generation)throw Error('操作结果待核实');
     note(r.error||(!r.ok?'操作未完成':data.id?r.alreadyCurrent?'已是当前账号':'已受理切换':'接续设置已更新'));
   }catch(e){note(relay?'操作结果待核实，请在电脑上确认':e.message)}
-  writing=false;
+  switching=writing=false;
   if(epoch!==generation){if(last&&session)status(last);return}
   try{const next=await api('status');if(epoch===generation)status(next)}
   catch{if(epoch===generation)status(last)}
@@ -61,22 +77,25 @@ function command(data){if(ws?.readyState===1)ws.send(JSON.stringify(data))}
 const win=windows(socket,command,note);
 surface();
 function tab(show){
-  $('header').hidden=show;
-  if(show)$('#tools').prepend($('#link'));else $('header').append($('#link'));
-  (show?$('#screen'):$('header')).append($('#notice'));
-  $('#panel').hidden=show;$('#screen').hidden=!show;
-  (show?$('#home'):$('#view')).focus({preventScroll:true});
-  if(show)win.open();else win.leave();
+  $('#viewHubHome').classList.toggle('hidden',!show);
+  $('#panel').classList.toggle('hidden',show);
+  $('#view').hidden=show;
+  $('#home').hidden=!show;
+  $('.hub-brand').hidden=!show;
+  $('#consoleTitle').hidden=show;
+  if(show)$('#hubTitle').after($('#link'));
+  else $('#consoleTitle').after($('#link'));
+  if(online){if(show)win.open();else refreshStatus()}
 }
 $('#home').onclick=()=>tab(false);$('#view').onclick=()=>tab(true);
 let generation=0,received=0;
 function disconnect(s,again){
   if(s!==ws)return;
   ++generation;
-  ws=null;online=false;
+  win.leave(true);ws=null;online=false;
   clearInterval(ping);clearTimeout(retry);
-  win.leave(true);s?.close();
-  $('#link').textContent='离线';$('#link').className='';
+  s?.close();
+  $('#link span:last-child').textContent='离线';$('#link').classList.remove('live');
   if(last&&session)status(last);
   if(again&&!document.hidden){note('连接已断开，正在重连…');retry=setTimeout(recover,400)}
 }
@@ -89,9 +108,14 @@ function connect(){
     received=Date.now();
     const m=JSON.parse(e.data);
     if(m.status){
+      for(const key of ['hostName','route','capabilities'])if(m[key]!=null)session[key]=m[key];
+      win.bind(session);
+      $('#hubTitle').textContent=session.hostName||'ChatGPTnx';
       if(!online&&last)note('连接已恢复');
       if(!online&&!$('#screen').hidden)win.open();
-      online=true;$('#link').textContent=session.write?'在线':'只读';$('#link').className='live';
+      online=true;
+      $('#link span:last-child').textContent='已连接'+(route()?' · '+route():'');
+      $('#link').classList.add('live');
       status(m.status);
     }
     win.message(m);
@@ -118,6 +142,11 @@ async function recover(){
     else session=null;
   }
 }
+$('#retry').onclick=()=>{
+  clearTimeout(retry);
+  if(session)recover();
+  else start().catch(e=>note(e,true));
+};
 function hide(){disconnect(ws,false)}
 addEventListener('pagehide',hide);
 addEventListener('pageshow',e=>{if(e.persisted&&session)recover()});
@@ -151,5 +180,5 @@ if(/^[0-9a-f]{12}$/.test(revision) && ['app.js','mobile.css','tokens.css'].every
    ['--bg','--ink'].every(key=>styles.getPropertyValue(key).trim())){
   $('#startup').remove();
   $('#screen').hidden=false;
-  start().catch(e=>{note(e,true);$('#link').textContent='未连接'});
+  start().catch(e=>{note(e,true);$('#link span:last-child').textContent='离线'});
 }

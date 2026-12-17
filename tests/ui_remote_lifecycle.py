@@ -61,8 +61,8 @@ def run(c,host):
     }""")
     c('Page.navigate',s,url=host.url)
     for n,reason in enumerate(('hidden','disconnect'),1):
-        wait("!!document.querySelector('#windows option[value=fixture]')")
-        js("var w=document.querySelector('#windows');w.value='fixture';w.dispatchEvent(new Event('change'))")
+        wait("!!document.querySelector('#choices [data-target=fixture]')")
+        js("document.querySelector('#choices [data-target=fixture]').click()")
         wait("!!document.querySelector('#keyboard:enabled')")
         time.sleep(.2)
         x,y=js("var box=document.querySelector('#trackpad').getBoundingClientRect();[box.x+80,box.y+50]")
@@ -81,7 +81,7 @@ def run(c,host):
         wait("oldControl!==ctl&&oldControl.readyState===3&&ctl.readyState===1&&!!document.querySelector('#link.live')")
         c('Input.dispatchTouchEvent',s,type='touchEnd',touchPoints=[])
         time.sleep(1.1)
-        assert js("""!document.querySelector('#windows').value && document.querySelector('#keyboard').disabled
+        assert js("""document.querySelector('#consoleShell').classList.contains('hidden') && document.querySelector('#keyboard').disabled
             && document.querySelector('canvas').hidden && !document.querySelector('#pointer:not([hidden])')""")
         kinds=[m['type'] for m in host.messages]
         assert kinds.count('acquire')==n and not set(kinds)&{'move','tap','resume'},kinds

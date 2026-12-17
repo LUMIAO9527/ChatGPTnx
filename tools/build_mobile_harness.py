@@ -29,6 +29,8 @@ class Demo(Remote):
             for label,remaining,delay in [('5h',quota,7200),('周',quota-10,86400)]])
             for i,(name,quota) in enumerate([('研究',62),('日常',88),('备用',41)])]
         return dict(revision=1,quotaUpdatedAt=now,accounts=accounts,current=accounts[0],nextId='1',
+                    usage=dict(today=12345,week=84321,agents={'codex':60000,'claude':24321},
+                               costs=[dict(currency='USD',min='1.23',max='1.23',partial=False)]),
                     switching={'active':False},resume=dict(enabled=True,autoRelay=True,
                     latest=dict(label='正在接续',updatedAt=now,done=2,failed=1,blocked=1,waiting=1,total=5)))
 
@@ -39,6 +41,8 @@ class Demo(Remote):
                                          dict(id='orca',label='Orca · 1',control=True),
                                          dict(id='fixture',label='Terminal · 2',control=True),
                                          dict(id='chrome',label='Chrome · 3',control=True)])
+        for i,row in enumerate(listing['windows']):
+            row.update(kind='display' if i<2 else 'window',primary=i==0)
         ws.send(json.dumps(dict(listing, windows=[], note='unknown')))
         while True:
             m = json.loads(ws.recv(timeout=6))
@@ -57,6 +61,8 @@ class Demo(Remote):
                     old.close()
             else:
                 response = dict(type='ack',seq=m.get('seq'))
+                if m['type'] in ('mouse_down','mouse_up'):
+                    response.update(gestureId=m['gestureId'])
             ws.send(json.dumps(response))
 
     def frames(self,ws,hello):
@@ -77,7 +83,7 @@ class Demo(Remote):
         i=0
         while True:
             i+=1
-            ws.send(packet(image,dict(epoch='demo',frameId=i,size=image.size,overlay=overlay),960))
+            ws.send(packet(image,dict(epoch='demo',frameId=i,size=image.size,overlay=overlay,protection=0),960))
             assert json.loads(ws.recv(timeout=3))=={'ack':i}
             time.sleep(.1)
 

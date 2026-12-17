@@ -185,7 +185,8 @@ class Peer:
 
     def input(self,channel,msg):
         r,g = self.owner,self.g
-        if not isinstance(msg,dict) or msg.get('type') not in ('move','tap','wheel','text','key','resume','acquire'):
+        if not isinstance(msg,dict) or msg.get('type') not in ('move','tap','wheel','text','key','resume','acquire',
+                'mouse_down','mouse_up','double_click','triple_click','middle_click','xbutton'):
             return
         with r.lock:
             if r.grant is not g or g.peer is not self or not self.active or self.dead.is_set():

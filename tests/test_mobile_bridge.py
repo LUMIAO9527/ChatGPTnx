@@ -65,6 +65,66 @@ def account(email, used=40, minutes=300):
 
 
 class StatusTests(unittest.TestCase):
+    def test_switch_completion_between_credential_read_and_status_publication(self):
+        service = Service(others=['backup@example.com'])
+        service.remote.lock = threading.RLock()
+        bridge = MobileBridge(service)
+        bridge.status()
+        service.recent_results = [dict(id='completed', kind='switch', ok=True,
+                                       previous=service.accounts.current(), target='backup@example.com')]
+        bridge.status()
+        service.accounts._current = 'backup@example.com'
+        bridge.status()
+        service.remote.stop_window.assert_not_called()
+
+    def test_expected_switch_survives_polling_but_external_changes_stop_sharing(self):
+        service = Service(others=['backup@example.com'])
+        service.remote.lock = threading.RLock()
+        bridge = MobileBridge(service)
+        bridge.status()
+        service.operation = dict(id='work', kind='switch', previous=service.accounts.current(),
+                                 target='backup@example.com')
+        service.accounts._current = service.operation['target']
+        bridge.status()
+        service.recent_results = [dict(service.operation, ok=True)]
+        service.operation = None
+        bridge.status()
+        service.remote.stop_window.assert_not_called()
+        service.accounts._current = 'work-01@example.com'
+        bridge.status()
+        service.remote.stop_window.assert_called_once()
+        service.accounts._current = 'backup@example.com'
+        bridge.status()
+        self.assertEqual(service.remote.stop_window.call_count, 2)
+
+    def test_usage_unavailable_when_cache_property_raises(self):
+        class UnavailableCache:
+            @property
+            def reports(self):
+                raise RuntimeError('cache unavailable')
+
+        service = Service()
+        service.multi_agent_usage = UnavailableCache()
+        self.assertIsNone(MobileBridge(service).status()['usage'])
+
+    def test_usage_projects_only_published_weekly_totals(self):
+        service = Service()
+        bridge = MobileBridge(service)
+        self.assertIsNone(bridge.status()['usage'])
+        cache = service.multi_agent_usage = Mock()
+        cache.reports.result = {'7': {
+            'stats': {'codex': {'tokens': '123', 'daily': [
+                {'date': time.strftime('%Y-%m-%d'), 'tokens': '23'}]}, 'codex_accounts': {'private': {}}},
+            'rows': [{'platform': 'claude', 'tokens': '42', 'name': 'private/path'},
+                     {'platform': 'private', 'tokens': '500'}],
+            'costs': [{'currency': 'USD', 'amount_min': '1.00', 'amount_max': '2.00',
+                       'pricing_status': 'partial', 'unpriced_models': ['private']}]}}
+        self.assertEqual(bridge.status()['usage'], {
+            'today': 23, 'week': 165, 'agents': {'codex': 123, 'claude': 42},
+            'costs': [{'currency': 'USD', 'min': '1.00', 'max': '2.00', 'partial': True}]})
+        cache.reports.read.assert_not_called()
+        cache.cached_report.assert_not_called()
+
     def test_status_reports_quota_plan_and_continuation_without_credentials(self):
         service = Service(others=['backup@example.com'], cache=[account('work-01@example.com', 38),
                                                               account('backup@example.com', 79, 10080)],

@@ -96,7 +96,16 @@ export function playback(video,command,display,deliver,fallback){
       else await c.pc.addIceCandidate(m.candidate);
     }
   }
-  return {close,signal(m){receive(m).catch(()=>{if(current?.peer===m.peer)fail(current)})},
+  return {close,async rtt(){
+    const c=current;
+    if(!c?.live)return;
+    try{
+      const stats=await c.pc.getStats();
+      if(current!==c)return;
+      for(const row of stats.values())if(row.type==='transport'&&row.selectedCandidatePairId)
+        return stats.get(row.selectedCandidatePairId)?.currentRoundTripTime;
+    }catch{}
+  },signal(m){receive(m).catch(()=>{if(current?.peer===m.peer)fail(current)})},
     send(m){
       const c=current;
       if(!c?.live)return command(m);

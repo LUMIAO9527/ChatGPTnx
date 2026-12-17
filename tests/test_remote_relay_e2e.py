@@ -141,7 +141,9 @@ class Loopback(unittest.TestCase):
         r.request('allow',dict(id=pending[0]['id'],write=True))
         page.wait_for_selector('#link.live')
         page.click('#home')
-        page.locator('#panel button.primary').first.click()
+        page.locator('#panel .btn-sw').first.click()
+        r.bridge.switch.assert_not_called()
+        page.click('#panel .btn-cfm-ok:visible')
         page.wait_for_selector('text=已受理切换')
         r.bridge.switch.assert_called_once()
         cookie, = page.context.cookies()
@@ -164,8 +166,8 @@ class Loopback(unittest.TestCase):
         return r,page,session,control,get,origin
 
     def assert_canvas_cleared(self,page):
-        page.wait_for_selector('canvas',state='hidden')
-        self.assertFalse(page.eval_on_selector('canvas',"""c=>
+        page.wait_for_selector('#plane canvas',state='hidden')
+        self.assertFalse(page.eval_on_selector('#plane canvas',"""c=>
             c.getContext('2d').getImageData(0,0,c.width,c.height).data.some(Boolean)"""))
 
     def test_approved_phone_survives_network_loss(self):
@@ -198,10 +200,10 @@ class Loopback(unittest.TestCase):
         with patch('nx.remote_stream.geometry',return_value=bounds), patch(
                 'nx.remote_stream.capture',return_value=nullcontext(frame)):
             page.evaluate("document.querySelector('#view').click()")
-            page.wait_for_selector('#windows option[value=fixture]',state='attached',timeout=1000)
+            page.wait_for_selector('#choices [data-target=fixture]',state='attached',timeout=1000)
             self.assertNotIn('正在读取', page.inner_text('#screen'))
-            page.select_option('#windows','fixture')
-            page.wait_for_selector('canvas')
+            page.click('#choices [data-target=fixture]')
+            page.wait_for_selector('#plane canvas')
             wait(lambda:grant.stream and grant.stream.rx>=2)
             wait(lambda:grant.lease is not None)
             self.assertIsInstance(grant.follow,Follow)
@@ -276,14 +278,14 @@ class Loopback(unittest.TestCase):
             const draw=CanvasRenderingContext2D.prototype.drawImage;
             CanvasRenderingContext2D.prototype.drawImage=function(source,...args){
                 const value=draw.call(this,source,...args);
-                (source instanceof VideoFrame?draws:jpeg).push(performance.now());
+                if(this.canvas.closest('#plane'))(source instanceof VideoFrame?draws:jpeg).push(performance.now());
                 return value;
             };
         }""")
         page.click('#view')
-        page.wait_for_selector('#windows option[value=synthetic]',state='attached')
+        page.wait_for_selector('#choices [data-target=synthetic]',state='attached')
         page.evaluate('window.begin=performance.now()')
-        page.select_option('#windows','synthetic')
+        page.click('#choices [data-target=synthetic]')
         page.wait_for_selector('#keyboard:enabled',state='attached')
         wait(lambda:len(rows)>4)
         self.assertIn('annexb-v1',[r[1] for r in rows])
@@ -310,10 +312,10 @@ class Loopback(unittest.TestCase):
         self.assertLess(rate,1.55)
         self.assertGreater(fps,14)
         # A new grant must resume H.264 after the old canvas is wiped.
-        page.click('#control')
+        page.click('#control:visible,#end:visible')
         self.assert_canvas_cleared(page)
         before = page.evaluate('draws.length')
-        page.select_option('#windows','synthetic')
+        page.click('#choices [data-target=synthetic]')
         page.wait_for_selector('#keyboard:enabled',state='attached')
         wait(lambda:page.evaluate('draws.length')>before)
         # Decoder failure must not close either channel or lose the existing lease.

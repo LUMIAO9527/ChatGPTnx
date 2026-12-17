@@ -222,7 +222,7 @@ class Relay(unittest.TestCase):
         self.assertIsNone(self.r.auth.ticket)
         self.assertIs(self.r.auth.session('relay',self.secret),self.session)
         self.assertIn('relay',self.r.routes)
-        # An account switch recycles the tunnel but must not cost the phone a
+        # A private login recycles the tunnel but must not cost the phone a
         # new scan: the paired session survives and is resumed afterwards.
         self.r.begin_change()
         self.assertFalse(self.r.routes)

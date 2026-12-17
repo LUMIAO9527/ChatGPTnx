@@ -1,6 +1,7 @@
 """One input authority per share. Never take Remote.lock inside the gate."""
 from dataclasses import dataclass
 from enum import Enum
+from typing import Callable
 import secrets
 import threading
 import time
@@ -28,6 +29,39 @@ class Protection:
     foreground: int = 0
 
 
+@dataclass
+class Drag:
+    token: str
+    button: str
+    release: Callable[[], None]
+    touched: int
+    seq: int
+
+
+# A failed UP can outlive a grant (e.g. a desktop transition). Serialize
+# cleanup with lease issuance across grants and retry without Remote.lock.
+_cleanup = threading.Lock()
+_pending = set()
+
+
+def cleanup_pending():
+    with _cleanup:
+        return bool(_pending)
+
+
+def retry_up(release):
+    with _cleanup:
+        try:
+            release()
+        except (PermissionError, OSError):
+            _pending.add(release)
+            retry = threading.Timer(.5, retry_up, (release,))
+            retry.daemon = True
+            retry.start()
+        else:
+            _pending.discard(release)
+
+
 class Authority:
     def __init__(self, clock=time.monotonic_ns):
         self.clock = clock
@@ -46,6 +80,23 @@ class Authority:
         self.wake = None
         self.pause = 0
         self.checked = clock()
+        self.drag = None
+        self.gestures = set()
+        self.last_up = None
+        self.wheel_at = None
+
+    def end_drag(self):
+        with self.gate:
+            if self.drag:
+                drag,self.drag = self.drag,None
+                self.last_up = drag.token
+                retry_up(drag.release)
+            return not cleanup_pending()
+
+    def drag_watchdog(self):
+        with self.gate:
+            if self.drag and self.clock()-self.drag.touched >= 9_000_000_000:
+                self.end_drag()
 
     def update(self, state):
         self.state = state
@@ -54,6 +105,7 @@ class Authority:
         self.gate.notify_all()
 
     def invalidate(self, state):
+        self.end_drag()
         self.generation += 1
         self.lease = None
         self.update(state)
@@ -102,6 +154,7 @@ class Authority:
         with self.gate:
             if self.state == State.TERMINATED:
                 return
+            self.end_drag()
             self.protection = Protection(self.protection.version+1, False)
             self.update(self.state)
             self.inspect.set()
@@ -113,6 +166,8 @@ class Authority:
             self.checked = self.clock()
             if self.protection == Protection(version,safe,foreground) and safe:
                 return
+            if not safe or foreground != self.protection.foreground:
+                self.end_drag()
             if not safe and self.protection.safe:
                 version += 1
             self.protection = Protection(version, safe, foreground)
@@ -128,6 +183,7 @@ class Authority:
 
     def watchdog(self):
         with self.gate:
+            self.drag_watchdog()
             if self.clock()-self.checked >= 1_500_000_000 and self.protection.safe:
                 self.block()
 
@@ -138,7 +194,11 @@ class Authority:
                     or generation != self.generation or self.remaining()
                     or self.state != (State.LOCAL_READY if resume else State.VIEWING)):
                 return None
+            if self.drag or cleanup_pending():
+                return None
             self.generation += 1
+            self.gestures.clear()
+            self.last_up = None
             self.lease = Lease(secrets.token_urlsafe(32), self.generation)
             self.confirm = False
             self.reason = ''

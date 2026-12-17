@@ -47,7 +47,7 @@ def run(browser):
         }""")
         page.goto(host.url)
         page.wait_for_selector('#choices button')
-        page.select_option('#windows','fixture')
+        page.click('#choices [data-target=fixture]')
         page.wait_for_selector('#keyboard:enabled')
         page.wait_for_timeout(250)
         touch=gate(page)
@@ -57,6 +57,7 @@ def run(browser):
             return all(abs(i-j)<.00001 for i,j in zip(a,b))
         for surface in ('#trackpad','#pad'):
             if surface=='#pad':
+                page.tap('[aria-controls=overlaySheet]:visible')
                 page.tap('#full')
                 page.wait_for_timeout(220)
                 page.tap('#mode')

@@ -119,6 +119,7 @@ class MobileBridge:
         self.lock = threading.RLock()
         self.key = _DEFAULT_KEY
         self.current = None
+        self.seen_switch = None
         self.previous = None
         self.revision = 0
 
@@ -156,17 +157,43 @@ class MobileBridge:
     def status(self):
         with self.lock:
             data = self._snapshot()
-            if self.current is not None and self.current != data['currentId']:
-                remote = self.service.remote
-                with remote.lock:
-                    remote.stop_window()
-            self.current = data['currentId']
             fingerprint = json.dumps(data, sort_keys=True, default=str)
             fingerprint = re.sub(r'"(readAt|resetIn)": [0-9]+', '', fingerprint)
             if self.previous != fingerprint:
                 self.previous = fingerprint
                 self.revision += 1
             return dict(data, revision=self.revision)
+
+    def _usage(self):
+        # Published snapshots are replaced atomically. read() would schedule a scan.
+        try:
+            cache = getattr(getattr(self.service, 'multi_agent_usage', None), 'reports', None)
+            report = (getattr(cache, 'result', None) or {}).get('7') or {}
+            rows = {r['platform']: r for r in report.get('rows', [])}
+            rows['codex'] = report.get('stats', {}).get('codex', {})
+            today = time.strftime('%Y-%m-%d')
+            totals = {}
+            daily = 0
+            for key in ('codex', 'claude', 'dsh', 'antigravity', 'zcode', 'opencode', 'copilot', 'gemini'):
+                row = rows.get(key, {})
+                if not re.fullmatch(r'[0-9]{1,20}', str(row.get('tokens'))):
+                    continue
+                totals[key] = int(row['tokens'])
+                daily += sum(int(d['tokens']) for d in row.get('daily', []) if d['date'] == today)
+            if not totals:
+                return None
+            costs = []
+            for c in report.get('costs', []):
+                low, high = c.get('amount_min'), c.get('amount_max')
+                if c.get('currency') in ('USD', 'CNY') and all(
+                        re.fullmatch(r'[0-9]{1,16}\.[0-9]{2}', str(x)) for x in (low, high)):
+                    costs.append({'currency': c['currency'], 'min': low, 'max': high,
+                                  'partial': c.get('pricing_status') == 'partial'})
+            top = sorted(totals, key=totals.get, reverse=True)[:3]
+            return {'today': daily, 'week': sum(totals.values()), 'costs': costs,
+                    'agents': {key: totals[key] for key in top}}
+        except Exception:
+            return None
 
     def _snapshot(self):
         now = time.time()
@@ -197,13 +224,30 @@ class MobileBridge:
         except Exception:
             groups, failed = [], True
         last = next((r for r in reversed(getattr(self.service,'recent_results',())) if r.get('kind')=='switch'), {})
-        return {'ok': True, 'readAt': int(now),
+        # A switch can finish between two polls. Only accept its actual destination
+        # once, and continue to revoke on an unrelated identity replacement.
+        current_id = self.opaque(current) if current else ''
+        completed = last.get('id') != self.seen_switch and last.get('ok')
+        # The credential read may have preceded completion during this poll.
+        # Do not consume that completion until its destination is observable.
+        if self.current is None or current == last.get('target') or self.current != current_id:
+            self.seen_switch = last.get('id')
+        expected = operation if switching else (last if completed else {})
+        if self.current is not None and self.current != current_id:
+            known = (expected.get('target') == current and
+                     self.opaque(expected.get('previous')) == self.current)
+            if not known:
+                remote = self.service.remote
+                with remote.lock:
+                    remote.stop_window()
+        self.current = current_id
+        return {'ok': True, 'readAt': int(now), 'usage': self._usage(),
                 'lastSwitch': {'ok':last.get('ok') is True and current == last.get('target'),
                                'target':self.opaque(last.get('target')), 'at':int(last.get('finished_at',0))} if last else None,
                 'quotaUpdatedAt': max((a['updatedAt'] for a in accounts),default=0),
                 'nextId': self.opaque((recommended or {}).get('email')),
                 'autoNextId': self.opaque(automatic[0]) if automatic and current not in (settings.get('auto_relay_excluded') or []) else '',
-                'currentId': self.opaque(current) if current else '',
+                'currentId': current_id,
                 'accounts': accounts,
                 'current': next((row for row in accounts if row['current']), None),
                 'switching': {'active': switching, 'phase': '正在切号',
