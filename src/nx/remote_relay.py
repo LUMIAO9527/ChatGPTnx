@@ -1,4 +1,7 @@
 """Outbound-only relay adapter. Each Link owns a single tunnel generation."""
+import ipaddress
+import socket
+from urllib.parse import urlsplit
 import json
 import logging
 import queue
@@ -13,7 +16,7 @@ from websockets.sync.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
 
 from .remote_relay_crypto import Slot, decode, encode
-from .remote_routes import dispatch
+from .remote_routes import dispatch, resolve
 from .remote_windows import require, unlocked
 
 
@@ -52,11 +55,79 @@ class _RelayConnection(ClientConnection):
             raise
 
 
+def issued_turn(origin,pair):
+    # v1 issues one short-lived account per endpoint on the relay host.
+    host = urlsplit(origin).hostname
+    tcp = {f'turn:{host}:3478?transport=tcp',f'turns:{host}:5349?transport=tcp'}
+    allowed = tcp | {f'turn:{host}:3478?transport=udp'}
+    require(isinstance(pair,list) and len(pair)==2)
+    for side in pair:
+        require(isinstance(side,list) and len(side)==1 and isinstance(side[0],dict))
+        entry = side[0]
+        urls = entry.get('urls')
+        require(isinstance(urls,list) and 1<=len(urls)<=3 and
+                all(isinstance(u,str) and u in allowed for u in urls) and any(u in tcp for u in urls))
+        user,key = entry.get('username'),entry.get('credential')
+        require(isinstance(user,str) and len(user)<=128 and isinstance(key,str) and 0<len(key)<=128)
+        expiry,_,nonce = user.partition(':')
+        now = time.time()
+        require(nonce and expiry.isascii() and expiry.isdigit() and now<int(expiry)<=now+630)
+    require(pair[0][0]['username']!=pair[1][0]['username'])
+    return pair
+
+
+def public_socket(origin):
+    parts = urlsplit(origin)
+    port = parts.port or 443
+    answers = resolve(parts.hostname,port)
+    require(answers)
+    for *_, addr in answers:
+        ip = ipaddress.ip_address(addr[0])
+        require(ip.is_global and not ip.is_multicast and not ip.is_reserved
+                and not getattr(ip,'ipv4_mapped',None) and not getattr(ip,'sixtofour',None)
+                and not getattr(ip,'teredo',None) and '%' not in addr[0])
+    family, kind, proto, _, addr = answers[0]
+    sock = socket.socket(family,kind,proto)
+    try:
+        sock.settimeout(4)
+        sock.connect(addr)
+        require(sock.getpeername()[:2]==addr[:2])
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+def probe_relay(origin, row, active):
+    steps = []
+    failure = '检查公网地址、DNS 与端口'
+    try:
+        with public_socket(origin) as sock:
+            steps.append('公网连接正常')
+            failure = '检查证书与域名'
+            with ssl.create_default_context().wrap_socket(sock,server_hostname=urlsplit(origin).hostname):
+                steps.append('证书有效')
+        failure = '检查 WSS 转发与子协议'
+        with dial(origin,'host') as ws:
+            steps.append('WSS 正常')
+            if active or not row:
+                steps.append(active or '电脑待登记')
+            else:
+                failure = '请核对电脑登记与服务器容量'
+                ws.send(record('auth',row['host'],row['secret']))
+                op, epoch = json.loads(ws.recv(timeout=4))
+                require(op=='ready' and len(decode(epoch))==16)
+                steps.append('已登记')
+        return dict(steps=steps)
+    except Exception:
+        return dict(steps=steps,error=failure)
+
+
 def dial(origin, channel):
     logger = logging.Logger('relay')
     logger.disabled = True
     ws = connect('wss'+origin[5:]+'/_relay/'+channel, subprotocols=['nx.relay.v1'],
-                 create_connection=_RelayConnection, proxy=None, compression=None,
+                 sock=public_socket(origin), create_connection=_RelayConnection, proxy=None, compression=None,
                  open_timeout=5, close_timeout=1,
                  ping_interval=2, ping_timeout=4, max_size=131072, max_queue=8, logger=logger)
     if ws.subprotocol!='nx.relay.v1':
@@ -189,8 +260,7 @@ class Link:
         try:
             self.send('turn',nonce,slot.name,int(time.time()))
             pair = result.get(timeout=1.5)
-            require(len(pair)==2 and all(isinstance(side,list) for side in pair))
-            return pair
+            return issued_turn(self.route.origin,pair)
         except (queue.Empty,PermissionError):
             return [],[]
         finally:

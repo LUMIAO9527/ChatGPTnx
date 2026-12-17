@@ -15,6 +15,33 @@ from nx.remote_auth import COOKIE_MAX_AGE
 
 
 class WifiInterfaceTests(unittest.TestCase):
+    def test_virtual(self):
+        from nx.remote_routes import private_config
+        from unittest.mock import patch
+        row = dict(id='virtual',ip='10.8.0.1',network='10.8.0.1/32')
+        with patch('nx.remote_routes.adapters',return_value=[row]):
+            for cidr in ('','0.0.0.0/0','8.8.8.8/32','10.0.0.0/8'):
+                with self.assertRaises(ValueError):
+                    private_config(dict(id='virtual',cidr=cidr))
+            with patch('nx.remote_routes.Listener') as listen:
+                private_config(dict(id='virtual',cidr='10.9.0.2/32'))
+                self.assertEqual(listen.call_args.args[:2],('10.8.0.1',8767))
+
+    def test_manual_binding_and_roaming(self):
+        from nx.remote_routes import private_config
+        from unittest.mock import patch
+        row = dict(id='nic',ip='10.8.0.1',network='10.8.0.0/24')
+        with patch('nx.remote_routes.adapters',return_value=[row]), patch('nx.remote_routes.Listener',side_effect=OSError):
+            with self.assertRaises(OSError):
+                private_config(dict(id='nic'))
+            cfg = private_config(dict(id='nic'),current=('10.8.0.1',8767))
+            self.assertEqual(cfg['cidr'],row['network'])
+            with patch('nx.remote_routes.resolve',return_value=[(2,1,6,'',('8.8.8.8',0))]),self.assertRaises(ValueError):
+                private_config(dict(cfg,host='vpn.example'))
+            row['id'] = 'changed-network'
+            with self.assertRaises(ValueError):
+                private_config(cfg,check=False)
+
     def test_campus_and_excluded_ranges(self):
         def select(ip):
             entry = ipaddress.IPv4Interface(ip + '/21')
@@ -190,13 +217,15 @@ class RouteTests(unittest.TestCase):
         for flag in ['HttpOnly','SameSite=Strict','Path=/v2','Max-Age='+str(COOKIE_MAX_AGE)]:
             self.assertIn(flag,cookie)
         self.assertEqual(self.call(path,proof)[0],403)
-        session=self.call('/v2/session',Cookie=cookie.split(';')[0])
+        session=self.call('/v2/session',Cookie=cookie.split(';')[0],**{'X-NX-CSRF':'client'})
         self.assertEqual(session[0],200)
         self.assertTrue(session[2]['write'])
         self.assertEqual(self.call('/v2/resume/toggle',{'enabled':True},Cookie=cookie)[0],403)
 
     def test_origin_host_size_auth_and_legacy(self):
-        for h in [dict(Origin='https://invalid'),dict(Host='invalid')]:
+        for h in [dict(Origin='https://invalid'),dict(Host='invalid'),dict(Host='127.0.0.1:1'),
+                  {'Tailscale-User-Login':'fake'}, {'X-Forwarded-For':'fake'},
+                  {'Forwarded':'fake'}, {'X-NX-Client-IP':'fake'}, {'Sec-Fetch-Site':'cross-site'}]:
             self.assertEqual(self.call('/v2/pair',{},**h)[0],403)
         self.assertEqual(self.call('/v2/pair',{'a':'x'*8300})[0],413)
         self.assertEqual(self.call('/v2/status')[0],403)

@@ -16,6 +16,55 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 from browser_session import browser_session, demo_html
 
+def connection_checks(engine,palette):
+    page = engine.new_page(viewport=dict(width=312,height=458),device_scale_factor=1,
+                           color_scheme=palette,reduced_motion='reduce')
+    page.set_default_timeout(4000)
+    def capture(name):
+        page.wait_for_timeout(320)
+        assert page.evaluate("""() => [...document.querySelectorAll('#app,.sheet-body,.connection-page')]
+            .every(n=>n.scrollWidth<=n.clientWidth+1)"""), name
+        if folder := os.getenv('NX_CONNECTION_SHOTS'):
+            page.screenshot(path=Path(folder)/f'{name}-{palette}.png')
+    def choose(value):
+        page.click(f'.connection-page [data-value="{value}"]')
+    page.set_content(demo_html('open=settings&material=glass&appearance='+palette))
+    page.click('[data-action=connection]')
+    choose('custom')
+    field = page.locator('[data-connection=url]')
+    field.fill('https://relay.example.com')
+    page.evaluate('NXPreview.refresh()')
+    assert field.input_value()=='https://relay.example.com'
+    choose('test')
+    page.get_by_text('证书有效',exact=False).wait_for()
+    capture('cloud')
+    field.fill('http://invalid')
+    assert '证书有效' not in page.locator('.connection-page output').inner_text()
+    choose('private')
+    choose('test')
+    capture('auto')
+    choose('manual')
+    page.select_option('[data-connection=id]','private')
+    choose('test')
+    capture('manual')
+    page.keyboard.press('Escape')
+    page.wait_for_selector('[data-action=connection]')
+    page.set_content(demo_html('open=remote&material=glass&appearance='+palette))
+    page.wait_for_selector('.remote-qr-image')
+    assert page.locator('.remote-routes button').count()==3
+    capture('scan')
+    page.close()
+
+
+def configure_cloud(page):
+    page.click('.remote-stage [data-action=connection]')
+    page.click('.connection-page [data-value=custom]')
+    page.fill('[data-connection=url]','https://relay.example.com')
+    page.click('.connection-page [data-value=save]')
+    page.wait_for_function("document.querySelector('.connection-page output')?.textContent==='已保存'")
+    page.click('.sheet-head [data-action=back]')
+
+
 CASES = [
     ('remote/stable-skeleton', 'open=remote', r'''async () => {
       const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)), $=s=>document.querySelector(s);
@@ -150,8 +199,9 @@ CASES = [
       }
       sample();
       document.querySelector('[data-value="relay"]').click();await wait();
-      document.querySelector('#relay-url').value='https://relay.example.com';
-      document.querySelector('[data-action="remote-configure-relay"]').click();await wait();
+      await NXDemo.call('remote_connection','configure-relay',{relay_url:'https://relay.example.com'});
+      document.querySelector('[data-value="wifi"]').click();await wait(160);
+      document.querySelector('[data-value="relay"]').click();await wait();
 
       const relay=document.querySelector('.remote-address-text').textContent==='https://relay.example.com/h/demo-host/demo-slot/'
         && Math.abs(document.querySelector('.remote-bar').getBoundingClientRect().width
@@ -164,9 +214,10 @@ CASES = [
     ('remote/relay-setup-then-full-width-address', 'open=remote', r'''async () => {
       const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
       document.querySelector('[data-value="relay"]').click();await wait(120);
-      if(!document.querySelector('.remote-glass-panel').innerText.includes('自有服务器'))return false;
-      document.querySelector('#relay-url').value='https://relay.example.com';
-      document.querySelector('[data-action="remote-configure-relay"]').click();await wait(260);
+      if(!document.querySelector('.remote-glass-panel').innerText.includes('打开连接设置'))return false;
+      await NXDemo.call('remote_connection','configure-relay',{relay_url:'https://relay.example.com'});
+      document.querySelector('[data-value="wifi"]').click();await wait(160);
+      document.querySelector('[data-value="relay"]').click();await wait(260);
       const before=document.querySelector('.remote-address-text').textContent;
       const address=document.querySelector('.remote-address');
       return before==='https://relay.example.com/h/demo-host/demo-slot/'
@@ -712,14 +763,14 @@ def main(browser_path: Path, output: Path) -> int:
              for name, query, *rest in CASES]
     with browser_session(browser_path) as engine:
         for palette in ('light', 'dark'):
+            connection_checks(engine,palette)
             if os.getenv('NX_RELAY_SHOTS'):
                 page = engine.new_page(viewport=dict(width=360,height=560),device_scale_factor=2,
                                        color_scheme=palette,reduced_motion='reduce')
                 page.set_content(demo_html('open=remote&appearance='+palette))
                 page.wait_for_selector('.remote-qr-image')
                 page.click('[data-value="relay"]')
-                page.fill('#relay-url','https://relay.example.com')
-                page.click('[data-action="remote-configure-relay"]')
+                configure_cloud(page)
 
                 page.wait_for_selector('.remote-qr-image')
                 page.wait_for_timeout(350)
@@ -735,8 +786,7 @@ def main(browser_path: Path, output: Path) -> int:
                 page.wait_for_function('window.NX_CASE_READY')
                 page.wait_for_selector('.remote-qr-image')
                 page.click('[data-value="relay"]')
-                page.fill('#relay-url','https://relay.example.com')
-                page.click('[data-action="remote-configure-relay"]')
+                configure_cloud(page)
                 page.wait_for_selector('.remote-qr-image')
                 page.wait_for_timeout(350)
                 bounds = lambda: [page.locator(sel).bounding_box() for sel in
@@ -830,11 +880,12 @@ def main(browser_path: Path, output: Path) -> int:
                         && (hovered || style.backgroundColor==='rgba(0, 0, 0, 0)');
                     }""", hovered), 'refresh geometry or shadow'
                 page.wait_for_timeout(350)
-                page.evaluate(GEOMETRY)
                 page.click('[data-value=relay]')
-                page.fill('#relay-url','https://relay.example.com')
-                page.click('[data-action=remote-configure-relay]')
+                configure_cloud(page)
                 page.wait_for_selector('.remote-qr-image')
+                # Navigation replaces the sheet. Measure the mounted scan page.
+                page.wait_for_timeout(350)
+                page.evaluate(GEOMETRY)
                 page.evaluate("""()=>Object.defineProperty(navigator,'clipboard',{
                     value:{writeText:async()=>{}},configurable:true})""")
                 for mode in ('wifi','tailscale','relay'):
@@ -901,8 +952,7 @@ def main(browser_path: Path, output: Path) -> int:
                     page.evaluate('async () => { await NXPreview.refresh(); }')
                     page.wait_for_selector('.remote-qr-image', timeout=3000)
                     page.click('[data-value="relay"]')
-                    page.fill('#relay-url', 'https://relay.example.com')
-                    page.click('[data-action="remote-configure-relay"]')
+                    configure_cloud(page)
                     page.wait_for_function(
                         "document.querySelector('.remote-address-text')?.textContent.startsWith('https://relay.example.com/h/')",
                         timeout=3000)

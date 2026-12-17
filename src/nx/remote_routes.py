@@ -26,11 +26,9 @@ ASSET_ERROR = '''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 ASSET_QUERY = re.compile(r'v=[\w.-]{1,32}')
 
 
-def wifi_interface():
-    """Resolve the active on-link Windows IPv4 route without starting PowerShell."""
+def _ip_table():
     import ctypes
     import struct
-
     helper = ctypes.WinDLL('iphlpapi')
     def table(api, layout):
         size = ctypes.c_uint32()
@@ -44,6 +42,96 @@ def wifi_interface():
         row_size = struct.calcsize(layout)
         return [struct.unpack_from(layout,buffer,4 + i * row_size) for i in range(count)]
 
+    return helper, table
+
+
+PRIVATE = tuple(map(ipaddress.IPv4Network, ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','100.64.0.0/10')))
+
+
+def adapters():
+    import ctypes
+    import struct
+    helper, table = _ip_table()
+    result = []
+    for addr,index,mask,*_ in table(helper.GetIpAddrTable, '<5I2H'):
+        ip, netmask = (ipaddress.IPv4Address(n.to_bytes(4,'little')) for n in (addr,mask))
+        if not any(ip in net for net in PRIVATE):
+            continue
+        row = ctypes.create_string_buffer(2048)
+        struct.pack_into('<I',row,8,index)
+        if helper.GetIfEntry2(row) or struct.unpack_from('<I',row,1156)[0]!=1:
+            continue
+        try:
+            network = ipaddress.IPv4Network(f'{ip}/{netmask}',strict=False)
+            with socket.socket() as probe:
+                probe.bind((str(ip),0))
+        except (OSError,ValueError):
+            continue
+        name = row[28:542].decode('utf-16-le').split(chr(0))[0]
+        result.append(dict(id=row[12:28].hex()+row[1168:1184].hex()+str(ip)+'/'+str(network.prefixlen),
+                           name=name, ip=str(ip), network=str(network)))
+    return result
+
+
+_dns_slots = threading.BoundedSemaphore(4)
+
+
+def resolve(host,port):
+    # Bound outstanding lookups even when system DNS outlives the request.
+    import queue
+    if not _dns_slots.acquire(False):
+        raise OSError
+    result = queue.Queue()
+    def lookup():
+        try:
+            result.put(socket.getaddrinfo(host,port,type=socket.SOCK_STREAM))
+        except OSError:
+            result.put(None)
+        finally:
+            _dns_slots.release()
+    threading.Thread(target=lookup,daemon=True).start()
+    try:
+        answers = result.get(timeout=4)
+    except queue.Empty:
+        raise TimeoutError from None
+    if not answers:
+        raise OSError
+    return answers
+
+
+def private_config(data, current=None, check=True):
+    rows = [row for row in adapters() if row['id']==data.get('id')]
+    if len(rows)!=1:
+        raise ValueError('请重新选择已连接的私网网卡')
+    row = rows[0]
+    ip = row['ip']
+    port = str(data.get('port',8767))
+    if not re.fullmatch('[1-9][0-9]{0,4}',port) or not 1<=int(port)<=65535:
+        raise ValueError('端口应为 1–65535')
+    host = data.get('host','').strip().lower() or ip
+    if host!=ip:
+        if len(host)>253 or not all(re.fullmatch('[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',s)
+                                    for s in host.split('.')) or host.split('.')[-1].isdigit():
+            raise ValueError('请输入私网 DNS 名或所选 IP')
+        if {a[4][0] for a in resolve(host,None)}!={ip}:
+            raise ValueError('公布地址须解析到所选 IP')
+    cidr = data.get('cidr','').strip()
+    try:
+        net = ipaddress.IPv4Network(cidr or row['network'])
+        if (not cidr and net.prefixlen>=31) or net.prefixlen<16 or not any(net.subnet_of(n) for n in PRIVATE):
+            raise ValueError
+    except ValueError:
+        raise ValueError('请指定受限私网 CIDR（/16 至 /32）') from None
+    if check and (ip,int(port))!=current:
+        with Listener(ip,int(port),net):
+            pass
+    return dict(id=row['id'],ip=ip,port=int(port),host=host,cidr=str(net))
+
+
+def wifi_interface():
+    import ctypes
+    import struct
+    helper, table = _ip_table()
     routes = table(helper.GetIpForwardTable, '<14I')
     addresses = table(helper.GetIpAddrTable, '<5I2H')
     entry = _select_wifi_interface(routes, addresses)
@@ -168,7 +256,8 @@ class Route:
     def __init__(self, owner, mode, sock, origin):
         self.owner, self.mode, self.origin = owner, mode, origin
         self.enabled = False
-        self.name = 'nx_lan' if mode=='wifi' else '__Secure-nx_tail'
+        self.direct = origin.startswith('http://')
+        self.name = 'nx_lan' if mode=='wifi' else ('nx_private' if self.direct else '__Secure-nx_tail')
         self.assets = None
         logger = logging.Logger('nx-private')
         logger.disabled = True
@@ -218,7 +307,7 @@ class Route:
         if secret:
             headers['Set-Cookie'] = (self.name+'='+secret+'; Path=/v2; Max-Age='+str(COOKIE_MAX_AGE)
                                      +'; HttpOnly; SameSite=Strict'
-                                     + ('; Secure' if self.mode!='wifi' else ''))
+                                     + ('; Secure' if not self.direct else ''))
         return Response(code, HTTPStatus(code).phrase, headers, body)
 
     def request(self, ws, req):
@@ -233,9 +322,9 @@ class Route:
                 raise PermissionError
             if not self.enabled or h['Host'] != self.origin.split('//')[1]:
                 raise PermissionError
-            if self.mode=='wifi' and any(k.lower().startswith(('forwarded','x-forwarded','tailscale-')) for k in h):
+            if self.direct and any(k.lower()!='x-nx-csrf' and k.lower().startswith(('forwarded','x-forwarded','tailscale-','x-real-ip','x-nx-')) for k in h):
                 raise PermissionError
-            if self.mode=='tailscale' and not h.get('Tailscale-User-Login'):
+            if not self.direct and not h.get('Tailscale-User-Login'):
                 # Serve supplies authenticated tailnet identity headers.
                 raise PermissionError
             if h.get('Origin', None if post or channel else self.origin) != self.origin:
@@ -265,7 +354,7 @@ class Route:
             values = [c.strip().split('=',1)[1] for c in h.get('Cookie','').split(';')
                       if c.strip().startswith(self.name+'=')]
             secret = values[0] if len(values)==1 else None
-            ip = ws.remote_address[0] if self.mode=='wifi' else h.get('X-Forwarded-For','tailnet')[:64]
+            ip = ws.remote_address[0] if self.direct else h.get('X-Forwarded-For','tailnet')[:64]
             result = dispatch(self.owner,self.mode,self.origin,path,post,data,secret,
                               h.get('X-NX-CSRF'),ip,h.get('User-Agent',''))
             if channel:

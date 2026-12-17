@@ -102,7 +102,7 @@ window.NXViews.settings = c => {
   const x=window.NXSettingsContent,n=data.accounts.filter(a=>!(data.settings.auto_relay_excluded||[]).includes(a.email)).length;
   const options=[['system','系统'],['light','浅色'],['dark','深色']];
   const appearance=x.disclosure(c,'appearance','外观',segmented({label:'外观',action:'pref',key:'appearance',options,value:data.settings.appearance,className:'compact'})+segmented({label:'窗口材质',action:'pref',key:'window_material',options:[['glass','磨砂玻璃'],['solid','纯色']],value:data.settings.window_material||'glass',className:'compact'}),options.find(([v])=>v===data.settings.appearance)?.[1]||'系统');
-  const body=settingsGroup('系统',systemSettings(data.settings)+appearance+x.disclosure(c,'notifications','通知',notificationSettings(data.settings)))
+  const body=settingsGroup('系统',systemSettings(data.settings)+appearance+link('远程连接','connection')+x.disclosure(c,'notifications','通知',notificationSettings(data.settings)))
     +settingsGroup('接力与接续',x.disclosure(c,'relay','自动接力',autoRelaySetting(data.settings)+x.relayNotice(c)+x.relay(c),data.settings.auto_relay?`${n} 个账号`:'未开启')
       +x.disclosure(c,'early-anchor','接力预热',x.earlyAnchor(c),data.settings.early_anchor?`${data.accounts.filter(a=>a.plan==='plus'&&(data.settings.early_anchor_accounts||[]).includes(a.email)).length} 个账号`:'未开启')
       +x.disclosure(c,'message','任务接续',taskContinuationSetting(data.settings)+x.message(c),data.settings.task_continuation?'已开启':'未开启')
@@ -161,3 +161,89 @@ window.NXViews.update = c => {
       <button id="update-primary" class="control control--large primary update-primary${action==='install-update'?' control--confirmation':''}" data-action="${action}" aria-busy="${working}" aria-describedby="update-description update-context" ${disabled?'disabled':''}>${icon(!working&&action==='download-update'?'download':'refresh',working?'spinner':'')}<span>${esc(label)}</span></button>`,
     footClass:'update-footer'};
 };
+
+window.NXConnection=(()=>{
+  let draft;
+  async function enter(api,lane,render){
+    const d=draft={render,tab:lane==='tailscale'?'private':'cloud',revision:0,result:''};
+    try{
+      const [s,list]=await Promise.all(['status','interfaces'].map(a=>api('remote_connection',a)));
+      Object.assign(d,{loaded:true,rows:list.interfaces||[],url:s.relay_url||'',saved:s.relay_url,
+        registration:s.registration,custom:!!s.relay_url,manual:!!s.private,id:'',port:8767,host:'',cidr:'',...s.private});
+    }catch{d.result='无法读取连接设置'}
+    if(d===draft)render();
+  }
+  const button=(v,label,cls='secondary')=>`<button class="control ${cls}" data-action="connection-action" data-value="${v}">${label}</button>`;
+  function view(esc,segmented){
+    const d=draft;
+    if(!d.loaded)return esc(d.result||'正在读取连接设置…');
+    const cloud=d.tab==='cloud';
+    const field=(key,label,placeholder)=>`<input class="remote-field" data-connection="${key}" aria-label="${label}" maxlength="267" value="${esc(String(d[key]))}" placeholder="${placeholder}">`;
+    const pick=(label,options,value)=>segmented({label,options,value,action:'connection-action',className:'compact'});
+    const choices=d.rows.map(r=>`<option value="${esc(r.id)}" ${d.id===r.id?'selected':''}>${esc(r.name+' · '+r.ip+'/'+r.network.split('/')[1])}</option>`).join('');
+    const cloudBody=d.custom?`${field('url','中继地址','https://relay.example.com')}
+      <div class="connection-tools">${button('copy','复制电脑登记信息','connection-link')}${button('guide','部署指引','connection-link')}</div>
+      ${d.guide?'<p>在可信服务器部署 nx-relay，配置 HTTPS 和 WSS 转发。保存后将登记摘要合入 hosts.json，再发送 SIGHUP 重载。</p>':''}`:'<p>官方中继待开通，可选择自建中继。</p>';
+    const privateBody=d.manual?`<select class="remote-field" aria-label="私网网卡" data-connection="id"><option value="">选择网卡与 IPv4 地址</option>${choices}</select>
+      <p>HTTP 明文传输，仅限可信私网。</p>
+      ${button('advanced',d.advanced?'收起高级选项':'高级选项','connection-link')}
+      ${d.advanced?`<label>端口${field('port','端口','8767')}</label><label>公布地址${field('host','公布地址','默认使用所选 IP')}</label><label>允许的远端 CIDR${field('cidr','远端 CIDR','默认同网段，/32 需指定')}</label>`:''}`:'<p>手机和电脑需加入同一 Tailscale 私网。<br>通过 Serve 使用 HTTPS 端口 10000。</p>';
+    return `<section class="connection-page" ${d.saving?'inert':''}>
+      ${pick('连接类型',[['cloud','云中继'],['private','私网']],d.tab)}
+      ${cloud?pick('中继来源',[['default','官方默认'],['custom','自建中继']],d.custom?'custom':'default'):pick('私网方式',[['auto','自动 Tailscale'],['manual','手动直连']],d.manual?'manual':'auto')}
+      ${cloud?cloudBody:privateBody}
+      <div class="connection-actions">${button('test','测试连接')}${button('save','保存','primary')}</div>
+      <output aria-live="polite">${esc(d.result)}</output>
+      <p>切换配置后，此线路的手机需重新配对。</p>
+      ${button('reset','恢复默认','connection-link')}
+    </section>`;
+  }
+  document.addEventListener('input',e=>{
+    const key=e.target.dataset.connection;
+    if(!key)return;
+    if(key==='id'&&draft.id!==e.target.value){
+      draft.host=draft.cidr='';
+      for(const input of document.querySelectorAll('[data-connection=host],[data-connection=cidr]'))input.value='';
+    }
+    draft[key]=e.target.value;draft.revision++;
+    draft.result=key==='url'&&draft.url&&!/^https:\/\/[a-z0-9.-]+(:\d{1,5})?\/?$/i.test(draft.url.trim())?'请输入完整 HTTPS 来源，不含路径':'';
+    document.querySelector('.connection-page output').textContent=draft.result;
+  });
+  async function act(v,api,copy,node){
+    const d=draft,cloud=d.tab==='cloud';
+    if(d.saving)return;
+    const rev=++d.revision;
+    d.result='';
+    if(v==='copy'){
+      if(d.registration&&d.url===d.saved)return copy(node,d.registration);
+      d.result='请先保存自建中继地址';
+    }else if(['cloud','private'].includes(v))d.tab=v;
+    else if(['custom','default'].includes(v))d.custom=v==='custom';
+    else if(['manual','auto'].includes(v))d.manual=v==='manual';
+    else if(['advanced','guide'].includes(v))d[v]=!d[v];
+    else{
+      const reset=v==='reset',test=v==='test',manual=!cloud&&!reset&&d.manual;
+      const relay_url=!reset&&d.custom?d.url.trim():'';
+      if(cloud&&!reset&&d.custom&&!relay_url)d.result='请输入 HTTPS 来源';
+      else if(manual&&!d.rows.some(r=>r.id===d.id))d.result='请选择私网网卡';
+      else{
+        d.saving=!test;
+        d.result=test?'正在测试…':'正在保存…';d.render();
+        try{
+          const payload=cloud?{relay_url}:manual?{id:d.id,host:d.host,port:d.port,cidr:d.cidr}:{};
+          const s=await api('remote_connection',(test?'test-':'configure-')+(cloud?'relay':'private'),payload);
+          if(rev!==d.revision)return;
+          d.result=[...(s.steps||[]),s.error].filter(Boolean).join(' · ')||'已保存';
+          if(!test&&!s.error){
+            if(cloud)Object.assign(d,{custom:!!s.relay_url,url:s.relay_url,saved:s.relay_url,registration:s.registration});
+            else d.manual=manual;
+            if(cloud&&!s.relay_url)d.result='已恢复默认 · 官方中继待开通';
+          }
+        }catch{if(rev===d.revision)d.result='连接设置暂不可用'}
+        finally{if(!test)d.saving=false}
+      }
+    }
+    if(d===draft)d.render();
+  }
+  return {enter,view,act};
+})();

@@ -17,11 +17,11 @@ import time
 from .credentials import assert_safe_path, secure_path
 from .storage import atomic_bytes
 from . import credentials
-from .remote_routes import Route, Listener, wifi_interface, WIFI_PORT
+from .remote_routes import Route, Listener, wifi_interface, WIFI_PORT, adapters, private_config
 from .remote_auth import Auth, digest, token
 from .remote_stream import Streams
 from .remote_windows import require, unlocked
-from .remote_relay import RelayRoute, background
+from .remote_relay import RelayRoute, background, probe_relay
 from .remote_relay_crypto import Slot, canonical, identity, registration
 from .remote_capture import supported
 
@@ -140,6 +140,8 @@ class Remote(Streams):
         self.changes = 0
         self.pair_card = self.child = self.grant = None
         self.stop = threading.Event()
+        self.private = None
+        self.generations = {}
         self.relay_url = ''
         self.relay_identity = None
         self.relay_retry = 0.0
@@ -176,7 +178,7 @@ class Remote(Streams):
         self.save_meta()
 
     def save_meta(self):
-        private_json(self.root/'devices.json', dict(id_scheme=3, preferred_mode=self.preferred_mode, relay_url=self.relay_url, key=self.key, devices=self.devices, enabled=self.enabled, revoked=list(self.revoked_ids)))
+        private_json(self.root/'devices.json', dict(id_scheme=3, private=self.private, generations=self.generations, relay_profile='custom' if self.relay_url else 'default', preferred_mode=self.preferred_mode, relay_url=self.relay_url, key=self.key, devices=self.devices, enabled=self.enabled, revoked=list(self.revoked_ids)))
 
     def revoke_device(self, ident):
         """Remove one device durably, refusing to hide a failure.
@@ -225,6 +227,8 @@ class Remote(Streams):
         self.saved = time.time()
         self.auth.touched = False
         payload = self.auth.dump()
+        if payload['sessions']:
+            payload['generations'] = self.generations
         # Always overwrite atomically, empty included: a stale document must
         # never outlive a revocation, and a failed write must raise.
         credentials.write_credential_bytes(self.root/'paired.dat',
@@ -242,6 +246,10 @@ class Remote(Streams):
             rows, stale = [], False
             for row in payload['sessions']:
                 if not isinstance(row,dict):
+                    continue
+                mode = row.get('mode')
+                if payload.get('generations',{}).get(mode)!=self.generations.get(mode):
+                    stale = True
                     continue
                 device = self.devices.get(row.get('device'))
                 # A revoked id is refused even when its row is still listed and
@@ -292,6 +300,8 @@ class Remote(Streams):
                                         if isinstance(value,str) and 0<len(value)<=96]
                 if data.get('preferred_mode') in ('relay','wifi','tailscale'):
                     self.preferred_mode = data['preferred_mode']
+                self.generations = data.get('generations',{})
+                self.private = data.get('private')
                 if data['id_scheme']==2:
                     self.save()
                 elif data['id_scheme']==3:
@@ -317,13 +327,15 @@ class Remote(Streams):
                         try:
                             if mode=='relay':
                                 continue
-                            if mode=='wifi':
+                            if mode=='tailscale' and self.private:
+                                require(private_config(self.private,check=False)==self.private)
+                            elif mode=='wifi':
                                 require(wifi_interface()==route.interface)
                             else:
                                 require(self.child[0].poll() is None and self.verified(route))
                         except Exception:
                             self.drop(mode)
-                            self.reasons[mode] = 'wifi_unavailable' if mode=='wifi' else 'tailscale_offline'
+                            self.reasons[mode] = 'wifi_unavailable' if mode=='wifi' else ('private_offline' if self.private else 'tailscale_offline')
                 finally:
                     self.actions.release()
 
@@ -375,18 +387,81 @@ class Remote(Streams):
 
     def configure_relay(self,url):
         origin = canonical(url.strip())
-        if origin!=self.relay_url or (origin and not self.relay_identity):
-            # A phone is bound to one relay address: moving the relay makes the
-            # stored slot unusable, so those sessions cannot be resumed.
-            self.auth.sessions = {k:v for k,v in self.auth.sessions.items() if v['mode']!='relay'}
-            self.revoke_relay()
+        with self.actions, self.lock:
+            if origin==self.relay_url and (not origin or self.relay_identity):
+                return
             self.root.mkdir(parents=True,exist_ok=True)
             secure_path(self.root)
-            self.relay_identity = identity(self.root,origin,True) if origin else None
-            self.relay_url = origin
-            self.reasons['relay'] = 'relay_idle'
+            row = identity(self.root,origin,True) if origin else None
+            self.commit_profile('relay',origin,row)
+            self.reasons['relay'] = 'relay_idle' if origin else 'relay_empty'
             self.relay_retry = 0.0
-            self.save()
+
+    def commit_profile(self,mode,value,row=None):
+        # One atomic metadata replacement invalidates old paired.dat rows,
+        # even on a crash immediately after switching away and back.
+        old = self.relay_url,self.relay_identity,self.private,self.generations
+        self.generations = {**self.generations,mode:token()}
+        if mode=='relay':
+            self.relay_url,self.relay_identity = value,row
+        else:
+            self.private = value
+        try:
+            self.save_meta()
+        except Exception:
+            self.relay_url,self.relay_identity,self.private,self.generations = old
+            raise
+        self.drop(mode)
+
+    def private_candidate(self,data):
+        current = None
+        if self.private and 'tailscale' in self.routes:
+            current = self.private['ip'],self.private['port']
+        return private_config(data,current)
+
+    def connection_settings(self,action,data):
+        try:
+            if action=='interfaces':
+                return dict(interfaces=adapters())
+            if action=='test-relay':
+                origin = canonical(data['relay_url'].strip())
+                if not origin:
+                    return dict(error='官方中继待开通')
+                with self.lock:
+                    active = ''
+                    if origin==self.relay_url and 'relay' in self.routes:
+                        active = '已登记' if self.relay_status()=='ready' else '请检查当前登记状态'
+                    try:
+                        row = identity(self.root,origin)
+                    except FileNotFoundError:
+                        row = None
+                return probe_relay(origin,row,active)
+            if not data.get('id'):
+                if action=='test-private':
+                    host = self.tailscale_host()
+                    if self.child:
+                        require(self.child[0].poll() is None and self.verified(self.routes['tailscale']))
+                    else:
+                        require(serve_config(self._tailscale_json('serve','status','--json'),host,None))
+                    return dict(steps=[host+':10000','Serve 已验证' if self.child else 'Serve 端口空闲'])
+                candidate = None
+            else:
+                candidate = self.private_candidate(data)
+            if action=='test-private':
+                return dict(steps=['网卡与地址匹配','端口可用','来源与网段有效'])
+            with self.actions,self.lock:
+                if candidate!=self.private:
+                    self.root.mkdir(parents=True,exist_ok=True)
+                    secure_path(self.root)
+                    self.commit_profile('tailscale',candidate)
+                    self.reasons['tailscale'] = 'network'
+                return dict(steps=['已保存'])
+        except Exception as exc:
+            if action=='test-relay':
+                return dict(error='请检查 HTTPS 来源及电脑凭据')
+            if not data.get('id'):
+                return dict(error='请检查 Tailscale 登录与 Serve 配置')
+            return dict(error=str(exc) if type(exc) is ValueError else '请检查网卡、DNS、端口占用与存储权限')
 
     def check_grant(self):
         while not self.stop.wait(.25):
@@ -461,7 +536,10 @@ class Remote(Streams):
         except (OSError, ValueError):
             wifi = 'wifi_error'
         try:
-            if 'tailscale' in self.routes:
+            if self.private:
+                self.private_candidate(self.private)
+                tail = 'ready'
+            elif 'tailscale' in self.routes:
                 ready = self.child[0].poll() is None and self.verified(self.routes['tailscale'])
                 tail = 'ready' if ready else 'tailscale_offline'
             else:
@@ -471,7 +549,7 @@ class Remote(Streams):
         except FileNotFoundError:
             tail = 'tailscale_missing'
         except Exception:
-            tail = 'tailscale_offline'
+            tail = 'private_offline' if self.private else 'tailscale_offline'
         return dict(relay=self.relay_status(),wifi=wifi,tailscale=tail)
 
     def open_route(self,mode):
@@ -479,6 +557,16 @@ class Remote(Streams):
         if mode=='relay':
             require(self.relay_identity and not self.changes)
             route = RelayRoute(self)
+        elif self.private and mode=='tailscale':
+            cfg = private_config(self.private,check=False)
+            require(cfg==self.private)
+            sock = Listener(cfg['ip'],cfg['port'],ipaddress.IPv4Network(cfg['cidr']))
+            try:
+                port = '' if cfg['port']==80 else ':'+str(cfg['port'])
+                route = Route(self,mode,sock,'http://'+cfg['host']+port)
+            except Exception:
+                sock.close()
+                raise
         elif mode=='wifi':
             interface = wifi_interface()
             if not interface:
@@ -570,6 +658,8 @@ class Remote(Streams):
             return 200,result
 
     def request(self,action='status',payload=None):
+        if action in ('interfaces','test-relay','test-private','configure-private'):
+            return self.connection_settings(action,payload or {})
         if action=='stop':
             with self.lock:
                 if self.grant:
@@ -625,7 +715,7 @@ class Remote(Streams):
                     elif mode=='wifi':
                         self.reasons[mode] = 'wifi_busy' if getattr(exc,'winerror',0) in (10048,10013) else 'wifi_error'
                     else:
-                        self.reasons[mode] = 'tailscale_offline'
+                        self.reasons[mode] = 'private_offline' if self.private else 'tailscale_offline'
             with self.lock:
                 self.auth.expire()
                 if action=='enter' and not self.enabled:
@@ -680,7 +770,7 @@ class Remote(Streams):
             g = self.grant
             live = {s['device'] for s in self.auth.sessions.values()
                     if s['mode']!='relay' or '/v2/control' in s['channels']}
-            return dict(preferred_mode=self.preferred_mode,
+            return dict(private=self.private,preferred_mode=self.preferred_mode,
                 issuing=bool(self.auth.ticket and not self.pair_card),
                 relay_url=self.relay_url,registration=registration(self.relay_identity),
                 enabled=self.enabled, desktop='paused' if not self.enabled else 'connected',

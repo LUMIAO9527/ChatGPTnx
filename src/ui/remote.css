@@ -344,3 +344,13 @@ button.remote-refresh-btn {
 .remote-device-actions .control { --control-size:var(--height-small); }
 .remote-device .field { width:100%; min-width:0; min-height:0; height:var(--height-small); padding-block:2px; }
 .remote-device.remote-empty { justify-content:flex-start; color:var(--muted); font-size:var(--font-body); }
+
+.connection-page {display:grid;grid-template-columns:minmax(0,1fr);gap:10px;padding:2px 0;font-size:var(--font-body)}
+.connection-page p,.connection-page output {margin:0;color:var(--muted);font-size:var(--font-small);line-height:1.55;overflow-wrap:anywhere}
+.connection-page output {min-height:38px;color:var(--ink)}
+.connection-tools,.connection-actions {display:flex;align-items:center;justify-content:space-between;gap:8px}
+.connection-actions button {flex:1}
+.connection-link {background:none;color:var(--ink);font-size:var(--font-small);padding:3px 0;justify-self:start;text-decoration:underline;text-underline-offset:3px}
+.connection-page label {display:grid;gap:4px}
+.connection-page select {min-width:0}
+.connection-page option {color:CanvasText;background:Canvas}

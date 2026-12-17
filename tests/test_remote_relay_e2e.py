@@ -73,6 +73,8 @@ class Loopback(unittest.TestCase):
         for name in FILES:
             shutil.copy(ROOT/'src/ui'/('' if name=='tokens.css' else 'remote-mobile')/name,public)
         backend,front = port(),port()
+        self.enterContext(patch('nx.remote_relay.public_socket',
+                                side_effect=lambda _:socket.create_connection(('127.0.0.1',front),4)))
         origin = f'https://127.0.0.1:{front}'
         r = Remote(SimpleNamespace(data=root,resources=public))
         self.addCleanup(r.close)
@@ -180,7 +182,7 @@ class Loopback(unittest.TestCase):
         bounds = ((),(0,0,400,300))
         gui = SimpleNamespace(GetForegroundWindow=lambda:item[0],IsWindowEnabled=lambda _:True,
                               IsWindowVisible=lambda _:True)
-        api = SimpleNamespace(SetPropW=lambda *_:1,GetPropW=lambda *_:1,RemovePropW=lambda *_:1)
+        api = Mock(wraps=windows.u,SetPropW=lambda *_:1,GetPropW=lambda *_:1,RemovePropW=lambda *_:1)
         self.enterContext(patch.multiple(windows,gui=gui,u=api,unlocked=lambda:None,
                            identity=lambda *a,**kw:item,geometry=lambda *_:bounds,focused_sensitive=lambda _:False))
         grant = windows.Grant(session['device'],'fixture',item,True,time.monotonic()+60)

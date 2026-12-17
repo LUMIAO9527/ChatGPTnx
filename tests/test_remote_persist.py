@@ -74,6 +74,16 @@ class Persistence(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    def test_old_store_after_reset_cannot_restore_control(self):
+        r, secret, _, _ = machine(self.root)
+        original = r.relay_identity
+        r.configure_relay('')
+        self.assertFalse(r.auth.sessions)
+        r.configure_relay(original['origin'])
+        restored = restart(self.root)
+        self.assertEqual(restored.relay_identity,original)
+        self.assertNotIn(digest(secret),restored.auth.sessions)
+
     def test_paired_session_and_slot_keys_are_encrypted_on_disk(self):
         r, secret, slot, session = machine(self.root)
         raw = (r.root / 'paired.dat').read_bytes()
