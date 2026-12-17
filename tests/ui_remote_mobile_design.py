@@ -385,16 +385,26 @@ def run_theme(browser, theme, out):
             page.click('#end')
             page.set_viewport_size(dict(width=390,height=844))
             page.wait_for_selector('#viewHubHome')
+            page.click('#home')
+            page.wait_for_selector('#panel')
             page.evaluate('''()=>{window.savedFetch=fetch;window.fetch=async()=>{throw Error("Failed to fetch")};testCtl.close()}''')
             page.wait_for_selector('#stateCard:has-text("网络连接失败，请稍后重试")')
             assert not page.inner_text('#notice')
             assert page.inner_text('body').count('网络连接失败，请稍后重试')==1
             assert page.is_visible('#stateCard #retry') and not page.is_visible('#refresh')
+            page.click('#view')
             if theme=='light':
                 snap('08-offline')
+            page.click('#home')
+            page.wait_for_selector('#panel')
+            assert page.is_visible('#stateCard #retry')
+            assert page.locator('#stateCard').count()==1
+            assert not page.inner_text('#notice')
+            assert page.inner_text('body').count(page.inner_text('#stateText'))==1
             page.evaluate('window.fetch=window.savedFetch')
             page.click('#retry')
             page.wait_for_selector('#link.live')
+            page.click('#view')
             page.wait_for_selector('#choices button')
             assert not errors, errors
         except Exception:

@@ -386,7 +386,7 @@ class Streams:
                 return dict(type='obscured',seq=g.seq,**receipt)
             if follow:
                 follow.after(trigger)
-        except (KeyError,TypeError,ValueError,OverflowError,PermissionError,OSError,inputs.win32gui.error):
+        except (KeyError,TypeError,ValueError,OverflowError,PermissionError,OSError,inputs.win32gui.error) as error:
             if follow:
                 g.refresh()
                 if follow.waiting or not follow.matches(msg):
@@ -394,7 +394,9 @@ class Streams:
             if kind=='move' and a.drag and a.drag.token==msg.get('gestureId'):
                 a.end_drag()
             elif not screen and a.state == State.CONTROLLING and not (
-                    a.drag or 'gestureId' in msg or kind in ('wheel','mouse_down','middle_click',
+                    a.drag or 'gestureId' in msg or
+                    (kind=='key' and isinstance(error,(KeyError,TypeError))) or
+                    kind in ('wheel','mouse_down','middle_click',
                                                             'double_click','triple_click','xbutton')):
                 raise
             g.check_identity()

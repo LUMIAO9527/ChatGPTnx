@@ -128,7 +128,7 @@ export function keyboard(send,can,note){
   more.onpointerdown=()=>{continued=false;hold=setTimeout(()=>{continued=true;send('text','继续',{follow:false})},700)};
   copy.onpointerdown=()=>{hold=setTimeout(()=>key('Ctrl+C'),700)};
   const cancel=()=>clearTimeout(hold);
-  addEventListener('blur',()=>{cancel();stop();draft.blur()});
+  addEventListener('blur',()=>{cancel();stop();cancelVoice();draft.blur()});
   for(const b of [copy,more]){
     b.onpointerup=b.onpointercancel=b.onpointerleave=cancel;
     b.oncontextmenu=e=>e.preventDefault();

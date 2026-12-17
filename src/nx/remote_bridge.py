@@ -166,8 +166,8 @@ class MobileBridge:
 
     def _usage(self):
         # Published snapshots are replaced atomically. read() would schedule a scan.
-        cache = getattr(getattr(self.service, 'multi_agent_usage', None), 'reports', None)
         try:
+            cache = getattr(getattr(self.service, 'multi_agent_usage', None), 'reports', None)
             report = (getattr(cache, 'result', None) or {}).get('7') or {}
             rows = {r['platform']: r for r in report.get('rows', [])}
             rows['codex'] = report.get('stats', {}).get('codex', {})
@@ -192,7 +192,7 @@ class MobileBridge:
             top = sorted(totals, key=totals.get, reverse=True)[:3]
             return {'today': daily, 'week': sum(totals.values()), 'costs': costs,
                     'agents': {key: totals[key] for key in top}}
-        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        except Exception:
             return None
 
     def _snapshot(self):

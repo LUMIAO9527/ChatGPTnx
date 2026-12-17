@@ -1,9 +1,5 @@
 
-/* ==========================================================================
-   HarmonyOS Immersive Light Design System (Aligned with DSH-Connect-HM)
-   Light: 晨光瓷白 (#F1F3F5 + #FFFFFF + Starlight Blue #0A59F7)
-   Dark : 沉浸暗夜 (#0A0B0E + #16181D/#1E2128 + Starlight Blue #4B8EFF)
-   ========================================================================== */
+/* Theme tokens */
 :root {
   --r-card: 22px;
   --r-sheet: 26px;
@@ -24,7 +20,7 @@
   --muted-2: #8C94A4;
   --line: rgba(20, 23, 31, 0.065);
 
-  /* HarmonyOS Starlight Blue Accent */
+  /* Accent colors */
   --brand: #0A59F7;
   --brand-2: #3A7DFF;
   --brand-soft: rgba(10, 89, 247, 0.095);
@@ -40,7 +36,7 @@
   --danger: #C43E3B;
   --danger-soft: rgba(196, 62, 59, 0.10);
 
-  /* Frosted Floating Capsule Dock (HarmonyOS THIN material) */
+  /* Floating dock surface */
   --glass-bg: rgba(255, 255, 255, 0.80);
   --glass-rim: rgba(255, 255, 255, 0.92);
   --glass-border: rgba(20, 23, 31, 0.07);
@@ -58,7 +54,7 @@
   --dot: rgba(20, 23, 31, 0.075);
 
   --ease: cubic-bezier(.22, 1, .36, 1);
-  --font-sans: 'HarmonyOS Sans SC', Inter, 'Segoe UI', 'Microsoft YaHei UI', 'Noto Sans CJK SC', -apple-system, sans-serif;
+  --font-sans: system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei UI', 'Noto Sans SC', sans-serif;
   --font-mono: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
   color-scheme: light;
 }
@@ -433,7 +429,7 @@ svg.refresh-icon { stroke-width: 1.85; }
 }
 .stop-sq { width: 7.5px; height: 7.5px; border-radius: 2px; background: currentColor; }
 
-/* Workspace Split — MORE SPACE FOR CANVAS + CLEAN PAD! */
+/* Workspace layout */
 .c-main {
   flex: 1; min-height: 0;
   padding: 2px 12px 70px; /* room for floating capsule dock */
@@ -441,7 +437,7 @@ svg.refresh-icon { stroke-width: 1.85; }
   position: relative;
 }
 
-/* Video Canvas Stage (Expanded to 54% in portrait!) */
+/* Video stage */
 .stage {
   flex: 0 0 54%; min-height: 210px;
   background: var(--stage-bg);
@@ -484,7 +480,7 @@ svg.refresh-icon { stroke-width: 1.85; }
 }
 
 /* ==========================================================================
-   ULTRA-CLEAN TRACKPAD WITH INSET MICRO-ANCHORS (Zero Wasted Row!)
+   Trackpad
    ========================================================================== */
 .pad-card {
   flex: 1 1 0; min-height: 176px;
@@ -526,7 +522,7 @@ svg.refresh-icon { stroke-width: 1.85; }
 .aux-btn:hover { color: var(--ink); }
 .aux-btn.active { background: var(--brand-soft); color: var(--brand); }
 
-/* Serene Matte Trackpad Field (NO verbose text! NO thick borders!) */
+/* Trackpad surface */
 .pad-field {
   flex: 1; min-height: 120px;
   border-radius: 16px;
@@ -539,7 +535,7 @@ svg.refresh-icon { stroke-width: 1.85; }
   transition: box-shadow 180ms var(--ease), background-color 180ms var(--ease);
 }
 
-/* Subtle 1px HarmonyOS Luminous Inner Rim on Active Gesture */
+/* Active trackpad outline */
 .pad-field.scroll-on {
   box-shadow: inset 0 0 0 1px rgba(10, 89, 247, 0.32), inset 0 0 28px rgba(10, 89, 247, 0.06);
 }
@@ -553,7 +549,7 @@ svg.refresh-icon { stroke-width: 1.85; }
   box-shadow: inset 0 0 0 1px rgba(240, 194, 123, 0.36), inset 0 0 32px rgba(240, 194, 123, 0.08);
 }
 
-/* Whisper-quiet subtle center crosshair when idle (ZERO instructional text!) */
+/* Idle crosshair */
 .pad-reticle {
   width: 18px; height: 18px; opacity: 0.22; pointer-events: none;
   color: var(--muted);
@@ -570,7 +566,7 @@ svg.refresh-icon { stroke-width: 1.85; }
 .pad-micro-status.scroll { background: var(--brand-soft); color: var(--brand); }
 .pad-micro-status.drag { background: var(--warn-soft); color: var(--warn); }
 
-/* Restrained HarmonyOS Luminous Micro-Arc for Scroll (64px, fine 1.75px stroke!) */
+/* Scroll indicator */
 .scroll-micro-arc {
   width: 64px; height: 64px;
   display: flex; align-items: center; justify-content: center;
@@ -582,7 +578,7 @@ svg.refresh-icon { stroke-width: 1.85; }
   display: flex; align-items: center; justify-content: center;
 }
 
-/* Restrained HarmonyOS Soft Radial Aura for Drag (NO giant dashed circle!) */
+/* Drag indicator */
 .drag-soft-aura {
   width: 56px; height: 56px; border-radius: 999px;
   background: radial-gradient(circle, var(--warn-glow) 0%, rgba(240,194,123,0) 72%);
@@ -595,7 +591,7 @@ svg.refresh-icon { stroke-width: 1.85; }
   box-shadow: 0 0 12px var(--warn-glow);
 }
 
-/* Compact Inset Corner Micro-Anchors (28px visual, 44px transparent hit-slop!) */
+/* Corner gesture hit areas */
 .micro-anchor-wrap {
   position: absolute; bottom: 0; left: 0; right: 0;
   display: flex; align-items: flex-end; justify-content: space-between;
@@ -640,7 +636,7 @@ svg.refresh-icon { stroke-width: 1.85; }
 .c-main.direct .direct-row { display: flex; }
 
 /* ==========================================================================
-   HARMONYOS FLOATING FROSTED CAPSULE DOCK (Active Console)
+   Console dock
    ========================================================================== */
 .dock-wrap {
   position: absolute; left: 12px; right: 12px; bottom: 12px; z-index: 50;
@@ -913,7 +909,7 @@ body {position:fixed;inset:0;overflow:hidden}
 #notice {opacity:1;max-width:94%;white-space:normal;text-align:center;overflow-wrap:anywhere}
 button:disabled {opacity:.48;cursor:default}
 #choices {display:grid;gap:12px}
-#stateCard {display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:14px;line-height:1.6;overflow-wrap:anywhere}
+#stateCard {flex-shrink:0;margin:4px var(--edge) 10px;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:14px;line-height:1.6;overflow-wrap:anywhere}
 #link.live {color:var(--ok)}
 #link.live .dot {background:var(--ok)}
 #link:not(.live) .dot {background:var(--muted)}

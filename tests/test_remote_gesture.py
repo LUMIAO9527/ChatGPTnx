@@ -86,7 +86,7 @@ class Actions(unittest.TestCase):
         g.seq,g.used,g.frames,g.wid,g.epoch = 0,time.monotonic(),{1:time.monotonic()},'w','e'
         self.msg = dict(windowId='w',epoch='e',protection=0,frameId=1,leaseId=g.lease)
         self.send = self.enterContext(patch.object(inputs,'dispatch'))
-        gui = self.enterContext(patch.object(inputs,'win32gui'))
+        gui = self.enterContext(patch.object(inputs,'win32gui',error=inputs.win32gui.error))
         gui.GetForegroundWindow.return_value = 1
         gui.GetCursorPos.return_value = (10,10)
         user = self.enterContext(patch.object(inputs,'u'))
@@ -152,6 +152,18 @@ class Actions(unittest.TestCase):
         g.deadline = time.monotonic()+60
         g.control = g.stream = True
         return r
+
+    def test_invalid_key_keeps_window(self):
+        r = self.channel()
+        g = self.g
+        g.item = (1,1)
+        lease = g.lease
+        for value in ('Alt+F4', []):
+            reply = r.command(g.session,dict(self.msg,type='key',value=value,seq=g.seq+1))
+            self.assertEqual(reply['error'],'denied')
+            self.assertIs(r.grant,g)
+            self.assertEqual(g.lease,lease)
+        self.send.assert_not_called()
 
     def test_long_text_keeps_window(self):
         r = self.channel()

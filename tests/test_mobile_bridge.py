@@ -97,6 +97,16 @@ class StatusTests(unittest.TestCase):
         bridge.status()
         self.assertEqual(service.remote.stop_window.call_count, 2)
 
+    def test_usage_unavailable_when_cache_property_raises(self):
+        class UnavailableCache:
+            @property
+            def reports(self):
+                raise RuntimeError('cache unavailable')
+
+        service = Service()
+        service.multi_agent_usage = UnavailableCache()
+        self.assertIsNone(MobileBridge(service).status()['usage'])
+
     def test_usage_projects_only_published_weekly_totals(self):
         service = Service()
         bridge = MobileBridge(service)

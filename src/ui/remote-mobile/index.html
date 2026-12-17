@@ -29,9 +29,9 @@
           <button id="home" class="hub-action">控台</button>
         </header>
 
+        <div id="stateCard" class="card" role="status"><span id="stateText">正在连接电脑…</span><button id="retry" class="btn-soft" hidden>重试</button></div>
         <div class="hub-scroll" id="viewHubHome">
 
-          <div id="stateCard" class="card" role="status"><span id="stateText">正在连接电脑…</span><button id="retry" class="btn-soft" hidden>重试</button></div>
           <div id="resumeCard" class="resume-card" hidden></div>
           <div id="choices"></div>
           <button id="refresh" hidden class="btn-refresh" aria-label="刷新窗口列表">
@@ -108,13 +108,11 @@
             </div>
 
             <div class="pad-field" id="trackpad">
-              <!-- Idle: Serene whisper-faint reticle, ZERO manual prose! -->
               <svg class="pad-reticle" id="padReticle" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
                 <circle cx="12" cy="12" r="2.2"/>
                 <path d="M12 4v3M12 17v3M4 12h3M17 12h3" stroke-linecap="round"/>
               </svg>
 
-              <!-- 04a: Restrained HarmonyOS Luminous Micro-Arc for Scroll -->
               <div class="pad-micro-status scroll" id="scrollStatus">
                 <span class="dot brand"></span>
                 <span>滚动中</span>
@@ -137,7 +135,6 @@
                 </div>
               </div>
 
-              <!-- 04b: Restrained HarmonyOS Soft Radial Aura for Drag -->
               <div class="pad-micro-status drag" id="dragStatus">
                 <span class="dot warn"></span>
                 <span>拖动中</span>
@@ -146,7 +143,6 @@
                 <div class="drag-soft-core"></div>
               </div>
 
-              <!-- Compact Corner Micro-Anchors (28px visual, 44px transparent hit-slop) -->
               <div class="micro-anchor-wrap" id="anchorRow">
                 <button class="micro-anchor-hit" id="anchorDrag">
                   <span class="micro-pill" id="pillDrag">拖动</span>
