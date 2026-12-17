@@ -345,12 +345,61 @@ button.remote-refresh-btn {
 .remote-device .field { width:100%; min-width:0; min-height:0; height:var(--height-small); padding-block:2px; }
 .remote-device.remote-empty { justify-content:flex-start; color:var(--muted); font-size:var(--font-body); }
 
-.connection-page {display:grid;grid-template-columns:minmax(0,1fr);gap:10px;padding:2px 0;font-size:var(--font-body)}
-.connection-page p,.connection-page output {margin:0;color:var(--muted);font-size:var(--font-small);line-height:1.55;overflow-wrap:anywhere}
-.connection-page output {min-height:38px;color:var(--ink)}
-.connection-tools,.connection-actions {display:flex;align-items:center;justify-content:space-between;gap:8px}
-.connection-actions button {flex:1}
 .connection-link {background:none;color:var(--ink);font-size:var(--font-small);padding:3px 0;justify-self:start;text-decoration:underline;text-underline-offset:3px}
-.connection-page label {display:grid;gap:4px}
-.connection-page select {min-width:0}
-.connection-page option {color:CanvasText;background:Canvas}
+
+.sheet[data-page="connection"] .sheet-head { height:48px; padding:0 14px; }
+.sheet[data-page="connection"] .sheet-body { padding:4px 14px 18px; }
+.sheet[data-page="connection"] .sheet-foot { padding:0 14px 14px; gap:8px; }
+.sheet[data-page="connection"] .sheet-foot .control { --control-size:38px; border-radius:13px; font-weight:650; }
+.connection-page {
+  --edge:var(--line); --remote-field-bg:var(--bg);
+  display:flex; flex-direction:column; gap:10px; height:100%; font-size:12px;
+}
+:root[data-material="glass"] .connection-page {
+  --edge:var(--glass-card-edge);
+  --remote-field-bg:color-mix(in srgb,var(--status-surface) 58%,transparent);
+}
+.connection-page .segmented { --segment-size:30px; height:38px; background:var(--surface-2); border-radius:15px; box-shadow:inset 0 0 0 1px var(--edge); }
+.connection-page .segmented .control { font-size:12px; font-weight:650; }
+.connection-page .segmented::before { background:color-mix(in srgb,var(--status-surface) 83%,transparent); }
+.connection-page .segmented .control:not(.active) { color:var(--muted); }
+.connection-page .switch { --knob:14px; --inset:3px; }
+.connection-page .active::before,.connection-ready::before,.connection-note[data-ok="true"] output::before {
+  content:''; display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--ok);
+  box-shadow:0 0 0 2px color-mix(in srgb,var(--ok) 22%,transparent); margin-right:7px;
+}
+.connection-page article,.connection-note {
+  background:var(--surface); border-radius:16px; padding:0 14px;
+  box-shadow:inset 0 0 0 1px var(--edge); backdrop-filter:blur(15px);
+}
+.connection-row,.connection-page label span,.connection-note,.connection-page div.remote-field {
+  display:flex; align-items:center; justify-content:space-between; gap:6px;
+}
+.connection-page article.connection-row { height:44px; font-weight:650; }
+.connection-page article>.connection-row { height:57px; }
+.connection-row strong { font-size:13px; }
+.connection-row small { display:block; color:var(--muted); font-size:11px; margin-top:2px; }
+.connection-page label { display:grid; gap:6px; padding:11px 0 14px; line-height:15px; font-size:11px; font-weight:650; color:var(--muted); }
+.connection-row+label { border-top:1px solid var(--edge); }
+.connection-page .remote-field { height:36px; font-size:12px; font-weight:500; min-width:0; border-color:var(--edge); }
+.connection-page .remote-field:focus { border-color:var(--ink); }
+.connection-page div.remote-field { line-height:14px; }
+.connection-page div.remote-field input { min-width:0; flex:1; background:none; border:0; font:inherit; color:inherit; }
+.connection-page div.remote-field span { flex:none; font-size:11px; color:var(--muted); }
+.connection-page option { color:CanvasText; background:Canvas; }
+.connection-page .control { --control-size:24px; --control-padding:8px; font-size:11px; font-weight:600; gap:4px; }
+.connection-page .control svg { width:12px; height:12px; }
+.connection-row [data-value="copy"] { margin-right:auto; border-radius:8px; background:var(--remote-field-bg); }
+.connection-more,.connection-close { color:var(--muted); --control-padding:0px; }
+.connection-row .connection-more { border-left:1px solid var(--edge); padding:0 0 0 18px; border-radius:0; }
+.connection-page [data-value="reset"] { align-self:flex-end; }
+.connection-note { margin-top:auto; min-height:36px; padding:6px 10px 6px 12px; background:var(--remote-field-bg); font-size:11.5px; font-weight:600; overflow-wrap:anywhere; }
+.connection-note:has(output:empty) { display:none; }
+.connection-guide article { padding:10px 13px; font-size:11px; line-height:16px; }
+.connection-guide b,.connection-guide code { display:block; }
+.connection-guide b { font-size:12px; margin-bottom:3px; }
+.connection-guide code { user-select:text; word-break:keep-all; padding:5px; margin-top:4px; background:var(--remote-field-bg); border-radius:7px; overflow-wrap:anywhere; }
+@media (prefers-reduced-motion:no-preference) {
+  .connection-row+label { animation:connection-reveal .18s ease-out; }
+  @keyframes connection-reveal { from {opacity:0; transform:translateY(-4px)} }
+}

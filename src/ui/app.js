@@ -434,6 +434,7 @@
     if(!home.contains(document.activeElement))home.querySelector('button')?.focus({preventScroll:true});
   }
   function back() {
+    if(ui.page==='connection'&&NXConnection.back())return;
     if(window.NXDataTransfer?.busy(ui.page))return;
     const saved=ui.history.pop();if(!saved){closeSheet();return;}
     ui.scope=saved.scope;ui.usagePlatform=saved.usagePlatform||'all';show(saved.page,saved.email,false,saved);
@@ -565,7 +566,7 @@
         foot=`<button class="control control--large secondary" data-action="back" ${data.switching?'disabled':''}>返回</button><button class="control control--large primary control--confirmation" data-action="execute-switch" ${attr} ${disabled()}>${ui.switchKind==='relay'?'开始接力':'确认切换'} ${icon('arrow')}</button>`;break;
       }
       case 'connection':
-        title='远程连接';body=NXConnection.view(esc,segmented);break;
+        ({title,body,foot}=NXConnection.view(esc,segmented,icon));break;
       case 'remote':
         ({title,body,cls,headActions,backAction}=window.NXRemote.view());break;
       case 'settings':
@@ -653,7 +654,7 @@
     const oldErrors=preserve?[...sheet.querySelectorAll('#form-error,#credential-error')].map(node=>[node.id,node.textContent]):[];
     const oldFields=[...sheet.querySelectorAll('.field')].map(n=>({node:n,id:n.id,value:n.value,invalid:n.getAttribute('aria-invalid'),focused:n===document.activeElement,start:n.selectionStart,end:n.selectionEnd}));
     const bodyClass=foot&&ui.page!=='update'?`${cls} flow-body`:cls;
-    const markup=pageHead(title,headActions,backAction)+`<div class="sheet-body ${bodyClass}">${statusRegion()}${body}</div>`+(foot?`<footer class="sheet-foot ${footClass}">${foot}</footer>`:'');
+    const markup=pageHead(title,headActions,backAction)+`<div class="sheet-body ${bodyClass}">${statusRegion()}${body}</div>`+(foot?`<footer class="sheet-foot ${footClass}"${ui.page==='connection'?' data-action-rail':''}>${foot}</footer>`:'');
     // Keep shared identity nodes alive across routes. New routes reset input
     // nodes and scroll; passive state refreshes preserve both.
     const outgoing = ui.page==='remote' && sheet.querySelector('.remote-qr-overlay[data-active="true"]');

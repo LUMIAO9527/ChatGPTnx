@@ -168,35 +168,56 @@ window.NXConnection=(()=>{
     const d=draft={render,tab:lane==='tailscale'?'private':'cloud',revision:0,result:''};
     try{
       const [s,list]=await Promise.all(['status','interfaces'].map(a=>api('remote_connection',a)));
-      Object.assign(d,{loaded:true,rows:list.interfaces||[],url:s.relay_url||'',saved:s.relay_url,
+      Object.assign(d,{loaded:true,routes:s.routes||{},savedManual:!!s.private,rows:list.interfaces||[],url:s.relay_url||'',saved:s.relay_url,
         registration:s.registration,custom:!!s.relay_url,manual:!!s.private,id:'',port:8767,host:'',cidr:'',...s.private});
     }catch{d.result='无法读取连接设置'}
     if(d===draft)render();
   }
   const button=(v,label,cls='secondary')=>`<button class="control ${cls}" data-action="connection-action" data-value="${v}">${label}</button>`;
-  function view(esc,segmented){
-    const d=draft;
-    if(!d.loaded)return esc(d.result||'正在读取连接设置…');
+  function back(){
+    if(!draft.guide&&!draft.advanced)return false;
+    draft.guide=draft.advanced=false;
+    draft.render();
+    return true;
+  }
+  function view(esc,segmented,icon){
+    const d=draft,title='远程连接';
+    if(!d.loaded)return {title,body:esc(d.result||'正在读取连接设置…')};
+    if(d.guide)return {title:'部署说明',body:`<section class="connection-page connection-guide">
+      <article><b>1　安装中继</b>在 Linux（systemd）准备 Node 22、npm、curl、ss 和 runuser。在源码根目录执行，替换示例域名。
+        <code>sudo sh tools/nx-relay/install.sh https://relay.example.com</code></article>
+      <article><b>2　登记电脑</b>保存地址，将电脑登记信息合入 /opt/nx-relay/etc/hosts.json，保持 root:nx-relay、0640。
+        <code>sudo systemctl kill --kill-whom=main --signal=HUP nx-relay</code></article>
+      <article><b>3　配置入口</b>设置 DNS 和可信证书，按 nginx.example 配置 443 反代。确认本机 127.0.0.1:18767/healthz 返回 ok，仅开放 443。测试通过后扫码配对。</article>
+    </section>`};
     const cloud=d.tab==='cloud';
     const field=(key,label,placeholder)=>`<input class="remote-field" data-connection="${key}" aria-label="${label}" maxlength="267" value="${esc(String(d[key]))}" placeholder="${placeholder}">`;
-    const pick=(label,options,value)=>segmented({label,options,value,action:'connection-action',className:'compact'});
+    if(d.advanced)return {title:'手动直连',body:`<section class="connection-page"><article>
+      <label>端口${field('port','端口','8767')}</label>
+      <label>公布地址${field('host','公布地址','默认使用所选 IP')}</label>
+      <label>允许的远端 CIDR${field('cidr','远端 CIDR','默认同网段，/32 需指定')}</label>
+      HTTP 明文传输，仅限可信私网。</article></section>`,foot:button('advanced','完成','primary')};
+    const tabs=segmented({label:'连接类型',options:[['cloud','云中继'],['private','私网']],value:d.tab,action:'connection-action'});
+    const toggle=(name,hint,on,yes,no)=>`<div class="connection-row"><div><strong>${name}</strong><small>${hint}</small></div>
+      <button class="switch" role="switch" aria-label="${name}" aria-checked="${on}" data-action="connection-action" data-value="${on?no:yes}"><i></i></button></div>`;
     const choices=d.rows.map(r=>`<option value="${esc(r.id)}" ${d.id===r.id?'selected':''}>${esc(r.name+' · '+r.ip+'/'+r.network.split('/')[1])}</option>`).join('');
-    const cloudBody=d.custom?`${field('url','中继地址','https://relay.example.com')}
-      <div class="connection-tools">${button('copy','复制电脑登记信息','connection-link')}${button('guide','部署指引','connection-link')}</div>
-      ${d.guide?'<p>在可信服务器部署 nx-relay，配置 HTTPS 和 WSS 转发。保存后将登记摘要合入 hosts.json，再发送 SIGHUP 重载。</p>':''}`:'<p>官方中继待开通，可选择自建中继。</p>';
-    const privateBody=d.manual?`<select class="remote-field" aria-label="私网网卡" data-connection="id"><option value="">选择网卡与 IPv4 地址</option>${choices}</select>
-      <p>HTTP 明文传输，仅限可信私网。</p>
-      ${button('advanced',d.advanced?'收起高级选项':'高级选项','connection-link')}
-      ${d.advanced?`<label>端口${field('port','端口','8767')}</label><label>公布地址${field('host','公布地址','默认使用所选 IP')}</label><label>允许的远端 CIDR${field('cidr','远端 CIDR','默认同网段，/32 需指定')}</label>`:''}`:'<p>手机和电脑需加入同一 Tailscale 私网。<br>通过 Serve 使用 HTTPS 端口 10000。</p>';
-    return `<section class="connection-page" ${d.saving?'inert':''}>
-      ${pick('连接类型',[['cloud','云中继'],['private','私网']],d.tab)}
-      ${cloud?pick('中继来源',[['default','官方默认'],['custom','自建中继']],d.custom?'custom':'default'):pick('私网方式',[['auto','自动 Tailscale'],['manual','手动直连']],d.manual?'manual':'auto')}
-      ${cloud?cloudBody:privateBody}
-      <div class="connection-actions">${button('test','测试连接')}${button('save','保存','primary')}</div>
-      <output aria-live="polite">${esc(d.result)}</output>
-      <p>切换配置后，此线路的手机需重新配对。</p>
-      ${button('reset','恢复默认','connection-link')}
-    </section>`;
+    const ready=d.routes.tailscale==='ready',wifi=d.routes.wifi==='ready';
+    const content=cloud?`<article>
+      ${toggle('自建中继','关闭时使用官方默认通道',d.custom,'custom','default')}
+      ${d.custom?`<label>中继地址${field('url','中继地址','https://relay.example.com')}</label>`:''}</article>
+      <article class="connection-row"><span>电脑登记信息</span>
+        <button class="control secondary" aria-label="复制电脑登记信息" data-action="connection-action" data-value="copy">${icon('copy')}复制</button>
+        ${button('guide','部署说明'+icon('chevron'),'connection-more')}</article>`:
+      `<article>${toggle('自动发现 Tailscale',d.manual?'HTTP 明文传输，仅限可信私网':ready?'已识别本机私网节点':'未检测到可用节点',!d.manual,'auto','manual')}
+        ${d.manual?`<label><span>手动直连 ${button('advanced','高级选项'+icon('chevron'),'connection-more')}</span>
+          <select class="remote-field" aria-label="私网网卡" data-connection="id"><option value="">选择网卡与 IPv4 地址</option>${choices}</select></label>`:
+          `<label>私网地址<div class="remote-field"><input readonly aria-label="私网地址" value="${esc(d.endpoint||'Tailscale Serve :10000')}"><span>自动同步</span></div></label>`}</article>
+      <article class="connection-row"><span class="${wifi?'connection-ready':''}">局域网 Wi-Fi 直连</span><small>${wifi?'同网段自动优先':'暂不可用'}</small></article>`;
+    return {title,body:`<section class="connection-page" ${d.saving?'inert':''}>
+      ${tabs}${content}
+      ${(cloud?d.saved:d.savedManual)?button('reset','恢复默认'):''}
+      <div class="connection-note" data-ok="${!!d.ok}"><output aria-live="polite">${esc(d.result)}</output><button class="control connection-close" aria-label="关闭提示" data-action="connection-action" data-value="dismiss">${icon('close')}</button></div>
+    </section>`,foot:button('test','测试连接')+button('save','保存','primary')};
   }
   document.addEventListener('input',e=>{
     const key=e.target.dataset.connection;
@@ -207,15 +228,20 @@ window.NXConnection=(()=>{
     }
     draft[key]=e.target.value;draft.revision++;
     draft.result=key==='url'&&draft.url&&!/^https:\/\/[a-z0-9.-]+(:\d{1,5})?\/?$/i.test(draft.url.trim())?'请输入完整 HTTPS 来源，不含路径':'';
-    document.querySelector('.connection-page output').textContent=draft.result;
+    const output=document.querySelector('.connection-page output');
+    if(output){
+      output.parentElement.dataset.ok='false';
+      output.textContent=draft.result;
+    }
   });
   async function act(v,api,copy,node){
     const d=draft,cloud=d.tab==='cloud';
     if(d.saving)return;
     const rev=++d.revision;
-    d.result='';
+    d.result='';d.ok=false;
+    if(v==='dismiss')return d.render();
     if(v==='copy'){
-      if(d.registration&&d.url===d.saved)return copy(node,d.registration);
+      if(d.custom&&d.registration&&d.url===d.saved)return copy(node,d.registration);
       d.result='请先保存自建中继地址';
     }else if(['cloud','private'].includes(v))d.tab=v;
     else if(['custom','default'].includes(v))d.custom=v==='custom';
@@ -233,10 +259,18 @@ window.NXConnection=(()=>{
           const payload=cloud?{relay_url}:manual?{id:d.id,host:d.host,port:d.port,cidr:d.cidr}:{};
           const s=await api('remote_connection',(test?'test-':'configure-')+(cloud?'relay':'private'),payload);
           if(rev!==d.revision)return;
-          d.result=[...(s.steps||[]),s.error].filter(Boolean).join(' · ')||'已保存';
+          d.ok=!s.error;
+          d.result=s.error||'已保存';
+          if(test&&d.ok){
+            if(!cloud&&!manual){d.endpoint=s.steps?.[0];d.routes.tailscale='ready'}
+            d.result=cloud?'中继连通正常 · '+(s.steps?.at(-1)||'证书有效'):manual?'网卡、端口与网段正常':s.steps?.at(-1)||'私网配置正常';
+          }
           if(!test&&!s.error){
             if(cloud)Object.assign(d,{custom:!!s.relay_url,url:s.relay_url,saved:s.relay_url,registration:s.registration});
-            else d.manual=manual;
+            else {
+              d.manual=d.savedManual=manual;
+              if(!manual)Object.assign(d,{id:'',port:8767,host:'',cidr:'',result:'已恢复自动发现'});
+            }
             if(cloud&&!s.relay_url)d.result='已恢复默认 · 官方中继待开通';
           }
         }catch{if(rev===d.revision)d.result='连接设置暂不可用'}
@@ -245,5 +279,5 @@ window.NXConnection=(()=>{
     }
     if(d===draft)d.render();
   }
-  return {enter,view,act};
+  return {enter,view,act,back};
 })();
