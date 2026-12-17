@@ -85,8 +85,9 @@
     const dock=surface?.querySelector(':scope > .status-dock:not([hidden])');
     if(dock){
       const rail=surface.querySelector('[data-action-rail]'),d=dock.getBoundingClientRect(),b=surface.getBoundingClientRect();
-      const edge=rail?.offsetHeight&&rail.checkVisibility({visibilityProperty:true})?rail.getBoundingClientRect().top-12:b.bottom-16;
-      if(Math.abs(d.bottom-edge)>1||Math.abs(d.left-b.left-16)>1||Math.abs(b.right-d.right-16)>1)problems.push('通知位置偏移');
+      const sx=b.width/surface.offsetWidth,sy=b.height/surface.offsetHeight;
+      const edge=rail?.offsetHeight&&rail.checkVisibility({visibilityProperty:true})?rail.getBoundingClientRect().top-12*sy:b.bottom-16*sy;
+      if(Math.abs(d.bottom-edge)>1||Math.abs(d.left-b.left-16*sx)>1||Math.abs(b.right-d.right-16*sx)>1)problems.push('通知位置偏移');
     }
     const selectHead=surface?.querySelector('.transfer-select-head'),selectAll=selectHead?.querySelector('button');
     if(selectAll&&selectHead.getBoundingClientRect().height){const a=selectHead.getBoundingClientRect(),b=selectAll.getBoundingClientRect();if(Math.abs(a.top+a.height/2-b.top-b.height/2)>.75)problems.push('全选按钮未垂直居中');}
@@ -105,10 +106,11 @@
     if(footer&&!footer.__nxMotionOwned&&!footer.querySelector('[style*="position: fixed"]')){
       const panel=app.getBoundingClientRect(), actions=[...footer.querySelectorAll(':scope > button:not([hidden])')];
       const boxes=actions.map(button=>button.getBoundingClientRect()), css=getComputedStyle(footer);
-      const width=(panel.width-40-Math.max(0,boxes.length-1)*8)/boxes.length;
+      const edge=surface.dataset.page==='connection'?14:20;
+      const width=(panel.width-2*edge-Math.max(0,boxes.length-1)*8)/boxes.length;
       if(!boxes.length||parseFloat(css.borderTopWidth)!==0||
-        boxes.some((box,i)=>Math.abs(box.bottom-panel.bottom+20)>.5||Math.abs(box.height-40)>.5||
-          Math.abs(box.width-width)>.5||Math.abs(box.left-panel.left-20-i*(width+8))>.5)||
+        boxes.some((box,i)=>Math.abs(box.bottom-panel.bottom+edge)>.5||Math.abs(box.height-40)>.5||
+          Math.abs(box.width-width)>.5||Math.abs(box.left-panel.left-edge-i*(width+8))>.5)||
         actions.some(button=>{const style=getComputedStyle(button);return style.fontSize!=='12px'||style.borderRadius!=='15px'||style.paddingInlineStart!=='10px'||style.paddingInlineEnd!=='10px';})){
         problems.push('流程底部操作区尺寸、对齐或分割线不一致');
       }
@@ -134,7 +136,8 @@
       const family=button.matches('.control')?'action':button.matches('.switch')?'switch':button.matches('.control--embedded')?'joined':button.matches('.support-code')?'media':button.matches('.status-bar')?'notification':'row';
       const proportionalRow=button.closest('.detail-compact')||button.matches('.settings-disclosure > summary,.settings-list > .link-row,.settings-list > .toggle-line,.settings-list > .setting-choice,.row,#home .current-card > .current-identity');
       const notification=button.closest('.status-notification');
-      const expected=family==='action'||family==='switch'?height*.375:family==='joined'?0:family==='media'?12:family==='notification'?parseFloat(getComputedStyle(notification||button).height)*.375:button.matches('.section-link')?12:proportionalRow?height*.375:16;
+      const expected=button.matches('.remote-refresh-btn')?50:button.matches('.connection-more')?0:
+        button.matches('.remote-power,.remote-address')?height*.375:family==='action'||family==='switch'?height*.375:family==='joined'?0:family==='media'?12:family==='notification'?parseFloat(getComputedStyle(notification||button).height)*.375:button.matches('.section-link')?12:proportionalRow?height*.375:16;
       if(Math.abs(radius-expected)>.1)problems.push('控件圆角比例不一致：'+label);
       if(family==='action') {
         const icon=button.querySelector('.icon'),contentHeight=icon?parseFloat(getComputedStyle(icon).height):parseFloat(css.lineHeight);
@@ -148,7 +151,9 @@
       const operation=button.dataset.action||'';
       const content=(button.querySelector(':scope > .control-content')||button).textContent.trim();
       const confirmation=['execute-switch','execute-remove','adopt','start-add','start-reauth','install-update'].includes(operation)||['import-start','uninstall-start'].includes(operation)&&!content.startsWith('正在')||['use-reset','resume-clear'].includes(operation)&&content==='确认';
-      const expectedWeight=confirmation?550:400;
+      const expectedWeight=button.matches('.remote-power')?500:button.matches('.remote-routes .active')?580:
+        button.matches('.connection-page .segmented .control,[data-page="connection"] .sheet-foot .control')?650:
+        button.matches('.connection-page .control')?600:confirmation?550:400;
       if(Number(css.fontWeight)!==expectedWeight)problems.push('操作按钮字重不一致：'+label);
       if(button.matches('.relay')&&Number(getComputedStyle(button.querySelector('.relay-label')).fontWeight)!==400)problems.push('首页接力操作文字过粗');
       if(button.scrollWidth>button.clientWidth+1)problems.push('控件内容被裁切：'+label);

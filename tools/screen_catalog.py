@@ -85,6 +85,7 @@ add(G,'usage-identity-changed','个人用量 · 身份变化',route='usage',scen
 
 G='06 · 设置与参与账号'
 add(G,'settings','设置 · 三个一级分组',route='settings')
+add(G,'settings-connection','设置 · 远程连接',route='connection')
 add(G,'query-forbidden','权限拒绝 · 暂停查询',scenario='query-forbidden')
 add(G,'query-cooling','请求过频 · 等待冷却',scenario='query-cooling')
 add(G,'monitor-degraded','任务监控 · 延迟重试',scenario='monitor-degraded')

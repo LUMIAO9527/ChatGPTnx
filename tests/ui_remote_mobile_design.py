@@ -72,6 +72,10 @@ def run_theme(browser, theme, out):
             page.click('#home')
             assert page.locator('#panel > *').count()==4
             assert page.locator('#panel .usage-summary strong').count()==3
+            back = page.locator('#view')
+            assert back.get_attribute('aria-label') == back.get_attribute('title') == '返回'
+            assert back.inner_text() == '' and back.locator('svg path').count() == 1
+            assert rect(page,'#view')['width'] == rect(page,'#view')['height'] == 36
             snap('03-console-light' if light else '04-console-dark')
             page.locator('#panel .btn-sw').first.click()
             assert '确认切换至「日常」' in page.inner_text('#panel .confirm-bar:not([hidden])')
@@ -83,6 +87,10 @@ def run_theme(browser, theme, out):
             assert track['height']==218 and rect(page,'#bar')['height']==42
             assert .55<rect(page,'#stage')['height']/844<.62
             assert page.evaluate("keys.scrollWidth<=keys.clientWidth+2")
+            back = page.locator('#end')
+            assert back.get_attribute('aria-label') == back.get_attribute('title') == '返回'
+            assert back.inner_text() == '' and back.locator('svg path').count() == 1
+            assert rect(page,'#end')['width'] == rect(page,'#end')['height'] == 36
             snap('06-deck-light' if light else '05-deck-dark')
             bar=rect(page,'#bar')
             page.click('#pick')
@@ -261,6 +269,7 @@ def run_theme(browser, theme, out):
             if not light:
                 page.set_viewport_size(dict(width=844,height=390))
                 snap('11-landscape-dark')
+                assert rect(page,'#end')['width'] == rect(page,'#end')['height'] == 36
                 assert rect(page,'#trackpad')['x']>rect(page,'#stage')['width']
             page.click('#control')
             assert page.is_visible('#resumeCard canvas')

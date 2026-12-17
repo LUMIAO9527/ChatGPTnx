@@ -345,7 +345,7 @@
     const sheetVisible=panelVisible&&!sheet.hidden;
     const addOpen=sheetVisible&&ui.page==='add';
     const expanded=sheetVisible&&!!details&&!details.closest('[hidden]');
-    const remote=sheetVisible&&ui.page==='remote';
+    const remote=sheetVisible&&['remote','connection'].includes(ui.page);
     if(addOpen===addAccountOpen&&expanded===credentialsExpanded&&remote===remoteOpen)return;
     const newlyExpanded=expanded&&!credentialsExpanded;
     addAccountOpen=addOpen;
@@ -428,6 +428,7 @@
     if (previous) ui.history.push(previous);
     navigation.invalidate();ui.recording=null;
     ui.page=page;ui.email=target;
+    if(page==='connection')NXConnection.enter(api,target,()=>{if(ui.page==='connection')renderSheet();});
     home.inert=true;sheet.hidden=false;
     setSize('workspace');renderSheet(false);
     if(saved){restoreScroll(sheet,saved.scroll);restoreFocus(sheet,saved.focus);}
@@ -452,6 +453,7 @@
     if(!home.contains(document.activeElement))home.querySelector('button')?.focus({preventScroll:true});
   }
   function back() {
+    if(ui.page==='connection'&&NXConnection.back())return;
     if(window.NXDataTransfer?.busy(ui.page))return;
     const saved=ui.history.pop();if(!saved){closeSheet();return;}
     ui.scope=saved.scope;ui.usagePlatform=saved.usagePlatform||'all';show(saved.page,saved.email,false,saved);
@@ -582,6 +584,8 @@
         title=ui.switchKind==='relay'?'账号接力':'切换账号';body=`<div class="confirm-mark">${icon('baton')}</div><h3 class="confirm-title">${ui.switchKind==='relay'?'下一棒，交给':'切换到'}<br>${esc(name(a))}</h3><p class="note">${esc(scope)}</p><button class="confirm-account" data-action="detail" ${attr} aria-label="查看 ${esc(name(a))} 的账号详情">${avatar(a)}<span class="confirm-account-copy"><span class="identity-title"><strong title="${esc(name(a))}">${esc(name(a))}</strong><span class="badge">${esc(plan(a?.plan))}</span></span><span class="confirm-account-quota">${quota}</span></span><span class="confirm-account-more">详情 ${icon('chevron')}</span></button>${data.operation?statusRegion(statusBar({text:data.operation.phase,tone:'progress',className:'operation-notice'})):''}`;
         foot=`<button class="control control--large secondary" data-action="back" ${data.switching?'disabled':''}>返回</button><button class="control control--large primary control--confirmation" data-action="execute-switch" ${attr} ${disabled()}>${ui.switchKind==='relay'?'开始接力':'确认切换'} ${icon('arrow')}</button>`;break;
       }
+      case 'connection':
+        ({title,body,foot}=NXConnection.view(esc,segmented,icon));break;
       case 'remote':
         ({title,body,cls,headActions,backAction}=window.NXRemote.view());break;
       case 'settings':
@@ -1039,6 +1043,8 @@
         break;
       case 'dismiss-feedback':clearNotification();break;
       case 'feedback-details':{clearNotification();break;}
+      case 'connection':show('connection',val);break;
+      case 'connection-action':await NXConnection.act(val,api,remoteContext().copy,b);break;
       case 'remote':show('remote');break;
       case 'settings':show('settings');break;
       case 'purchase-account':show('purchase');break;

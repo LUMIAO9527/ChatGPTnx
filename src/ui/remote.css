@@ -348,9 +348,9 @@ button.remote-refresh-btn {
 .connection-link {background:none;color:var(--ink);font-size:var(--font-small);padding:3px 0;justify-self:start;text-decoration:underline;text-underline-offset:3px}
 
 .sheet[data-page="connection"] .sheet-head { height:48px; padding:0 14px; }
-.sheet[data-page="connection"] .sheet-body { padding:4px 14px 18px; }
-.sheet[data-page="connection"] .sheet-foot { padding:0 14px 14px; gap:8px; }
-.sheet[data-page="connection"] .sheet-foot .control { --control-size:38px; border-radius:13px; font-weight:650; }
+.sheet[data-page="connection"] .sheet-body { padding:4px 14px 12px; }
+.sheet[data-page="connection"] .sheet-foot { margin:0 14px 14px; gap:8px; }
+.sheet[data-page="connection"] .sheet-foot .control { font-weight:650; }
 .connection-page {
   --edge:var(--line); --remote-field-bg:var(--bg);
   display:flex; flex-direction:column; gap:10px; height:100%; font-size:12px;
@@ -363,7 +363,6 @@ button.remote-refresh-btn {
 .connection-page .segmented .control { font-size:12px; font-weight:650; }
 .connection-page .segmented::before { background:color-mix(in srgb,var(--status-surface) 83%,transparent); }
 .connection-page .segmented .control:not(.active) { color:var(--muted); }
-.connection-page .switch { --knob:14px; --inset:3px; }
 .connection-page .active::before,.connection-ready::before,.connection-note[data-ok="true"] output::before {
   content:''; display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--ok);
   box-shadow:0 0 0 2px color-mix(in srgb,var(--ok) 22%,transparent); margin-right:7px;
@@ -389,7 +388,7 @@ button.remote-refresh-btn {
 .connection-page option { color:CanvasText; background:Canvas; }
 .connection-page .control { --control-size:24px; --control-padding:8px; font-size:11px; font-weight:600; gap:4px; }
 .connection-page .control svg { width:12px; height:12px; }
-.connection-row [data-value="copy"] { margin-right:auto; border-radius:8px; background:var(--remote-field-bg); }
+.connection-row [data-value="copy"] { margin-right:auto; background:var(--remote-field-bg); }
 .connection-more,.connection-close { color:var(--muted); --control-padding:0px; }
 .connection-row .connection-more { border-left:1px solid var(--edge); padding:0 0 0 18px; border-radius:0; }
 .connection-page [data-value="reset"] { align-self:flex-end; }

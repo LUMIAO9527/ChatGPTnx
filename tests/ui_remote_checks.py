@@ -26,6 +26,9 @@ def connection_checks(engine,palette,material='glass'):
             .every(n=>n.scrollWidth<=n.clientWidth+1 && (document.querySelector(".remote-body") || n.scrollHeight<=n.clientHeight+1))"""), name
         if name and (folder := os.getenv('NX_CONNECTION_SHOTS')):
             page.screenshot(path=Path(folder)/f'{name}-{material}-{palette}.png')
+    def check_layout():
+        problems = page.evaluate('NXPreview.inspectLayout().problems')
+        assert not problems, problems
     def choose(value):
         page.click(f'.sheet[data-page=connection] [data-value="{value}"]')
     page.set_content(demo_html('open=settings&material='+material+'&appearance='+palette))
@@ -34,6 +37,7 @@ def connection_checks(engine,palette,material='glass'):
     assert page.locator('.connection-page .segmented').count()==1
     assert page.locator('.sheet-foot[data-action-rail] button').count()==2
     capture('03-cloud-official' if palette=='light' and material=='glass' else '')
+    check_layout()
     choose('custom')
     field = page.locator('[data-connection=url]')
     field.fill('https://relay.example.com')
@@ -43,6 +47,12 @@ def connection_checks(engine,palette,material='glass'):
     page.get_by_text('中继连通正常',exact=False).wait_for()
     capture(('01' if palette=='light' else '02')+'-cloud-custom' if material=='glass'
             else ('07' if palette=='light' else '08')+'-cloud-custom')
+    page.evaluate("async()=>{NXDemo.simulate('start-resume');await NXPreview.refresh()}")
+    page.wait_for_function("""() => {
+        const rail=document.querySelector('.sheet-foot[data-action-rail] button');
+        const note=document.querySelector('#sheet .status-dock:not([hidden])');
+        return note && Math.abs(rail.getBoundingClientRect().top-note.getBoundingClientRect().bottom-12)<.75;
+    }""")
     if material=='solid':
         page.close()
         return
@@ -79,6 +89,7 @@ def connection_checks(engine,palette,material='glass'):
     page.wait_for_selector('.remote-qr-image')
     assert page.locator('.remote-routes button').count()==3
     capture('')
+    check_layout()
     page.close()
 
 
@@ -561,7 +572,8 @@ CASES = [
       const duration=document.querySelector('.remote-qr-timer');
       const seconds=document.querySelector('[data-remote-seconds]');
       const refresh=duration.querySelector('[data-action="remote-pair"]');
-      if(!duration||!seconds||!refresh||seconds.textContent!=='02:00')return false;
+      // The demo rounds the expiry down to whole seconds before the first paint.
+      if(!duration||!seconds||!refresh||!['02:00','01:59'].includes(seconds.textContent))return false;
       const real=NXDemo.call,calls=[];
       NXDemo.call=async(method,action,payload)=>{
         if(method==='remote_connection'&&action==='pair')calls.push([payload?.mode,document.querySelector('.remote-qr-card')?.dataset.expired]);

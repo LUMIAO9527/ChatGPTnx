@@ -48,6 +48,12 @@ Chinese narration and subtitles.
 
 https://github.com/user-attachments/assets/e1d24f80-0716-4bba-a024-7058e5c0b2e0
 
+## What’s new in 2.3.0
+
+- The new frosted-glass mobile home screen pairs with a four-section dashboard. Standard account switches keep remote control connected.
+- In portrait, the canvas takes up about 60% of the screen. A 42px adaptive toolbar keeps custom shortcuts on one line above a 218px curved two-thumb controller. Landscape uses two columns.
+- Configure a self-hosted relay or private network on one frosted-glass desktop settings page. Notifications adapt to the action bar and show progress and results in place.
+
 ## Key Capabilities
 
 <table>
@@ -157,6 +163,6 @@ build.cmd
 
 <div align="center">
 
-[Latest Release](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Offline Demo](ChatGPTnx-v2.2.1.html) · [MIT License](LICENSE)
+[Latest Release](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Offline Demo](ChatGPTnx-v2.3.0.html) · [MIT License](LICENSE)
 
 </div>
