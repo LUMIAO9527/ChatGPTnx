@@ -10,7 +10,7 @@
     const c=current()||(data.adding?data.accounts.find(a=>a.email===data.add_state?.previous):null);
     const accounts=data.accounts.filter(a=>a.email!==c?.email);
     const main=c?accountCard(c,false,data.adding?'添加前账号':'正在使用'):'';
-    return header()+statusRegion(notice())+main+(data.adding?'':relayButton())+`<section class="roster"><button class="section-head control section-link" data-action="quota-overview" aria-label="查看全部账号额度"><span>全部账号</span><span>${data.accounts.length} 个 · 查看全部 ${icon('chevron')}</span></button><div class="account-list">${accounts.map(accountRow).join('')||'<div class="roster-empty" role="status"><span>没有其他账号</span></div>'}</div></section>`+footer();
+    return header()+main+(data.adding?'':relayButton())+`<section class="roster"><button class="section-head control section-link" data-action="quota-overview" aria-label="查看全部账号额度"><span>全部账号</span><span>${data.accounts.length} 个 · 查看全部 ${icon('chevron')}</span></button><div class="account-list">${accounts.map(accountRow).join('')||'<div class="roster-empty" role="status"><span>没有其他账号</span></div>'}</div></section>`+footer();
   }
   const $ = (q, root = document) => root.querySelector(q);
   const {esc, icon, tool, link, settingsGroup, actionButton, selectionButton, switchButton, segmented, systemSettings, autoRelaySetting, taskContinuationSetting,
@@ -23,7 +23,7 @@
   let lastLoginResult = '';
   const ui = {page:null, email:null, locationTarget:null, history:[], scope:'all', usagePlatform:'all', agentUsage:null, agentUsageDays:null, agentRefreshing:false, days:30, usage:null, usageRevision:-1, submitted:null, recording:null, switchKind:'manual', quotaMetric:'quota', quotaScope:'relay', resumeDetails:[], resumePage:1, resumeClearConfirm:false, resumeClearPending:false, settingsScrollFloor:0, resumeExpanded:new Set(), resumeCollapsed:new Set(), resetExpanded:new Set(), vaultExpanded:new Set(), vaultReveal:null, vaultDraft:'', vaultEditor:null, disclosures:new Set(), collectionPages:{}, inlineLoading:{archives:'idle'}, inlineRequests:{}, messageDraft:null, metaDrafts:new Map(), fieldRevisions:new Map(),
     binding:null};
-  let connected = false, bridgeError = '', acting = false, nativeDialog = false, previousFocus = null, previousFocusKey = null, freshSignature = '', lastErrorId = '', pollTimer = null, panelVisible = !!config.demo;
+  let connected = false, bridgeError = '', acting = false, nativeDialog = false, previousFocus = null, previousFocusKey = null, freshSignature = '', pollTimer = null, panelVisible = !!config.demo;
   let addAccountOpen = false, credentialsExpanded = false, remoteOpen = false, focusGuardRevision = 0;
   const app = $('#app');
   app.innerHTML = '<main id="home"></main><section id="sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden></section><div id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>';
@@ -61,8 +61,14 @@
     const bytes=crypto.getRandomValues(new Uint8Array(16));bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;
     return [...bytes].map(b=>b.toString(16).padStart(2,'0')).join('').replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/,'$1-$2-$3-$4-$5');
   }
-  let notification=null,notificationTimer=null,dismissedStatus=null,activeStatusKey='',lastAnnouncedStatus='';
-  const statusDock=window.NXFeedback.createDock({root:app});
+  let notification=null,notificationTimer=null,activeStatusKey='',lastAnnouncedStatus='';
+  let sequence=0,bridgeId=0,refreshId=null;
+  const dismissed=new Set();
+  function dismiss(key){
+    dismissed.add(key);
+    if(dismissed.size>64)dismissed.delete(dismissed.values().next().value);
+  }
+  const statusDock=window.NXFeedback.createDock();
   function settingValue(key,source=data) {
     if(key.startsWith('anchor:'))return (source.settings.early_anchor_accounts||[]).includes(key.slice(7));
     return key.startsWith('account:')?!(source.settings.auto_relay_excluded||[]).includes(key.slice(8)):source.settings[key];
@@ -87,24 +93,32 @@
   // Inert metadata carries workflow-specific status; visible feedback exists
   // exactly once, in the active surface's dock (inside the modal when open).
   function statusRegion(fallback='') {
-    return `<template class="status-source" data-default="${esc(fallback)}"></template>`;
+    return fallback?`<template class="status-source" data-default="${esc(fallback)}"></template>`:'';
   }
   function wrapStatus(html,action='dismiss-status') {
     return `<div class="status-notification">${html}${actionButton({content:icon('close'),action,size:'small',iconOnly:true,className:'status-dismiss',label:'收起状态提示',title:'收起提示，记录仍保留'})}</div>`;
   }
-  function notificationMarkup() {
-    if(!notification)return '';
-    return wrapStatus(statusBar({text:notification.text,tone:notification.tone,action:'feedback-details'}),'dismiss-feedback');
+  function selectStatus(surface){
+    if(bridgeError)return {key:'bridge:'+bridgeId,bar:statusBar({text:'本地连接中断 · 点击重新连接',tone:'warning',action:'refresh-state'})};
+    const op=data.operation;
+    if(op?.kind==='refresh'&&!op.background)
+      return {key:'operation:'+op.id,bar:statusBar({text:op.phase==='准备中'?'准备中…':op.phase||'正在刷新账号状态…',tone:'progress'})};
+    if(controlOperation&&!controlOperation.id)return {key:controlOperation.key,bar:statusBar({text:controlOperation.text,tone:'progress'})};
+    if(notification)return {key:notification.key,temporary:true,bar:statusBar({...notification,action:'feedback-details'})};
+    const contextual=surface.querySelector('template.status-source')?.dataset.default;
+    if(contextual)return {key:op?'operation:'+op.id:'flow:'+(data.login?.id||navigation.ticket()+':'+(data.login_progress?.status||data.add_login_status||data.pending||'')),bar:contextual};
+    if(!['error','resume'].includes(ui.page))return notice();
   }
   function paintNotifications() {
     const surface=ui.page&&!sheet.hidden?sheet:home;
-    const contextual=[...surface.querySelectorAll('template.status-source')].map(n=>n.dataset.default).find(Boolean);
-    const fallback=controlOperation?statusBar({text:controlOperation.text,tone:'progress'}):bridgeError?notice():contextual||(['error','resume'].includes(ui.page)?'':notice());
-    activeStatusKey=fallback+'|'+(data.last_error?.id||'')+'|'+(data.resume?.id||'');
-    const html=notificationMarkup()||(fallback&&dismissedStatus!==activeStatusKey?wrapStatus(fallback):'');
+    const event=selectStatus(surface);
+    activeStatusKey=event?.key||'';
+    const html=event&&!dismissed.has(event.key)?wrapStatus(event.bar,event.temporary?'dismiss-feedback':'dismiss-status'):'';
     statusDock.paint(surface,html);
-    if(html&&html!==lastAnnouncedStatus){lastAnnouncedStatus=html;$('#announcer').textContent=statusDock.host.querySelector('.status-text')?.textContent||'';}
-    if(!html)lastAnnouncedStatus='';
+    const text=html?statusDock.host.querySelector('.status-text')?.textContent:'';
+    const signature=text?activeStatusKey+'|'+text:'';
+    if(signature&&signature!==lastAnnouncedStatus)$('#announcer').textContent=text;
+    lastAnnouncedStatus=signature;
   }
   function clearNotification(){clearTimeout(notificationTimer);notification=null;paintNotifications();}
 
@@ -187,11 +201,16 @@
   }
   function footer() {
     const refreshing=data.operation?.kind==='refresh';
-    return `<footer class="footer slim">${actionButton({content:icon('refresh',refreshing?'spinner':'')+`<span>${refreshing?esc(data.operation.phase):age(data.updated)}</span>`,action:'refresh',label:'刷新全部额度',className:'refresh-status',attrs:disabled()})}${actionButton({content:icon('plus')+'添加账号',action:'add',className:'add',attrs:disabled()})}</footer>`;
+    return `<footer data-action-rail class="footer slim">${actionButton({content:icon('refresh',refreshing?'spinner':'')+`<span>${age(data.updated)}</span>`,action:'refresh',label:'刷新全部额度',className:'refresh-status',attrs:disabled()})}${actionButton({content:icon('plus')+'添加账号',action:'add',className:'add',attrs:disabled()})}</footer>`;
   }
   const quotaValue=(a,minutes)=>remainingFor(a,minutes) ?? -1;
   const resetValue=(a,minutes)=>displayWindows(a).find(w=>duration(w)===minutes)?.resets_at ?? Number.MAX_SAFE_INTEGER;
   const quotaOverviewContent=()=>window.NXViews.accounts(viewContext());
+  function resumeKey(){
+    const {id,phase}=data.resume;
+    const active=['switching','resuming','queued','waiting_account'].includes(phase);
+    return (active?'resume-progress:':'resume:')+id;
+  }
   function resumeNotice() {
     const r=data.resume;if(!r||(r.delegated&&!r.done&&!r.failed&&!r.blocked&&!r.waiting))return '';
     const active=['switching','resuming'].includes(r.phase),waiting=r.phase==='waiting_account';
@@ -200,23 +219,23 @@
     return statusBar({text,tone:waiting?'neutral':active?'progress':r.failed||r.blocked?'error':'success',symbol:waiting?'clock':'',action:'resume-details',className:'resume-notice'});
   }
   function notice() {
-    if(bridgeError)return statusBar({text:'本地连接中断 · 点击重新连接',tone:'warning',action:'refresh-state'});
-    if(data.login)return statusBar({text:data.login_progress?.message||'等待登录',action:data.login.kind,symbol:'user',attrs:`data-email="${esc(data.login.email||'')}"`});
-    if(data.reauth)return statusBar({text:data.login_progress?.message||'等待重新登录',action:'reauth',symbol:'user',attrs:`data-email="${esc(data.reauth.email)}"`});
-    if(data.adding)return statusBar({text:'正在添加账号，返回完成',action:'add',symbol:'user'});
-    if(data.operation&&data.operation.kind!=='refresh')return statusBar({text:data.operation.phase,tone:'progress'});
-    if(data.monitor_health?.state==='degraded')return statusBar({text:'任务监控暂不可用 · 正在延迟重试',tone:'warning'});
-    const resume=resumeNotice();if(resume)return resume;
-    if(data.last_error)return statusBar({text:data.last_error.message||'上次操作未完成',tone:'error'});
+    const entry=(key,bar)=>({key,bar});
+    if(data.login)return entry('login:'+data.login.id,statusBar({text:data.login_progress?.message||'等待登录',action:data.login.kind,symbol:'user',attrs:`data-email="${esc(data.login.email||'')}"`}));
+    if(data.reauth)return entry('reauth:'+(data.reauth.id??data.reauth.email),statusBar({text:data.login_progress?.message||'等待重新登录',action:'reauth',symbol:'user',attrs:`data-email="${esc(data.reauth.email)}"`}));
+    if(data.adding)return entry('adding',statusBar({text:'正在添加账号，返回完成',action:'add',symbol:'user'}));
+    if(data.operation&&data.operation.kind!=='refresh')return entry('operation:'+data.operation.id,statusBar({text:data.operation.phase,tone:'progress'}));
+    if(data.monitor_health?.state==='degraded')return entry('monitor',statusBar({text:'任务监控暂不可用 · 正在延迟重试',tone:'warning'}));
+    const resume=resumeNotice();if(resume)return entry(resumeKey(),resume);
+    if(data.last_error)return entry('error:'+data.last_error.id,statusBar({text:data.last_error.message||'上次操作未完成',tone:'error'}));
     if(data.relay_wait&&!(ui.page==='detail'&&ui.email===data.relay_wait.email)){
       const waiting=data.accounts.find(a=>a.email===data.relay_wait.email);
-      if(waiting)return statusBar({text:`${name(waiting)} · 等待额度恢复后接力`,action:'detail',symbol:'clock',attrs:`data-email="${esc(waiting.email)}"`});
+      if(waiting)return entry('wait:'+(data.relay_wait.id??waiting.email),statusBar({text:`${name(waiting)} · 等待额度恢复后接力`,action:'detail',symbol:'clock',attrs:`data-email="${esc(waiting.email)}"`}));
     }
     const c=current();
     if(!data.settings.auto_relay&&valid(c)&&c.windows.some(w=>w.used>=100))
-      return statusBar({text:'额度已耗尽 · 自动接力未开启',action:'settings',symbol:'info'});
+      return entry('quota:'+c.email,statusBar({text:'额度已耗尽 · 自动接力未开启',action:'settings',symbol:'info'}));
     if(data.update?.available&&!['downloading','installing'].includes(data.update.status)&&ui.page!=='update')
-      return statusBar({text:`发现 ${data.update.version} 更新 · 点击查看`,action:'open-update',symbol:'download'});
+      return entry('update:'+data.update.version,statusBar({text:`发现 ${data.update.version} 更新 · 点击查看`,action:'open-update',symbol:'download'}));
     return '';
   }
   const resumeContent=()=>window.NXViews.resume(viewContext());
@@ -238,10 +257,10 @@
       app.style.height=Math.min(size[1], Math.max(96, window.innerHeight))+'px';
     } else api('resize_panel',view).catch(()=>{});
   }
-  function notify(message,{tone='neutral',duration=5000}={}) {
+  function notify(message,{tone='neutral',duration=5000,key='message:'+(++sequence)}={}) {
     clearTimeout(notificationTimer);
-    notification={text:String(message||'操作未完成'),tone};
-    $('#announcer').textContent=notification.text;paintNotifications();
+    notification={key,text:String(message||'操作未完成'),tone};
+    paintNotifications();
     notificationTimer=setTimeout(clearNotification,duration);
   }
   function formError(message,id='form-error') {
@@ -488,7 +507,7 @@
       remaining,segmented,actionButton,selectionButton,switchButton,disabled,scopeUsage,math,metricsRow,countMarkup,short,durText,statuses,
       link,settingsGroup,systemSettings,autoRelaySetting,taskContinuationSetting,
       notificationSettings,quotaSummary,accountChoice,statusBar,statusRegion,hotkeyLabel,dt,resumeContent,
-      accountCard,accountRow,header,footer,notice,relayButton,current,relay,age,creditValue,brandMark,avatar,accountIdentity};
+      accountCard,accountRow,header,footer,relayButton,current,relay,age,creditValue,brandMark,avatar,accountIdentity};
   }
   function remoteContext(){return {api,active:()=>ui.page==='remote'&&panelVisible,render:()=>renderSheet(),
     copy:(node,value)=>copyValue(node,value,{duration:1500}),
@@ -650,7 +669,7 @@
     const oldErrors=preserve?[...sheet.querySelectorAll('#form-error,#credential-error')].map(node=>[node.id,node.textContent]):[];
     const oldFields=[...sheet.querySelectorAll('.field')].map(n=>({node:n,id:n.id,value:n.value,invalid:n.getAttribute('aria-invalid'),focused:n===document.activeElement,start:n.selectionStart,end:n.selectionEnd}));
     const bodyClass=foot&&ui.page!=='update'?`${cls} flow-body`:cls;
-    const markup=pageHead(title,headActions,backAction)+`<div class="sheet-body ${bodyClass}">${statusRegion()}${body}</div>`+(foot?`<footer class="sheet-foot ${footClass}">${foot}</footer>`:'');
+    const markup=pageHead(title,headActions,backAction)+`<div class="sheet-body ${bodyClass}">${body}</div>`+(foot?`<footer data-action-rail class="sheet-foot ${footClass}">${foot}</footer>`:'');
     // Keep shared identity nodes alive across routes. New routes reset input
     // nodes and scroll; passive state refreshes preserve both.
     const outgoing = ui.page==='remote' && sheet.querySelector('.remote-qr-overlay[data-active="true"]');
@@ -725,13 +744,18 @@
     const ticket=navigation.ticket();
     if(['set_preferences','set_account_meta'].includes(method)){const error=$('#form-error');if(error)error.textContent='';}
     acting=true;
-    const dockAction=new Set(['launch_chatgpt','adopt_current','add_start','add_finish','add_cancel','reauth_start','reauth_finish','reauth_cancel','switch','relay','consume_reset','remove','restore','open_resume_task']);
-    const usesDock=dockAction.has(method),operation={method,text:data.login&&method.endsWith('_cancel')?'正在取消…':actionLabels[method]||'处理中…',ticket};
+    const dockAction=new Set(['refresh','refresh_one','launch_chatgpt','adopt_current','add_start','add_finish','add_cancel','reauth_start','reauth_finish','reauth_cancel','switch','relay','consume_reset','remove','restore','open_resume_task']);
+    const usesDock=dockAction.has(method),operation={key:'request:'+(++sequence),method,text:data.login&&method.endsWith('_cancel')?'正在取消…':actionLabels[method]||'处理中…',ticket};
     if(usesDock)controlOperation=operation;
     const token=usesDock?null:feedback.begin(source,actionLabels[method]||'处理中…');render();
     try {
       const result=await api(method,...args);
       if(result?.ok===false)throw new Error(result.error||result.err||'操作未被接受');
+      if(usesDock&&result?.operation_id){
+        operation.id=result.operation_id;
+        if(dismissed.has(operation.key))dismiss('operation:'+operation.id);
+        if(['refresh','refresh_one'].includes(method))refreshId=result.operation_id;
+      }
       await poll(true);
       feedback.finish(token,{text:method==='set_relay_pick'?result?.message||actionResults[method]:actionResults[method]||''});
       return result;
@@ -756,6 +780,15 @@
       }
       const previousAddStatus=data.add_login_status,revealAdd=workflowResume,recovered=!!bridgeError;
       const prev=JSON.stringify(data);data={...value,settings:{...defaults,...value.settings}};preferences.reconcile(data,settingsTicket);connected=true;bridgeError='';workflowResume=false;
+      // Background polls also populate recent_results. Claim only observed or submitted refreshes.
+      if(data.operation?.kind==='refresh'&&!data.operation.background)refreshId=data.operation.id;
+      const result=refreshId&&[data.last_result,...(data.recent_results||[])].find(r=>r?.id===refreshId);
+      if(result&&data.operation?.id!==refreshId){
+        refreshId=null;
+        if(!result.ok)dismiss('error:'+result.id);
+        notify(result.ok?'账号状态已刷新':data.last_error?.id===result.id?data.last_error.message:'刷新失败，请重试',
+          {key:'result:'+result.id,tone:result.ok?'success':'error',duration:4000});
+      }
       applyAppearance(data.settings.appearance);
       let extraChanged=false;
       const ticket=navigation.ticket(),period=ui.days;
@@ -799,12 +832,20 @@
       if(terminal){
         const done=terminal;ui.submitted=null;
         if(done.ok && data.current===done.target){if(navigation.current(ui.submittedEpoch))closeSheet();notify('已切换到 '+name(current()),{tone:'success'});}
-        else if(!done.ok){if(data.reauth&&navigation.current(ui.submittedEpoch))show('reauth',data.reauth.email);notify(data.last_error?.message||'接力未完成',{tone:'error'});}
+        else if(!done.ok){
+          if(data.reauth&&navigation.current(ui.submittedEpoch))show('reauth',data.reauth.email);
+          dismiss('error:'+done.id);
+          notify(data.last_error?.id===done.id?data.last_error.message:'接力未完成',{key:'result:'+done.id,tone:'error'});
+        }
       }
       const resetDone=resetSubmission&&((data.recent_results||[]).find(r=>r.id===resetSubmission)||(data.last_result?.id===resetSubmission?data.last_result:null));
       if(resetDone){resetSubmission=null;if(resetDone.ok)notify(resetDone.message||'重置已完成',{tone:'success'});}
-      // Backend errors already have one persistent status entry; never echo a second toast.
-    }catch(e){bridgeError=e.message;renderHome();}
+    }catch(e){
+      if(!bridgeError)bridgeId++;
+      bridgeError=e.message||'连接中断';
+      renderHome();
+      if(ui.page)paintNotifications();
+    }
     finally{schedulePoll();}
   }
   const agentUsageReads=new Map();
@@ -988,8 +1029,10 @@
       case 'reauth':show('reauth',target);break;
       case 'hide':if(config.demo){app.style.opacity='.35';notify('演示：窗口已隐藏，点击任意位置恢复');app.onclick=()=>{app.style.opacity='1';app.onclick=null;};}else await api('hide');break;
       case 'dismiss-status':
-        dismissedStatus=activeStatusKey;paintNotifications();
-        if(data.resume&&!['switching','resuming','queued','waiting_account'].includes(data.resume.phase)){
+        dismiss(activeStatusKey);
+        if(controlOperation?.id&&activeStatusKey===controlOperation.key)dismiss('operation:'+controlOperation.id);
+        paintNotifications();
+        if(data.resume&&activeStatusKey==='resume:'+data.resume.id){
           try{await api('mark_resume_seen',data.resume.id);await poll(true);}
           catch(error){notify(error.message||'提示收起未保存，请稍后重试');}
         }

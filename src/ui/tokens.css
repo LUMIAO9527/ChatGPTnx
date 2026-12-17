@@ -25,7 +25,7 @@
   --line-tight: 1.2; --line-normal: 1.5; --line-relaxed: 1.8;
   --avatar-size: 40px; --avatar-list-size: 36px; --avatar-small-size: 34px;
   --height-row:42px; --row-gap:8px; --height-compact:24px; --height-small: 28px; --height-icon: 32px; --height-control: 36px;
-  --status-height:var(--height-action); --status-bottom:12px; --status-home-bottom:52px;
+  --status-height:var(--height-action); --toast-gap-above-actions:12px; --toast-bottom-overlay:16px;
   --height-action: 40px; --height-primary: 44px; --height-list: 48px;
   --bg: #fff; --surface: #f5f5f5; --surface-2: #ebebeb;
   --ink: #171717; --muted: #686868; --line: #e8e8e8; --inverse: #fff;
@@ -36,7 +36,7 @@
   --shadow-primary: 0 6px 20px #0000001f;
   --shadow-floating: 0 8px 32px #00000024;
   --shadow-knob: 0 1px 3px #00000022;
-  --status-surface: #fff; --status-edge: #d9d9d9; --status-shadow: 0 8px 26px #00000029, 0 2px 6px #00000014;
+  --status-surface: #fff; --status-edge: #d9d9d9; --status-shadow: 0 4px 12px #00000017, 0 1px 3px #00000010;
   --hover-shadow: var(--shadow-hover); --primary-hover-shadow: var(--shadow-primary);
   --primary-hover-overlay: .08; --ease: cubic-bezier(.2,0,.2,1);
   /* One family for every surface, field and control; no component overrides it. */
@@ -55,7 +55,7 @@
   --shadow-hover: 0 4px 16px #00000070;
   --shadow-primary: 0 0 0 1px #ffffff38, 0 7px 22px #00000085;
   --shadow-floating: 0 10px 34px #0000008a; --shadow-knob: 0 1px 4px #00000070;
-  --status-surface: #343434; --status-edge: #555; --status-shadow: 0 10px 28px #000000b3, 0 0 0 1px #ffffff0a;
+  --status-surface: #343434; --status-edge: #555; --status-shadow: 0 4px 12px #00000040, 0 1px 3px #00000024;
   --hover-shadow: var(--shadow-hover); --primary-hover-shadow: var(--shadow-primary);
   --primary-hover-overlay: .12;
   color-scheme: dark;

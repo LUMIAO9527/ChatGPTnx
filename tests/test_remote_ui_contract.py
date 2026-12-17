@@ -70,12 +70,11 @@ class RemoteDesktopPageContracts(unittest.TestCase):
 
     def test_latest_main_home_status_dock_and_resume_fixes_remain(self):
         common = (ROOT / 'src/ui/common.css').read_text(encoding='utf-8')
-        self.assertIn('#home:has(> .status-dock:not([hidden])) .roster,', common)
-        self.assertIn('#home:has(> .status-dock:not([hidden])) .account-list { margin-bottom:0; scroll-padding-bottom:8px; }', common)
+        self.assertNotIn('#home:has(> .status-dock', common)
         self.assertIn('.roster ~ .footer.slim { margin-top: 3px; }', common)
         feedback = (ROOT / 'src/ui/feedback.css').read_text(encoding='utf-8')
-        self.assertIn('#home:has(> .status-dock:not([hidden])) .roster .account-list:not(:has(> .roster-empty))', feedback)
-        self.assertIn('#home:not(.is-onboarding) > .status-dock:not([hidden])', feedback)
+        self.assertNotIn('#home', feedback)
+        self.assertIn('bottom:var(--status-dock-bottom,var(--toast-bottom-overlay))', feedback)
         app = (ROOT / 'src/ui/app.js').read_text(encoding='utf-8')
         for marker in ("r.phase==='queued'", '暂无可用接力账号', "['switching','resuming','queued','waiting_account']"):
             self.assertIn(marker, app)

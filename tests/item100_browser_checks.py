@@ -34,7 +34,7 @@ def check(browser, output, theme, dpr):
             if(emptyPool)for(const account of a)account.windows.forEach(w=>w.used=100);
             d.relay_email=d.auto_relay_email=emptyPool?null:a[1].email;
             d.settings.auto_relay=mode!=='disabled';
-            d.resume=mode==='disabled'?null:mode==='progress'?{id:'progress',phase:'resuming',done:1,total:3}:{id:'fixture',phase:'waiting_account',done:0,total:1};
+            d.resume=mode==='disabled'?null:mode==='progress'?{id:window.resumeId||'progress',phase:'resuming',done:1,total:3}:{id:'fixture',phase:'waiting_account',done:0,total:1};
             return d;
         };
         await NXPreview.refresh();
@@ -42,6 +42,7 @@ def check(browser, output, theme, dpr):
     dock = page.locator('#home > .status-dock')
     rows = page.locator('.account-list > .row')
     region = page.locator('.account-list')
+    list_size = region.evaluate('n=>[n.clientHeight,n.scrollHeight]')
     def capture(name, count, bottom=False):
         region.evaluate("""(n,bottom)=>n.scrollTop=bottom?n.scrollHeight:0""", bottom)
         page.wait_for_function("()=>document.querySelector('.account-list').dataset.fadeBottom==='0'" if bottom else
@@ -50,16 +51,17 @@ def check(browser, output, theme, dpr):
             const v=n.getBoundingClientRect();
             return [v.height,[...n.children].filter(r=>{
                 const b=r.getBoundingClientRect();
-                return b.top>=v.top && b.bottom<=v.bottom &&
+                return b.y+b.height/2>=v.top && b.y+b.height/2<=v.bottom &&
                     r.contains(document.elementFromPoint(b.x+b.width/2,b.y+b.height/2));
             }).length];
         }""")
         print(theme, dpr, name, height, visible, flush=True)
-        assert height >= (94 if count==2 else 142) and visible==count
+        assert height >= 142 and visible == count
+        assert region.evaluate('n=>[n.clientHeight,n.scrollHeight]') == list_size
         assert dock.is_hidden()==(count==3)
         if count==2:
-            assert dock.evaluate("""d=>d.previousElementSibling.querySelector('.account-list').getBoundingClientRect().bottom
-                <=d.getBoundingClientRect().top && d.getBoundingClientRect().bottom<=d.nextElementSibling.getBoundingClientRect().top""")
+            assert dock.evaluate("""d=>Math.abs(document.querySelector('#home [data-action-rail]').getBoundingClientRect().top
+                -d.getBoundingClientRect().bottom-12)<=1""")
         page.screenshot(path=output / f'{name}-{theme}-{dpr}.png')
 
     assert '下一棒' in page.locator('.relay-label').inner_text()
@@ -73,7 +75,9 @@ def check(browser, output, theme, dpr):
         assert text in dock.inner_text()
         capture(mode+'-top', 2)
         capture(mode+'-bottom', 2, True)
+    dock.locator('.status-dismiss').click()
     rows.last.click()
+    page.evaluate("async()=>{window.resumeId='next';await NXPreview.refresh()}")
     detail = page.locator('#sheet .status-dock')
     detail.wait_for()
     assert '任务接续中 1/3' in detail.inner_text()

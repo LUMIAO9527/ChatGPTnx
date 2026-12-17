@@ -10,18 +10,13 @@ PROBE=r'''()=>{
  const $=s=>document.querySelector(s),surface=$('#sheet:not([hidden])')||$('#home'),dock=surface.querySelector('.status-dock'),note=dock?.querySelector('.status-notification');
  if(!dock||dock.hidden||!note)return {problems:['missing-dock']};
  const r=n=>n.getBoundingClientRect(),b=r(surface),d=r(dock),sx=b.width/surface.offsetWidth,sy=b.height/surface.offsetHeight;
- const f=surface.querySelector(':scope > footer'),row=surface.querySelector('.account-list > .row:nth-child(3)'),home=surface.id==='home'&&!surface.classList.contains('is-onboarding');
- const problems=[],near=(a,b)=>Math.abs(a-b)<.75;
- if(home&&row){
-   if(r(surface.querySelector('.account-list')).bottom>d.top||d.bottom>r(f).top)problems.push('roster-overlap');
-   if(!near(d.height/sy,36)||r(surface.querySelector('.account-list')).height/sy<94)problems.push('compact-dock-size');
- }else if(!home){
-   if(surface.querySelector('.remote-body') && dock.inert)problems.push('remote-dock-inert');
-   if(surface.querySelector('.remote-body') && (!near(d.left,b.left+16*sx)||!near(d.right,b.right-16*sx)
-      ||!near(d.bottom,b.bottom-12*sy)))problems.push('remote-insets');
-   const footer=f&&!f.hidden&&r(f).height>0;
-   if(!near(d.bottom,footer?r(f).top-8*sy:b.bottom-12*sy))problems.push('footer-or-base-inset-mismatch');
- }
+ const f=surface.querySelector('[data-action-rail]'),problems=[],near=(a,b)=>Math.abs(a-b)<.75;
+ const visible=f&&r(f).height>0&&f.checkVisibility({visibilityProperty:true});
+ if(dock.inert||!dock.checkVisibility({visibilityProperty:true}))problems.push('inactive');
+ if(!near((d.left-b.left)/sx,16)||!near((b.right-d.right)/sx,16))problems.push('horizontal');
+ if(!near((visible?r(f).top-d.bottom:b.bottom-d.bottom)/sy,visible?12:16))problems.push('inset');
+ if(visible&&[...f.children].some(n=>r(n).height&&Math.abs(r(n).top-d.bottom-12*sy)>sy))problems.push('button-gap');
+ if(surface.querySelector('.status-runway,.dock-scroll-target'))problems.push('runway');
  const h=r(note).height/sy,radius=parseFloat(getComputedStyle(note).borderTopLeftRadius);
  if(!near(radius,h*.375))problems.push('radius-scale-mismatch');
  return {problems,box:{x:d.x,y:d.y,width:d.width,height:d.height},footer:f?r(f).height:0};
@@ -66,7 +61,7 @@ async def run(browser,output,all_cases):
                         await page.evaluate('NXPreview.refresh()');record['problems']+=(await page.evaluate(PROBE))['problems']
                     footer=page.locator('#sheet:not([hidden]) > footer')
                     if await footer.count():
-                        await footer.evaluate("n=>n.style.paddingTop='26px'");await page.evaluate('()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))')
+                        await footer.evaluate("n=>n.style.marginBottom='26px'");await page.evaluate('()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))')
                         record['problems']+=['footer-resize:'+x for x in (await page.evaluate(PROBE))['problems']]
                     record['problems']+=errors
                 except Exception as e:record['problems'].append(str(e))

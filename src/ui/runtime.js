@@ -93,8 +93,9 @@ window.NXRuntime = (() => {
   function patchChildren(root, incoming, preserveFields) {
     // A moving live avatar keeps an inert layout slot beside it. This is not
     // product markup: preserve it during refresh, and reconcile the real node.
-    const previous = [...root.childNodes].filter(node => !node.__nxMotionPlaceholder&&!node.__nxMotionRetained), unused = new Set(previous);
-    const nextContent = node => { while (node?.__nxMotionPlaceholder||node?.__nxMotionRetained) node = node.nextSibling; return node; };
+    const external = node => node?.__nxMotionPlaceholder || node?.__nxMotionRetained || node?.classList?.contains('status-dock');
+    const previous = [...root.childNodes].filter(node => !external(node)), unused = new Set(previous);
+    const nextContent = node => { while (external(node)) node = node.nextSibling; return node; };
     const reusable = (old, next) => compatible(old, next) &&
       (preserveFields || !old.matches?.('.field'));
     let cursor = nextContent(root.firstChild);

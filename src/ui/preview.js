@@ -83,8 +83,11 @@
     const roster=surface?.querySelector('.account-list'),heading=surface?.querySelector('.section-link');
     if(roster&&heading&&roster.getBoundingClientRect().top<heading.getBoundingClientRect().bottom-1)problems.push('账号列表侵入标题行');
     const dock=surface?.querySelector(':scope > .status-dock:not([hidden])');
-    if(roster&&dock&&roster.getBoundingClientRect().bottom>dock.getBoundingClientRect().top)
-      problems.push('状态条遮挡账号列表');
+    if(dock){
+      const rail=surface.querySelector('[data-action-rail]'),d=dock.getBoundingClientRect(),b=surface.getBoundingClientRect();
+      const edge=rail?.offsetHeight&&rail.checkVisibility({visibilityProperty:true})?rail.getBoundingClientRect().top-12:b.bottom-16;
+      if(Math.abs(d.bottom-edge)>1||Math.abs(d.left-b.left-16)>1||Math.abs(b.right-d.right-16)>1)problems.push('通知位置偏移');
+    }
     const selectHead=surface?.querySelector('.transfer-select-head'),selectAll=selectHead?.querySelector('button');
     if(selectAll&&selectHead.getBoundingClientRect().height){const a=selectHead.getBoundingClientRect(),b=selectAll.getBoundingClientRect();if(Math.abs(a.top+a.height/2-b.top-b.height/2)>.75)problems.push('全选按钮未垂直居中');}
     if(document.documentElement.dataset.material==='glass')for(const bar of surface?.querySelectorAll('.quota-overview-toolbar')||[])if(getComputedStyle(bar).backgroundColor!=='rgba(0, 0, 0, 0)')problems.push('玻璃材质栏位背景叠加');

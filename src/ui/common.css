@@ -317,7 +317,7 @@ h3 { font-size: var(--font-page-title); font-weight: 620; }
 #app:not([data-keyboard]) .sheet-head > button:first-child:focus-visible { outline:none; }
 .sheet-body { flex: 1; min-height: 0; padding: 18px; overflow-y: auto; }
 .onboarding-foot, .sheet-foot {
-  display: flex; gap: var(--space-4); padding: var(--panel-edge) var(--flow-edge) var(--flow-edge);
+  display: flex; gap: var(--space-4); margin: var(--panel-edge) var(--flow-edge) var(--flow-edge);
   flex: 0 0 auto;
 }
 :is(.onboarding-foot,.sheet-foot) > .control { --control-size:var(--control-size-large); flex: 1 1 0; min-width: 0; }
@@ -803,8 +803,6 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
   width: calc(100% + 14px); margin: 0 -7px;
 }
 #home .current-card > .current-identity { --identity-row-height:calc(var(--avatar-size) + 20px); height:var(--identity-row-height); min-height:var(--identity-row-height); border-radius:calc(var(--identity-row-height) * var(--control-radius-ratio)); margin-block:-5px; padding-block:10px; }
-#home:has(> .status-dock:not([hidden])) .roster,
-#home:has(> .status-dock:not([hidden])) .account-list { margin-bottom:0; scroll-padding-bottom:8px; }
 .roster ~ .footer.slim { margin-top: 3px; }
 .footer.slim { min-height: 29px; padding: 0 1px; gap: 4px; }
 #home[inert] { visibility: hidden; }

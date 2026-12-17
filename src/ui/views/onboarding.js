@@ -10,12 +10,12 @@ window.NXViews.onboarding = ({data,ui,config,esc,icon,tool,busy,statusBar,status
     const canRelocate=data.location.can_relocate!==false;
     const ready=connected&&!bridgeError;
     const footer=canRelocate
-      ?`<footer class="onboarding-foot"><button class="control control--large secondary" data-action="location-keep" ${busy?'disabled':''} title="当前：${esc(data.location.current)}">继续使用当前位置</button><button class="control control--large primary" data-action="location-install" ${busy?'disabled':''}>${changed?'安装到所选位置':'安装到推荐位置'} ${icon('arrow')}</button></footer>`
-      :`<footer class="onboarding-foot single"><button class="control control--large primary" data-action="location-keep" ${busy?'disabled':''}>继续使用当前位置 ${icon('arrow')}</button></footer>`;
+      ?`<footer data-action-rail class="onboarding-foot"><button class="control control--large secondary" data-action="location-keep" ${busy?'disabled':''} title="当前：${esc(data.location.current)}">继续使用当前位置</button><button class="control control--large primary" data-action="location-install" ${busy?'disabled':''}>${changed?'安装到所选位置':'安装到推荐位置'} ${icon('arrow')}</button></footer>`
+      :`<footer data-action-rail class="onboarding-foot single"><button class="control control--large primary" data-action="location-keep" ${busy?'disabled':''}>继续使用当前位置 ${icon('arrow')}</button></footer>`;
     return `${header(false)}
     <div class="onboarding-main"><span class="eyebrow">首次设置</span><div class="flow-symbol">${icon('folder')}</div><h1>${installing?'正在安装…':'选择程序文件夹'}</h1><p class="flow-subtitle">${installing?(data.operation.phase||'正在准备…'):'程序和账号数据都会保存在这里。'}</p>
     <button class="location-row" data-action="location-browse" title="${esc(target)}" ${busy||!ready?'disabled':''}><span class="location-mark">${icon('folder')}</span><span class="location-copy"><strong class="location-path">${esc(target)}</strong><span class="location-label">${!ready?'正在连接本地应用…':changed?'所选位置':'推荐位置'}</span></span>${icon('chevron')}</button>
-    ${statusRegion('')}</div>
+    </div>
     ${ready?footer:''}`;
   }
   const saving=data.operation?.kind==='adopt', ready=!!data.pending, running=data.chatgpt_running!==false, failed=!!data.last_error;
@@ -44,5 +44,5 @@ window.NXViews.onboarding = ({data,ui,config,esc,icon,tool,busy,statusBar,status
     <div class="onboarding-main"><span class="eyebrow">首次设置</span><div class="flow-symbol">${icon(saving?'refresh':failed?'info':ready?'check':'baton',saving?'spinner':'')}</div><h1>${title}</h1><p class="flow-subtitle">${subtitle}</p>
     ${flow}
     ${statusRegion(statusBar({text:failed?'保存未完成 · 未加入账号列表':ready&&!saving?data.pending:status,tone:failed?'error':saving?'progress':ready?'success':'neutral',symbol:failed?'info':ready&&!saving?'user':running?'clock':'external'}))}</div>
-    ${connected&&!bridgeError?`<footer class="onboarding-foot">${actions}</footer>`:''}`;
+    ${connected&&!bridgeError?`<footer data-action-rail class="onboarding-foot">${actions}</footer>`:''}`;
 };
