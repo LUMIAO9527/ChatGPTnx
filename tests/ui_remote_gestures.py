@@ -77,6 +77,7 @@ def run(browser, width, height, native):
         msg=messages('move')[-1]
         actual=[msg['x'],msg['y']]
         check('move',near(actual,expected),actual=actual,expected=expected,track=[l,t,w,h],stage=box('pad'))
+        page.tap('#keys')
         page.tap('#full')
         page.wait_for_timeout(240)
         assert full()
@@ -90,6 +91,7 @@ def run(browser, width, height, native):
             page.tap('#mode')
         pos=tap_at(.70,.75)
         check('explicit',near(pos,[msg['x'],msg['y']]) and page.locator('#pointer:visible').count()==1,actual=pos)
+        page.tap('#keys')
         page.tap('#full')
         page.wait_for_timeout(180)
         check('restore',page.is_visible('#pointer') and not full())
@@ -148,18 +150,20 @@ def run(browser, width, height, native):
             if change!='rotate':
                 activate()
         page.tap('#keyboard')
-        page.tap('#native')
         page.wait_for_selector('textarea:focus',state='attached')
         page.evaluate("""()=>{Object.defineProperty(visualViewport,'height',{configurable:true,value:innerHeight*.55});
             visualViewport.dispatchEvent(new Event('resize'))}""")
         page.wait_for_timeout(80)
+        assert page.evaluate("Math.abs(kbdSheet.getBoundingClientRect().bottom-visualViewport.height)<=5")
         page.keyboard.insert_text('test')
         page.evaluate("""()=>{delete visualViewport.height;visualViewport.dispatchEvent(new Event('resize'))}""")
         page.wait_for_timeout(180)
-        page.keyboard.insert_text('stale')
+        # CDP insertText re-focuses a blurred textarea. Dispatch ordinary keys after dismissal.
+        assert page.evaluate("document.activeElement.tagName==='BODY'")
+        page.keyboard.type('stale')
         page.wait_for_timeout(100)
         check('keyboard',page.is_visible('#kbdSheet') and not page.is_visible('#trackpad') and
-              page.evaluate("document.activeElement.tagName==='BODY'") and [m['value'] for m in messages('text')]==['test'],texts=[m['value'] for m in messages('text')],focus=page.evaluate('document.activeElement.tagName'))
+              page.evaluate("document.activeElement.tagName==='BODY'") and not messages('text') and page.input_value('#draftInput')=='test',texts=[m['value'] for m in messages('text')],focus=page.evaluate('document.activeElement.tagName'))
         count=len(messages('acquire'))
         page.click('#keys')
         page.click('#ovTabAcct')
@@ -185,7 +189,6 @@ def run(browser, width, height, native):
         page.evaluate("replaceId('fixture')")
         activate()
         page.tap('#keyboard')
-        page.tap('#native')
         page.wait_for_selector('textarea:focus',state='attached')
         page.evaluate("""()=>{
           const field=document.activeElement;
@@ -202,6 +205,7 @@ def run(browser, width, height, native):
         # A Back already queued at selection must not combine with a
         # two-entry traversal and go past the remote page to #prior.
         for order,target in [('select-back','second'),('back-select','fixture')]:
+            page.tap('#keys')
             page.tap('#full')
             page.wait_for_timeout(220)
             page.tap('#pick')
@@ -224,6 +228,7 @@ def run(browser, width, height, native):
         page.wait_for_selector('#work.direct')
         page.tap('#pad')
         page.wait_for_selector('#pointer',state='hidden')
+        page.tap('#keys')
         page.tap('#full')
         page.wait_for_timeout(220)
         page.tap('#mode')

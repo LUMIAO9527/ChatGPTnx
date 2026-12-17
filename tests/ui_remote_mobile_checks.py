@@ -105,9 +105,9 @@ def mobile(browser,theme,out):
             if theme=='light':
                 remote.silent=True
                 page.click('#refresh')
-                page.wait_for_selector('#notice:has-text("读取超时")',timeout=7500)
+                page.wait_for_selector('#stateCard:has-text("读取超时")',timeout=7500)
                 remote.silent=False
-                page.wait_for_selector("#notice",state="hidden")
+                assert not page.inner_text("#notice")
             page.click('#refresh')
             page.wait_for_selector('#choices .target-item')
             page.wait_for_timeout(150)
@@ -168,7 +168,7 @@ def mobile(browser,theme,out):
             pointer.wait_for(state='visible')
             assert page.locator('#mode').text_content()=='触控板'
             assert page.locator('#pointer').count()==1
-            page.click('#keyboard')
+            page.click('#shortcuts')
             page.click('#copy')
             page.wait_for_timeout(750)
             assert not any(m.get('value')=='Ctrl+C' for m in remote.messages)
@@ -186,14 +186,15 @@ def mobile(browser,theme,out):
                 else:
                     assert stage['x']+stage['width']<=track['x']
             page.click('#keyboard')
+            page.click('#keys')
             page.click('#full')
             page.wait_for_selector('#screen:is(:fullscreen,.immersive)')
             page.wait_for_timeout(250)
             page.screenshot(path=out/f'mobile-immersive-{theme}.png')
+            page.click('#keys')
             page.click('#full')
             page.wait_for_selector('#bar')
             page.click('#keyboard')
-            page.click('#native')
             assert page.evaluate("document.activeElement.tagName==='TEXTAREA'&&document.querySelector('#trackpad').offsetHeight&&document.querySelector('#pad').offsetHeight>0")
             page.evaluate("""()=>{
               const f=document.activeElement;
@@ -205,7 +206,8 @@ def mobile(browser,theme,out):
               }
             }""")
             page.wait_for_timeout(150)
-            assert [m['value'] for m in remote.messages if m['type'] in ('key','text')]==['哈哈','哈哈']
+            assert [m['value'] for m in remote.messages if m['type'] in ('key','text')]==[]
+            assert page.input_value('#draftInput')=='哈哈'
             page.evaluate("document.activeElement.blur()")
             def layout():
                 return page.evaluate("""()=>['#screen','#stage','#plane canvas'].map(s=>{
@@ -214,13 +216,14 @@ def mobile(browser,theme,out):
                 })""")
             page.wait_for_timeout(350)
             before=layout()
+            page.click('#shortcuts')
             page.click('#more')
             page.wait_for_selector('#notice:has-text("未提交")')
             assert page.eval_on_selector('#notice','e=>getComputedStyle(e).position')=='absolute'
             assert layout()==before
             page.wait_for_selector('#notice',state='hidden')
             assert layout()==before
-            page.click('#keyboard')
+            page.click('#shortcuts')
             def authority(state,revision,masked=False):
                 page.evaluate("""m=>testControl.onmessage({data:JSON.stringify(m)})""",
                               dict(type='authority',state=state,revision=revision,masked=masked,
@@ -257,6 +260,8 @@ def mobile(browser,theme,out):
                 page.add_init_script("window.fetch=async()=>{throw Error("+repr(error)+")}")
                 page.reload()
                 page.wait_for_selector('#stateCard:has-text("网络连接失败，请稍后重试")')
+                assert not page.inner_text('#notice')
+                assert page.inner_text('body').count('网络连接失败，请稍后重试')==1
             assert not errors,errors
         except Exception:
             print(errors,page.locator('body').inner_text()[:250])

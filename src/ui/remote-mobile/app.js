@@ -13,12 +13,13 @@ function note(message,persistent=false){
     text='网络连接失败，请稍后重试';
   else if(text&&!/[\u3400-\u9fff]/.test(text))text='操作未完成，请稍后重试';
   clearTimeout(noticeTimer);
-  toast.textContent=persistent?'':text;
+  const card=$('#stateCard');
   if(persistent||!online){
-    $('#stateCard').hidden=false;
-    $('#stateCard').textContent=text||'正在连接电脑…';
+    card.hidden=false;
+    card.textContent=text||'正在连接电脑…';
   }
-  if(text&&!persistent)noticeTimer=setTimeout(()=>toast.textContent='',3500);
+  toast.textContent=persistent||(!card.hidden&&card.textContent===text)?'':text;
+  if(toast.textContent)noticeTimer=setTimeout(()=>toast.textContent='',3500);
 }
 const theme=matchMedia('(prefers-color-scheme: dark)');
 (theme.onchange=()=>document.documentElement.dataset.appearance=theme.matches?'dark':'light')();
@@ -81,8 +82,9 @@ surface();
 function tab(show){
   $('#viewHubHome').classList.toggle('hidden',!show);
   $('#panel').classList.toggle('hidden',show);
-  $('#view').classList.toggle('active',show);
-  $('#home').classList.toggle('active',!show);
+  $('#view').hidden=show;
+  $('#home').hidden=!show;
+  $('.hub-brand').hidden=!show;
   $('#hubSub').textContent=show?'远程工作区':'账号额度与远程会话';
   if(online){if(show)win.open();else refreshStatus()}
 }

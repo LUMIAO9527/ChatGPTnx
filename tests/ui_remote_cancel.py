@@ -57,6 +57,7 @@ def run(browser):
             return all(abs(i-j)<.00001 for i,j in zip(a,b))
         for surface in ('#trackpad','#pad'):
             if surface=='#pad':
+                page.tap('#keys')
                 page.tap('#full')
                 page.wait_for_timeout(220)
                 page.tap('#mode')

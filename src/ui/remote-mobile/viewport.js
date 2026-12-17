@@ -279,7 +279,7 @@ export function viewport(send,discardMove,release){
 }
 
 export function tools(cancel,film,diagnose){
-  const page=$('#screen'),layers={pick:'filmstripTray',keyboard:'kbdSheet',keys:'overlaySheet'};
+  const page=$('#screen'),layers={pick:'filmstripTray',keyboard:'kbdSheet',shortcuts:'shortcutSheet',keys:'overlaySheet'};
   function close(){
     cancel();
     for(const [btn,id] of Object.entries(layers)){
@@ -287,7 +287,6 @@ export function tools(cancel,film,diagnose){
       $('#'+id).classList.add('hidden');
     }
     page.classList.remove('choosing');
-    $('#nativeInput').blur();
     $('#draftInput').blur();
     for(const b of document.querySelectorAll('.confirm-bar'))b.hidden=true;
   }
@@ -296,6 +295,7 @@ export function tools(cancel,film,diagnose){
     close();
     if(!open)return;
     $('#'+id).classList.remove('hidden');$('#'+btn).classList.add('active');
+    if(btn==='keyboard')$('#draftInput').focus({preventScroll:true});
     if(btn==='pick'){page.classList.add('choosing');film()}
     if(btn==='keys'){$('#ovTabDiag').click();diagnose()}
   };
@@ -311,7 +311,7 @@ export function tools(cancel,film,diagnose){
     close();
     if(document.fullscreenElement){await document.exitFullscreen();return}
     if(page.classList.contains('immersive')){page.classList.remove('immersive');return}
-    try{await page.requestFullscreen();try{await screen.orientation.lock(innerWidth>innerHeight?'portrait':'landscape')}catch{}}
+    try{await page.requestFullscreen()}
     catch{page.classList.add('immersive')}
   };
   return close;

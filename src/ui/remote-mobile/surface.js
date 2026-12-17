@@ -37,7 +37,7 @@ export function surface(){
     layers();
   });
   document.addEventListener('fullscreenchange',layers);
-  new MutationObserver(layers).observe(page,{attributeFilter:['class']});
+  new MutationObserver(()=>{layers();resize()}).observe(page,{attributeFilter:['class']});
   function resize(){
     const v=window.visualViewport;
     document.body.style.height=(v?.height||innerHeight)+'px';
@@ -45,7 +45,7 @@ export function surface(){
     page.style.setProperty('--visible-height',document.body.style.height);
     page.style.setProperty('--offset',document.body.style.top);
     $('full').setAttribute('aria-label',fullscreen()?'退出全屏':'全屏');
-    $('full').querySelector('span').textContent=page.clientWidth>page.clientHeight*1.2?'竖屏':'横屏';
+    $('full').querySelector('span').textContent=fullscreen()?'退出全屏':'全屏';
   }
   window.visualViewport?.addEventListener('resize',resize);
   window.visualViewport?.addEventListener('scroll',resize);
@@ -62,7 +62,7 @@ export function directory(select,refresh){
   const name=w=>w.label.replace(/^整个桌面 · /,'').replace(/（主屏）$/,'');
   const key=id=>JSON.stringify([session?.hostName,session?.csrf,id,revision]);
   function icon(w){
-    return $(isScreen(w)?'#view svg':'.c-target svg').cloneNode(true);
+    return $(isScreen(w)?'#screenIcon svg':'.c-target svg').cloneNode(true);
   }
   function expire(id){
     const record=cache.get(id);

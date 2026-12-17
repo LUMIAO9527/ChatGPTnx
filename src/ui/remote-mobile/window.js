@@ -143,7 +143,7 @@ export function windows(socket,command,note){
     refresh.removeAttribute('aria-busy');
     refresh.setAttribute('aria-label','刷新窗口列表');
     if(![reasons.empty,'请选择窗口',reasons.unknown].includes(text)){
-      if(choices.length||text.includes('超时'))note(text);
+      if(choices.length)note(text);
     }
     listHint(text);
   }
@@ -219,8 +219,8 @@ export function windows(socket,command,note){
   function enableInput(enabled){
     permitted=enabled=enabled&&!privateMode&&!suspended;
     view.control(enabled);badge();capabilities();
-    $('#keyboard').disabled=!enabled;
-    for(const b of document.querySelectorAll('.draft-actions button,.micro-anchor-hit'))b.disabled=!enabled;
+    $('#keyboard').disabled=$('#shortcuts').disabled=!enabled;
+    for(const b of document.querySelectorAll('.draft-actions button,#shortcutSheet button,.micro-anchor-hit'))b.disabled=!enabled;
     if(!enabled)for(const n of receipts.keys())settle(n,false);
     if(!enabled)keyboardUI.clear();
   }

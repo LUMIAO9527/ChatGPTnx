@@ -138,7 +138,6 @@ def wide_formula(browser, out):
             assert page.evaluate('fitWrites') == [], page.evaluate('fitWrites')
 
             page.click('#keyboard')
-            page.click('#native')
             page.wait_for_selector('textarea:focus', state='attached')
             page.wait_for_timeout(120)
             typing = state(page)
@@ -153,10 +152,12 @@ def wide_formula(browser, out):
             near(restored['trackpad']['h'], s['trackpad']['h'], .75)
             assert page.evaluate('fitWrites') == [], page.evaluate('fitWrites')
 
+            page.click('#keys')
             page.click('#full')
             page.wait_for_selector('#screen:is(:fullscreen,.immersive)')
             page.wait_for_timeout(250)
             assert page.evaluate("document.querySelector('#trackpad').offsetHeight") > 0
+            page.click('#keys')
             page.click('#full')
             page.wait_for_timeout(200)
             restored = state(page)
@@ -379,7 +380,6 @@ def portrait_keyboard_guard(browser, out):
             assert portrait['fit'] == '', portrait
             assert portrait['stage']['y'] + portrait['stage']['h'] <= portrait['trackpad']['y'] + .5
             page.click('#keyboard')
-            page.click('#native')
             page.wait_for_selector('textarea:focus', state='attached')
             page.wait_for_timeout(100)
             page.set_viewport_size(dict(width=568, height=320))
