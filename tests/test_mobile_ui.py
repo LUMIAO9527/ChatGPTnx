@@ -27,9 +27,9 @@ class MobileAssetTests(unittest.TestCase):
 
     def test_mobile_page_keeps_remote_workspace_contract(self):
         html = (ROOT / 'src/ui/remote-mobile/index.html').read_text(encoding='utf-8')
-        for control in ('windows', 'refresh', 'control', 'home', 'view', 'work', 'stage',
-                        'pad', 'pointer', 'hint', 'authority', 'trackpad', 'shortcuts',
-                        'tools', 'link', 'bar', 'pick', 'mode', 'keyboard', 'keys', 'full',
+        for control in ('refresh', 'control', 'home', 'view', 'work', 'stage',
+                        'pad', 'pointer', 'hint', 'authority', 'trackpad', 'kbdSheet',
+                        'overlaySheet', 'filmstripTray', 'hubShell', 'consoleShell', 'anchorDrag', 'anchorScroll', 'link', 'bar', 'pick', 'mode', 'keyboard', 'keys', 'full',
                         'end', 'choices', 'notice', 'panel'):
             self.assertIn(f'id="{control}"', html)
         for token in ('__NXV__', '__SRI_tokens.css__', '__SRI_mobile.css__', '__SRI_app.js__'):
@@ -37,7 +37,9 @@ class MobileAssetTests(unittest.TestCase):
         # The bottom bar owns the thumb actions; shortcuts stay an overlay row.
         self.assertLess(html.index('id="work"'), html.index('id="trackpad"'))
         self.assertLess(html.index('id="trackpad"'), html.index('id="bar"'))
-        self.assertLess(html.index('id="shortcuts"'), html.index('id="tools"'))
+        self.assertNotIn('<select', html)
+        self.assertEqual(html.count('<canvas'), 1)
+        self.assertEqual(html.count('<video'), 1)
 
     def test_mobile_styles_cover_themes_safe_areas_feedback_and_fullscreen(self):
         css = (ROOT / 'src/ui/remote-mobile/mobile.css').read_text(encoding='utf-8')
@@ -46,17 +48,9 @@ class MobileAssetTests(unittest.TestCase):
             self.assertIn(token, css)
         for token in ('button:active:not(:disabled)', 'prefers-reduced-motion',
                       'aspect-ratio > 6/5', '#screen:is(:fullscreen,.immersive)',
-                      '.typing #trackpad{display:none}', '#notice{position:absolute',
-                      'min-width:44px'):
-            self.assertIn(token, css)
-        for token in ('@container (aspect-ratio < 1)', '#work[data-fit="wide"] #stage',
-                      '#work[data-fit="wide"] #trackpad',
-                      '.typing #work[data-fit="wide"] #stage',
-                      '#screen:is(:fullscreen,.immersive) #work[data-fit="wide"] #stage'):
-            self.assertIn(token, css)
-        for token in ('(aspect-ratio > 6/5) and (width >= 480px)',
-                      'body:not(.typing) #screen:not(:fullscreen,.immersive) #work',
-                      'clamp(200px,32%,360px)'):
+                      'text-wrap:balance', 'min-width:44px', 'position:absolute',
+                      '(aspect-ratio > 6/5) and (width >= 480px)', '264px', '54px',
+                      '.micro-pill.active-drag', 'var(--glass-bg)', 'height: 55%'):
             self.assertIn(token, css)
         self.assertNotIn('url(data:', css)  # CSP default-src 'self'
 

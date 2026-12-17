@@ -78,7 +78,7 @@ def run(browser, enabled, retry=False, skew=False, continuity=False):
         try:
             page.goto(host.url)
             page.wait_for_selector('#link.live')
-            page.select_option('#windows','fixture')
+            page.click('#choices [data-target=fixture]')
             if skew:
                 authority('VIEWING',1,2)
                 paint(19)

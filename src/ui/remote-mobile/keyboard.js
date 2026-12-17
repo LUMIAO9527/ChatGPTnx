@@ -1,5 +1,5 @@
-export function keyboard(send,can){
-  const field=document.querySelector('textarea'),copy=document.querySelector('#copy'),more=document.querySelector('#more');
+export function keyboard(send,can,note){
+  const field=document.querySelector('#nativeInput'),copy=document.querySelector('#copy'),more=document.querySelector('#more');
   let candidate=0,composing=false,pending=false,cycle=0,timer,hold,lastEnter=0,auto=false,continued=false;
   const reset=()=>{field.value='\u200b';field.select()};
   function flush(){
@@ -61,7 +61,10 @@ export function keyboard(send,can){
     cycle++;clearTimeout(timer);pending=composing=false;field.value='';
     document.body.classList.remove('typing');
   };
-  document.querySelector('#keyboard').onclick=()=>{
+  const native=document.querySelector('#native');
+  native.onpointerdown=e=>e.preventDefault();
+  native.onclick=()=>{
+    if(document.activeElement===field){field.blur();return}
     if(!can())return;
     const y=scrollY;
     if(document.activeElement!==field){
@@ -72,15 +75,58 @@ export function keyboard(send,can){
     field.disabled=false;
     field.focus({preventScroll:true});reset();scrollTo(0,y);document.body.classList.add('typing');
   };
-  for(const b of document.querySelectorAll('[data-key]'))b.onclick=()=>key(b.dataset.key);
+  const draft=document.querySelector('#draftInput'),count=document.querySelector('#draftCnt');
+  const keys=['Esc','Tab','Enter','Backspace','Delete','Ctrl+C','Ctrl+V','Ctrl+Z','Ctrl+A','Ctrl+S','Alt+Tab',
+    'ArrowLeft','ArrowUp','ArrowDown','ArrowRight'];
+  document.querySelectorAll('.k-row button,.dpad button').forEach((b,i)=>{
+    b.dataset.key=keys[i];
+    if(b!==copy)b.onclick=()=>key(keys[i]);
+  });
+  copy.onclick=()=>note('长按发送 Ctrl+C');
+  // Dictation and candidate edits belong to the system IME until explicit submission.
+  let job,editing=false;
+  draft.oncompositionstart=()=>{editing=true;stop()};
+  draft.oncompositionend=()=>{editing=false};
+  draft.oninput=()=>{
+    stop();
+    count.textContent=Array.from(draft.value).length+' 字';
+  };
+  function stop(){
+    if(job){job=null;note('发送中断，草稿已保留，请核对电脑上已填入的内容')}
+  }
+  function submit(enter){
+    if(job||editing||!can()||!draft.value)return;
+    if(/[\r\n]/.test(draft.value))return note('请将换行改为空格后再填入');
+    const text=draft.value,chars=Array.from(text),token=job={};
+    let offset=0;
+    function next(ok){
+      if(job!==token)return;
+      if(!ok||!can())return stop();
+      if(offset<chars.length){
+        const chunk=chars.slice(offset,offset+200).join('');
+        offset+=200;
+        if(!send('text',chunk,{receipt:next}))stop();
+      }else if(enter){
+        enter=false;
+        if(!send('key','Enter',{receipt:next}))stop();
+      }else{
+        job=null;
+        if(draft.value===text){draft.value='';draft.oninput()}
+      }
+    }
+    next(true);
+  }
+  draft.onblur=()=>{editing=false;stop()};
+  document.querySelector('.btn-draft-fill').onclick=()=>submit(false);
+  document.querySelector('.btn-draft-send').onclick=()=>submit(true);
   more.onclick=()=>{if(!continued)send('text','继续',{follow:auto});continued=false};
   more.onpointerdown=()=>{continued=false;hold=setTimeout(()=>{continued=true;send('text','继续',{follow:false})},700)};
   copy.onpointerdown=()=>{hold=setTimeout(()=>key('Ctrl+C'),700)};
   const cancel=()=>clearTimeout(hold);
-  addEventListener('blur',cancel);
+  addEventListener('blur',()=>{cancel();stop();field.blur()});
   for(const b of [copy,more]){
     b.onpointerup=b.onpointercancel=b.onpointerleave=cancel;
     b.oncontextmenu=e=>e.preventDefault();
   }
-  return {clear(){cancel();field.blur()},option(on){auto=on;more.textContent=auto?'继续 + 回车':'输入 继续'}};
+  return {clear(){cancel();stop();field.blur();draft.blur()},option(on){auto=on;more.textContent=auto?'继续 ↵':'继续'}};
 }

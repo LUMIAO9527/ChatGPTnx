@@ -47,7 +47,7 @@ def run(browser):
         }""")
         page.goto(host.url)
         page.wait_for_selector('#choices button')
-        page.select_option('#windows','fixture')
+        page.click('#choices [data-target=fixture]')
         page.wait_for_selector('#keyboard:enabled')
         page.wait_for_timeout(250)
         touch=gate(page)

@@ -9,47 +9,277 @@
   <p>若远控页未能加载，请刷新页面。首次连接可重新扫码。</p>
   <a href="./" style="display:inline-block;padding:10px 0">重新打开远控页</a>
 </div>
-<header hidden><button id="view" aria-label="返回远控"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg><span>返回远控</span></button><strong>控台</strong></header>
-<main id="panel" hidden></main>
-<section hidden id="screen" aria-label="远控">
-<div id="picker">
-  <select id="windows" aria-label="选择窗口"><option value="">选择窗口</option></select>
-  <button id="refresh" aria-label="刷新窗口列表"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 10a8.2 8.2 0 1 0 0 4"/><polyline points="20 4 20 10 14 10"/></svg></button>
-  <button id="control" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg><span>停止</span></button>
-  <button id="home" aria-label="打开控台" title="控台"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="4"/><path d="M3 9h18M9 9v11"/></svg></button>
-</div>
-<div id="work">
-  <div id="stage">
-    <div id="plane"><canvas hidden></canvas><video playsinline muted autoplay hidden></video>
+<main id="screen" hidden>
+      <section class="shell" id="hubShell">
+        <header class="hub-head">
+          <div class="hub-brand">
+            <svg class="nx-mark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+              <rect class="bg-rect" width="32" height="32" rx="10"/>
+              <path class="fg-stroke" d="M6.5 22V14.2a4.8 4.8 0 0 1 9.6 0V22M20 13.6l6.4 6.4m0-6.4L20 20" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <div style="min-width:0">
+              <div class="hub-h1" id="hubTitle">ChatGPTnx</div>
+              <div class="hub-sub" id="hubSub">远程工作区</div>
+            </div>
+          </div>
+          <span id="link" class="pill"><span class="dot ok pulse"></span><span>连接中</span></span>
+        </header>
+
+        <div class="hub-scroll" id="viewHubHome">
+
+          <div id="stateCard" class="card" role="status">正在连接电脑…</div>
+          <div id="resumeCard" class="resume-card" hidden></div>
+          <div id="choices"></div>
+          <button id="refresh" class="btn-refresh" aria-label="刷新窗口列表">
+            <svg class="ico ico-16" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0 2 5.3"/><polyline points="20 4 20 11 13 11"/></svg>刷新
+          </button>
+        </div>
+        <div class="hub-scroll hidden" id="panel"></div>
+        <div class="floating-nav-wrap"><nav class="floating-nav">
+          <button class="hub-tab active" id="view">
+            <svg class="ico" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="13" rx="2.5"/><path d="M8.5 20h7M12 17v3"/></svg>
+            <span>远控</span>
+          </button>
+          <button class="hub-tab" id="home">
+            <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="2"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/></svg>
+            <span>控台</span>
+          </button>
+        </nav></div>
+      </section>
+
+      <section class="console-shell hidden" id="consoleShell">
+        <header class="c-top">
+          <div class="c-target">
+            <svg class="ico ico-16" style="color:var(--muted)" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18"/></svg>
+            <span id="cTargetName"></span>
+          </div>
+          <div class="c-top-right">
+            <button class="c-state-pill">
+              <span class="dot ok pulse"></span>
+              <span>操控中</span>
+            </button>
+            <button class="c-stop-btn" id="control">
+              <span class="stop-sq"></span>
+              <span>停止</span>
+            </button>
+          </div>
+        </header>
+
+        <div class="c-main" id="work">
+          <div class="stage" id="stage">
+            <div class="ls-hud">
+              <button class="ls-pill">
+                <span id="lsTargetName"></span>
+              </button>
+              <button class="ls-pill">
+                <span class="dot ok pulse"></span>
+                <span>操控中</span>
+              </button>
+            </div>
+
+            <button class="stage-zoom-pill hidden" id="zoomPill">
+              <svg class="ico ico-14" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><polyline points="3 3 3 8 8 8"/></svg>
+              <span>1.4× · 复原</span>
+            </button>
+
+    <div id="plane"><div id="videoStage"><canvas hidden></canvas><video playsinline muted autoplay hidden></video></div>
       <svg id="pointer" hidden width="21" height="26" viewBox="0 0 21 26"><path d="M2 2L2 21 7 16 11 24 15 22 11 14 19 14Z" fill="#fff" stroke="#17212d" stroke-width="1.6"/></svg>
     </div>
     <small id="hint" role="status">请选择窗口</small>
     <div id="pad" aria-label="点按画面，双指缩放"></div>
     <div id="authority" hidden role="status"><span></span><button hidden>恢复控制</button></div>
-  </div>
-  <div id="trackpad" aria-label="触控板">
-    <svg viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="5" width="28" height="22" rx="4"/><path d="M2 20h28M16 20v7"/></svg>
-    <strong>触控板</strong><small>滑动移动 · 轻点左键 · 长按右键</small>
-  </div>
-</div>
-<div id="deck">
-  <footer id="shortcuts"><button id="more">输入 继续</button><button data-key="Enter">Enter</button><button data-key="Esc">Esc</button><button data-key="Tab">Tab</button><button id="copy">长按 Ctrl+C</button></footer>
-  <div id="tools">
-    <small id="link">连接中</small>
-    <div id="bar" hidden>
-      <button id="grip" hidden></button>
-      <button id="pick" aria-label="切换窗口"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18"/></svg><span>切窗</span></button>
-      <button id="mode" aria-label="切换操作方式"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="4"/><path d="M9 17h6"/></svg><span>触控板</span></button>
-      <button id="keyboard" aria-label="远程键盘"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8"/></svg><span>键盘</span></button>
-      <button id="keys" aria-expanded="false" aria-controls="shortcuts"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 8H5a3 3 0 1 1 3-3v14a3 3 0 1 1-3-3h14a3 3 0 1 1-3 3V5a3 3 0 1 1 3 3Z"/></svg><span>快捷键</span></button>
-      <button id="full" aria-label="全屏"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9V4h6m6 0h6v5m0 6v5h-6m-6 0H3v-5"/></svg><span>全屏</span></button>
-      <button id="end" aria-label="停止共享"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg><span>停止</span></button>
-    </div>
-  </div>
-  <div id="choices" aria-label="可用窗口"></div>
-</div>
-<div id="notice" role="status"></div>
-<textarea aria-label="远程键盘" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
-</section>
+            <div class="privacy-curtain hidden" id="privacyCurtain">
+              <svg class="ico" style="width:28px;height:28px;color:#9b9b9b" viewBox="0 0 24 24"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 20C7 20 2.73 16.89 1 12c.73-2.06 2-3.89 3.64-5.27M9.9 4.24A10.94 10.94 0 0 1 12 4c5 0 9.27 3.11 11 8a11.06 11.06 0 0 1-2.16 3.19M1 1l22 22"/></svg>
+              <div style="font-size:14px;font-weight:700">隐私遮罩已开启</div>
+              <div class="pc-sub">画面已遮蔽并锁定输入 · 轻点此处恢复</div>
+            </div>
+          </div>
+
+          <div class="pad-card">
+            <div class="pad-bar">
+              <div class="seg">
+                <button class="seg-btn active" id="mode">触控板</button>
+                <button class="seg-btn" id="mDirect">直触</button>
+              </div>
+              <div class="aux-strip">
+                <button class="aux-btn">双击</button>
+                <button class="aux-btn">右键</button>
+                <button class="aux-btn aux-ls-hide">中键</button>
+                <button class="aux-btn aux-ls-hide">后退</button>
+                <button class="aux-btn" id="slowBtn">慢速</button>
+              </div>
+            </div>
+
+            <div class="pad-field" id="trackpad">
+              <!-- Idle: Serene whisper-faint reticle, ZERO manual prose! -->
+              <svg class="pad-reticle" id="padReticle" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                <circle cx="12" cy="12" r="2.2"/>
+                <path d="M12 4v3M12 17v3M4 12h3M17 12h3" stroke-linecap="round"/>
+              </svg>
+
+              <!-- 04a: Restrained HarmonyOS Luminous Micro-Arc for Scroll -->
+              <div class="pad-micro-status scroll" id="scrollStatus">
+                <span class="dot brand"></span>
+                <span>滚动中</span>
+              </div>
+              <div class="scroll-micro-arc" id="scrollArc">
+                <svg viewBox="0 0 64 64">
+                  <defs>
+                    <linearGradient id="arcGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                      <stop offset="0%" stop-color="var(--brand)" stop-opacity="0"/>
+                      <stop offset="65%" stop-color="var(--brand)" stop-opacity="0.55"/>
+                      <stop offset="100%" stop-color="var(--brand)" stop-opacity="1"/>
+                    </linearGradient>
+                  </defs>
+                  <circle cx="32" cy="32" r="26" fill="none" stroke="var(--brand)" stroke-opacity="0.12" stroke-width="1.5"/>
+                  <path d="M32 6 A26 26 0 0 1 56 42" fill="none" stroke="url(#arcGrad)" stroke-width="2" stroke-linecap="round"/>
+                  <circle cx="56" cy="42" r="2.6" fill="var(--brand)"/>
+                </svg>
+                <div class="scroll-micro-dir">
+                  <svg class="ico ico-14" viewBox="0 0 24 24"><path d="M12 6v12m0 0-4-4m4 4 4-4"/></svg>
+                </div>
+              </div>
+
+              <!-- 04b: Restrained HarmonyOS Soft Radial Aura for Drag -->
+              <div class="pad-micro-status drag" id="dragStatus">
+                <span class="dot warn"></span>
+                <span>拖动中</span>
+              </div>
+              <div class="drag-soft-aura" id="dragViz">
+                <div class="drag-soft-core"></div>
+              </div>
+
+              <!-- Compact Corner Micro-Anchors (28px visual, 44px transparent hit-slop) -->
+              <div class="micro-anchor-wrap" id="anchorRow">
+                <button class="micro-anchor-hit" id="anchorDrag">
+                  <span class="micro-pill" id="pillDrag">拖动</span>
+                </button>
+                <button class="micro-anchor-hit" id="anchorScroll">
+                  <span class="micro-pill" id="pillScroll">滚动</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="direct-row">
+              <span>直触模式：直接在画面点击与拖动</span>
+              <button class="btn-soft" style="min-height:30px;padding:0 10px">复原</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="dock-wrap"><footer class="c-dock" id="bar">
+          <button class="dock-btn" id="pick">
+            <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="5" width="13" height="11" rx="2.5"/><path d="M8 19h10a3 3 0 0 0 3-3V9"/></svg>
+            <span>切窗</span>
+          </button>
+          <button class="dock-btn" id="keyboard">
+            <svg class="ico" viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="2.5"/><path d="M6.5 9.5h.01M10 9.5h.01M13.5 9.5h.01M17 9.5h.01M7 15h10"/></svg>
+            <span>键盘</span>
+          </button>
+          <button class="dock-btn" id="keys">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
+            <span>控台</span>
+          </button>
+          <button class="dock-btn" id="full">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+            <span id="dockFullLabel">横屏</span>
+          </button>
+          <button class="dock-btn ls-only" id="end">
+            <span class="stop-sq" style="width:12px;height:12px;border-radius:3px"></span>
+            <span>停止</span>
+          </button>
+        </footer></div>
+
+        <div class="filmstrip-tray hidden" id="filmstripTray">
+          <div class="filmstrip-head">
+            <span class="filmstrip-title">切换画面</span>
+            <span class="filmstrip-hint">横滑预览 · 点选直切不断流</span>
+          </div>
+          <div class="filmstrip-rail">
+          </div>
+        </div>
+        <div class="kbd-sheet hidden" id="kbdSheet">
+          <div class="draft-box">
+            <div class="draft-input-row">
+              <textarea id="draftInput" rows="1" enterkeyhint="send" aria-label="文字草稿" autocomplete="off" placeholder="输入文字或使用键盘语音…"></textarea>
+              <span class="draft-cnt" id="draftCnt">0 字</span>
+            </div>
+            <div class="draft-actions">
+              <div class="draft-left">
+                <button id="more" class="k-cap ok" style="min-height:34px;padding:0 12px">继续</button>
+                <button class="k-cap" style="min-height:34px;padding:0 11px;background:var(--bg);box-shadow:var(--shadow-sel)" id="native">原生键盘</button>
+              </div>
+              <div class="draft-right">
+                <button class="btn-draft-fill">填入</button>
+                <button class="btn-draft-send">发送</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="k-row">
+            <button class="k-cap">Esc</button>
+            <button class="k-cap">Tab</button>
+            <button class="k-cap">Enter</button>
+            <button class="k-cap">⌫</button>
+            <button class="k-cap">Del</button>
+          </div>
+
+          <div class="k-row combos">
+            <button id="copy" class="k-cap danger" title="长按发送 Ctrl+C">Ctrl+C</button>
+            <button class="k-cap">Ctrl+V</button>
+            <button class="k-cap">Ctrl+Z</button>
+            <button class="k-cap">Ctrl+A</button>
+            <button class="k-cap">Ctrl+S</button>
+            <button class="k-cap">Alt+Tab</button>
+          </div>
+
+          <div class="dpad">
+            <button class="dpad-k">←</button>
+            <button class="dpad-k">↑</button>
+            <button class="dpad-k">↓</button>
+            <button class="dpad-k">→</button>
+          </div>
+        </div>
+
+        <div class="overlay-sheet hidden" id="overlaySheet">
+          <div class="sh-handle"></div>
+          <div class="sh-head">
+            <div class="seg">
+              <button class="seg-btn active" id="ovTabDiag">连接与诊断</button>
+              <button class="seg-btn" id="ovTabAcct">账号与接续</button>
+            </div>
+            <button class="sh-close" aria-label="关闭">
+              <svg class="ico ico-18" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            </button>
+          </div>
+
+          <div class="sh-body" id="ovBodyDiag">
+            <div class="diag-grid">
+              <div class="diag-tile"><span class="diag-k">当前线路</span><span class="diag-v">—</span></div>
+              <div class="diag-tile"><span class="diag-k">传输管线</span><span class="diag-v">—</span></div>
+              <div class="diag-tile"><span class="diag-k">画面分辨率</span><span class="diag-v">—</span></div>
+              <div class="diag-tile"><span class="diag-k">实测绘制 FPS</span><span class="diag-v">—</span></div>
+              <div class="diag-tile"><span class="diag-k">编码 / 网络延迟</span><span class="diag-v">—</span></div>
+              <div class="diag-tile"><span class="diag-k">操作权限</span><span class="diag-v">—</span></div>
+            </div>
+            <div class="diag-actions">
+              <button class="btn-diag-act">
+                <svg class="ico ico-16" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0 2 5.3"/><polyline points="20 4 20 11 13 11"/></svg>
+                <span>清晰重拉</span>
+              </button>
+              <button class="btn-diag-act primary">
+                <svg class="ico ico-16" viewBox="0 0 24 24"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 20C7 20 2.73 16.89 1 12c.73-2.06 2-3.89 3.64-5.27M1 1l22 22"/></svg>
+                <span>隐私遮罩</span>
+              </button>
+            </div>
+            <div class="pool-main">触控板左右手互换<button class="toggle anchor-swap" role="switch" aria-label="左右手互换" aria-checked="false"><span class="toggle-knob"></span></button></div>
+            <div id="accountPeek" class="card"></div>
+          </div>
+          <div class="sh-body hidden" id="ovBodyAcct"></div>
+        </div>
+      </section>
+      <div class="toast" id="notice" role="status"></div>
+<textarea id="nativeInput" aria-label="远程键盘" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
+</main>
 <script type="module" src="./app.js?v=__NXV__" integrity="sha256-__SRI_app.js__"></script>
 </body></html>

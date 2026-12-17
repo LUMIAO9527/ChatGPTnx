@@ -32,7 +32,7 @@ def state(page):
         return {x:e.x,y:e.y,w:e.width,h:e.height}};
       const work=document.querySelector('#work');
       return {stage:box('stage'),plane:box('plane'),trackpad:box('trackpad'),work:box('work'),
-        tools:box('tools'),fit:work.dataset.fit||'',stageVar:work.style.getPropertyValue('--stage-h'),
+        tools:box('bar'),fit:work.dataset.fit||'',stageVar:work.style.getPropertyValue('--stage-h'),
         gap:parseFloat(getComputedStyle(work).rowGap)||0,
         transform:document.getElementById('plane').style.transform};
     }""")
@@ -40,10 +40,7 @@ def state(page):
 
 def expected_stage(s, image_w, image_h):
     work = s['work']
-    fit = work['w'] * image_h / image_w
-    max_stage = min(work['h'] * .65, work['h'] - s['gap'] - 84)
-    min_stage = min(max_stage, max(fit, work['h'] * .45))
-    return fit, min(max_stage, max(min_stage, fit * 2))
+    return s['stage']['w'] * image_h / image_w, (work['h']-78)*.54
 
 
 def near(a, b, tolerance=1.0):
@@ -59,7 +56,7 @@ def complete_image(s):
 
 
 def touch_controls(page):
-    return page.evaluate("""()=>[...document.querySelectorAll('#screen button,select,#trackpad')]
+    return page.evaluate("""()=>[...document.querySelectorAll('.micro-anchor-hit,.dock-btn,#trackpad')]
       .filter(e=>e.offsetWidth).map(e=>{const r=e.getBoundingClientRect();
         return [e.id||e.tagName,r.width,r.height]})""")
 
@@ -72,7 +69,7 @@ def open_active(browser, remote, viewport=(390, 844), theme='light'):
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.goto(remote.url)
     page.wait_for_selector('#choices button')
-    page.select_option('#windows', 'fixture')
+    page.click('#choices [data-target=fixture]')
     page.wait_for_selector('#keyboard:enabled')
     page.wait_for_selector('canvas')
     page.wait_for_timeout(250)
@@ -111,16 +108,16 @@ def wide_formula(browser, out):
         try:
             s = state(page)
             fit, target = expected_stage(s, 960, 540)
-            assert s['fit'] == 'wide', s
-            near(s['work']['w'], 374)
-            near(s['work']['h'], 722)
-            near(fit, 210.375, .05)
-            near(target, 420.75, .1)
-            near(s['stage']['h'], 420.75, .75)
-            near(s['trackpad']['h'], s['work']['h'] - s['gap'] - s['stage']['h'], .75)
-            near(s['trackpad']['h'], 295.25, 1.0)
+            assert s['fit'] == '', s
+            near(s['stage']['w'], 366)
+            near(s['work']['h'], 798)
+            near(fit, 205.875, .05)
+            near(target, 388.8, .1)
+            near(s['stage']['h'], 388.8, .75)
+            near(s['trackpad']['h'], s['work']['h'] - 143 - s['stage']['h'], .75)
+            near(s['trackpad']['h'], 266.2, 1.0)
             assert s['trackpad']['h'] >= 96
-            near(s['plane']['w'], s['work']['w'], .75)
+            near(s['plane']['w'], s['stage']['w'], .75)
             near(s['plane']['h'], fit, .75)
             complete_image(s)
             assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
@@ -141,12 +138,13 @@ def wide_formula(browser, out):
             assert page.evaluate('fitWrites') == [], page.evaluate('fitWrites')
 
             page.click('#keyboard')
+            page.click('#native')
             page.wait_for_selector('textarea:focus', state='attached')
             page.wait_for_timeout(120)
             typing = state(page)
-            assert typing['trackpad']['h'] == 0, typing
-            near(typing['stage']['h'], typing['work']['h'], 1.0)
-            assert typing['fit'] == 'wide' and typing['stageVar'] == s['stageVar'], typing
+            assert typing['trackpad']['h'] == s['trackpad']['h'], typing
+            near(typing['stage']['h'], s['stage']['h'], 1.0)
+            assert typing['fit'] == '' and typing['stageVar'] == s['stageVar'], typing
             assert page.evaluate("document.querySelector('#pad').offsetHeight") > 0
             page.evaluate('document.activeElement.blur()')
             page.wait_for_timeout(180)
@@ -158,7 +156,7 @@ def wide_formula(browser, out):
             page.click('#full')
             page.wait_for_selector('#screen:is(:fullscreen,.immersive)')
             page.wait_for_timeout(250)
-            assert page.evaluate("document.querySelector('#trackpad').offsetHeight") == 0
+            assert page.evaluate("document.querySelector('#trackpad').offsetHeight") > 0
             page.click('#full')
             page.wait_for_timeout(200)
             restored = state(page)
@@ -174,7 +172,7 @@ def wide_formula(browser, out):
             page.wait_for_timeout(250)
             short = state(page)
             assert short['fit'] == '' and short['stageVar'] == '', short
-            assert short['work']['h'] < 420
+            assert short['work']['h'] < 440
             assert short['stage']['y'] + short['stage']['h'] <= short['trackpad']['y'] + .5
             assert short['trackpad']['y'] + short['trackpad']['h'] <= short['tools']['y'] + .5
             assert all(w >= 44 and h >= 44 for _, w, h in touch_controls(page))
@@ -182,9 +180,9 @@ def wide_formula(browser, out):
             page.wait_for_timeout(250)
             small = state(page)
             fit_small, target_small = expected_stage(small, 960, 540)
-            assert small['fit'] == 'wide', small
+            assert small['fit'] == '', small
             near(small['stage']['h'], target_small, .75)
-            near(small['stage']['h'], 289.9, 1.0)
+            near(small['stage']['h'], 239.76, 1.0)
             assert small['stage']['h'] >= fit_small and small['trackpad']['h'] >= 96
             assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
             assert all(w >= 44 and h >= 44 for _, w, h in touch_controls(page))
@@ -195,28 +193,28 @@ def wide_formula(browser, out):
 
 
 def aspect_bounds(browser, out):
-    cases = [((1024, 768), 280.5, 'fit-4x3-390x844.png'),
-             ((2560, 1080), 157.78125, 'fit-ultrawide-390x844.png'),
+    cases = [((1024, 768), 274.5, 'fit-4x3-390x844.png'),
+             ((2560, 1080), 154.40625, 'fit-ultrawide-390x844.png'),
              ((540, 960), None, 'fit-portrait-390x844.png')]
     for (width, height), plane_height, filename in cases:
         with sized_fixture(width, height) as remote:
             page, errors = open_active(browser, remote)
             try:
                 s = state(page)
-                fit = s['work']['w'] * height / width
+                fit = s['stage']['w'] * height / width
                 if plane_height is None:
                     assert s['fit'] == '' and s['stageVar'] == '', s
                     complete_image(s)
                     assert s['stage']['h'] >= s['plane']['h']
                 else:
-                    assert s['fit'] == 'wide', s
+                    assert s['fit'] == '', s
                     _, target = expected_stage(s, width, height)
                     near(s['stage']['h'], target, .75)
                     assert s['stage']['h'] <= s['work']['h'] * .65 + 1
                     assert s['stage']['h'] >= min(fit, s['work']['h'] * .65)
                     assert s['trackpad']['h'] >= 96
                     near(s['plane']['h'], plane_height, .75)
-                    near(s['plane']['w'], s['work']['w'], .75)
+                    near(s['plane']['w'], s['stage']['w'], .75)
                     complete_image(s)
                 assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
                 page.screenshot(path=str(out / filename))
@@ -245,23 +243,23 @@ def size_change_only(browser, out):
             page, errors = open_active(browser, remote)
             try:
                 initial = state(page)
-                near(initial['stage']['h'], 420.75, .75)
+                near(initial['stage']['h'], 388.8, .75)
                 observe_work(page)
                 page.wait_for_timeout(400)
                 assert page.evaluate('fitWrites') == [], page.evaluate('fitWrites')
                 for _ in range(80):
-                    if state(page)['stage']['h'] > 450:
+                    if state(page)['plane']['h'] > 230:
                         break
                     page.wait_for_timeout(60)
                 else:
                     raise AssertionError('size change did not apply')
                 page.wait_for_timeout(120)
                 changed = state(page)
-                near(changed['stage']['h'], 469.3, .75)
-                near(changed['plane']['h'], 243.09375, .75)
+                near(changed['stage']['h'], 388.8, .75)
+                near(changed['plane']['h'], 237.9, .75)
                 complete_image(changed)
                 writes = page.evaluate('fitWrites')
-                assert len(writes) == 1 and writes[0].startswith('work:style'), writes
+                assert writes == [], writes
                 page.wait_for_timeout(350)
                 assert page.evaluate('fitWrites') == writes, page.evaluate('fitWrites')
                 page.screenshot(path=str(out / 'after-size-change-390x844.png'))
@@ -295,7 +293,7 @@ def deferred_size_change(browser, out):
             page, errors = open_active(browser, remote)
             try:
                 initial = state(page)
-                near(initial['stage']['h'], 420.75, .75)
+                near(initial['stage']['h'], 388.8, .75)
                 observe_work(page)
                 cdp = page.context.new_cdp_session(page)
                 box = page.locator('#trackpad').bounding_box()
@@ -313,16 +311,17 @@ def deferred_size_change(browser, out):
                 sizes['value'] = (800, 520)
                 page.wait_for_timeout(400)
                 during = state(page)
-                near(during['stage']['h'], 420.75, .75)
-                near(during['trackpad']['h'], 295.25, .75)
+                near(during['stage']['h'], 388.8, .75)
+                near(during['trackpad']['h'], 266.2, .75)
                 assert page.evaluate('fitWrites') == [], page.evaluate('fitWrites')
                 touch('End')
                 page.wait_for_timeout(280)
                 after = state(page)
-                near(after['stage']['h'], 469.3, .75)
-                near(after['trackpad']['h'], after['work']['h'] - after['gap'] - after['stage']['h'], .75)
+                near(after['stage']['h'], 388.8, .75)
+                near(after['trackpad']['h'], after['work']['h'] - 143 - after['stage']['h'], .75)
                 writes = page.evaluate('fitWrites')
-                assert len(writes) == 1 and writes[0] == 'work:style', writes
+                assert writes == [], writes
+                assert after['plane']['h'] > initial['plane']['h']
                 page.screenshot(path=str(out / 'deferred-size-change-390x844.png'))
                 assert not errors, errors
             finally:
@@ -343,13 +342,13 @@ def small_landscape(browser, out):
             try:
                 page.goto(remote.url)
                 page.wait_for_selector('#choices button')
-                page.select_option('#windows', 'fixture')
+                page.click('#choices [data-target=fixture]')
                 page.wait_for_selector('#keyboard:enabled')
                 page.wait_for_timeout(250)
                 s = state(page)
                 assert s['fit'] == '' and s['stageVar'] == '', s
                 assert s['stage']['x'] + s['stage']['w'] <= s['trackpad']['x'] + .5, s
-                near(s['stage']['h'], s['trackpad']['h'], .75)
+                near(s['stage']['h'], page.locator('.pad-card').bounding_box()['height'], .75)
                 assert s['stage']['h'] >= 200, s
                 assert s['stage']['h'] > 134, s
                 assert s['trackpad']['w'] >= 199, s
@@ -373,13 +372,14 @@ def portrait_keyboard_guard(browser, out):
         try:
             page.goto(remote.url)
             page.wait_for_selector('#choices button')
-            page.select_option('#windows', 'fixture')
+            page.click('#choices [data-target=fixture]')
             page.wait_for_selector('#keyboard:enabled')
             page.wait_for_timeout(250)
             portrait = state(page)
-            assert portrait['fit'] == 'wide', portrait
+            assert portrait['fit'] == '', portrait
             assert portrait['stage']['y'] + portrait['stage']['h'] <= portrait['trackpad']['y'] + .5
             page.click('#keyboard')
+            page.click('#native')
             page.wait_for_selector('textarea:focus', state='attached')
             page.wait_for_timeout(100)
             page.set_viewport_size(dict(width=568, height=320))
@@ -387,10 +387,11 @@ def portrait_keyboard_guard(browser, out):
             assert page.evaluate('document.body.classList.contains("typing")')
             direction = page.evaluate(
                 "getComputedStyle(document.querySelector('#work')).flexDirection")
-            assert direction == 'column', direction
-            assert page.evaluate("document.querySelector('#trackpad').offsetHeight") == 0
+            assert direction == 'row', direction
+            assert page.locator('#kbdSheet').bounding_box()['height'] <= 320
+            assert page.evaluate("document.querySelector('#trackpad').offsetHeight") > 0
             shrunk = state(page)
-            near(shrunk['stage']['w'], shrunk['work']['w'], 1.0)
+            assert shrunk['stage']['w'] < shrunk['work']['w']
             assert shrunk['stage']['h'] >= 200, shrunk
             page.screenshot(path=str(out / 'portrait-keyboard-shrunk-568x320.png'))
             page.evaluate('document.activeElement.blur()')
@@ -402,7 +403,7 @@ def portrait_keyboard_guard(browser, out):
             page.set_viewport_size(dict(width=568, height=700))
             page.wait_for_timeout(300)
             restored = state(page)
-            assert restored['fit'] == 'wide', restored
+            assert restored['fit'] == '', restored
             assert restored['stage']['y'] + restored['stage']['h'] <= restored['trackpad']['y'] + .5
             near(restored['stage']['h'], portrait['stage']['h'], 1.0)
             near(restored['trackpad']['h'], portrait['trackpad']['h'], 1.0)

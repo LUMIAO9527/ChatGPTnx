@@ -45,7 +45,11 @@ def run(browser, width, height, native):
         def messages(kind):
             return [m for m in remote.messages if m['type']==kind]
         def activate():
-            page.select_option('#windows','fixture')
+            if page.is_visible('#consoleShell'):
+                page.click('#pick')
+                page.click('.fs-card[data-target=fixture]')
+            else:
+                page.click('#choices [data-target=fixture]')
             page.wait_for_selector('#keyboard:enabled')
             page.wait_for_timeout(350)
         def full():
@@ -76,6 +80,8 @@ def run(browser, width, height, native):
         page.tap('#full')
         page.wait_for_timeout(240)
         assert full()
+        page.tap('#mDirect')
+        page.wait_for_timeout(150)
         actual=tap_at(.24,.31)
         check('first',near(actual,[.24,.31]) and not page.is_visible('#pointer'),actual=actual,
               native=page.evaluate('!!document.fullscreenElement'))
@@ -96,8 +102,12 @@ def run(browser, width, height, native):
         anchor=[(left+pw*.34-a)/c,(top+ph*.55-b)/d]
         check('anchor',near(anchor,[.34,.55]) and c>pw*1.5,actual=anchor,rect=[a,b,c,d])
         snap('pinch')
+        page.tap('#mDirect')
+        page.wait_for_timeout(150)
         actual=tap_at(.45,.45)
         check('directZoom',near(actual,[.45,.45]),actual=actual)
+        page.tap('#mode')
+        page.wait_for_timeout(150)
         before=len(messages('tap'))
         touch('Start',(x,y))
         touch('Move',(x,t-15))
@@ -125,7 +135,8 @@ def run(browser, width, height, native):
                 page.wait_for_timeout(210)
                 page.set_viewport_size(dict(width=width,height=height))
             elif change=='switch':
-                page.select_option('#windows','second')
+                page.click('#pick')
+                page.click('.fs-card[data-target=second]')
                 page.wait_for_selector('#keyboard:enabled')
             else:
                 page.evaluate("controlSocket.onmessage({data:JSON.stringify({type:'revoked'})})")
@@ -137,6 +148,7 @@ def run(browser, width, height, native):
             if change!='rotate':
                 activate()
         page.tap('#keyboard')
+        page.tap('#native')
         page.wait_for_selector('textarea:focus',state='attached')
         page.evaluate("""()=>{Object.defineProperty(visualViewport,'height',{configurable:true,value:innerHeight*.55});
             visualViewport.dispatchEvent(new Event('resize'))}""")
@@ -146,30 +158,34 @@ def run(browser, width, height, native):
         page.wait_for_timeout(180)
         page.keyboard.insert_text('stale')
         page.wait_for_timeout(100)
-        check('keyboard',page.is_visible('#trackpad') and [m['value'] for m in messages('text')]==['test'],texts=[m['value'] for m in messages('text')],focus=page.evaluate('document.activeElement.tagName'))
+        check('keyboard',page.is_visible('#kbdSheet') and not page.is_visible('#trackpad') and
+              page.evaluate("document.activeElement.tagName==='BODY'") and [m['value'] for m in messages('text')]==['test'],texts=[m['value'] for m in messages('text')],focus=page.evaluate('document.activeElement.tagName'))
         count=len(messages('acquire'))
+        page.click('#keys')
+        page.click('#ovTabAcct')
+        assert page.is_visible('#ovBodyAcct') and len(messages('acquire'))==count
+        page.click('.sh-close')
+        page.click('#control:visible,#end:visible')
         page.click('#home')
         page.wait_for_timeout(150)
         page.click('#view')
         page.wait_for_timeout(250)
         check('console',messages('leave') and len(messages('acquire'))==count and
-              'Terminal' in page.locator('#choices button').first.inner_text() and page.is_disabled('#keyboard'))
+              'Terminal' in page.locator('#resumeCard').inner_text() and page.is_disabled('#keyboard'))
         snap('console')
         # Keep the label but replace the opaque id, as on a fresh catalogue.
         page.evaluate('''()=>{
-            const s=document.querySelector('#windows');
-            const old=s.querySelector('option[value=fixture]');
-            old.replaceWith(new Option(old.text,'different'));
+            window.replaceId=id=>controlSocket.onmessage({data:JSON.stringify({
+                type:'list',supported:true,windows:[{id,label:'Terminal · 2',control:true},
+                {id:'second',label:'屏幕 2',control:true}]})});
+            replaceId('different');
         }''')
         check('duplicateTitle','上次' not in page.locator('#choices').inner_text() and
-              len(messages('acquire'))==count)
-        page.evaluate('''()=>{
-            const s=document.querySelector('#windows');
-            const old=s.querySelector('option[value=different]');
-            old.replaceWith(new Option(old.text,'fixture'));
-        }''')
+              not page.is_visible('#resumeCard button') and len(messages('acquire'))==count)
+        page.evaluate("replaceId('fixture')")
         activate()
         page.tap('#keyboard')
+        page.tap('#native')
         page.wait_for_selector('textarea:focus',state='attached')
         page.evaluate("""()=>{
           const field=document.activeElement;
@@ -189,14 +205,14 @@ def run(browser, width, height, native):
             page.tap('#full')
             page.wait_for_timeout(220)
             page.tap('#pick')
-            page.wait_for_selector('#picker')
+            page.wait_for_selector('#filmstripTray')
             left,top,w,h=box('plane')
             before=len(messages('tap'))
             touch('Start',(left+w/2,top+h/2))
             page.evaluate('''([order,target])=>{
-                const s=document.querySelector('#windows');
+                const s=document.querySelector('.fs-card[data-target='+target+']');
                 if(order==='back-select')history.back();
-                s.value=target;s.dispatchEvent(new Event('change',{bubbles:true}));
+                s.click();
                 if(order==='select-back')history.back();
             }''',[order,target])
             touch('End')
@@ -204,6 +220,8 @@ def run(browser, width, height, native):
             page.wait_for_timeout(250)
             check(order,not full() and page.evaluate('!history.state?.nxLayer&&!location.hash') and
                   len(messages('tap'))==before and messages('acquire')[-1]['windowId']==target)
+        page.click('#mDirect')
+        page.wait_for_selector('#work.direct')
         page.tap('#pad')
         page.wait_for_selector('#pointer',state='hidden')
         page.tap('#full')
@@ -211,13 +229,13 @@ def run(browser, width, height, native):
         page.tap('#mode')
         page.wait_for_selector('#pointer')
         page.tap('#pick')
-        page.wait_for_selector('#picker')
+        page.wait_for_selector('#filmstripTray')
         for step in ('picker','fullscreen','outside'):
             page.evaluate('history.back()')
             page.wait_for_timeout(240)
-            state=[full(),page.is_visible('#picker'),page.is_visible('#pointer'),page.evaluate('location.hash')]
-            check(step,state==dict(picker=[True,False,True,''],fullscreen=[False,True,False,''],
-                                   outside=[False,True,False,'#prior'])[step],state=state)
+            state=[full(),page.is_visible('#filmstripTray'),page.is_visible('#pointer'),page.evaluate('location.hash')]
+            check(step,state==dict(picker=[True,False,True,''],fullscreen=[False,False,False,''],
+                                   outside=[False,False,False,'#prior'])[step],state=state)
             if state[-1]=='#prior':
                 break
         page.close()

@@ -39,6 +39,8 @@ class Demo(Remote):
                                          dict(id='orca',label='Orca · 1',control=True),
                                          dict(id='fixture',label='Terminal · 2',control=True),
                                          dict(id='chrome',label='Chrome · 3',control=True)])
+        for i,row in enumerate(listing['windows']):
+            row.update(kind='display' if i<2 else 'window',primary=i==0)
         ws.send(json.dumps(dict(listing, windows=[], note='unknown')))
         while True:
             m = json.loads(ws.recv(timeout=6))
@@ -57,6 +59,8 @@ class Demo(Remote):
                     old.close()
             else:
                 response = dict(type='ack',seq=m.get('seq'))
+                if m['type'] in ('mouse_down','mouse_up'):
+                    response.update(gestureId=m['gestureId'])
             ws.send(json.dumps(response))
 
     def frames(self,ws,hello):
@@ -77,7 +81,7 @@ class Demo(Remote):
         i=0
         while True:
             i+=1
-            ws.send(packet(image,dict(epoch='demo',frameId=i,size=image.size,overlay=overlay),960))
+            ws.send(packet(image,dict(epoch='demo',frameId=i,size=image.size,overlay=overlay,protection=0),960))
             assert json.loads(ws.recv(timeout=3))=={'ack':i}
             time.sleep(.1)
 

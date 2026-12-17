@@ -24,20 +24,20 @@ def canvas_boundaries(page):
         return image;
       };
       window.blank=()=>{
-        const c=document.querySelector('canvas');
+        const c=document.querySelector('#plane canvas');
         return c.hidden && !c.getContext('2d').getImageData(0,0,c.width,c.height).data.some(Boolean);
       };
     }""")
     page.evaluate("Promise.race([decoded,new Promise((_,fail)=>setTimeout(fail,3000))])")
     # Check synchronously, before any reply from the new target can arrive.
     assert page.evaluate("""()=>{
-      const s=document.querySelector('#windows');
-      s.value='second';s.dispatchEvent(new Event('change'));
+      document.querySelector('#pick').click();
+      document.querySelector('.fs-card[data-target=second]').click();
       return blank();
     }"""), 'switch left pixels in the hidden canvas'
     page.wait_for_selector('#keyboard:enabled')
     assert page.evaluate("""async()=>{
-      const ctx=document.querySelector('canvas').getContext('2d'),draw=ctx.drawImage;
+      const ctx=document.querySelector('#plane canvas').getContext('2d'),draw=ctx.drawImage;
       let stale=false;
       ctx.drawImage=function(image,...args){
         if(image===oldImage)stale=true;
@@ -48,10 +48,10 @@ def canvas_boundaries(page):
       ctx.drawImage=draw;
       return !stale && oldImage.width===0;
     }"""), 'late JPEG must be closed without painting'
-    assert page.is_visible('canvas')
-    page.click('#control')
+    assert page.is_visible('#plane canvas')
+    page.click('#control:visible,#end:visible')
     assert page.evaluate('blank()'), 'stop left pixels in the hidden canvas'
-    page.select_option('#windows','fixture')
+    page.click('#choices [data-target=fixture]')
     page.wait_for_selector('#keyboard:enabled')
     page.evaluate("""testControl.onmessage({data:JSON.stringify({type:'revoked'})})""")
     assert page.evaluate('blank()'), 'revocation left pixels in the hidden canvas'
@@ -74,7 +74,7 @@ def mobile(browser,theme,out):
               };
             }''')
             page.goto(remote.url)
-            page.wait_for_selector('#choices button')
+            page.wait_for_selector('#choices .target-item')
             assert not page.is_visible('#panel')
             page.click('#home')
             page.wait_for_selector('#panel article')
@@ -95,12 +95,12 @@ def mobile(browser,theme,out):
                     break
             else:
                 raise AssertionError('missing control watchdog reconnect')
-            assert page.locator('.stats strong').all_text_contents()==['2','1','1','1']
+            assert page.locator('#panel .stats strong').all_text_contents()==['2','1','1','1']
             page.screenshot(path=out/f'mobile-console-{theme}.png')
             remote.empty=True
             page.click('#view')
-            page.wait_for_selector('#hint:has-text("电脑当前没有可控制的窗口")')
-            assert '正在读取' not in page.inner_text('#windows')
+            page.wait_for_selector('#stateCard:has-text("电脑当前没有可控制的窗口")')
+            assert '正在读取' not in page.inner_text('#stateCard')
             remote.empty=False
             if theme=='light':
                 remote.silent=True
@@ -109,25 +109,26 @@ def mobile(browser,theme,out):
                 remote.silent=False
                 page.wait_for_selector("#notice",state="hidden")
             page.click('#refresh')
-            page.wait_for_selector('#choices button')
+            page.wait_for_selector('#choices .target-item')
             page.wait_for_timeout(150)
             assert any(m['type']=='windows' for m in remote.messages), 'refresh must re-read the desktop list'
-            page.select_option('#windows','fixture')
-            page.wait_for_selector('canvas')
-            assert page.locator('#windows option').count()==6
-            if theme=='light':
-                page.click('#windows')
-                page.wait_for_selector('#windows:open')
-                page.screenshot(path=out/'mobile-window-picker-light.png')
-                page.keyboard.press('Escape')
+            page.click('#choices [data-target=fixture]')
+            page.wait_for_selector('#plane canvas')
+            assert page.locator('#choices .target-item').count()==5
+            page.click('#pick')
+            page.wait_for_selector('#filmstripTray')
+            assert page.locator('.fs-card').count()==5
+            page.screenshot(path=out/f'mobile-window-picker-{theme}.png')
+            page.click('#pick')
             assert '开始控制' not in page.inner_text('#screen')
-            width=page.locator('#picker').bounding_box()['width']
+            width=page.locator('#stage').bounding_box()['width']
             for target in ('main','second','orca','fixture'):
-                page.select_option('#windows',target)
+                page.click('#pick')
+                page.click(f'.fs-card[data-target={target}]')
                 page.wait_for_selector('#keyboard:enabled')
                 assert page.locator('#control').inner_text()=='停止'
                 assert page.locator('#stage').bounding_box()['width']==width
-                assert abs(page.locator('canvas').bounding_box()['width']-width)<=2
+                assert abs(page.locator('#plane canvas').bounding_box()['width']-width)<=2
                 assert [m['windowId'] for m in remote.messages if m['type']=='acquire'][-1]==target
             pointer=page.locator('#pointer')
             pointer.wait_for(state='visible')
@@ -143,27 +144,31 @@ def mobile(browser,theme,out):
             tip = pointer.bounding_box()
             assert white_pixels()>40
             page.screenshot(path=out/f'mobile-window-{theme}.png')
+            page.tap('#mDirect')
+            page.wait_for_timeout(100)
             page.tap('#pad')
             pointer.wait_for(state='hidden')
             assert white_pixels()==0
+            page.tap('#mode')
+            page.wait_for_timeout(100)
             page.tap('#trackpad')
             pointer.wait_for(state='visible')
             page.wait_for_timeout(150)
             assert [m['value'] for m in remote.messages if m['type']=='tap']==['left','left']
             # Stop and reselect in one turn, before the old frame channel closes.
+            page.tap('#mDirect')
+            page.wait_for_timeout(100)
             page.tap('#pad')
             pointer.wait_for(state='hidden')
             page.evaluate('''()=>{
               document.querySelector('#control').click();
-              const select=document.querySelector('#windows');
-              select.value='fixture';
-              select.dispatchEvent(new Event('change',{bubbles:true}));
+              document.querySelector('#choices [data-target=fixture]').click();
             }''')
             page.wait_for_selector('#keyboard:enabled')
             pointer.wait_for(state='visible')
             assert page.locator('#mode').text_content()=='触控板'
             assert page.locator('#pointer').count()==1
-            page.click('#keys')
+            page.click('#keyboard')
             page.click('#copy')
             page.wait_for_timeout(750)
             assert not any(m.get('value')=='Ctrl+C' for m in remote.messages)
@@ -171,7 +176,7 @@ def mobile(browser,theme,out):
                 page.set_viewport_size(dict(width=w,height=h))
                 page.wait_for_timeout(100)
                 assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
-                assert page.evaluate('''()=>[...document.querySelectorAll('#screen button,select,#trackpad')]
+                assert page.evaluate('''()=>[...document.querySelectorAll('.micro-anchor-hit,.dock-btn,#trackpad')]
                     .filter(e=>e.offsetWidth).every(e=>e.offsetWidth>=44&&e.offsetHeight>=44)''')
                 stage=page.locator('#stage').bounding_box()
                 track=page.locator('#trackpad').bounding_box()
@@ -180,15 +185,16 @@ def mobile(browser,theme,out):
                     assert stage['y']+stage['height']<=track['y']
                 else:
                     assert stage['x']+stage['width']<=track['x']
-            page.click('#keys')
+            page.click('#keyboard')
             page.click('#full')
             page.wait_for_selector('#screen:is(:fullscreen,.immersive)')
             page.wait_for_timeout(250)
             page.screenshot(path=out/f'mobile-immersive-{theme}.png')
             page.click('#full')
-            page.wait_for_selector('#picker')
+            page.wait_for_selector('#bar')
             page.click('#keyboard')
-            assert page.evaluate("document.activeElement.tagName==='TEXTAREA'&&!document.querySelector('#trackpad').offsetHeight&&document.querySelector('#pad').offsetHeight>0")
+            page.click('#native')
+            assert page.evaluate("document.activeElement.tagName==='TEXTAREA'&&document.querySelector('#trackpad').offsetHeight&&document.querySelector('#pad').offsetHeight>0")
             page.evaluate("""()=>{
               const f=document.activeElement;
               for(let i=0;i<2;i++){
@@ -202,19 +208,19 @@ def mobile(browser,theme,out):
             assert [m['value'] for m in remote.messages if m['type'] in ('key','text')]==['哈哈','哈哈']
             page.evaluate("document.activeElement.blur()")
             def layout():
-                return page.evaluate("""()=>['#screen','#stage','canvas'].map(s=>{
+                return page.evaluate("""()=>['#screen','#stage','#plane canvas'].map(s=>{
                   const {top,height}=document.querySelector(s).getBoundingClientRect();
                   return [top,height];
                 })""")
             page.wait_for_timeout(350)
             before=layout()
-            page.click('#keys')
             page.click('#more')
             page.wait_for_selector('#notice:has-text("未提交")')
             assert page.eval_on_selector('#notice','e=>getComputedStyle(e).position')=='absolute'
             assert layout()==before
             page.wait_for_selector('#notice',state='hidden')
             assert layout()==before
+            page.click('#keyboard')
             def authority(state,revision,masked=False):
                 page.evaluate("""m=>testControl.onmessage({data:JSON.stringify(m)})""",
                               dict(type='authority',state=state,revision=revision,masked=masked,
@@ -233,23 +239,24 @@ def mobile(browser,theme,out):
             assert layout()==before
             authority('PROTECTED_PAUSE',3,True)
             page.wait_for_timeout(200)
-            assert not page.locator('canvas').is_visible()
+            assert not page.locator('#plane canvas').is_visible()
             assert not pointer.is_visible()
             assert page.locator('#control').is_enabled()
+            page.click('#control:visible,#end:visible')
             page.click('#home')
             page.wait_for_timeout(100)
             assert any(m['type']=='leave' for m in remote.messages)
             page.click('#view')
-            page.select_option('#windows','fixture')
-            page.wait_for_selector('canvas')
+            page.click('#choices [data-target=fixture]')
+            page.wait_for_selector('#plane canvas')
             page.wait_for_selector('#keyboard:enabled')
             canvas_boundaries(page)
-            page.wait_for_selector('canvas',state='hidden')
+            page.wait_for_selector('#plane canvas',state='hidden')
             assert not pointer.is_visible()
             for error in ('Failed to fetch','TypeError: Failed to fetch','Load failed'):
                 page.add_init_script("window.fetch=async()=>{throw Error("+repr(error)+")}")
                 page.reload()
-                page.wait_for_selector('#notice:has-text("网络连接失败，请稍后重试")')
+                page.wait_for_selector('#stateCard:has-text("网络连接失败，请稍后重试")')
             assert not errors,errors
         except Exception:
             print(errors,page.locator('body').inner_text()[:250])
