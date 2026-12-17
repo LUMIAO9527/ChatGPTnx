@@ -49,7 +49,7 @@ CASES = [
       phase='sharing';await wait(1250);
       if(document.querySelector('.remote-qr-card')?.offsetWidth!==158)return false;
       document.querySelector('.remote-sharing-bar [data-action="remote-stop"]').click();await wait(250);
-      return phase==='stopped'&&!document.querySelector('.remote-sharing');
+      return phase==='stopped'&&!document.querySelector('.remote-sharing-bar');
     }'''),
     ('remote/no-per-app-approval', 'open=remote', r'''async () => {
       return !document.querySelector('.remote-apps,[data-action="remote-allow-app"]');
@@ -106,21 +106,18 @@ CASES = [
       if(heights.size!==1)throw Error([...heights].join(','));
       return relay && document.querySelector('.remote-routes .active').textContent.includes('Wi-Fi');
     }"""),
-    ('remote/relay-address-settings-stay-reachable-with-pair', 'open=remote', r'''async () => {
+    ('remote/relay-setup-then-full-width-address', 'open=remote', r'''async () => {
       const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
       document.querySelector('[data-value="relay"]').click();await wait(120);
+      if(!document.querySelector('.remote-glass-panel').innerText.includes('自有服务器'))return false;
       document.querySelector('#relay-url').value='https://relay.example.com';
       document.querySelector('[data-action="remote-configure-relay"]').click();await wait(260);
       const before=document.querySelector('.remote-address-text').textContent;
-      const settings=document.querySelector('.remote-bar [data-action="remote-config"]');
-      if(!settings)return false;
-      settings.click();await wait(60);
-      const field=document.querySelector('#relay-url');
-      const editing=!!field&&field.value==='https://relay.example.com';
-      const label=settings.title==='中继设置';
-      document.querySelector('[data-action="remote-cancel-config"]').click();await wait(80);
-      return label && editing && before==='https://relay.example.com/h/demo-host/demo-slot/'
-        && document.querySelector('.remote-address-text').textContent===before
+      const address=document.querySelector('.remote-address');
+      return before==='https://relay.example.com/h/demo-host/demo-slot/'
+        && !document.querySelector('.remote-bar [data-action="remote-config"]')
+        && address.offsetWidth===document.querySelector('.remote-routes').offsetWidth
+        && address.offsetWidth===document.querySelector('.remote-devices').offsetWidth
         && !!document.querySelector('.remote-qr-image');
     }'''),
     ('remote/disabled-entry-falls-back-on-serve-failure', 'open=remote', r'''async () => {
@@ -202,12 +199,10 @@ CASES = [
       await new Promise(r => setTimeout(r, 1200));
       if (qr() || !document.querySelector('[aria-label="恢复远程连接"]')) return false;
       if(document.querySelector('.remote-bar')||document.querySelector('.remote-power').dataset.enabled!=='false')return false;
-      document.querySelector('.remote-dock').click();
       document.querySelector('[data-action="remote-revoke"]').click();
       document.querySelector('[data-action="remote-confirm"]').click();
       await new Promise(r => setTimeout(r, 120));
       if(document.querySelectorAll('.remote-device').length!==1)return false;
-      document.querySelector('.remote-back').click();
       toggle();
       await new Promise(r => setTimeout(r, 150));
       return qr();
@@ -513,22 +508,20 @@ CASES = [
                 devices: [...state.devices, {id: 'watch', name: '手表', lastActive: '刚刚', mode: 'tailscale'}]};
       });
       await new Promise(r => setTimeout(r, 1200));
-      const open = document.querySelector('.remote-dock').dataset.new === 'true';
+      const counted = document.querySelector('.remote-devices h3 span').textContent === '3 台';
       const dock = document.querySelector('.status-dock:not([hidden]) .status-text');
       const notice = dock ? dock.textContent : '';
-      document.querySelector('.remote-dock').click();
       const row = document.querySelector('.remote-device[data-key="watch"]');
       const highlighted = row && row.dataset.new === 'true';
       await new Promise(r => setTimeout(r, 2100));
       const cleared = document.querySelector('.remote-device[data-key="watch"]')?.dataset.new !== 'true';
       NXDemo.call = real;
-      return open && notice === '已配对：手表' && highlighted && cleared
+      return counted && notice === '已配对：手表' && highlighted && cleared
         && row.querySelector('.remote-identity small').textContent.includes('最近活跃 刚刚');
     }'''),
     ('remote/rename-and-remove-swap-inline', 'open=remote', r'''async () => {
-      document.querySelector('.remote-dock').click();
       const sheet = document.querySelector('#sheet');
-      if (!sheet.querySelector('.sheet-head').innerText.includes('已配对设备（2）')
+      if (!(sheet.querySelector('.remote-devices h3 span').textContent === '2 台')
           || sheet.innerText.split('已配对设备').length !== 2) return false;
       const actions = () => document.querySelector('.remote-device-actions');
       document.querySelector('[data-action="remote-rename"]').click();
@@ -550,15 +543,37 @@ CASES = [
       await new Promise(r => setTimeout(r, 60));
       const back = actions().dataset.motionIdentity.endsWith(':idle')
         && document.querySelectorAll('.remote-device').length === 2;
-      document.querySelector('.sheet-head [data-action="remote-devices-close"]').click();
       return renameMode && renamed && removeMode && back && !!document.querySelector('.remote-qr-image');
+    }'''),
+    ('remote/inline-empty-and-long-list', 'open=remote', r'''async () => {
+      const real=NXDemo.call, wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+      let count=0;
+      NXDemo.call=async(method,...args)=>{
+        const result=await real(method,...args);
+        if(method==='remote_connection')result.devices=Array.from({length:count},(_,i)=>({id:String(i),name:'手机'+i}));
+        return result;
+      };
+      await wait(1250);
+      if(document.querySelector('.remote-empty')?.innerText!=='暂无已配对设备')return false;
+      count=16;
+      await wait(1250);
+      const body=document.querySelector('.remote-body');
+      body.scrollTop=body.scrollHeight;
+      document.querySelector('.remote-device:last-child [data-action="remote-revoke"]').click();
+      count--;
+      document.querySelector('[data-action="remote-confirm"]').click();
+      await wait(350);
+      const toast=document.querySelector('.status-notification').getBoundingClientRect();
+      const bounds=body.getBoundingClientRect();
+      NXDemo.call=real;
+      return body.scrollTop>body.clientHeight && toast.top>=bounds.top && toast.bottom<=bounds.bottom
+        && toast.right<=document.querySelector('.remote-device-actions').getBoundingClientRect().left;
     }'''),
     ('remote/device-without-metadata-keeps-one-line', 'open=remote', r'''async () => {
       const real = NXDemo.call;
       NXDemo.call = (method, action, payload) => real(method, action, payload).then(state =>
         method === 'remote_connection' ? {...state, devices: [{id: 'plain', name: '旧手机'}]} : state);
       await new Promise(r => setTimeout(r, 1200));
-      document.querySelector('.remote-dock').click();
       const row = document.querySelector('.remote-device[data-key="plain"]');
       const small = row.querySelectorAll('.remote-identity small');
       const height = row.getBoundingClientRect().height;
@@ -584,8 +599,8 @@ FIT = """() => {
   };
   const body=document.querySelector('.remote-body');
   return {app:rect('#app'),radius:getComputedStyle(document.querySelector('#app')).borderRadius,
-    overflow:body.scrollHeight-body.clientHeight,card:rect('.remote-qr-card'),slot:rect('.remote-qr-slot'),
-    rows:['.remote-routes','.remote-stage','.remote-bar','.remote-dock'].map(rect)};
+    overflow:body.scrollWidth-body.clientWidth,card:rect('.remote-qr-card'),slot:rect('.remote-qr-slot'),
+    rows:['.remote-routes','.remote-stage','.remote-bar'].map(rect)};
 }"""
 
 
@@ -593,9 +608,45 @@ def panel_fits(metrics, width, height):
     return (metrics['overflow'] <= 0
             and all(abs(row['width']-(width-28)) < .5 and abs(row['left']-14) < .5
                     and row['bottom'] <= height for row in metrics['rows'])
-            and metrics['rows'][0]['height'] == 36 and metrics['rows'][-1]['height'] == 42
+            and metrics['rows'][0]['height'] == 36 and metrics['rows'][-1]['height'] == 36
             and metrics['card']['width'] == metrics['card']['height'] == 176
             and metrics['slot']['width'] == metrics['slot']['height'] == 152)
+
+
+GEOMETRY = r"""() => {
+  const body=document.querySelector('.remote-body');
+  const selectors=['.remote-body','.remote-routes','.remote-qr-card','.remote-qr-meta',
+    '.remote-qr-timer','.remote-refresh-btn','.remote-bar','.remote-address','.remote-device-list','.remote-device'];
+  const initial=new Map();
+  let frames=0, delta=0, stopped=false, worst='';
+  function check(label,values){
+    if(!initial.has(label))initial.set(label,values);
+    values.forEach((value,i)=>{
+      const diff=Math.abs(value-initial.get(label)[i]);
+      if(diff>delta){delta=diff;worst=label+'['+i+'] '+initial.get(label)[i]+' -> '+value;}
+    });
+  }
+  function sample(){
+    if(stopped)return;
+    frames++;
+    check('scroll',[body.scrollTop,body.scrollHeight,body.clientHeight,body.scrollWidth]);
+    for(const selector of selectors){
+      const node=document.querySelector(selector);
+      if(!node)continue;
+      const {x,y,width,height}=node.getBoundingClientRect();
+      // The list alone loses a row on removal.
+      check(selector,selector==='.remote-device-list'?[x,y,width]:[x,y,width,height]);
+    }
+    requestAnimationFrame(sample);
+  }
+  sample();
+  window.finishGeometry=()=>{stopped=true;return {frames,delta,worst};};
+}"""
+
+
+def check_geometry(page):
+    result = page.evaluate('finishGeometry()')
+    assert result['frames'] > 2 and result['delta'] <= .5, result
 
 
 def main(browser_path: Path, output: Path) -> int:
@@ -632,7 +683,7 @@ def main(browser_path: Path, output: Path) -> int:
                 page.wait_for_selector('.remote-qr-image')
                 page.wait_for_timeout(350)
                 bounds = lambda: [page.locator(sel).bounding_box() for sel in
-                                  ('.remote-body','.remote-routes','.remote-dock')]
+                                  ('.remote-body','.remote-routes')]
                 before = bounds()
                 page.screenshot(path=Path(os.environ['NX_SCREENSHOTS'])/f'desktop-qr-{palette}.png')
                 page.evaluate("""async()=>{
@@ -673,12 +724,19 @@ def main(browser_path: Path, output: Path) -> int:
                     page.wait_for_function('window.NX_CASE_READY', timeout=6000)
                     page.evaluate('async () => { await NXPreview.refresh(); }')
                     page.wait_for_selector('.remote-qr-image', timeout=3000)
+                    track = name.startswith(('remote/qr-failure-', 'remote/expired-code-'))
+                    if track:
+                        page.wait_for_timeout(350)
+                        page.evaluate(GEOMETRY)
                     if setup:
                         page.evaluate('async () => { ' + setup + '; }')
                         page.wait_for_timeout(220)
                     passed = page.evaluate('() => Promise.race([Promise.resolve().then(() => (' + script + ')()),'
                                            'new Promise((_, reject) => setTimeout(() => reject(new Error('
                                            '"断言超时")), 9000))])') is True
+                    if track:
+                        page.wait_for_timeout(120)
+                        check_geometry(page)
                 except Exception as error:  # noqa: BLE001 - the report carries the reason
                     errors.append(str(error).splitlines()[0])
                 results.append({'name': name, 'appearance': palette, 'passed': passed and not errors,
@@ -691,7 +749,51 @@ def main(browser_path: Path, output: Path) -> int:
                 page.set_default_timeout(4000)
                 page.set_content(demo_html('open=remote&material=glass&appearance=' + palette))
                 page.wait_for_selector('.remote-qr-image')
-                page.click('.remote-dock')
+                refresh = page.locator('.remote-refresh-btn')
+                refresh.hover()
+                for hovered in (True, False):
+                    if not hovered:
+                        refresh.click()
+                        page.mouse.move(2, 2)
+                        page.wait_for_timeout(350)
+                    assert refresh.evaluate("""(b,hovered)=>{
+                      const r=b.getBoundingClientRect(), i=b.querySelector('svg').getBoundingClientRect();
+                      const style=getComputedStyle(b);
+                      return Math.abs(r.x+r.width/2-i.x-i.width/2)<=.5
+                        && Math.abs(r.y+r.height/2-i.y-i.height/2)<=.5
+                        && style.boxShadow==='none' && b.matches(':hover')===hovered
+                        && (hovered || style.backgroundColor==='rgba(0, 0, 0, 0)');
+                    }""", hovered), 'refresh geometry or shadow'
+                page.wait_for_timeout(350)
+                page.evaluate(GEOMETRY)
+                page.click('[data-value=relay]')
+                page.fill('#relay-url','https://relay.example.com')
+                page.click('[data-action=remote-configure-relay]')
+                page.wait_for_selector('.remote-qr-image')
+                page.evaluate("""()=>Object.defineProperty(navigator,'clipboard',{
+                    value:{writeText:async()=>{}},configurable:true})""")
+                for mode in ('wifi','tailscale','relay'):
+                    page.click(f'[data-action=remote-mode][data-value={mode}]')
+                    page.wait_for_selector('.remote-qr-image')
+                    page.wait_for_timeout(320)
+                before = page.locator('[data-remote-seconds]').inner_text()
+                page.click('.remote-address')
+                page.wait_for_selector('.remote-address.has-feedback')
+                page.wait_for_selector('.remote-address.has-feedback',state='detached')
+                assert before != page.locator('[data-remote-seconds]').inner_text()
+                check_geometry(page)
+                page.locator('.remote-device').last.scroll_into_view_if_needed()
+                page.wait_for_timeout(200)
+                page.evaluate(GEOMETRY)
+                page.locator('[data-action=remote-rename]').first.click()
+                page.fill('#remote-name','')
+                page.click('[data-action=remote-save]')
+                page.wait_for_selector('.status-notification')
+                page.fill('#remote-name','测试设备')
+                page.click('[data-action=remote-save]')
+                page.wait_for_selector('.status-notification:has-text("设备名称已更新")')
+                page.locator('[data-action=remote-revoke]').first.click()
+                page.click('[data-action=remote-cancel]')
                 back = page.locator('.sheet-head button').first
                 back.focus()
                 assert back.evaluate("b=>getComputedStyle(b).outlineStyle==='none'"), 'pointer ring'
@@ -702,15 +804,15 @@ def main(browser_path: Path, output: Path) -> int:
                 page.click('[data-action=remote-confirm]')
                 page.wait_for_selector('.status-notification')
                 page.wait_for_timeout(350)
-                for target in ('.remote-back', '.remote-bar'):
-                    if target == '.remote-bar':
-                        page.click('.remote-back')
-                        page.wait_for_selector('.remote-qr-image')
-                    assert page.evaluate("""selector=>{
-                      const toast=document.querySelector('.status-notification');
-                      return toast && getComputedStyle(toast).backgroundColor.startsWith('rgb(')
-                        && toast.getBoundingClientRect().bottom+6<=document.querySelector(selector).getBoundingClientRect().top;
-                    }""", target), 'notification overlaps ' + target
+                assert page.evaluate("""()=>{
+                  const toast=document.querySelector('.status-notification');
+                  return toast && getComputedStyle(toast).backgroundColor.startsWith('rgb(')
+                    && toast.getBoundingClientRect().bottom+6<=document.querySelector('.remote-bar').getBoundingClientRect().top;
+                }"""), 'notification overlaps address'
+                page.wait_for_selector('.status-notification',state='hidden',timeout=6500)
+                check_geometry(page)
+                back.click()
+                page.wait_for_selector('.remote-body',state='hidden')
             except Exception as error:
                 errors.append(str(error))
             finally:

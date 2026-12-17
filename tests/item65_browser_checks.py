@@ -119,7 +119,7 @@ def check(browser, quota):
             click('.sheet-head [data-action=remote-toggle]')
         page.evaluate("""()=>{
           window.samples=[];
-          const fixed=['.sheet-head','.sheet-head h2','.remote-power','.remote-dock','.remote-routes'];
+          const fixed=['.sheet-head','.sheet-head h2','.remote-power','.remote-routes'];
           function sample(){
             const boxes=fixed.map(s=>document.querySelector(s).getBoundingClientRect());
             const card=document.querySelector('.remote-body').getBoundingClientRect();

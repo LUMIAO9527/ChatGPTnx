@@ -51,14 +51,15 @@ def check(browser, output, theme):
     page.wait_for_selector('.remote-issuing:has-text("正在连接中继")')
     page.wait_for_timeout(330)
     assert page.locator('.remote-address').is_disabled()
-    assert page.get_attribute('.remote-gear-btn','aria-label') == '中继设置'
+    assert not page.locator('.remote-gear-btn').count()
     capture('remote-connecting')
     page.evaluate("window.phase='ready'")
     page.wait_for_selector('.remote-qr-image')
     assert page.evaluate("""()=>{
         const body=document.querySelector('.remote-body');
-        return body.scrollHeight<=body.clientHeight && !document.querySelector('.remote-qr-badge')
-          && ['.remote-routes','.remote-stage','.remote-bar','.remote-dock']
+        return body.scrollWidth<=body.clientWidth
+          && document.querySelector('.remote-bar').getBoundingClientRect().bottom<=body.getBoundingClientRect().bottom && !document.querySelector('.remote-qr-badge')
+          && ['.remote-routes','.remote-stage','.remote-address','.remote-devices']
             .every(s=>document.querySelector(s).offsetWidth===284)
           && document.querySelector('.remote-power').textContent.trim()==='已开启';
     }""")

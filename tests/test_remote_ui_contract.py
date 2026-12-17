@@ -12,13 +12,13 @@ from build_explorer import build_explorer
 
 
 class RemoteDesktopPageContracts(unittest.TestCase):
-    def test_scan_and_devices_are_separate_views(self):
+    def test_scan_and_devices_share_one_view(self):
         source = (ROOT / 'src/ui/views/remote.js').read_text(encoding='utf-8')
         for marker in ('remote-qr-meta', 'remote-qr-timer', 'remote-qr-overlay', 'remote-power',
-                       'remote-glass-panel', 'remote-devices-open', 'remote-devices-close',
-                       'remote-device-list', 'remote-gear-btn', 'remote-pin-code', 'remote-sharing-bar'):
+                       'remote-glass-panel', 'remote-devices', '暂无已配对设备',
+                       'remote-device-list', 'remote-pin-code', 'remote-sharing-bar'):
             self.assertIn(marker, source)
-        for marker in ('remote-session', 'remote-desktop', 'remote-qr-badge'):
+        for marker in ('remote-gear-btn', 'remote-devices-open', 'remote-devices-close', 'viewingDevices', 'remote-session', 'remote-desktop', 'remote-qr-badge'):
             self.assertNotIn(marker, source)
 
     def test_address_box_shows_and_copies_site_url_without_pairing_ticket(self):
@@ -42,7 +42,7 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         self.assertNotIn("document.querySelector('.remote-address')", source)
         live = panel(demo=False)
         self.assertIn('请刷新后重新扫码', live)
-        self.assertIn('中继设置', live)
+        self.assertIn('配置中继地址', live)
         self.assertIn('siteAddress', live)
         self.assertNotIn('demo-pair-ticket', live)
 
@@ -57,7 +57,7 @@ class RemoteDesktopPageContracts(unittest.TestCase):
     def test_demo_fragment_ticket_and_viewport_fit_contracts(self):
         demo = (ROOT / 'src/ui/demo.js').read_text(encoding='utf-8')
         self.assertIn("remote.pair={url:site+'#pair=demo-pair-ticket&k=demo-slot-key'", demo)
-        self.assertIn("qr:window.NX_DEMO_IMAGES['remote:pair']", demo)
+        self.assertIn("'remote:relay':'remote:pair'", demo)
         self.assertIn("remote.relay_url.replace(/\\/+$/,'')+'/h/demo-host/demo-slot/'", demo)
         images = (ROOT / 'src/ui/demo-qr-images.js').read_text(encoding='utf-8')
         self.assertIn('"remote:pair": "data:image/png;base64,', images)
@@ -116,7 +116,7 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         root = ROOT / f'ChatGPTnx-v{APP_VERSION}.html'
         self.assertEqual(root.read_text(encoding='utf-8'), built)
         self.assertIn(f'sourceDigest="{ui_source_digest()}"', built)
-        for marker in ('请刷新后重新扫码', '中继设置', 'siteAddress', 'remote-address-copy'):
+        for marker in ('请刷新后重新扫码', '配置中继地址', 'siteAddress', 'remote-address-copy'):
             self.assertIn(marker, built)
 
 

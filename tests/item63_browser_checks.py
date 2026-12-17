@@ -73,7 +73,6 @@ def desktop(browser, theme):
         snap('remote-active')
     page.locator('[data-action=remote-mode][data-value=wifi]').click()
     page.wait_for_selector('.remote-qr-hint[data-tone=warn]')
-    page.click('.remote-dock')
     page.locator('[data-action=remote-revoke]').first.click()
     page.locator('[data-action=remote-confirm]').click()
     page.wait_for_function("document.querySelectorAll('.remote-device').length===1")

@@ -193,7 +193,8 @@ window.NXDemo = (() => {
           const site=force.mode==='relay'
             ? remote.relay_url.replace(/\/+$/,'')+'/h/demo-host/demo-slot/'
             : 'https://remote.example.invalid/';
-          remote.pair={url:site+'#pair=demo-pair-ticket&k=demo-slot-key',qr:window.NX_DEMO_IMAGES['remote:pair'],expiresAt:sec()+120,mode:force?.mode||'tailscale'};
+          remote.pair={url:site+'#pair=demo-pair-ticket&k=demo-slot-key',qr:window.NX_DEMO_IMAGES[
+            site==='https://relay.example.com/h/demo-host/demo-slot/'?'remote:relay':'remote:pair'],expiresAt:sec()+120,mode:force?.mode||'tailscale'};
         }
         remote.routes??={relay:'relay_empty',tailscale:'ready',wifi:'ready'};
         if(email==='clear'||(email==='pair'&&!force.automatic))remote.preferred_mode=force.mode;

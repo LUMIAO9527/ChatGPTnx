@@ -95,7 +95,7 @@ window.NXFeedback = (() => {
       let bottom=number('--status-bottom',12);
       host.style.left='16px';host.style.right='16px';host.style.removeProperty('--status-height');
       // The remote panel keeps its bottom controls inside the flex body.
-      const footer=surface.querySelector(':scope > footer, .remote-bar, .remote-back, .remote-dock');
+      const footer=surface.querySelector(':scope > footer, .remote-bar, .remote-actions-row, .remote-devices');
       if(footerTarget!==footer){if(footerTarget)resize.unobserve(footerTarget);footerTarget=footer;if(footerTarget)resize.observe(footerTarget,{box:'border-box'});}
       const footerVisible=footer&&!footer.hidden&&footer.getBoundingClientRect().height>0;
       if(surface.id==='home'&&!surface.classList.contains('is-onboarding')) {
@@ -112,6 +112,14 @@ window.NXFeedback = (() => {
       if(footerVisible) {
         // Every persistent footer owns its space; footerless pages use the base inset.
         bottom=(bounds.bottom-footer.getBoundingClientRect().top)/(bounds.height/surface.offsetHeight)+8;
+      }
+      // Keep feedback visible after the address has scrolled out of view.
+      if(viewport?.classList.contains('remote-body') && !host.hidden) {
+        const limit=viewport.clientHeight-host.offsetHeight-8;
+        if(bottom>limit) {
+          bottom=limit;
+          host.style.right='96px';
+        }
       }
       host.style.bottom=bottom+'px';
       revealFocus();
@@ -149,7 +157,11 @@ window.NXFeedback = (() => {
       if(!html&&!held)clearRunway();
       holdRunway=held;
     }
-    root.addEventListener('scroll',event=>{if(event.target===viewport&&host.hidden)clearRunway();},true);
+    root.addEventListener('scroll',event=>{
+      if(event.target!==viewport)return;
+      if(host.hidden)clearRunway();
+      else if(viewport.classList.contains('remote-body'))request();
+    },true);
     root.addEventListener('focusin',event=>{
       if(!host.hidden&&viewport?.contains(event.target)&&event.target!==viewport&&!fixedDetail()) {
         const node=event.target.getBoundingClientRect(),dock=host.getBoundingClientRect();
