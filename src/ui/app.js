@@ -103,7 +103,7 @@
     const op=data.operation;
     if(op?.kind==='refresh'&&!op.background)
       return {key:'operation:'+op.id,bar:statusBar({text:op.phase==='准备中'?'准备中…':op.phase||'正在刷新账号状态…',tone:'progress'})};
-    if(controlOperation)return {key:controlOperation.key,bar:statusBar({text:controlOperation.text,tone:'progress'})};
+    if(controlOperation&&!controlOperation.id)return {key:controlOperation.key,bar:statusBar({text:controlOperation.text,tone:'progress'})};
     if(notification)return {key:notification.key,temporary:true,bar:statusBar({...notification,action:'feedback-details'})};
     const contextual=surface.querySelector('template.status-source')?.dataset.default;
     if(contextual)return {key:op?'operation:'+op.id:'flow:'+(data.login?.id||navigation.ticket()+':'+(data.login_progress?.status||data.add_login_status||data.pending||'')),bar:contextual};
@@ -221,7 +221,7 @@
   function notice() {
     const entry=(key,bar)=>({key,bar});
     if(data.login)return entry('login:'+data.login.id,statusBar({text:data.login_progress?.message||'等待登录',action:data.login.kind,symbol:'user',attrs:`data-email="${esc(data.login.email||'')}"`}));
-    if(data.reauth)return entry('reauth:'+data.reauth.email,statusBar({text:data.login_progress?.message||'等待重新登录',action:'reauth',symbol:'user',attrs:`data-email="${esc(data.reauth.email)}"`}));
+    if(data.reauth)return entry('reauth:'+(data.reauth.id??data.reauth.email),statusBar({text:data.login_progress?.message||'等待重新登录',action:'reauth',symbol:'user',attrs:`data-email="${esc(data.reauth.email)}"`}));
     if(data.adding)return entry('adding',statusBar({text:'正在添加账号，返回完成',action:'add',symbol:'user'}));
     if(data.operation&&data.operation.kind!=='refresh')return entry('operation:'+data.operation.id,statusBar({text:data.operation.phase,tone:'progress'}));
     if(data.monitor_health?.state==='degraded')return entry('monitor',statusBar({text:'任务监控暂不可用 · 正在延迟重试',tone:'warning'}));
@@ -229,7 +229,7 @@
     if(data.last_error)return entry('error:'+data.last_error.id,statusBar({text:data.last_error.message||'上次操作未完成',tone:'error'}));
     if(data.relay_wait&&!(ui.page==='detail'&&ui.email===data.relay_wait.email)){
       const waiting=data.accounts.find(a=>a.email===data.relay_wait.email);
-      if(waiting)return entry('wait:'+waiting.email,statusBar({text:`${name(waiting)} · 等待额度恢复后接力`,action:'detail',symbol:'clock',attrs:`data-email="${esc(waiting.email)}"`}));
+      if(waiting)return entry('wait:'+(data.relay_wait.id??waiting.email),statusBar({text:`${name(waiting)} · 等待额度恢复后接力`,action:'detail',symbol:'clock',attrs:`data-email="${esc(waiting.email)}"`}));
     }
     const c=current();
     if(!data.settings.auto_relay&&valid(c)&&c.windows.some(w=>w.used>=100))
@@ -752,9 +752,9 @@
       const result=await api(method,...args);
       if(result?.ok===false)throw new Error(result.error||result.err||'操作未被接受');
       if(usesDock&&result?.operation_id){
-        if(dismissed.has(operation.key))dismiss('operation:'+result.operation_id);
+        operation.id=result.operation_id;
+        if(dismissed.has(operation.key))dismiss('operation:'+operation.id);
         if(['refresh','refresh_one'].includes(method))refreshId=result.operation_id;
-        controlOperation=null;
       }
       await poll(true);
       feedback.finish(token,{text:method==='set_relay_pick'?result?.message||actionResults[method]:actionResults[method]||''});
@@ -1030,6 +1030,7 @@
       case 'hide':if(config.demo){app.style.opacity='.35';notify('演示：窗口已隐藏，点击任意位置恢复');app.onclick=()=>{app.style.opacity='1';app.onclick=null;};}else await api('hide');break;
       case 'dismiss-status':
         dismiss(activeStatusKey);
+        if(controlOperation?.id&&activeStatusKey===controlOperation.key)dismiss('operation:'+controlOperation.id);
         paintNotifications();
         if(data.resume&&activeStatusKey==='resume:'+data.resume.id){
           try{await api('mark_resume_seen',data.resume.id);await poll(true);}
