@@ -790,6 +790,44 @@ class SeamlessRtcTests(unittest.TestCase):
                              data[au_off + 4:]))
         return rows
 
+    def test_first_post_fence_idr_is_not_immediately_replaced(self):
+        # Advance the producer clock deterministically without sleeping.
+        self.g.reset_geometry = self.reset_geometry
+        now = time.monotonic()
+        emitted = []
+
+        @contextmanager
+        def encoder(*args):
+            def read(force):
+                nonlocal now
+                if len(emitted) == 1:
+                    self.assertTrue(force)
+                    now += .10  # a fence delayed the IDR by three intervals
+                read.ticks = time.monotonic_ns() // 100
+                return b'frame', 1
+            read.fence = lambda ticks: True
+            yield read, (0, 0, 400, 300)
+
+        def wait(predicate, delay):
+            nonlocal now
+            if not predicate():
+                now += delay
+
+        def send(row, data, stamp):
+            emitted.append(now)
+            if len(emitted) == 1:
+                self.a.block(focus=True)
+                self.a.publish(self.a.protection.version, self.active['hwnd'], True)
+            elif len(emitted) == 3:
+                self.peer.close()
+
+        clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+        with patch.object(rtc, 'time', clock), patch.object(rtc, 'encoder', encoder), \
+                patch.object(self.a.gate, 'wait_for', wait), patch.object(self.peer, 'send', send):
+            self.peer.video()
+        self.assertEqual(len(emitted), 3)
+        self.assertAlmostEqual(emitted[2] - emitted[1], 1/30)
+
     def test_same_protection_reset_drops_old_queued_au(self):
         proof = self.a.protection
         reset = self.a.media_reset

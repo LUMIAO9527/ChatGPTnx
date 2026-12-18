@@ -41,6 +41,16 @@ struct Capture {
     LONGLONG refresh_deadline = 0;
     bool cursor = true;
     unsigned refresh_count = 0;
+    std::shared_ptr<handle> arrived = std::make_shared<handle>(
+        CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    void watch(Direct3D11CaptureFramePool const& source) {
+        if (!*arrived) return;
+        // Only the signal is shared with WGC. The capture thread still owns
+        // every texture, fence and privacy decision, including late callbacks.
+        source.FrameArrived([signal=arrived](auto const&,auto const&) {
+            SetEvent(signal->get());
+        });
+    }
     ~Capture() noexcept {
         try { if (token.value) item.Closed(token); } catch (...) {}
         try { if (session) session.Close(); } catch (...) {}
@@ -53,9 +63,17 @@ struct Capture {
 static bool take_latest_frame(Capture* c, Direct3D11CaptureFrame& out, int64_t& ticks) {
     Direct3D11CaptureFrame latest{nullptr};
     int64_t latest_ticks = 0;
+    // Bound time away from authority checks even on a stalled desktop.
+    const auto until = GetTickCount64() + 24;
     for (;;) {
         auto next = c->pool.TryGetNextFrame();
-        if (!next) break;
+        if (!next) {
+            if (latest || !c->refresh_deadline || !*c->arrived) break;
+            const auto now = GetTickCount64();
+            if (now >= until || WaitForSingleObject(c->arrived->get(),DWORD(until-now)) != WAIT_OBJECT_0)
+                break;
+            continue;
+        }
         auto stamp = next.SystemRelativeTime().count();
         // Both pool slots may be in flight when the queue is empty.
         // Advance past each distinct presentation before reusing pixels.
@@ -81,6 +99,7 @@ static bool take_latest_frame(Capture* c, Direct3D11CaptureFrame& out, int64_t& 
             c->refresh_deadline = 0;
             auto pool = Direct3D11CaptureFramePool::CreateFreeThreaded(c->renderer,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,Capture::pool_depth,c->item.Size());
+            c->watch(pool);
             auto session = pool.CreateCaptureSession(c->item);
             session.IsCursorCaptureEnabled(c->cursor);
             session.StartCapture();
@@ -139,6 +158,7 @@ static Capture* start(HWND hwnd, HMONITOR monitor, bool cursor=true) {
         c->renderer = inspect.as<IDirect3DDevice>();
         c->pool = Direct3D11CaptureFramePool::CreateFreeThreaded(c->renderer,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,Capture::pool_depth,size);
+        c->watch(c->pool);
         c->session=c->pool.CreateCaptureSession(c->item);
         c->cursor = cursor;
         c->session.IsCursorCaptureEnabled(cursor);

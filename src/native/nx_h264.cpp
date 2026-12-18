@@ -25,6 +25,21 @@ struct Activations {
         CoTaskMemFree(list);
     }
 };
+// One callback per outstanding MFT request. It owns no Codec references:
+// a late completion after a timeout cannot access the released encoder.
+struct EventReady : implements<EventReady, IMFAsyncCallback> {
+    handle ready{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    com_ptr<IMFMediaEventGenerator> source;
+    com_ptr<IMFMediaEvent> event;
+    HRESULT status = E_FAIL;
+    HRESULT __stdcall GetParameters(DWORD*, DWORD*) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall Invoke(IMFAsyncResult* value) noexcept override {
+        status = source->EndGetEvent(value,event.put());
+        source = nullptr;
+        SetEvent(ready.get());
+        return S_OK;
+    }
+};
 struct Codec {
     Startup mf;
     com_ptr<IMFTransform> mft;
@@ -145,9 +160,16 @@ struct Codec {
         while(!flag) {
             if(GetTickCount64()>end) throw hresult_error(E_ABORT);
             com_ptr<IMFMediaEvent> e;
-            HRESULT hr=events->GetEvent(MF_EVENT_FLAG_NO_WAIT,e.put());
-            if(hr==MF_E_NO_EVENTS_AVAILABLE) { Sleep(1); continue; }
-            check_hresult(hr);
+            auto completion = make_self<EventReady>();
+            if (!completion->ready) throw_last_error();
+            completion->source = events;
+            check_hresult(events->BeginGetEvent(completion.get(), nullptr));
+            const auto now = GetTickCount64();
+            if (now >= end || WaitForSingleObject(completion->ready.get(), DWORD(end-now)) != WAIT_OBJECT_0)
+                throw hresult_error(E_ABORT);
+            check_hresult(completion->status);
+            e = std::move(completion->event);
+            HRESULT hr{};
             MediaEventType kind;
             check_hresult(e->GetType(&kind));
             check_hresult(e->GetStatus(&hr)); check_hresult(hr);

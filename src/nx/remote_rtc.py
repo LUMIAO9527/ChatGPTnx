@@ -336,7 +336,10 @@ class Peer:
                         if not remote_media.valid_texture(ticks, frame_floor, verified_ticks):
                             break  # reopen on a timestamp fault
                         verified_ticks = ticks
-                    next_frame = max(next_frame+1/30,time.monotonic())
+                    # Resume cadence from the first valid surface. Catching up
+                    # immediately can displace the IDR before its first paint.
+                    now = time.monotonic()
+                    next_frame = now + 1/30 if fresh_deadline is not None else max(next_frame+1/30,now)
                     with r.lock:
                         require(r.grant is g and not r.changes and time.monotonic()<g.deadline
                                 and a.state!=State.TERMINATED)

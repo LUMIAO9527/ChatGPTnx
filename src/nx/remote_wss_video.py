@@ -159,7 +159,14 @@ class Video:
                 delay = next_frame-time.monotonic()
                 if self.pending and delay>0 and self.receive(delay):
                     continue
-                time.sleep(max(0, next_frame-time.monotonic()))
+                delay = max(0, next_frame-time.monotonic())
+                if screen and delay:
+                    # Never use the previous screen's cadence as a barrier
+                    # to inspecting an authority change.
+                    with a.gate:
+                        a.gate.wait_for(lambda: a.protection != cur or a.media_reset != media_reset, delay)
+                else:
+                    time.sleep(delay)
                 with r.lock:
                     if r.grant is not g or g.stream is not ws:
                         return
