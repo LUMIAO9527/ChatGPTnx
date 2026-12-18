@@ -60,6 +60,20 @@ class StreamTests(unittest.TestCase):
                 self.assertNotIn('choices',s)
                 self.assertNotIn('windowsNote',s)
 
+    def test_encrypted_list_drops_icons_before_exceeding_relay_limit(self):
+        import json
+        from nx.remote_stream import encode_control
+        rows = [dict(id=str(i),label='窗口',iconPng='A'*1200) for i in range(24)]
+        state = dict(type='list',windows=rows,status={'name':'额'*2000})
+        raw = encode_control(state)
+        self.assertLessEqual(len(raw.encode())+16,32768)
+        result = json.loads(raw)
+        self.assertEqual(result['status'],state['status'])
+        self.assertEqual(len(result['windows']),len(rows))
+        self.assertIn('iconPng',result['windows'][0])
+        self.assertNotIn('iconPng',result['windows'][-1])
+        self.assertIn('iconPng',rows[-1])
+
     def test_icons_follow_catalogue_permission_and_expire_with_targets(self):
         item = (11,1,4242,0,'Terminal',TERMINAL)
         with fixture() as r, patch('nx.remote_stream.unlocked'), patch(

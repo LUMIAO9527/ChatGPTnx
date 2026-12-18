@@ -69,6 +69,22 @@ def window_rows(choices):
     return rows
 
 
+def encode_control(message):
+    """Fit optional class icons after status, labels and the relay AES-GCM tag."""
+    raw = json.dumps(message)
+    limit = 32768 - 16  # ensure_ascii=True makes characters equal to wire bytes
+    if len(raw)<=limit or message.get('type')!='list':
+        return raw
+    rows = [dict(row) for row in message['windows']]
+    size = len(raw)
+    for row in reversed(rows):
+        if icon := row.pop('iconPng',None):
+            size -= len(json.dumps({'iconPng':icon}))  # braces replaced by comma and space
+            if size<=limit:
+                break
+    return json.dumps(dict(message,windows=rows))
+
+
 class Streams:
     def live(self, session):
         self.auth.expire()
@@ -143,7 +159,7 @@ class Streams:
         writer = threading.Lock()
         def send(message):
             with writer:
-                ws.send(json.dumps(message))
+                ws.send(encode_control(message))
 
         last = None
         refresh = scan = 0
