@@ -12,6 +12,84 @@ VAULT = r'C:\Users\someone\Downloads\vault.exe'
 
 
 class StreamTests(unittest.TestCase):
+    def textured_image(self,height):
+        import random
+        image = Image.new('RGB',(1920,1080))
+        noise = random.Random(19).randbytes(1920*height)
+        image.paste(Image.frombytes('L',(1920,height),noise))
+        return image
+
+    def test_oversized_jpeg_retries_direct_960_at_same_quality(self):
+        image = self.textured_image(800)
+        direct = packet(image,{},960)
+        high = packet(image,{},1280)
+        self.assertLessEqual(len(high)+16,256*1024)
+        self.assertEqual(json.loads(direct[4:4+int.from_bytes(direct[:4],'big')])['encoded'],[960,540])
+        self.assertTrue(high==direct, 'fallback must match a single 960 Q75 resize from source')
+
+    def static_stream(self, delays, image=None):
+        from contextlib import nullcontext
+        from nx.remote_windows import Grant
+        r = Mock(lock=nullcontext(),changes=False)
+        g = r.grant = Grant.__new__(Grant)
+        ws = Mock()
+        g.session = ws.session = {'channels':{'/v2/control':object()}}
+        g.item,g.wid,g.frames = (1,),'w',{}
+        g.check_identity = Mock()
+        g.authority = Authority()
+        g.bounds = g.stream = None
+        image = image or Image.new('RGB',(1920,1080))
+        rect = (0,0,*image.size)
+        clock = Mock()
+        now = 100.
+        clock.monotonic.side_effect = lambda:now
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+            self.assertLess(now,130)
+        clock.sleep.side_effect = advance
+        sent = []
+        def send(data):
+            header = json.loads(data[4:4+int.from_bytes(data[:4],'big')])
+            sent.append((now,header['encoded'][0]))
+            self.assertLessEqual(len(data)+16,256*1024)
+        def ack(timeout):
+            advance(delays[len(sent)-1])
+            if len(sent)==len(delays):
+                g.stream = None
+            return json.dumps({'ack':len(sent)})
+        ws.send.side_effect,ws.recv.side_effect = send,ack
+        frames = iter([(image,1)])
+        with (patch('nx.remote_stream.observe'),patch('nx.remote_stream.threading.Thread'),
+              patch('nx.remote_stream.time',clock),
+              patch('nx.remote_stream.capture',return_value=nullcontext(lambda:next(frames,None))),
+              patch('nx.remote_stream.geometry',return_value=(rect,rect,96)),
+              patch('nx.remote_windows.geometry',return_value=(rect,rect,96))):
+            Streams.frames(r,ws,{'windowId':'w'})
+        return sent
+
+    def test_static_jpeg_restores_on_heartbeat_with_fast_ack(self):
+        sent = self.static_stream([.04]*4)
+        self.assertEqual([w for _,w in sent],[960,1280,1280,1280])
+        for (a,_),(b,_) in zip(sent,sent[1:]):
+            self.assertAlmostEqual(b-a,.75,delta=.016)
+
+    def test_static_jpeg_limits_slow_ack_and_cools_failed_probe(self):
+        sent = self.static_stream([.04,.55]+[.04]*8)
+        widths = [w for _,w in sent]
+        self.assertEqual(widths[:4],[960,1280,720,960])
+        self.assertNotIn(1280,widths[2:8])
+        self.assertEqual(widths[-1],1280)
+        self.assertEqual([w for _,w in self.static_stream([.12,.2,.6,.6])],[960,960,960,720])
+
+    def test_static_jpeg_byte_budget_and_probe_cooldown(self):
+        # Dense: even the projection is too expensive. Medium: actual high
+        # packet exceeds 200 kB despite the optimistic area projection.
+        dense = self.static_stream([.02]*4,self.textured_image(800))
+        self.assertEqual([w for _,w in dense],[960]*4)
+        medium = self.static_stream([.02]*5,self.textured_image(550))
+        self.assertEqual([w for _,w in medium],[960,1280,960,960,960])
+
     def test_static_cache_recovers_resolution(self):
         image = Image.new('RGB',(1920,1080))
         for edge in (720,960,1280):

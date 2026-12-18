@@ -17,17 +17,25 @@ from .remote_auth import token
 from .remote_windows import require, geometry, catalogue, Grant, unlocked, Display, FRAME_BINDING, record_frame, fresh_frame
 
 
-def packet(image, header, edge):
+def packet(image, header, edge, *, with_status=False):
     # Leave room for the authentication tag. Never queue a second frame.
-    image = image.copy()
-    for size, quality in ((edge,75), (min(edge,960),60), (720,48), (480,40)):
-        image.thumbnail((size,size))
+    candidates = [(edge,75)]
+    if edge>960:
+        candidates.append((960,75))
+    candidates.extend(((min(edge,960),60), (720,48), (480,40)))
+    previous = None
+    for size, quality in candidates:
+        if size != previous:
+            # Retry from the capture, never from a previously reduced image.
+            scaled = image.copy()
+            scaled.thumbnail((size,size))
+            previous = size
         out = io.BytesIO()
-        image.save(out,'JPEG',quality=quality)
-        meta = json.dumps(dict(header,version=2,encoded=image.size)).encode()
+        scaled.save(out,'JPEG',quality=quality)
+        meta = json.dumps(dict(header,version=2,encoded=scaled.size)).encode()
         data = struct.pack('!I',len(meta))+meta+out.getvalue()
         if len(data)+16 <= 256*1024:
-            return data
+            return (data,size==edge and quality==75) if with_status else data
     raise ValueError('frame budget')
 
 
@@ -435,6 +443,7 @@ class Streams:
             g.epoch = token()
         start = time.monotonic()
         edge, counter = 960,0
+        idle_edge, retry_at = 960,0
         retired = deque(maxlen=4)
         screen = isinstance(g.item[0],Display)
         cached = None
@@ -536,10 +545,12 @@ class Streams:
                         frame = None
                     elif fresh_wait is not None:
                         fresh_wait = None
+                requested = edge
                 if not frame and cached and cached[0]==epoch and time.monotonic()-start>=.75:
                     # WGC produces no new surface on a static desktop. Keep
                     # the ACK and input freshness clocks live at low rate.
                     _,image,ticks,size = cached
+                    requested = idle_edge if time.monotonic()>=retry_at else edge
                 elif not frame:
                     if fresh_wait is not None and time.monotonic()-fresh_wait>=.4:
                         # No post-boundary frame arrived (static display or
@@ -569,9 +580,9 @@ class Streams:
                     g.bounds,g.size = bounds,size
                     counter += 1
                     extra = remote_picker.frame_fields(g,counter)
-                data = packet(image,dict(epoch=epoch,frameId=counter,size=size,overlay=g.overlay,
+                data, fitted = packet(image,dict(epoch=epoch,frameId=counter,size=size,overlay=g.overlay,
                                         client=bounds[1],timestamp=ticks,protection=protection.version,
-                                        confirm=a.confirm,**extra),edge)
+                                        confirm=a.confirm,**extra),requested,with_status=True)
                 with self.lock:
                     require(self.grant is g and g.stream is ws and not self.changes)
                     self.live(ws.session)
@@ -613,6 +624,19 @@ class Streams:
                     counter, video = remote_wss_video.Video(self,g,ws,counter).run()
                     start = time.monotonic()
                     continue
-                elapsed = time.monotonic()-start
-                edge = 720 if elapsed>.5 else 960 if elapsed>.15 or len(data)>200000 else (1280 if counter>45 else 960)
+                now = time.monotonic()
+                elapsed = now-start
+                healthy = fitted and elapsed<=.15 and len(data)<=200000
+                if requested==1280 and not healthy:
+                    retry_at = now+5
+                edge = 720 if elapsed>.5 else 960
+                idle_edge = edge
+                if healthy:
+                    if counter>45 and now>=retry_at:
+                        edge = 1280
+                    # At the next idle heartbeat, project the last ACK and
+                    # bytes by pixel count. Don't jump straight from 720.
+                    growth = (1280/requested)**2
+                    if requested>=960 and elapsed*growth<=.15 and len(data)*growth<=200000:
+                        idle_edge = 1280
                 time.sleep(max(0,(.125 if elapsed>.15 else .065)-elapsed))
