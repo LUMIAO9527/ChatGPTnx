@@ -174,10 +174,11 @@ class SingleWindow(unittest.TestCase):
         ws = g.stream
         self.a.release()
         g.frames.clear()
-        def packet(image, meta, edge):
+        def packet(image, meta, edge, *, with_status=False):
             self.assertLess(meta['frameId'], 8)
             during(meta)
-            return (image.hwnd, dict(meta, read_epoch=image.read_epoch))
+            data = (image.hwnd, dict(meta, read_epoch=image.read_epoch))
+            return (data, True) if with_status else data
         def recv(timeout):
             n = len(self.sent)
             self.assertLessEqual(n, 4)

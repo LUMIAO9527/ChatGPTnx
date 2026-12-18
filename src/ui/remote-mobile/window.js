@@ -345,7 +345,7 @@ export function windows(socket,command,note){
     }
     control=m;
     const checking=m.masked&&m.checking&&!m.confirm&&!target&&m.state!=='TERMINATED';
-    if(masked!==m.masked)player.mask(m.masked);
+    if(masked!==m.masked||m.masked&&!checking)player.mask(m.masked,!checking);
     masked=m.masked;
     if(masked){
       rendered=frame=null;
@@ -537,7 +537,10 @@ export function windows(socket,command,note){
     enableInput(!!lease&&!masked&&!screenLease?.paused);
   },open(){requestList();open()},leave,message(m){
     if(m.type==='rtc-v1'){
-      if(active&&m.windowId===active)player.signal(m);
+      if(active&&m.windowId===active){
+        player.signal(m);
+        if(masked&&m.op==='ready')player.mask(true);
+      }
       return;
     }
     if(m.targetId&&(!active||m.windowId!==active||!accepts(m)))return;

@@ -45,6 +45,13 @@ def valid_texture(ticks, floor_ns, previous):
     return clock_plausible(ticks)
 
 
+def retry_empty(started, clock=time):
+    """Throttle fast empty reads without sleeping again after a native wait."""
+    remaining = .005 - (clock.monotonic() - started)
+    if remaining > 0:
+        clock.sleep(remaining)
+
+
 def set_fence(owner, floor_ns):
     """Apply a frame floor when supported; old readers return False."""
     fence = getattr(owner, 'fence', None)

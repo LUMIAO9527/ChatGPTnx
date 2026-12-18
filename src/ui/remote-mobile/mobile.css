@@ -479,10 +479,10 @@ body {position:fixed;inset:0;overflow:hidden}
 #plane{position:absolute;left:50%;top:50%;overflow:hidden;pointer-events:none}
 #pointer{position:absolute;transform-origin:top left;filter:drop-shadow(1px 1px 2px #0005)}
 #plane canvas,#plane video,#pad {position:absolute;inset:0;width:100%;height:100%}
-/* Keep the masked RTC video element composited: display:none or
-   visibility:hidden slows WebRTC playback and causes multi-second resume
-   tails. Scale-zero hides it without a visible box. */
-#plane video[hidden]{display:block!important;visibility:visible!important;transform:scale(0)!important;transform-origin:0 0!important}
+/* Keep decoding during ordinary focus checks to avoid playback stalls.
+   A sensitive mask or close detaches the stream and removes this layer. */
+#plane video[hidden]{display:none!important}
+#plane video[hidden].decoding{display:block!important;visibility:visible!important;transform:scale(0)!important;transform-origin:0 0!important}
 #pad,.micro-anchor-hit {touch-action:none}
 #authority,#hint {position:absolute;z-index:9;top:54px;background:#182537dc;color:white;padding:8px 12px;border-radius:16px}
 #authority button {margin-left:8px;color:#80e5af}

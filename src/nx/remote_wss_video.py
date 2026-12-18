@@ -192,7 +192,7 @@ class Video:
                         if fresh and time.monotonic() >= fresh_deadline:
                             return  # no post-boundary frame; rebuild safely
                         require(time.monotonic()-start < 1)
-                        time.sleep(.005)
+                        remote_media.retry_empty(captured, time)
                         continue
                     if frame is NO_SURFACE:
                         require(idle_aware and not actual_repeat)

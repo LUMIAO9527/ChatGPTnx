@@ -261,6 +261,16 @@ class WssSocket:
             self.cv.notify_all()
 
 
+class EmptyReadTests(unittest.TestCase):
+    def test_native_wait_counts_toward_retry_interval(self):
+        with patch.object(media.time, 'monotonic', return_value=.024), patch.object(media.time, 'sleep') as sleep:
+            media.retry_empty(0)
+            sleep.assert_not_called()
+            media.retry_empty(.023)
+            sleep.assert_called_once()
+            self.assertAlmostEqual(sleep.call_args.args[0], .004)
+
+
 class SeamlessScreenTests(unittest.TestCase):
     def setUp(self):
         self.active = {'hwnd': 101}
@@ -302,6 +312,24 @@ class SeamlessScreenTests(unittest.TestCase):
         self.assertIsNotNone(self.a.issue(0, self.a.protection, False))
         self.g.seq, self.g.used = 0, time.monotonic()
         self.errors = []
+
+    def test_fallback_after_sensitive_return_republishes_manual_epoch(self):
+        a = self.a
+        a.block(focus=True)
+        a.publish(a.protection.version, 102, False)
+        a.block(focus=True)
+        a.publish(a.protection.version, 101, True)
+        self.g.sync_pause()
+        previous = self.g.epoch
+        revision = a.revision
+        a.changed.clear()
+        self.g.reset_geometry()
+        self.assertNotEqual(previous, self.g.epoch)
+        self.assertTrue(a.changed.is_set())
+        self.assertGreater(a.revision, revision)
+        self.assertTrue(a.confirm)
+        self.assertIsNone(a.lease)
+        self.assertEqual(State.VIEWING, a.state)
 
     def start(self):
         def run():
@@ -789,6 +817,43 @@ class SeamlessRtcTests(unittest.TestCase):
                 rows.append((row['data'], stamp[0],
                              data[au_off + 4:]))
         return rows
+
+    def test_static_rtc_keeps_heartbeat_and_polls_for_motion(self):
+        self.g.reset_geometry = self.reset_geometry
+        now = start = time.monotonic()
+        sent, polls = [], []
+
+        @contextmanager
+        def encoder(*args):
+            def read(force, *, repeat=None):
+                polls.append(now)
+                if now - start > 5:
+                    read.ticks = 2
+                elif repeat is False:
+                    return NO_SURFACE
+                return b'frame', 1
+            read.wss_idle = True
+            read.ticks = 1
+            yield read, (0, 0, 400, 300)
+
+        def wait(predicate, delay):
+            nonlocal now
+            if not predicate():
+                now += delay
+
+        def send(row, data, stamp):
+            sent.append(now)
+            if now - start > 5:
+                self.peer.close()
+
+        clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+        with patch.object(rtc, 'time', clock), patch.object(rtc, 'encoder', encoder), \
+                patch.object(self.a.gate, 'wait_for', wait), patch.object(self.peer, 'send', send):
+            self.peer.video()
+        self.assertLess(len(sent), 30)
+        self.assertGreaterEqual(len(polls), 150)
+        self.assertLess(max(b-a for a,b in zip(sent, sent[1:])), .55)
+        self.assertLess(sent[-1] - start, 5.034)
 
     def test_first_post_fence_idr_is_not_immediately_replaced(self):
         # Advance the producer clock deterministically without sleeping.

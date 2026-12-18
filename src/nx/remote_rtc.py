@@ -14,7 +14,7 @@ import win32job
 from .remote_control import State
 from . import remote_media
 from .remote_picker import frame_fields
-from .remote_h264 import encoder
+from .remote_h264 import encoder, NO_SURFACE
 from .remote_windows import Display, require, geometry, record_frame
 
 LOW = (1056,704)
@@ -258,6 +258,9 @@ class Peer:
                 self.dead.wait(.03)
                 continue
             with encoder(r.paths.resources,target.handle if screen else target,screen,self.size,overlay) as (read,rect):
+                idle_aware = screen and getattr(read, 'wss_idle', False)
+                last_ticks = last_sent = last_input = None
+                changed_at = time.monotonic()
                 fence = getattr(read,'fence',None)
                 fence_active = False
                 frame_version = gate.version
@@ -323,12 +326,23 @@ class Peer:
                     self.key.clear()
                     if fence_active and fresh_deadline is not None:
                         force = True
-                    frame = read(force)
+                    started = time.monotonic()
+                    # Keep full cadence during motion and the first half second
+                    # of a still. The native poll still picks up every new surface.
+                    used = getattr(g, 'used', None)
+                    idle = (idle_aware and not force and last_ticks and last_sent is not None
+                            and started - changed_at >= .5 and started - last_sent < .5
+                            and used == last_input)
+                    frame = read(force, repeat=False) if idle else read(force)
+                    if frame is NO_SURFACE:
+                        require(idle)
+                        next_frame = max(next_frame + 1/30, time.monotonic())
+                        continue
                     if not frame:
                         if fresh_deadline is not None and time.monotonic()>=fresh_deadline:
                             break  # no post-boundary frame -> rebuild
                         require(time.monotonic()-start<2)
-                        time.sleep(.005)
+                        remote_media.retry_empty(started, time)
                         continue
                     data,us = frame
                     if fence_active:
@@ -390,6 +404,10 @@ class Peer:
                             self.key.set()
                             continue
                     self.send(dict(op='frame',data=meta),data,(frame_protection,media_reset))
+                    last_sent, last_input = time.monotonic(), used
+                    ticks = getattr(read, 'ticks', None)
+                    if ticks != last_ticks or fresh_deadline is not None:
+                        last_ticks, changed_at = ticks, last_sent
                     fresh_deadline = None
 
 
