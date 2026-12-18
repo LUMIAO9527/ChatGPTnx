@@ -101,7 +101,7 @@ export function windows(socket,command,note){
 
   let moving=0,rtcLive=false,annex,offer;
   capability().then(value=>offer=value);
-  const player=playback(video,command,m=>present(m,true),m=>api.message(m),()=>{
+  const player=playback(video,command,(m,image)=>present(m,true,image),m=>api.message(m),()=>{
     if(rtcLive){frame=null;setLease(null)}
     rtcLive=false;
     note('已切换到兼容画面');
@@ -345,14 +345,6 @@ export function windows(socket,command,note){
     }
     control=m;
     const checking=m.masked&&m.checking&&!m.confirm&&!target&&m.state!=='TERMINATED';
-    if(checking&&rtcLive&&!video.hidden&&frame){
-      try{
-        const [x,y,w,h]=frame.contentRect;
-        canvas.width=w;canvas.height=h;
-        canvas.getContext('2d').drawImage(video,x,y,w,h,0,0,w,h);
-        canvas.hidden=false;
-      }catch{clearCanvas()}
-    }
     if(masked!==m.masked)player.mask(m.masked);
     masked=m.masked;
     if(masked){
@@ -414,16 +406,19 @@ export function windows(socket,command,note){
     frames=frame=null;active='';setLease(null);reset(disconnected);catalog.update(choices,selected);
     clearCanvas();stop.disabled=true;$('#hint').hidden=false;
   }
-  function present(meta,rtc){
+  function present(meta,rtc,image){
     if(!active||masked||!accepts(meta)||meta.protection<control?.protection)return;
-    if(rtc)boundary(meta);
     if(rtc){
+      if(!control||control.state==='TERMINATED'||meta.protection!==control.protection||
+          meta.mediaReset!==control.mediaReset)return;
+      boundary(meta);
       clearTimeout(watch);
-      const [w,h]=meta.encoded,[l,t,cw,ch]=meta.contentRect;
-      Object.assign(video.style,{left:-100*l/cw+'%',top:-100*t/ch+'%',width:100*w/cw+'%',height:100*h/ch+'%'});
+      const [l,t,w,h]=meta.contentRect;
+      if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
+      canvas.getContext('2d').drawImage(image,l,t,w,h,0,0,w,h);
     }
     rtcLive=rtc;
-    canvas.hidden=rtc;video.hidden=!rtc;$('#hint').hidden=true;
+    canvas.hidden=false;video.hidden=true;$('#hint').hidden=true;
     const continuing=screenLease&&screenLease.ws===frames&&screenLease.epoch===meta.epoch;
     const first=!continuing&&(!frame||frame.epoch!==meta.epoch);
     if(first){
@@ -440,7 +435,7 @@ export function windows(socket,command,note){
     view.frame({...meta,viewId:meta.depth?meta.viewId:active,depth:meta.depth||0});
     view.control(permitted);
     if(!privateMode&&!suspended&&control?.state!=='TERMINATED'&&(!control||control.protection===meta.protection))
-      catalog.snapshot(rtc?video:canvas,rtc?meta:{...meta,contentRect:null});
+      catalog.snapshot(canvas,{...meta,contentRect:null});
     if(first)badge();
     if(meta.targetId){
       if(!lease)painted(meta);
@@ -504,7 +499,11 @@ export function windows(socket,command,note){
   }
   function select(id){
     if(!choices.some(w=>w.id===id))return;
+    const picking=page.classList.contains('choosing');
     close();
+    if(picking&&!matchMedia('(prefers-reduced-motion: reduce)').matches)
+      $('#keys').animate([{transform:'translateY(5px)',opacity:.55},{transform:'none',opacity:1}],
+        {duration:130,easing:'ease-out'});
     if(id===active)return;
     selected=id;
     if(active)leave(false,true);

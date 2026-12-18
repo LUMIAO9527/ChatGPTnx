@@ -282,6 +282,21 @@ class Link:
             except queue.Full:
                 self.dead.set()
 
+    def write(self):
+        # Flush queued control traffic immediately instead of waiting for
+        # the receive loop's timeout. Only this thread writes to the websocket;
+        # the reader thread only receives.
+        while self.current():
+            try:
+                row = self.out.get(timeout=.1)
+            except queue.Empty:
+                continue
+            try:
+                self.ws.send(row)
+            except Exception:
+                self.dead.set()
+                return
+
     def sync(self):
         with self.owner.lock:
             if not self.current():
@@ -337,11 +352,10 @@ class Link:
         op,epoch = json.loads(self.ws.recv(timeout=4))
         require(op=='ready' and len(decode(epoch))==16)
         self.route.reason = 'ready'
+        threading.Thread(target=self.write,daemon=True).start()
         while self.current():
             self.sync()
             require(all(end>time.monotonic() for end in self.waiting.values()))
-            while not self.out.empty():
-                self.ws.send(self.out.get_nowait())
             try:
                 packet = self.ws.recv(timeout=.04)
             except TimeoutError:

@@ -185,7 +185,8 @@ struct Codec {
         buffer->Unlock(); check_hresult(hr);
         check_hresult(buffer->SetCurrentLength(length));
         check_hresult(sample->AddBuffer(buffer.get()));
-        sample->SetSampleTime(index*10000000/30);
+        const LONGLONG pts = index*10000000/30;
+        check_hresult(sample->SetSampleTime(pts));
         sample->SetSampleDuration(10000000/30);
         wait(need);
         if(index && (key || index%90==0)) option(CODECAPI_AVEncVideoForceKeyFrame,1);
@@ -211,6 +212,9 @@ struct Codec {
             if(hr==MF_E_TRANSFORM_NEED_MORE_INPUT){ wait(have); continue; }
             check_hresult(hr);
             if(!coded) throw hresult_error(E_FAIL);
+            LONGLONG actual{};
+            check_hresult(coded->GetSampleTime(&actual));
+            if(actual != pts) throw hresult_error(E_FAIL);
             QueryPerformanceCounter(&end);
             *us=(end.QuadPart-start.QuadPart)*1000000/freq.QuadPart;
             buffer=nullptr;

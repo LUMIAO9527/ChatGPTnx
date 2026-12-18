@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 from PIL import Image
 
 from test_remote_routes import fixture
+from nx import remote_media as media
 from nx import remote_input as inputs
 from nx import remote_rtc as rtc
 from nx import remote_stream as stream
@@ -686,6 +687,22 @@ class SeamlessWssTests(unittest.TestCase):
         self.errors.clear()
 
 
+class TextureTests(unittest.TestCase):
+    def test_retained_heartbeat_is_valid_after_five_seconds_only_for_same_fence(self):
+        old = (time.monotonic_ns() - 6_000_000_000) // 100
+        floor = (old - 1) * 100
+        self.assertTrue(media.valid_texture(old, floor, old))
+        self.assertFalse(media.valid_texture(old, floor, None))
+        self.assertFalse(media.valid_texture(old, old * 100, old))
+        self.assertFalse(media.valid_texture(old, floor, old + 1))
+        self.assertFalse(media.valid_texture(old + 1, floor, old))
+
+    def test_clock_rejects_future_and_equal_floor(self):
+        self.assertFalse(media.clock_plausible(51, 5000))
+        self.assertFalse(media.frame_is_fresh(50, 5000))
+        self.assertTrue(media.frame_is_fresh(51, 5099))
+
+
 class SeamlessRtcTests(unittest.TestCase):
     def setUp(self):
         self.active = {'hwnd': 901}
@@ -769,9 +786,20 @@ class SeamlessRtcTests(unittest.TestCase):
                 continue
             if row.get('op') == 'frame':
                 au_off = 4 + length
-                rows.append((row['data'], stamp,
+                rows.append((row['data'], stamp[0],
                              data[au_off + 4:]))
         return rows
+
+    def test_same_protection_reset_drops_old_queued_au(self):
+        proof = self.a.protection
+        reset = self.a.media_reset
+        self.peer.queue.put((b'old', (proof, reset)))
+        self.a.media_reset += 1
+        self.peer.queue.put((b'new', (proof, self.a.media_reset)))
+        self.peer.queue.put((b'control', None))
+        self.peer.drop_stale(proof)
+        self.assertEqual([row[0] for row in self.peer.queue.queue], [b'new', b'control'])
+        self.assertTrue(self.peer.key.is_set())
 
     def test_ordinary_focus_reuses_rtc_encoder_and_purges_old_queue(self):
         self.start()

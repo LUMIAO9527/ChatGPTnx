@@ -95,7 +95,7 @@ class Peer:
         """Atomically discard queued video frames from an older proof."""
         with self.queue.mutex:
             keep = [item for item in self.queue.queue
-                    if item[1] is None or item[1] == protection]
+                    if item[1] is None or item[1] == (protection,self.g.authority.media_reset)]
             dropped = len(self.queue.queue) - len(keep)
             if dropped:
                 self.queue.queue.clear()
@@ -133,7 +133,10 @@ class Peer:
                         data,stamp = self.queue.get(timeout=.1)
                     except queue.Empty:
                         continue
-                    if stamp and stamp!=self.g.authority.protection:
+                    a = self.g.authority
+                    with a.gate:
+                        stale = stamp and (stamp != (a.protection,a.media_reset) or not a.protection.safe)
+                    if stale:
                         self.key.set()
                         continue
                     proc.stdin.write(data)
@@ -284,18 +287,25 @@ class Peer:
                             drop_stale(cur)
                         next_frame = time.monotonic()
                         if not cur.safe:
-                            self.dead.wait(.01)
+                            with a.gate:
+                                a.gate.wait_for(lambda: a.protection != cur or a.media_reset != media_reset, .03)
                             continue
                         if not remote_media.set_fence(read, floor):
                             break  # old DLL or fence failure -> safe rebuild
                         frame_version = cur.version
                         frame_protection = cur
+                        verified_ticks = None
                         frame_floor = floor
                         fence_active = True
                         fresh_deadline = time.monotonic() + REUSE_GRACE
                         start = next_frame = time.monotonic()
                         continue
-                    if self.dead.wait(max(0,next_frame-time.monotonic())):
+                    # A focus event should interrupt cadence sleep immediately.
+                    delay = next_frame - time.monotonic()
+                    if delay > 0:
+                        with a.gate:
+                            a.gate.wait_for(lambda: a.protection != cur or a.media_reset != media_reset, delay)
+                    if self.dead.is_set():
                         return
                     with r.lock:
                         if r.grant is not g or g.epoch != epoch or g.item[0] != target or not g.bounds:
@@ -318,16 +328,14 @@ class Peer:
                         if fresh_deadline is not None and time.monotonic()>=fresh_deadline:
                             break  # no post-boundary frame -> rebuild
                         require(time.monotonic()-start<2)
-                        self.dead.wait(.005)
+                        time.sleep(.005)
                         continue
                     data,us = frame
                     if fence_active:
                         ticks = getattr(read,'ticks',None)
-                        if (not remote_media.frame_is_fresh(ticks, frame_floor)
-                                or not remote_media.clock_plausible(ticks)):
-                            if fresh_deadline is not None and time.monotonic()>=fresh_deadline:
-                                break
-                            continue
+                        if not remote_media.valid_texture(ticks, frame_floor, verified_ticks):
+                            break  # reopen on a timestamp fault
+                        verified_ticks = ticks
                     next_frame = max(next_frame+1/30,time.monotonic())
                     with r.lock:
                         require(r.grant is g and not r.changes and time.monotonic()<g.deadline
@@ -359,7 +367,7 @@ class Peer:
                         if not record_frame(g,count,time.monotonic(),frame_protection,60):
                             continue
                         meta = dict(epoch=g.epoch,frameId=count,size=size,client=bounds[1],
-                                    encoded=self.size,contentRect=rect,encodeUs=us,overlay=overlay,
+                                    mediaReset=media_reset,encoded=self.size,contentRect=rect,encodeUs=us,overlay=overlay,
                                     protection=frame_protection.version,confirm=a.confirm,
                                     **frame_fields(g,count))
                     # Revalidate immediately before enqueueing the frame.
@@ -378,7 +386,7 @@ class Peer:
                             a.block(focus=True)
                             self.key.set()
                             continue
-                    self.send(dict(op='frame',data=meta),data,frame_protection)
+                    self.send(dict(op='frame',data=meta),data,(frame_protection,media_reset))
                     fresh_deadline = None
 
 

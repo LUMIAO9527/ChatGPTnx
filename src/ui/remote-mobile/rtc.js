@@ -6,7 +6,7 @@ export function playback(video,command,display,deliver,fallback){
     if(!c)return;
     if(op)c.signal(op);
     current=null;clearTimeout(c.timer);clearTimeout(c.renew);
-    c.pc.close();video.srcObject=null;video.hidden=true;
+    c.still=null;c.pc.close();video.srcObject=null;video.hidden=true;
   }
   function fail(c,op='end'){
     if(current!==c)return;
@@ -39,7 +39,8 @@ export function playback(video,command,display,deliver,fallback){
       c.metadata.delete(stamp);
       c.live=true;
       timeout(c,4500);
-      display(meta);
+      display(meta,c.still||video);
+      c.still=null;
     }
     ctl.onmessage=e=>{
       if(c!==current)return;
@@ -51,12 +52,28 @@ export function playback(video,command,display,deliver,fallback){
     };
     pc.ontrack=e=>{
       if(c!==current)return;
+      // Limit receiver buffering across repeated pauses in a screen stream.
+      const receiver=e.receiver;
+      if(receiver){
+        try{if('jitterBufferTarget' in receiver)receiver.jitterBufferTarget=0}catch{}
+        try{if('playoutDelayHint' in receiver)receiver.playoutDelayHint=0}catch{}
+      }
       video.srcObject=new MediaStream([e.track]);
       video.play().catch(()=>fail(c));
       function rendered(_,meta){
         if(c!==current)return;
         if(meta.rtpTimestamp==null)return fail(c);
+        if(c.masked){video.requestVideoFrameCallback(rendered);return}
         c.shown=meta.rtpTimestamp;
+        c.still=null;
+        if(!c.masked&&!c.metadata.has(c.shown)){
+          // Late control metadata must never authorize a later video image.
+          const still=c.buffer??=document.createElement('canvas');
+          if(still.width!==video.videoWidth)still.width=video.videoWidth;
+          if(still.height!==video.videoHeight)still.height=video.videoHeight;
+          still.getContext('2d').drawImage(video,0,0);
+          c.still=still;
+        }
         present(c.shown);
         video.requestVideoFrameCallback(rendered);
       }
@@ -115,7 +132,11 @@ export function playback(video,command,display,deliver,fallback){
     },
     mask(value){
       if(!current)return;
-      if(value){video.hidden=true;clearTimeout(current.timer);current.metadata.clear()}
+      current.masked=value;
+      if(value){
+        current.shown=null;current.still=null;
+        if(current.buffer)current.buffer.width=0;
+        video.hidden=true;clearTimeout(current.timer);current.metadata.clear()}
       else timeout(current,4500);
     }
   };

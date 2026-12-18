@@ -201,15 +201,15 @@ class ControlTests(unittest.TestCase):
         ws = g.stream = Mock(session=self.s)
         self.s['channels']['/v2/control'] = object()
         g.frames.clear()
-        def encode(image,header,edge):
+        def encode(image,header,edge,*,with_status=False):
             if header['frameId']==1:
                 a.block()
                 a.publish(a.protection.version,42,False)
                 a.block()
                 a.publish(a.protection.version,42,True)
-                return b'unsafe'
+                return (b'unsafe', True) if with_status else b'unsafe'
             self.assertTrue(header['confirm'])
-            return b'safe'
+            return (b'safe', True) if with_status else b'safe'
         def ack(timeout):
             g.stream = None
             return '{"ack":2}'

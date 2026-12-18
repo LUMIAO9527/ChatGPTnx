@@ -24,7 +24,25 @@ def clock_plausible(ticks, now_ns=None):
     if type(ticks) is not int or ticks <= 0:
         return False
     now = time.monotonic_ns() if now_ns is None else now_ns
-    return abs(now - ticks * TICK_NS) <= CLOCK_TOLERANCE_NS
+    # WGC can timestamp a frame at the upcoming DWM presentation.
+    # Wait out a bounded lead instead of reopening a healthy capture.
+    lead = ticks * TICK_NS - now
+    if now_ns is None and 0 < lead <= 20_000_000:
+        time.sleep(lead / 1e9)
+        now = time.monotonic_ns()
+    return 0 <= now - ticks * TICK_NS <= CLOCK_TOLERANCE_NS
+
+
+def valid_texture(ticks, floor_ns, previous):
+    """Only a previously verified, unchanged texture can outlive the age limit."""
+    if not frame_is_fresh(ticks, floor_ns):
+        return False
+    if previous is not None:
+        if ticks == previous:
+            return True
+        if ticks < previous:
+            return False
+    return clock_plausible(ticks)
 
 
 def set_fence(owner, floor_ns):

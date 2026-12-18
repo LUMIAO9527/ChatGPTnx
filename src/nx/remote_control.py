@@ -224,7 +224,7 @@ class Authority:
     def status(self):
         with self.gate:
             return dict(state=self.state.value, generation=self.generation,
-                        revision=self.revision, protection=self.protection.version,
+                        revision=self.revision, protection=self.protection.version, mediaReset=self.media_reset,
                         masked=not self.protection.safe, confirm=self.confirm,
                         checking=self.checking and self.state != State.TERMINATED,
                         autoResume=self.auto_resume and self.state == State.LOCAL_READY and not self.confirm,

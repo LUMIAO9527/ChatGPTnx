@@ -38,7 +38,7 @@ for (const name of [...assets.keys()].sort()) {
   const bytes = assets.get(name).toString('latin1').replaceAll('\r\n', '\n');
   source.update(name + '\0').update(bytes, 'latin1').update('\0');
 }
-const complete = source.digest('hex') === '207e9655a3fcd5cf0f739d683765e021ada15dfc9da8d0869922549d68acbcf7';
+const complete = source.digest('hex') === '9b5950255351f21ebb986f88c8e8d3e7e5e72bcbcce653b610d4ab04f3bd532c';
 const assetError = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ChatGPTnx</title><main id="startup"><p>远控资源不完整，请稍后重试。首次连接请重新扫码。</p>

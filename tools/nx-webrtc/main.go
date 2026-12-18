@@ -18,9 +18,10 @@ import (
 
 	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
+	"github.com/pion/rtp"
+	"github.com/pion/rtp/codecs"
 	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v4"
-	"github.com/pion/webrtc/v4/pkg/media"
 )
 
 type message struct {
@@ -192,7 +193,7 @@ func transport(m message) (webrtc.SettingEngine, webrtc.Configuration, error) {
 
 func run(r io.Reader) error {
 	var pc *webrtc.PeerConnection
-	var track *webrtc.TrackLocalStaticSample
+	var track *webrtc.TrackLocalStaticRTP
 	var mu sync.Mutex
 	chans := map[string]*webrtc.DataChannel{}
 	var seed [4]byte
@@ -200,6 +201,8 @@ func run(r io.Reader) error {
 		return err
 	}
 	timestamp := binary.BigEndian.Uint32(seed[:])
+	var previous time.Time
+	packetizer := rtp.NewPacketizer(1200, 0, 0, &codecs.H264Payloader{}, rtp.NewRandomSequencer(), 90000)
 	for {
 		data, err := read(r, 65536)
 		if err != nil {
@@ -272,7 +275,7 @@ func run(r io.Reader) error {
 			if err = pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: m.SDP}); err != nil {
 				return err
 			}
-			track, err = webrtc.NewTrackLocalStaticSample(codec.RTPCodecCapability, "screen", "nx", webrtc.WithRTPTimestamp(timestamp))
+			track, err = webrtc.NewTrackLocalStaticRTP(codec.RTPCodecCapability, "screen", "nx")
 			if err != nil {
 				return err
 			}
@@ -313,6 +316,17 @@ func run(r io.Reader) error {
 			if err != nil {
 				return err
 			}
+			// Focus checks pause capture. Preserve those gaps on the 90 kHz
+			// clock and bind the proof to the actual outgoing RTP timestamp.
+			now := time.Now()
+			if !previous.IsZero() {
+				timestamp += uint32(max(int64(1), now.Sub(previous).Microseconds()*90/1000))
+			}
+			previous = now
+			packets := packetizer.Packetize(au, 0)
+			if len(packets) == 0 {
+				return invalid
+			}
 			meta, err := json.Marshal(struct {
 				Type      string          `json:"type"`
 				Timestamp uint32          `json:"rtpTimestamp"`
@@ -324,10 +338,12 @@ func run(r io.Reader) error {
 			if err = ctl.SendText(string(meta)); err != nil {
 				return err
 			}
-			if err = track.WriteSample(media.Sample{Data: au, Duration: 33333334 * time.Nanosecond}); err != nil {
-				return err
+			for _, packet := range packets {
+				packet.Timestamp = timestamp
+				if err = track.WriteRTP(packet); err != nil {
+					return err
+				}
 			}
-			timestamp += 3000
 		default:
 			return invalid
 		}

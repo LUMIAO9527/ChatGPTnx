@@ -145,6 +145,7 @@ class Video:
                         return  # old DLL or rejected fence -> safe rebuild
                     frame_version = cur.version
                     frame_protection = cur
+                    verified_ticks = None
                     frame_floor = floor
                     fence_active = True
                     fresh_deadline = time.monotonic() + REUSE_GRACE
@@ -192,11 +193,9 @@ class Video:
                         data, us = frame
                         if fence_active:
                             ticks = getattr(read,'ticks',None)
-                            if (not remote_media.frame_is_fresh(ticks, frame_floor)
-                                    or not remote_media.clock_plausible(ticks)):
-                                if fresh and time.monotonic() >= fresh_deadline:
-                                    return
-                                continue
+                            if not remote_media.valid_texture(ticks, frame_floor, verified_ticks):
+                                return  # reopen on a timestamp fault
+                            verified_ticks = ticks
                         key, data = access_unit(data)
                         require(key or not self.force)
                 except Exception:
