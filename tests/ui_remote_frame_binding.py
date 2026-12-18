@@ -130,8 +130,9 @@ def run(browser, enabled, retry=False, skew=False, continuity=False):
                 tap()
                 assert len(taps())==1
                 page.evaluate("m=>ctl.onmessage({data:JSON.stringify(m)})",
-                              dict(status,type='authority',state='CONTROLLING',revision=2,masked=True))
-                assert page.is_disabled('#keyboard') and not page.is_visible('canvas')
+                              dict(status,type='authority',state='CONTROLLING',revision=2,masked=True,checking=True))
+                assert page.is_disabled('#keyboard') and page.is_visible('canvas')
+                assert not page.is_visible('#authority')
                 # Direct touch can start on the local viewer while masked.
                 # Its release must not turn into a click on the new image.
                 pad=page.locator('#pad').bounding_box()
@@ -163,6 +164,17 @@ def run(browser, enabled, retry=False, skew=False, continuity=False):
                 assert page.is_disabled('#keyboard')
                 tap()
                 assert actions()==[first] and len(taps())==3
+                def local(state,rev):
+                    page.evaluate("m=>ctl.onmessage({data:JSON.stringify(m)})",
+                                  dict(status,type='authority',state=state,revision=rev,
+                                       generation=9,protection=5,autoResume=state=='LOCAL_READY'))
+                local('LOCAL_BUSY',6)
+                assert not page.is_visible('#authority') and page.is_disabled('#keyboard')
+                local('LOCAL_READY',7)
+                local('LOCAL_READY',7)
+                page.wait_for_timeout(120)
+                assert actions()==[first,dict(type='resume',automatic=True,windowId='fixture',
+                                              epoch='test',generation=9,protection=5,frameId=31)]
                 print('screen lease continuity, sequence and identity change passed')
                 return
             authority('LOCAL_READY',1)

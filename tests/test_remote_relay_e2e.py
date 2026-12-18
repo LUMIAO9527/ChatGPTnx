@@ -140,7 +140,11 @@ class Loopback(unittest.TestCase):
         self.assertFalse(r.auth.sessions)
         r.request('allow',dict(id=pending[0]['id'],write=True))
         page.wait_for_selector('#link.live')
+        # Opening the panel fetches a fresh status and replaces the cards.
+        # Wait for that render before clicking the synthetic account.
+        old_card = page.wait_for_selector('#panel .btn-sw',state='attached')
         page.click('#home')
+        page.wait_for_function('card=>!card.isConnected',arg=old_card)
         page.locator('#panel .btn-sw').first.click()
         r.bridge.switch.assert_not_called()
         page.click('#panel .btn-cfm-ok:visible')
@@ -207,6 +211,15 @@ class Loopback(unittest.TestCase):
             wait(lambda:grant.stream and grant.stream.rx>=2)
             wait(lambda:grant.lease is not None)
             self.assertIsInstance(grant.follow,Follow)
+            self.assertIs(r.grant,grant)
+            first = grant.lease
+            grant.authority.physical([('key',True)])
+            page.wait_for_selector('#keyboard:disabled')
+            self.assertIsNone(grant.lease)
+            self.assertFalse(page.is_visible('#authority'))
+            grant.authority.physical([('key',False)])
+            wait(lambda:grant.lease and grant.lease != first)
+            page.wait_for_selector('#keyboard:enabled')
             self.assertIs(r.grant,grant)
             old = r.routes['relay'].link
             old.ws.close()

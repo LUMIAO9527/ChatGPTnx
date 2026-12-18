@@ -40,11 +40,11 @@ class ControlTests(unittest.TestCase):
         a = self.a
         a.physical()
         generation = a.generation
-        self.now = 1_999_000_000
-        denial = self.command('resume')
-        self.assertEqual((denial['state'],denial['remainingMs']),('LOCAL_BUSY',1))
+        with a.gate:
+            a.ready()
+        self.assertTrue(a.status()['autoResume'])
+        self.assertEqual(a.status()['remainingMs'],0)
         self.assertEqual(self.command('acquire')['type'],'rejected')
-        self.now += 1_000_000
         with ThreadPoolExecutor(8) as pool:
             answers = list(pool.map(lambda _:self.command('resume',generation=generation),range(8)))
         self.assertEqual(sum(m['type']=='acquired' for m in answers),1)
@@ -53,6 +53,23 @@ class ControlTests(unittest.TestCase):
             self.assertEqual(self.command('tap',leaseId=self.first,seq=1)['type'],'rejected')
             dispatch.assert_not_called()
         self.assertEqual(self.command('resume')['type'],'rejected')
+
+    def test_auto_resume_never_moves_cursor_or_replays_old_input(self):
+        a = self.a
+        a.physical([('key',True)])
+        with patch.object(inputs,'check') as check, patch.object(inputs,'acquire') as activate:
+            self.assertEqual(self.command('resume',automatic=True)['type'],'rejected')
+            check.assert_not_called()
+            a.physical([('key',False)])
+            self.assertEqual(self.command('resume',automatic=True)['type'],'acquired')
+            check.assert_called_once()
+            activate.assert_not_called()
+        with patch.object(inputs,'execute') as dispatch:
+            for i in range(10000):
+                reply = self.command(('tap','move')[i%2],leaseId=self.first,seq=1,generation=1)
+                self.assertEqual(reply['type'],'rejected')
+            dispatch.assert_not_called()
+        self.assertEqual(self.g.seq,0)
 
     def test_raw_devices_holds_repeat_and_unknown(self):
         a = self.a
@@ -69,7 +86,6 @@ class ControlTests(unittest.TestCase):
         self.now += 3_000_000_000
         self.assertTrue(self.command('resume')['held'])
         raw(a,17,Keyboard(vk=65,flags=1))
-        self.now += 2_000_000_000
         self.assertEqual(self.command('resume')['type'],'acquired')
         raw(a,None,Mouse(buttons=0x400))
         self.assertEqual(a.reason,'source')
@@ -88,7 +104,7 @@ class ControlTests(unittest.TestCase):
         worker.start()
         try:
             self.assertTrue(sent.wait(3))
-            self.assertGreaterEqual(time.monotonic_ns()-a.last,2_000_000_000)
+            self.assertEqual(a.status()['remainingMs'],0)
             self.assertIsNone(self.g.lease)
         finally:
             self.remote.stop_window()
@@ -129,6 +145,24 @@ class ControlTests(unittest.TestCase):
         self.now += 3_000_000_000
         self.assertEqual(self.command('resume')['type'],'busy')
         self.assertEqual(self.a.state,State.TERMINATED)
+        self.assertIsNone(self.g.lease)
+
+    def test_focus_review_is_bounded_and_never_authorizes_input(self):
+        a = self.a
+        for hwnd in range(1,101):
+            a.block(focus=True)
+            self.assertTrue(a.status()['checking'])
+            self.assertFalse(a.protection.safe)
+            a.publish(a.protection.version,hwnd,True)
+            self.assertFalse(a.status()['masked'])
+            self.assertEqual(self.g.lease,self.first)
+        a.block(focus=True)
+        self.now += 1_500_000_000
+        a.watchdog()
+        self.assertFalse(a.status()['checking'])
+        self.assertTrue(a.status()['masked'])
+        a.publish(a.protection.version,42,False)
+        self.assertTrue(a.confirm)
         self.assertIsNone(self.g.lease)
 
     def test_gate_race_and_sensitive_pause(self):

@@ -144,7 +144,7 @@ class Video:
                     if target!=g.item[0] or gate != a.protection or epoch != g.epoch or not g.bounds:
                         return
                     if screen and not g.current_focus(gate):
-                        a.block()
+                        a.block(focus=True)
                         return
                     # Keep normal authorization, geometry and protection checks
                     # at poll cadence. Skips issue no proof and consume no ID.

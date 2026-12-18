@@ -263,7 +263,7 @@ class Peer:
                         if gate!=a.protection:
                             break
                         if screen and not g.current_focus(gate):
-                            a.block()
+                            a.block(focus=True)
                             break
                         require(geometry(target,size)==bounds)
                         g.sync_pause()

@@ -19,6 +19,7 @@ from .remote_windows import require, geometry, catalogue, Grant, unlocked, Displ
 
 def packet(image, header, edge):
     # Leave room for the authentication tag. Never queue a second frame.
+    image = image.copy()
     for size, quality in ((edge,75), (min(edge,960),60), (720,48), (480,40)):
         image.thumbnail((size,size))
         out = io.BytesIO()
@@ -225,13 +226,10 @@ class Streams:
                     if self.grant is g:
                         self.stop_window()
                 return
-            # Coalesce motion bursts, wake at the exact idle deadline even
-            # when no packets arrive. Never hold the gate during network I/O.
-            timeout = .055 if getattr(g,'follow',None) and status['masked'] else None
-            if status['state'] == State.LOCAL_BUSY and status['remainingMs'] and not status['masked']:
-                timeout = a.remaining()/1000
-            if a.changed.wait(timeout) and a.state == State.LOCAL_BUSY and a.protection.safe:
-                time.sleep(min(.04,a.remaining()/1000))
+            # A deferred mouse UP completes independently of this thread.
+            retry = status['masked'] and getattr(g,'follow',None) or (
+                status['state'] == State.LOCAL_BUSY and not status['held'] and not status['masked'])
+            a.changed.wait(.055 if retry else None)
 
     def window_choices(self,s):
         """Refresh the phone's window list. Never raise: the phone must see why.
@@ -291,7 +289,7 @@ class Streams:
                     return dict(type='rejected',error='cleanup_pending',seq=g.seq)
                 if type(msg.get('seq')) is int and msg['seq']==g.seq+1:
                     g.seq += 1
-                return dict(type='ack',gestureId=token,seq=g.seq)
+                return dict(type='ack',gestureId=token,seq=g.seq,generation=a.generation,leaseId=g.lease)
         follow = getattr(g,'follow',None)
         if kind in ('release','leave'):
             if follow and kind=='release' and (not follow.matches(msg) or msg.get('leaseId')!=g.lease):
@@ -319,7 +317,8 @@ class Streams:
         a = g.authority
         def reject(reason):
             return dict(type='rejected',windowId=g.wid,epoch=g.epoch,
-                        error=reason,seq=getattr(g,'seq',0),**remote_picker.fields(g),**a.status())
+                        error=reason,seq=getattr(g,'seq',0),requestGeneration=msg.get('generation'),
+                        **remote_picker.fields(g),**a.status())
 
         require(not self.changes and time.monotonic()<g.deadline and g.control and g.stream
                 and not s.get('windowsStopped') and a.state != State.TERMINATED)
@@ -344,7 +343,13 @@ class Streams:
                         or a.state != (State.LOCAL_READY if resume else State.VIEWING)):
                     return reject('unavailable')
             try:
-                inputs.acquire(g,(generation,protection))
+                if resume and msg.get('automatic'):
+                    # Never activate a window or reposition a physical cursor
+                    # just because the local user released a key.
+                    require(a.auto_resume and not a.confirm)
+                    inputs.check(g)
+                else:
+                    inputs.acquire(g,(generation,protection))
             except Exception:
                 return reject('focus') if screen or resume or follow else dict(type='focus')
             lease = a.issue(generation,protection,resume)
@@ -367,7 +372,7 @@ class Streams:
                         and msg.get('protection')==a.protection.version
                         and msg.get('mask_rev',a.protection.version)==a.protection.version
                         and fresh_frame(g,msg,a.protection,time.monotonic())):
-                    return dict(type='ack',gestureId=drag.token,seq=drag.seq)
+                    return dict(type='ack',gestureId=drag.token,seq=drag.seq,generation=a.generation,leaseId=g.lease)
         if (not g.lease or msg.get('leaseId') != g.lease or msg.get('epoch') != g.epoch
                 or msg.get('windowId') != g.wid or type(msg.get('seq')) != int
                 or msg['seq'] != g.seq+1):
@@ -377,7 +382,7 @@ class Streams:
             g.seq = msg['seq']
             return reject('invalid_text')
         receipt = (dict(windowId=g.wid,epoch=g.epoch,leaseId=g.lease,generation=a.generation,
-                        **follow.fields()) if follow else {})
+                        **follow.fields()) if follow else dict(generation=a.generation,leaseId=g.lease))
         try:
             if kind=='mouse_down':
                 receipt['gestureId'] = msg.get('gestureId')
@@ -528,7 +533,7 @@ class Streams:
                     if protection != a.protection or a.state == State.TERMINATED or g.pause != a.pause:
                         continue
                     if screen and not g.current_focus(protection):
-                        a.block()
+                        a.block(focus=True)
                         continue
                     if item != g.item or epoch != g.epoch:
                         require(time.monotonic()-start<3)

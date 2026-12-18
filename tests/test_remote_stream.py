@@ -12,6 +12,14 @@ VAULT = r'C:\Users\someone\Downloads\vault.exe'
 
 
 class StreamTests(unittest.TestCase):
+    def test_static_cache_recovers_resolution(self):
+        image = Image.new('RGB',(1920,1080))
+        for edge in (720,960,1280):
+            data = packet(image,{},edge)
+            length = int.from_bytes(data[:4],'big')
+            self.assertEqual(json.loads(data[4:4+length])['encoded'][0],edge)
+            self.assertEqual(image.size,(1920,1080))
+
     def test_empty_window_list_always_explains_itself(self):
         import time
         with fixture() as r:

@@ -72,7 +72,8 @@ class Authority:
         self.generation = 0
         self.lease = None
         self.held = set()
-        self.last = None
+        self.auto_resume = False
+        self.checking = False
         self.protection = Protection(0, True)
         self.reason = ''
         self.confirm = False
@@ -135,26 +136,26 @@ class Authority:
                     self.held.add(key)
                 else:
                     self.held.discard(key)
-            self.last = self.clock()
+            self.auto_resume = not unknown and (
+                self.state == State.CONTROLLING or
+                self.state in (State.LOCAL_BUSY, State.LOCAL_READY) and self.auto_resume)
             self.reason = 'source' if unknown else ''
             self.invalidate(State.PROTECTED_PAUSE if self.state == State.PROTECTED_PAUSE
                             else State.LOCAL_BUSY)
 
-    def remaining(self):
-        if self.last is None:
-            return 0
-        return max(0, (2_000_000_000 - (self.clock()-self.last) + 999_999)//1_000_000)
-
     def ready(self):
         if (self.state == State.LOCAL_BUSY and self.protection.safe
-                and not self.held and not self.remaining()):
+                and not self.held and not cleanup_pending()):
             self.update(State.LOCAL_READY)
 
-    def block(self):
+    def block(self, *, focus=False):
         with self.gate:
             if self.state == State.TERMINATED:
                 return
             self.end_drag()
+            # Only an ordinary focus event may keep the last authorized
+            # still visible. Startup, watchdog and privacy stops stay opaque.
+            self.checking = focus and (self.checking or self.protection.safe)
             self.protection = Protection(self.protection.version+1, False)
             self.update(self.state)
             self.inspect.set()
@@ -164,6 +165,7 @@ class Authority:
             if self.state == State.TERMINATED or self.protection.version != version:
                 return
             self.checked = self.clock()
+            self.checking = False
             if self.protection == Protection(version,safe,foreground) and safe:
                 return
             if not safe or foreground != self.protection.foreground:
@@ -177,21 +179,21 @@ class Authority:
                     self.confirm = True
                     self.invalidate(State.PROTECTED_PAUSE)
             elif self.state == State.PROTECTED_PAUSE:
-                self.update(State.LOCAL_BUSY if self.held or self.remaining() else State.VIEWING)
+                self.update(State.LOCAL_BUSY if self.held else State.VIEWING)
             else:
                 self.update(self.state)
 
     def watchdog(self):
         with self.gate:
             self.drag_watchdog()
-            if self.clock()-self.checked >= 1_500_000_000 and self.protection.safe:
+            if self.clock()-self.checked >= 1_500_000_000 and (self.protection.safe or self.checking):
                 self.block()
 
     def issue(self, generation, protection, resume):
         with self.gate:
             self.ready()
             if (self.protection != protection or not protection.safe or self.held
-                    or generation != self.generation or self.remaining()
+                    or generation != self.generation
                     or self.state != (State.LOCAL_READY if resume else State.VIEWING)):
                 return None
             if self.drag or cleanup_pending():
@@ -210,4 +212,6 @@ class Authority:
             return dict(state=self.state.value, generation=self.generation,
                         revision=self.revision, protection=self.protection.version,
                         masked=not self.protection.safe, confirm=self.confirm,
-                        remainingMs=self.remaining(), held=bool(self.held), reason=self.reason)
+                        checking=self.checking and self.state != State.TERMINATED,
+                        autoResume=self.auto_resume and self.state == State.LOCAL_READY and not self.confirm,
+                        remainingMs=0, held=bool(self.held), reason=self.reason)
