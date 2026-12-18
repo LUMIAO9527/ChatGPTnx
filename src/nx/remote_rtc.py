@@ -12,12 +12,14 @@ import win32api
 import win32job
 
 from .remote_control import State
+from . import remote_media
 from .remote_picker import frame_fields
 from .remote_h264 import encoder
 from .remote_windows import Display, require, geometry, record_frame
 
 LOW = (1056,704)
 HIGH = (1280,854)
+REUSE_GRACE = .40
 
 
 def worker(target):
@@ -88,6 +90,17 @@ class Peer:
             self.queue.put_nowait((record(row,au),stamp))
         except queue.Full:
             self.close()
+
+    def drop_stale(self, protection):
+        """Atomically discard queued video frames from an older proof."""
+        with self.queue.mutex:
+            keep = [item for item in self.queue.queue
+                    if item[1] is None or item[1] == protection]
+            dropped = len(self.queue.queue) - len(keep)
+            if dropped:
+                self.queue.queue.clear()
+                self.queue.queue.extend(keep)
+                self.key.set()
 
     def run(self):
         try:
@@ -230,25 +243,91 @@ class Peer:
             g.size,g.bounds = size,bounds
             epoch = g.epoch
             self.active = True
+        overlay = getattr(g,'overlay',False)
         while not self.dead.is_set():
-            gate = a.protection
+            with r.lock:
+                if r.grant is not g or g.epoch != epoch or g.item[0] != target:
+                    return
+                with a.gate:
+                    gate = a.protection
+                    media_reset = a.media_reset
             if not gate.safe:
                 self.dead.wait(.03)
                 continue
-            overlay = getattr(g,'overlay',False)
             with encoder(r.paths.resources,target.handle if screen else target,screen,self.size,overlay) as (read,rect):
+                fence = getattr(read,'fence',None)
+                fence_active = False
+                frame_version = gate.version
+                frame_protection = gate
+                frame_floor = 0
+                fresh_deadline = None
+                drop_stale = getattr(self,'drop_stale',None)
+                if callable(drop_stale):
+                    drop_stale(gate)
                 next_frame = start = time.monotonic()
-                while not self.dead.is_set() and gate==a.protection:
+                while not self.dead.is_set():
+                    with r.lock:
+                        if r.grant is not g or g.epoch != epoch or g.item[0] != target or not g.bounds:
+                            return
+                        with a.gate:
+                            cur = a.protection
+                            reset = a.media_reset
+                            floor = a.frame_floor_ns
+                            state = a.state
+                    require(state != State.TERMINATED)
+                    if reset != media_reset:
+                        # Hard boundary: exit and reopen capture/encoder.
+                        break
+                    if not cur.safe or cur.version != frame_version:
+                        self.key.set()
+                        if callable(drop_stale):
+                            drop_stale(cur)
+                        next_frame = time.monotonic()
+                        if not cur.safe:
+                            self.dead.wait(.01)
+                            continue
+                        if not remote_media.set_fence(read, floor):
+                            break  # old DLL or fence failure -> safe rebuild
+                        frame_version = cur.version
+                        frame_protection = cur
+                        frame_floor = floor
+                        fence_active = True
+                        fresh_deadline = time.monotonic() + REUSE_GRACE
+                        start = next_frame = time.monotonic()
+                        continue
                     if self.dead.wait(max(0,next_frame-time.monotonic())):
                         return
+                    with r.lock:
+                        if r.grant is not g or g.epoch != epoch or g.item[0] != target or not g.bounds:
+                            return
+                        with a.gate:
+                            cur = a.protection
+                            reset = a.media_reset
+                    if reset != media_reset:
+                        break
+                    if (not cur.safe or cur.version != frame_version
+                            or cur != frame_protection):
+                        self.key.set()
+                        continue
                     force = self.key.is_set()
                     self.key.clear()
+                    if fence_active and fresh_deadline is not None:
+                        force = True
                     frame = read(force)
                     if not frame:
+                        if fresh_deadline is not None and time.monotonic()>=fresh_deadline:
+                            break  # no post-boundary frame -> rebuild
                         require(time.monotonic()-start<2)
                         self.dead.wait(.005)
                         continue
                     data,us = frame
+                    if fence_active:
+                        ticks = getattr(read,'ticks',None)
+                        if (not remote_media.frame_is_fresh(ticks, frame_floor)
+                                or not remote_media.clock_plausible(ticks)):
+                            if fresh_deadline is not None and time.monotonic()>=fresh_deadline:
+                                break
+                            continue
                     next_frame = max(next_frame+1/30,time.monotonic())
                     with r.lock:
                         require(r.grant is g and not r.changes and time.monotonic()<g.deadline
@@ -260,22 +339,47 @@ class Peer:
                                 return
                         else:
                             g.check_identity()
-                        if gate!=a.protection:
+                        with a.gate:
+                            cur = a.protection
+                            reset = a.media_reset
+                        if reset != media_reset:
                             break
-                        if screen and not g.current_focus(gate):
+                        if not cur.safe or cur != frame_protection:
+                            self.key.set()
+                            continue
+                        if screen and not g.current_focus(cur):
                             a.block(focus=True)
-                            break
+                            self.key.set()
+                            continue
                         require(geometry(target,size)==bounds)
                         g.sync_pause()
                         g.bounds,g.size = bounds,size
                         count += 1
                         g.session['seen'] = time.time()
-                        if not record_frame(g,count,time.monotonic(),gate,60):
-                            break
+                        if not record_frame(g,count,time.monotonic(),frame_protection,60):
+                            continue
                         meta = dict(epoch=g.epoch,frameId=count,size=size,client=bounds[1],
                                     encoded=self.size,contentRect=rect,encodeUs=us,overlay=overlay,
-                                    protection=gate.version,confirm=a.confirm,**frame_fields(g,count))
-                    self.send(dict(op='frame',data=meta),data,gate)
+                                    protection=frame_protection.version,confirm=a.confirm,
+                                    **frame_fields(g,count))
+                    # Revalidate immediately before enqueueing the frame.
+                    with r.lock:
+                        if r.grant is not g or g.epoch != epoch or g.item[0] != target:
+                            return
+                        with a.gate:
+                            cur = a.protection
+                            reset = a.media_reset
+                        if reset != media_reset:
+                            break
+                        if not cur.safe or cur != frame_protection:
+                            self.key.set()
+                            continue
+                        if screen and not g.current_focus(cur):
+                            a.block(focus=True)
+                            self.key.set()
+                            continue
+                    self.send(dict(op='frame',data=meta),data,frame_protection)
+                    fresh_deadline = None
 
 
 def upgrade(owner,g,requested):

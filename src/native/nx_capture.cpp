@@ -33,12 +33,35 @@ struct Capture {
     std::shared_ptr<std::atomic_bool> closed = std::make_shared<std::atomic_bool>(false);
     event_token token{};
     int width{}, height{};
+    int64_t fence_ticks = 0;
     ~Capture() noexcept {
         try { if (token.value) item.Closed(token); } catch (...) {}
         try { if (session) session.Close(); } catch (...) {}
         try { if (pool) pool.Close(); } catch (...) {}
     }
 };
+
+// Return the latest queued frame strictly after the protected timestamp
+// fence, discarding older frames without exposing them to the caller.
+static bool take_latest_frame(Capture* c, Direct3D11CaptureFrame& out, int64_t& ticks) {
+    Direct3D11CaptureFrame latest{nullptr};
+    int64_t latest_ticks = 0;
+    for (;;) {
+        auto next = c->pool.TryGetNextFrame();
+        if (!next) break;
+        auto stamp = next.SystemRelativeTime().count();
+        if (stamp > c->fence_ticks) {
+            latest = next;
+            latest_ticks = stamp;
+        } else {
+            next.Close();
+        }
+    }
+    if (!latest) return false;
+    out = latest;
+    ticks = latest_ticks;
+    return true;
+}
 #define API extern "C" __declspec(dllexport)
 static_assert(sizeof(void*) == 8);
 API int abi_version() { return 2; }
@@ -99,9 +122,9 @@ API int read_latest(Capture* c, BYTE* buffer, size_t bytes, int* w, int* h, int6
     if (!dpi.previous) return -1;
     try {
         if (*c->closed || FAILED(c->device->GetDeviceRemovedReason())) return -1;
-        auto frame = c->pool.TryGetNextFrame();
-        if (!frame) return 0;
-        if (auto newer = c->pool.TryGetNextFrame()) frame = newer;
+        Direct3D11CaptureFrame frame{nullptr};
+        int64_t frame_ticks = 0;
+        if (!take_latest_frame(c, frame, frame_ticks)) return 0;
         auto size = frame.ContentSize();
         *w=size.Width; *h=size.Height;
         if (*w<=0 || *h<=0) return 0;
@@ -114,7 +137,7 @@ API int read_latest(Capture* c, BYTE* buffer, size_t bytes, int* w, int* h, int6
             c->width=*w; c->height=*h;
             return 0;
         }
-        *ticks=frame.SystemRelativeTime().count();
+        *ticks=frame_ticks;
         auto access=frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
         com_ptr<ID3D11Texture2D> texture;
         check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D),texture.put_void()));
@@ -134,6 +157,13 @@ API int read_latest(Capture* c, BYTE* buffer, size_t bytes, int* w, int* h, int6
         c->context->Unmap(c->staging.get(),0);
         return *c->closed ? -1 : 1;
     } catch (...) { return -1; }
+}
+// Optional ABI 2 extension. Older DLLs do not export this and callers must
+// fall back to reopening capture/encoder instead of reusing media.
+API int capture_set_fence(Capture* c, int64_t ticks) {
+    if (!c) return -1;
+    c->fence_ticks = ticks > 0 ? ticks : 0;
+    return 0;
 }
 API void close(Capture* c) { CaptureDpi dpi; delete c; RoUninitialize(); }
 

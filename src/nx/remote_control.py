@@ -63,8 +63,9 @@ def retry_up(release):
 
 
 class Authority:
-    def __init__(self, clock=time.monotonic_ns):
+    def __init__(self, clock=time.monotonic_ns, frame_clock=None):
         self.clock = clock
+        self.frame_clock = frame_clock or time.monotonic_ns
         self.gate = threading.Condition()
         self.changed = threading.Event()
         self.inspect = threading.Event()
@@ -72,6 +73,12 @@ class Authority:
         self.generation = 0
         self.lease = None
         self.held = set()
+        # Capture/encoder reuse is limited to ordinary focus checks on the
+        # same display. Any hard boundary advances media_reset, and every safe
+        # proof records the frame-clock floor below which WGC frames cannot be
+        # trusted as belonging to the new proof.
+        self.media_reset = 0
+        self.frame_floor_ns = 0
         self.auto_resume = False
         self.checking = False
         self.protection = Protection(0, True)
@@ -108,6 +115,7 @@ class Authority:
     def invalidate(self, state):
         self.end_drag()
         self.generation += 1
+        self.media_reset += 1
         self.lease = None
         self.update(state)
 
@@ -153,6 +161,10 @@ class Authority:
             if self.state == State.TERMINATED:
                 return
             self.end_drag()
+            if not focus:
+                # Startup, watchdog and privacy/follow stops are hard media
+                # boundaries; only an ordinary focus event may reuse media.
+                self.media_reset += 1
             # Only an ordinary focus event may keep the last authorized
             # still visible. Startup, watchdog and privacy stops stay opaque.
             self.checking = focus and (self.checking or self.protection.safe)
@@ -179,8 +191,10 @@ class Authority:
                     self.confirm = True
                     self.invalidate(State.PROTECTED_PAUSE)
             elif self.state == State.PROTECTED_PAUSE:
+                self.frame_floor_ns = self.frame_clock()
                 self.update(State.LOCAL_BUSY if self.held else State.VIEWING)
             else:
+                self.frame_floor_ns = self.frame_clock()
                 self.update(self.state)
 
     def watchdog(self):

@@ -41,6 +41,7 @@ struct Codec {
     RECT content{};
     LONGLONG index{};
     bool need=false, have=false;
+    int64_t last_ticks{};
 
 
     void option(const GUID& id, ULONG number, bool boolean=false) {
@@ -155,7 +156,7 @@ struct Codec {
         }
         flag=false;
     }
-    void convert(Capture* c,ID3D11Texture2D* source) {
+    void convert(Capture* c,ID3D11Texture2D* source,int64_t ticks) {
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC desc{};
         desc.ViewDimension=D3D11_VPIV_DIMENSION_TEXTURE2D;
         com_ptr<ID3D11VideoProcessorInputView> input;
@@ -164,6 +165,7 @@ struct Codec {
         stream.Enable=TRUE; stream.pInputSurface=input.get();
         check_hresult(vc->VideoProcessorBlt(processor.get(),view.get(),UINT(index),1,&stream));
         c->context->CopyResource(staging.get(),nv12.get());
+        last_ticks=ticks;
     }
     int encode(Capture* c, bool key, BYTE* output, DWORD capacity, int64_t* us) {
         com_ptr<IMFSample> sample;
@@ -238,16 +240,17 @@ API int h264_read_wss(Capture* c,nx::Codec* codec,BYTE* buffer,int capacity,int 
     *idle=0;
     try {
         if(*c->closed) return -1;
-        auto frame=c->pool.TryGetNextFrame();
-        if(frame){
-            if(auto next=c->pool.TryGetNextFrame()) frame=next;
+        Direct3D11CaptureFrame frame{nullptr};
+        int64_t ticks=0;
+        if(take_latest_frame(c,frame,ticks)){
             auto size=frame.ContentSize();
             if(size.Width!=c->width || size.Height!=c->height) return -1;
             auto access=frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
             com_ptr<ID3D11Texture2D> texture;
             check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D),texture.put_void()));
-            codec->convert(c,texture.get());
+            codec->convert(c,texture.get(),ticks);
         } else if(!codec->index) return 0;
+        else if(c->fence_ticks>0 && codec->last_ticks<=c->fence_ticks) return 0;
         else if(!key && !repeat){
             *idle=1;
             return 0;
@@ -260,4 +263,5 @@ API int h264_read(Capture* c,nx::Codec* codec,BYTE* buffer,int capacity,int key,
     return h264_read_wss(c,codec,buffer,capacity,key,us,1,&idle);
 }
 API const wchar_t* h264_name(nx::Codec* codec) { return codec->name; }
+API int64_t h264_last_ticks(nx::Codec* codec) { return codec ? codec->last_ticks : 0; }
 API void h264_close(nx::Codec* codec) { delete codec; }

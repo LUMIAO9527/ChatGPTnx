@@ -7,6 +7,7 @@ import struct
 import time
 
 from .remote_control import State
+from . import remote_media
 from .remote_picker import frame_fields
 from .remote_h264 import encoder, START, NO_SURFACE
 from .remote_windows import Display, require, record_frame
@@ -20,6 +21,7 @@ FPS = 18
 WINDOW = 3
 # Keep displayed frame proofs fresh (<2 s) even when WGC stops producing.
 HEARTBEAT = .70
+REUSE_GRACE = .40
 
 
 def offered(ws, hello):
@@ -86,10 +88,11 @@ class Video:
     def stream(self):
         r, g, ws = self.owner, self.g, self.ws
         a = g.authority
-        with r.lock:
+        with r.lock, a.gate:
             target = g.item[0]
             screen = isinstance(target, Display)
             gate, epoch = a.protection, g.epoch
+            media_reset = a.media_reset
         overlay = getattr(g,'overlay',False)
         if not gate.safe or not g.bounds:
             return
@@ -102,10 +105,53 @@ class Video:
                 self.failed = True
                 return
             idle_aware = getattr(read,'wss_idle',False) is True
+            fence = getattr(read,'fence',None)
+            fence_active = False
+            frame_version = gate.version
+            frame_protection = gate
+            frame_floor = 0
+            fresh_deadline = None
+            boundary_since = None
             sent_input = None
             while not self.failed:
-                if r.grant is not g or g.stream is not ws:
+                with r.lock:
+                    if r.grant is not g or g.stream is not ws:
+                        return
+                    with a.gate:
+                        cur = a.protection
+                        reset = a.media_reset
+                        floor = a.frame_floor_ns
+                        state = a.state
+                if reset != media_reset or state == State.TERMINATED:
                     return
+                if g.epoch != epoch or target != g.item[0] or not g.bounds:
+                    return
+                if not cur.safe or cur.version != frame_version:
+                    # Protection boundary: stop encoding and drain pending old
+                    # messages while the phone resets its decoder.
+                    self.force = True
+                    if boundary_since is None:
+                        boundary_since = time.monotonic()
+                    if self.pending:
+                        if time.monotonic() - boundary_since > 3:
+                            raise TimeoutError
+                        self.receive(wait=.02)
+                        continue
+                    if not cur.safe:
+                        next_frame = time.monotonic()
+                        time.sleep(.005)
+                        continue
+                    if not remote_media.set_fence(read, floor):
+                        return  # old DLL or rejected fence -> safe rebuild
+                    frame_version = cur.version
+                    frame_protection = cur
+                    frame_floor = floor
+                    fence_active = True
+                    fresh_deadline = time.monotonic() + REUSE_GRACE
+                    boundary_since = None
+                    sent_input = None
+                    start = next_frame = paid = time.monotonic()
+                    continue
                 if len(self.pending) >= WINDOW:
                     self.receive()
                     continue
@@ -113,21 +159,44 @@ class Video:
                 if self.pending and delay>0 and self.receive(delay):
                     continue
                 time.sleep(max(0, next_frame-time.monotonic()))
-                if r.grant is not g or g.stream is not ws or a.protection != gate or g.epoch != epoch:
+                with r.lock:
+                    if r.grant is not g or g.stream is not ws:
+                        return
+                    with a.gate:
+                        cur = a.protection
+                        reset = a.media_reset
+                    if (reset != media_reset or not cur.safe or cur != frame_protection
+                            or g.epoch != epoch or target != g.item[0]):
+                        continue
+                if r.grant is not g or g.stream is not ws:
                     return
                 captured = time.monotonic()
                 try:
                     used = getattr(g,'used',None)
                     repeat = self.force or captured-start>=HEARTBEAT or used!=sent_input
-                    frame = read(self.force,repeat=repeat) if idle_aware else read(self.force)
+                    fresh = fence_active and fresh_deadline is not None
+                    actual_repeat = repeat and not fresh
+                    if idle_aware:
+                        frame = read(self.force, repeat=actual_repeat)
+                    else:
+                        frame = read(self.force)
                     if frame is None:
+                        if fresh and time.monotonic() >= fresh_deadline:
+                            return  # no post-boundary frame; rebuild safely
                         require(time.monotonic()-start < 1)
                         time.sleep(.005)
                         continue
                     if frame is NO_SURFACE:
-                        require(idle_aware and not repeat)
+                        require(idle_aware and not actual_repeat)
                     else:
                         data, us = frame
+                        if fence_active:
+                            ticks = getattr(read,'ticks',None)
+                            if (not remote_media.frame_is_fresh(ticks, frame_floor)
+                                    or not remote_media.clock_plausible(ticks)):
+                                if fresh and time.monotonic() >= fresh_deadline:
+                                    return
+                                continue
                         key, data = access_unit(data)
                         require(key or not self.force)
                 except Exception:
@@ -141,11 +210,18 @@ class Video:
                             and ws.session['slot'] is ws.slot and not ws.session.get('windowsStopped'))
                     g.refresh()
                     g.sync_pause()
-                    if target!=g.item[0] or gate != a.protection or epoch != g.epoch or not g.bounds:
+                    with a.gate:
+                        cur = a.protection
+                        reset = a.media_reset
+                    if (target != g.item[0] or reset != media_reset or g.epoch != epoch
+                            or not g.bounds):
                         return
-                    if screen and not g.current_focus(gate):
+                    if not cur.safe or cur != frame_protection:
+                        self.force = True
+                        continue
+                    if screen and not g.current_focus(cur):
                         a.block(focus=True)
-                        return
+                        continue
                     # Keep normal authorization, geometry and protection checks
                     # at poll cadence. Skips issue no proof and consume no ID.
                     if frame is NO_SURFACE:
@@ -153,7 +229,7 @@ class Video:
                         continue
                     number = self.counter+1
                     meta = dict(version=2,video=PROTOCOL,codec=FORMAT,key=key,frameId=number,
-                                epoch=epoch,protection=gate.version,confirm=a.confirm,
+                                epoch=epoch,protection=frame_protection.version,confirm=a.confirm,
                                 size=g.size,client=g.bounds[1],encoded=SIZE,contentRect=rect,encodeUs=us,
                                 overlay=overlay,**frame_fields(g,number))
                     header = json.dumps(meta,separators=(',',':')).encode()
@@ -163,12 +239,23 @@ class Video:
                         self.failed = True
                         return
                     start = time.monotonic()
-                    if not record_frame(g,number,start,gate,12):
+                    if not record_frame(g,number,start,frame_protection,12):
                         return
                     ws.session['seen'] = time.time()
-                if (gate!=a.protection or epoch!=g.epoch or target!=g.item[0] or
-                        a.state==State.TERMINATED or r.grant is not g or g.stream is not ws):
-                    return
+                with r.lock:
+                    if r.grant is not g or g.stream is not ws:
+                        return
+                    with a.gate:
+                        cur = a.protection
+                        reset = a.media_reset
+                    if (not cur.safe or cur != frame_protection or reset != media_reset
+                            or epoch != g.epoch or target != g.item[0]
+                            or a.state == State.TERMINATED or r.changes
+                            or time.monotonic() >= g.deadline):
+                        continue
+                    if screen and not g.current_focus(cur):
+                        a.block(focus=True)
+                        continue
                 ws.send(packet)
                 self.pending.append((number,start))
                 self.counter = number
@@ -176,6 +263,7 @@ class Video:
                     self.last_key = number
                 sent_input = used  # sampled before encode, never swallow a concurrent action
                 self.force = False
+                fresh_deadline = None
                 # Bound both cadence and bytes. Never catch up by bursting.
                 paid = max(start-.20,paid) + cost/RATE
                 next_frame = max(captured+1/FPS,paid)
