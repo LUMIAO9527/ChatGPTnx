@@ -191,6 +191,10 @@ a.mainloop()
             machine.frames=observed
         trace(remote)
         page.on('websocket',lambda ws: (print('socket open',flush=True),ws.on('close',lambda _:print('socket close',flush=True))))
+        # Match the synthetic input transport: global desktop events do not
+        # belong to these windows. Follow.poll still validates identity and
+        # compares the selected HWND with the simulated foreground on every frame.
+        self.enterContext(patch('nx.remote_stream.observe'))
         foreground = [handles[0]]
         self.enterContext(patch('win32gui.GetForegroundWindow', lambda: foreground[0]))
         def activate(g, stamp):
