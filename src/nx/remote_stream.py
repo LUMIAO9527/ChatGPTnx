@@ -69,7 +69,7 @@ def window_rows(choices):
     return rows
 
 
-def encode_control(message):
+def encode_control(message,active=None):
     """Fit optional class icons after status, labels and the relay AES-GCM tag."""
     raw = json.dumps(message)
     limit = 32768 - 16  # ensure_ascii=True makes characters equal to wire bytes
@@ -78,11 +78,34 @@ def encode_control(message):
     rows = [dict(row) for row in message['windows']]
     size = len(raw)
     for row in reversed(rows):
-        if icon := row.pop('iconPng',None):
+        if 'iconPng' in row:
+            icon = row.pop('iconPng')
             size -= len(json.dumps({'iconPng':icon}))  # braces replaced by comma and space
             if size<=limit:
                 break
-    return json.dumps(dict(message,windows=rows))
+    if size<=limit:
+        return json.dumps(dict(message,windows=rows))
+
+    # A list can overflow even without icons. Keep complete records, including
+    # the live window (its omission tells the client to leave the stream).
+    envelope = dict(message,windows=[],truncated=True)
+    if active:
+        rows.sort(key=lambda row: row.get('id')!=active)
+    budget = limit-len(json.dumps(envelope))
+    if budget < (len(json.dumps(rows[0])) if rows else 0):
+        # Never advertise a partial account for switching.
+        status = dict(message.get('status',{}),accounts=[],usage=None,nextId=None)
+        envelope['status'] = status
+        budget = limit-len(json.dumps(envelope))
+    for row in rows:
+        cost = len(json.dumps(row)) + (2 if envelope['windows'] else 0)
+        if cost<=budget:
+            envelope['windows'].append(row)
+            budget -= cost
+    if budget<0:
+        # Malformed/oversized mandatory status: clear stale choices, fail closed.
+        return json.dumps(dict(type='list',windows=[],note='error',stopped=True))
+    return json.dumps(envelope)
 
 
 class Streams:
@@ -157,9 +180,9 @@ class Streams:
         s = ws.session
         # Relay encryption increments a per-channel nonce on every send.
         writer = threading.Lock()
-        def send(message):
+        def send(message,active=None):
             with writer:
-                ws.send(encode_control(message))
+                ws.send(encode_control(message,active))
 
         last = None
         refresh = scan = 0
@@ -195,7 +218,7 @@ class Streams:
                 refresh = time.monotonic()+1
             key = (state,status['revision'])
             if key!=last:
-                send(dict(state,status=status))
+                send(dict(state,status=status),g.wid if shared else None)
                 last = key
             try:
                 msg = json.loads(ws.recv(timeout=6))

@@ -11,7 +11,7 @@ CASES = [
  await new Promise(r=>setTimeout(r,80));
  return document.querySelector('#sheet .status-dock')?.textContent.includes('准备中');
 }'''),
-('status/dismiss-does-not-ack-unrelated-resume', 'scenario=resume-failed', r'''async()=>{
+('status/dismiss-does-not-ack-unrelated-resume', 'scenario=resume-failed&open=detail', r'''async()=>{
  const real=NXDemo.call;let seen=0;
  NXDemo.call=async(m,...a)=>{
    if(m==='mark_resume_seen')seen++;
@@ -25,14 +25,14 @@ CASES = [
  const dock=document.querySelector('.status-dock'),list=document.querySelector('.account-list');
  const size=()=>[list.scrollHeight,list.clientHeight,list.scrollTop].join(),before=size();
  document.querySelector('[data-action=refresh]').click();
- if(dock.hidden||!dock.textContent.includes('刷新'))return false;
+ if(!dock.hidden||!document.querySelector('.refresh-status .spinner'))return false;
  await new Promise(r=>setTimeout(r,80));
- if(!dock.textContent.includes('准备中')||size()!==before)return false;
+ if(!dock.hidden||!document.querySelector('.refresh-status').textContent.includes('准备中')||size()!==before)return false;
  if(document.querySelectorAll('.refresh-status .spinner').length!==1||dock.querySelector('.spinner'))return false;
  await new Promise(r=>setTimeout(r,600));await NXPreview.refresh();
  return dock.textContent.includes('已刷新')&&size()===before&&dock===document.querySelector('.status-dock');
 }'''),
-('status/refresh-event-identity', '', r'''async()=>{
+('status/refresh-event-identity', 'open=detail', r'''async()=>{
  const real=NXDemo.call,dock=document.querySelector('.status-dock');
  let op={kind:'refresh',phase:'准备中',id:'a'},error=null;
  NXDemo.call=async(m,...a)=>{const d=await real(m,...a);return m==='get_data'?{...d,operation:structuredClone(op),last_error:error,last_result:error}:d;};

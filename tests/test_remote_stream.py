@@ -74,6 +74,27 @@ class StreamTests(unittest.TestCase):
         self.assertNotIn('iconPng',result['windows'][-1])
         self.assertIn('iconPng',rows[-1])
 
+    def test_iconless_overflow_preserves_active_window_and_complete_rows(self):
+        import json
+        from nx.remote_stream import encode_control
+        rows = [dict(id=str(i),label='窗口'*25) for i in range(200)]
+        state = dict(type='list',windows=rows,status=dict(accounts=[]))
+        raw = encode_control(state,'199')
+        self.assertLessEqual(len(raw.encode())+16,32768)
+        result = json.loads(raw)
+        self.assertTrue(result['truncated'])
+        self.assertIn(rows[-1],result['windows'])
+        self.assertTrue(all(row in rows for row in result['windows']))
+        self.assertEqual(rows[0]['id'],'0')
+        state['status']['accounts'] = ['x'*40000]
+        result = json.loads(encode_control(state,'199'))
+        self.assertEqual(result['status']['accounts'],[])
+        self.assertIn(rows[-1],result['windows'])
+        state['status']['current'] = 'x'*40000
+        result = json.loads(encode_control(state,'199'))
+        self.assertTrue(result['stopped'])
+        self.assertEqual(result['windows'],[])
+
     def test_icons_follow_catalogue_permission_and_expire_with_targets(self):
         item = (11,1,4242,0,'Terminal',TERMINAL)
         with fixture() as r, patch('nx.remote_stream.unlocked'), patch(

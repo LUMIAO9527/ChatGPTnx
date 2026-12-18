@@ -758,10 +758,29 @@ html,body,:root[data-appearance="dark"] body {background:var(--bg)}
   #resumeCard {padding:16px;gap:16px}
 }
 @container (min-width:680px) and (orientation:landscape) {
-  #viewHubHome:has(#resumeCard:not([hidden])) {display:grid;grid-template-columns:minmax(0,1.14fr) minmax(0,1fr);align-content:start;align-items:start;gap:12px}
+  #viewHubHome:has(#resumeCard:not([hidden])) {display:grid;grid-template-columns:minmax(0,1.14fr) minmax(0,1fr);align-content:start;align-items:start;grid-template-rows:max-content auto;gap:12px}
   #choices:has(#resumeCard:not([hidden])) {display:contents}
   #resumeCard {grid-row:1/3;gap:8px}
   #primary {grid-column:2;grid-row:1}
   #switchList {grid-column:2;grid-row:2}
   .preview {height:clamp(100px,calc(100cqh - 222px),330px)}
+}
+
+@container (min-width:900px) and (min-height:600px) and (orientation:landscape) {
+  #hubShell .hub-head,#viewHubHome {max-width:1120px}
+  #hubShell .hub-head {height:84px;padding-block:20px}
+  #viewHubHome:has(#resumeCard:not([hidden])) {
+    grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);
+    grid-template-rows:max-content 1fr;gap:22px;
+  }
+  #resumeCard {padding:18px;gap:18px}
+  #resumeCard:has(.preview) {align-self:stretch;max-height:780px}
+  #resumeCard .preview {flex:1 0 auto}
+  .preview {height:clamp(250px,min(58cqh,47cqw),580px)}
+  .hero-actions button {height:52px}
+  .quota-strip {padding:22px;gap:20px}
+  #viewHubHome:has(.preview) #switchList:has(.win-row:nth-child(3)) {align-self:stretch;max-height:630px}
+  #switchList:has(.win-row:nth-child(3)) :is(.win-section,.win-list,.win-row) {flex:1 0 auto}
+  .win-row {min-height:clamp(66px,11cqh,96px)}
+  .win-row .target-name,.hero-meta-row .target-name {font-size:16px}
 }

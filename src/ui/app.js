@@ -101,8 +101,10 @@
   function selectStatus(surface){
     if(bridgeError)return {key:'bridge:'+bridgeId,bar:statusBar({text:'本地连接中断 · 点击重新连接',tone:'warning',action:'refresh-state'})};
     const op=data.operation;
+    if(surface===home&&surface.querySelector('.refresh-status')&&
+       (op?.kind==='refresh'||controlOperation?.method==='refresh'))return null;
     if(op?.kind==='refresh'&&!op.background)
-      return {key:'operation:'+op.id,bar:statusBar({text:op.phase==='准备中'?'准备中…':op.phase||'正在刷新账号状态…',tone:surface.querySelector('.refresh-status .spinner')?'neutral':'progress',symbol:'clock'})};
+      return {key:'operation:'+op.id,bar:statusBar({text:op.phase==='准备中'?'准备中…':op.phase||'正在刷新账号状态…',tone:'progress'})};
     if(controlOperation&&!controlOperation.id)return {key:controlOperation.key,bar:statusBar({text:controlOperation.text,tone:'progress'})};
     if(notification)return {key:notification.key,temporary:true,bar:statusBar({...notification,action:'feedback-details'})};
     const contextual=surface.querySelector('template.status-source')?.dataset.default;
@@ -200,8 +202,9 @@
     return `<button class="row" data-action="detail" data-email="${esc(a.email)}">${avatar(a)}<span class="meta"><strong class="account-name" title="${esc(name(a))}">${esc(name(a))}</strong><small>${esc(plan(a.plan))}</small></span>${quotaColumns(a)}</button>`;
   }
   function footer() {
-    const refreshing=data.operation?.kind==='refresh';
-    return `<footer data-action-rail class="footer slim">${actionButton({content:icon('refresh',refreshing?'spinner':'')+`<span>${age(data.updated)}</span>`,action:'refresh',label:'刷新全部额度',className:'refresh-status',attrs:disabled()})}${actionButton({content:icon('plus')+'添加账号',action:'add',className:'add',attrs:disabled()})}</footer>`;
+    const refreshing=data.operation?.kind==='refresh'||controlOperation?.method==='refresh';
+    const progress=data.operation?.phase==='准备中'?'准备中…':'刷新中…';
+    return `<footer data-action-rail class="footer slim">${actionButton({content:icon('refresh',refreshing?'spinner':'')+`<span aria-live="polite">${refreshing?progress:age(data.updated)}</span>`,action:'refresh',label:'刷新全部额度',className:'refresh-status',attrs:disabled()})}${actionButton({content:icon('plus')+'添加账号',action:'add',className:'add',attrs:disabled()})}</footer>`;
   }
   const quotaValue=(a,minutes)=>remainingFor(a,minutes) ?? -1;
   const resetValue=(a,minutes)=>displayWindows(a).find(w=>duration(w)===minutes)?.resets_at ?? Number.MAX_SAFE_INTEGER;

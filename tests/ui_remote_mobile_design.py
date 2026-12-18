@@ -340,6 +340,10 @@ def home_states(browser, out):
             page.set_viewport_size(dict(width=width,height=height))
             page.wait_for_timeout(160)
             assert page.evaluate("viewHubHome.scrollWidth===viewHubHome.clientWidth")
+            if width==1024 and height==768:
+                assert page.evaluate('''switchList.getBoundingClientRect().top-primary.getBoundingClientRect().bottom<30''')
+                assert page.evaluate('''Math.abs(resumeCard.getBoundingClientRect().bottom-
+                    switchList.getBoundingClientRect().bottom)<2''')
             page.evaluate('viewHubHome.scrollTop=0')
             page.screenshot(path=out/f'home-{width}x{height}.png')
             page.evaluate('viewHubHome.scrollTop=viewHubHome.scrollHeight')
@@ -362,6 +366,8 @@ def home_states(browser, out):
         assert page.inner_text('#permission')=='已停止'
         send(type='list',supported=True,windows=rows[:1],status=status)
         assert page.inner_text('.cta-continue')=='进入整屏'
+        page.wait_for_selector('#notice',state='hidden')
+        page.screenshot(path=out/'home-screen-only.png')
         send(type='list',supported=True,windows=[],note='empty',status=status)
         assert page.is_visible('#stateCard') and page.is_visible('#primary')
         assert not page.is_visible('#choices') and page.is_visible('#refresh')

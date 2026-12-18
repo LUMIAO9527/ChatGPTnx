@@ -568,7 +568,7 @@ export function windows(socket,command,note){
       catalog.update(choices,selected);
       keyboardUI.option(m.autoEnter);
       finishList(!choices.length?(reasons[m.note]||reasons.empty):m.stopped?reasons.stopped:m.supported
-        ?'请选择窗口'
+        ?m.truncated?'列表过长，仅显示部分内容':'请选择窗口'
         :reasons.console_only);
       if(!lease)setLease(null);
     }
