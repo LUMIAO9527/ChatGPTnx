@@ -38,7 +38,7 @@ export function annexPlayer(ack,valid,draw){
   }
   function init(meta){
     const current=new VideoDecoder({
-      error(){if(decoder===current)reset('jpeg')},
+      error(){if(decoder===current)reset(last==null?undefined:'jpeg')},
       output(image){
         if(decoder!==current){image.close();return}
         const id=Math.round(image.timestamp/55556),row=pending.get(id);
@@ -57,12 +57,18 @@ export function annexPlayer(ack,valid,draw){
     decoder=current;epoch=meta.epoch;protection=meta.protection;
     current.configure(config);
   }
+  function prepare(meta){
+    // Configure an empty decoder during the capture fence. It has no pixel
+    // history and still needs a key frame from this exact epoch and boundary.
+    if(disabled||decoder||!epoch||epoch!==meta.epoch)return;
+    try{init(meta)}catch{reset()}
+  }
   function push(meta,bytes){
     const id=meta.frameId;
     if(disabled){ack(id,'jpeg');return}
     if(!valid(meta)){reset('idr');ack(id,'idr');return}
-    if(decoder&&(epoch!==meta.epoch||protection!==meta.protection||id!==last+1))reset('idr');
-    if(!decoder&&!meta.key){ack(id,'idr');return}
+    if(decoder&&(epoch!==meta.epoch||protection!==meta.protection||(last!=null&&id!==last+1)))reset('idr');
+    if((!decoder||last==null)&&!meta.key){ack(id,'idr');return}
     pending.set(id,{meta});last=id;
     try{
       if(meta.video!==protocol||meta.codec!==config.codec||pending.size>3)throw Error();
@@ -72,7 +78,7 @@ export function annexPlayer(ack,valid,draw){
         timestamp:id*55556,duration:55556,data:bytes}));
     }catch{reset('jpeg')}
   }
-  return {push,reset};
+  return {push,reset,prepare};
 }
 
 export function windows(socket,command,note){
@@ -359,7 +365,12 @@ export function windows(socket,command,note){
       if(!checking)clearCanvas();
     }
     if(m.state!=='CONTROLLING')setLease(null);
-    else syncScreenLease();
+    else{
+      syncScreenLease();
+      // The host can coalesce a quick focus check into one safe update.
+      // Prepare only after the continuing screen lease has paused input.
+      if(screenLease?.paused&&!masked)annex?.prepare(m);
+    }
     const ready=m.state==='LOCAL_READY';
     const manual=m.state==='VIEWING'&&(m.confirm||attempt?.retry);
     resume.hidden=masked||!(ready||manual);
