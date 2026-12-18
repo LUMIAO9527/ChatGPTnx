@@ -19,13 +19,21 @@ class StreamTests(unittest.TestCase):
         image.paste(Image.frombytes('L',(1920,height),noise))
         return image
 
-    def test_oversized_jpeg_retries_direct_960_at_same_quality(self):
+    def test_oversized_jpeg_preserves_bounded_q60_retry(self):
+        import io
         image = self.textured_image(800)
-        direct = packet(image,{},960)
-        high = packet(image,{},1280)
+        high, fitted = packet(image,{},1280,with_status=True)
+        self.assertFalse(fitted)
         self.assertLessEqual(len(high)+16,256*1024)
-        self.assertEqual(json.loads(direct[4:4+int.from_bytes(direct[:4],'big')])['encoded'],[960,540])
-        self.assertTrue(high==direct, 'fallback must match a single 960 Q75 resize from source')
+        end = 4+int.from_bytes(high[:4],'big')
+        self.assertEqual(json.loads(high[4:end])['encoded'],[960,540])
+        expected = image.copy()
+        expected.thumbnail((1280,1280))
+        expected.thumbnail((960,960))
+        out = io.BytesIO()
+        expected.save(out,'JPEG',quality=60)
+        self.assertEqual(high[end:],out.getvalue())
+        self.assertEqual(image.size,(1920,1080))
 
     def static_stream(self, delays, image=None):
         from contextlib import nullcontext
@@ -46,7 +54,7 @@ class StreamTests(unittest.TestCase):
         def advance(seconds):
             nonlocal now
             now += seconds
-            self.assertLess(now,130)
+            self.assertLess(now,140)
         clock.sleep.side_effect = advance
         sent = []
         def send(data):
@@ -68,27 +76,26 @@ class StreamTests(unittest.TestCase):
             Streams.frames(r,ws,{'windowId':'w'})
         return sent
 
-    def test_static_jpeg_restores_on_heartbeat_with_fast_ack(self):
-        sent = self.static_stream([.04]*4)
-        self.assertEqual([w for _,w in sent],[960,1280,1280,1280])
+    def test_static_jpeg_requires_sustained_fast_ack(self):
+        sent = self.static_stream([.04]*47)
+        self.assertEqual([w for _,w in sent],[960]*46+[1280])
         for (a,_),(b,_) in zip(sent,sent[1:]):
             self.assertAlmostEqual(b-a,.75,delta=.016)
 
-    def test_static_jpeg_limits_slow_ack_and_cools_failed_probe(self):
+    def test_late_bandwidth_drop_after_upshift(self):
+        sent = self.static_stream([.04]*46+[.493,.657,.04])
+        self.assertEqual([w for _,w in sent[-4:]],[960,1280,960,720])
+
+    def test_static_jpeg_limits_slow_ack(self):
         sent = self.static_stream([.04,.55]+[.04]*8)
-        widths = [w for _,w in sent]
-        self.assertEqual(widths[:4],[960,1280,720,960])
-        self.assertNotIn(1280,widths[2:8])
-        self.assertEqual(widths[-1],1280)
+        self.assertEqual([w for _,w in sent],[960,960,720]+[960]*7)
         self.assertEqual([w for _,w in self.static_stream([.12,.2,.6,.6])],[960,960,960,720])
 
-    def test_static_jpeg_byte_budget_and_probe_cooldown(self):
-        # Dense: even the projection is too expensive. Medium: actual high
-        # packet exceeds 200 kB despite the optimistic area projection.
+    def test_static_jpeg_byte_budget(self):
         dense = self.static_stream([.02]*4,self.textured_image(800))
         self.assertEqual([w for _,w in dense],[960]*4)
         medium = self.static_stream([.02]*5,self.textured_image(550))
-        self.assertEqual([w for _,w in medium],[960,1280,960,960,960])
+        self.assertEqual([w for _,w in medium],[960]*5)
 
     def test_static_cache_recovers_resolution(self):
         image = Image.new('RGB',(1920,1080))
