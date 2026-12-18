@@ -44,10 +44,18 @@ export function render(s,write,post,refresh){
     ...(a?.windows||[]).map(w=>el('tag ok',w.label+' '+percent(w))),
     button('btn-soft','账号详情',()=>$('#ovTabAcct').click()));
   function dashboard(panel,overview){
+    // The tab refresh and the catalogue can deliver the same revision while
+    // a tap is in flight. Keep confirmation only for this unchanged account set.
+    if(write&&!s.switching.active&&s.revision!=null&&panel.dataset.revision===String(s.revision)
+       &&panel.querySelector('.confirm-bar:not([hidden])'))return;
+    panel.dataset.revision=String(s.revision);
     const hero=el('card','','article'),top=el('acct-top'),name=el(''),tags=el('acct-tags');
     if(a)tags.append(el('tag ok','当前主用'),el('tag',a.plan||'—'));
     name.append(el('acct-title',a?.name||'暂无主用账号'),tags);
-    const sync=button('btn-refresh','刷新',refresh);
+    const sync=button('btn-refresh','刷新',async()=>{
+      sync.disabled=true;sync.classList.add('spin');
+      try{await refresh()}finally{sync.disabled=false;sync.classList.remove('spin')}
+    });
     sync.prepend($('#refresh svg').cloneNode(true));
     top.append(name,sync);
     const stack=el('q-stack');
@@ -93,11 +101,18 @@ export function render(s,write,post,refresh){
     line.append(desc,toggle);card.append(line);
     panel.append(card);
     if(overview){
-      const compact=hero.cloneNode(true),next=s.accounts.find(o=>o.id===s.nextId);
-      compact.querySelector('.btn-refresh').replaceWith(button('btn-soft','切号  ›',()=>$('#home').click()));
-      compact.querySelector('.acct-top').prepend(el('avatar',Array.from(a?.name||'—')[0]));
-      compact.querySelector('.acct-tags').replaceChildren(el('target-sub',a?'正在使用'+(next?' · 下一棒 '+next.name:''):'暂无账号'));
-      compact.querySelector('.acct-title').append(el('tag',a?.plan||'—'));
+      const compact=el('glass-panel quota-strip'),row=el('qs-top'),bars=el('qs-bars');
+      row.append(el('qs-avatar',Array.from(a?.name||'—')[0]),el('qs-name',a?.name||'暂无账号'));
+      if(a?.plan)row.append(el('qs-plan',a.plan));
+      row.append(button('qs-switch','切号  ›',()=>$('#home').click()));
+      for(const label of ['5h','周']){
+        const w=a?.windows?.find(item=>item.label===label);
+        const metric=el('qs-metric'),head=el('qs-metric-row'),track=el('qs-track'),fill=el('qs-fill');
+        head.append(el('qs-label',label+' 剩余'),el('qs-val',percent(w)));
+        fill.style.width=Number.isFinite(w?.remaining)?Math.max(0,Math.min(100,w.remaining))+'%':'0';
+        track.append(fill);metric.append(head,track);bars.append(metric);
+      }
+      compact.append(row,bars);
       $('#primary').replaceChildren(compact);
     }
   }

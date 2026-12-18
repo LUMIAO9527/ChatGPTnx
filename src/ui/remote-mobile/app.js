@@ -83,7 +83,7 @@ function tab(show){
   $('#home').hidden=!show;
   $('.hub-brand').hidden=!show;
   $('#consoleTitle').hidden=show;
-  if(show)$('#hubTitle').after($('#link'));
+  if(show)$('.device-title-row').after($('#link'));
   else $('#consoleTitle').after($('#link'));
   if(online){if(show)win.open();else refreshStatus()}
 }
@@ -95,6 +95,7 @@ function disconnect(s,again){
   win.leave(true);ws=null;online=false;
   clearInterval(ping);clearTimeout(retry);
   s?.close();
+  $('#permission').hidden=true;
   $('#link span:last-child').textContent='离线';$('#link').classList.remove('live');
   if(last&&session)status(last);
   if(again&&!document.hidden){note('连接已断开，正在重连…');retry=setTimeout(recover,400)}
@@ -114,10 +115,18 @@ function connect(){
       if(!online&&last)note('连接已恢复');
       if(!online&&!$('#screen').hidden)win.open();
       online=true;
-      $('#link span:last-child').textContent='已连接'+(route()?' · '+route():'');
+      $('#link span:last-child').textContent=route()||'已连接';
+      $('#permission').hidden=false;
+      $('#permission').textContent=session.write?'可控制':'仅查看';
       $('#link').classList.add('live');
       status(m.status);
     }
+    if(m.type==='revoked'||m.stopped){
+      $('#permission').textContent='已停止';
+      // A revoke can race the leave acknowledgement after the hub reopens.
+      $('#screen').dispatchEvent(new Event('clearpreview'));
+    }
+    else if(m.type==='list'&&m.supported===false)$('#permission').textContent='仅控台';
     win.message(m);
   };
   let sent=0;
