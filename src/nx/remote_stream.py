@@ -14,7 +14,7 @@ from . import remote_input as inputs, remote_rtc as rtc
 from .remote_capture import capture, supports_overlay
 from . import remote_wss_video, remote_picker, remote_cursor
 from .remote_auth import token
-from .remote_windows import require, geometry, catalogue, Grant, unlocked, Display, FRAME_BINDING, record_frame, fresh_frame
+from .remote_windows import require, geometry, catalogue, window_icon, Grant, unlocked, Display, FRAME_BINDING, record_frame, fresh_frame
 
 
 def packet(image, header, edge):
@@ -149,6 +149,7 @@ class Streams:
         refresh = scan = 0
         with self.lock:
             s['notify'] = send
+            s.pop('icons',None)
             s.pop('choices',None)
             s.pop('windowsNote',None)
         while True:
@@ -164,6 +165,9 @@ class Streams:
                     choices = self.window_choices(s)
                     scan = time.monotonic()+3
                 rows = window_rows(choices)
+                for row in rows:
+                    if icon := s.get('icons',{}).get(row['id']):
+                        row['iconPng'] = icon
                 state = dict(type='list', **session_fields(s.get('mode')), windows=rows, autoEnter=s['autoEnter'],
                              supported=self.supported, controlled=bool(shared and g.lease),
                              stopped=bool(s.get('windowsStopped')),
@@ -257,6 +261,15 @@ class Streams:
             choices, note = {}, 'locked'
         except Exception:
             choices, note = {}, 'error'
+        # Bound the encrypted list size and never retain withdrawn targets.
+        icons, budget = {}, 32768
+        for key,item in choices.items():
+            if not isinstance(item[0],Display) and budget>=3200:
+                icon = s.get('icons',{}).get(key) or window_icon(item)
+                if icon and len(icon)<=3200:
+                    icons[key] = icon
+                    budget -= len(icon)
+        s['icons'] = icons
         s['choices'], s['windowsNote'] = choices, note
         return choices
 
@@ -265,6 +278,7 @@ class Streams:
             return dict(type='rejected')
         kind = msg['type']
         if kind=='hideWindows':
+            s.pop('icons',None)
             s.pop('choices',None)
             s.pop('windowsNote',None)
             return dict(type='pong')

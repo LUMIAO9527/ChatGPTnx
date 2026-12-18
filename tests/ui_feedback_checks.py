@@ -28,6 +28,7 @@ CASES = [
  if(dock.hidden||!dock.textContent.includes('刷新'))return false;
  await new Promise(r=>setTimeout(r,80));
  if(!dock.textContent.includes('准备中')||size()!==before)return false;
+ if(document.querySelectorAll('.refresh-status .spinner').length!==1||dock.querySelector('.spinner'))return false;
  await new Promise(r=>setTimeout(r,600));await NXPreview.refresh();
  return dock.textContent.includes('已刷新')&&size()===before&&dock===document.querySelector('.status-dock');
 }'''),

@@ -60,6 +60,24 @@ class StreamTests(unittest.TestCase):
                 self.assertNotIn('choices',s)
                 self.assertNotIn('windowsNote',s)
 
+    def test_icons_follow_catalogue_permission_and_expire_with_targets(self):
+        item = (11,1,4242,0,'Terminal',TERMINAL)
+        with fixture() as r, patch('nx.remote_stream.unlocked'), patch(
+                'nx.remote_stream.catalogue',return_value={'w':item}) as found, patch(
+                'nx.remote_stream.window_icon',return_value='png') as icon:
+            r.supported = True
+            s = dict(write=False)
+            r.window_choices(s)
+            icon.assert_not_called()
+            s['write'] = True
+            r.window_choices(s)
+            self.assertEqual(s['icons'],{'w':'png'})
+            r.window_choices(s)
+            icon.assert_called_once_with(item)
+            found.return_value = {}
+            r.window_choices(s)
+            self.assertEqual(s['icons'],{})
+
     def test_phone_labels_are_application_names_never_paths(self):
         from nx.remote_stream import window_rows
         choices = {'a':(1,2,3,4,'Chrome',r'C:\Program Files\Google\Chrome\Application\chrome.exe'),

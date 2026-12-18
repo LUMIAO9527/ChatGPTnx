@@ -3,6 +3,9 @@ from contextlib import closing
 import ctypes as c
 from ctypes import wintypes as w
 import os
+import base64
+import io
+from PIL import Image
 from pathlib import Path
 import secrets
 import threading
@@ -16,6 +19,7 @@ import win32ts
 from .remote_control import Authority, State
 
 u = c.WinDLL('user32')
+u.GetClassLongPtrW.restype = w.HANDLE
 u.OpenInputDesktop.restype = w.HANDLE
 u.GetThreadDpiAwarenessContext.restype = w.HANDLE
 u.SetThreadDpiAwarenessContext.argtypes = [w.HANDLE]
@@ -286,6 +290,38 @@ def safe_desktop_target(hwnd):
     require(not sensitive(hwnd,desktop=True))
     caption = gui.GetWindowText(hwnd).casefold()
     require(not any(word in caption for word in AUTH_WORDS))
+
+
+@physical_pixels
+def window_icon(item):
+    """Use only the registered application class icon, never dynamic document thumbnails."""
+    hwnd = item[0]
+    try:
+        require(identity(hwnd)==item and not focused_sensitive(hwnd))
+        # GCLP_HICON / GCLP_HICONSM are borrowed handles. Do not destroy them.
+        icon = u.GetClassLongPtrW(w.HWND(hwnd), -14) or u.GetClassLongPtrW(w.HWND(hwnd), -34)
+        require(icon)
+        pixels = c.create_string_buffer(24*24*4)
+        bitmap = gui.CreateBitmap(24,24,1,32,None)
+        dc = gui.CreateCompatibleDC(0)
+        try:
+            old = gui.SelectObject(dc,bitmap)
+            try:
+                gui.FillRect(dc,(0,0,24,24),gui.GetStockObject(0))
+                gui.DrawIconEx(dc,0,0,icon,24,24,0,0,3)
+            finally:
+                gui.SelectObject(dc,old)
+            require(c.windll.gdi32.GetBitmapBits(w.HBITMAP(int(bitmap)),len(pixels),pixels)==len(pixels))
+            image = Image.frombytes('RGB',(24,24),pixels.raw,'raw','BGRX')
+            buf = io.BytesIO()
+            image.save(buf,format='PNG')
+            require(identity(hwnd)==item and not focused_sensitive(hwnd))
+            return base64.b64encode(buf.getvalue()).decode('ascii')
+        finally:
+            gui.DeleteDC(dc)
+            gui.DeleteObject(bitmap)
+    except Exception:
+        return None
 
 
 @physical_pixels

@@ -46,8 +46,8 @@ export function render(s,write,post,refresh){
   function dashboard(panel,overview){
     // The tab refresh and the catalogue can deliver the same revision while
     // a tap is in flight. Keep confirmation only for this unchanged account set.
-    if(write&&!s.switching.active&&s.revision!=null&&panel.dataset.revision===String(s.revision)
-       &&panel.querySelector('.confirm-bar:not([hidden])'))return;
+    const pending=write&&!s.switching.active&&s.revision!=null&&panel.dataset.revision===String(s.revision)
+       &&panel.querySelector('.confirm-bar:not([hidden])')?.dataset.account;
     panel.dataset.revision=String(s.revision);
     const hero=el('card','','article'),top=el('acct-top'),name=el(''),tags=el('acct-tags');
     if(a)tags.append(el('tag ok','当前主用'),el('tag',a.plan||'—'));
@@ -73,7 +73,8 @@ export function render(s,write,post,refresh){
       if(!bars.childElementCount)bars.textContent='额度暂不可用';
       box.append(bars);
       const bar=el('confirm-bar'),actions=el('confirm-btns');
-      bar.hidden=true;
+      bar.dataset.account=other.id;
+      bar.hidden=pending!==String(other.id);
       actions.append(button('btn-cfm-cancel','取消',()=>bar.hidden=true),
         button('btn-cfm-ok','确认',()=>{if(!bar.hidden&&bar.isConnected)post('accounts/switch',{id:other.id,revision:s.revision})}));
       bar.append(el('confirm-msg','确认切换至「'+other.name+'」？'),actions);

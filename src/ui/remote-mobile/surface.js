@@ -103,18 +103,23 @@ export function directory(select,refresh){
   }
   const mark=id=>$('#mark-'+id).content.firstElementChild.cloneNode(true);
   const base=w=>name(w).replace(/ · \d+$/,'');
-  const appsByName=new Map([
-    ['VS Code',['code','Visual Studio Code']],['Visual Studio Code',['code','Visual Studio Code']],
-    ['Terminal',['terminal','Windows Terminal']],['Windows Terminal',['terminal','Windows Terminal']],
-    ['Chrome',['chrome','Google Chrome']],['Google Chrome',['chrome','Google Chrome']],
-    ['文件资源管理器',['explorer','文件资源管理器']]
-  ]);
   function identity(w){
-    const [id,title]=appsByName.get(base(w))||[null,base(w)];
-    const icon=el('win-icon'+(id==='terminal'?' terminal':''));
-    if(isScreen(w))icon.append($('#screenIcon svg').cloneNode(true));
-    else if(id)icon.append(mark(id));
-    else icon.textContent=Array.from(title)[0]||'—';
+    const title=base(w),icon=el('win-icon');
+    icon.append(isScreen(w)?$('#screenIcon svg').cloneNode(true):mark('app'));
+    if(!isScreen(w)&&typeof w.iconPng==='string'&&w.iconPng.length<=3200&&w.iconPng.startsWith('iVBORw0KGgo')){
+      try{
+        const bytes=Uint8Array.from(atob(w.iconPng),c=>c.charCodeAt(0));
+        const header=new DataView(bytes.buffer);
+        if(header.getUint32(16)===24&&header.getUint32(20)===24){
+          createImageBitmap(new Blob([bytes],{type:'image/png'})).then(image=>{
+            const canvas=document.createElement('canvas');
+            canvas.width=canvas.height=24;
+            canvas.getContext('2d').drawImage(image,0,0);
+            image.close();icon.replaceChildren(canvas);
+          }).catch(()=>{});
+        }
+      }catch{}
+    }
     const duplicate=rows.filter(item=>base(item)===base(w)).length>1;
     return [icon,el('target-name',duplicate?name(w):title,'span')];
   }
@@ -140,7 +145,7 @@ export function directory(select,refresh){
       const info=el('hero-meta-row'),actions=el('hero-actions');
       info.append(...identity(focus));
       const main=target(focus,'cta-continue');
-      main.append(el('target-name',readOnly?'进入观看':previous?'继续远控':'开始远控','span'),mark('arrow'));
+      main.append(el('target-name',isScreen(focus)?(readOnly?'观看整屏':'进入整屏'):readOnly?'进入观看':previous?'继续远控':'开始远控','span'),mark('arrow'));
       main.setAttribute('aria-label',main.textContent+' '+name(focus));
       actions.append(main);
       if(desktop&&desktop!==focus){

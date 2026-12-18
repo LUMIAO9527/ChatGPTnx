@@ -102,7 +102,7 @@
     if(bridgeError)return {key:'bridge:'+bridgeId,bar:statusBar({text:'本地连接中断 · 点击重新连接',tone:'warning',action:'refresh-state'})};
     const op=data.operation;
     if(op?.kind==='refresh'&&!op.background)
-      return {key:'operation:'+op.id,bar:statusBar({text:op.phase==='准备中'?'准备中…':op.phase||'正在刷新账号状态…',tone:'progress'})};
+      return {key:'operation:'+op.id,bar:statusBar({text:op.phase==='准备中'?'准备中…':op.phase||'正在刷新账号状态…',tone:surface.querySelector('.refresh-status .spinner')?'neutral':'progress',symbol:'clock'})};
     if(controlOperation&&!controlOperation.id)return {key:controlOperation.key,bar:statusBar({text:controlOperation.text,tone:'progress'})};
     if(notification)return {key:notification.key,temporary:true,bar:statusBar({...notification,action:'feedback-details'})};
     const contextual=surface.querySelector('template.status-source')?.dataset.default;

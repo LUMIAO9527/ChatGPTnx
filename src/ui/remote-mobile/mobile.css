@@ -639,7 +639,7 @@ html,body,:root[data-appearance="dark"] body {background:var(--bg)}
 #hubShell {--edge:clamp(12px,4.62vw,18px)}
 #hubShell .hub-head,#viewHubHome,#panel {width:100%;max-width:720px;margin-inline:auto}
 #hubShell .hub-head {height:66px;padding:10px calc(var(--edge) + 2px) 16px}
-#viewHubHome {gap:16px;padding:0 var(--edge) 16px}
+#viewHubHome {gap:16px;padding:0 var(--edge) calc(16px + env(safe-area-inset-bottom));min-height:0}
 #choices,#switchList {display:flex;flex-direction:column;gap:16px}
 #choices:has(#resumeCard[hidden]):has(#switchList:empty),#switchList:empty {display:none}
 #home {border-radius:12px;width:36px;height:36px}
@@ -739,7 +739,7 @@ html,body,:root[data-appearance="dark"] body {background:var(--bg)}
 .preview canvas {width:100%;height:100%;object-fit:contain}
 .hero-actions button:only-child {grid-column:1/-1}
 .win-icon {color:#253654;font-weight:700;box-shadow:0 2px 6px #14244410}
-.win-icon.terminal {background:linear-gradient(145deg,#2b313c,#1a1f28)}
+
 .win-row .target-name {flex:1;text-align:left;font-size:14px;font-weight:600}
 .qs-switch {margin-left:auto;white-space:nowrap;min-height:40px;margin-block:-7px}
 .qs-name,.qs-plan {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -751,7 +751,17 @@ html,body,:root[data-appearance="dark"] body {background:var(--bg)}
 [data-appearance=dark] .qs-fill {background:var(--contrast)}
 [data-appearance=dark] :is(.qs-track,.qs-plan) {background:var(--chip)}
 [data-appearance=dark] .win-row + .win-row {border-color:var(--rim)}
-@container (min-width:680px) {
-  #choices:has(#switchList:not(:empty)) {display:grid;grid-template-columns:1.2fr 1fr;align-items:start}
-  .preview {height:clamp(112px,38cqh,238px)}
+@container (min-width:680px) and (orientation:portrait) {
+  #viewHubHome {max-width:620px;gap:22px}
+  .preview {height:clamp(260px,39cqh,480px)}
+  .win-row {min-height:65px}
+  #resumeCard {padding:16px;gap:16px}
+}
+@container (min-width:680px) and (orientation:landscape) {
+  #viewHubHome:has(#resumeCard:not([hidden])) {display:grid;grid-template-columns:minmax(0,1.14fr) minmax(0,1fr);align-content:start;align-items:start;gap:12px}
+  #choices:has(#resumeCard:not([hidden])) {display:contents}
+  #resumeCard {grid-row:1/3;gap:8px}
+  #primary {grid-column:2;grid-row:1}
+  #switchList {grid-column:2;grid-row:2}
+  .preview {height:clamp(100px,calc(100cqh - 222px),330px)}
 }

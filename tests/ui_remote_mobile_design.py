@@ -336,11 +336,18 @@ def home_states(browser, out):
         assert page.inner_text('.cta-continue')=='继续远控'
         assert page.locator('.win-row .win-icon svg').count()==3
         assert page.locator('.qs-val').all_text_contents()==['42%','78%']
-        for width,height in [(390,844),(320,568),(844,390),(768,1024)]:
+        for width,height in [(390,844),(320,568),(480,320),(568,320),(844,390),(768,1024),(1024,768)]:
             page.set_viewport_size(dict(width=width,height=height))
             page.wait_for_timeout(160)
             assert page.evaluate("viewHubHome.scrollWidth===viewHubHome.clientWidth")
+            page.evaluate('viewHubHome.scrollTop=0')
             page.screenshot(path=out/f'home-{width}x{height}.png')
+            page.evaluate('viewHubHome.scrollTop=viewHubHome.scrollHeight')
+            assert page.locator('.qs-switch').evaluate('''e=>{
+              const r=e.getBoundingClientRect();
+              return r.top>=0&&r.bottom<=innerHeight&&e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))
+            }'''), (width,height)
+            page.screenshot(path=out/f'bottom-{width}x{height}.png')
         page.set_viewport_size(dict(width=390,height=844))
         page.click('.cta-continue')
         page.wait_for_selector('#keyboard:enabled')
@@ -353,6 +360,8 @@ def home_states(browser, out):
         send(type='revoked')
         assert not page.locator('#resumeCard canvas').count()
         assert page.inner_text('#permission')=='已停止'
+        send(type='list',supported=True,windows=rows[:1],status=status)
+        assert page.inner_text('.cta-continue')=='进入整屏'
         send(type='list',supported=True,windows=[],note='empty',status=status)
         assert page.is_visible('#stateCard') and page.is_visible('#primary')
         assert not page.is_visible('#choices') and page.is_visible('#refresh')
@@ -361,6 +370,10 @@ def home_states(browser, out):
         page.click('.qs-switch')
         page.click('#panel .btn-sw')
         assert page.is_visible('#panel .confirm-bar')
+        status['current']['windows'][0]['remaining']=37
+        send(type='list',supported=True,windows=[],note='empty',status=status)
+        assert page.text_content('.qs-val')=='37%'
+        assert page.text_content('#panel .q-pct')=='37%'
         page.click('#panel .confirm-bar:not([hidden]) .btn-cfm-cancel')
         page.close()
 
