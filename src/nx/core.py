@@ -26,7 +26,8 @@ from .credentials import (CredentialProtectionError, read_credential_bytes, writ
 from .quota import Query
 from .quota_http import credential_fingerprint
 from .storage import strict_login_identity
-from .isolated_login import Session, cleanup
+from .isolated_login import (BROWSER_EXTERNAL, BROWSER_MODES, Session, cleanup,
+                             open_default_browser)
 
 
 NO_WINDOW = 0x08000000 if os.name == 'nt' else 0
@@ -58,6 +59,7 @@ class IsolatedLoginFlow:
     cancel: threading.Event = field(default_factory=threading.Event)
     raw: bytes | None = field(default=None, repr=False)
     baseline: tuple | None = None
+    live_baseline: tuple | None = None
     retry: bool = False
     failure: bool = False
 
@@ -576,6 +578,18 @@ class Service:
                 'vault_error': self.vault_error,
                 'mfa_pending': self.mfa_public(),
                 'resume': self.resumer.summary(current_email if unavailable else None)}
+
+    @staticmethod
+    def _browser_login_options(browser_mode, browser_opener):
+        if browser_mode not in BROWSER_MODES:
+            return None, '浏览器打开方式无效'
+        if browser_mode == BROWSER_EXTERNAL:
+            browser_opener = browser_opener or open_default_browser
+            if not callable(browser_opener):
+                return None, '未指定明确的浏览器打开方式'
+        else:
+            browser_opener = None
+        return {'browser_mode': browser_mode, 'browser_opener': browser_opener}, None
 
     # ---- account vault -------------------------------------------------
     def vault_public(self):
@@ -2105,9 +2119,9 @@ class Service:
                 finally:
                     self.state.update(login=None)
 
-    def _login_target(self, email):
+    def _login_target(self, email, *, allow_current=False):
         existing = next((a for a in self.accounts.all() if a.casefold() == email.casefold()), None)
-        if existing and existing == self.accounts.current():
+        if existing and existing == self.accounts.current() and not allow_current:
             raise RuntimeError('这是当前账号，请使用重新登录')
         path = self.paths.snapshot(existing or email)
         digest = fingerprint(path)
@@ -2115,14 +2129,22 @@ class Service:
             raise RuntimeError('账号快照已变化，请重试')
         return existing, digest, identity(path)
 
-    def _start_isolated(self, kind, email):
-        flow = IsolatedLoginFlow(kind, email, Session(self.paths.data))
+    def _start_isolated(self, kind, email, *, browser_mode='isolated', browser_opener=None):
+        session = (Session(self.paths.data) if browser_mode == 'isolated' and browser_opener is None
+                   else Session(self.paths.data, browser_mode=browser_mode, browser_opener=browser_opener))
+        flow = IsolatedLoginFlow(kind, email, session)
         if email:
-            flow.baseline = self._login_target(email)
+            flow.baseline = self._login_target(email, allow_current=(kind == 'reauth'))
             if kind == 'reauth':
                 existing, digest, (who, workspace) = flow.baseline
                 if not existing or not digest or not workspace or (who or '').casefold() != email.casefold():
                     raise RuntimeError('账号快照不完整，无法安全重新登录')
+                if existing == self.accounts.current():
+                    live_digest, live_identity = fingerprint(self.paths.auth), identity(self.paths.auth)
+                    if (not live_digest or not all(live_identity)
+                            or live_identity != identity(self.paths.snapshot(existing))):
+                        raise RuntimeError('当前账号身份不一致，无法安全重新登录')
+                    flow.live_baseline = (live_digest, live_identity)
         self._isolated = flow
         try:
             self._login_phase(flow, 'starting', '正在打开登录窗口')
@@ -2195,7 +2217,11 @@ class Service:
             if (flow is not self._isolated or flow.cancel.is_set() or self.stop.is_set()
                     or (self.state.get('login') or {}).get('id') != flow.id):
                 return
-            if self._login_target(email) != flow.baseline:
+            if flow.live_baseline is not None:
+                if (self.accounts.current() != email
+                        or (fingerprint(self.paths.auth), identity(self.paths.auth)) != flow.live_baseline):
+                    raise RuntimeError('当前账号已变化，请重试')
+            if self._login_target(email, allow_current=flow.live_baseline is not None) != flow.baseline:
                 raise RuntimeError('账号快照已变化，请重试')
             with self.lock:
                 self.operation['interruptible'] = False
@@ -2215,40 +2241,28 @@ class Service:
         except Exception:
             quota_ok = False
             message = '登录已保存，额度待刷新'
+        if flow.kind == 'reauth' and flow.live_baseline is not None:
+            message = ('登录已验证并保存' if quota_ok else '登录已保存，额度待刷新') + '；当前账号保持不变'
         self.login_result = dict(id=flow.id, kind=flow.kind, email=email, created=created,
                                  updated=not created, quota_ok=quota_ok, message=message)
         self._end_isolated(flow)
 
-    def reauth_start(self, email):
+    def reauth_start(self, email, browser_mode='isolated', browser_opener=None):
         if email not in self.accounts.all():
             return {'ok': False, 'error': '账号不在清单中'}
+        options, error = self._browser_login_options(browser_mode, browser_opener)
+        if error:
+            return {'ok': False, 'error': error}
         pending = self.state.get('reauth')
         if pending and (pending.get('email') != email or pending.get('phase') != 'ready'):
             return {'ok': False, 'error': '已在重新登录流程中'}
-        workflow_id = uuid.uuid4().hex
         def work():
-            previous = self.accounts.current()
             if email not in self.accounts.all():
                 raise RuntimeError('账号不在清单中')
-            if previous != email:
-                self.state.update(reauth=None)
-                return self._start_isolated('reauth', email)
-            if not all(identity(self.paths.snapshot(email))):
-                raise RuntimeError('账号快照不完整，无法安全重新登录')
+            self.state.update(reauth=None)
             self._login_cancel.clear()
-            self._serialize_desktop(lambda: park(previous))
-
-        def park(previous):
-            self.state.update(reauth={'id': workflow_id, 'email': email, 'previous': previous, 'phase': 'parking'})
-            self.phase('保存当前账号 · 打开登录窗口')
-            try:
-                self.runner('-Park')
-                self.state.update(reauth={'id': workflow_id, 'email': email, 'previous': previous, 'phase': 'login'})
-                self._record_current()
-            except Exception:
-                self.state.update(reauth={'email': email, 'previous': previous,
-                                          'phase': 'needs_recovery'})
-                raise
+            return self._start_isolated('reauth', email, browser_mode=options['browser_mode'],
+                                        browser_opener=options['browser_opener'])
         return self.begin('reauth_start', email,
                           work, allow_reauth=True)
 
@@ -2301,13 +2315,19 @@ class Service:
                           lambda: self._serialize_desktop(work), allow_reauth=True,
                           interruptible=True, cancel_event=cancel, source='login-auto' if automatic else 'manual')
 
-    def add_start(self, email=None):
+    def add_start(self, email=None, browser_mode='isolated', browser_opener=None):
         target = str(email or '').strip()
         if target and target.casefold() == (self.accounts.current() or '').casefold():
             return dict(ok=False, error='这是当前账号，请使用重新登录')
         if target and (self.vault is None or self.vault.get(target) is None):
             return {'ok': False, 'error': '请先保存这个账号的登录资料'}
-        return self.begin('add_start', target, lambda: self._start_isolated('add', target or None))
+        options, error = self._browser_login_options(browser_mode, browser_opener)
+        if error:
+            return {'ok': False, 'error': error}
+        return self.begin('add_start', target,
+                          lambda: self._start_isolated('add', target or None,
+                                                       browser_mode=options['browser_mode'],
+                                                       browser_opener=options['browser_opener']))
 
     def _recommended_location(self):
         try:

@@ -1045,6 +1045,8 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
   --detail-row-radius:calc(var(--detail-row-size) * var(--control-radius-ratio));
   margin-top:18px;
 }
+.login-browser-toggle { min-height:32px; margin-top:10px; padding:0 2px; color:var(--ink); font-size:var(--font-body); }
+.login-browser-toggle > span { line-height:var(--line-normal); }
 .add-card { border-radius:var(--radius-card); }
 .add-import, .add-toggle { background:transparent; border:0; padding:0; cursor:pointer; }
 .add-import { display:flex; align-items:center; gap:inherit; flex:1; min-width:0; color:inherit; text-align:left; }

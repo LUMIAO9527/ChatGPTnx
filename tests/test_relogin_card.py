@@ -42,10 +42,23 @@ class ReloginCardTests(unittest.TestCase):
         body = route_body('reauth')
         self.assertIn('confirm-title', body)
         self.assertNotIn('confirm-mark', body)
-        self.assertIn("data-action=\"start-reauth\"", body)
+        self.assertIn('${esc(name(a))}</h3>', body)
+        self.assertNotIn('${esc(name(a))}。</h3>', body)
+        self.assertIn("openLoginButton('start-reauth'", body)
         self.assertIn("data-action=\"finish-reauth\"", body)
         self.assertIn('仅更新此账号。', body)
         self.assertIn('data-action="finish-${flow.kind}"', body)
+
+    def test_single_lightweight_existing_browser_switch_and_shared_login_button(self):
+        self.assertIn('function loginExistingToggle', APP)
+        self.assertIn('data-action="login-existing-browser"', APP)
+        self.assertIn('使用已有浏览器', APP)
+        self.assertIn('function openLoginButton', APP)
+        self.assertIn("openLoginButton('start-add'", APP)
+        self.assertIn("openLoginButton('start-reauth'", APP)
+        self.assertNotIn('保留当前账号', APP)
+        self.assertNotIn('login-browser-mode', APP)
+        self.assertNotIn('browser_profiles', APP)
 
     def test_vault_actions_are_enabled_on_the_relogin_page(self):
         self.assertIn("const credentialPages = new Set(['detail', 'reauth']);", APP)

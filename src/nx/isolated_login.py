@@ -1,4 +1,11 @@
-"""A private Codex app-server and browser, owned by one login attempt."""
+"""A private Codex app-server, with an isolated or default browser.
+
+The temporary Codex identity is always private to one login attempt.  The
+default ``isolated`` browser keeps the original private-window behaviour.  The
+explicit ``external`` option hands the validated URL to the default browser's
+normal profile; that browser is never placed in the login Job, waited on,
+killed or cleaned, and the URL is never persisted or logged.
+"""
 import json
 import os
 from pathlib import Path
@@ -15,6 +22,11 @@ from .credentials import assert_safe_path, secure_path
 from .remote import start_child, stop_child
 from .storage import MAX_LOGIN_BYTES
 from .version import APP_VERSION
+
+
+BROWSER_ISOLATED = 'isolated'
+BROWSER_EXTERNAL = 'external'
+BROWSER_MODES = (BROWSER_ISOLATED, BROWSER_EXTERNAL)
 
 
 def locate_codex():
@@ -70,6 +82,24 @@ def locate_browser():
     raise RuntimeError('请安装 Microsoft Edge 或 Google Chrome')
 
 
+def open_default_browser(url):
+    """Hand the URL to the default browser's normal login state.
+
+    The URL is passed only to the OS shell, never logged, stored, or sent to
+    another process; the browser is not owned, placed in a Job, or cleaned up.
+    """
+    try:
+        if os.name == 'nt':
+            os.startfile(url)
+        else:
+            import webbrowser
+            if not webbrowser.open(url):
+                raise OSError('default browser unavailable')
+    except OSError:
+        raise RuntimeError('无法打开登录窗口，请重试') from None
+    return True
+
+
 def cleanup(root):
     for delay in (0, .1, .3, .6):
         time.sleep(delay)
@@ -83,9 +113,15 @@ def cleanup(root):
 
 
 class Session:
-    def __init__(self, data):
+    def __init__(self, data, browser_mode=BROWSER_ISOLATED, browser_opener=None):
+        if browser_mode not in BROWSER_MODES:
+            raise ValueError('浏览器打开方式无效')
+        if browser_mode == BROWSER_EXTERNAL and browser_opener is not None and not callable(browser_opener):
+            raise ValueError('未指定明确的浏览器打开方式')
         self.root = data / 'isolated-login' / uuid.uuid4().hex
         self.server = self.browser = self.login_id = None
+        self.browser_mode = browser_mode
+        self.browser_opener = browser_opener
         self.messages = queue.Queue()
         self.completed = False
         self.exited = None
@@ -126,9 +162,13 @@ class Session:
         raise RuntimeError('无法打开登录窗口，请重试')
 
     def start(self):
-        codex, browser = locate_codex(), locate_browser()
-        home, cwd, profile = (self.root / name for name in ('home', 'cwd', 'browser'))
-        for path in (self.root.parent, self.root, home, cwd, profile):
+        codex = locate_codex()
+        browser = locate_browser() if self.browser_mode == BROWSER_ISOLATED else None
+        home, cwd = self.root / 'home', self.root / 'cwd'
+        paths = [self.root.parent, self.root, home, cwd]
+        if browser:
+            paths.append(self.root / 'browser')
+        for path in paths:
             assert_safe_path(path).mkdir(exist_ok=path == self.root.parent)
             secure_path(path)
         (home / 'config.toml').write_text('cli_auth_credentials_store = "file"\n', encoding='utf8')
@@ -151,9 +191,18 @@ class Session:
         parsed = urlsplit(url) if isinstance(url, str) else None
         if not parsed or parsed.scheme != 'https' or parsed.netloc.lower() not in ('auth.openai.com', 'chatgpt.com'):
             raise RuntimeError('登录地址无效')
-        self.browser = start_child([browser, f'--user-data-dir={profile}', '--no-first-run',
-                                    '--no-default-browser-check', '--new-window', url],
-                                   cwd=cwd, env=env, shell=False)
+        if browser:
+            self.browser = start_child([browser, f'--user-data-dir={self.root / "browser"}',
+                                        '--no-first-run', '--no-default-browser-check',
+                                        '--new-window', url],
+                                       cwd=cwd, env=env, shell=False)
+        else:
+            try:
+                opened = (self.browser_opener or open_default_browser)(url)
+            except Exception:
+                raise RuntimeError('无法打开登录窗口，请重试') from None
+            if opened is False:
+                raise RuntimeError('无法打开登录窗口，请重试')
         self.deadline = time.monotonic() + 600
 
     def poll(self):
@@ -182,7 +231,7 @@ class Session:
                     raise RuntimeError('登录凭据大小异常')
                 json.loads(raw)
                 return raw
-        elif self.browser[0].poll() is not None:
+        elif self.browser is not None and self.browser[0].poll() is not None:
             self.exited = self.exited or now
             if now - self.exited >= 1:
                 raise RuntimeError('登录未完成')
@@ -193,7 +242,8 @@ class Session:
                 self._send('account/login/cancel', {'loginId': self.login_id}, 3)
             except (OSError, ValueError):
                 pass
-        for child in (self.browser, self.server):
+        children = (self.browser, self.server) if self.browser is not None else (self.server,)
+        for child in children:
             try:
                 stop_child(child)
             except (OSError, subprocess.TimeoutExpired):
