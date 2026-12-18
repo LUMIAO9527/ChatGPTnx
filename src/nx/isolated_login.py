@@ -188,7 +188,11 @@ class Session:
         if result.get('type') != 'chatgpt' or not isinstance(login_id, str) or not login_id.strip():
             raise RuntimeError('登录未完成')
         self.login_id = login_id
-        parsed = urlsplit(url) if isinstance(url, str) else None
+        if not isinstance(url, str) or any(
+                ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f or ch in '\u2028\u2029'
+                for ch in url):
+            raise RuntimeError('登录地址无效')
+        parsed = urlsplit(url)
         if not parsed or parsed.scheme != 'https' or parsed.netloc.lower() not in ('auth.openai.com', 'chatgpt.com'):
             raise RuntimeError('登录地址无效')
         if browser:

@@ -145,7 +145,13 @@ class Fixture(unittest.TestCase):
         time.sleep(.04)
         if self.service.operation:return self.wait(timeout)
     def runner(self,*args):
-        if '-To' in args:atomic_bytes(self.paths.auth,self.paths.snapshot(args[-1]).read_bytes())
+        if '-To' in args:
+            # The real helper refreshes the current account's snapshot from the
+            # live credential after stopping the desktop and before replacing it.
+            if self.paths.auth.exists():
+                email,_=identity(self.paths.auth)
+                if email:atomic_bytes(self.paths.snapshot(email),self.paths.auth.read_bytes())
+            atomic_bytes(self.paths.auth,self.paths.snapshot(args[-1]).read_bytes())
         elif '-Park' in args:
             email,_=identity(self.paths.auth)
             if email:atomic_bytes(self.paths.snapshot(email),self.paths.auth.read_bytes())

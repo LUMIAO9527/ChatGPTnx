@@ -21,8 +21,8 @@ import time
 import uuid
 from .storage import (Accounts, Paths, State, atomic_bytes, content_fingerprint, credential_metadata,
                       identity, account_identity_key, activity_identity_key, claims, fingerprint)
-from .credentials import (CredentialProtectionError, read_credential_bytes, write_credential_bytes,
-                          credential_store_lock)
+from .credentials import (CredentialProtectionError, assert_safe_path, read_credential_bytes,
+                          write_credential_bytes, credential_store_lock)
 from .quota import Query
 from .quota_http import credential_fingerprint
 from .storage import strict_login_identity
@@ -2225,9 +2225,29 @@ class Service:
                 raise RuntimeError('账号快照已变化，请重试')
             with self.lock:
                 self.operation['interruptible'] = False
+            previous_snapshot = path.read_bytes() if path.exists() else None
+            previous_live = None
+            if flow.live_baseline is not None:
+                previous_live = assert_safe_path(self.paths.auth).read_bytes()
+                if (hashlib.sha256(previous_live).hexdigest(), identity(self.paths.auth)) != flow.live_baseline:
+                    raise RuntimeError('当前账号已变化，请重试')
             write_credential_bytes(path, flow.raw)
             if read_credential_bytes(path) != flow.raw:
                 raise RuntimeError('保存后的账号身份不一致')
+            if flow.live_baseline is not None:
+                try:
+                    atomic_bytes(assert_safe_path(self.paths.auth), flow.raw)
+                    if read_credential_bytes(self.paths.auth) != flow.raw:
+                        raise RuntimeError('保存后的当前账号身份不一致')
+                except Exception:
+                    try:
+                        if previous_snapshot is not None:
+                            atomic_bytes(path, previous_snapshot)
+                        if previous_live is not None:
+                            atomic_bytes(self.paths.auth, previous_live)
+                    except Exception:
+                        pass
+                    raise RuntimeError('保存当前账号新凭据失败，请重试') from None
         if created:
             self._activate_login(email)
         message = '登录已验证并保存'
@@ -2241,8 +2261,6 @@ class Service:
         except Exception:
             quota_ok = False
             message = '登录已保存，额度待刷新'
-        if flow.kind == 'reauth' and flow.live_baseline is not None:
-            message = ('登录已验证并保存' if quota_ok else '登录已保存，额度待刷新') + '；当前账号保持不变'
         self.login_result = dict(id=flow.id, kind=flow.kind, email=email, created=created,
                                  updated=not created, quota_ok=quota_ok, message=message)
         self._end_isolated(flow)

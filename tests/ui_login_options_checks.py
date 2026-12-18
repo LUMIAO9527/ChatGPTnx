@@ -110,14 +110,16 @@ def main(browser, output):
                        bool(same) and switches == 1 and '打开登录窗口' in geometry['text']
                        and not page.evaluate('!!document.querySelector("[data-action=login-keep-current],#login-browser,#login-profile")'),
                        {'geometry': geometry, 'add': add_button, 'switches': switches}, errors)
-                if name == 'reauth-other':
-                    page.locator('[data-action="login-existing-browser"]').click()
-                    page.wait_for_timeout(80)
-                    page.locator('[data-action="start-reauth"]').click()
-                    page.wait_for_timeout(120)
-                    flag = page.evaluate('window.NXDemo.state().login_use_existing')
-                    record('reauth/start-passes-existing-browser-choice', flag is True,
-                           {'use_existing': flag}, errors)
+                page.locator('[data-action="login-existing-browser"]').click()
+                page.wait_for_timeout(80)
+                page.locator('[data-action="start-reauth"]').click()
+                page.wait_for_timeout(120)
+                started = page.evaluate('''()=>({use_existing:window.NXDemo.state().login_use_existing,
+                  kind:window.NXDemo.state().login?.kind,email:window.NXDemo.state().login?.email})''')
+                record(f'flow/{name}-start-passes-existing-browser-choice',
+                       started['use_existing'] is True and started['kind'] == 'reauth'
+                       and started['email'] == ('work-02@example.com' if name == 'reauth-other' else 'work-01@example.com'),
+                       started, errors)
                 context.close()
 
             # Original clipboard card stays reachable at normal and narrow width.
@@ -153,6 +155,28 @@ def main(browser, output):
               focus:document.activeElement?.getAttribute('data-action')||''})''')
             record('keyboard/switch-activation-preserves-focus', keyboard == {
                 'checked': 'true', 'focus': 'login-existing-browser'}, keyboard, errors)
+            context.close()
+
+            # Demo bridge parity: adding the current account is rejected and
+            # cancel clears the per-login existing-browser choice.
+            context, page, errors = open_page(engine, 'open=add&case=add-confirm', palette=palette)
+            rejected = page.evaluate('''async()=>await window.NXDemo.call('add_start','work-01@example.com',true)''')
+            record('demo/current-account-add-is-rejected',
+                   rejected == {'ok': False, 'error': '这是当前账号，请使用重新登录'}
+                   and not page.evaluate('!!window.NXDemo.state().login'),
+                   rejected, errors)
+            page.locator('[data-action="login-existing-browser"]').click()
+            page.wait_for_timeout(80)
+            page.locator('[data-action="start-add"]').click()
+            page.wait_for_function('window.NXDemo.state().login !== null', timeout=3000)
+            page.wait_for_timeout(80)
+            started = page.evaluate('window.NXDemo.state().login_use_existing')
+            page.locator('[data-action="cancel-add"]').click()
+            page.wait_for_function('window.NXDemo.state().login === null', timeout=4000)
+            cleared = page.evaluate('window.NXDemo.state().login_use_existing')
+            record('demo/cancel-clears-existing-browser-choice',
+                   started is True and cleared is False,
+                   {'started': started, 'cleared': cleared}, errors)
             context.close()
 
     output.parent.mkdir(parents=True, exist_ok=True)

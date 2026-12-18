@@ -629,7 +629,7 @@
           // click opens the e-mail, password and the live 2FA code. The title
           // replaces the decorative mark so all three rows fit without scrolling.
           const manage=!flow&&(a.email===data.current||controlOperation?.method!=='reauth_start');
-          body=`<h3 class="confirm-title">重新登录<br>${esc(name(a))}</h3>${started?'':a.email===data.current?'<p class="note">仅更新此账号，当前登录保持不变。</p>':'<p class="note">仅更新此账号。</p>'}<div class="detail-compact flow-credential-card">${window.NXVault.row(viewContext(),a,manage)}</div>${loginExistingToggle(!!flow||started)}${flowStatus||statusRegion(started||data.operation?statusBar({text:data.operation?.phase||progress?.message||'等待登录',tone:data.operation?'progress':'neutral',className:'flow-status'}):'')}`;
+          body=`<h3 class="confirm-title">重新登录<br>${esc(name(a))}</h3>${started?'':'<p class="note">仅更新此账号。</p>'}<div class="detail-compact flow-credential-card">${window.NXVault.row(viewContext(),a,manage)}</div>${loginExistingToggle(!!flow||started)}${flowStatus||statusRegion(started||data.operation?statusBar({text:data.operation?.phase||progress?.message||'等待登录',tone:data.operation?'progress':'neutral',className:'flow-status'}):'')}`;
           foot=flowFooter||(started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:`<button class="control control--large secondary" data-action="${pending?'cancel-reauth':'back'}">返回</button>`+openLoginButton('start-reauth',`${attr} ${disabled()}`));break;
         }
         footClass='add-footer';

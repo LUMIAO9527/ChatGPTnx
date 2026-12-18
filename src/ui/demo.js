@@ -100,9 +100,8 @@ window.NXDemo = (() => {
       state.accounts.push(account);
     }
     Object.assign(account,{ok:true,error_code:null,err:null,fetched_at:sec()});
-    const wasCurrent=!!state.current&&state.current.toLowerCase()===who.toLowerCase();
     state.login_result={id:'demo-login-'+(++serial),kind,email:who,created,updated:!created,
-      message:kind==='add'?(created?'账号已添加':'账号已更新'):wasCurrent?'登录已验证并保存；当前账号保持不变':'登录已验证并保存',quota_ok:true};
+      message:kind==='add'?(created?'账号已添加':'账号已更新'):'登录已验证并保存',quota_ok:true};
     state.login=state.login_progress=null;state.login_use_existing=false;
   }
   function demoRelayOrder() {
@@ -424,7 +423,10 @@ window.NXDemo = (() => {
       case 'remove':return operation('remove',email,()=>{if(email===state.current)throw new Error('请先切换，再归档当前账号');const a=state.accounts.find(a=>a.email===email);if(!a)throw new Error('账号不存在');archives.push({key:'archived-'+serial,email,archived_at:sec(),account:a});state.accounts=state.accounts.filter(a=>a.email!==email);});
       case 'get_archives':return clone(archives);
       case 'restore':return operation('restore',null,()=>{const a=archives.find(a=>a.key===email);if(a){state.accounts.push(a.account);archives=archives.filter(x=>x.key!==email);}});
-      case 'add_start':return openLogin('add',email,args[1]===true);
+      case 'add_start':
+        if(email&&state.current&&String(email).toLowerCase()===state.current.toLowerCase())
+          return {ok:false,error:'这是当前账号，请使用重新登录'};
+        return openLogin('add',email,args[1]===true);
       case 'adopt_current':{
         if(!state.pending)return {ok:false,error:'桌面端尚未登录；请先在 ChatGPT 桌面端完成登录'};
         const who=state.pending;return operation('adopt',null,()=>{state.pending=null;
@@ -439,6 +441,7 @@ window.NXDemo = (() => {
       case 'add_cancel':case 'reauth_cancel':return operation(method,null,()=>{
         if(state.reauth)state.current=previous;
         state.login=state.reauth=state.login_progress=null;
+        state.login_use_existing=false;
       });
       case 'add_finish':case 'reauth_finish':return operation(method,null,()=>{
         if(state.reauth){state.current=previous;isolated('reauth',previous);state.reauth=null;}
