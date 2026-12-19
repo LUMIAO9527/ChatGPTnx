@@ -68,7 +68,7 @@ def run(browser,name,follow=False):
                     ws.send=reply
                     control(ws)
                 remote.control=renewed
-            p=browser.new_page(viewport=dict(width=844,height=390) if name in ("Ctrl+S","短语","rapid") else dict(width=390,height=844),is_mobile=True,has_touch=True)
+            p=browser.new_page(viewport=dict(width=844,height=390) if name in ("Ctrl+S","短语","rapid","foldedLandscape") else dict(width=390,height=844),is_mobile=True,has_touch=True)
             p.set_default_timeout(4500)
             p.on('pageerror',lambda e:print('page error',e))
             p.add_init_script("""{
@@ -181,6 +181,8 @@ def run(browser,name,follow=False):
                 elif name=='fold':
                     p.tap('#keyboard')
                     p.wait_for_timeout(300)
+                elif name=='foldedLandscape':
+                    tap('继续',True)
                 elif name=='overflow':
                     p.evaluate("""()=>{for(let i=0;i<40;i++)keyRows.querySelector('button').click()}""")
                     tap('Enter',True)
@@ -265,6 +267,30 @@ def run(browser,name,follow=False):
                       });
                     }""")
                     assert not overlap, overlap
+                if name=='foldedLandscape':
+                    p.tap('#keyboard')
+                    p.wait_for_timeout(300)
+                    p.tap('#grip')
+                    p.wait_for_timeout(350)
+                    assert p.evaluate("()=>document.querySelector('#screen').classList.contains('collapsed')&&document.querySelector('#kbdSheet').inert")
+                    assert p.is_visible('#notice')
+                    overlap=p.evaluate("""()=>{
+                      const a=document.querySelector('#notice').getBoundingClientRect();
+                      return ['.c-top','#bar','#grip'].filter(s=>{
+                        const b=document.querySelector(s).getBoundingClientRect();
+                        return Math.min(a.right,b.right)>Math.max(a.left,b.left)&&
+                               Math.min(a.bottom,b.bottom)>Math.max(a.top,b.top);
+                      });
+                    }""")
+                    assert not overlap, overlap
+                    placement=p.evaluate("""()=>{
+                      const rect=s=>document.querySelector(s).getBoundingClientRect();
+                      const a=rect('#notice'),stage=rect('#stage');
+                      const toolbarBottom=Math.max(...['.c-top','#bar','#grip'].map(s=>rect(s).bottom));
+                      return {clear:a.top>=toolbarBottom-0.5,
+                              inStage:a.left>=stage.left-0.5&&a.right<=stage.right+0.5&&a.top>=stage.top-0.5&&a.bottom<=stage.bottom+0.5};
+                    }""")
+                    assert placement['clear'] and placement['inStage'], placement
                 if name in ('Enter','继续','fold','timeout','overflow','rapid'):snap()
                 assert pre==['a']
                 if name in ('reject','overflow','timeout','blur','revoke','focus','switch','stale'):
@@ -286,8 +312,9 @@ def run(browser,name,follow=False):
                         p.wait_for_timeout(250)
                         assert messages()==['a','c','Enter'],messages()
                 else:
-                    assert messages()==['a','b']+([] if name=='fold' else ['Enter' if name in ('rapid','duplicate') else name])
-                    assert ('未提交' in p.text_content('#notice'))==(name=='继续')
+                    tail='继续' if name=='foldedLandscape' else ('Enter' if name in ('rapid','duplicate') else name)
+                    assert messages()==['a','b']+([] if name=='fold' else [tail])
+                    assert ('未提交' in p.text_content('#notice'))==(name in ('继续','foldedLandscape'))
                 if follow:
                     for ack in host.replies[1:]:
                         assert all(k in ack for k in ('seq','windowId','epoch','leaseId','generation','followId','targetId','targetRev'))
@@ -300,9 +327,9 @@ def run(browser,name,follow=False):
 if __name__=='__main__':
     with browser_session(Path(os.environ['NX_BROWSER'])) as browser:
         failed=[]
-        for name in sys.argv[1:] or ['Enter','继续','Ctrl+S','短语','fold','pinyin','voice','reject','timeout','overflow','blur','focus','revoke','switch','stale','rapid','held','duplicate','lease','reconnect','lateNotice','oldNotice']:
+        for name in sys.argv[1:] or ['Enter','继续','Ctrl+S','短语','fold','foldedLandscape','pinyin','voice','reject','timeout','overflow','blur','focus','revoke','switch','stale','rapid','held','duplicate','lease','reconnect','lateNotice','oldNotice']:
             try:
-                run(browser,name,name in ('Enter','继续','Ctrl+S','短语','fold','reject','timeout','rapid','duplicate'))
+                run(browser,name,name in ('Enter','继续','Ctrl+S','短语','fold','foldedLandscape','reject','timeout','rapid','duplicate'))
             except Exception:
                 import traceback
                 traceback.print_exc()
