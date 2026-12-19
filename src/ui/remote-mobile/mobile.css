@@ -450,6 +450,19 @@ svg.refresh-icon { stroke-width: 1.85; }
   transition: all 170ms var(--ease);
 }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+/* Console notices sit over the video stage, never the trackpad or keys. */
+#screen:has(#consoleShell:not(.hidden)) #notice {
+  top: calc(env(safe-area-inset-top) + 46px); bottom: auto;
+  width: max-content; max-width: calc(100% - 32px);
+  transform: translateX(-50%);
+}
+@container (aspect-ratio > 6/5) and (width >= 400px) {
+  #screen:has(#consoleShell:not(.hidden)) #notice {
+    top: calc(env(safe-area-inset-top) + 8px);
+    left: calc(env(safe-area-inset-left) + 6px + (100% - env(safe-area-inset-left) - env(safe-area-inset-right) - 18px - clamp(268px,48cqw,410px)) / 2);
+    max-width: calc(100% - env(safe-area-inset-left) - env(safe-area-inset-right) - 28px - clamp(268px,48cqw,410px));
+  }
+}
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }

@@ -254,6 +254,17 @@ def run(browser,name,follow=False):
                 p.wait_for_timeout(350)
                 alerts=p.evaluate('alerts')
                 print(name,'before',pre,'after',messages(),'notice',alerts,flush=True)
+                if name=='继续':
+                    assert p.is_visible('#notice')
+                    overlap=p.evaluate("""()=>{
+                      const a=document.querySelector('#notice').getBoundingClientRect();
+                      return ['#keyRows','#trackpad','#bar'].filter(s=>{
+                        const b=document.querySelector(s).getBoundingClientRect();
+                        return Math.min(a.right,b.right)>Math.max(a.left,b.left)&&
+                               Math.min(a.bottom,b.bottom)>Math.max(a.top,b.top);
+                      });
+                    }""")
+                    assert not overlap, overlap
                 if name in ('Enter','继续','fold','timeout','overflow','rapid'):snap()
                 assert pre==['a']
                 if name in ('reject','overflow','timeout','blur','revoke','focus','switch','stale'):
