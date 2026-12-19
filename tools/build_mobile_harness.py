@@ -52,7 +52,7 @@ class Demo(Remote):
                     continue
                 response = dict(listing,windows=[],note='empty') if getattr(self,'empty',False) else listing
             elif m['type']=='acquire':
-                response = dict(type='acquired',leaseId='demo')
+                response = dict(type='acquired',leaseId='demo',inputAck='lease-v1')
             elif m['type']=='leave':
                 with self.lock:
                     old=ws.session['channels'].pop('/v2/frames',None)
@@ -61,6 +61,8 @@ class Demo(Remote):
                     old.close()
             else:
                 response = dict(type='ack',seq=m.get('seq'))
+                if m['type'] in ('key','text'):
+                    response.update(leaseId=m['leaseId'])
                 if m['type'] in ('mouse_down','mouse_up'):
                     response.update(gestureId=m['gestureId'])
             ws.send(json.dumps(response))

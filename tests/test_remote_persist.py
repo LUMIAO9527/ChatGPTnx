@@ -74,6 +74,32 @@ class Persistence(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    def test_stop_is_durable_and_scoped_to_one_phone(self):
+        r, secret, _, first = machine(self.root)
+        second_secret, _, second = add_phone(r, 'other', streaming=True)
+        first['autoEnter'] = True
+        r.save()
+        r.grant = Mock(session=first, peer=None)
+        self.assertFalse(r.request('stop')['error'])
+        self.assertIsNone(r.grant)
+        cold = restart(self.root)
+        stopped = cold.auth.session('relay', secret)
+        other = cold.auth.session('relay', second_secret)
+        self.assertTrue(stopped['windowsStopped'])
+        self.assertFalse(stopped['autoEnter'])
+        self.assertTrue(stopped['write'] and other['write'])
+        self.assertNotIn('windowsStopped', other)
+        self.assertNotIn('choices', other)
+
+    def test_stop_reports_when_neither_store_is_writable(self):
+        r, _, _, session = machine(self.root)
+        r.grant = Mock(session=session, peer=None)
+        with patch.object(r, 'save_paired', side_effect=OSError), patch.object(r, 'save_meta', side_effect=OSError):
+            result = r.request('stop')
+        self.assertTrue(result['error'])
+        self.assertTrue(session['windowsStopped'] and r.auth.touched)
+        self.assertIsNone(r.grant)
+
     def test_old_store_after_reset_cannot_restore_control(self):
         r, secret, _, _ = machine(self.root)
         original = r.relay_identity

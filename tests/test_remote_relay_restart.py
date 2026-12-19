@@ -82,9 +82,34 @@ class Restart(unittest.TestCase):
     def test_real_windows_survive_a_desktop_restart_without_a_new_scan(self):
         if not CAPTURE.is_file():
             self.skipTest('nx_capture.dll has not been built')
-        windows = catalogue({})
-        if not windows:
-            self.skipTest('no shareable desktop window is open')
+        # Restrict the real Windows catalogue to our two disposable blank windows.
+        import win32gui
+
+        child = subprocess.Popen([sys.executable, '-c', """
+import tkinter as tk
+import ctypes
+import win32gui
+a=tk.Tk()
+b=tk.Toplevel(a)
+for i,w in enumerate((a,b)):
+    w.title('NX Fixture '+str(i))
+    w.geometry('400x300+'+str(420*i)+'+40')
+a.update()
+for w in (a,b):
+    hwnd=win32gui.GetAncestor(w.winfo_id(),2)
+    ctypes.windll.user32.SetClassLongPtrW(ctypes.c_void_p(hwnd),-14,ctypes.c_void_p(win32gui.LoadIcon(0,32512)))
+print(a.winfo_id(), b.winfo_id(), flush=True)
+a.mainloop()
+"""], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.stdout.close)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.terminate)
+        handles = [win32gui.GetAncestor(int(x), 2) for x in child.stdout.readline().split()]
+        self.assertEqual(len(handles), 2)
+        def controlled(previous):
+            return {k:v for k,v in catalogue(previous).items() if v[0] in handles}
+        self.enterContext(patch('nx.remote_stream.catalogue', controlled))
+        wait(lambda: len(controlled({}))==2)
         from playwright.sync_api import sync_playwright
         root = Path(self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
         resources = root / 'resources'
@@ -144,6 +169,45 @@ class Restart(unittest.TestCase):
         page.set_default_timeout(20000)
         errors = []
         page.on('pageerror', lambda e: errors.append(str(e)))
+        def trace(machine):
+            command = machine.command
+            def logged(session, msg, *args):
+                answer = command(session, msg, *args)
+                g = machine.grant
+                if msg['type'] not in ('ping','windows'):
+                    print(msg['type'], answer and answer.get('type'), answer and answer.get('error'), 'selected', handles.index(g.item[0]) if g else None,
+                          'foreground', bool(g and g.item[0]==win32gui.GetForegroundWindow()),
+                          'lease', bool(g and g.lease), 'left', answer and answer.get('left'), flush=True)
+                return answer
+            machine.command = logged
+            frames = machine.frames
+            def observed(ws, hello):
+                print('frames open',flush=True)
+                try: return frames(ws, hello)
+                except Exception as e:
+                    import traceback
+                    print('frames exit', type(e).__name__, traceback.extract_tb(e.__traceback__)[-2:],flush=True)
+                    raise
+            machine.frames=observed
+        trace(remote)
+        page.on('websocket',lambda ws: (print('socket open',flush=True),ws.on('close',lambda _:print('socket close',flush=True))))
+        # Match the synthetic input transport: global desktop events do not
+        # belong to these windows. Follow.poll still validates identity and
+        # compares the selected HWND with the simulated foreground on every frame.
+        self.enterContext(patch('nx.remote_stream.observe'))
+        foreground = [handles[0]]
+        self.enterContext(patch('win32gui.GetForegroundWindow', lambda: foreground[0]))
+        def activate(g, stamp):
+            foreground[0] = g.item[0]
+        page.add_init_script('''{
+            const draw = CanvasRenderingContext2D.prototype.drawImage;
+            window.thumbnails=new Set();
+            CanvasRenderingContext2D.prototype.drawImage=function(source,...rest){
+                if(source instanceof HTMLCanvasElement && source.closest('#plane'))
+                    thumbnails.add(this.canvas);
+                return draw.call(this,source,...rest);
+            };
+        }''')
         page.goto(card['url'])
         self.assertFalse(page.evaluate('location.hash'))
         pending = wait(lambda: remote.request()['pending'])
@@ -154,6 +218,7 @@ class Restart(unittest.TestCase):
         self.assertGreaterEqual(cookie['expires'] - time.time(), 34400000)
         page.wait_for_selector('#screen')
         wait(lambda: page.locator('#choices .target-item').count() > 1)
+        page.wait_for_selector('#choices .win-icon canvas')
         self.assertNotIn('windowApps',remote.request())
         labels = page.eval_on_selector_all('#choices .target-item',
                                            "els => els.map(e => [e.dataset.target, e.querySelector('.target-name').textContent])")
@@ -171,7 +236,7 @@ class Restart(unittest.TestCase):
         from contextlib import nullcontext
         frame = lambda: (Image.new('RGB', (400, 300), 'navy'), 1)
         metrics = ((0, 0, 400, 300), (0, 0, 400, 300), 96)
-        with patch('nx.remote_stream.inputs.acquire'), patch('nx.remote_stream.inputs.check'), patch('nx.remote_stream.inputs.execute') as execute, \
+        with patch('nx.remote_stream.inputs.acquire', side_effect=activate), patch('nx.remote_stream.inputs.check'), patch('nx.remote_stream.inputs.execute') as execute, \
              patch('nx.remote_stream.capture', return_value=nullcontext(frame)), \
              patch('nx.remote_stream.geometry', return_value=metrics), \
              patch('nx.remote_windows.geometry', return_value=metrics):
@@ -192,6 +257,31 @@ class Restart(unittest.TestCase):
         wait(lambda: not page.locator('#link.live').count(), 15)
         restarted = self.machine(root, resources, bridge)
         self.addCleanup(restarted.close)
+        from nx.core import Service
+        from nx.remote_bridge import MobileBridge
+        import threading
+        service = SimpleNamespace(remote=restarted, lock=threading.Lock(), operation={'kind':'switch'},
+                                  paths=SimpleNamespace(ps1='fixture',auth='fixture',snapshots='fixture'),
+                                  accounts=SimpleNamespace(all=lambda:['second@example.invalid']))
+        mobile = MobileBridge(service)
+        other = dict(id=mobile.opaque('second@example.invalid'),name='Fixture B',windows=[],current=False)
+        state = bridge.status.return_value
+        state['accounts']=[other]
+        mobile.status=bridge.status
+        bridge.switch.side_effect=mobile.switch
+        entered, finish = threading.Event(), threading.Event()
+        def simulate(email):
+            self.assertEqual(email,'second@example.invalid')
+            def isolated(*args,**kwargs):
+                entered.set()
+                self.assertTrue(finish.wait(8))
+                return SimpleNamespace(returncode=0)
+            with patch('nx.core.subprocess.run',side_effect=isolated):
+                Service._powershell(service,'-To',email)
+            state.update(current=other,revision=2)
+            return dict(ok=True)
+        service.switch=simulate
+        trace(restarted)
         restarted.start()
         wait(lambda: restarted.supported)
         wait(lambda: restarted.routes.get('relay') and restarted.routes['relay'].link
@@ -208,7 +298,7 @@ class Restart(unittest.TestCase):
         app = labels[0][1].split(' \u00b7 ')[0]
         self.assertTrue(any(label.split(' \u00b7 ')[0] == app for _, label in again),
                         'the same desktop application is not offered after the restart')
-        with patch('nx.remote_stream.inputs.acquire'), patch('nx.remote_stream.inputs.check'), patch('nx.remote_stream.inputs.execute'), \
+        with patch('nx.remote_stream.inputs.acquire', side_effect=activate), patch('nx.remote_stream.inputs.check'), patch('nx.remote_stream.inputs.execute'), \
              patch('nx.remote_stream.capture', return_value=nullcontext(frame)), \
              patch('nx.remote_stream.geometry', return_value=metrics), \
              patch('nx.remote_windows.geometry', return_value=metrics):
@@ -218,13 +308,39 @@ class Restart(unittest.TestCase):
             page.click(f'#choices [data-target="{chosen}"]')
             page.wait_for_selector('#plane canvas', state='visible')
             self.assertEqual(restarted.grant.wid, chosen)
+            page.wait_for_selector('#keyboard:enabled')
+            grant = restarted.grant
+            page.click('[aria-controls=overlaySheet]:visible')
+            page.click('#ovTabAcct')
+            page.click('#ovBodyAcct .btn-sw')
+            page.click('#ovBodyAcct .btn-cfm-ok')
+            try:
+                wait(entered.is_set,5)
+                before = max(grant.frames)
+                wait(lambda: max(grant.frames,default=0)>before,3)
+                self.assertIs(restarted.grant,grant)
+                self.assertTrue(page.is_visible('#plane canvas'))
+                self.assertTrue(page.eval_on_selector('#plane canvas',
+                    "c=>c.getContext('2d').getImageData(0,0,1,1).data[2]>0"))
+                print('switch: frames advanced on same grant',flush=True)
+            finally:
+                finish.set()
+            page.wait_for_selector('#keyboard:enabled')
+            self.assertEqual(state['revision'],2)
+            self.assertIs(restarted.grant,grant)
+            # Revoke with the video session and its thumbnail cache still live.
+            self.assertTrue(page.evaluate('Array.from(thumbnails).some(c=>c.width>0)'))
+            session, = restarted.auth.sessions.values()
+            restarted.request('revoke', dict(deviceId=session['device']))
+            wait(lambda: not restarted.auth.sessions)
+            page.wait_for_selector('#link.live',state='detached')
+            self.assertIsNone(restarted.grant)
+            self.assertTrue(page.evaluate('Array.from(thumbnails).every(c=>!c.width)'))
+            self.assertFalse(page.locator('#resumeCard .preview').count())
+            self.assertFalse(page.eval_on_selector('#plane canvas',
+                "c=>c.getContext('2d').getImageData(0,0,c.width,c.height).data.some(Boolean)"))
+            print('revoke: session, grant, preview and canvas cleared',flush=True)
         self.assertFalse(errors, errors)
-        # 4. Removing the device cuts the phone off immediately.
-        session, = restarted.auth.sessions.values()
-        restarted.request('revoke', dict(deviceId=session['device']))
-        wait(lambda: not restarted.auth.sessions)
-        page.wait_for_timeout(1500)
-        self.assertFalse(page.locator('#link.live').count())
         from nx import credentials
         envelope = json.loads((restarted.root / 'paired.dat').read_bytes())
         stored = json.loads(credentials.decode_credential_bytes(json.dumps(envelope).encode()))

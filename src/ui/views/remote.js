@@ -148,6 +148,7 @@ window.NXRemote = (() => {
     const rows = first + devices.filter(d=>d!==active).map(d=>deviceRow(d,state.deviceManagementReady&&!locked)).join('');
     const list = `<section class="remote-devices" aria-labelledby="remote-devices-title">
       <h3 id="remote-devices-title">已配对设备<span>${devices.length} 台</span></h3>
+      ${state.stopSave==='pending'?'<p class="remote-stop-save" role="status">共享已停止，状态尚未保存。重试期间请勿重启。</p>':''}
       <ul class="remote-device-list">${rows||'<li class="remote-device remote-empty">暂无已配对设备</li>'}</ul>
     </section>`;
     return {...base, title:'远程连接', body:routeChoices(locked)+pairingPanel(locked)+list};
@@ -442,7 +443,8 @@ window.NXRemote = (() => {
       if(reconnectRelay && !message)next.routes={...next.routes,relay:'relay_connecting'};
       if(mode==='relay')waitingForRoute=false;
       setState(next, ctx);
-      error=message||'';
+      // The device list keeps this warning visible across polls until a save succeeds.
+      error=action==='stop' && next.stopSave==='pending' ? '' : message||'';
       if (!error) {
         editing=removing=null;
         if (action==='revoke'||action==='rename')

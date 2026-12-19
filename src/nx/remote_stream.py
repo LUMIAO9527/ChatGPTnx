@@ -14,7 +14,7 @@ from . import remote_input as inputs, remote_rtc as rtc
 from .remote_capture import capture, supports_overlay
 from . import remote_media, remote_wss_video, remote_picker, remote_cursor
 from .remote_auth import token
-from .remote_windows import require, geometry, catalogue, Grant, unlocked, Display, FRAME_BINDING, record_frame, fresh_frame
+from .remote_windows import require, geometry, catalogue, window_icon, Grant, unlocked, Display, FRAME_BINDING, record_frame, fresh_frame
 
 
 def packet(image, header, edge, *, with_status=False):
@@ -68,6 +68,46 @@ def window_rows(choices):
         rows.append(dict(id=key,label=name,control=True,kind='display' if display else 'window',
                          primary=display and item[0].primary))
     return rows
+
+
+def encode_control(message,active=None):
+    """Fit optional class icons after status, labels and the relay AES-GCM tag."""
+    raw = json.dumps(message)
+    limit = 32768 - 16  # ensure_ascii=True makes characters equal to wire bytes
+    if len(raw)<=limit or message.get('type')!='list':
+        return raw
+    rows = [dict(row) for row in message['windows']]
+    size = len(raw)
+    for row in reversed(rows):
+        if 'iconPng' in row:
+            icon = row.pop('iconPng')
+            size -= len(json.dumps({'iconPng':icon}))  # braces replaced by comma and space
+            if size<=limit:
+                break
+    if size<=limit:
+        return json.dumps(dict(message,windows=rows))
+
+    # A list can overflow even without icons. Keep complete records, including
+    # the live window (its omission tells the client to leave the stream).
+    envelope = dict(message,windows=[],truncated=True)
+    if active:
+        rows.sort(key=lambda row: row.get('id')!=active)
+    budget = limit-len(json.dumps(envelope))
+    if budget < (len(json.dumps(rows[0])) if rows else 0):
+        # Never advertise a partial account for switching.
+        status = dict(message.get('status',{}),accounts=[],usage=None,nextId=None)
+        envelope['status'] = status
+        budget = limit-len(json.dumps(envelope))
+    for row in rows:
+        cost = len(json.dumps(row)) + (2 if envelope['windows'] else 0)
+        if cost<=budget:
+            envelope['windows'].append(row)
+            budget -= cost
+    if budget<0:
+        # Malformed/oversized mandatory status: clear stale choices, fail closed.
+        note = 'stopped' if message.get('stopped') else 'error'
+        return json.dumps(dict(type='list',windows=[],note=note,stopped=True))
+    return json.dumps(envelope)
 
 
 class Streams:
@@ -142,14 +182,15 @@ class Streams:
         s = ws.session
         # Relay encryption increments a per-channel nonce on every send.
         writer = threading.Lock()
-        def send(message):
+        def send(message,active=None):
             with writer:
-                ws.send(json.dumps(message))
+                ws.send(encode_control(message,active))
 
         last = None
         refresh = scan = 0
         with self.lock:
             s['notify'] = send
+            s.pop('icons',None)
             s.pop('choices',None)
             s.pop('windowsNote',None)
         while True:
@@ -165,6 +206,9 @@ class Streams:
                     choices = self.window_choices(s)
                     scan = time.monotonic()+3
                 rows = window_rows(choices)
+                for row in rows:
+                    if icon := s.get('icons',{}).get(row['id']):
+                        row['iconPng'] = icon
                 state = dict(type='list', **session_fields(s.get('mode')), windows=rows, autoEnter=s['autoEnter'],
                              supported=self.supported, controlled=bool(shared and g.lease),
                              stopped=bool(s.get('windowsStopped')),
@@ -176,7 +220,7 @@ class Streams:
                 refresh = time.monotonic()+1
             key = (state,status['revision'])
             if key!=last:
-                send(dict(state,status=status))
+                send(dict(state,status=status),g.wid if shared else None)
                 last = key
             try:
                 msg = json.loads(ws.recv(timeout=6))
@@ -255,6 +299,15 @@ class Streams:
             choices, note = {}, 'locked'
         except Exception:
             choices, note = {}, 'error'
+        # Bound the encrypted list size and never retain withdrawn targets.
+        icons, budget = {}, 32768
+        for key,item in choices.items():
+            if not isinstance(item[0],Display) and budget>=3200:
+                icon = s.get('icons',{}).get(key) or window_icon(item)
+                if icon and len(icon)<=3200:
+                    icons[key] = icon
+                    budget -= len(icon)
+        s['icons'] = icons
         s['choices'], s['windowsNote'] = choices, note
         return choices
 
@@ -263,6 +316,7 @@ class Streams:
             return dict(type='rejected')
         kind = msg['type']
         if kind=='hideWindows':
+            s.pop('icons',None)
             s.pop('choices',None)
             s.pop('windowsNote',None)
             return dict(type='pong')
@@ -359,7 +413,9 @@ class Streams:
                 else:
                     inputs.acquire(g,(generation,protection))
             except Exception:
-                return reject('focus') if screen or resume or follow else dict(type='focus')
+                if screen or resume or follow:
+                    return reject('focus')
+                return dict(type='focus',windowId=g.wid,epoch=msg['epoch'],generation=generation)
             lease = a.issue(generation,protection,resume,automatic=automatic)
             if not lease:
                 return reject('changed')
@@ -369,7 +425,7 @@ class Streams:
                 g.seq,g.used = 0,time.monotonic()
                 if follow:
                     follow.started = True
-                return dict(type='acquired',leaseId=lease,windowId=g.wid,epoch=g.epoch,
+                return dict(type='acquired',leaseId=lease,windowId=g.wid,epoch=g.epoch,inputAck='lease-v1',
                             **remote_picker.fields(g),**a.status())
         if kind=='mouse_down':
             with a.gate:

@@ -7,7 +7,7 @@ export function viewport(send,discardMove,release,inputLease){
   let origin,fullMode,fullSession;
   const isDirect=()=>fullMode??direct;
   function updateMode(){
-    if(fingers.size)cancel();
+    if(fingers.size||anchor)cancel();
     mode.classList.toggle('active',!isDirect());
     $('#mDirect').classList.toggle('active',isDirect());
     work.classList.toggle('direct',isDirect());
@@ -60,16 +60,18 @@ export function viewport(send,discardMove,release,inputLease){
     return {x:(u-l)/cw,y:(v-t)/ch};
   }
   function tap(button){
-    const pos=isDirect()?point(start):{x:px,y:py};
+    const pos=isDirect()&&origin===area?point(start):{x:px,y:py};
     if(pos)send('tap',button,pos);
   }
   function pair(){
     const [a,b=a]=fingers.values();
     return [(a.clientX+b.clientX)/2,(a.clientY+b.clientY)/2,Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)];
   }
+  let two;
   let auxiliary;
   function cancel(){
     auxiliary=null;
+    two=null;
     const previous=anchor;
     anchor=null;
     clearTimeout(previous?.timeout);
@@ -145,8 +147,6 @@ export function viewport(send,discardMove,release,inputLease){
     const drag=anchor?.kind==='drag',scroll=anchor?.kind==='scroll';
     track.classList.toggle('drag-on',drag);
     track.classList.toggle('scroll-on',scroll);
-    $('#pillDrag').classList.toggle('active-drag',drag);
-    $('#pillScroll').classList.toggle('active-scroll',scroll);
   }
   // A third contact aborts the gesture before it reaches a toolbar or pad.
   document.addEventListener('pointerdown',e=>{
@@ -159,29 +159,40 @@ export function viewport(send,discardMove,release,inputLease){
     b.oncontextmenu=e=>e.preventDefault();
     b.onpointerdown=e=>{
       e.stopPropagation();
-      if(!controlled||anchor||fingers.size)return;
+      // A second contact landing on an edge must not turn the first into a tap.
+      if(fingers.size||anchor)return cancel();
+      if(!meta||!controlled||e.clientX<10||e.clientX>innerWidth-10)return;
       b.setPointerCapture(e.pointerId);
-      anchor={kind,id:e.pointerId,total:0,rest:0,dir:0};
+      anchor={kind,id:e.pointerId,line:e.clientY,rest:0,dir:0};
+      b.style.setProperty('--touch-y',e.clientY-track.getBoundingClientRect().top+'px');
       if(kind==='drag')dragTo(null);
       visual();
     };
+    b.onpointermove=e=>{
+      if(kind!=='scroll'||anchor?.id!==e.pointerId||fingers.size)return;
+      b.style.setProperty('--touch-y',e.clientY-track.getBoundingClientRect().top+'px');
+      if(Math.abs(e.clientY-anchor.line)>=5)anchor.sliding=true;
+      if(anchor.sliding)wheel(anchor,e.clientY);
+    };
     b.onpointerup=b.onpointercancel=b.onlostpointercapture=e=>{if(anchor?.id===e.pointerId)cancel()};
   }
-  const row=$('#anchorRow');
-  function swap(){row.insertBefore(row.children[1],row.children[0]);$('.anchor-swap').classList.toggle('on');$('.anchor-swap').setAttribute('aria-checked',String(row.firstElementChild.id==='anchorScroll'))}
-  try{if(localStorage.getItem('nx-swap')==='1')swap()}catch{}
-  $('.anchor-swap').onclick=()=>{
-    cancel();swap();
-    try{localStorage.setItem('nx-swap',row.firstElementChild.id==='anchorScroll'?'1':'0')}catch{}
-  };
   let lastTick=-Infinity;
+  function wheel(state,y){
+    const ticks=Math.max(-4,Math.min(4,Math.trunc((y-state.line)/22)));
+    const now=performance.now();
+    if(!controlled||!ticks||now-lastTick<32)return;
+    if(send('wheel',ticks,{x:px,y:py})){
+      lastTick=now;
+      state.line=Math.abs(ticks)===4?y:state.line+ticks*22;
+    }
+  }
   function rotate(e){
     const x=e.clientX-start.clientX,y=e.clientY-start.clientY,a=anchor;
     if(Math.abs(x)>14)a.circular=true;
     if(!a.circular){
-      const ticks=Math.trunc((a.line-e.clientY)/24);
+      const ticks=Math.trunc((a.secondY-e.clientY)/24);
       if(ticks&&performance.now()-lastTick>=80&&send('wheel',Math.sign(ticks),{x:px,y:py})){
-        lastTick=performance.now();a.line=e.clientY;
+        lastTick=performance.now();a.secondY=e.clientY;
       }
       return;
     }
@@ -201,7 +212,7 @@ export function viewport(send,discardMove,release,inputLease){
     a.rest-=dir*Math.PI/4;
     if(now-lastTick<1000/12){a.rest=0;return}
     if(!send('wheel',-dir,{x:px,y:py}))return;
-    lastTick=now;a.total++;
+    lastTick=now;
 
   }
   function dragTo(next){
@@ -228,13 +239,20 @@ export function viewport(send,discardMove,release,inputLease){
     const target=e.currentTarget;
     if(!meta||e.clientX<10||e.clientX>innerWidth-10)return;
     if(fingers.size&&(origin!==target||fingers.size>=2))return;
-    if(anchor&&(target!==track||fingers.size))return;
-    if(anchor){anchor.angle=null;anchor.rest=0;anchor.line=e.clientY;anchor.circular=false}
+    if(anchor&&(target!==track||fingers.size||anchor.sliding))return;
+    if(anchor){anchor.angle=null;anchor.rest=0;anchor.secondY=e.clientY;anchor.circular=false}
 
     origin=target;
     origin.setPointerCapture(e.pointerId);
     fingers.set(e.pointerId,e);clearTimeout(hold);
-    if(fingers.size>1){multi=true;return}
+    if(fingers.size>1){
+      multi=true;
+      if(origin===track){
+        const [cx,cy,gap]=pair();
+        two={cx,cy,gap,line:cy,initial:[...fingers.values()]};
+      }
+      return;
+    }
     start=e;moved=multi=false;
     if(controlled&&!anchor)hold=setTimeout(()=>{moved=true;tap('right')},500);
   }
@@ -248,13 +266,27 @@ export function viewport(send,discardMove,release,inputLease){
     const rect=origin.getBoundingClientRect();
     if(!rect.width||!rect.height)return cancel();
     if(anchor?.kind==='scroll')return rotate(e);
-    if(!multi&&isDirect()&&moved&&controlled&&!$('#anchorDrag').hidden&&point(start)){
+    if(multi&&origin===track&&two){
+      if(!two.kind){
+        const vertical=Math.abs(f-two.cy),spread=Math.abs(r-two.gap);
+        if(Math.max(vertical,spread,Math.abs(c-two.cx))<5)return;
+        // Pointer events for a two-finger swipe arrive sequentially. A staggered
+        // pair can briefly change its span even though both fingers move together.
+        if(vertical>Math.abs(c-two.cx)){
+          const [first,second]=two.initial.map(t=>fingers.get(t.pointerId).clientY-t.clientY);
+          if(Math.min(Math.abs(first),Math.abs(second))<2)return;
+          two.kind=first*second>0?'scroll':'pinch';
+        }else two.kind='pinch';
+      }
+      if(two.kind==='scroll')return wheel(two,f);
+    }
+    if(!multi&&origin===area&&isDirect()&&moved&&controlled&&!$('#anchorDrag').hidden&&point(start)){
       anchor??={direct:true,id:e.pointerId};
       const next=point(e);
       if(next)dragTo(next);
       return;
     }
-    if(multi||isDirect()&&moved){
+    if(multi||origin===area&&isDirect()&&moved){
       const box=bounds(),z=d?Math.max(1,Math.min(6,zoom*r/d)):zoom;
       // Map the independent pad's midpoint and pan to the fitted image.
       // Pinch distance stays in physical pixels on either surface.
@@ -276,6 +308,7 @@ export function viewport(send,discardMove,release,inputLease){
   function up(e){
     if(!fingers.delete(e.pointerId))return;
     clearTimeout(hold);
+    two=null;
     if(anchor?.direct)return cancel();
     if(anchor)return;
     if(!multi&&!moved&&e.timeStamp-start.timeStamp<350)tap('left');
@@ -289,7 +322,7 @@ export function viewport(send,discardMove,release,inputLease){
     target.onpointercancel=target.onlostpointercapture=e=>{if(fingers.has(e.pointerId))cancel()};
   }
   addEventListener('blur',cancel);
-  const resize=new ResizeObserver(()=>{if(fingers.size)cancel();draw()});
+  const resize=new ResizeObserver(()=>{if((fingers.size||anchor)&&!$('#kbdSheet').getAnimations().length)cancel();draw()});
   resize.observe(area);
   resize.observe(track);
   function correct(u,v){
@@ -325,7 +358,7 @@ export function viewport(send,discardMove,release,inputLease){
 }
 
 export function tools(cancel,film,keyboard){
-  const page=$('#screen'),layers={pick:'filmstripTray',keyboard:'kbdSheet',shortcuts:'shortcutSheet'};
+  const page=$('#screen'),layers={pick:'filmstripTray',shortcuts:'shortcutSheet'};
   function close(){
     cancel();keyboard.cancelVoice();
     for(const [btn,id] of Object.entries(layers)){
@@ -334,7 +367,7 @@ export function tools(cancel,film,keyboard){
     }
     $('#overlaySheet').classList.add('hidden');
     page.classList.remove('choosing');
-    $('#draftInput').blur();
+    keyboard.toggle(false);
     for(const b of document.querySelectorAll('.confirm-bar'))b.hidden=true;
   }
   for(const [btn,id] of Object.entries(layers))$('#'+btn).onclick=()=>{
@@ -342,10 +375,17 @@ export function tools(cancel,film,keyboard){
     close();
     if(!open)return;
     $('#'+id).classList.remove('hidden');$('#'+btn).classList.add('active');
-    if(btn==='keyboard')$('#draftInput').focus({preventScroll:true});
     if(btn==='pick'){page.classList.add('choosing');film()}
   };
-  $('#dismiss').onclick=$('#hideKeyboard').onclick=close;
+  $('#dismiss').onclick=close;
+  $('#keyboard').onclick=()=>{
+    const open=$('#kbdSheet').inert;
+    close();
+    if(open){
+      collapse(false);
+      keyboard.toggle(true);
+    }
+  };
   const grip=$('#grip');
   let startY,lastTap=-Infinity;
   function collapse(value){
@@ -365,8 +405,6 @@ export function tools(cancel,film,keyboard){
   grip.onclick=e=>{if(!e.detail)collapse(!page.classList.contains('collapsed'))};
   $('#voice').onclick=()=>{
     if(keyboard.listening())return keyboard.stopVoice();
-    close();
-    $('#kbdSheet').classList.remove('hidden');
     keyboard.dictate();
   };
   function openOptions(){

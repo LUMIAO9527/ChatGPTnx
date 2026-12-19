@@ -43,7 +43,7 @@ def run(browser, enabled, retry=False, skew=False, continuity=False):
                         ws.send=send
                         if continuity:
                             send(json.dumps(dict(status,type='acquired',state='CONTROLLING',
-                                                 leaseId='demo',protection=3)))
+                                                 leaseId='demo',protection=3,inputAck='lease-v1')))
                             return
                         send(json.dumps(dict(status,type='rejected',error='unavailable')))
                         send(json.dumps(dict(status,type='authority')))

@@ -60,6 +60,7 @@ def run(browser):
                 page.tap('[aria-controls=overlaySheet]:visible')
                 page.tap('#full')
                 page.wait_for_timeout(220)
+                page.tap('[aria-controls=overlaySheet]:visible')
                 page.tap('#mode')
                 page.wait_for_selector('#pointer')
             r=page.locator(surface).bounding_box()

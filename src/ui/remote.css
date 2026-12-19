@@ -295,6 +295,7 @@ button.remote-refresh-btn {
   margin: 4px 4px 8px; font-size: var(--font-body); font-weight: 600;
 }
 .remote-devices h3 span { color: var(--muted); font-size: var(--font-small); font-weight: 400; }
+.remote-stop-save { margin: 0 4px 8px; color: var(--remote-warn); font-size: var(--font-body); line-height: 1.5; }
 .remote-device-list {
   list-style: none; margin: 0; padding: 4px;
   border-radius: var(--radius-card);

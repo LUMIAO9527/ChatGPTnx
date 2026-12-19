@@ -153,6 +153,59 @@ class StreamTests(unittest.TestCase):
                 self.assertNotIn('choices',s)
                 self.assertNotIn('windowsNote',s)
 
+    def test_encrypted_list_drops_icons_before_exceeding_relay_limit(self):
+        import json
+        from nx.remote_stream import encode_control
+        rows = [dict(id=str(i),label='窗口',iconPng='A'*1200) for i in range(24)]
+        state = dict(type='list',windows=rows,status={'name':'额'*2000})
+        raw = encode_control(state)
+        self.assertLessEqual(len(raw.encode())+16,32768)
+        result = json.loads(raw)
+        self.assertEqual(result['status'],state['status'])
+        self.assertEqual(len(result['windows']),len(rows))
+        self.assertIn('iconPng',result['windows'][0])
+        self.assertNotIn('iconPng',result['windows'][-1])
+        self.assertIn('iconPng',rows[-1])
+
+    def test_iconless_overflow_preserves_active_window_and_complete_rows(self):
+        import json
+        from nx.remote_stream import encode_control
+        rows = [dict(id=str(i),label='窗口'*25) for i in range(200)]
+        state = dict(type='list',windows=rows,status=dict(accounts=[]))
+        raw = encode_control(state,'199')
+        self.assertLessEqual(len(raw.encode())+16,32768)
+        result = json.loads(raw)
+        self.assertTrue(result['truncated'])
+        self.assertIn(rows[-1],result['windows'])
+        self.assertTrue(all(row in rows for row in result['windows']))
+        self.assertEqual(rows[0]['id'],'0')
+        state['status']['accounts'] = ['x'*40000]
+        result = json.loads(encode_control(state,'199'))
+        self.assertEqual(result['status']['accounts'],[])
+        self.assertIn(rows[-1],result['windows'])
+        state['status']['current'] = 'x'*40000
+        result = json.loads(encode_control(state,'199'))
+        self.assertTrue(result['stopped'])
+        self.assertEqual(result['windows'],[])
+
+    def test_icons_follow_catalogue_permission_and_expire_with_targets(self):
+        item = (11,1,4242,0,'Terminal',TERMINAL)
+        with fixture() as r, patch('nx.remote_stream.unlocked'), patch(
+                'nx.remote_stream.catalogue',return_value={'w':item}) as found, patch(
+                'nx.remote_stream.window_icon',return_value='png') as icon:
+            r.supported = True
+            s = dict(write=False)
+            r.window_choices(s)
+            icon.assert_not_called()
+            s['write'] = True
+            r.window_choices(s)
+            self.assertEqual(s['icons'],{'w':'png'})
+            r.window_choices(s)
+            icon.assert_called_once_with(item)
+            found.return_value = {}
+            r.window_choices(s)
+            self.assertEqual(s['icons'],{})
+
     def test_phone_labels_are_application_names_never_paths(self):
         from nx.remote_stream import window_rows
         choices = {'a':(1,2,3,4,'Chrome',r'C:\Program Files\Google\Chrome\Application\chrome.exe'),

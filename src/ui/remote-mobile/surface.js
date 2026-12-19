@@ -56,7 +56,7 @@ export function surface(){
 
 const $=s=>document.querySelector(s);
 export function directory(select,refresh){
-  const list=$('#choices'),rail=$('.filmstrip-rail'),hero=$('#resumeCard'),cache=new Map();
+  const list=$('#switchList'),rail=$('.filmstrip-rail'),hero=$('#resumeCard'),cache=new Map();
   let rows=[],current='',last,session,revision,readOnly;
   const isScreen=w=>w.kind?w.kind==='display':/^(整个桌面|屏幕)/.test(w.label);
   const name=w=>w.label.replace(/^整个桌面 · /,'').replace(/（主屏）$/,'');
@@ -78,9 +78,10 @@ export function directory(select,refresh){
   }
   function clear(){
     for(const id of cache.keys())expire(id);
-    rail.replaceChildren();hero.replaceChildren();hero.hidden=true;last=null;
-    list.querySelectorAll('canvas').forEach(c=>c.remove());
+    rail.replaceChildren();hero.querySelector('.preview')?.remove();last=null;
+    if(!current)render();
   }
+  $('#screen').addEventListener('clearpreview',clear);
   function snapshot(source,meta){
     if(!current||document.hidden||meta.depth>0)return;
     if(revision!==meta.protection){clear();revision=meta.protection}
@@ -100,44 +101,73 @@ export function directory(select,refresh){
   function enter(w){
     if(rows.includes(w)&&!document.hidden)select(w.id);
   }
+  const mark=id=>$('#mark-'+id).content.firstElementChild.cloneNode(true);
+  const base=w=>name(w).replace(/ · \d+$/,'');
+  function identity(w){
+    const title=base(w),icon=el('win-icon');
+    icon.append(isScreen(w)?$('#screenIcon svg').cloneNode(true):mark('app'));
+    if(!isScreen(w)&&typeof w.iconPng==='string'&&w.iconPng.length<=3200&&w.iconPng.startsWith('iVBORw0KGgo')){
+      try{
+        const bytes=Uint8Array.from(atob(w.iconPng),c=>c.charCodeAt(0));
+        const header=new DataView(bytes.buffer);
+        if(header.getUint32(16)===24&&header.getUint32(20)===24){
+          createImageBitmap(new Blob([bytes],{type:'image/png'})).then(image=>{
+            const canvas=document.createElement('canvas');
+            canvas.width=canvas.height=24;
+            canvas.getContext('2d').drawImage(image,0,0);
+            image.close();icon.replaceChildren(canvas);
+          }).catch(()=>{});
+        }
+      }catch{}
+    }
+    const duplicate=rows.filter(item=>base(item)===base(w)).length>1;
+    return [icon,el('target-name',duplicate?name(w):title,'span')];
+  }
+  function target(w,cls){
+    const b=button('target-item '+cls,'',()=>enter(w));
+    b.dataset.target=w.id;
+    return b;
+  }
   function render(){
+    // A list refresh can replace the visible copy before the cache expires.
+    const previousImage=hero.querySelector('.preview canvas');
+    if(previousImage)previousImage.width=0;
     list.replaceChildren();hero.replaceChildren();hero.hidden=true;
     const screens=rows.filter(isScreen),apps=rows.filter(w=>!isScreen(w));
-    const previous=rows.find(w=>last===key(w.id)),focus=previous||apps[0]||screens[0];
-    function preview(w){
-      const box=el('preview art'+(rows.indexOf(w)%4)),record=cached(key(w.id));
-      if(record){
-        const image=record.image.cloneNode();
-        image.getContext('2d').drawImage(record.image,0,0);
-        record.copies=(record.copies||[]).filter(c=>c.isConnected);
-        record.copies.push(image);box.append(image);
-      }else{
-        const mock=el('mock');
-        mock.append(el('traffic'),el('mock-title',name(w)));
-        for(const width of [71,56,76,42,65,48]){
-          const line=el('stroke');line.style.width=width+'%';mock.append(line);
-        }
-        box.append(mock);
-      }
-      return box;
-    }
-    if(focus&&!current){
+    const previous=rows.find(w=>last===key(w.id));
+    const focus=previous||apps[0]||screens.find(w=>w.primary)||screens[0];
+    const desktop=screens.find(w=>w.primary)||screens[0];
+    if(focus){
       hero.hidden=false;
-      const info=el('hero-info'),title=el('');
-      title.append(el('target-name',name(focus)),el('target-sub',previous?'最近操控':'可用窗口'));
-      info.append(title,button('btn-brand',readOnly?'进入观看 →':'进入操控 →',()=>enter(focus)));
-      hero.append(preview(focus),info);
+      const record=cached(key(focus.id));
+      if(record&&!current){
+        const box=el('preview'),image=record.image.cloneNode();
+        image.getContext('2d').drawImage(record.image,0,0);
+        record.copies=[image];box.append(image);hero.append(box);
+      }
+      const info=el('hero-meta-row'),actions=el('hero-actions');
+      info.append(...identity(focus));
+      const main=target(focus,'cta-continue');
+      main.append(el('target-name',isScreen(focus)?(readOnly?'观看整屏':'进入整屏'):readOnly?'进入观看':previous?'继续远控':'开始远控','span'),mark('arrow'));
+      main.setAttribute('aria-label',main.textContent+' '+name(focus));
+      actions.append(main);
+      if(desktop&&desktop!==focus){
+        const full=target(desktop,'cta-fullscreen');
+        full.append($('#screenIcon svg').cloneNode(true),el('target-name','整屏','span'));
+        full.setAttribute('aria-label','整屏 '+name(desktop));
+        actions.append(full);
+      }
+      hero.append(info,actions);
     }
     for(const group of [apps,screens]){
-      if(!group.length)continue;
-      const section=el(''),head=el('sec-head'),card=el('tiles');
-      head.append(el('sec-title',group===screens?'整个屏幕':'活跃窗口'),el('target-sub',group.length+(group===screens?' 个屏幕':' 个窗口')));
-      for(const w of group){
-        const b=button('target-item','',()=>enter(w));
-        b.dataset.target=w.id;
-        b.append(preview(w),el('target-name',name(w)));card.append(b);
+      const others=group.filter(w=>w!==focus&&w!==desktop);
+      if(!others.length)continue;
+      const section=el('win-section'),card=el('glass-panel win-list');
+      for(const w of others){
+        const b=target(w,'win-row');
+        b.append(...identity(w),mark('chevron'));card.append(b);
       }
-      section.append(head,card);list.append(section);
+      section.append(el('section-label',group===apps?'切换窗口':'其他屏幕'),card);list.append(section);
     }
     if(!$('#filmstripTray').classList.contains('hidden'))film();
   }
@@ -148,7 +178,8 @@ export function directory(select,refresh){
       const b=button('fs-card'+(w.id===current?' current':''),name(w),()=>enter(w));
       b.dataset.target=w.id;rail.append(b);
     }
-    rail.append(button('fs-refresh-card','刷新',()=>refresh.click()));
+    const reload=button('fs-refresh-card','刷新',()=>refresh.click());
+    reload.prepend(refresh.querySelector('svg').cloneNode(true));rail.append(reload);
     rail.scrollLeft=offset;
   }
   return {clear,snapshot,film,bind(next){

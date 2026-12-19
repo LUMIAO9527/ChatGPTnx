@@ -138,15 +138,15 @@ def wide_formula(browser, out):
             assert page.evaluate('fitWrites') == [], page.evaluate('fitWrites')
 
             page.click('#keyboard')
-            page.wait_for_selector('textarea:focus', state='attached')
+            page.wait_for_selector('#kbdSheet:not([inert])', state='attached')
             page.wait_for_timeout(120)
             typing = state(page)
-            assert typing['trackpad']['h'] == 0, typing
-            near(typing['stage']['h'], typing['work']['h']-10, 1.0)
+            assert 0 < typing['trackpad']['h'] < s['trackpad']['h'], typing
+            assert typing['stage']['h'] > 0
             assert typing['fit'] == '' and typing['stageVar'] == s['stageVar'], typing
             assert page.evaluate("document.querySelector('#pad').offsetHeight") > 0
             page.evaluate('document.activeElement.blur()')
-            page.click('#hideKeyboard')
+            page.click('#keyboard')
             page.wait_for_timeout(300)
             restored = state(page)
             near(restored['stage']['h'], s['stage']['h'], .75)
@@ -350,7 +350,7 @@ def small_landscape(browser, out):
                 s = state(page)
                 assert s['fit'] == '' and s['stageVar'] == '', s
                 assert s['stage']['x'] + s['stage']['w'] <= s['trackpad']['x'] + .5, s
-                near(s['stage']['h'], height-66, .75)
+                near(s['stage']['h'], height-8, .75)
                 assert s['stage']['h'] >= 200, s
                 assert s['stage']['h'] > 134, s
                 assert s['trackpad']['w'] >= width*.32, s
@@ -381,24 +381,16 @@ def portrait_keyboard_guard(browser, out):
             assert portrait['fit'] == '', portrait
             assert portrait['stage']['y'] + portrait['stage']['h'] <= portrait['trackpad']['y'] + .5
             page.click('#keyboard')
-            page.wait_for_selector('textarea:focus', state='attached')
+            page.wait_for_selector('#kbdSheet:not([inert])', state='attached')
             page.wait_for_timeout(100)
             page.set_viewport_size(dict(width=568, height=320))
             page.wait_for_timeout(340)
-            assert page.evaluate('document.body.classList.contains("typing")')
-            direction = page.evaluate(
-                "getComputedStyle(document.querySelector('#work')).flexDirection")
-            assert direction == 'column', direction
-            assert page.locator('#kbdSheet').bounding_box()['height'] <= 320
-            assert not page.is_visible('#trackpad')
+            assert not page.is_visible('input:focus,textarea:focus')
+            assert page.is_visible('#trackpad')
             shrunk = state(page)
-            assert shrunk['stage']['w'] == shrunk['work']['w']
-            assert shrunk['stage']['h'] >= 200, shrunk
+            assert shrunk['stage']['h'] >= 72 and shrunk['trackpad']['h'] >= 80, shrunk
             page.screenshot(path=str(out / 'portrait-keyboard-shrunk-568x320.png'))
-            page.evaluate('document.activeElement.blur()')
-            page.wait_for_timeout(200)
-            assert not page.evaluate('document.body.classList.contains("typing")')
-            page.click('#hideKeyboard')
+            page.click('#keyboard')
             page.wait_for_timeout(300)
             relaxed = state(page)
             assert relaxed['trackpad']['h'] > 0, relaxed

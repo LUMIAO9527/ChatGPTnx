@@ -158,21 +158,14 @@ def run(browser, width, height, native):
             if change!='rotate':
                 activate()
         page.tap('#keyboard')
-        page.wait_for_selector('textarea:focus',state='attached')
-        page.evaluate("""()=>{Object.defineProperty(visualViewport,'height',{configurable:true,value:innerHeight*.55});
-            visualViewport.dispatchEvent(new Event('resize'))}""")
-        page.wait_for_timeout(80)
-        assert page.evaluate("Math.abs(kbdSheet.getBoundingClientRect().bottom-visualViewport.height)<=5")
-        assert page.evaluate("Math.abs(stage.getBoundingClientRect().bottom+10-kbdSheet.getBoundingClientRect().top)<=1")
-        page.keyboard.insert_text('test')
-        page.evaluate("""()=>{delete visualViewport.height;visualViewport.dispatchEvent(new Event('resize'))}""")
-        page.wait_for_timeout(180)
-        # CDP insertText re-focuses a blurred textarea. Dispatch ordinary keys after dismissal.
-        assert page.evaluate("document.activeElement.tagName==='BODY'")
-        page.keyboard.type('stale')
-        page.wait_for_timeout(100)
-        check('keyboard',page.is_visible('#kbdSheet') and not page.is_visible('#trackpad') and
-              page.evaluate("document.activeElement.tagName==='BODY'") and not messages('text') and page.input_value('#draftInput')=='test',texts=[m['value'] for m in messages('text')],focus=page.evaluate('document.activeElement.tagName'))
+        page.wait_for_timeout(300)
+        page.locator('#keyRows').get_by_text('英',exact=True).tap()
+        for key in 'test':
+            page.locator('#keyRows').get_by_text(key,exact=True).tap()
+        page.wait_for_timeout(240)
+        check('keyboard',page.is_visible('#kbdSheet') and page.is_visible('#trackpad') and
+              not page.is_visible('input:focus,textarea:focus') and
+              [m['value'] for m in messages('text')]==list('test'))
         count=len(messages('acquire'))
         page.click('[aria-controls=overlaySheet]:visible')
         page.click('#ovTabAcct')
@@ -198,16 +191,16 @@ def run(browser, width, height, native):
         page.evaluate("replaceId('fixture')")
         activate()
         page.tap('#keyboard')
-        page.wait_for_selector('textarea:focus',state='attached')
+        page.wait_for_selector('#kbdSheet:not([inert])',state='attached')
         page.evaluate("""()=>{
-          const field=document.activeElement;
+          const field=document.querySelector('#keyRows button');
           Object.defineProperty(document,'hidden',{configurable:true,value:true});
           document.dispatchEvent(new Event('visibilitychange'));
-          field.value='old';field.dispatchEvent(new InputEvent('input'));
+          field.click();
         }""")
         page.wait_for_timeout(120)
         check('hidden',page.is_disabled('#keyboard') and not page.is_visible('canvas') and
-              not any(m.get('value')=='old' for m in messages('text')))
+              [m['value'] for m in messages('text')]==list('test'))
         page.evaluate("delete document.hidden;document.dispatchEvent(new Event('visibilitychange'))")
         page.wait_for_selector('#choices button')
         activate()

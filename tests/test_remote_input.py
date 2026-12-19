@@ -5,10 +5,23 @@ import time
 import test_remote_routes
 from nx.remote_control import Authority
 from nx.remote_observer import MARK
-from nx.remote_input import absolute,dispatch,execute,keys,point,acquire
+from nx.remote_input import absolute,dispatch,execute,keys,point,acquire,valid_text
 
 
 class InputTests(unittest.TestCase):
+    def test_terminal_text_never_encodes_a_line_break(self):
+        for sep in ('\r','\n','\r\n','\v','\f','\x1c','\x1d','\x1e','\x85','\u2028','\u2029'):
+            with self.subTest(sep=sep):
+                text='x'*201+sep+'next'
+                self.assertFalse(valid_text(text))
+                with self.assertRaises(PermissionError):
+                    keys(dict(type='text',value=text))
+        with self.assertRaises(KeyError):
+            keys(dict(type='key',value='Shift+Enter'))
+        events=keys(dict(type='text',value='你好👩‍💻'))
+        self.assertTrue(all(e.data.key.vk==0 for e in events))
+        self.assertEqual([e.data.key.vk for e in keys(dict(type='key',value='Enter'))],[13,13])
+
     def test_virtual_bounds(self):
         for x,y in ((-1,0),(2880,0),(0,-1441),(0,1920)):
             with self.assertRaises(PermissionError):

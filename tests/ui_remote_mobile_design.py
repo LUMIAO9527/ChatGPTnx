@@ -57,19 +57,22 @@ def run_theme(browser, theme, out):
 
             light=theme=='light'
             assert rect(page,'.nx-mark')['width']==38
-            assert page.is_visible('#resumeCard .mock')
+            assert not page.locator('#resumeCard canvas,.mock').count()
+            assert not page.is_visible('#refresh')
+            assert page.locator('.qs-val').all_text_contents()==['62%','52%']
+            assert page.inner_text('#permission')=='可控制'
             # Include a fourth application in this fixture to cover both grid rows.
             page.evaluate("""()=>testCtl.onmessage({data:JSON.stringify({type:'list',supported:true,windows:[
               {id:'main',kind:'display',label:'屏幕 1'},{id:'second',kind:'display',label:'屏幕 2'},
               {id:'orca',kind:'window',label:'编辑器'},{id:'fixture',kind:'window',label:'Terminal · 2'},
               {id:'chrome',kind:'window',label:'浏览器'},{id:'notes',kind:'window',label:'笔记'}
             ]})})""")
-            tiles=page.locator('.tiles').first.locator('button')
-            assert tiles.count()==4
-            assert tiles.nth(0).bounding_box()['x']==tiles.nth(2).bounding_box()['x']
-            assert tiles.nth(0).bounding_box()['y']==tiles.nth(1).bounding_box()['y']
+            rows=page.locator('#switchList .win-row')
+            assert rows.count()==4
+            assert rows.nth(0).bounding_box()['y']<rows.nth(1).bounding_box()['y']
+            assert page.locator('.cta-fullscreen').get_attribute('data-target')=='main'
             snap('01-hub-light'  if light else '02-hub-dark')
-            page.click('#home')
+            page.click('.qs-switch')
             assert page.locator('#panel > *').count()==4
             assert page.locator('#panel .usage-summary strong').count()==3
             back = page.locator('#view')
@@ -229,43 +232,49 @@ def run_theme(browser, theme, out):
             assert [m['type'] for m in abort]==['mouse_down','mouse_up'],abort
             assert abort[0]['gestureId']==abort[1]['gestureId']
             page.click('#keyboard')
+            page.wait_for_timeout(330)
+            for ch in 'qing':
+                page.locator('#keyRows').get_by_text(ch,exact=True).click()
+            page.locator('#suggestions').get_by_text('请',exact=True).first.click()
             if light:
                 snap('10-keyboard-bar-light')
             # A deterministic recognizer exercises the API without capturing audio.
             page.evaluate("""()=>{
               window.SpeechRecognition=class {
                 start(){window.mic=this}
-                result(...parts){this.onresult({results:parts.map(transcript=>[{transcript}])})}
+                result(...parts){this.onresult({results:parts.map(transcript=>Object.assign([{transcript}],{isFinal:transcript!=='执'}))})}
                 stop(){this.stopped=true;this.onend()}
                 abort(){this.aborted=true}
               };
-              draftInput.value='请';
+
             }""")
             page.click('#voice')
-            assert page.evaluate("isSecureContext && mic.lang==='zh-CN' && mic.interimResults && mic.continuous")
+            assert page.evaluate("isSecureContext && mic.lang==='zh-CN' && !mic.interimResults && mic.continuous")
+            def transcripts():
+                return [m['value'] for m in remote.messages if m['type']=='text']
             page.evaluate("mic.result('继续','执')")
-            assert page.input_value('#draftInput')=='请继续执'
+            page.wait_for_timeout(180)
+            assert transcripts()[-2:]==['请','继续']
             page.evaluate("mic.result('继续','执行回归测试')")
-            assert page.input_value('#draftInput')=='请继续执行回归测试'
+            page.wait_for_timeout(180)
+            assert transcripts()[-3:]==['请','继续','执行回归测试']
             assert page.is_visible('#voice[aria-pressed=true]') and page.text_content('#voice span')=='聆听中'
-            assert not page.is_visible('#trackpad') and not page.is_visible('#draftInput:focus')
-
+            assert page.is_visible('#trackpad') and not page.locator('#draftInput').count()
             page.click('#voice')
             assert page.evaluate('mic.stopped') and page.text_content('#voice span')=='语音'
             page.evaluate("mic.result('过期结果')")
-            assert page.input_value('#draftInput')=='请继续执行回归测试'
             page.click('#voice')
             page.evaluate("mic.onerror({error:'not-allowed'})")
             page.wait_for_selector('#notice:has-text("请允许使用麦克风")')
-            assert page.text_content('#voice span')=='语音' and page.input_value('#draftInput')=='请继续执行回归测试'
+            assert page.text_content('#voice span')=='语音' and transcripts()[-3:]==['请','继续','执行回归测试']
             page.wait_for_selector('#notice',state='hidden')
             page.click('#voice')
             page.evaluate("dispatchEvent(new Event('blur'))")
             assert page.evaluate('mic.aborted')
             page.evaluate("Object.defineProperty(window,'isSecureContext',{configurable:true,value:false})")
             page.click('#voice')
-            assert page.is_visible('#draftInput:focus')
-            page.click('#hideKeyboard')
+            assert not page.is_visible('input:focus,textarea:focus')
+            page.click('#keyboard')
             if not light:
                 page.set_viewport_size(dict(width=844,height=390))
                 snap('11-landscape-dark')
@@ -303,10 +312,91 @@ def run_theme(browser, theme, out):
             page.close()
 
 
+def home_states(browser, out):
+    """Feed catalogue changes over the fixture's control handler, keep frame transport real."""
+    with fixture(True) as remote:
+        page = browser.new_page(viewport=dict(width=390, height=844), is_mobile=True,
+                                has_touch=True, device_scale_factor=2)
+        page.set_default_timeout(6000)
+        page.add_init_script("""window.WebSocket=class extends WebSocket {
+            constructor(...args){super(...args);if(args[0].endsWith('/control'))window.ctl=this}
+        }""")
+        page.goto(remote.url)
+        page.wait_for_selector('#choices [data-target=fixture]')
+
+        def send(**fields):
+            page.evaluate("m=>ctl.onmessage({data:JSON.stringify(m)})", fields)
+
+        rows = [dict(id='main',kind='display',label='屏幕 1',primary=True),
+                dict(id='fixture',label='Terminal · 1'),dict(id='code',label='VS Code · 2'),
+                dict(id='chrome',label='Chrome · 3'),dict(id='files',label='文件资源管理器 · 4')]
+        status = remote.status()
+        status['current']['name']='工作 01'
+        for item, value in zip(status['current']['windows'], [42,78]):
+            item['remaining']=value
+        send(type='list',supported=True,status=status,windows=rows,hostName='Studio-PC')
+        page.click('#choices [data-target=fixture]')
+        page.wait_for_selector('#keyboard:enabled')
+        page.click('#control')
+        page.wait_for_selector('#resumeCard canvas')
+        assert page.inner_text('.cta-continue')=='继续远控'
+        assert page.locator('.win-row .win-icon svg').count()==3
+        assert page.locator('.qs-val').all_text_contents()==['42%','78%']
+        for width,height in [(390,844),(320,568),(480,320),(568,320),(844,390),(768,1024),(1024,768)]:
+            page.set_viewport_size(dict(width=width,height=height))
+            page.wait_for_timeout(160)
+            assert page.evaluate("viewHubHome.scrollWidth===viewHubHome.clientWidth")
+            if width==1024 and height==768:
+                assert page.evaluate('''switchList.getBoundingClientRect().top-primary.getBoundingClientRect().bottom<30''')
+                assert page.evaluate('''Math.abs(resumeCard.getBoundingClientRect().bottom-
+                    switchList.getBoundingClientRect().bottom)<2''')
+            page.evaluate('viewHubHome.scrollTop=0')
+            page.screenshot(path=out/f'home-{width}x{height}.png')
+            page.evaluate('viewHubHome.scrollTop=viewHubHome.scrollHeight')
+            assert page.locator('.qs-switch').evaluate('''e=>{
+              const r=e.getBoundingClientRect();
+              return r.top>=0&&r.bottom<=innerHeight&&e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))
+            }'''), (width,height)
+            page.screenshot(path=out/f'bottom-{width}x{height}.png')
+        page.set_viewport_size(dict(width=390,height=844))
+        page.click('.cta-continue')
+        page.wait_for_selector('#keyboard:enabled')
+        page.click('#control')
+        page.wait_for_selector('#resumeCard canvas')
+        page.click('.cta-fullscreen')
+        page.wait_for_selector('#keyboard:enabled')
+        assert '屏幕 1' in page.inner_text('#cTargetName')
+        page.click('#control')
+        send(type='revoked')
+        assert not page.locator('#resumeCard canvas').count()
+        page.wait_for_selector('#choices [data-target=fixture]')
+        assert page.inner_text('#permission')=='可控制'
+        assert not page.locator('#resumeCard .preview').count()
+        send(type='list',supported=True,windows=rows[:1],status=status)
+        assert page.inner_text('.cta-continue')=='进入整屏'
+        page.wait_for_selector('#notice',state='hidden')
+        page.screenshot(path=out/'home-screen-only.png')
+        send(type='list',supported=True,windows=[],note='empty',status=status)
+        assert page.is_visible('#stateCard') and page.is_visible('#primary')
+        assert not page.is_visible('#choices') and page.is_visible('#refresh')
+        page.wait_for_selector('#notice',state='hidden')
+        page.screenshot(path=out/'home-empty.png')
+        page.click('.qs-switch')
+        page.click('#panel .btn-sw')
+        assert page.is_visible('#panel .confirm-bar')
+        status['current']['windows'][0]['remaining']=37
+        send(type='list',supported=True,windows=[],note='empty',status=status)
+        assert page.text_content('.qs-val')=='37%'
+        assert page.text_content('#panel .q-pct')=='37%'
+        page.click('#panel .confirm-bar:not([hidden]) .btn-cfm-cancel')
+        page.close()
+
+
 if __name__ == '__main__':
     out = Path(os.environ.get('NX_SCREENSHOTS', ROOT / '_wip/mobile-design'))
     out.mkdir(parents=True, exist_ok=True)
     with browser_session(Path(sys.argv[1])) as browser:
+        home_states(browser, out)
         for palette in ('light', 'dark'):
             run_theme(browser, palette, out)
             print(palette, 'design checks passed')

@@ -198,28 +198,23 @@ def mobile(browser,theme,out):
             page.click('#full')
             page.wait_for_selector('#bar')
             page.click('#keyboard')
-            assert page.evaluate("document.activeElement.tagName==='TEXTAREA'&&!document.querySelector('#trackpad').offsetHeight&&document.querySelector('#pad').offsetHeight>0")
-            page.evaluate("""()=>{
-              const f=document.activeElement;
-              for(let i=0;i<2;i++){
-                f.dispatchEvent(new CompositionEvent('compositionstart'));
-                f.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',keyCode:229}));
-                f.dispatchEvent(new CompositionEvent('compositionend',{data:'哈哈'}));
-                f.value='哈哈';f.dispatchEvent(new InputEvent('input'));
-              }
-            }""")
-            page.wait_for_timeout(150)
-            assert [m['value'] for m in remote.messages if m['type'] in ('key','text')]==[]
-            assert page.input_value('#draftInput')=='哈哈'
-            page.evaluate("document.activeElement.blur()")
+            page.wait_for_timeout(300)
+            assert page.is_visible('#trackpad') and not page.is_visible('textarea:focus,input:focus')
+            for _ in range(2):
+                for ch in 'ha':
+                    page.locator('#keyRows').get_by_text(ch,exact=True).click()
+                page.locator('#suggestions').get_by_text('哈',exact=True).click()
+            page.wait_for_timeout(200)
+            assert [m['value'] for m in remote.messages if m['type'] in ('key','text')]==['哈','哈']
+            assert not page.locator('#draftInput').count()
             def layout():
                 return page.evaluate("""()=>['#screen','#stage','#plane canvas'].map(s=>{
                   const {top,height}=document.querySelector(s).getBoundingClientRect();
                   return [top,height];
                 })""")
             page.wait_for_timeout(350)
-            page.click('#hideKeyboard')
-            page.wait_for_timeout(150)
+            page.click('#keyboard')
+            page.wait_for_timeout(300)
             before=layout()
             page.click('#keys button:text-is("继续")')
             page.wait_for_selector('#notice:has-text("未提交")')
