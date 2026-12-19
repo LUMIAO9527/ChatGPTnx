@@ -538,9 +538,12 @@ class ChatTests(test_core.Fixture):
         self.places.append(self.place)
         self.assertEqual(self.resume()[1], 'orca_ambiguous_place')
         self.places.pop()
-        for setting in ('automaticAccountSwitching', 'experimentalSharedCodexServers'):
+        for setting, expected in (
+            ('automaticAccountSwitching', 'external_managed'),
+            ('experimentalSharedCodexServers', 'system_credential_shared'),
+        ):
             self.client.profile_settings.return_value = {setting: True}
-            self.assertEqual(self.resume(), orca.SKIP)
+            self.assertEqual(self.resume(), ('skipped', expected))
         self.client.profile_settings.return_value = {}
         for key, value in [('kind', 'structworker'), ('state', 'working'), ('botId', 'bot')]:
             old = self.place.get(key)

@@ -266,14 +266,14 @@ class OrcaReader:
                 if limited and not source:
                     raise
                 kind, asleep = 'unknown', False
+                try:
+                    with read_only(client.root / 'orchestration.db') as db:
+                        ownership = dispatch_ownership(db, sid)
+                except (OSError, sqlite3.Error):
+                    raise Excluded('orca_dispatch_unknown') from None
+                if ownership == 'unknown':
+                    raise Excluded('orca_dispatch_unknown')
                 if not limited:
-                    try:
-                        with read_only(client.root / 'orchestration.db') as db:
-                            ownership = dispatch_ownership(db, sid)
-                    except (OSError, sqlite3.Error):
-                        raise Excluded('orca_dispatch_unknown') from None
-                    if ownership == 'unknown':
-                        raise Excluded('orca_dispatch_unknown')
                     if ownership == 'managed':
                         raise Excluded(SKIP[1])
                     kind = 'external_bot_thread' if record.get('connectorClaim') else 'ordinary_chat'
@@ -302,16 +302,17 @@ class OrcaReader:
             ref = account['accountHome']
             if ref['variable'] != 'CODEX_HOME' or not _same_home(ref['path'], home):
                 raise Excluded('orca_account_home')
-        if not observing and not source:
+        if not observing:
             decision = classify_ownership('orca', kind)
-            if decision.is_native:
-                if asleep:
-                    raise Excluded('orca_sleeping')
-                raise Excluded(decision.reason or SKIP[1])
             if decision.is_unknown:
                 raise Excluded(decision.reason or 'orca_dispatch_unknown')
-            if asleep:
-                raise Excluded('orca_sleeping')
+            if not source:
+                if decision.is_native:
+                    if asleep:
+                        raise Excluded('orca_sleeping')
+                    raise Excluded(decision.reason or SKIP[1])
+                if asleep:
+                    raise Excluded('orca_sleeping')
         if not observing and not (source and limited) and tabs == 0 and not background:
             raise Excluded('orca_closed')
         if not observing and (not THREAD_ID.fullmatch(sid) or not limited and tabs > 1):
@@ -543,13 +544,19 @@ class OrcaCli:
     def verify_capabilities(self):
         capabilities(self.client)
 
-    def system_account(self) -> bool:
+    def system_account_blocker(self) -> str | None:
         settings = self.client.profile_settings()
-        if (settings.get('automaticAccountSwitching', False) is not False or
-                settings.get('experimentalSharedCodexServers', False) is not False):
-            return False
+        if settings.get('automaticAccountSwitching', False) is not False:
+            return 'external_managed'
+        if settings.get('experimentalSharedCodexServers', False) is not False:
+            return 'system_credential_shared'
         accounts = self.client.run('account', 'list', '--agent', 'codex')
-        return accounts['activeAccountIdsByRuntime']['host'] is None
+        if accounts['activeAccountIdsByRuntime']['host'] is not None:
+            return 'external_managed'
+        return None
+
+    def system_account(self) -> bool:
+        return self.system_account_blocker() is None
 
     def list_agents(self):
         return self.client.run('agent', 'list')
@@ -663,8 +670,8 @@ def inspect(home, item, *, evict=False, source=False):
     if source and not binding.current_account_turn:
         raise Excluded(STALE[1])
     if limited and source:
-        if not cli.system_account():
-            raise Excluded(SKIP[1])
+        if blocker := cli.system_account_blocker():
+            raise Excluded(SKIP[1] if is_native_role(binding.role) else blocker)
         return client, binding
     if limited:
         if not evict:
@@ -688,8 +695,8 @@ def inspect(home, item, *, evict=False, source=False):
     if listing['truncated'] is not False or len(matches) != 1 or not eligible(matches[0]):
         raise Excluded('orca_ambiguous_place')
     show = cli.show_agent(sid)
-    if not cli.system_account():
-        raise Excluded(SKIP[1])
+    if blocker := cli.system_account_blocker():
+        raise Excluded(SKIP[1] if is_native_role(binding.role) else blocker)
     places = show['places']
     if (show['orcaSessionId'] != sid or show['kind'] != 'chat' or len(places) != 1
             or not eligible(places[0]) or places[0]['paneKey'] != matches[0]['paneKey']

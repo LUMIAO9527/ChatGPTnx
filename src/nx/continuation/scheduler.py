@@ -962,7 +962,7 @@ class Continuation:
                         and row.get('route') == 'orca' and row.get('failure_kind') == 'usage_limit'
                         and row.get('target')):
                     # Managed workers stay with Orca: never race the native timer.
-                    self._change(row, **DELEGATED)
+                    self._change(row, orca_role='structworker', **DELEGATED)
                     return
                 if retry := _recheck(row, exc):
                     self._change(row, reason=reason, note=note, **retry)
@@ -1011,9 +1011,18 @@ class Continuation:
                         orca.recheck_limit(home, item, *action)
                     else:
                         orca.recheck(home, item, *action)
+                    facts = credential_facts(self.paths.auth)
                     if (self.service.accounts.current() != row['target'] or self.stop.is_set()
-                            or fingerprint(self.paths.auth) != row['target_auth_sha']):
+                            or not facts or facts['digest'] != row['target_auth_sha']):
                         raise Blocked('发送条件已变化')
+                    fence = row.get('commit_fence')
+                    if limited or fence is not None:
+                        with LOCK:
+                            switches = self.store.data['switches']
+                            last_fence = switches[-1].get('commit_fence') if switches else None
+                        if (type(fence) is not int or (limited and last_fence != fence)
+                                or facts['mtime_ns'] // 1000000 != fence):
+                            raise orca.Excluded(orca.STALE[1])
                 except Exception as exc:
                     reason = self._diagnose(exc, channel, 'dispatch.recheck')
                     # No send was invoked. Never release a claim on a CLI send error.

@@ -380,6 +380,67 @@ class TestOwnership(OrcaFlowBase):
                                  ('blocked', expected_reason, None, [], 0))
                 self.assertFalse(self.flow.store.consumed(row))
 
+    def test_system_account_failure_keeps_nx_role_blocked_and_retryable_not_delegated(self):
+        # Confirmed NX roles must never be delegated as owned_by_orca_native when
+        # Orca leaves system-account mode; they stay blocked and retryable.
+        self.setup_chain(
+            {**handoff.OFF, handoff.NATIVE: True},
+            before_poll=lambda: self.configure_role('local_bot_home'),
+        )
+        self.target()
+        base_run = self.client.run.side_effect
+
+        def flip_auto(*args):
+            if args[1] == 'show':
+                self.settings_doc({**handoff.OFF, handoff.NATIVE: True, handoff.AUTO: True})
+            return base_run(*args)
+
+        self.client.run.side_effect = flip_auto
+        self.flow.tick()
+        row, = self.flow.rows()
+        self.assertEqual((row['state'], row['reason'], row['orca_role'], self.sends()),
+                         ('blocked', 'external_managed', 'local_bot_home', 0))
+        # Also verify shared-servers and managed host selection map to non-native blockers.
+        self.client.run.side_effect = base_run
+        self.settings_doc({**handoff.OFF, handoff.NATIVE: True, 'experimentalSharedCodexServers': True})
+        with self.assertRaisesRegex(orca.Excluded, '^system_credential_shared$'):
+            orca.inspect(self.home, dict(row, thread_id=row['history_id']), evict=True)
+        self.settings_doc({**handoff.OFF, handoff.NATIVE: True})
+        self.client.run.side_effect = lambda *a: (
+            dict(activeAccountIdsByRuntime=dict(host='managed')) if a[0] == 'account' else base_run(*a)
+        )
+        with self.assertRaisesRegex(orca.Excluded, '^external_managed$'):
+            orca.inspect(self.home, dict(row, thread_id=row['history_id']), evict=True)
+        # Restoring system account allows NX to retry and complete the continuation.
+        self.client.run.side_effect = base_run
+        self.restart()
+        item = self.retry_item()
+        self.assertEqual(item['retry_action'], 'retry', item['note'])
+        self.assertTrue(self.bridge.retry_resume_task(item['revision'], item['thread_id'])['ok'])
+        self.done()
+
+    def test_quota_source_unknown_ownership_fails_closed(self):
+        # Unknown dispatch ownership must fail closed with orca_dispatch_unknown on
+        # quota sources too (missing/corrupt orchestration.db or unknown role).
+        self.old_limit()
+        self.owner['processStartTimeMs'] = int(time.time() * 1000) + 500
+        self.save_lease()
+        self.orch.unlink()
+        with self.assertRaisesRegex(orca.Excluded, '^orca_dispatch_unknown$'):
+            orca.inspect(self.home, self.item, source=True)
+        self.orch.write_bytes(b'not-a-sqlite-db')
+        with self.assertRaisesRegex(orca.Excluded, '^orca_dispatch_unknown$'):
+            orca.inspect(self.home, self.item, source=True)
+        # Valid orchestration.db + valid settings, but unreadable profile role docs -> unknown fails closed.
+        self.orch.unlink()
+        with closing(sqlite3.connect(self.orch)) as db, db:
+            db.execute("CREATE TABLE dispatch_contexts(assignee_orca_session_id, status, completed_at)")
+            db.execute("CREATE TABLE bot_conversation_acts_for(session_id)")
+        with closing(sqlite3.connect(self.paths.root / 'profiles' / 'test' / 'profile-state.db')) as db, db:
+            db.execute("DELETE FROM profile_state_documents WHERE domain='bots'")
+        with self.assertRaisesRegex(orca.Excluded, '^orca_dispatch_unknown$'):
+            orca.inspect(self.home, self.item, source=True)
+
 
 class TestMailGapDeadlock(OrcaFlowBase):
     def prepare_mail_card(self, role_name='local_bot_home', *, manual=False, change=None):
@@ -672,6 +733,33 @@ class TestSwitchFenceAndRollback(OrcaFlowBase):
         row, = self.flow.rows()
         self.assertEqual((row['state'], row['reason'], self.sends()),
                          ('blocked', 'orca_credentials_unconfirmed', 0))
+
+    def test_same_byte_rollback_during_orca_recheck_aborts_before_send(self):
+        # Same-byte rollback occurring between _limit_switch and the final post-recheck
+        # guard must abort cleanly before send_once is invoked.
+        self.setup_chain()
+        self.target()
+        row, = self.flow.rows()
+        last = self.flow.store.data['switches'][-1]
+        real_recheck = orca.recheck_limit
+        rolled_back = []
+
+        def recheck_then_rollback(*args):
+            result = real_recheck(*args)
+            later = last['commit_fence'] / 1000 + 5
+            self.paths.auth.write_bytes(self.paths.auth.read_bytes())
+            os.utime(self.paths.auth, (later, later))
+            rolled_back.append(True)
+            return result
+
+        with patch.object(orca, 'recheck_limit', side_effect=recheck_then_rollback):
+            self.flow.tick()
+        self.assertEqual(rolled_back, [True])
+        self.assertEqual(fingerprint(self.paths.auth), row['target_auth_sha'])
+        row, = self.flow.rows()
+        self.assertEqual((row['state'], row['reason'], row.get('claim'), row['chain'], self.sends()),
+                         ('blocked', 'orca_credentials_unconfirmed', None, [], 0))
+        self.assertFalse(self.flow.store.consumed(row))
 
     def test_late_limit_row_during_switch_commit_is_not_quarantined(self):
         self.setup_chain()
