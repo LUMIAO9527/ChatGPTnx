@@ -75,6 +75,28 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(self.command('resume', generation=generation, automatic=True)['type'], 'rejected')
         self.assertEqual(self.command('resume', generation=generation)['type'], 'acquired')
 
+    def test_pre_pause_lease_release_cancels_inflight_auto_resume(self):
+        a = self.a
+        old = self.first
+        a.physical([('key', True)])
+        a.physical([('key', False)])
+        with a.gate:
+            a.ready()
+        self.assertEqual(a.state, State.LOCAL_READY)
+        self.assertTrue(a.status()['autoResume'])
+        generation = a.generation
+        with patch.object(inputs, 'check'):
+            self.assertEqual(self.command('resume', generation=generation, automatic=True)['type'], 'acquired')
+        self.assertNotEqual(self.g.lease, old)
+        # The release was already in flight when the automatic resume issued
+        # a new lease: it must revoke that lease rather than be rejected.
+        self.assertEqual(self.command('release', leaseId=old)['type'], 'released')
+        self.assertIsNone(self.g.lease)
+        self.assertFalse(a.auto_resume)
+        self.assertEqual(a.state, State.VIEWING)
+        self.assertEqual(self.command('release', leaseId=old)['type'], 'rejected')
+        self.assertEqual(self.command('acquire')['type'], 'acquired')
+
     def test_auto_resume_never_moves_cursor_or_replays_old_input(self):
         a = self.a
         a.physical([('key',True)])

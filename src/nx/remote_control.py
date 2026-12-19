@@ -135,19 +135,25 @@ class Authority:
         with self.gate:
             paused = self.state in (State.LOCAL_BUSY, State.LOCAL_READY) and self.auto_resume
             if cancel:
-                # A release can cross the physical revocation of its lease.
+                # A release can cross the physical revocation of its lease,
+                # including an automatic resume that already issued a new one.
                 current = self.lease.id if self.lease else None
                 if lease is not None:
-                    if lease != (self.paused_lease if paused else current):
+                    if lease != current and lease != self.paused_lease:
                         return False
                 elif bound and current:
                     return False
             if self.state == State.CONTROLLING:
+                if cancel:
+                    self.auto_resume = False
+                    self.paused_lease = None
                 self.invalidate(State.VIEWING)
             elif cancel and paused:
                 self.auto_resume = False
                 self.paused_lease = None
                 self.invalidate(self.state)
+            elif cancel:
+                self.paused_lease = None
             return True
 
     def physical(self, changes=(), unknown=False):
@@ -230,7 +236,8 @@ class Authority:
             if self.drag or cleanup_pending():
                 return None
             self.generation += 1
-            self.paused_lease = None
+            if not resume or not self.auto_resume:
+                self.paused_lease = None
             self.gestures.clear()
             self.last_up = None
             self.lease = Lease(secrets.token_urlsafe(32), self.generation)

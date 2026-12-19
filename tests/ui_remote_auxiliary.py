@@ -154,6 +154,19 @@ def run(browser):
         button.tap()
         check(f'{i} fresh touch', action)
 
+    # A mouse release outside the button must clear its pending press instead
+    # of leaving a stale unfinished press that consumes the next valid click.
+    outside = buttons.nth(1)
+    page.evaluate('paint(11)')
+    box = outside.bounding_box()
+    page.mouse.move(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+    page.mouse.down()
+    page.mouse.move(4, 4)
+    page.mouse.up()
+    check('outside release')
+    outside.click()
+    check('outside release fresh', actions[1])
+
     right = buttons.nth(1)
     for label, event in [('cancel', 'pointercancel'), ('blur', 'blur')]:
         down(right)

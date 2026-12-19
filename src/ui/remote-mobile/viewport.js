@@ -134,6 +134,13 @@ export function viewport(send,discardMove,release,inputLease){
       send(actions[i][0],actions[i][1],{x:px,y:py});
     };
   });
+  // A mouse released outside its button does not deliver pointerup there.
+  const releaseAuxiliary=e=>{
+    if(auxiliary?.id!==e.pointerId)return;
+    if(e.type==='pointercancel'||!auxiliary.button.contains(e.target))auxiliary=null;
+  };
+  document.addEventListener('pointerup',releaseAuxiliary,true);
+  document.addEventListener('pointercancel',releaseAuxiliary,true);
   function visual(){
     const drag=anchor?.kind==='drag',scroll=anchor?.kind==='scroll';
     track.classList.toggle('drag-on',drag);
