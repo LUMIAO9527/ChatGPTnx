@@ -232,43 +232,49 @@ def run_theme(browser, theme, out):
             assert [m['type'] for m in abort]==['mouse_down','mouse_up'],abort
             assert abort[0]['gestureId']==abort[1]['gestureId']
             page.click('#keyboard')
+            page.wait_for_timeout(330)
+            for ch in 'qing':
+                page.locator('#keyRows').get_by_text(ch,exact=True).click()
+            page.locator('#suggestions').get_by_text('请',exact=True).first.click()
             if light:
                 snap('10-keyboard-bar-light')
             # A deterministic recognizer exercises the API without capturing audio.
             page.evaluate("""()=>{
               window.SpeechRecognition=class {
                 start(){window.mic=this}
-                result(...parts){this.onresult({results:parts.map(transcript=>[{transcript}])})}
+                result(...parts){this.onresult({results:parts.map(transcript=>Object.assign([{transcript}],{isFinal:transcript!=='执'}))})}
                 stop(){this.stopped=true;this.onend()}
                 abort(){this.aborted=true}
               };
-              draftInput.value='请';
+
             }""")
             page.click('#voice')
-            assert page.evaluate("isSecureContext && mic.lang==='zh-CN' && mic.interimResults && mic.continuous")
+            assert page.evaluate("isSecureContext && mic.lang==='zh-CN' && !mic.interimResults && mic.continuous")
+            def transcripts():
+                return [m['value'] for m in remote.messages if m['type']=='text']
             page.evaluate("mic.result('继续','执')")
-            assert page.input_value('#draftInput')=='请继续执'
+            page.wait_for_timeout(180)
+            assert transcripts()[-2:]==['请','继续']
             page.evaluate("mic.result('继续','执行回归测试')")
-            assert page.input_value('#draftInput')=='请继续执行回归测试'
+            page.wait_for_timeout(180)
+            assert transcripts()[-3:]==['请','继续','执行回归测试']
             assert page.is_visible('#voice[aria-pressed=true]') and page.text_content('#voice span')=='聆听中'
-            assert not page.is_visible('#trackpad') and not page.is_visible('#draftInput:focus')
-
+            assert page.is_visible('#trackpad') and not page.locator('#draftInput').count()
             page.click('#voice')
             assert page.evaluate('mic.stopped') and page.text_content('#voice span')=='语音'
             page.evaluate("mic.result('过期结果')")
-            assert page.input_value('#draftInput')=='请继续执行回归测试'
             page.click('#voice')
             page.evaluate("mic.onerror({error:'not-allowed'})")
             page.wait_for_selector('#notice:has-text("请允许使用麦克风")')
-            assert page.text_content('#voice span')=='语音' and page.input_value('#draftInput')=='请继续执行回归测试'
+            assert page.text_content('#voice span')=='语音' and transcripts()[-3:]==['请','继续','执行回归测试']
             page.wait_for_selector('#notice',state='hidden')
             page.click('#voice')
             page.evaluate("dispatchEvent(new Event('blur'))")
             assert page.evaluate('mic.aborted')
             page.evaluate("Object.defineProperty(window,'isSecureContext',{configurable:true,value:false})")
             page.click('#voice')
-            assert page.is_visible('#draftInput:focus')
-            page.click('#hideKeyboard')
+            assert not page.is_visible('input:focus,textarea:focus')
+            page.click('#keyboard')
             if not light:
                 page.set_viewport_size(dict(width=844,height=390))
                 snap('11-landscape-dark')
@@ -363,7 +369,9 @@ def home_states(browser, out):
         page.click('#control')
         send(type='revoked')
         assert not page.locator('#resumeCard canvas').count()
-        assert page.inner_text('#permission')=='已停止'
+        page.wait_for_selector('#choices [data-target=fixture]')
+        assert page.inner_text('#permission')=='可控制'
+        assert not page.locator('#resumeCard .preview').count()
         send(type='list',supported=True,windows=rows[:1],status=status)
         assert page.inner_text('.cta-continue')=='进入整屏'
         page.wait_for_selector('#notice',state='hidden')

@@ -13,7 +13,7 @@ COOKIE_MAX_AGE = 400 * 86400
 # Everything else a live session carries (channels, results, window choices,
 # window labels, window creation times) is transient and must never be
 # serialized: it is not JSON data and it must not survive a restart.
-PERSISTED = ('device','name','mode','write','seen','end','csrf','autoEnter')
+PERSISTED = ('device','name','mode','write','seen','end','csrf','autoEnter','windowsStopped')
 
 
 def digest(value):

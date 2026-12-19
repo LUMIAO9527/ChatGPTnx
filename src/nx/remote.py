@@ -146,6 +146,8 @@ class Remote(Streams):
         self.relay_identity = None
         self.relay_retry = 0.0
         self.saved = 0.0
+        self._paired_retry_at = None
+        self._stop_saves = {}  # device id -> marker saved in devices.json
         self.reasons = dict(relay='relay_empty',wifi='network',tailscale='network')
         self.key = token()
 
@@ -179,6 +181,9 @@ class Remote(Streams):
 
     def save_meta(self):
         private_json(self.root/'devices.json', dict(id_scheme=3, private=self.private, generations=self.generations, relay_profile='custom' if self.relay_url else 'default', preferred_mode=self.preferred_mode, relay_url=self.relay_url, key=self.key, devices=self.devices, enabled=self.enabled, revoked=list(self.revoked_ids)))
+        for ident in self._stop_saves:
+            if self.devices.get(ident, {}).get('windowsStopped') or ident in self.revoked_ids:
+                self._stop_saves[ident] = True
 
     def revoke_device(self, ident):
         """Remove one device durably, refusing to hide a failure.
@@ -224,8 +229,6 @@ class Remote(Streams):
 
     def save_paired(self):
         """Sessions and slot keys are DPAPI-protected, never plaintext."""
-        self.saved = time.time()
-        self.auth.touched = False
         payload = self.auth.dump()
         if payload['sessions']:
             payload['generations'] = self.generations
@@ -233,6 +236,33 @@ class Remote(Streams):
         # never outlive a revocation, and a failed write must raise.
         credentials.write_credential_bytes(self.root/'paired.dat',
                                            json.dumps(payload,allow_nan=False).encode())
+        # A failed write must not consume the dirty flag or advance the last commit.
+        self.saved = time.time()
+        self.auth.touched = False
+        self._paired_retry_at = None
+        self._stop_saves.clear()
+
+    def _flush_paired(self, stopped=None):
+        # Retry the current store under self.lock. Never retain a session snapshot
+        # across device removal, another pairing, or a change of profile.
+        try:
+            self.save_paired()
+            return True
+        except Exception:
+            self.auth.touched = True
+            self._paired_retry_at = time.monotonic()+30
+        if stopped is not None:
+            ident = stopped.get('device')
+            self._stop_saves.setdefault(ident, False)
+            if ident in self.devices:
+                self.devices[ident]['windowsStopped'] = True
+        if any(not saved and ident in self.devices for ident, saved in self._stop_saves.items()):
+            try:
+                self.save_meta()
+            except Exception:
+                # Storage and serialization failures share the primary retry deadline.
+                pass
+        return bool(self._stop_saves) and all(self._stop_saves.values())
 
     def load_paired(self):
         """Reattach paired phones, but only where the device still exists."""
@@ -261,6 +291,11 @@ class Remote(Streams):
                 # must not be resurrected from an older document.
                 if not isinstance(device,dict) or device.get('mode')!=row.get('mode'):
                     continue
+                if device.get('windowsStopped'):
+                    if row.get('windowsStopped') is not True or row.get('autoEnter'):
+                        self.auth.touched = True
+                    row['windowsStopped'] = True
+                    row['autoEnter'] = False
                 rows.append(row)
             slots, names = {}, {row.get('slot') for row in rows if row.get('mode')=='relay'}
             host = (self.relay_identity or {}).get('host')
@@ -466,20 +501,27 @@ class Remote(Streams):
     def check_grant(self):
         while not self.stop.wait(.25):
             with self.lock:
+                if self.stop.is_set():
+                    return
                 self.auth.expire()
                 now = time.time()
                 # A locked desktop cannot be controlled, but the tunnel and the
                 # paired session stay: unlocking resumes the same phone.
                 self.monitor()
-                if self.auth.touched and now-self.saved>300:
-                    try:
-                        self.save_paired()
-                    except Exception:
-                        self.auth.touched = True
+                due = (now-self.saved>300 if self._paired_retry_at is None
+                       else time.monotonic()>=self._paired_retry_at)
+                if self.auth.touched and due:
+                    self._flush_paired()
 
     def close(self):
-        self.stop.set()
         with self.actions:
+            with self.lock:
+                if self.stop.is_set():
+                    return
+                self.stop.set()
+                # drop() removes sessions. Make one final attempt while they still exist.
+                if self._stop_saves:
+                    self._flush_paired()
             for mode in list(self.routes):
                 self.drop(mode)
 
@@ -663,8 +705,12 @@ class Remote(Streams):
         if action=='stop':
             with self.lock:
                 if self.grant:
-                    self.grant.session['windowsStopped'] = True
-                self.stop_window()
+                    session = self.grant.session
+                    session['windowsStopped'] = True
+                    session['autoEnter'] = False
+                    self.stop_window()
+                    if not self._flush_paired(session):
+                        return self.snapshot('共享已停止，但停止状态尚未保存。系统将自动重试，请在重启前确认或移除该设备')
                 return self.snapshot('')
         with self.actions:
             data = payload or {}
@@ -774,6 +820,7 @@ class Remote(Streams):
                 issuing=bool(self.auth.ticket and not self.pair_card),
                 relay_url=self.relay_url,registration=registration(self.relay_identity),
                 enabled=self.enabled, desktop='paused' if not self.enabled else 'connected',
+                stopSave=('backup' if all(self._stop_saves.values()) else 'pending') if self._stop_saves else '',
                 pairingReady=self.enabled,deviceManagementReady=True,error=error,routes=self.reasons.copy(),
                 pair=self.pair_card if self.auth.ticket else None,alert=self.auth.alert,
                 pending=[dict(id=r['id'],ip='云中继' if self.auth.ticket['mode']=='relay' else r['ip'],ua=r['ua']) for r in self.auth.pending.values() if 'write' not in r],

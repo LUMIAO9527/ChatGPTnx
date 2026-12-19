@@ -87,25 +87,18 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
           <button id="grip" aria-label="折叠或展开操控台" aria-expanded="true"></button>
           <div id="bar">
             <button id="pick" aria-label="切窗"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M5 9h14M1.5 7v10m21-10v10"/></svg></button>
-            <button class="dock-btn" id="keyboard" aria-label="键盘">
+            <button class="dock-btn" id="keyboard" aria-label="键盘" aria-expanded="false" aria-controls="kbdSheet">
                 <svg class="ico" viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="2.5"/><path d="M6.5 9.5h.01M10 9.5h.01M13.5 9.5h.01M17 9.5h.01M7 15h10"/></svg>
                 <span>键盘</span>
               </button>
+            <span id="inputUpdate" role="status" hidden>直输停用，更新电脑端后刷新</span>
             <div id="keys"></div>
             <button id="shortcuts" aria-label="管理快捷键">+</button>
             <div class="hidden" id="filmstripTray"><div class="filmstrip-rail"></div></div>
           </div>
-          <div class="pad-field" id="trackpad">
-            <div id="anchorRow">
-              <button class="micro-anchor-hit" id="anchorDrag">
-                <svg viewBox="0 0 46 152"><path d="M4 8C28 42 28 110 4 144"/><path stroke-dasharray="2 5" d="M4 32C20 56 20 96 4 120"/></svg>
-                <span id="pillDrag">拖动</span>
-              </button>
-              <button class="micro-anchor-hit" id="anchorScroll">
-                <svg viewBox="0 0 46 152"><path d="M42 8C18 42 18 110 42 144M33 48h5M30 62h6M28 76h7M30 90h6M33 104h5"/></svg>
-                <span id="pillScroll">滚轮</span>
-              </button>
-            </div>
+          <div class="pad-field" id="trackpad" role="group" aria-label="触控板，轻点单击，滑动移动，双指上下滚动">
+            <button class="micro-anchor-hit" id="anchorDrag" aria-label="拖动，按住后用另一指移动"></button>
+            <button class="micro-anchor-hit" id="anchorScroll" aria-label="滚轮，上下滑动滚动"></button>
           </div>
         </div>
         <div class="overlay-sheet hidden" id="shortcutSheet">
@@ -117,17 +110,15 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
             <button class="btn-brand">添加</button>
           </form>
         </div>
-        <div class="kbd-sheet hidden" id="kbdSheet">
-          <div class="draft-actions">
-            <textarea id="draftInput" rows="1" enterkeyhint="send" aria-label="文字草稿" autocomplete="off" placeholder="输入文字或语音…"></textarea>
+        <div class="kbd-sheet" id="kbdSheet" inert>
+          <div id="candidateBar">
+            <div id="suggestions"></div>
             <button class="dock-btn" id="voice" aria-label="语音" aria-pressed="false">
                 <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4m-4 0h8"/></svg>
                 <span>语音</span>
               </button>
-            <button id="hideKeyboard" aria-label="关闭键盘">×</button>
-            <button class="btn-draft-fill">填入</button>
-            <button class="btn-draft-send">发送</button>
           </div>
+          <div id="keyRows"></div>
         </div>
         <div class="overlay-sheet hidden" id="overlaySheet">
           <div class="sh-handle"></div>
@@ -171,7 +162,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                 <span>全屏</span>
               </button>
             </div>
-            <div class="pool-main">触控板左右手互换<button class="toggle anchor-swap" role="switch" aria-label="左右手互换" aria-checked="false"><span class="toggle-knob"></span></button></div>
+            <div class="pool-main">触控板左侧按住拖动，右侧上下滑动滚动</div>
             <div id="accountPeek" class="card"></div>
           </div>
           <div class="sh-body hidden" id="ovBodyAcct"></div>

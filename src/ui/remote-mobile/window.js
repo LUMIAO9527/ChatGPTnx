@@ -75,9 +75,9 @@ export function annexPlayer(ack,valid,draw){
   return {push,reset};
 }
 
-export function windows(socket,command,note){
+export function windows(socket,command,note,requestWindows){
   const page=$('#screen'),canvas=$('#plane canvas'),stop=$('#control'),refresh=$('#refresh');
-  let closing,leaving=false,frames,frame,lease,seq=0,choices=[],active='',ack,watch;
+  let closing,leaving=false,frames,frame,lease,seq=0,choices=[],active='',watch;
   let suspended=false,selected='',caps={},privateMode=false,permitted=false;
   const video=$('video'),catalog=directory(select,refresh),receipts=new Map();
   function badge(){
@@ -116,7 +116,6 @@ export function windows(socket,command,note){
     empty:'电脑当前没有可控制的窗口',
     error:'读取窗口失败，点刷新重试',
     unknown:'正在读取电脑窗口…'};
-  let listTimer;
   function listHint(text){
     $('#hint').textContent=text;
     $('#stateCard').hidden=!!choices.length;
@@ -127,7 +126,6 @@ export function windows(socket,command,note){
     refresh.classList.toggle('spin',refresh.hasAttribute('aria-busy'));
   }
   function finishList(text){
-    clearTimeout(listTimer);
     refresh.removeAttribute('aria-busy');
     refresh.setAttribute('aria-label','刷新窗口列表');
     if(![reasons.empty,'请选择窗口',reasons.unknown].includes(text)){
@@ -136,13 +134,10 @@ export function windows(socket,command,note){
     listHint(text);
   }
   function requestList(){
-    if(page.hidden)return;
-    clearTimeout(listTimer);
+    if(page.hidden||!requestWindows())return;
     refresh.setAttribute('aria-busy','true');
     refresh.setAttribute('aria-label','读取中');
     listHint(reasons.unknown);
-    listTimer=setTimeout(()=>finishList('读取超时，请刷新重试'),6000);
-    command({type:'windows'});
   }
   // Keep pointer events below the relay rate even on 120 Hz phones.
   let movement,moveTimer,sampled=-1;
@@ -155,8 +150,11 @@ export function windows(socket,command,note){
     const batch=takeMove();
     if(batch)transmit('move',null,batch.args);
   }
+  function inputLease(){
+    return !privateMode&&!suspended&&lease&&frameReady(frame)&&!screenLease?.paused?lease:null;
+  }
   function send(type,value,extras={},before){
-    if(privateMode||suspended||!lease||!frameReady(frame)||screenLease?.paused)return;
+    if(!inputLease())return;
     if(type==='move'){
       if(!movement){
         // Coalesce the endpoint, but keep the position before the first sample.
@@ -169,15 +167,15 @@ export function windows(socket,command,note){
     flushMove();return transmit(type,value,extras);
   }
   function transmit(type,value,extras){
-    if(privateMode||suspended||!lease||!frameReady(frame)||screenLease?.paused)return;
-    const {follow,receipt,...args}=extras;
+    if(!inputLease())return;
+    if((type==='text'||type==='key')&&!canType())return;
+    const {receipt,...args}=extras;
     if(receipt){
       const n=seq+1;
       const timer=setTimeout(()=>settle(n,false),3000);
-      receipts.set(n,{receipt,timer,token:args.gestureId});
+      receipts.set(n,{receipt,timer,token:args.gestureId,input:type==='key'||type==='text'});
     }
     if(type==='move')moving++;
-    if(value==='继续'&&!receipt)ack={seq:seq+1,follow};
     player.send({type,value,...args,leaseId:lease,moveId:moving,seq:rtcLive&&type==='move'?undefined:++seq,generation:control?.generation,protection:frame.protection,windowId:active,epoch:frame.epoch,frameId:frame.frameId,...binding(frame)});
     return true;
   }
@@ -189,8 +187,11 @@ export function windows(socket,command,note){
   function release(gestureId){
     if(lease)player.send({type:'mouse_up',leaseId:lease,gestureId,moveId:moving});
   }
+  // The static page can outlive the host connection. Require proof on each new lease.
+  let inputAck=false;
+  const canType=()=>permitted&&inputAck;
   function capabilities(){
-    for(const b of document.querySelectorAll('#keys button'))b.disabled=!permitted;
+    for(const b of document.querySelectorAll('#keys button'))b.disabled=!canType();
     $('#anchorDrag').hidden=!caps.sustainedMouse;
     const needed=['multiClick',null,'middleButton','xButtons'];
     document.querySelectorAll('.aux-btn:not(#slowBtn)').forEach((b,i)=>{
@@ -198,21 +199,23 @@ export function windows(socket,command,note){
     });
     for(const b of document.querySelectorAll('[data-key]')){
       const unsupported=!caps.extendedKeys&&!['Esc','Tab','Enter','Ctrl+C'].includes(b.dataset.key);
-      b.disabled=!permitted||unsupported;
+      b.disabled=!canType()||unsupported;
       if(unsupported)b.title='电脑端暂不支持';
     }
 
   }
   let screenLease;
-  const keyboardUI=keyboard(send,()=>permitted,note,capabilities),view=viewport(send,()=>takeMove()?.before,release),reset=view.reset;
+  const keyboardUI=keyboard(send,canType,note,capabilities),view=viewport(send,()=>takeMove()?.before,release,inputLease),reset=view.reset;
   const {close,openOptions}=tools(()=>view.cancel(),catalog.film,keyboardUI);
   function enableInput(enabled){
     permitted=enabled=enabled&&!privateMode&&!suspended;
     view.control(enabled);badge();capabilities();
-    $('#voice').disabled=$('#keyboard').disabled=$('#shortcuts').disabled=!enabled;
-    for(const b of document.querySelectorAll('.draft-actions button:not(#hideKeyboard),.micro-anchor-hit'))b.disabled=!enabled;
+    $('#voice').disabled=$('#keyboard').disabled=$('#shortcuts').disabled=!canType();
+    $('#inputUpdate').hidden=!enabled||inputAck;
+    for(const b of document.querySelectorAll('.micro-anchor-hit'))b.disabled=!enabled;
     if(!enabled)for(const n of receipts.keys())settle(n,false);
     if(!enabled)keyboardUI.clear();
+    else keyboardUI.refreshGuard();
   }
   // The host may keep the same lease during a transient display check.
   // Only a negotiated non-picker stream can prove that continuity.
@@ -229,15 +232,17 @@ export function windows(socket,command,note){
     if(paused===screenLease.paused)return;
     screenLease.paused=paused;
     if(paused){
-      view.cancel();ack=null;sampled=seq;
+      view.cancel();sampled=seq;
     }
     enableInput(!paused);
   }
   function setLease(id,receipt){
+    keyboardUI.clear();
     view.cancel();
     for(const n of receipts.keys())settle(n,false);
     if(id)attempt=null;
-    lease=id;seq=moving=0;sampled=-1;ack=null;
+    inputAck=!!id&&receipt?.inputAck==='lease-v1';
+    lease=id;seq=moving=0;sampled=-1;
     screenLease=null;
     if(id&&bound&&!target&&receipt?.state==='CONTROLLING'&&receipt.windowId===active&&
        receipt.epoch===frame?.epoch&&Number.isSafeInteger(receipt.generation)){
@@ -343,7 +348,7 @@ export function windows(socket,command,note){
         player.close();rtcLive=false;
       }
       enableInput(false);
-      view.cancel();ack=null;keyboardUI.clear();
+      view.cancel();keyboardUI.clear();
       clearTimeout(watch);
       clearCanvas();
     }
@@ -422,6 +427,7 @@ export function windows(socket,command,note){
       setLease(null);
       page.classList.remove('choosing');
     }
+    if(frame&&(frame.depth!==meta.depth||frame.viewId!==meta.viewId))keyboardUI.clear();
     frame=meta;drawnAt=performance.now();
     if(meta.frameBinding===frameBinding)bound=true;
     syncScreenLease();
@@ -524,16 +530,27 @@ export function windows(socket,command,note){
     suspended=value;
     if(value)view.cancel();
     enableInput(!!lease&&!masked&&!screenLease?.paused);
-  },open(){requestList();open()},leave,message(m){
+  },refresh:requestList,listTimeout(){finishList('读取超时，请刷新重试')},
+  open(){requestList();open()},leave,message(m){
     if(m.type==='rtc-v1'){
       if(active&&m.windowId===active)player.signal(m);
       return;
     }
+    if(m.type==='focus'){
+      // Only a failed ordinary-window acquire emits focus. Older hosts omit its scope.
+      const legacy=m.windowId===undefined&&m.epoch===undefined&&m.generation===undefined;
+      if(active&&!target&&!lease&&attempt&&!attempt.retry&&attempt.epoch===frame?.epoch&&
+         (legacy||m.windowId===active&&sameAttempt(m))){
+        selected='';catalog.clear();leave();note('无法安全激活窗口，请重新选择');
+      }
+      return;
+    }
     if(m.targetId&&(!active||m.windowId!==active||!accepts(m)))return;
     if(target&&['ack','obscured'].includes(m.type)&&
-       (!m.targetId||!lease||m.leaseId!==lease||m.generation!==control?.generation))return;
+       (m.targetId!==target.targetId||m.targetRev!==target.targetRev||!lease||m.leaseId!==lease||m.generation!==control?.generation))return;
     if(['ack','rejected','obscured'].includes(m.type)&&receipts.has(m.seq)){
       const p=receipts.get(m.seq);
+      if(p.input&&m.type==='ack'&&m.leaseId!==lease)return;
       if(m.type!=='ack'||p.token===m.gestureId)settle(m.seq,m.type==='ack');
     }
     if(m.type==='rejected'){
@@ -566,7 +583,6 @@ export function windows(socket,command,note){
       choices=m.windows;
       if(!choices.some(w=>w.id===selected))selected='';
       catalog.update(choices,selected);
-      keyboardUI.option(m.autoEnter);
       finishList(!choices.length?(reasons[m.note]||reasons.empty):m.stopped?reasons.stopped:m.supported
         ?m.truncated?'列表过长，仅显示部分内容':'请选择窗口'
         :reasons.console_only);
@@ -576,14 +592,7 @@ export function windows(socket,command,note){
     if(m.type==='released'&&m.left){leaving=false;closing?.close();open()}
     if(!target&&!lease&&m.type==='acquired'&&active&&(!m.windowId||m.windowId===active)&&(!m.epoch||m.epoch===frame?.epoch))setLease(m.leaseId,m);
     if(m.cursor)correct(m);
-    if(m.type==='focus'&&active){selected='';catalog.clear();leave();note('无法安全激活窗口，请重新选择')}
-    if(!leaving&&(m.type==='revoked'||m.type==='busy')){selected='';catalog.clear();leave();note('控制已停止，请检查前台、光标和本机操作')}
     if(m.type==='obscured')note('此处被其他窗口遮挡，请移动光标');
-    if(m.type==='ack'&&ack?.seq===m.seq){
-      if(ack.follow)send('key','Enter');
-      else note('已输入「继续」，未提交。可点 Enter 提交');
-      ack=null;
-    }
   }};
   return api;
 }

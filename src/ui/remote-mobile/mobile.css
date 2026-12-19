@@ -395,23 +395,6 @@ svg.refresh-icon { stroke-width: 1.85; }
 #voice[aria-pressed="true"] {background:var(--brand-soft);color:var(--brand)}
 #voice[aria-pressed="true"] svg {animation:listen 1.6s ease-in-out infinite alternate}
 @keyframes listen {from {opacity:.65} to {opacity:1;filter:drop-shadow(0 0 4px var(--brand-glow))}}
-.draft-actions {display:flex; align-items:center; gap:6px}
-.draft-actions button {min-height:44px}
-#draftInput {
-  flex:1; min-width:0; height:44px; padding:11px 10px; border:0; border-radius:15px;
-  background:var(--surface-inset); color:var(--ink); font:inherit; font-size:16px;
-  line-height:22px; resize:none; white-space:pre; overflow:auto;
-}
-.btn-draft-fill {
-  min-height: 34px; padding: 0 12px; border-radius: 999px;
-  background: var(--surface); color: var(--ink);
-  font-size: 12px; font-weight: 650; box-shadow: var(--shadow-sel);
-}
-.btn-draft-send {
-  min-height: 34px; padding: 0 15px; border-radius: 999px;
-  background: linear-gradient(135deg, var(--brand) 0%, var(--brand-2) 100%);
-  color: #fff; font-size: 12px; font-weight: 700;
-}
 /* ==========================================================================
    07 NON-INTERRUPTING HALF-SHEET OVERLAY
    ========================================================================== */
@@ -536,7 +519,7 @@ html,body,:root[data-appearance="dark"] body {background:var(--bg)}
 #home svg,#refresh svg {width:18px;height:18px}
 .hub-head:has(#home[hidden]) #refresh,#hubShell:not(:has(#link.live)) .hub-scroll,#hubShell:has(#stateCard[hidden]) #refresh {display:none}
 #stateCard {text-wrap:balance}
-.card,.nav-back,#refresh,#home,.avatar,#bar,#trackpad,.overlay-sheet,#kbdSheet {
+.card,.nav-back,#refresh,#home,.avatar,#bar,.overlay-sheet,#kbdSheet {
   background:var(--glass-bg);border:1px solid var(--rim);backdrop-filter:blur(22px) saturate(130%);
   box-shadow:inset 0 1px #ffffff13,0 8px 22px #12294f0d;
 }
@@ -565,49 +548,97 @@ html,body,:root[data-appearance="dark"] body {background:var(--bg)}
 #keyboard span,#voice span,.choosing #pick svg,.choosing #bar :is(#keys,#keyboard,#shortcuts) {display:none}
 #keys,.filmstrip-rail {overflow-x:auto;scrollbar-width:none;scroll-snap-type:x proximity;padding-right:8px;mask-image:linear-gradient(90deg,black calc(100% - 8px),transparent)}
 #keys,#filmstripTray {flex:1;min-width:0}
+#inputUpdate {flex:1;font-size:11px;text-align:center}
+#inputUpdate:not([hidden]) ~ #keys,.choosing #inputUpdate,.choosing #resumeInput {display:none}
+#keys {mask-image:none;padding-right:0}
 #keys button,.filmstrip-rail button {scroll-snap-align:start}
 .choosing #pick:after {content:"×";font-size:20px}
 #bar .current {background:var(--contrast);color:var(--paper)}
-#trackpad {position:relative;touch-action:none;user-select:none;overflow:hidden;border-radius:23px;margin-top:10px;
- background:radial-gradient(circle,var(--dot) .8px,transparent 1px) 0 0/14px 14px,radial-gradient(ellipse at bottom,#659ff733,transparent 80%),var(--glass-bg)}
-#anchorRow {display:flex;align-items:center;justify-content:space-between;height:100%;pointer-events:none}
-.micro-anchor-hit {position:relative;height:min(100%,164px);width:48px;pointer-events:auto;color:var(--muted)}
-.micro-anchor-hit svg {position:absolute;inset:0;width:100%;height:100%;stroke:currentColor;stroke-width:1.6;fill:none;opacity:.55}
-.micro-anchor-hit span {writing-mode:vertical-rl;font-size:10px;font-weight:650;letter-spacing:2px;transform:translateX(10px)}
-#anchorScroll {margin-left:auto}
-#anchorScroll span {transform:translateX(-10px)}
-#anchorScroll:first-child {margin:0;transform:scaleX(-1)}
-#anchorDrag:last-child {transform:scaleX(-1)}
-#anchorScroll:first-child span,#anchorDrag:last-child span {scale:-1 1}
-.drag-on #anchorDrag,.scroll-on #anchorScroll {color:#449bff;background:radial-gradient(ellipse,#519aff50,transparent 70%);filter:drop-shadow(0 0 8px #419fff)}
+#trackpad {
+  position:relative;touch-action:none;user-select:none;overflow:hidden;
+  border-radius:23px;margin-top:10px;background:var(--glass-bg);
+}
+#trackpad .micro-anchor-hit {
+  position:absolute;inset-block:0;width:48px;transform:none;
+  background:transparent;box-shadow:none;border:0;-webkit-tap-highlight-color:transparent;
+}
+#anchorDrag {left:0}
+#anchorScroll {right:0}
+.micro-anchor-hit::after {
+  content:"";position:absolute;top:clamp(24px,var(--touch-y,50%),100% - 24px);
+  width:3px;height:min(32px,36%);border-radius:4px;transform:translateY(-50%);
+  background:var(--ink);opacity:0;transition:opacity .32s ease-out;
+}
+#anchorDrag::after {left:12px}
+#anchorScroll::after {right:12px;opacity:.035}
+.drag-on #anchorDrag::after,.scroll-on #anchorScroll::after {opacity:.32;transition-duration:.07s}
 .collapsed .console-shell,.console-shell:has(.direct) {--deck:0px}
 .collapsed #trackpad,.direct #trackpad {visibility:hidden}
 .overlay-sheet,#kbdSheet {background:var(--fog);padding:12px}
 #shortcutSheet {height:min(480px,78%)}
 .shortcut-row {min-height:44px;border-bottom:1px solid var(--rim)}
 .shortcut-row span {flex:1;overflow-wrap:anywhere}
-.shortcut-row button,#dismiss,#hideKeyboard {min-width:32px;height:36px}
+.shortcut-row button,#dismiss {min-width:32px;height:36px}
 #dismiss {font-size:22px}
 #addShortcut input,#addShortcut select {background:var(--chip);color:inherit;border:1px solid var(--rim);border-radius:10px;height:40px;min-width:0;font-size:16px}
 #combo,#phrase {flex:1}
 #kbdSheet {padding:5px;border-radius:16px}
 #voice {width:30px}
-#hideKeyboard {order:1}
-.console-shell:has(#kbdSheet:not(.hidden)) {padding-bottom:2px}
-.console-shell:has(#kbdSheet:not(.hidden)) .c-main {display:flex;flex-direction:column;padding-bottom:10px}
-.console-shell:has(#kbdSheet:not(.hidden)) .stage {flex:1}
-.console-shell:has(#kbdSheet:not(.hidden)) .c-main>:not(.stage) {display:none}
-@container (aspect-ratio > 6/5) and (width >= 480px) {
-  .console-shell:has(#kbdSheet.hidden) {display:grid;grid-template-columns:64% 36%;grid-template-rows:38px 1fr 12px 42px;padding:6px}
-  .console-shell:has(#kbdSheet.hidden) .c-main {display:contents}
-  .c-top {grid-area:1/2;margin-left:10px}
-  .stage {grid-area:1/1/3/2}
-  #grip {grid-area:3/1}
-  #bar {grid-area:4/1}
-  #trackpad {grid-area:2/2/5/3;margin:0 0 0 10px}
-  .collapsed .console-shell:has(#kbdSheet.hidden) {grid-template-columns:100% 0}
-  .collapsed .c-top {grid-area:1/1}
-  .collapsed .stage {grid-area:2/1}
+.console-shell {--keys-height:clamp(191px,33cqh,270px)}
+.console-shell:has(#kbdSheet:not([inert])) {--deck:clamp(90px,17cqh,152px)}
+.console-shell:has(#kbdSheet:not([inert])) #trackpad {visibility:visible}
+#keyboard[aria-expanded=true] {background:var(--contrast);color:var(--paper)}
+#kbdSheet {
+  flex:none; overflow:hidden; height:var(--keys-height); padding:0; border:0;
+  display:grid; grid-template-rows:1fr 4fr; margin-top:5px;
+  transition:height .24s ease,opacity .18s ease,margin-top .24s ease;
+  user-select:none; touch-action:none; -webkit-touch-callout:none;
+}
+#kbdSheet[inert] {height:0;opacity:0;margin-top:0;box-shadow:none}
+#kbdSheet>* {min-height:0;min-width:0;padding:2px 3px}
+#kbdSheet button {min-height:0;height:100%;min-width:0;border-radius:8px;padding:0 6px;font-size:13px}
+#candidateBar {display:flex;gap:3px;align-items:center}
+#kbdSheet #voice {flex:none;width:32px;display:grid;place-items:center}
+#candidateBar #suggestions {flex:1;min-width:0;height:100%}
+#suggestions,.key-row {display:flex;align-items:stretch;gap:4px;min-height:0}
+#suggestions {overflow:hidden}
+#kbdSheet #suggestions button,.key-row button {flex:1;padding:0}
+#suggestions .language {font-size:12px;color:var(--muted);align-self:center;padding:0 6px}
+#kbdSheet #suggestions .page {flex:0 0 22px;font-size:19px}
+#kbdSheet #suggestions .word {white-space:nowrap;font-size:14px}
+#suggestions strong {align-self:center;max-width:28%;overflow:hidden;white-space:nowrap;font-size:13px;color:var(--brand)}
+#keyRows {display:grid;grid-template-rows:repeat(4,minmax(0,1fr));gap:4px}
+#kbdSheet .key-row button {padding:0;background:var(--surface);box-shadow:0 1px 2px #0002;font-size:16px}
+#kbdSheet .key-row .fn {background:var(--chip);font-size:13px;flex:1.45}
+#kbdSheet .key-row .space {flex:3}
+#kbdSheet button:active {background:var(--brand);color:white}
+@container (width < 365px) {
+  .key-row {gap:2px}
+}
+@container (aspect-ratio > 6/5) and (width >= 400px) {
+  .console-shell {
+    display:grid;grid-template-columns:minmax(0,1fr) clamp(268px,48cqw,410px);
+    grid-template-rows:34px 38px 10px minmax(0,1fr) auto;
+    column-gap:6px;padding:6px;--keys-height:min(47cqh,245px);
+  }
+  .console-shell .c-main {display:contents}
+  .stage {grid-area:1/1/6/2}
+  .c-top {grid-area:1/2;height:34px}
+  #bar {grid-area:2/2;padding:3px}
+  #grip {grid-area:3/2}
+  #trackpad {grid-area:4/2;margin:0}
+  #kbdSheet {grid-area:5/2}
+  #keyRows,.key-row {gap:2px}
+  #kbdSheet #suggestions {gap:1px}
+  @container (height <= 340px) {
+    .console-shell {grid-template-rows:32px 36px 8px minmax(0,1fr) auto;padding-block:4px;--keys-height:min(46cqh,calc(100cqh - 169px))}
+    .c-top {height:32px}
+    #bar {padding:2px}
+  }
+  .collapsed .console-shell:has(#kbdSheet[inert]) .stage {grid-area:4/1/6/3}
+  .collapsed .console-shell:has(#kbdSheet[inert]) .c-top {grid-area:1/1/2/3}
+  .collapsed .console-shell:has(#kbdSheet[inert]) #bar {grid-area:2/1/3/3}
+  .collapsed .console-shell:has(#kbdSheet[inert]) #grip {grid-area:3/1/4/3}
 }
 
 .q-track,.m-track {background:color-mix(in srgb,currentColor 16%,transparent)}

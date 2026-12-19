@@ -129,6 +129,9 @@ export function directory(select,refresh){
     return b;
   }
   function render(){
+    // A list refresh can replace the visible copy before the cache expires.
+    const previousImage=hero.querySelector('.preview canvas');
+    if(previousImage)previousImage.width=0;
     list.replaceChildren();hero.replaceChildren();hero.hidden=true;
     const screens=rows.filter(isScreen),apps=rows.filter(w=>!isScreen(w));
     const previous=rows.find(w=>last===key(w.id));

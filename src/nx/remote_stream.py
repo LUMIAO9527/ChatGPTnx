@@ -104,7 +104,8 @@ def encode_control(message,active=None):
             budget -= cost
     if budget<0:
         # Malformed/oversized mandatory status: clear stale choices, fail closed.
-        return json.dumps(dict(type='list',windows=[],note='error',stopped=True))
+        note = 'stopped' if message.get('stopped') else 'error'
+        return json.dumps(dict(type='list',windows=[],note=note,stopped=True))
     return json.dumps(envelope)
 
 
@@ -399,7 +400,9 @@ class Streams:
             try:
                 inputs.acquire(g,(generation,protection))
             except Exception:
-                return reject('focus') if screen or resume or follow else dict(type='focus')
+                if screen or resume or follow:
+                    return reject('focus')
+                return dict(type='focus',windowId=g.wid,epoch=msg['epoch'],generation=generation)
             lease = a.issue(generation,protection,resume)
             if not lease:
                 return reject('changed')
@@ -409,7 +412,7 @@ class Streams:
                 g.seq,g.used = 0,time.monotonic()
                 if follow:
                     follow.started = True
-                return dict(type='acquired',leaseId=lease,windowId=g.wid,epoch=g.epoch,
+                return dict(type='acquired',leaseId=lease,windowId=g.wid,epoch=g.epoch,inputAck='lease-v1',
                             **remote_picker.fields(g),**a.status())
         if kind=='mouse_down':
             with a.gate:
@@ -431,6 +434,9 @@ class Streams:
             return reject('invalid_text')
         receipt = (dict(windowId=g.wid,epoch=g.epoch,leaseId=g.lease,generation=a.generation,
                         **follow.fields()) if follow else {})
+        # Sequence numbers restart at one on every lease, including non-follow windows.
+        if not follow and kind in ('key','text'):
+            receipt.update(leaseId=g.lease)
         try:
             if kind=='mouse_down':
                 receipt['gestureId'] = msg.get('gestureId')

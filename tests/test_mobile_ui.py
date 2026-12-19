@@ -41,6 +41,10 @@ class MobileAssetTests(unittest.TestCase):
         self.assertIn('id="addShortcut"', html)
         self.assertEqual(html.count('<canvas'), 1)
         self.assertEqual(html.count('<video'), 1)
+        self.assertIn('id="candidateBar"',html)
+        self.assertIn('id="keyRows"',html)
+        for removed in ('draftInput','btn-draft-fill','btn-draft-send','<textarea','wheelStrip','pillDrag','pillScroll'):
+            self.assertNotIn(removed,html)
 
     def test_mobile_styles_cover_themes_safe_areas_feedback_and_fullscreen(self):
         css = (ROOT / 'src/ui/remote-mobile/mobile.css').read_text(encoding='utf-8')
@@ -50,7 +54,7 @@ class MobileAssetTests(unittest.TestCase):
         for token in ('button:active:not(:disabled)', 'prefers-reduced-motion',
                       'aspect-ratio > 6/5', '#screen:is(:fullscreen,.immersive)',
                       'text-wrap:balance', 'min-width:44px', 'position:absolute',
-                      '(aspect-ratio > 6/5) and (width >= 480px)', '64% 36%', '218px',
+                      '(aspect-ratio > 6/5) and (width >= 400px)', 'clamp(268px,48cqw,410px)', '218px',
                       '.drag-on #anchorDrag', 'var(--glass-bg)', 'height: 55%'):
             self.assertIn(token, css)
         self.assertNotIn('url(data:', css)  # CSP default-src 'self'

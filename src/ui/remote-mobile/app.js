@@ -27,6 +27,20 @@ const theme=matchMedia('(prefers-color-scheme: dark)');
 (theme.onchange=()=>document.documentElement.dataset.appearance=theme.matches?'dark':'light')();
 let session,ws,online=false,writing=false,switching=false,retry,ping,last;
 async function api(path,data){
+  const epoch=generation;
+  try{return await fetchApi(path,data)}
+  catch(e){
+    // A 403 can arrive before the control channel closes. Never let an
+    // old request tear down a newer authenticated connection.
+    if(e.terminal&&epoch===generation&&online){
+      disconnect(ws,false);
+      session=null;
+      note(e,true);
+    }
+    throw e;
+  }
+}
+async function fetchApi(path,data){
   if(relay){
     const epoch=generation;
     const challenge=data&&path!=='pair'?(await request('session')).challenge:null;
@@ -62,7 +76,7 @@ async function post(path,data){
     const r=await api(path,data);
     if(epoch!==generation)throw Error('操作结果待核实');
     note(r.error||(!r.ok?'操作未完成':data.id?r.alreadyCurrent?'已是当前账号':'已受理切换':'接续设置已更新'));
-  }catch(e){note(relay?'操作结果待核实，请在电脑上确认':e.message)}
+  }catch(e){if(epoch===generation)note(relay?'操作结果待核实，请在电脑上确认':e.message)}
   switching=writing=false;
   if(epoch!==generation){if(last&&session)status(last);return}
   try{const next=await api('status');if(epoch===generation)status(next)}
@@ -74,7 +88,12 @@ function socket(path,hello={}){
   return s;
 }
 function command(data){if(ws?.readyState===1)ws.send(JSON.stringify(data))}
-const win=windows(socket,command,note);
+function requestWindows(){
+  if(ws?.readyState!==1||!listRequests?.begin())return false;
+  command({type:'windows'});
+  return true;
+}
+const win=windows(socket,command,note,requestWindows);
 surface();
 function tab(show){
   $('#viewHubHome').classList.toggle('hidden',!show);
@@ -88,10 +107,55 @@ function tab(show){
   if(online){if(show)win.open();else refreshStatus()}
 }
 $('#home').onclick=()=>tab(false);$('#view').onclick=()=>tab(true);
-let generation=0,received=0;
+let generation=0,received=0,checking=false,stoppedSession;
+// One deadline or one backoff per connection. Repeated unsolicited errors
+// do not postpone the next request or multiply timers.
+let listRequests;
+function listRecovery(current){
+  let timer,pending=false,recovering=false,delay=3000;
+  function cancel(){
+    clearTimeout(timer);
+    timer=undefined;
+    pending=false;
+  }
+  function schedule(ms,fn){
+    const id=timer=setTimeout(()=>{
+      if(timer!==id||!current())return;
+      timer=undefined;
+      fn();
+    },ms);
+  }
+  function backoff(){
+    if(timer!==undefined)return;
+    schedule(delay,()=>{
+      delay=Math.min(delay*2,60000);
+      requestWindows();
+    });
+  }
+  return {
+    begin(){
+      if(!current()||pending)return false;
+      cancel();
+      pending=true;
+      schedule(6000,()=>{
+        pending=false;
+        if($('#refresh').hasAttribute('aria-busy'))win.listTimeout();
+        if(recovering)backoff();
+      });
+      return true;
+    },
+    failed(){
+      recovering=true;
+      if(pending)cancel();
+      backoff();
+    },
+    reset(){cancel();recovering=false;delay=3000}
+  };
+}
 function disconnect(s,again){
   if(s!==ws)return;
   ++generation;
+  listRequests?.reset();
   win.leave(true);ws=null;online=false;
   clearInterval(ping);clearTimeout(retry);
   s?.close();
@@ -103,30 +167,88 @@ function disconnect(s,again){
 function connect(){
   if(document.hidden||ws)return;
   const s=ws=socket('control');
+  const identity=session,epoch=generation;
+  const current=()=>s===ws&&session===identity&&generation===epoch&&!document.hidden;
+  listRequests=listRecovery(()=>current()&&stoppedSession!==identity.csrf);
+  let overflow=false,lastErrorAt=0;
   received=Date.now();
   s.onmessage=e=>{
-    if(s!==ws)return;
+    if(!current())return;
     received=Date.now();
     const m=JSON.parse(e.data);
+    // The minimal overflow envelope has no status or permission evidence.
+    // Drop all pixels and targets but keep listening for a complete list.
+    if(m.type==='list'&&m.note==='error'&&!m.status&&stoppedSession!==session.csrf){
+      // Clear once per failure episode. A manual refresh still gets its
+      // result immediately even if duplicate errors are being coalesced.
+      listRequests.failed();
+      const now=Date.now();
+      if(overflow&&now-lastErrorAt<5000&&!$('#refresh').hasAttribute('aria-busy'))return;
+      lastErrorAt=now;
+      if(!overflow)win.leave(true);
+      $('#permission').hidden=true;
+      overflow=true;
+      const readOnly=session.write===false;
+      if(online||$('#refresh').hasAttribute('aria-busy')){
+        if(online)note('');
+        win.message({type:'list',windows:[],note:readOnly?'readonly':'error'});
+      }else note(readOnly?'这台手机没有控制权限，请在电脑上重新允许':'读取窗口失败，等待电脑重新发送…',true);
+      return;
+    }
+    if(m.stopped||m.note==='stopped'){
+      listRequests.reset();
+      stoppedSession=session.csrf;
+      checking=false;
+      win.leave(true);
+      note('');
+    }else if((m.type==='revoked'||m.type==='busy')&&stoppedSession!==session.csrf){
+      // Retire this socket before rechecking /session so queued lists cannot rearm it.
+      checking=true;
+      disconnect(s,false);
+      note('操作中断，正在重新确认控制权限…',true);
+      recover();
+      return;
+    }
+    const stopped=stoppedSession===session.csrf;
+    // Only /session can grant write access. A negative list can narrow it
+    // immediately, including the account controls rendered below.
+    if(m.type==='list'&&m.note==='readonly'){
+      session.write=false;
+      if(!m.status&&last)status(last);
+    }
     if(m.status){
       for(const key of ['hostName','route','capabilities'])if(m[key]!=null)session[key]=m[key];
       win.bind(session);
       $('#hubTitle').textContent=session.hostName||'ChatGPTnx';
-      if(!online&&last)note('连接已恢复');
-      if(!online&&!$('#screen').hidden)win.open();
+      if(!online&&last&&!checking&&!stopped)note('连接已恢复');
+      if(!online&&!stopped&&!$('#screen').hidden&&m.note==='unknown')win.refresh();
       online=true;
       $('#link span:last-child').textContent=route()||'已连接';
-      $('#permission').hidden=false;
-      $('#permission').textContent=session.write?'可控制':'仅查看';
       $('#link').classList.add('live');
       status(m.status);
     }
-    if(m.type==='revoked'||m.stopped){
-      $('#permission').textContent='已停止';
-      // A revoke can race the leave acknowledgement after the hub reopens.
-      $('#screen').dispatchEvent(new Event('clearpreview'));
+    if(stopped){
+      $('#permission').hidden=true;
+      if(m.type==='list'||m.stopped||m.note==='stopped')
+        win.message({type:'list',windows:[],note:'stopped',stopped:true});
+      return;
     }
-    else if(m.type==='list'&&m.supported===false)$('#permission').textContent='仅控台';
+    if(m.type==='list'){
+      const ready=online&&m.note!=='unknown'&&Array.isArray(m.windows);
+      if(!ready||(overflow&&!m.status))return;
+      if(m.note==='error')listRequests.failed();
+      else listRequests.reset();
+      overflow=false;
+      const allowed=session.write===true&&m.supported===true;
+      if(!allowed)m.windows=[];
+      else m.windows=m.windows.filter(w=>w.control!==false);
+      if(session.write===false)m.note='readonly';
+      else if(session.write!==true)m.note='error';
+      else if(m.supported===false)m.note='console_only';
+      checking=false;
+      $('#permission').hidden=!allowed||!m.windows.length;
+      $('#permission').textContent=allowed&&m.windows.length?'可控制':'';
+    }
     win.message(m);
   };
   let sent=0;
