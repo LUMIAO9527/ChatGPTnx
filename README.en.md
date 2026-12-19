@@ -48,11 +48,11 @@ Chinese narration and subtitles.
 
 https://github.com/user-attachments/assets/e1d24f80-0716-4bba-a024-7058e5c0b2e0
 
-## What’s new in 2.3.0
+## What’s new in 2.3.1
 
-- The new frosted-glass mobile home screen pairs with a four-section dashboard. Standard account switches keep remote control connected.
-- In portrait, the canvas takes up about 60% of the screen. A 42px adaptive toolbar keeps custom shortcuts on one line above a 218px curved two-thumb controller. Landscape uses two columns.
-- Configure a self-hosted relay or private network on one frosted-glass desktop settings page. Notifications adapt to the action bar and show progress and results in place.
+Account switching now shows accurate status before the switch and uses a fast path when available. The account-switching and Orca continuation modules were refactored, with fixes for the 15:31 mail-card deadlock and Orca record routing. Remote window switching is smoother, with more reliable auxiliary-button and control-lease release.
+
+Mobile Web home v3 adds a collapsible built-in keyboard, hides the trackpad scroll strip, resumes control automatically, and adapts the portrait canvas to the remote window's aspect ratio. Paired devices resume from the relay root URL. The full one-time pairing link can be copied, and the relay enforces a 10-device limit with a consistent limit card.
 
 ## Key Capabilities
 
@@ -163,6 +163,6 @@ build.cmd
 
 <div align="center">
 
-[Latest Release](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Offline Demo](ChatGPTnx-v2.3.0.html) · [MIT License](LICENSE)
+[Latest Release](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Offline Demo](ChatGPTnx-v2.3.1.html) · [MIT License](LICENSE)
 
 </div>

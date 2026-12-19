@@ -46,11 +46,11 @@
 
 https://github.com/user-attachments/assets/e1d24f80-0716-4bba-a024-7058e5c0b2e0
 
-## 2.3.0 更新
+## 2.3.1 更新
 
-- 手机首页采用毛玻璃界面，控台精简为四个区块，普通切号时远控保持连接。
-- 竖屏画布约占屏幕的 60%，42px 单行功能带随操作切换，支持自定义快捷键。218px 双拇指弧形操控台方便双手操作，横屏自动切换为两列。
-- 桌面端可在单页毛玻璃设置中配置自建中继和私网连接。通知随操作栏自动调整位置，操作进度与结果在同一处更新。
+切换账号时会先显示准确的状态，并在满足条件时走快速路径。重构账号切换和 Orca 接续模块，修复 15:31 邮件卡片卡死和 Orca 接续记录路由。 远程切窗更连贯，辅助按键和控制授权释放更可靠。
+
+手机 Web 首页升级到 v3，内置可收起的键盘，并隐藏触控板滚动条。控制可自动接续，无需点击「恢复控制」，竖屏画布随远程窗口比例调整。 已配对设备打开中继根地址即可恢复会话，可复制完整的一次性配对链接。中继最多支持 10 台设备，满额提示样式统一。
 
 ## 核心能力
 
@@ -159,6 +159,6 @@ build.cmd
 
 <div align="center">
 
-[下载最新版](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest) · [使用说明](USAGE.md) · [自托管云中继](tools/nx-relay/README.md) · [更新记录](CHANGELOG.md) · [离线演示](ChatGPTnx-v2.3.0.html) · [MIT 许可](LICENSE)
+[下载最新版](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest) · [使用说明](USAGE.md) · [自托管云中继](tools/nx-relay/README.md) · [更新记录](CHANGELOG.md) · [离线演示](ChatGPTnx-v2.3.1.html) · [MIT 许可](LICENSE)
 
 </div>
