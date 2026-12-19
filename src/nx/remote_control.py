@@ -80,6 +80,7 @@ class Authority:
         self.media_reset = 0
         self.frame_floor_ns = 0
         self.auto_resume = False
+        self.paused_lease = None
         self.checking = False
         self.protection = Protection(0, True)
         self.reason = ''
@@ -130,10 +131,24 @@ class Authority:
             self.held.clear()
             self.inspect.set()
 
-    def release(self):
+    def release(self, *, cancel=False, lease=None, bound=False):
         with self.gate:
+            paused = self.state in (State.LOCAL_BUSY, State.LOCAL_READY) and self.auto_resume
+            if cancel:
+                # A release can cross the physical revocation of its lease.
+                current = self.lease.id if self.lease else None
+                if lease is not None:
+                    if lease != (self.paused_lease if paused else current):
+                        return False
+                elif bound and current:
+                    return False
             if self.state == State.CONTROLLING:
                 self.invalidate(State.VIEWING)
+            elif cancel and paused:
+                self.auto_resume = False
+                self.paused_lease = None
+                self.invalidate(self.state)
+            return True
 
     def physical(self, changes=(), unknown=False):
         with self.gate:
@@ -144,6 +159,8 @@ class Authority:
                     self.held.add(key)
                 else:
                     self.held.discard(key)
+            if self.state == State.CONTROLLING:
+                self.paused_lease = self.lease.id
             self.auto_resume = not unknown and (
                 self.state == State.CONTROLLING or
                 self.state in (State.LOCAL_BUSY, State.LOCAL_READY) and self.auto_resume)
@@ -213,6 +230,7 @@ class Authority:
             if self.drag or cleanup_pending():
                 return None
             self.generation += 1
+            self.paused_lease = None
             self.gestures.clear()
             self.last_up = None
             self.lease = Lease(secrets.token_urlsafe(32), self.generation)

@@ -292,9 +292,14 @@ class Streams:
                 return dict(type='ack',gestureId=token,seq=g.seq,generation=a.generation,leaseId=g.lease)
         follow = getattr(g,'follow',None)
         if kind in ('release','leave'):
-            if follow and kind=='release' and (not follow.matches(msg) or msg.get('leaseId')!=g.lease):
-                return dict(type='rejected')
-            g.authority.release()
+            if kind=='release':
+                if (follow and not follow.matches(msg) or 'epoch' in msg and msg['epoch']!=g.epoch
+                        or 'windowId' in msg and msg['windowId']!=g.wid):
+                    return dict(type='rejected')
+                if not g.authority.release(cancel=True, lease=msg.get('leaseId'), bound=bool(follow)):
+                    return dict(type='rejected')
+            else:
+                g.authority.release()
             if kind=='leave':
                 # Detach before the client closes this channel. Unexpected
                 # disconnects still invalidate the entire grant in stream().

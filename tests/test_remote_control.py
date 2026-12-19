@@ -54,6 +54,27 @@ class ControlTests(unittest.TestCase):
             dispatch.assert_not_called()
         self.assertEqual(self.command('resume')['type'],'rejected')
 
+    def test_release_cancels_auto_resume_across_physical_lease_loss(self):
+        a = self.a
+        old = self.first
+        a.physical([('key', True)])
+        self.assertEqual(a.state, State.LOCAL_BUSY)
+        self.assertTrue(a.auto_resume)
+        release = dict(windowId='w', epoch=self.g.epoch, leaseId=old)
+        self.assertEqual(self.command('release', **{**release, 'leaseId': 'wrong'})['type'], 'rejected')
+        self.assertTrue(a.auto_resume)
+        self.assertEqual(self.command('release', **release)['type'], 'released')
+        self.assertFalse(a.auto_resume)
+        self.assertEqual(self.command('release', **release)['type'], 'rejected')
+        a.physical([('key', False)])
+        with a.gate:
+            a.ready()
+        self.assertEqual(a.state, State.LOCAL_READY)
+        self.assertFalse(a.status()['autoResume'])
+        generation = a.generation
+        self.assertEqual(self.command('resume', generation=generation, automatic=True)['type'], 'rejected')
+        self.assertEqual(self.command('resume', generation=generation)['type'], 'acquired')
+
     def test_auto_resume_never_moves_cursor_or_replays_old_input(self):
         a = self.a
         a.physical([('key',True)])

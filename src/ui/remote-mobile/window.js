@@ -160,8 +160,11 @@ export function windows(socket,command,note){
     const batch=takeMove();
     if(batch)transmit('move',null,batch.args);
   }
+  function inputLease(){
+    return !privateMode&&!suspended&&lease&&frameReady(frame)&&!screenLease?.paused?lease:null;
+  }
   function send(type,value,extras={},before){
-    if(privateMode||suspended||!lease||!frameReady(frame)||screenLease?.paused)return;
+    if(!inputLease())return;
     if(type==='move'){
       if(!movement){
         // Coalesce the endpoint, but keep the position before the first sample.
@@ -174,7 +177,7 @@ export function windows(socket,command,note){
     flushMove();return transmit(type,value,extras);
   }
   function transmit(type,value,extras){
-    if(privateMode||suspended||!lease||!frameReady(frame)||screenLease?.paused)return;
+    if(!inputLease())return;
     const {follow,receipt,...args}=extras;
     if(receipt){
       const n=seq+1;
@@ -209,7 +212,7 @@ export function windows(socket,command,note){
 
   }
   let screenLease;
-  const keyboardUI=keyboard(send,()=>permitted,note,capabilities),view=viewport(send,()=>takeMove()?.before,release),reset=view.reset;
+  const keyboardUI=keyboard(send,()=>permitted,note,capabilities),view=viewport(send,()=>takeMove()?.before,release,inputLease),reset=view.reset;
   const {close,openOptions}=tools(()=>view.cancel(),catalog.film,keyboardUI);
   function enableInput(enabled){
     permitted=enabled=enabled&&!privateMode&&!suspended;
