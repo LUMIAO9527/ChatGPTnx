@@ -15,7 +15,6 @@ from ..relay_scope import OrcaProfiles, ScopeUnavailable
 from ..turns import THREAD_ID, latest_turn, turn_failure_reason
 from .orca_contract import (
     Excluded,
-    active_managed,
     capabilities,
     decode,
     dispatch_ownership,
@@ -271,12 +270,12 @@ class OrcaReader:
                     try:
                         with read_only(client.root / 'orchestration.db') as db:
                             ownership = dispatch_ownership(db, sid)
-                            if ownership == 'unknown':
-                                raise Excluded('orca_dispatch_unknown')
-                            if ownership == 'managed':
-                                raise Excluded(SKIP[1])
                     except (OSError, sqlite3.Error):
-                        pass
+                        raise Excluded('orca_dispatch_unknown') from None
+                    if ownership == 'unknown':
+                        raise Excluded('orca_dispatch_unknown')
+                    if ownership == 'managed':
+                        raise Excluded(SKIP[1])
                     kind = 'external_bot_thread' if record.get('connectorClaim') else 'ordinary_chat'
                     try:
                         with read_only(self.root / 'agent-session-domain.db') as db:
@@ -309,11 +308,13 @@ class OrcaReader:
                 if asleep:
                     raise Excluded('orca_sleeping')
                 raise Excluded(decision.reason or SKIP[1])
+            if decision.is_unknown:
+                raise Excluded(decision.reason or 'orca_dispatch_unknown')
             if asleep:
                 raise Excluded('orca_sleeping')
-        if not observing and not (source and limited) and tabs == 0 and not (limited and background):
+        if not observing and not (source and limited) and tabs == 0 and not background:
             raise Excluded('orca_closed')
-        if not observing and (not THREAD_ID.fullmatch(sid) or not limited and (tabs != 1 or background)):
+        if not observing and (not THREAD_ID.fullmatch(sid) or not limited and tabs > 1):
             raise Excluded('orca_ambiguous_place')
         if newer and not observing and (item.get('missed_operation') or not (limited and source)):
             raise Excluded('orca_turn_not_latest')
@@ -678,9 +679,9 @@ def inspect(home, item, *, evict=False, source=False):
         if binding.role in ('local_bot_home', 'bot_thread', 'external_bot_thread'):
             for key in ('isBot', 'botId'):
                 place.pop(key, None)
+        if place.get('background') and binding.background:
+            place.pop('background')
         if limited:
-            if place.get('background') and binding.background:
-                place.pop('background')
             place.pop('runId', None)
         return _eligible_place(place, sid)
 
@@ -710,11 +711,16 @@ def inspect(home, item, *, evict=False, source=False):
     return client, binding
 
 
-def recheck_limit(home, item, client, binding):
-    """Repeat official placement, capability, and account checks after reservation."""
-    checked, current = inspect(home, item, evict=True)
+def recheck(home, item, client, binding, *, evict=False):
+    """Repeat official placement, ownership, and account checks after reservation."""
+    checked, current = inspect(home, item, evict=evict)
     if current != binding or checked.root != client.root or checked.executable != client.executable:
         raise Excluded('orca_ambiguous_place')
+
+
+def recheck_limit(home, item, client, binding):
+    """Repeat official placement, capability, and account checks after reservation."""
+    recheck(home, item, client, binding, evict=True)
 
 
 def send_once(client, binding, message, request=None):

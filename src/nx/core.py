@@ -3072,10 +3072,13 @@ class Service:
     def _record_current_events(self, events):
         settings = self.state.get('settings')
         origin, active_since = self._observe_desktop_account()
-        owned, events = self._client_owned_events(events)
+        owned, unknown, events = self._client_owned_events(events)
         if owned:
             # Never drive a task the owning client already continues by itself.
             self.resumer.note_external_avoidance(owned, origin, 'owned_by_orca_native')
+        if unknown:
+            # Fail closed when Orca dispatch ownership cannot be verified.
+            self.resumer.note_external_avoidance(unknown, origin, 'orca_dispatch_unknown')
         if not events:
             return
         account = next((a for a in self.state.get('cache').get('accounts', [])

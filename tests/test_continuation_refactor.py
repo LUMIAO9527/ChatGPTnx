@@ -140,8 +140,12 @@ class TestOwnership(OrcaFlowBase):
             self.assertEqual(classify_ownership('orca', role_name).ownership, Ownership.NX)
         self.assertEqual(classify_ownership('desktop').ownership, Ownership.NX)
         self.assertEqual(classify_ownership('cli').ownership, Ownership.NX)
-        self.assertEqual(classify_ownership('orca', 'ordinary_chat', external_managed=True).ownership,
-                         Ownership.ORCA_NATIVE)
+        for unknown_role in ('unknown', None, 'unexpected_role'):
+            decision = classify_ownership('orca', unknown_role)
+            self.assertEqual(decision.ownership, Ownership.UNKNOWN)
+            self.assertTrue(decision.is_unknown)
+            self.assertFalse(decision.is_native)
+            self.assertEqual(decision.reason, ReasonCode.ORCA_DISPATCH_UNKNOWN.value)
 
     def test_nx_resumes_all_non_managed_orca_roles_and_background(self):
         for role_name, background in (
@@ -185,24 +189,196 @@ class TestOwnership(OrcaFlowBase):
         self.assertEqual(self.sends(), 0)
 
     def test_core_client_owned_events_uses_single_classifier(self):
-        event = {'thread_id': str(uuid4()), 'turn_id': str(uuid4()), 'failure_kind': 'usage_limit'}
+        event = {'thread_id': self.item['thread_id'], 'turn_id': self.item['turn_id'],
+                 'failure_kind': 'usage_limit'}
         with closing(sqlite3.connect(self.paths.home / 'state_5.sqlite')) as db, db:
             db.execute('CREATE TABLE IF NOT EXISTS threads (id, name, title, source, thread_source, agent_path, '
                        'rollout_path, originator, cwd, archived)')
             db.execute('INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,0)',
                        (event['thread_id'], 't', 't', 'vscode', 'user', None, None, 'orca_desktop', 'C:\\w'))
-        owned, rest = split_client_owned_events(
+        # System account mode leaves all events in nx_events.
+        owned, unknown, rest = split_client_owned_events(
             self.paths.home, [event],
             has_takeover=lambda: False,
             get_selection_source=lambda: 'system',
         )
-        self.assertEqual((owned, rest), ([], [event]))
-        owned2, rest2 = split_client_owned_events(
-            self.paths.home, [event],
-            has_takeover=lambda: False,
-            get_selection_source=lambda: 'managed',
+        self.assertEqual((owned, unknown, rest), ([], [], [event]))
+        # External management (takeover or selection_source=='managed') must STILL
+        # strictly follow the single ownership rule by role/dispatch status.
+        for managed_kwargs in (
+            dict(has_takeover=lambda: True, get_selection_source=lambda: 'system'),
+            dict(has_takeover=lambda: False, get_selection_source=lambda: 'managed'),
+        ):
+            for nx_role in ('ordinary_chat', 'local_bot_home', 'bot_thread', 'external_bot_thread'):
+                o, u, r = split_client_owned_events(
+                    self.paths.home, [event],
+                    resolve_role=lambda _e, role_name=nx_role: role_name,
+                    **managed_kwargs,
+                )
+                self.assertEqual((o, u, r), ([], [], [event]), nx_role)
+            o, u, r = split_client_owned_events(
+                self.paths.home, [event],
+                resolve_role=lambda _e: 'structworker',
+                **managed_kwargs,
+            )
+            self.assertEqual((o, u, r), ([event], [], []))
+            o, u, r = split_client_owned_events(
+                self.paths.home, [event],
+                resolve_role=lambda _e: 'unknown',
+                **managed_kwargs,
+            )
+            self.assertEqual((o, u, r), ([], [event], []))
+
+        # Default resolver reads real Orca SQLite DBs: inactive -> NX, managed -> owned,
+        # unknown/unreadable -> unknown (fail-closed).
+        with patch('nx.relay_scope.OrcaProfiles', return_value=self.client):
+            o, u, r = split_client_owned_events(
+                self.paths.home, [event],
+                has_takeover=lambda: False,
+                get_selection_source=lambda: 'managed',
+            )
+            self.assertEqual((o, u, r), ([], [], [event]))
+            with closing(sqlite3.connect(self.orch)) as db, db:
+                db.execute("INSERT INTO dispatch_contexts VALUES (?,NULL,'dispatched',NULL,NULL)", (self.sid,))
+            o, u, r = split_client_owned_events(
+                self.paths.home, [event],
+                has_takeover=lambda: False,
+                get_selection_source=lambda: 'managed',
+            )
+            self.assertEqual((o, u, r), ([event], [], []))
+            with closing(sqlite3.connect(self.orch)) as db, db:
+                db.execute("UPDATE dispatch_contexts SET status='future_state'")
+            o, u, r = split_client_owned_events(
+                self.paths.home, [event],
+                has_takeover=lambda: False,
+                get_selection_source=lambda: 'managed',
+            )
+            self.assertEqual((o, u, r), ([], [event], []))
+
+    def test_model_failure_dispatch_db_read_error_fails_closed(self):
+        # Finding 1: dispatch DB read errors on model failures must NOT fall back to NX,
+        # even when list/show carry no worker flags.
+        self.item['failure_kind'] = 'model_not_supported'
+        self.orch.unlink()
+        with self.assertRaisesRegex(orca.Excluded, '^orca_dispatch_unknown$'):
+            orca.inspect(self.home, self.item)
+        self.assertEqual(self.resume(), ('skipped', 'orca_dispatch_unknown'))
+        self.assertEqual(self.sends(), 0)
+        # Corrupt orchestration.db must also fail closed.
+        self.orch.write_bytes(b'not-a-sqlite-db')
+        with self.assertRaisesRegex(orca.Excluded, '^orca_dispatch_unknown$'):
+            orca.inspect(self.home, self.item)
+        self.assertEqual(self.resume(), ('skipped', 'orca_dispatch_unknown'))
+        self.assertEqual(self.sends(), 0)
+
+    def test_background_model_failure_allowed_for_nx_and_guarded_by_ownership(self):
+        # Finding 4: unopened background session model failures follow the same
+        # ownership & safety checks as foreground sessions.
+        self.limit_profile()
+        self.item['failure_kind'] = 'model_not_supported'
+        for role_name in ('ordinary_chat', 'local_bot_home', 'bot_thread', 'external_bot_thread'):
+            with self.subTest(role=role_name):
+                self.tearDown()
+                self.doCleanups()
+                self.setUp()
+                self.limit_profile()
+                self.profile = self.paths.root / 'profiles' / 'test' / 'profile-state.db'
+                self.item['failure_kind'] = 'model_not_supported'
+                self.configure_role(role_name, background=True)
+                self.client.run.side_effect = lambda *a: (
+                    dict(chats=[dict(id=self.sid, home=True, closed=False)]) if a[0] == 'bot' else self.command(*a)
+                )
+                self.assertEqual(self.resume(), ('done', 'orca_chat_resumed'))
+                self.assertEqual(self.sends(), 1)
+        # Managed structworker in background still stays native.
+        self.tearDown()
+        self.doCleanups()
+        self.setUp()
+        self.limit_profile()
+        self.profile = self.paths.root / 'profiles' / 'test' / 'profile-state.db'
+        self.item['failure_kind'] = 'model_not_supported'
+        self.configure_role('structworker', background=True)
+        self.client.run.side_effect = lambda *a: (
+            dict(chats=[dict(id=self.sid, home=True, closed=False)]) if a[0] == 'bot' else self.command(*a)
         )
-        self.assertEqual((owned2, rest2), ([event], []))
+        self.assertEqual(self.resume(), orca.SKIP)
+        self.assertEqual(self.sends(), 0)
+        # CLI/DB background disagreement still fails closed.
+        self.tearDown()
+        self.doCleanups()
+        self.setUp()
+        self.limit_profile()
+        self.profile = self.paths.root / 'profiles' / 'test' / 'profile-state.db'
+        self.item['failure_kind'] = 'model_not_supported'
+        self.place['background'] = True
+        self.assertEqual(self.resume(), ('skipped', 'orca_ambiguous_place'))
+        self.assertEqual(self.sends(), 0)
+
+    def test_post_reservation_recheck_aborts_model_failure_on_ownership_change(self):
+        # Finding 2: post-reservation Orca ownership recheck runs for non-quota
+        # (model_not_supported) continuations and cleanly aborts the ledger claim.
+        for kind, expected_reason in (('managed', 'owned_by_orca_native'), ('unknown', 'orca_dispatch_unknown')):
+            with self.subTest(kind=kind):
+                self.tearDown()
+                self.doCleanups()
+                self.setUp()
+                self.limit_profile()
+                self.service.set_preferences(dict(task_continuation=True, resume_message='继续工作'))
+                self.refresh()
+                self.flow = self.service.resumer
+                now = int(time.time())
+                self.item.update(
+                    failure_kind='model_not_supported',
+                    started_at=now - 10,
+                    completed_at=now,
+                )
+                with closing(sqlite3.connect(self.home / 'state_5.sqlite')) as db, db:
+                    db.execute('CREATE TABLE threads(id,source,originator,archived)')
+                    db.execute("INSERT INTO threads VALUES (?,'vscode','orca_desktop',0)",
+                               (self.item['thread_id'],))
+                hist = self.home / 'thread_history_1.sqlite'
+                with handoff.base.database(hist) as db:
+                    db.execute(
+                        "INSERT INTO thread_turns VALUES (?,?,1,'failed',?,?,?)",
+                        (self.item['thread_id'], self.item['turn_id'],
+                         json.dumps(self.error), now - 10, now),
+                    )
+                self.owner['processStartTimeMs'] = int(time.time() * 1000) + 500
+                self.save_lease()
+                mutated = []
+                with patch.object(orca, 'latest_turn', handoff.turns.latest_turn):
+                    self.flow.note_limit_events([self.item], A, True)
+                    before = fingerprint(self.paths.auth)
+                    self.runner('-To', B)
+                    self.flow.committed(
+                        A, B, 'auto-limit', before, fingerprint(self.paths.auth),
+                        self.flow.rows(), False,
+                    )
+                    self.owner['processStartTimeMs'] = int(time.time() * 1000) + 500
+                    self.save_lease()
+                    original = self.flow.store.append
+
+                    def mutate_after_claim(row, **kw):
+                        accepted = original(row, **kw)
+                        if not kw:
+                            mutated.append(kind)
+                            if kind == 'managed':
+                                with closing(sqlite3.connect(self.orch)) as db, db:
+                                    db.execute(
+                                        "INSERT INTO dispatch_contexts VALUES (?,NULL,'dispatched',NULL,NULL)",
+                                        (self.sid,),
+                                    )
+                            else:
+                                self.orch.unlink()
+                        return accepted
+
+                    with patch.object(self.flow.store, 'append', side_effect=mutate_after_claim):
+                        self.flow.tick()
+                self.assertEqual(mutated, [kind])
+                row, = self.flow.rows()
+                self.assertEqual((row['state'], row['reason'], row.get('claim'), row['chain'], self.sends()),
+                                 ('blocked', expected_reason, None, [], 0))
+                self.assertFalse(self.flow.store.consumed(row))
 
 
 class TestMailGapDeadlock(OrcaFlowBase):
@@ -465,6 +641,32 @@ class TestSwitchFenceAndRollback(OrcaFlowBase):
             row = data['work'][self.item['thread_id']]
             row['commit_fence'] = data['switches'][-1]['commit_fence']
             row['switch_at'] = data['switches'][-1]['switch_at']
+        self.restart()
+        self.flow.tick()
+        row, = self.flow.rows()
+        self.assertEqual((row['state'], row['reason'], self.sends()),
+                         ('blocked', 'orca_credentials_unconfirmed', 0))
+
+    def test_fail_closed_when_rollback_rewrites_unchanged_target_bytes_for_predating_owner(self):
+        # Finding 5: owner started BEFORE saved commit_fence, and auth.json is
+        # rewritten AFTER saved commit_fence with unchanged target B bytes
+        # (rollback edge). Both _prove_old_process and dispatch must fail closed.
+        self.setup_chain()
+        self.target()
+        row, = self.flow.rows()
+        switches = self.flow.store.data['switches']
+        last = switches[-1]
+        # Confirm owner strictly predates saved commit_fence and bytes match B.
+        self.assertLess(self.owner['processStartTimeMs'], last['commit_fence'])
+        self.assertEqual(fingerprint(self.paths.auth), row['target_auth_sha'])
+        self.assertTrue(self.flow._prove_old_process(row, last, switches))
+        # Simulate rollback rewriting the exact same target B bytes at a newer mtime.
+        later = last['commit_fence'] / 1000 + 5
+        self.paths.auth.write_bytes(self.paths.auth.read_bytes())
+        os.utime(self.paths.auth, (later, later))
+        self.assertEqual(fingerprint(self.paths.auth), row['target_auth_sha'])
+        self.assertLess(self.owner['processStartTimeMs'], last['commit_fence'])
+        self.assertFalse(self.flow._prove_old_process(row, last, switches))
         self.restart()
         self.flow.tick()
         row, = self.flow.rows()

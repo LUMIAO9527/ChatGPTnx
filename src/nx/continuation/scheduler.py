@@ -422,9 +422,9 @@ class Continuation:
         return (type(value) in (int, float) and type(limit) in (int, float)
                 and value > limit)
 
-    def _prove_old_process(self, row, last, switches) -> bool:
+    def _prove_old_process(self, row, last, switches, *, latest_commit=None) -> bool:
         evidence = orca.owner_evidence(self.paths.home, dict(row, thread_id=row['history_id']))
-        return self._old_process(evidence, last, switches)
+        return self._old_process(evidence, last, switches, latest_commit=latest_commit)
 
     @staticmethod
     def _late_switch_row(row, fact) -> bool:
@@ -437,7 +437,7 @@ class Continuation:
                 and started < observed <= switch_at)
 
     @staticmethod
-    def _old_process(evidence, last, switches) -> bool:
+    def _old_process(evidence, last, switches, *, latest_commit=None) -> bool:
         if not evidence:
             return False
         start, runtime, commit = (
@@ -445,6 +445,8 @@ class Continuation:
             evidence.get('runtime'),
             last.get('commit_fence'),
         )
+        auth_mtime = evidence.get('auth_mtime_ms')
+        latest = commit if latest_commit is None else latest_commit
         return (type(start) is int and 10**12 <= start < 10**13
                 and type(runtime) is int and runtime > 0
                 and evidence.get('dispatch_fence') == runtime
@@ -454,7 +456,8 @@ class Continuation:
                 and evidence.get('launched_route') == 'system'
                 and type(commit) is int and start < commit
                 and (len(switches) < 2 or start > switches[-2]['commit_fence'])
-                and evidence.get('auth_mtime_ms') is not None and start < evidence['auth_mtime_ms'])
+                and type(auth_mtime) is int and start < auth_mtime
+                and type(latest) is int and auth_mtime == latest)
 
     def _diagnose(self, exc, channel, stage) -> str:
         reason = _reason(exc, channel)
@@ -785,8 +788,18 @@ class Continuation:
                 item['owner_before'] = first['commit_fence']
             elif len(switches) > 1:
                 item['prior_commit_fence'] = switches[-2]['commit_fence']
+        try:
+            auth_mtime = self.paths.auth.stat().st_mtime_ns // 1000000
+        except OSError:
+            raise Blocked('未确认目标凭据') from None
+        if type(last.get('commit_fence')) is not int or auth_mtime != last['commit_fence']:
+            if item.get('route') == 'orca':
+                raise orca.Excluded(orca.STALE[1])
+            raise Blocked('目标凭据已重写')
         if (item.get('missed_operation') and item['route'] == 'orca'
-                and not self._prove_old_process(item, first, switches[:index + 1])):
+                and not self._prove_old_process(
+                    item, first, switches[:index + 1], latest_commit=last.get('commit_fence')
+                )):
             raise Blocked('未确认旧进程归属')
         return True
 
@@ -979,9 +992,11 @@ class Continuation:
                     note='正在发送',
                 )
                 row = live.copy()
-            if channel == 'orca' and row['failure_kind'] == 'usage_limit':
+            if channel == 'orca':
+                limited = row['failure_kind'] == 'usage_limit'
                 try:
-                    self._limit_switch(item)
+                    if limited:
+                        self._limit_switch(item)
                     with LOCK:
                         live = self.store.data['work'].get(row['thread_id'])
                         if (not live or live['revision'] != row['revision'] or live['state'] != 'sending'
@@ -992,7 +1007,10 @@ class Continuation:
                             or self.service.accounts.current() != row['target']
                             or continuation_guard(home, item)[0] != row['target_auth_sha']):
                         raise Blocked('发送条件已变化')
-                    orca.recheck_limit(home, item, *action)
+                    if limited:
+                        orca.recheck_limit(home, item, *action)
+                    else:
+                        orca.recheck(home, item, *action)
                     if (self.service.accounts.current() != row['target'] or self.stop.is_set()
                             or fingerprint(self.paths.auth) != row['target_auth_sha']):
                         raise Blocked('发送条件已变化')

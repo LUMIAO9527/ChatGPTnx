@@ -12,6 +12,7 @@ class Ownership(str, Enum):
     """Single continuation ownership decision shared by ingestion and dispatch."""
     NX = 'nx'
     ORCA_NATIVE = 'orca_native'
+    UNKNOWN = 'unknown'
 
 
 class ReasonCode(str, Enum):

@@ -513,7 +513,7 @@ class ChatTests(test_core.Fixture):
             (self.orch, 'bot_conversation_acts_for', True, None),
             (self.orch, 'runs', True, None),
             (self.orch, 'dispatch_contexts', False, 'owned_by_orca_native'),
-            (self.domain, 'agent_session_background', False, 'orca_ambiguous_place'),
+            (self.domain, 'agent_session_background', True, None),
             (self.domain, 'agent_session_tabs', False, 'orca_ambiguous_place'),
         ]
         for dbpath, table, allowed, expected in cases:

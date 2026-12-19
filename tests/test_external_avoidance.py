@@ -134,7 +134,30 @@ class AvoidanceTests(test_core.Fixture):
     def test_owned_native_session_is_recorded_without_driving_it(self):
         self.service.set_preferences({'auto_relay': True})
         event = self.indexed_limit_event()
+        sid = str(uuid4())
+        with closing(sqlite3.connect(self.paths.root / 'agent-session-domain.db')) as db, db:
+            db.executescript("""
+                CREATE TABLE agent_session_records(session_id, record_json);
+                CREATE TABLE journal_chat_state(session_id, epoch);
+                CREATE TABLE journal_submission_attempts(session_id, epoch, codex_thread_id,
+                    codex_turn_id, current, dispatch_state);
+            """)
+            db.execute("INSERT INTO agent_session_records VALUES (?, '{}')", (sid,))
+            db.execute("INSERT INTO journal_chat_state VALUES (?, 'ep')", (sid,))
+            db.execute("INSERT INTO journal_submission_attempts VALUES (?, 'ep', ?, ?, 1, 'accepted')",
+                       (sid, event['thread_id'], event['turn_id']))
+        with closing(sqlite3.connect(self.paths.root / 'orchestration.db')) as db, db:
+            db.execute("CREATE TABLE dispatch_contexts(assignee_orca_session_id, status, completed_at)")
+            db.execute("INSERT INTO dispatch_contexts VALUES (?, 'dispatched', NULL)", (sid,))
         with patch('nx.relay_scope.OrcaProfiles', return_value=self.orca(selected='managed')):
             self.service._record_usage_limit_events([event])
         self.assertEqual(self.traces(), [('blocked', '由 Orca 管理')])
+        self.assertFalse(self.service.resumer.has_limit_origin('a@example.com'))
+
+    def test_unknown_dispatch_ownership_fails_closed_under_managed_selection(self):
+        self.service.set_preferences({'auto_relay': True})
+        event = self.indexed_limit_event()
+        with patch('nx.relay_scope.OrcaProfiles', return_value=self.orca(selected='managed')):
+            self.service._record_usage_limit_events([event])
+        self.assertEqual(self.traces(), [('blocked', '未确认 Orca 派工结构')])
         self.assertFalse(self.service.resumer.has_limit_origin('a@example.com'))
