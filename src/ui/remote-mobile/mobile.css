@@ -562,6 +562,14 @@ html,body,:root[data-appearance="dark"] body {background:var(--bg)}
 .c-stop-btn {background:var(--chip);color:inherit}
 .c-main {flex:1;display:grid;grid-template-rows:minmax(0,1fr) 16px 42px var(--deck);transition:grid-template-rows .25s}
 .stage {min-height:0;border-radius:17px;background:#111b2b14;border:1px solid var(--rim)}
+@container (orientation: portrait) {
+  .c-main {grid-template-rows:minmax(0,max-content) 16px 42px minmax(var(--deck),1fr)}
+  .stage {width:100%;max-height:100%;aspect-ratio:var(--frame-ratio,16 / 9)}
+  @container (height <= 480px) {
+    .console-shell {--portrait-keys-height:clamp(120px,33cqh,191px)}
+    .console-shell:has(#kbdSheet:not([inert])) {--portrait-keyboard-deck:clamp(64px,17cqh,90px)}
+  }
+}
 #grip {touch-action:none;position:relative}
 #grip:after {content:"";display:block;margin:auto;width:28px;height:3px;background:currentColor;opacity:.26;border-radius:5px}
 #bar,#keys,.filmstrip-rail {display:flex;align-items:center;gap:5px;min-width:0}
@@ -609,8 +617,8 @@ html,body,:root[data-appearance="dark"] body {background:var(--bg)}
 #combo,#phrase {flex:1}
 #kbdSheet {padding:5px;border-radius:16px}
 #voice {width:30px}
-.console-shell {--keys-height:clamp(191px,33cqh,270px)}
-.console-shell:has(#kbdSheet:not([inert])) {--deck:clamp(90px,17cqh,152px)}
+.console-shell {--keys-height:var(--portrait-keys-height,clamp(191px,33cqh,270px))}
+.console-shell:has(#kbdSheet:not([inert])) {--deck:var(--portrait-keyboard-deck,clamp(90px,17cqh,152px))}
 .console-shell:has(#kbdSheet:not([inert])) #trackpad {visibility:visible}
 #keyboard[aria-expanded=true] {background:var(--contrast);color:var(--paper)}
 #kbdSheet {

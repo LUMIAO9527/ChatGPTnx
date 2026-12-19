@@ -113,7 +113,7 @@ class Loopback(unittest.TestCase):
             finally:
                 c.close()
         wait(lambda:get('/healthz')==200)
-        self.assertEqual(get('/'),403)
+        self.assertEqual(get('/'),200)
         r.request('pair',dict(mode='relay'))
         card = wait(lambda:r.request()['pair'])
         base = card['url'].split('#')[0][len(origin):]
@@ -168,6 +168,25 @@ class Loopback(unittest.TestCase):
             self.assertIn('turn:127.0.0.1:3478?transport=tcp',server['urls'])
         self.assertTrue(r.request()['devices'][0]['live'])
         return r,page,session,control,get,origin
+
+    def test_saved_slot_reopens_and_revocation_forgets_it(self):
+        remote,page,session,control,_,origin = self.paired()
+        path = page.evaluate('location.pathname')
+        key_name = 'nx-key:' + origin + path
+        self.assertEqual(page.evaluate('localStorage.getItem("nx-last-slot")'), path)
+        self.assertEqual(len(page.evaluate('key => localStorage.getItem(key)', key_name)), 43)
+        for entry in ('/', '/saved-entry', '/h/old-saved-path'):
+            page.goto(origin+entry)
+            page.wait_for_url(origin+path)
+            page.wait_for_selector('#link.live')
+
+        remote.request('revoke', {'deviceId':session['device']})
+        page.wait_for_selector('#stateText:text("连接已失效，请重新扫码")')
+        self.assertIsNone(page.evaluate('key => localStorage.getItem(key)', key_name))
+        self.assertIsNone(page.evaluate('localStorage.getItem("nx-last-slot")'))
+        page.goto(origin+'/')
+        page.get_by_text('请重新扫码连接').wait_for()
+        self.assertEqual(page.url,origin+'/')
 
     def assert_canvas_cleared(self,page):
         page.wait_for_selector('#plane canvas',state='hidden')

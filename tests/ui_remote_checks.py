@@ -790,6 +790,58 @@ GEOMETRY = r"""() => {
 }"""
 
 
+def pairing_link_and_device_cap(browser, out):
+    page = browser.new_page(viewport=dict(width=360,height=560), device_scale_factor=2,
+                            reduced_motion='reduce')
+    try:
+        page.set_content(demo_html('open=remote&appearance=light'))
+        page.wait_for_selector('.remote-qr-image')
+        page.evaluate('''() => {
+          window.copied = [];
+          Object.defineProperty(navigator, 'clipboard', {configurable:true,
+            value:{writeText:async value=>copied.push(value)}});
+        }''')
+        copy = page.locator('[data-action=remote-copy-pair]')
+        copy.click()
+        assert page.evaluate('copied') == [
+            'https://remote.example.invalid/#pair=demo-pair-ticket&k=demo-slot-key']
+        page.evaluate("NXDemo.simulate('expire-pair')")
+        page.wait_for_selector('.remote-qr-card[data-expired=true]')
+        assert copy.is_disabled()
+        page.evaluate("NXDemo.simulate('drop-pair')")
+        page.wait_for_timeout(1200)
+        assert copy.is_disabled()
+        assert len(page.evaluate('copied')) == 1
+
+        page.evaluate('''() => {
+          const real = NXDemo.call;
+          let count = 10;
+          NXDemo.call = async (method, action, payload) => {
+            const result = await real(method, action, payload);
+            if (method !== 'remote_connection') return result;
+            if (action === 'revoke') count--;
+            return {...result, pair: null,
+              relay_url:'https://relay.example.com', routes:{...result.routes, relay:'ready'},
+              relayDeviceLimit:count===10 ? 10 : null,
+              devices:Array.from({length:count}, (_, i)=>({id:'phone-'+i, name:'iPhone '+(i+1),mode:'relay'}))};
+          };
+        }''')
+        page.click('[data-action=remote-mode][data-value=relay]')
+        cap = page.locator('.remote-qr-card .remote-qr-overlay')
+        assert cap.get_by_text('已达中继设备上限').is_visible()
+        assert cap.get_by_text('最多连接 10 台设备。移除一台后可继续配对。').is_visible()
+        assert not page.get_by_text('生成配对码',exact=True).count()
+        assert not copy.count()
+        page.screenshot(path=str(out/'relay-device-cap.png'))
+        cap.get_by_role('button',name='管理设备').click()
+        assert page.locator('#remote-devices-title').evaluate('(el)=>el===document.activeElement')
+        page.locator('[data-action=remote-revoke]').first.click()
+        page.locator('[data-action=remote-confirm]').click()
+        page.get_by_role('button',name='生成二维码').wait_for()
+    finally:
+        page.close()
+
+
 def check_geometry(page):
     result = page.evaluate('finishGeometry()')
     assert result['frames'] > 2 and result['delta'] <= .5, result
@@ -799,7 +851,9 @@ def main(browser_path: Path, output: Path) -> int:
     results = []
     cases = [(name, query, '') + tuple(rest) if len(rest) == 1 else (name, query) + tuple(rest)
              for name, query, *rest in CASES]
+    output.parent.mkdir(parents=True, exist_ok=True)
     with browser_session(browser_path) as engine:
+        pairing_link_and_device_cap(engine, output.parent)
         for palette in ('light', 'dark'):
             connection_checks(engine,palette)
             connection_checks(engine,palette,"solid")

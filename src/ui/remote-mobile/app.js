@@ -2,7 +2,16 @@ import {surface} from './surface.js?v=__NXV__';
 import {render} from './control.js?v=__NXV__';
 import {windows} from './window.js?v=__NXV__';
 import {relay,request,channel} from './relay.js?v=__NXV__';
-let ticket=new URLSearchParams(location.hash.slice(1)).get('pair');
+const scan = new URLSearchParams(location.hash.slice(1));
+let ticket=scan.get('pair');
+if(relay && !ticket && !scan.has('k')){
+  try{
+    const slot=localStorage.getItem('nx-last-slot');
+    const hasKey=path=>/^[\w-]{43}$/.test(localStorage.getItem('nx-key:'+location.origin+path));
+    if(!hasKey(location.pathname) && /^\/h\/[\w-]{22}\/[\w-]{22}\/$/.test(slot) && hasKey(slot))
+      location.replace(slot);
+  }catch{/* storage may be unavailable */}
+}
 history.replaceState(null,'',location.pathname);
 const $=s=>document.querySelector(s);
 let noticeTimer;
@@ -291,8 +300,9 @@ async function start(){
       if((await api('pair',proof)).ok)break;
     }
   }
+  if(relay){ticket=null;return recover()}
   try{session=await api('session')}
-  catch(e){if(relay||e instanceof TypeError)throw e;throw Error(ticket?'Cookie 被拒，请改用 Tailscale 私网或其他浏览器':e.message)}
+  catch(e){if(e instanceof TypeError)throw e;throw Error(ticket?'Cookie 被拒，请改用 Tailscale 私网或其他浏览器':e.message)}
   ticket=null;note('');connect();
 }
 // A failed CSS response can still expose an empty sheet. Only start a
