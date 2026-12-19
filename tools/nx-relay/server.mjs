@@ -340,7 +340,7 @@ function hostMessage(h, b) {
   if (op === 'bind') {
     bytes(id, 16);
     check(
-      Number.isInteger(value) && value > 0 && value <= 28800 && (h.slots.has(id) || h.slots.size < 11),
+      Number.isInteger(value) && value > 0 && value <= 28800 && (h.slots.has(id) || h.slots.size < 10),
     );
     revokedSlots.delete(h.id + id);
     h.slots.set(id, Date.now() + value * 1000);
