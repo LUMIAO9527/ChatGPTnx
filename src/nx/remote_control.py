@@ -226,7 +226,7 @@ class Authority:
             if self.clock()-self.checked >= 1_500_000_000 and (self.protection.safe or self.checking):
                 self.block()
 
-    def issue(self, generation, protection, resume):
+    def issue(self, generation, protection, resume, automatic=False):
         with self.gate:
             self.ready()
             if (self.protection != protection or not protection.safe or self.held
@@ -236,7 +236,10 @@ class Authority:
             if self.drag or cleanup_pending():
                 return None
             self.generation += 1
-            if not resume or not self.auto_resume:
+            # Only an automatic resume inherits the pre-pause lease binding;
+            # a manual resume must not let that stale lease revoke its own.
+            if not (resume and automatic and self.auto_resume):
+                self.auto_resume = False
                 self.paused_lease = None
             self.gestures.clear()
             self.last_up = None
@@ -245,6 +248,13 @@ class Authority:
             self.reason = ''
             self.update(State.CONTROLLING)
             return self.lease.id
+
+    def reject_resume(self, automatic=False):
+        with self.gate:
+            # A rejected automatic resume while ready ends that pause attempt.
+            if automatic and self.state == State.LOCAL_READY:
+                self.auto_resume = False
+                self.paused_lease = None
 
     def status(self):
         with self.gate:

@@ -97,6 +97,29 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(self.command('release', leaseId=old)['type'], 'rejected')
         self.assertEqual(self.command('acquire')['type'], 'acquired')
 
+    def test_rejected_auto_resume_cannot_revoke_manual_lease(self):
+        a = self.a
+        old = self.first
+        a.physical([('key', True)])
+        a.physical([('key', False)])
+        with a.gate:
+            a.ready()
+        self.assertEqual(a.state, State.LOCAL_READY)
+        self.assertTrue(a.status()['autoResume'])
+        generation = a.generation
+        with patch.object(inputs, 'check', side_effect=PermissionError):
+            self.assertEqual(self.command('resume', generation=generation, automatic=True)['type'], 'rejected')
+        self.assertFalse(a.status()['autoResume'])
+        manual = self.command('resume', generation=generation)
+        self.assertEqual(manual['type'], 'acquired')
+        self.assertNotEqual(manual['leaseId'], old)
+        self.assertEqual(self.g.lease, manual['leaseId'])
+        self.assertFalse(a.auto_resume)
+        # The stale pre-pause release cannot revoke the manual lease.
+        self.assertEqual(self.command('release', leaseId=old)['type'], 'rejected')
+        self.assertEqual(self.g.lease, manual['leaseId'])
+        self.assertEqual(a.state, State.CONTROLLING)
+
     def test_auto_resume_never_moves_cursor_or_replays_old_input(self):
         a = self.a
         a.physical([('key',True)])
