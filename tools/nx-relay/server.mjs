@@ -38,7 +38,7 @@ for (const name of [...assets.keys()].sort()) {
   const bytes = assets.get(name).toString('latin1').replaceAll('\r\n', '\n');
   source.update(name + '\0').update(bytes, 'latin1').update('\0');
 }
-const complete = source.digest('hex') === '3a669f5d241aa4e03dc948746444a260b9579653d78db5ced8b6fa5732c6d092';
+const complete = source.digest('hex') === '7434b822b68d3701d8ac010f08e8e8e752b1d434274efd871f7a9a9166a92557';
 const assetError = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ChatGPTnx</title><main id="startup"><p>远控资源不完整，请稍后重试。首次连接请重新扫码。</p>
@@ -96,17 +96,19 @@ process.on('SIGHUP', () => {
     /* keep last valid registry */
   }
 });
+const revokedSlots = new Map();
+class RateLimit extends Error {}
 function rate(key, limit, burst = limit) {
   const now = Date.now();
   let r = rates.get(key);
   if (!r) {
-    check(rates.size < 4096);
+    if (rates.size >= 4096) throw new RateLimit();
     r = { time: now, left: burst };
     rates.set(key, r);
   }
   r.left = Math.min(burst, r.left + ((now - r.time) * limit) / 1000);
   r.time = now;
-  check(r.left >= 1);
+  if (r.left < 1) throw new RateLimit();
   r.left--;
 }
 function verify(req, upgrade = false) {
@@ -138,6 +140,10 @@ function verify(req, upgrade = false) {
   check(['none', 'same-origin'].includes(h['sec-fetch-site'] ?? 'none'));
   check(h.origin === origin || (!upgrade && req.method === 'GET' && h.origin === undefined));
   const [url, asset, extra] = req.url.split('?');
+  if (!upgrade && req.method === 'GET' &&
+      (url === '/' || (h['sec-fetch-dest'] === 'document' &&
+        /^\/(?!_relay(?:\/|$))[\w/-]+$/.test(url) && !/^\/h\/[\w-]{22}\/[\w-]{22}\//.test(url))))
+    return { landing: true };
   // A version query belongs to static page assets only: never to the API, and
   // never with a second '?' that would make the two sides read different paths.
   if (asset !== undefined) {
@@ -152,7 +158,9 @@ function verify(req, upgrade = false) {
   bytes(p, 16);
   const hst = hosts.get(id);
   check(!/[?#%]/.test(path) && !path.includes('..') && !path.includes('//'));
-  if (!hst || !(hst.slots.get(p) > Date.now())) return null;
+  const revoked = revokedSlots.get(id + p) > Date.now();
+  if (revoked && upgrade) throw Error('invalid');
+  if (!revoked && !(hst?.slots.get(p) > Date.now())) return null;
   const name = '__Host-nx_' + id;
   const cookies = (h.cookie || '')
     .split(';')
@@ -162,20 +170,37 @@ function verify(req, upgrade = false) {
   const cookie = cookies[0]?.slice(name.length + 1) || '';
   if (cookie) bytes(cookie, 71);
   if (path === 'v2/pair') rate('pair' + key, 4, 8);
-  rate('host' + id, 12, 24);
-  return { hst, p, path, cookie, name, asset };
+  if (upgrade || path.startsWith('v2/')) rate('host' + id, 12, 24);
+  return { hst, p, path, cookie, name, asset, revoked };
 }
 const offline = '电脑暂时离线，请在电脑上开启远程连接。电脑恢复后本页会自动重连。';
+// The relay entry page can only navigate to a saved, same-origin slot.
+const resume = String.raw`(() => {
+  if (location.hash) return;
+  try {
+    const route = localStorage.getItem('nx-last-slot');
+    if (/^[\w-]{43}$/.test(localStorage.getItem('nx-key:' + location.origin + location.pathname))) return;
+    if (!/^\/h\/[\w-]{22}\/[\w-]{22}\/$/.test(route) || route === location.pathname) return;
+    if (/^[\w-]{43}$/.test(localStorage.getItem('nx-key:' + location.origin + route)))
+      location.replace(route);
+  } catch {}
+})();`;
+const resumeTag = '<script>' + resume + '</script>';
+const resumePolicy = "script-src 'self' 'sha256-" + createHash('sha256').update(resume).digest('base64') + "'; ";
+const landing = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ChatGPTnx</title>${resumeTag}<p>请重新扫码连接</p>`;
 // Pages wait for the PC instead of dead-ending: the phone keeps the same URL
 // and reconnects on its own once the desktop relay is back.
 const waiting = `<!doctype html><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="refresh" content="3">
 <title>ChatGPTnx</title>
+${resumeTag}
 <body style="font:14px/1.7 system-ui,sans-serif;padding:24px;background:#14161a;color:#eceff4">
 <strong>电脑暂时离线</strong>
 <p>正在等待电脑上线，本页每 3 秒自动重试；电脑开机后无需重新扫码。</p>`;
-function reply(res, status = 503, data = offline, type = 'text/plain', extra = {}) {
+function reply(res, status = 503, data = offline, type = 'text/plain', extra = {}, scripts = '') {
   if (res.destroyed || res.writableEnded) return;
   res.writeHead(status, {
     'Content-Type': type + '; charset=utf-8',
@@ -186,7 +211,7 @@ function reply(res, status = 503, data = offline, type = 'text/plain', extra = {
     'X-Content-Type-Options': 'nosniff',
     'X-NX': '2',
     'Content-Security-Policy':
-      "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' " +
+      "default-src 'self'; " + scripts + "style-src 'self' 'unsafe-inline'; connect-src 'self' " +
       origin.replace('https:', 'wss:') +
       "; object-src 'none'; worker-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'",
     ...extra,
@@ -236,7 +261,8 @@ async function request(req, res) {
   try {
     if (req.url === '/healthz' && req.method === 'GET') return complete ? reply(res, 200, 'ok') : reply(res, 503, 'invalid assets');
     const info = verify(req);
-    if (!info) return req.url.includes('/v2/') ? reply(res) : reply(res, 503, waiting, 'text/html');
+    if (info?.landing) return reply(res, 200, landing, 'text/html', {}, resumePolicy);
+    if (!info) return req.url.includes('/v2/') ? reply(res) : reply(res, 503, waiting, 'text/html', {}, resumePolicy);
     const { hst, p, path, cookie } = info;
     const file = path || 'index.html';
     if (assets.has(file) && req.method === 'GET') {
@@ -250,6 +276,7 @@ async function request(req, res) {
         file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html',
       );
     }
+    if (info.revoked) return reply(res, 403, '');
     const post = req.method === 'POST';
     check(
       post
@@ -269,13 +296,15 @@ async function request(req, res) {
       }
       box = Buffer.concat(chunks).toString('base64url');
     }
-    check(bytes(box).length >= 40 && hst.http < 8 && requests < 128);
+    check(bytes(box).length >= 40);
+    if (hst.http >= 8 || requests >= 128) return reply(res);
     const s = stream(info, { res }, 12000);
     hst.http++;
     requests++;
     res.once('close', () => finish(s));
     record(hst.ws, 'http', s.id, p, path, cookie, box, (req.headers['user-agent'] || '').slice(0, 96));
-  } catch {
+  } catch (error) {
+    if (error instanceof RateLimit) return reply(res);
     reply(res, 403, '');
   }
 }
@@ -311,13 +340,19 @@ function hostMessage(h, b) {
   if (op === 'bind') {
     bytes(id, 16);
     check(
-      Number.isInteger(value) && value > 0 && value <= 28800 && (h.slots.has(id) || h.slots.size < 5),
+      Number.isInteger(value) && value > 0 && value <= 28800 && (h.slots.has(id) || h.slots.size < 11),
     );
+    revokedSlots.delete(h.id + id);
     h.slots.set(id, Date.now() + value * 1000);
     record(h.ws, 'bound', id);
     return;
   }
   if (op === 'unbind') {
+    if (h.slots.has(id)) {
+      // Preserve the distinction from an offline desktop after the host closes.
+      if (revokedSlots.size >= 1024) revokedSlots.delete(revokedSlots.keys().next().value);
+      revokedSlots.set(h.id + id, Date.now() + 86400000);
+    }
     unbind(h, id);
     return;
   }

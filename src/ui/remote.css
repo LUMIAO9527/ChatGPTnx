@@ -286,6 +286,7 @@ button.remote-refresh-btn {
 }
 .remote-address:hover:not(:disabled) .remote-address-copy { opacity: 1; }
 .remote-address-copy .icon { width: 14px; height: 14px; }
+.remote-pair-link { align-self: flex-start; }
 
 /* 4.7 已配对设备随整页滚动 */
 /* Keep the scroll range stable as the last two rows are removed. */

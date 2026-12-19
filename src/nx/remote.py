@@ -120,6 +120,8 @@ def serve_config(config, host, target):
             and matching[0].get('Web',{}).get(host,{}).get('Handlers',{}).get('/',{}).get('Proxy')==target)
 
 
+RELAY_DEVICE_LIMIT = 10
+
 class Remote(Streams):
     def __init__(self, paths):
         self.paths = paths
@@ -207,6 +209,10 @@ class Remote(Streams):
                 self.revoked_ids.remove(ident)
                 self.devices_retry.add(ident)
                 return '移除失败：无法写入设备列表，请再次点移除重试'
+        route = self.routes.get('relay')
+        if route and any(s['mode']=='relay' and s['device']==ident for s in self.auth.sessions.values()):
+            # Let the connected host publish the unbind even for its last phone.
+            route.drain_until = time.monotonic()+2
         self.auth.sessions = {k:v for k,v in self.auth.sessions.items() if v['device']!=ident}
         self.devices_retry.discard(ident)
         self.monitor()
@@ -553,7 +559,9 @@ class Remote(Streams):
             if self.auth.ticket:
                 wanted.add(self.auth.ticket['mode'])
         for mode in list(self.routes):
-            if mode not in wanted:
+            route = self.routes.get(mode)
+            draining = mode=='relay' and route and route.link and time.monotonic()<route.drain_until
+            if mode not in wanted and not draining:
                 self.drop(mode)
 
     def _tailscale_json(self, *args):
@@ -741,8 +749,8 @@ class Remote(Streams):
                             unlocked()
                             require(not self.changes and self.relay_identity)
                             self.auth.expire()
-                            if sum(s['mode']=='relay' for s in self.auth.sessions.values())>=4:
-                                return self.snapshot('已连接四台手机，请先移除一台设备。')
+                            if self.relay_pairing_full():
+                                return self.snapshot(f'已达中继设备上限（{RELAY_DEVICE_LIMIT} 台），请先移除一台设备。')
                             route = self.routes.get(mode)
                             if route and route.reason in ('relay_denied','relay_certificate'):
                                 self.drop(mode,keep=True)
@@ -810,6 +818,9 @@ class Remote(Streams):
                 qr = ''
             self.pair_card = dict(mode=mode,url=url,qr=qr,expiresAt=self.auth.ticket['expiresAt'])
 
+    def relay_pairing_full(self):
+        return sum(session['mode']=='relay' for session in self.auth.sessions.values()) >= RELAY_DEVICE_LIMIT
+
     def snapshot(self,error):
         with self.lock:
             self.reasons['relay'] = self.relay_status()
@@ -818,6 +829,7 @@ class Remote(Streams):
                     if s['mode']!='relay' or '/v2/control' in s['channels']}
             return dict(private=self.private,preferred_mode=self.preferred_mode,
                 issuing=bool(self.auth.ticket and not self.pair_card),
+                relayDeviceLimit=RELAY_DEVICE_LIMIT if self.relay_pairing_full() else None,
                 relay_url=self.relay_url,registration=registration(self.relay_identity),
                 enabled=self.enabled, desktop='paused' if not self.enabled else 'connected',
                 stopSave=('backup' if all(self._stop_saves.values()) else 'pending') if self._stop_saves else '',

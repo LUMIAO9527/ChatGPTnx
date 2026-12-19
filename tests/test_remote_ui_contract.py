@@ -32,7 +32,7 @@ class RemoteDesktopPageContracts(unittest.TestCase):
     def test_address_box_shows_and_copies_site_url_without_pairing_ticket(self):
         source = (ROOT / 'src/ui/views/remote.js').read_text(encoding='utf-8')
         for marker in (
-            'function siteAddress(value) {',
+            'function siteAddress(value, pairing = false) {',
             "if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';",
             "if (url.username || url.password) return '';",
             "url.search = '';",

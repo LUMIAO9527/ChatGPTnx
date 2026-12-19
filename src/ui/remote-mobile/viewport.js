@@ -93,6 +93,7 @@ export function viewport(send,discardMove,release,inputLease){
   function reset(clear=true){
     if(clear)views.clear();
     cancel();zoom=1;x=y=0;meta=null;px=py=.5;direct=false;fullMode=undefined;fullSession=null;
+    work.style.removeProperty('--frame-ratio');
     updateMode();draw();
   }
   function setMode(value){
@@ -337,6 +338,10 @@ export function viewport(send,discardMove,release,inputLease){
     visibility();
   }
   return {cancel,reset,remember,correct,control,frame(m){
+    const [width,height]=m.size;
+    const ratio=width+' / '+height;
+    if(work.style.getPropertyValue('--frame-ratio')!==ratio)
+      work.style.setProperty('--frame-ratio',ratio);
     if(m.viewId&&m.viewId!==meta?.viewId){
       remember();
       const saved=views.get(m.viewId);

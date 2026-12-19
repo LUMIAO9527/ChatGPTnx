@@ -23,6 +23,13 @@ const store = {
       return null;
     }
   },
+  remove(k) {
+    try {
+      localStorage.removeItem(k);
+    } catch {
+      /* storage may be unavailable */
+    }
+  },
   set(k, v) {
     try {
       localStorage.setItem(k, v);
@@ -31,7 +38,10 @@ const store = {
     }
   },
 };
-const key = new URLSearchParams(location.hash.slice(1)).get('k') || store.get('nx-key:' + base);
+const keyName = 'nx-key:' + base;
+const lastSlot = 'nx-last-slot';
+const key = new URLSearchParams(location.hash.slice(1)).get('k') || store.get(keyName);
+let revoked = false;
 const master = relay && key && crypto.subtle.importKey('raw', unpack(key), 'HKDF', false, ['deriveKey']);
 // Request numbers must never repeat, across reloads and PC restarts alike.
 const floor = Number(store.get('nx-seq:' + base)) || 0;
@@ -61,7 +71,7 @@ async function crypt(purpose, seq, data, op, salt) {
   return crypto.subtle[op]({ name: 'AES-GCM', iv, additionalData }, k, data);
 }
 export async function request(path, data, csrf, challenge) {
-  if (!master) throw Object.assign(Error('请重新扫码连接'), { terminal: true });
+  if (!master || revoked) throw Object.assign(Error('请重新扫码连接'), { terminal: true });
   const seq = ++count;
   store.set('nx-seq:' + base, String(seq));
   const head = crypto.getRandomValues(new Uint8Array(24));
@@ -88,7 +98,14 @@ export async function request(path, data, csrf, challenge) {
       body: data ? body : undefined,
     });
     if (r.status === 503) throw Error('电脑暂时离线');
-    if (r.status === 403) throw Object.assign(Error('连接已失效，请重新扫码'), { terminal: true });
+    if (r.status === 403) {
+      if (path === 'session') revoked = true;
+      if (path === 'session' && store.get(keyName) === key) {
+        store.remove(keyName);
+        if (store.get(lastSlot) === location.pathname) store.remove(lastSlot);
+      }
+      throw Object.assign(Error('连接已失效，请重新扫码'), { terminal: path === 'session' || path === 'pair' });
+    }
     // Every answer carries its own random 96-bit nonce (and the key is bound
     // to it), so no response can ever reuse a previous key/IV pair.
     const reply = new Uint8Array(await r.arrayBuffer());
@@ -102,9 +119,11 @@ export async function request(path, data, csrf, challenge) {
     );
     if (!r.ok) throw Error(r.status === 409 ? '状态已变化，请刷新' : '请求未完成');
     const value = JSON.parse(text.decode(raw));
-    // An answered request proves this key belongs to this address; remember it
-    // so the next visit needs no scan.
-    if (key) store.set('nx-key:' + base, key);
+    // Save after approval sets the session cookie, before the next request.
+    if (!revoked && (path === 'session' || (path === 'pair' && value.ok === true))) {
+      store.set(keyName, key);
+      store.set(lastSlot, location.pathname);
+    }
     return value;
   } finally {
     clearTimeout(timer);

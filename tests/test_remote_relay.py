@@ -241,6 +241,24 @@ class Relay(unittest.TestCase):
         self.assertIs(self.r.routes['relay'], self.route)
         self.assertIs(self.r.auth.session('relay', self.secret), self.session)
 
+    @patch('nx.remote.unlocked')
+    def test_relay_accepts_tenth_phone_and_rejects_eleventh(self, unlocked):
+        with patch.object(self.route, 'issue') as issue, patch.object(self.route, 'retry'):
+            for i in range(8):
+                self.r.auth.sessions[digest(token())] = dict(self.session, device=f'phone-{i}')
+            self.r.auth.sessions[digest(token())] = dict(self.session, end=0)
+            state = self.r.request('pair', {'mode':'relay'})
+            self.assertIsNone(state['relayDeviceLimit'])
+            issue.assert_called_once()
+
+            self.r.auth.sessions[digest(token())] = dict(self.session, device='phone-9')
+            state = self.r.request('pair', {'mode':'relay'})
+            self.assertEqual(state['relayDeviceLimit'], 10)
+            self.assertIn('10 台', state['error'])
+            self.assertIsNone(state['pair'])
+            self.assertEqual(len(self.r.auth.sessions), 10)
+            issue.assert_called_once()
+
     def test_slots_directions_and_cookie_are_not_interchangeable(self):
         slot = self.slot
         other = Slot(self.r.relay_url,'h')

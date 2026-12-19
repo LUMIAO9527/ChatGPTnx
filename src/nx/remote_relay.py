@@ -157,6 +157,7 @@ class RelayRoute:
         self.alive = False
         self.wake = threading.Event()
         self.workers = threading.BoundedSemaphore(16)
+        self.drain_until = 0
 
     def issue(self):
         slot = Slot(self.origin,self.identity['host'])
@@ -454,10 +455,12 @@ class Task:
             # Durable before dispatch: after any restart this request number is
             # below the restored floor, so a recorded request cannot be replayed.
             self.owner.persist()
+        desktop_ready = False
         try:
             unlocked()
             with self.owner.lock:
                 require(not self.owner.changes)
+                desktop_ready = True
                 if path in ('/v2/accounts/switch','/v2/resume/toggle'):
                     expected,end,link = slot.challenge
                     slot.challenge = None
@@ -469,7 +472,8 @@ class Task:
                     body['challenge'] = secrets.token_urlsafe(16)
                     slot.challenge = body['challenge'],time.monotonic()+10,self.link
         except Exception:
-            code,body,secret = 403,{},None
+            code = 503 if path=='/v2/session' and not desktop_ready else 403
+            body,secret = {},None
         payload = json.dumps(body,ensure_ascii=False,allow_nan=False).encode()
         if len(payload)>32720:
             code,payload = 413,b'{}'
