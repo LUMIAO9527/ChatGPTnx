@@ -97,7 +97,7 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(self.command('release', leaseId=old)['type'], 'rejected')
         self.assertEqual(self.command('acquire')['type'], 'acquired')
 
-    def test_rejected_auto_resume_cannot_revoke_manual_lease(self):
+    def test_auto_resume_can_retry_and_manual_lease_retires_old_binding(self):
         a = self.a
         old = self.first
         a.physical([('key', True)])
@@ -109,7 +109,7 @@ class ControlTests(unittest.TestCase):
         generation = a.generation
         with patch.object(inputs, 'check', side_effect=PermissionError):
             self.assertEqual(self.command('resume', generation=generation, automatic=True)['type'], 'rejected')
-        self.assertFalse(a.status()['autoResume'])
+        self.assertTrue(a.status()['autoResume'])
         manual = self.command('resume', generation=generation)
         self.assertEqual(manual['type'], 'acquired')
         self.assertNotEqual(manual['leaseId'], old)
@@ -119,6 +119,26 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(self.command('release', leaseId=old)['type'], 'rejected')
         self.assertEqual(self.g.lease, manual['leaseId'])
         self.assertEqual(a.state, State.CONTROLLING)
+
+    def test_automatic_reacquire_requires_fresh_safe_frame_without_activation(self):
+        a,g = self.a,self.g
+        a.block(focus=True)
+        a.publish(a.protection.version,42,False)
+        g.sync_pause()
+        a.block(focus=True)
+        a.publish(a.protection.version,42,True)
+        g.sync_pause()
+        g.frame_binding = True
+        proof = dict(frameId=2,protection=a.protection.version,automatic=True)
+        with patch.object(inputs,'check') as check, patch.object(inputs,'acquire') as activate:
+            self.assertEqual(self.command('acquire',**proof)['type'],'rejected')
+            check.assert_not_called()
+            g.frames[2] = time.monotonic()
+            self.assertEqual(self.command('acquire',**proof)['type'],'acquired')
+            check.assert_called_once()
+            activate.assert_not_called()
+        self.assertNotEqual(g.lease,self.first)
+        self.assertFalse(a.confirm)
 
     def test_auto_resume_never_moves_cursor_or_replays_old_input(self):
         a = self.a
@@ -209,7 +229,8 @@ class ControlTests(unittest.TestCase):
 
     def assert_terminated(self):
         self.now += 3_000_000_000
-        self.assertEqual(self.command('resume')['type'],'busy')
+        self.assertEqual(self.command('resume',automatic=True)['type'],'busy')
+        self.assertEqual(self.command('acquire',automatic=True)['type'],'busy')
         self.assertEqual(self.a.state,State.TERMINATED)
         self.assertIsNone(self.g.lease)
 

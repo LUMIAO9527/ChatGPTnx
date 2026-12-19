@@ -228,7 +228,7 @@ def mobile(browser,theme,out):
             def authority(state,revision,masked=False):
                 page.evaluate("""m=>testControl.onmessage({data:JSON.stringify(m)})""",
                               dict(type='authority',state=state,revision=revision,masked=masked,
-                                   generation=7,epoch='demo',windowId='fixture',remainingMs=1999))
+                                   generation=7,epoch='demo',windowId='fixture',protection=0,autoResume=state=='LOCAL_READY'))
             authority('LOCAL_BUSY',1)
             assert not page.is_visible('#authority')
             assert layout()==before
@@ -236,10 +236,10 @@ def mobile(browser,theme,out):
             assert not pointer.is_visible()
             assert not page.locator('#authority button').is_visible()
             authority('LOCAL_READY',2)
-            page.tap('#authority button')
+            assert not page.locator('#authority').count()
             page.wait_for_timeout(150)
             assert [m for m in remote.messages if m['type']=='resume']==[
-                dict(type='resume',epoch='demo',windowId='fixture',generation=7)]
+                dict(type='resume',automatic=True,epoch='demo',windowId='fixture',generation=7)]
             assert layout()==before
             authority('PROTECTED_PAUSE',3,True)
             page.wait_for_timeout(200)

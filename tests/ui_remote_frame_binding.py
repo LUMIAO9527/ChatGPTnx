@@ -30,7 +30,7 @@ def run(browser, enabled, retry=False, skew=False, continuity=False):
                 drawn.put(n)
 
         host.frames=stream
-        if retry or continuity:
+        if retry or continuity or skew:
             # Keep both messages on the same ordered control socket. The
             # authority snapshot carries the revision, but no rejection error.
             normal=host.control
@@ -41,9 +41,9 @@ def run(browser, enabled, retry=False, skew=False, continuity=False):
                 def reply(raw):
                     if json.loads(raw)['type']=='acquired':
                         ws.send=send
-                        if continuity:
+                        if continuity or skew:
                             send(json.dumps(dict(status,type='acquired',state='CONTROLLING',
-                                                 leaseId='demo',protection=3,inputAck='lease-v1')))
+                                                 leaseId='demo',protection=3,revision=4 if skew else 1,inputAck='lease-v1')))
                             return
                         send(json.dumps(dict(status,type='rejected',error='unavailable')))
                         send(json.dumps(dict(status,type='authority')))
@@ -71,10 +71,11 @@ def run(browser, enabled, retry=False, skew=False, continuity=False):
         def authority(state,revision,protection=3):
             page.evaluate("m=>ctl.onmessage({data:JSON.stringify(m)})",
                 dict(type='authority',state=state,revision=revision,masked=state=='PROTECTED_PAUSE',
-                     generation=7,epoch='test',windowId='fixture',protection=protection))
-        def resume():
-            page.tap('#authority button')
-            page.wait_for_timeout(120)
+                     generation=7,epoch='test',windowId='fixture',protection=protection,
+                     autoResume=state=='LOCAL_READY'))
+        def no_prompt():
+            assert not page.locator('#authority').count()
+            assert not page.get_by_text('恢复控制', exact=True).count()
         try:
             page.goto(host.url)
             page.wait_for_selector('#link.live')
@@ -85,9 +86,7 @@ def run(browser, enabled, retry=False, skew=False, continuity=False):
                 assert not actions()
                 authority('VIEWING',2,3)
                 authority('VIEWING',3,3)
-                page.wait_for_selector('#authority button:enabled')
-                assert not actions()
-                resume()
+                no_prompt()
                 page.wait_for_selector('#keyboard:enabled')
                 assert actions()==[dict(type='acquire',epoch='test',windowId='fixture',
                                        frameId=19,protection=3,generation=7)]
@@ -98,25 +97,22 @@ def run(browser, enabled, retry=False, skew=False, continuity=False):
             if enabled:
                 first.update(frameId=19,protection=3)
             if retry:
-                page.wait_for_selector('#authority button:visible')
-                assert page.is_disabled('#authority button')  # the rejected bitmap cannot be used
+                page.wait_for_timeout(120)
+                no_prompt()
                 assert actions()==[first]
                 page.evaluate("m=>ctl.onmessage({data:JSON.stringify(m)})",
                               dict(status,type='authority',masked=True,revision=2))
                 assert not page.is_visible('#authority button')
                 authority('VIEWING',3,4)
                 paint(23,4)
-                page.wait_for_timeout(100)
-                assert actions()==[first] and page.is_disabled('#keyboard')
-                resume()
                 page.wait_for_selector('#keyboard:enabled')
-                assert actions()==[first,dict(first,frameId=23,protection=4,generation=7)]
+                assert actions()==[first,dict(first,frameId=23,protection=4,generation=7,automatic=True)]
                 authority('CONTROLLING',4,4)
                 for stale in (dict(epoch='previous'),dict(generation=6),dict(windowId='other')):
                     page.evaluate("m=>ctl.onmessage({data:JSON.stringify(m)})",
                                   dict(status,**stale,type='rejected',revision=9,error='unavailable'))
                     assert not page.is_visible('#authority button') and page.is_enabled('#keyboard')
-                print('manual claim retry and stale rejections passed')
+                print('automatic claim retry and stale rejections passed')
                 return
             page.wait_for_selector('#keyboard:enabled')
             assert actions()==[first]
@@ -177,27 +173,30 @@ def run(browser, enabled, retry=False, skew=False, continuity=False):
                                               epoch='test',generation=9,protection=5,frameId=31)]
                 print('screen lease continuity, sequence and identity change passed')
                 return
-            authority('LOCAL_READY',1)
+            authority('LOCAL_BUSY',1)
             paint(23)
+            no_prompt()
             if enabled:
                 page.wait_for_timeout(2050)
-                resume()
+                authority('LOCAL_READY',2)
                 assert actions()==[first]
-                paint(29)
                 # A mask must invalidate the last image. Releasing the mask
                 # does not authorize the old image, or a downgraded reply.
-                authority('PROTECTED_PAUSE',2,4)
-                authority('LOCAL_READY',3,5)
-                resume()
+                authority('PROTECTED_PAUSE',3,4)
+                authority('LOCAL_READY',4,5)
+                page.wait_for_timeout(120)
                 assert actions()==[first]
                 paint(31,5,False)
-                resume()
+                page.wait_for_timeout(120)
                 assert actions()==[first]
                 paint(37,5)
-            expected=dict(type='resume',windowId='fixture',epoch='test',generation=7)
+            else:
+                authority('LOCAL_READY',2)
+            expected=dict(type='resume',automatic=True,windowId='fixture',epoch='test',generation=7)
             if enabled:
                 expected.update(frameId=37,protection=5)
-            resume()
+            page.wait_for_timeout(120)
+            no_prompt()
             assert actions()==[first,expected]
             page.evaluate("ctl.onmessage({data:JSON.stringify({type:'revoked'})})")
             page.wait_for_selector('canvas',state='hidden')

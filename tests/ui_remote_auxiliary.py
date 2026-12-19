@@ -140,9 +140,7 @@ def run(browser):
         authority('LOCAL_BUSY', generation+1, held=True)
         assert button.is_disabled()
         authority('LOCAL_READY', generation+2, autoResume=True)
-        if not page.evaluate("commands.some(m => m.type === 'resume')"):
-            # Hosts with manual recovery require the explicit consent action.
-            page.evaluate("document.querySelector('#authority button').click()")
+        assert not page.locator('#authority').count()
         assert [(m['type'], m['generation']) for m in drain()] == [('resume', generation+2)]
         generation += 3
         lease = f'lease-{generation}'

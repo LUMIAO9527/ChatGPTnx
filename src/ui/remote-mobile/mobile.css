@@ -491,8 +491,7 @@ body {position:fixed;inset:0;overflow:hidden}
 #plane video[hidden]{display:none!important}
 #plane video[hidden].decoding{display:block!important;visibility:visible!important;transform:scale(0)!important;transform-origin:0 0!important}
 #pad,.micro-anchor-hit {touch-action:none}
-#authority,#hint {position:absolute;z-index:9;top:54px;background:#182537dc;color:white;padding:8px 12px;border-radius:16px}
-#authority button {margin-left:8px;color:#80e5af}
+#hint {position:absolute;z-index:9;top:54px;background:#182537dc;color:white;padding:8px 12px;border-radius:16px}
 #notice:empty {display:none}
 #notice {opacity:1;max-width:94%;white-space:normal;text-align:center;overflow-wrap:anywhere}
 button:disabled {opacity:.48;cursor:default}
@@ -510,8 +509,6 @@ button:disabled {opacity:.48;cursor:default}
 
 html,body,:root[data-appearance="dark"] body {background:var(--bg)}
 .hub-scroll>*,.sh-body>* {flex-shrink:0}
-#authority button {min-height:44px;min-width:44px}
-#authority:has(button:not([hidden])) {padding-block:0}
 #panel {gap:10px}
 #panel .card:not(.pool-list) {padding:12px}
 #panel .pool-item {padding-block:7px}

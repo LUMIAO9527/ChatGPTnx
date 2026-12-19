@@ -28,7 +28,7 @@ class MobileAssetTests(unittest.TestCase):
     def test_mobile_page_keeps_remote_workspace_contract(self):
         html = (ROOT / 'src/ui/remote-mobile/index.html').read_text(encoding='utf-8')
         for control in ('refresh', 'control', 'home', 'view', 'work', 'stage',
-                        'pad', 'pointer', 'hint', 'authority', 'trackpad', 'kbdSheet',
+                        'pad', 'pointer', 'hint', 'trackpad', 'kbdSheet',
                         'overlaySheet', 'filmstripTray', 'hubShell', 'consoleShell', 'anchorDrag', 'anchorScroll', 'link', 'bar', 'pick', 'mode', 'shortcuts', 'voice', 'keyboard', 'full',
                         'end', 'choices', 'notice', 'panel'):
             self.assertIn(f'id="{control}"', html)
@@ -46,6 +46,13 @@ class MobileAssetTests(unittest.TestCase):
         for removed in ('draftInput','btn-draft-fill','btn-draft-send','<textarea','wheelStrip','pillDrag','pillScroll'):
             self.assertNotIn(removed,html)
 
+    def test_connected_ui_has_no_manual_control_resume(self):
+        source = ROOT / 'src/ui/remote-mobile'
+        for name in ('index.html', 'window.js', 'control.js', 'mobile.css'):
+            contents = (source / name).read_text(encoding='utf-8')
+            for removed in ('恢复控制', '恢复操控', 'id="authority"', '#authority'):
+                self.assertNotIn(removed, contents)
+
     def test_mobile_styles_cover_themes_safe_areas_feedback_and_fullscreen(self):
         css = (ROOT / 'src/ui/remote-mobile/mobile.css').read_text(encoding='utf-8')
         for token in ('env(safe-area-inset-top)', 'env(safe-area-inset-right)',
@@ -53,7 +60,7 @@ class MobileAssetTests(unittest.TestCase):
             self.assertIn(token, css)
         for token in ('button:active:not(:disabled)', 'prefers-reduced-motion',
                       'aspect-ratio > 6/5', '#screen:is(:fullscreen,.immersive)',
-                      'text-wrap:balance', 'min-width:44px', 'position:absolute',
+                      'text-wrap:balance', 'min-height:44px', 'position:absolute',
                       '(aspect-ratio > 6/5) and (width >= 400px)', 'clamp(268px,48cqw,410px)', '218px',
                       '.drag-on #anchorDrag', 'var(--glass-bg)', 'height: 55%'):
             self.assertIn(token, css)

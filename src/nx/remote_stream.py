@@ -374,10 +374,8 @@ class Streams:
         if g.peer and g.peer.active and g.peer is not peer:
             return dict(type='rejected')
         a = g.authority
-        automatic = kind=='resume' and bool(msg.get('automatic'))
+        automatic = msg.get('automatic') is True
         def reject(reason):
-            if automatic:
-                a.reject_resume(automatic=True)
             return dict(type='rejected',windowId=g.wid,epoch=g.epoch,
                         error=reason,seq=getattr(g,'seq',0),requestGeneration=msg.get('generation'),
                         **remote_picker.fields(g),**a.status())
@@ -407,13 +405,14 @@ class Streams:
             try:
                 if automatic:
                     # Never activate a window or reposition a physical cursor
-                    # just because the local user released a key.
-                    require(a.auto_resume and not a.confirm)
+                    # during a retry or after desktop focus returns.
+                    require(not resume or a.auto_resume and not a.confirm)
+                    require(not a.confirm or not resume and (follow or g.frame_binding))
                     inputs.check(g)
                 else:
                     inputs.acquire(g,(generation,protection))
             except Exception:
-                if screen or resume or follow:
+                if automatic or screen or resume or follow:
                     return reject('focus')
                 return dict(type='focus',windowId=g.wid,epoch=msg['epoch'],generation=generation)
             lease = a.issue(generation,protection,resume,automatic=automatic)

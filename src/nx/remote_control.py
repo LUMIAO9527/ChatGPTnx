@@ -249,13 +249,6 @@ class Authority:
             self.update(State.CONTROLLING)
             return self.lease.id
 
-    def reject_resume(self, automatic=False):
-        with self.gate:
-            # A rejected automatic resume while ready ends that pause attempt.
-            if automatic and self.state == State.LOCAL_READY:
-                self.auto_resume = False
-                self.paused_lease = None
-
     def status(self):
         with self.gate:
             return dict(state=self.state.value, generation=self.generation,
