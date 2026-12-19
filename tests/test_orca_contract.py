@@ -140,7 +140,7 @@ class Flow(fixture.Handoff):
     def test_contract_native_summary(self):
         self.setup_chain()
         row, = self.flow.rows()
-        old = dict(row, orca_role='external_bot_thread', state='blocked', note='已换号，等待 Orca 原生接续')
+        old = dict(row, orca_role='structworker', state='blocked', note='已换号，等待 Orca 原生接续')
         with self.flow.store.transaction() as data:
             data['work'][row['thread_id']] = old
         self.assertIsNone(self.flow.summary())
@@ -170,7 +170,8 @@ class Flow(fixture.Handoff):
             db.execute("UPDATE profile_state_documents SET payload=? WHERE domain='folderWorkspaces'",
                        (json.dumps([space]),))
         self.flow.tick()
-        self.assertEqual(self.sends(), 0)
+        # Non-managed external bot threads are owned and resumed by NX.
+        self.assertEqual(self.sends(), 1)
 
     def test_contract_crash_after_claim(self):
         self.setup_chain()
@@ -215,7 +216,7 @@ class Flow(fixture.Handoff):
         self.assertEqual((row['state'], row['reason'], row['note'], self.sends()),
                          ('blocked', 'orca_adapter_error', 'Orca 接续出错', 0))
         logged = '\n'.join(logs.output)
-        self.assertRegex(logged, r'stage=dispatch\.inspect reason=orca_adapter_error type=TypeError location=continuation\.py:\d+')
+        self.assertRegex(logged, r'stage=dispatch\.inspect reason=orca_adapter_error type=TypeError location=(continuation|scheduler)\.py:\d+')
         for text in ('secret-token', 'private message', 'private@example.com'):
             self.assertNotIn(text, logged)
 
@@ -290,7 +291,7 @@ class Flow(fixture.Handoff):
         self.setup_chain({**fixture.OFF, fixture.NATIVE: True}, before_poll=configure)
         self.target()
         self.assertEqual(self.flow.rows()[0]['orca_role'], expected)
-        if extra or expected in ('structworker', 'external_bot_thread'):
+        if extra or expected == 'structworker':
             self.flow.tick()
             self.assertEqual(self.sends(), 0)
         else:

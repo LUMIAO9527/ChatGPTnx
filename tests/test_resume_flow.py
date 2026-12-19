@@ -225,7 +225,7 @@ class Flow(FlowFixture):
 
     def test_revision_recovery_and_double_click(self):
         self.switch()
-        with patch('nx.adapters.cli.shutil.which',return_value=None):
+        with patch('nx.adapters.cli.locate_codex', return_value=None):
             self.flow.tick()
             self.assertIsNone(self.flow.details()[0]['items'][0]['retry_action'])
         item = self.flow.details()[0]['items'][0]
@@ -382,7 +382,11 @@ class DesktopFlow(FlowFixture):
             self.assertIsNone(observe())
             with db:
                 db.execute('UPDATE thread_turns SET started_at=? WHERE turn_id=?', (now, newer))
-            self.assertEqual(observe(), ('done', '已在桌面端接续', newer))
+            # A same-second later turn is still an independent action; only an
+            # explicit bridged turn id can prove continuation.
+            self.assertIsNone(observe())
+            self.assertEqual(desktop.observe(self.paths.home, item, dict(turn=newer)),
+                             ('done', '已在桌面端接续', newer))
             self.assertIsNone(desktop.observe(self.paths.home, item, dict(turn=turn)))
 
     def test_stop_after_window(self):

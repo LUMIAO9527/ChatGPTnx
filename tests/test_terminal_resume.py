@@ -89,5 +89,5 @@ class ProjectionIntakeTests(HistoryFixture):
             self.assertEqual(cli.send_once(self.home, action)[0], 'failed')
             self.assertEqual(popen.call_args.args[0][:5], ['codex.exe','exec','resume',THREAD,"a'; exit"])
             self.assertEqual(popen.call_count, 1)
-        with patch.object(cli.shutil, 'which', return_value=None), self.assertRaises(ValueError):
+        with patch.object(cli, 'locate_codex', return_value=None), self.assertRaises(ValueError):
             cli.inspect(self.home, {}, THREAD, "continue")

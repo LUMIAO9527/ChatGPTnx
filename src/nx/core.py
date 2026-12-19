@@ -30,7 +30,7 @@ from .isolated_login import Session, cleanup
 
 
 NO_WINDOW = 0x08000000 if os.name == 'nt' else 0
-from .continuation import Continuation, stage_timings
+from .continuation import Continuation, split_client_owned_events, stage_timings
 
 from .version import APP_VERSION
 from .quota_policy import (complete_windows, exhausted_windows, fresh_windows, known_windows,
@@ -409,8 +409,10 @@ class Service:
             return (self.operation or {}).get('target') or target
 
         def work():
+            resume_ready = False
             try:
                 job()
+                resume_ready = kind == 'switch' and bool(self.operation.get('resume_session_id'))
                 with self.lock:
                     self.last_result = {'id': ident, 'kind': kind, 'target': settled_target(),
                                         'ok': True,
@@ -459,6 +461,9 @@ class Service:
                     self.operation = None
                     self._cancel_event = None
                 self.gate.release()
+                # The worker may have consumed committed()'s pulse while the switch was active.
+                if resume_ready:
+                    self.resumer.wake.set()
                 self.notify()
         threading.Thread(target=work, daemon=True, name='nx-' + kind).start()
         return {'ok': True, 'accepted': True, 'operation_id': ident, 'source': source}
@@ -1502,7 +1507,8 @@ class Service:
                     # a protected snapshot must be hashed after unwrapping or the
                     # post-switch check can never match the live plaintext auth.json.
                     expected = content_fingerprint(self.paths.snapshot(email))
-                    valid_events = self.resumer.validate_sources(failure_events) if failure_events else ()
+                    valid_events, batch, observed = self.resumer.validate_batch(
+                        previous, source, failure_events, target=target if automatic else None)
                     if relay_wait_id:
                         # Cancellation remains effective during online preflight.
                         with self.lock:
@@ -1538,12 +1544,13 @@ class Service:
                     if self.accounts.current() != email:
                         raise RuntimeError('切换后账号身份未匹配；没有标记为成功')
                     operation = self.resumer.committed(previous, email, source, before, expected,
-                                                       valid_events if failure_events else None, balance,
-                                                       switch_started_at=switch_started_at)
+                                                       batch, balance,
+                                                       switch_started_at=switch_started_at,
+                                                       source_events=observed)
                     if self.state.get('settings')['task_continuation']:
                         self.operation['resume_session_id'] = operation
-                    if automatic and valid_events:
-                        self.model_relay.switched(valid_events)
+                    if automatic and batch:
+                        self.model_relay.switched(batch)
                     if balance or (automatic and any(e.get('failure_kind') == 'model_not_supported'
                                                     for e in valid_events or ())):
                         self._balance_after['desktop'] = time.monotonic() + 600
@@ -3087,15 +3094,13 @@ class Service:
                       len(events))
 
     def _client_owned_events(self, events):
-        """Split off limit failures another client already continues itself."""
-        from .task_metadata import task_metadata
-        info = task_metadata(self.paths.home, [event['thread_id'] for event in events])
-        owned = [event for event in events
-                 if event.get('failure_kind') == 'usage_limit' and (info.get(event['thread_id'], {}).get('originator') or '').casefold()
-                 .startswith('orca')]
-        if not owned or not takeover() and selection_source() != 'managed':
-            return [], events
-        return owned, [event for event in events if event not in owned]
+        """Split off limit failures owned by an externally managing client."""
+        return split_client_owned_events(
+            self.paths.home,
+            events,
+            has_takeover=takeover,
+            get_selection_source=selection_source,
+        )
 
     def start_poll(self):
         self.resumer.start()

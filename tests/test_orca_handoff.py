@@ -195,6 +195,7 @@ class Handoff(base.ChatTests):
         with closing(sqlite3.connect(self.orch)) as db, db:
             db.execute("INSERT INTO dispatch_contexts VALUES (?,NULL,'dispatched',NULL,NULL)", (self.sid,))
         self.flow.tick()
+        self.assertEqual(self.flow.rows()[0]['state'], 'delegated')
         self.assertEqual(self.sends(), 0)
 
     def test_chain_manual_bot(self):
@@ -202,7 +203,7 @@ class Handoff(base.ChatTests):
         with closing(sqlite3.connect(self.orch)) as db, db:
             db.execute("INSERT INTO bot_conversation_acts_for VALUES (?)", (self.sid,))
         self.flow.tick()
-        self.assertEqual(self.sends(), 0)
+        self.assertEqual(self.sends(), 1)
 
     def test_chain_manual_native_window(self):
         self.setup_chain({**OFF, NATIVE:True}, manual=True)

@@ -105,12 +105,14 @@ def _history(home):
     return latest_database(home, 'thread_history_*.sqlite')
 
 
-def latest_turn(home, thread_id, turn_id=None):
+def latest_turn(home, thread_id, turn_id=None, *, strict=False):
     """Read the latest turn, or one exact observed turn even after later messages."""
     if not THREAD_ID.fullmatch(str(thread_id)):
         return None
     path = _history(home)
     if not path:
+        if strict:
+            raise FileNotFoundError('history')
         return None
     try:
         with read_only(path) as db:
@@ -126,12 +128,16 @@ def latest_turn(home, thread_id, turn_id=None):
             rows = db.execute(query, args).fetchmany(2)
             row = rows[0] if len(rows) == 1 else None
     except (OSError, sqlite3.Error):
+        if strict:
+            raise
         return None
     if not row:
         return None
     try:
         error = json.loads(row[2]) if row[2] is not None else None
     except (TypeError, ValueError):
+        if strict:
+            raise
         return None
     return {'turn_id': row[0], 'status': row[1], 'error': error,
             'started_at': row[3], 'completed_at': row[4]}

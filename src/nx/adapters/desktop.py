@@ -147,13 +147,9 @@ def observe(home, item, receipt):
     turn = receipt['turn']
     current = latest_turn(home, item['thread_id'], turn)
     if receipt.get('native') and (not current or current['status'] not in ('inProgress', 'completed')):
-        # Native Continue may leave the original turn unchanged. Only link
-        # a newer turn started since the claim (history uses whole seconds).
-        latest = latest_turn(home, item['thread_id'])
-        if (not latest or latest['turn_id'] == turn or not latest.get('started_at')
-                or latest['started_at'] < int(item['occupied_at'])):
-            return None
-        current, turn = latest, latest['turn_id']
+        # A click supplies no successor ID. Even a later turn in this
+        # thread could be an independent user action.
+        return None
     if current and current['started_at']:
         if current['status'] in ('inProgress', 'completed'):
             return 'done', '已在桌面端接续', turn

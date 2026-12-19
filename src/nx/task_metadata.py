@@ -114,7 +114,7 @@ def _source(raw, thread_source):
     return kind, parent if _valid_id(parent) else None, _agent_path(spawn.get('agent_path'))
 
 
-def task_metadata(home, ids):
+def task_metadata(home, ids, *, strict=False):
     """Map requested IDs to metadata; exact IDs and aliases must jointly be unique.
 
     Archived rows participate in both display and ambiguity checks and are
@@ -132,11 +132,15 @@ def task_metadata(home, ids):
     try:
         path = latest_database(home, 'state_*.sqlite')
         if not path:
+            if strict:
+                raise FileNotFoundError('thread index')
             return result
         with read_only(path) as db:
             db.execute('PRAGMA query_only=ON')
             columns = {row[1] for row in db.execute('PRAGMA table_info(threads)')}
             if 'id' not in columns:
+                if strict:
+                    raise ValueError('thread index schema')
                 return result
             # Fetch only display/relationship metadata; never first_user_message,
             # preview, tool definitions, history item_json, or rollout contents.
@@ -149,6 +153,8 @@ def task_metadata(home, ids):
             edges = db.execute('SELECT child_thread_id,parent_thread_id FROM thread_spawn_edges').fetchall() \
                 if {'child_thread_id', 'parent_thread_id'} <= edge_columns else []
     except (OSError, sqlite3.Error, ValueError, TypeError):
+        if strict:
+            raise
         return result
     parents = {}
     for child, parent in edges:

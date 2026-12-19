@@ -43,6 +43,10 @@ DOMAIN = {
     'journal_connector_replies': 'session_id sent_at',
 }
 
+ACTIVE_DISPATCH = ('pending', 'dispatched', 'circuit_broken')
+TERMINAL_DISPATCH = ('completed', 'failed', 'cancelled', 'canceled',
+                     'stopped', 'abandoned', 'done')
+
 
 def capabilities(client):
     commands = {c['command']: c for c in client.capability_registry()['commands']}
@@ -58,11 +62,64 @@ def capabilities(client):
         require(db, DOMAIN)
 
 
+def continuation_surface(client):
+    """Read-only probe for a supported same-session usage-limit Continue."""
+    capabilities(client)
+    commands = client.capability_registry().get('commands') or []
+    send = next((c for c in commands if c.get('command') == 'agent send'), {})
+    flags = set(send.get('flags') or ())
+    explicit = sorted(flags & {'usage-limit-continuation-of-turn-item-id',
+                               'usage-limit-continuation-of-turn',
+                               'continue-interrupted'})
+    related = sorted(c.get('command') for c in commands
+                     if isinstance(c.get('command'), str)
+                     and any(word in c['command'].lower()
+                             for word in ('continue', 'usage-limit')))
+    return {
+        'available': bool(explicit),
+        'flags': explicit,
+        'related_commands': related,
+        'method': 'agent send --usage-limit-continuation-of-turn-item-id' if explicit else None,
+        'reason': None if explicit else 'no_public_continue_command',
+    }
+
+
+def dispatch_ownership(db, sid):
+    """Return managed, inactive, or unknown for this session's dispatch data."""
+    columns = {row[1] for row in db.execute('PRAGMA table_info(dispatch_contexts)')}
+    if not {'assignee_orca_session_id', 'status', 'completed_at'} <= columns:
+        return 'unknown'
+    rows = db.execute("""
+        SELECT COALESCE(status,''), completed_at FROM dispatch_contexts
+        WHERE assignee_orca_session_id=?
+    """, (sid,)).fetchall()
+    if not rows:
+        return 'inactive'
+    if any(completed is None and status in ACTIVE_DISPATCH for status, completed in rows):
+        return 'managed'
+    if any(completed is None and status not in TERMINAL_DISPATCH for status, completed in rows):
+        return 'unknown'
+    return 'inactive'
+
+
+def active_managed(db, sid):
+    """True only for a currently live, recognized dispatch assignment."""
+    return dispatch_ownership(db, sid) == 'managed'
+
+
 def role(client, sid, record):
+    """Return factual Orca session role and workspace sleep state.
+
+    Ownership policy is enforced centrally in ``nx.continuation.ownership``:
+    only ``structworker`` (active managed dispatch assignee) remains native to
+    Orca. Unknown dispatch state fails closed with ``orca_dispatch_unknown``.
+    """
     with read_only(client.root / 'orchestration.db') as db:
         require(db, {'dispatch_contexts': 'assignee_orca_session_id', 'bot_conversation_acts_for': 'session_id'})
-        if db.execute('SELECT 1 FROM dispatch_contexts WHERE assignee_orca_session_id=?', (sid,)).fetchone():
-            return 'structworker', False
+        ownership = dispatch_ownership(db, sid)
+        if ownership == 'unknown':
+            raise Excluded('orca_dispatch_unknown')
+        managed = ownership == 'managed'
         acts = db.execute('SELECT 1 FROM bot_conversation_acts_for WHERE session_id=?', (sid,)).fetchone()
     profile, _ = client._profile_settings()
     with read_only(client.root / 'profiles' / profile / 'profile-state.db') as db:
@@ -78,6 +135,8 @@ def role(client, sid, record):
     workspace = record['location'].get('workspaceId')
     asleep = any(w.get('isSleeping') or w.get('isArchived') or w.get('workspaceStatus') in ('sleeping', 'asleep')
                  for key, w in spaces if key == workspace or w.get('id') == workspace)
+    if managed:
+        return 'structworker', asleep
     links = [link for _, w in spaces for link in w.get('externalConversations', [])
              if link['sessionId'] == sid]
     with read_only(client.root / 'agent-session-domain.db') as db:
@@ -89,13 +148,13 @@ def role(client, sid, record):
     if homes or acts or links:
         # A local Home can have no externalConversations entry. Require both
         # the profile pointer and the host's positive, open Home association.
-        if acts and len(homes) == 1 and homes[0]['hostId'] == 'local' and all(
-                l['bot']['botId'] == homes[0]['id'] for l in links):
+        if len(homes) == 1 and homes[0].get('hostId') == 'local' and all(
+                (l.get('bot') or {}).get('botId') == homes[0]['id'] for l in links):
             chats = client.run('bot', 'chats', '--bot', homes[0]['id'], '--all')['chats']
             hits = [c for c in chats if c['id'] == sid]
             if len(hits) == 1 and hits[0]['home'] is True and hits[0]['closed'] is False:
                 return 'local_bot_home', asleep
-        return 'external_bot_thread', asleep
+        return 'bot_thread', asleep
     return 'ordinary_chat', asleep
 
 
@@ -119,8 +178,10 @@ def millis(value):
 def failure(db, sid, epoch, thread, provider_turn, required=None, *, bounds=False):
     columns = {r[1] for r in db.execute('PRAGMA table_info(journal_submission_attempts)')}
     rank = ['ordinal'] + [k for k in ('attempt_sequence', 'attempt_index') if k in columns]
+
     def ordering(alias):
         return ','.join(alias + '.' + column for column in rank)
+
     rows = db.execute(f"""
         SELECT t.item_id,t.owner_fence,s.owner_fence,s.root,s.hidden,s.payload_json,a.dispatch_fence,t.ordinal,s.ordinal
         FROM journal_items t JOIN journal_items s USING(session_id,epoch)
@@ -158,6 +219,23 @@ def failure(db, sid, epoch, thread, provider_turn, required=None, *, bounds=Fals
     return cut
 
 
+def provider_switch_after(record, owner):
+    """True only when a recorded provider switch happened after this turn.
+
+    A missing fence is only safe when no switch is recorded at all; null,
+    invalid, or switch evidence without a fence is pending/unknown and never
+    allowed to clear a native schedule.
+    """
+    if 'providerSwitchedAtFence' not in record:
+        if record.get('providerSwitchDivider') is not None:
+            raise Excluded('orca_native_pending')
+        return False
+    fence = record.get('providerSwitchedAtFence')
+    if fence is None or type(fence) is not int or fence < 0:
+        raise Excluded('orca_native_pending')
+    return fence > owner
+
+
 def decode(settings, record, cut, asleep, visible, plan=None):
     turn, owner, reset = cut
     plan = plan or record.get('usageLimitContinue') or {}
@@ -166,11 +244,12 @@ def decode(settings, record, cut, asleep, visible, plan=None):
     cancelled = cancel.get('turnItemId') == turn
     chain = plan.get('chain', 0)
     deadline = plan.get('continueAt')
+    switched_after = provider_switch_after(record, owner)
     if (plan.get('turnItemId', turn) != turn or millis(plan.get('resetsAt', reset)) != reset
             or type(chain) is not int or chain < 0 or cancelled and millis(cancel.get('resetsAt')) != reset):
         raise Excluded('orca_native_unknown')
     # agent show may omit the in-memory timer. Reconstruct eligibility from
-    # the latest root cut, native receipts, workspace and cancellation evidence.
+    # the latest root cut, native receipts, workspace, and cancellation evidence.
     state = plan.get('state', 'scheduled')
     if cancelled:
         state = 'cancelled'
@@ -178,6 +257,6 @@ def decode(settings, record, cut, asleep, visible, plan=None):
           or state not in ('scheduled', 'off', 'failed', 'cancelled')):
         state = 'unknown'
     elif state == 'scheduled' and (not flag or chain >= 5 or asleep or not visible or record.get('ephemeralSession')
-          or record.get('providerSwitchedAtFence', owner + 1) <= owner or record.get('supersededRun')):
+          or switched_after or record.get('supersededRun')):
         state = 'off'
     return Plan(turn, flag, state, reset if deadline is None else millis(deadline), cancelled, chain, asleep, visible)

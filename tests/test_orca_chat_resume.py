@@ -226,7 +226,7 @@ class ChatTests(test_core.Fixture):
         home = dict(variable='CODEX_HOME', path=str(self.home))
         record = dict(sessionId=self.sid, provider='codex', location=dict(executionHostId='local'),
                       providerHandleChain=[dict(handle=dict(threadId=self.item['thread_id']))],
-                      accountHome=home, launchedAccount=dict(accountHome=home, fence=(
+                      accountHome=home, launchedAccount=dict(accountHome=home, route='system', fence=(
                           self.lease['runtimeFence'] if self.lease['ownerProcess'] else 2)), lease=self.lease)
         with closing(sqlite3.connect(self.domain)) as db, db:
             db.execute('DELETE FROM agent_session_records')
@@ -508,19 +508,28 @@ class ChatTests(test_core.Fixture):
         self.assertEqual(self.resume(), orca.UNKNOWN)
 
     def test_orchestration_and_background_never_sent(self):
-        for dbpath, table in [(self.orch, 'bot_conversation_acts_for'), (self.orch, 'runs'),
-                              (self.orch, 'dispatch_contexts'), (self.domain, 'agent_session_background'),
-                              (self.domain, 'agent_session_tabs')]:
+        self.limit_profile()
+        cases = [
+            (self.orch, 'bot_conversation_acts_for', True, None),
+            (self.orch, 'runs', True, None),
+            (self.orch, 'dispatch_contexts', False, 'owned_by_orca_native'),
+            (self.domain, 'agent_session_background', False, 'orca_ambiguous_place'),
+            (self.domain, 'agent_session_tabs', False, 'orca_ambiguous_place'),
+        ]
+        for dbpath, table, allowed, expected in cases:
             with closing(sqlite3.connect(dbpath)) as db:
                 values = {'dispatch_contexts': "(?,NULL,'dispatched',NULL,NULL)",
                           'runs': "(?,datetime('now'))"}.get(table, '(?)')
                 with db:
                     db.execute(f'INSERT INTO {table} VALUES {values}', (self.sid,))
-                expected = 'orca_ambiguous_place' if dbpath == self.domain else orca.SKIP[1]
-                self.assertEqual(self.resume(), ('skipped', expected))
+                if allowed:
+                    self.assertTrue(orca.inspect(self.home, self.item))
+                else:
+                    with self.assertRaisesRegex(orca.Excluded, '^' + expected + '$'):
+                        orca.inspect(self.home, self.item)
                 with db:
                     db.execute(f'DELETE FROM {table} WHERE rowid=last_insert_rowid()')
-        self.client.run.assert_not_called()
+        self.assertFalse(any(c.args[1] == 'send' for c in self.client.run.call_args_list))
 
     def test_cli_unavailable_ambiguous_or_managed(self):
         self.client.executable = None
@@ -543,23 +552,28 @@ class ChatTests(test_core.Fixture):
         self.assertFalse(any(c.args[1] == 'send' for c in self.client.run.call_args_list))
 
     def test_history_and_active_ownership(self):
+        self.limit_profile()
         with closing(sqlite3.connect(self.orch)) as db:
-            for status in ('dispatched', 'pending'):
-                for assignee, creator in ((self.sid, None), (None, self.sid)):
-                    with db:
-                        db.execute("INSERT INTO dispatch_contexts VALUES(?,?,?,NULL,datetime('now'))",
-                                   (assignee, creator, status))
-                    self.assertEqual(self.resume(), orca.SKIP)
-                    with db:
-                        db.execute("UPDATE dispatch_contexts SET completed_at=datetime('now')")
+            def check(assignee, creator, status, completed, managed):
+                with db:
+                    db.execute("DELETE FROM dispatch_contexts")
+                    db.execute("INSERT INTO dispatch_contexts VALUES(?,?,?,?,datetime('now'))",
+                               (assignee, creator, status, completed))
+                if managed:
+                    with self.assertRaisesRegex(orca.Excluded, '^owned_by_orca_native$'):
+                        orca.inspect(self.home, self.item)
+                else:
+                    self.assertTrue(orca.inspect(self.home, self.item))
+            for status in ('dispatched', 'pending', 'circuit_broken'):
+                check(self.sid, None, status, None, True)
+                check(self.sid, None, status, '2026-12-18 00:00:00', False)
+                check(None, self.sid, status, None, False)
             with db:
-                db.execute("INSERT INTO dispatch_contexts VALUES(?,NULL,'pending',NULL,datetime('now','-2 days'))",
+                db.execute("DELETE FROM dispatch_contexts")
+                db.execute("INSERT INTO dispatch_contexts VALUES(?,NULL,'unexpected',NULL,datetime('now'))",
                            (self.sid,))
-            with db:
-                db.execute("INSERT INTO runs VALUES(?,datetime('now','-2 days'))", (self.sid,))
-                db.execute("ALTER TABLE runs ADD COLUMN status")
-                db.execute("INSERT INTO runs VALUES(?,datetime('now'),'failed')", (self.sid,))
-            self.assertEqual(self.resume(), orca.SKIP)
+            with self.assertRaisesRegex(orca.Excluded, '^orca_dispatch_unknown$'):
+                orca.inspect(self.home, self.item)
             with db:
                 db.execute("DELETE FROM dispatch_contexts")
             self.assertEqual(self.resume()[0], 'done')
@@ -647,12 +661,13 @@ class ChatTests(test_core.Fixture):
             with db:
                 db.execute('UPDATE journal_chat_state SET queue_manual_stop_json=NULL,queue_latest_stop_json=NULL')
         with closing(sqlite3.connect(self.orch)) as db:
-            for status in ('pending','dispatched','circuit_broken','unexpected'):
+            for status in ('pending', 'dispatched', 'circuit_broken', 'unexpected'):
                 with db:
                     db.execute('DELETE FROM dispatch_contexts')
                     db.execute("INSERT INTO dispatch_contexts VALUES(?,NULL,?,NULL,datetime('now','-3 days'))",
-                               (self.sid,status))
-                self.assertEqual(self.resume(),orca.SKIP)
+                               (self.sid, status))
+                expected = ('skipped', 'orca_dispatch_unknown') if status == 'unexpected' else orca.SKIP
+                self.assertEqual(self.resume(), expected)
         self.assertEqual(self.sends(),0)
 
     def test_null_stop_documents_send_once(self):
@@ -686,8 +701,8 @@ class ChatTests(test_core.Fixture):
             with db:
                 db.execute('ALTER TABLE runs ADD COLUMN coordinator_orca_session_id_generation')
                 db.execute('ALTER TABLE runs ADD COLUMN consumer_generation')
-                db.execute("INSERT INTO runs VALUES (?,datetime('now'),2,2)",(self.sid,))
-            self.assertEqual(self.resume(),orca.SKIP)
+                db.execute("INSERT INTO runs VALUES (?,datetime('now'),2,2)", (self.sid,))
+            self.assertEqual(orca.inspect(self.home, self.item)[1].runtime, 2)
             with db:
                 db.execute('UPDATE runs SET consumer_generation=3')
             self.assertEqual(orca.inspect(self.home,self.item)[1].runtime,2)
@@ -818,9 +833,15 @@ class ChatTests(test_core.Fixture):
         self.limit_journal()
         self.flow.note_limit_events([self.item], B, True, active_since=switch['switch_at'])
         row, = self.flow.rows()
-        self.assertEqual(row['state'], 'queued', row['note'])
-        self.assertEqual(bool(row.get('crossed')), not fresh)
-        self.assertEqual(row.get('target'), None if fresh else B)
+        if fresh:
+            self.assertEqual(row['state'], 'queued', row['note'])
+            self.assertFalse(row.get('crossed'))
+            self.assertIsNone(row.get('target'))
+        else:
+            self.assertEqual((row['state'], row.get('reason')), ('blocked', 'orca_credentials_unconfirmed'),
+                             row['note'])
+            self.assertFalse(row.get('crossed'))
+            self.assertIsNone(row.get('target'))
         self.assertEqual(self.sends(), 0)
 
     def test_same_second_fresh_owner(self):
