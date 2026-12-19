@@ -40,11 +40,11 @@ class ControlTests(unittest.TestCase):
         a = self.a
         a.physical()
         generation = a.generation
-        self.now = 1_999_000_000
-        denial = self.command('resume')
-        self.assertEqual((denial['state'],denial['remainingMs']),('LOCAL_BUSY',1))
+        with a.gate:
+            a.ready()
+        self.assertTrue(a.status()['autoResume'])
+        self.assertEqual(a.status()['remainingMs'],0)
         self.assertEqual(self.command('acquire')['type'],'rejected')
-        self.now += 1_000_000
         with ThreadPoolExecutor(8) as pool:
             answers = list(pool.map(lambda _:self.command('resume',generation=generation),range(8)))
         self.assertEqual(sum(m['type']=='acquired' for m in answers),1)
@@ -53,6 +53,89 @@ class ControlTests(unittest.TestCase):
             self.assertEqual(self.command('tap',leaseId=self.first,seq=1)['type'],'rejected')
             dispatch.assert_not_called()
         self.assertEqual(self.command('resume')['type'],'rejected')
+
+    def test_release_cancels_auto_resume_across_physical_lease_loss(self):
+        a = self.a
+        old = self.first
+        a.physical([('key', True)])
+        self.assertEqual(a.state, State.LOCAL_BUSY)
+        self.assertTrue(a.auto_resume)
+        release = dict(windowId='w', epoch=self.g.epoch, leaseId=old)
+        self.assertEqual(self.command('release', **{**release, 'leaseId': 'wrong'})['type'], 'rejected')
+        self.assertTrue(a.auto_resume)
+        self.assertEqual(self.command('release', **release)['type'], 'released')
+        self.assertFalse(a.auto_resume)
+        self.assertEqual(self.command('release', **release)['type'], 'rejected')
+        a.physical([('key', False)])
+        with a.gate:
+            a.ready()
+        self.assertEqual(a.state, State.LOCAL_READY)
+        self.assertFalse(a.status()['autoResume'])
+        generation = a.generation
+        self.assertEqual(self.command('resume', generation=generation, automatic=True)['type'], 'rejected')
+        self.assertEqual(self.command('resume', generation=generation)['type'], 'acquired')
+
+    def test_pre_pause_lease_release_cancels_inflight_auto_resume(self):
+        a = self.a
+        old = self.first
+        a.physical([('key', True)])
+        a.physical([('key', False)])
+        with a.gate:
+            a.ready()
+        self.assertEqual(a.state, State.LOCAL_READY)
+        self.assertTrue(a.status()['autoResume'])
+        generation = a.generation
+        with patch.object(inputs, 'check'):
+            self.assertEqual(self.command('resume', generation=generation, automatic=True)['type'], 'acquired')
+        self.assertNotEqual(self.g.lease, old)
+        # The release was already in flight when the automatic resume issued
+        # a new lease: it must revoke that lease rather than be rejected.
+        self.assertEqual(self.command('release', leaseId=old)['type'], 'released')
+        self.assertIsNone(self.g.lease)
+        self.assertFalse(a.auto_resume)
+        self.assertEqual(a.state, State.VIEWING)
+        self.assertEqual(self.command('release', leaseId=old)['type'], 'rejected')
+        self.assertEqual(self.command('acquire')['type'], 'acquired')
+
+    def test_rejected_auto_resume_cannot_revoke_manual_lease(self):
+        a = self.a
+        old = self.first
+        a.physical([('key', True)])
+        a.physical([('key', False)])
+        with a.gate:
+            a.ready()
+        self.assertEqual(a.state, State.LOCAL_READY)
+        self.assertTrue(a.status()['autoResume'])
+        generation = a.generation
+        with patch.object(inputs, 'check', side_effect=PermissionError):
+            self.assertEqual(self.command('resume', generation=generation, automatic=True)['type'], 'rejected')
+        self.assertFalse(a.status()['autoResume'])
+        manual = self.command('resume', generation=generation)
+        self.assertEqual(manual['type'], 'acquired')
+        self.assertNotEqual(manual['leaseId'], old)
+        self.assertEqual(self.g.lease, manual['leaseId'])
+        self.assertFalse(a.auto_resume)
+        # The stale pre-pause release cannot revoke the manual lease.
+        self.assertEqual(self.command('release', leaseId=old)['type'], 'rejected')
+        self.assertEqual(self.g.lease, manual['leaseId'])
+        self.assertEqual(a.state, State.CONTROLLING)
+
+    def test_auto_resume_never_moves_cursor_or_replays_old_input(self):
+        a = self.a
+        a.physical([('key',True)])
+        with patch.object(inputs,'check') as check, patch.object(inputs,'acquire') as activate:
+            self.assertEqual(self.command('resume',automatic=True)['type'],'rejected')
+            check.assert_not_called()
+            a.physical([('key',False)])
+            self.assertEqual(self.command('resume',automatic=True)['type'],'acquired')
+            check.assert_called_once()
+            activate.assert_not_called()
+        with patch.object(inputs,'execute') as dispatch:
+            for i in range(10000):
+                reply = self.command(('tap','move')[i%2],leaseId=self.first,seq=1,generation=1)
+                self.assertEqual(reply['type'],'rejected')
+            dispatch.assert_not_called()
+        self.assertEqual(self.g.seq,0)
 
     def test_raw_devices_holds_repeat_and_unknown(self):
         a = self.a
@@ -69,7 +152,6 @@ class ControlTests(unittest.TestCase):
         self.now += 3_000_000_000
         self.assertTrue(self.command('resume')['held'])
         raw(a,17,Keyboard(vk=65,flags=1))
-        self.now += 2_000_000_000
         self.assertEqual(self.command('resume')['type'],'acquired')
         raw(a,None,Mouse(buttons=0x400))
         self.assertEqual(a.reason,'source')
@@ -88,7 +170,7 @@ class ControlTests(unittest.TestCase):
         worker.start()
         try:
             self.assertTrue(sent.wait(3))
-            self.assertGreaterEqual(time.monotonic_ns()-a.last,2_000_000_000)
+            self.assertEqual(a.status()['remainingMs'],0)
             self.assertIsNone(self.g.lease)
         finally:
             self.remote.stop_window()
@@ -131,6 +213,24 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(self.a.state,State.TERMINATED)
         self.assertIsNone(self.g.lease)
 
+    def test_focus_review_is_bounded_and_never_authorizes_input(self):
+        a = self.a
+        for hwnd in range(1,101):
+            a.block(focus=True)
+            self.assertTrue(a.status()['checking'])
+            self.assertFalse(a.protection.safe)
+            a.publish(a.protection.version,hwnd,True)
+            self.assertFalse(a.status()['masked'])
+            self.assertEqual(self.g.lease,self.first)
+        a.block(focus=True)
+        self.now += 1_500_000_000
+        a.watchdog()
+        self.assertFalse(a.status()['checking'])
+        self.assertTrue(a.status()['masked'])
+        a.publish(a.protection.version,42,False)
+        self.assertTrue(a.confirm)
+        self.assertIsNone(self.g.lease)
+
     def test_gate_race_and_sensitive_pause(self):
         a = self.a
         stamp = a.generation,a.protection
@@ -167,15 +267,15 @@ class ControlTests(unittest.TestCase):
         ws = g.stream = Mock(session=self.s)
         self.s['channels']['/v2/control'] = object()
         g.frames.clear()
-        def encode(image,header,edge):
+        def encode(image,header,edge,*,with_status=False):
             if header['frameId']==1:
                 a.block()
                 a.publish(a.protection.version,42,False)
                 a.block()
                 a.publish(a.protection.version,42,True)
-                return b'unsafe'
+                return (b'unsafe', True) if with_status else b'unsafe'
             self.assertTrue(header['confirm'])
-            return b'safe'
+            return (b'safe', True) if with_status else b'safe'
         def ack(timeout):
             g.stream = None
             return '{"ack":2}'

@@ -12,13 +12,14 @@ import struct
 import time
 from . import remote_input as inputs, remote_rtc as rtc
 from .remote_capture import capture, supports_overlay
-from . import remote_wss_video, remote_picker, remote_cursor
+from . import remote_media, remote_wss_video, remote_picker, remote_cursor
 from .remote_auth import token
 from .remote_windows import require, geometry, catalogue, Grant, unlocked, Display, FRAME_BINDING, record_frame, fresh_frame
 
 
-def packet(image, header, edge):
+def packet(image, header, edge, *, with_status=False):
     # Leave room for the authentication tag. Never queue a second frame.
+    image = image.copy()
     for size, quality in ((edge,75), (min(edge,960),60), (720,48), (480,40)):
         image.thumbnail((size,size))
         out = io.BytesIO()
@@ -26,7 +27,7 @@ def packet(image, header, edge):
         meta = json.dumps(dict(header,version=2,encoded=image.size)).encode()
         data = struct.pack('!I',len(meta))+meta+out.getvalue()
         if len(data)+16 <= 256*1024:
-            return data
+            return (data,size==edge and quality==75) if with_status else data
     raise ValueError('frame budget')
 
 
@@ -225,13 +226,10 @@ class Streams:
                     if self.grant is g:
                         self.stop_window()
                 return
-            # Coalesce motion bursts, wake at the exact idle deadline even
-            # when no packets arrive. Never hold the gate during network I/O.
-            timeout = .055 if getattr(g,'follow',None) and status['masked'] else None
-            if status['state'] == State.LOCAL_BUSY and status['remainingMs'] and not status['masked']:
-                timeout = a.remaining()/1000
-            if a.changed.wait(timeout) and a.state == State.LOCAL_BUSY and a.protection.safe:
-                time.sleep(min(.04,a.remaining()/1000))
+            # A deferred mouse UP completes independently of this thread.
+            retry = status['masked'] and getattr(g,'follow',None) or (
+                status['state'] == State.LOCAL_BUSY and not status['held'] and not status['masked'])
+            a.changed.wait(.055 if retry else None)
 
     def window_choices(self,s):
         """Refresh the phone's window list. Never raise: the phone must see why.
@@ -291,12 +289,17 @@ class Streams:
                     return dict(type='rejected',error='cleanup_pending',seq=g.seq)
                 if type(msg.get('seq')) is int and msg['seq']==g.seq+1:
                     g.seq += 1
-                return dict(type='ack',gestureId=token,seq=g.seq)
+                return dict(type='ack',gestureId=token,seq=g.seq,generation=a.generation,leaseId=g.lease)
         follow = getattr(g,'follow',None)
         if kind in ('release','leave'):
-            if follow and kind=='release' and (not follow.matches(msg) or msg.get('leaseId')!=g.lease):
-                return dict(type='rejected')
-            g.authority.release()
+            if kind=='release':
+                if (follow and not follow.matches(msg) or 'epoch' in msg and msg['epoch']!=g.epoch
+                        or 'windowId' in msg and msg['windowId']!=g.wid):
+                    return dict(type='rejected')
+                if not g.authority.release(cancel=True, lease=msg.get('leaseId'), bound=bool(follow)):
+                    return dict(type='rejected')
+            else:
+                g.authority.release()
             if kind=='leave':
                 # Detach before the client closes this channel. Unexpected
                 # disconnects still invalidate the entire grant in stream().
@@ -317,9 +320,13 @@ class Streams:
         if g.peer and g.peer.active and g.peer is not peer:
             return dict(type='rejected')
         a = g.authority
+        automatic = kind=='resume' and bool(msg.get('automatic'))
         def reject(reason):
+            if automatic:
+                a.reject_resume(automatic=True)
             return dict(type='rejected',windowId=g.wid,epoch=g.epoch,
-                        error=reason,seq=getattr(g,'seq',0),**remote_picker.fields(g),**a.status())
+                        error=reason,seq=getattr(g,'seq',0),requestGeneration=msg.get('generation'),
+                        **remote_picker.fields(g),**a.status())
 
         require(not self.changes and time.monotonic()<g.deadline and g.control and g.stream
                 and not s.get('windowsStopped') and a.state != State.TERMINATED)
@@ -344,10 +351,16 @@ class Streams:
                         or a.state != (State.LOCAL_READY if resume else State.VIEWING)):
                     return reject('unavailable')
             try:
-                inputs.acquire(g,(generation,protection))
+                if automatic:
+                    # Never activate a window or reposition a physical cursor
+                    # just because the local user released a key.
+                    require(a.auto_resume and not a.confirm)
+                    inputs.check(g)
+                else:
+                    inputs.acquire(g,(generation,protection))
             except Exception:
                 return reject('focus') if screen or resume or follow else dict(type='focus')
-            lease = a.issue(generation,protection,resume)
+            lease = a.issue(generation,protection,resume,automatic=automatic)
             if not lease:
                 return reject('changed')
             with a.gate:
@@ -367,7 +380,7 @@ class Streams:
                         and msg.get('protection')==a.protection.version
                         and msg.get('mask_rev',a.protection.version)==a.protection.version
                         and fresh_frame(g,msg,a.protection,time.monotonic())):
-                    return dict(type='ack',gestureId=drag.token,seq=drag.seq)
+                    return dict(type='ack',gestureId=drag.token,seq=drag.seq,generation=a.generation,leaseId=g.lease)
         if (not g.lease or msg.get('leaseId') != g.lease or msg.get('epoch') != g.epoch
                 or msg.get('windowId') != g.wid or type(msg.get('seq')) != int
                 or msg['seq'] != g.seq+1):
@@ -377,7 +390,7 @@ class Streams:
             g.seq = msg['seq']
             return reject('invalid_text')
         receipt = (dict(windowId=g.wid,epoch=g.epoch,leaseId=g.lease,generation=a.generation,
-                        **follow.fields()) if follow else {})
+                        **follow.fields()) if follow else dict(generation=a.generation,leaseId=g.lease))
         try:
             if kind=='mouse_down':
                 receipt['gestureId'] = msg.get('gestureId')
@@ -437,6 +450,10 @@ class Streams:
         observe(a,screen)
         threading.Thread(target=self.notify_control,args=(g,),daemon=True,name='nx-notify').start()
         source = None
+        reusable = False
+        capture_version = None
+        capture_floor = None
+        fresh_wait = None
         video = remote_wss_video.offered(ws,hello)
         # A negotiated encrypted relay stream can start after the JPEG ACK.
         # Choose once so a codec failure falls straight back to JPEG.
@@ -451,6 +468,7 @@ class Streams:
                     stack.close()
                     rtc.transition(self,g)
                     source = cached = None
+                    reusable, capture_version, capture_floor, fresh_wait = False, None, None, None
                     start = time.monotonic()
                     continue
                 with self.lock:
@@ -460,25 +478,52 @@ class Streams:
                     g.refresh()
                     require(a.state != State.TERMINATED)
                     g.sync_pause()
-                    protection = a.protection
+                    with a.gate:
+                        protection = a.protection
+                        media_reset = a.media_reset
+                        floor_ns = a.frame_floor_ns
                     item,epoch = g.item,g.epoch
                     target = item[0]
                     require(isinstance(target,Display)==screen)
                 if not protection.safe:
-                    stack.close()
-                    source = cached = None
+                    key = (item,epoch,media_reset) if screen else None
+                    keep = screen and reusable and source == key
+                    if not keep:
+                        stack.close()
+                        source = cached = None
+                        reusable, capture_version, capture_floor, fresh_wait = False, None, None, None
                     start = time.monotonic()
                     with a.gate:
-                        a.gate.wait_for(lambda:a.protection.safe or a.state==State.TERMINATED,.5)
+                        a.gate.wait_for(lambda:a.protection.safe or a.media_reset!=media_reset
+                                        or a.state==State.TERMINATED,.5)
                     continue
                 try:
                     # A dialog may disappear during either open or read.
-                    if source != (item,epoch,protection.version):
+                    key = (item,epoch,media_reset) if screen else (item,epoch,media_reset,protection.version)
+                    if source != key or (screen and not reusable and capture_version != protection.version):
                         stack.close()
                         cached = None
                         latest = stack.enter_context(capture(self.paths.resources,
                             target.handle if screen else target,monitor=screen,overlay=g.overlay))
-                        source = item,epoch,protection.version
+                        source = key
+                        reusable = screen and callable(getattr(latest,'fence',None))
+                        capture_version = protection.version
+                        capture_floor = None
+                        fresh_wait = None
+                        start = time.monotonic()
+                    elif reusable and capture_version != protection.version:
+                        # Ordinary focus proof boundary: keep WGC open, fence
+                        # the pool, and require a frame captured after safe.
+                        cached = None
+                        if not remote_media.set_fence(latest,floor_ns):
+                            stack.close()
+                            source = cached = None
+                            reusable, capture_version, capture_floor, fresh_wait = False, None, None, None
+                            start = time.monotonic()
+                            continue
+                        capture_version = protection.version
+                        capture_floor = floor_ns
+                        fresh_wait = time.monotonic()
                         start = time.monotonic()
                     frame = latest()
                 except OSError:
@@ -493,17 +538,32 @@ class Streams:
                 if frame:
                     image,ticks = frame
                     size = image.size
-                elif cached and cached[0]==epoch and time.monotonic()-start>=.75:
+                    if capture_floor is not None and (
+                            not remote_media.frame_is_fresh(ticks,capture_floor)
+                            or not remote_media.clock_plausible(ticks)):
+                        frame = None
+                    elif fresh_wait is not None:
+                        fresh_wait = None
+                if not frame and cached and cached[0]==epoch and time.monotonic()-start>=.75:
                     # WGC produces no new surface on a static desktop. Keep
                     # the ACK and input freshness clocks live at low rate.
                     _,image,ticks,size = cached
-                else:
+                elif not frame:
+                    if fresh_wait is not None and time.monotonic()-fresh_wait>=.4:
+                        # No post-boundary frame arrived (static display or
+                        # incompatible clock); rebuild rather than reuse an
+                        # unproven old texture.
+                        stack.close()
+                        source = cached = None
+                        reusable, capture_version, capture_floor, fresh_wait = False, None, None, None
+                        start = time.monotonic()
+                        continue
                     require(time.monotonic()-start<3)
                     time.sleep(.015)
                     continue
                 with self.lock:
                     require(self.grant is g and g.stream is ws)
-                    if (item,epoch,protection) != (g.item,g.epoch,a.protection):
+                    if (item,epoch,protection) != (g.item,g.epoch,a.protection) or media_reset != a.media_reset:
                         continue
                     try:
                         bounds = geometry(target,size)
@@ -517,7 +577,6 @@ class Streams:
                     g.bounds,g.size = bounds,size
                     counter += 1
                     extra = remote_picker.frame_fields(g,counter)
-                cached = epoch,image,ticks,size
                 data = packet(image,dict(epoch=epoch,frameId=counter,size=size,overlay=g.overlay,
                                         client=bounds[1],timestamp=ticks,protection=protection.version,
                                         confirm=a.confirm,**extra),edge)
@@ -525,10 +584,11 @@ class Streams:
                     require(self.grant is g and g.stream is ws and not self.changes)
                     self.live(ws.session)
                     g.refresh()
-                    if protection != a.protection or a.state == State.TERMINATED or g.pause != a.pause:
+                    if (protection != a.protection or media_reset != a.media_reset
+                            or a.state == State.TERMINATED or g.pause != a.pause):
                         continue
                     if screen and not g.current_focus(protection):
-                        a.block()
+                        a.block(focus=True)
                         continue
                     if item != g.item or epoch != g.epoch:
                         require(time.monotonic()-start<3)
@@ -537,8 +597,15 @@ class Streams:
                     ws.session["seen"] = time.time()
                     if not record_frame(g,counter,start,protection,12):
                         continue
-                if (item,epoch,protection) != (g.item,g.epoch,a.protection) or a.state == State.TERMINATED:
-                    continue
+                    cached = epoch,image,ticks,size
+                    # Revalidate immediately before network I/O as well.
+                    if ((item,epoch,protection) != (g.item,g.epoch,a.protection)
+                            or media_reset != a.media_reset or g.pause != a.pause
+                            or a.state == State.TERMINATED):
+                        continue
+                    if screen and not g.current_focus(protection):
+                        a.block(focus=True)
+                        continue
                 ws.send(data)
                 if not jpeg_ack(ws,g,(item,epoch,protection),counter,6+len(data)/131072,retired):
                     continue
@@ -550,6 +617,7 @@ class Streams:
                 if video and g.peer is None and self.grant is g and g.stream is ws:
                     stack.close()
                     source = cached = None
+                    reusable, capture_version, capture_floor, fresh_wait = False, None, None, None
                     counter, video = remote_wss_video.Video(self,g,ws,counter).run()
                     start = time.monotonic()
                     continue

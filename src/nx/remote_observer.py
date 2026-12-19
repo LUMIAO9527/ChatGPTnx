@@ -106,10 +106,10 @@ def inspect_focus(authority):
             hwnd = win32gui.GetForegroundWindow()
             if not hwnd:
                 if previous.safe:
-                    authority.block()
+                    authority.block(focus=True)
                 continue
             if not retry and previous.safe and previous.foreground != hwnd:
-                authority.block()
+                authority.block(focus=True)
                 continue
             try:
                 unlocked()
@@ -122,7 +122,7 @@ def inspect_focus(authority):
             except Exception:
                 safe = False
             if hwnd != win32gui.GetForegroundWindow():
-                authority.block()
+                authority.block(focus=True)
             else:
                 authority.publish(previous.version,hwnd,safe)
     finally:
@@ -156,7 +156,7 @@ def sink(authority,screen,started):
         if kind == EVENT_SYSTEM_DESKTOPSWITCH:
             authority.terminate()
         elif screen:
-            authority.block()
+            authority.block(focus=True)
         elif getattr(authority,'follow',None):
             authority.follow.event(kind==EVENT_SYSTEM_FOREGROUND)
 

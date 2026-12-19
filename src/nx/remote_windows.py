@@ -402,7 +402,12 @@ class Grant:
 
     def reset_geometry(self):
         self.epoch = secrets.token_hex(12)
-        self.authority.release()
+        with self.authority.gate:
+            self.authority.release()
+            # A fallback can rotate the epoch after manual consent was
+            # requested. The old button must not claim a different epoch.
+            if self.authority.confirm and self.authority.state == State.VIEWING:
+                self.authority.update(State.VIEWING)
         self.bounds = self.size = None
         self.frames.clear()
         self.frame_boundary = False

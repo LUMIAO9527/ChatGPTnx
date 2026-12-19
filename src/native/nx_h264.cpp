@@ -25,6 +25,21 @@ struct Activations {
         CoTaskMemFree(list);
     }
 };
+// One callback per outstanding MFT request. It owns no Codec references:
+// a late completion after a timeout cannot access the released encoder.
+struct EventReady : implements<EventReady, IMFAsyncCallback> {
+    handle ready{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    com_ptr<IMFMediaEventGenerator> source;
+    com_ptr<IMFMediaEvent> event;
+    HRESULT status = E_FAIL;
+    HRESULT __stdcall GetParameters(DWORD*, DWORD*) noexcept override { return E_NOTIMPL; }
+    HRESULT __stdcall Invoke(IMFAsyncResult* value) noexcept override {
+        status = source->EndGetEvent(value,event.put());
+        source = nullptr;
+        SetEvent(ready.get());
+        return S_OK;
+    }
+};
 struct Codec {
     Startup mf;
     com_ptr<IMFTransform> mft;
@@ -41,6 +56,7 @@ struct Codec {
     RECT content{};
     LONGLONG index{};
     bool need=false, have=false;
+    int64_t last_ticks{};
 
 
     void option(const GUID& id, ULONG number, bool boolean=false) {
@@ -144,9 +160,16 @@ struct Codec {
         while(!flag) {
             if(GetTickCount64()>end) throw hresult_error(E_ABORT);
             com_ptr<IMFMediaEvent> e;
-            HRESULT hr=events->GetEvent(MF_EVENT_FLAG_NO_WAIT,e.put());
-            if(hr==MF_E_NO_EVENTS_AVAILABLE) { Sleep(1); continue; }
-            check_hresult(hr);
+            auto completion = make_self<EventReady>();
+            if (!completion->ready) throw_last_error();
+            completion->source = events;
+            check_hresult(events->BeginGetEvent(completion.get(), nullptr));
+            const auto now = GetTickCount64();
+            if (now >= end || WaitForSingleObject(completion->ready.get(), DWORD(end-now)) != WAIT_OBJECT_0)
+                throw hresult_error(E_ABORT);
+            check_hresult(completion->status);
+            e = std::move(completion->event);
+            HRESULT hr{};
             MediaEventType kind;
             check_hresult(e->GetType(&kind));
             check_hresult(e->GetStatus(&hr)); check_hresult(hr);
@@ -155,7 +178,7 @@ struct Codec {
         }
         flag=false;
     }
-    void convert(Capture* c,ID3D11Texture2D* source) {
+    void convert(Capture* c,ID3D11Texture2D* source,int64_t ticks) {
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC desc{};
         desc.ViewDimension=D3D11_VPIV_DIMENSION_TEXTURE2D;
         com_ptr<ID3D11VideoProcessorInputView> input;
@@ -164,6 +187,7 @@ struct Codec {
         stream.Enable=TRUE; stream.pInputSurface=input.get();
         check_hresult(vc->VideoProcessorBlt(processor.get(),view.get(),UINT(index),1,&stream));
         c->context->CopyResource(staging.get(),nv12.get());
+        last_ticks=ticks;
     }
     int encode(Capture* c, bool key, BYTE* output, DWORD capacity, int64_t* us) {
         com_ptr<IMFSample> sample;
@@ -183,7 +207,8 @@ struct Codec {
         buffer->Unlock(); check_hresult(hr);
         check_hresult(buffer->SetCurrentLength(length));
         check_hresult(sample->AddBuffer(buffer.get()));
-        sample->SetSampleTime(index*10000000/30);
+        const LONGLONG pts = index*10000000/30;
+        check_hresult(sample->SetSampleTime(pts));
         sample->SetSampleDuration(10000000/30);
         wait(need);
         if(index && (key || index%90==0)) option(CODECAPI_AVEncVideoForceKeyFrame,1);
@@ -209,6 +234,9 @@ struct Codec {
             if(hr==MF_E_TRANSFORM_NEED_MORE_INPUT){ wait(have); continue; }
             check_hresult(hr);
             if(!coded) throw hresult_error(E_FAIL);
+            LONGLONG actual{};
+            check_hresult(coded->GetSampleTime(&actual));
+            if(actual != pts) throw hresult_error(E_FAIL);
             QueryPerformanceCounter(&end);
             *us=(end.QuadPart-start.QuadPart)*1000000/freq.QuadPart;
             buffer=nullptr;
@@ -238,16 +266,17 @@ API int h264_read_wss(Capture* c,nx::Codec* codec,BYTE* buffer,int capacity,int 
     *idle=0;
     try {
         if(*c->closed) return -1;
-        auto frame=c->pool.TryGetNextFrame();
-        if(frame){
-            if(auto next=c->pool.TryGetNextFrame()) frame=next;
+        Direct3D11CaptureFrame frame{nullptr};
+        int64_t ticks=0;
+        if(take_latest_frame(c,frame,ticks)){
             auto size=frame.ContentSize();
             if(size.Width!=c->width || size.Height!=c->height) return -1;
             auto access=frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
             com_ptr<ID3D11Texture2D> texture;
             check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D),texture.put_void()));
-            codec->convert(c,texture.get());
+            codec->convert(c,texture.get(),ticks);
         } else if(!codec->index) return 0;
+        else if(c->fence_ticks>0 && codec->last_ticks<=c->fence_ticks) return 0;
         else if(!key && !repeat){
             *idle=1;
             return 0;
@@ -260,4 +289,5 @@ API int h264_read(Capture* c,nx::Codec* codec,BYTE* buffer,int capacity,int key,
     return h264_read_wss(c,codec,buffer,capacity,key,us,1,&idle);
 }
 API const wchar_t* h264_name(nx::Codec* codec) { return codec->name; }
+API int64_t h264_last_ticks(nx::Codec* codec) { return codec ? codec->last_ticks : 0; }
 API void h264_close(nx::Codec* codec) { delete codec; }

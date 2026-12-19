@@ -1,12 +1,30 @@
 // One offer and one pair of data channels per authenticated grant generation.
 export function playback(video,command,display,deliver,fallback){
   let current;
+  function clear(c,detach){
+    c.ticket=null;
+    if(c.callback!=null)video.cancelVideoFrameCallback?.(c.callback);
+    c.callback=null;
+    clearTimeout(c.timer);
+    c.metadata.clear();
+    c.shown=c.still=null;
+    if(c.buffer)c.buffer.width=c.buffer.height=0;
+    c.buffer=null;
+    video.hidden=true;
+    if(detach){
+      video.classList?.remove('decoding');
+      video.pause();
+      video.srcObject=null;
+      video.load();
+    }
+  }
   function close(op){
     const c=current;
     if(!c)return;
+    current=null;clearTimeout(c.renew);
+    clear(c,true);
+    c.stream=null;c.pc.close();
     if(op)c.signal(op);
-    current=null;clearTimeout(c.timer);clearTimeout(c.renew);
-    c.pc.close();video.srcObject=null;video.hidden=true;
   }
   function fail(c,op='end'){
     if(current!==c)return;
@@ -36,32 +54,60 @@ export function playback(video,command,display,deliver,fallback){
     function present(stamp){
       const meta=c.metadata.get(stamp);
       if(current!==c||!meta||stamp!==c.shown)return;
-      c.metadata.delete(stamp);
+      c.metadata.delete(stamp);c.shown=null;
       c.live=true;
       timeout(c,4500);
-      display(meta);
+      display(meta,c.still||video);
+      c.still=null;
     }
     ctl.onmessage=e=>{
       if(c!==current)return;
       const m=JSON.parse(e.data);
       if(m.type!=='rtc-frame'){deliver(m);return}
+      if(c.masked)return;
       c.metadata.set(m.rtpTimestamp,m.frame);
       if(c.metadata.size>100)c.metadata.delete(c.metadata.keys().next().value);
       present(m.rtpTimestamp);
     };
     pc.ontrack=e=>{
       if(c!==current)return;
-      video.srcObject=new MediaStream([e.track]);
-      video.play().catch(()=>fail(c));
+      // Limit receiver buffering across repeated pauses in a screen stream.
+      const receiver=e.receiver;
+      if(receiver){
+        try{if('jitterBufferTarget' in receiver)receiver.jitterBufferTarget=0}catch{}
+        try{if('playoutDelayHint' in receiver)receiver.playoutDelayHint=0}catch{}
+      }
+      clear(c,true);
+      c.stream=new MediaStream([e.track]);
+      if(!c.masked){start();timeout(c,4500)}
+    };
+    function start(){
+      const ticket=c.ticket={};
+      if(video.srcObject!==c.stream){
+        video.classList?.add('decoding');
+        video.srcObject=c.stream;
+      }
+      video.play().catch(()=>{if(c.ticket===ticket)fail(c)});
+
       function rendered(_,meta){
-        if(c!==current)return;
+        if(c!==current||c.ticket!==ticket)return;
         if(meta.rtpTimestamp==null)return fail(c);
         c.shown=meta.rtpTimestamp;
+        c.still=null;
+        if(!c.metadata.has(c.shown)){
+          // Late control metadata must never authorize a later video image.
+          const still=c.buffer??=document.createElement('canvas');
+          if(still.width!==video.videoWidth)still.width=video.videoWidth;
+          if(still.height!==video.videoHeight)still.height=video.videoHeight;
+          still.getContext('2d').drawImage(video,0,0);
+          c.still=still;
+        }
         present(c.shown);
-        video.requestVideoFrameCallback(rendered);
+        if(c.ticket===ticket)c.callback=video.requestVideoFrameCallback(rendered);
       }
-      video.requestVideoFrameCallback(rendered);
-    };
+      c.callback=video.requestVideoFrameCallback(rendered);
+    }
+    c.start=start;
     pc.onicecandidate=({candidate})=>{
       if(!candidate||current!==c)return;
       if(c.sent)signal('trickle',{candidate});
@@ -113,10 +159,15 @@ export function playback(video,command,display,deliver,fallback){
       if(dc.readyState!=='open'||dc.bufferedAmount>65536)return fail(c);
       dc.send(JSON.stringify(m));
     },
-    mask(value){
-      if(!current)return;
-      if(value){video.hidden=true;clearTimeout(current.timer);current.metadata.clear()}
-      else timeout(current,4500);
+    mask(value,detach=true){
+      const c=current;
+      if(!c)return;
+      c.masked=value;
+      if(value)clear(c,detach);
+      else{
+        if(c.stream)c.start();
+        timeout(c,4500);
+      }
     }
   };
 }

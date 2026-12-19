@@ -12,6 +12,99 @@ VAULT = r'C:\Users\someone\Downloads\vault.exe'
 
 
 class StreamTests(unittest.TestCase):
+    def textured_image(self,height):
+        import random
+        image = Image.new('RGB',(1920,1080))
+        noise = random.Random(19).randbytes(1920*height)
+        image.paste(Image.frombytes('L',(1920,height),noise))
+        return image
+
+    def test_oversized_jpeg_preserves_bounded_q60_retry(self):
+        import io
+        image = self.textured_image(800)
+        high, fitted = packet(image,{},1280,with_status=True)
+        self.assertFalse(fitted)
+        self.assertLessEqual(len(high)+16,256*1024)
+        end = 4+int.from_bytes(high[:4],'big')
+        self.assertEqual(json.loads(high[4:end])['encoded'],[960,540])
+        expected = image.copy()
+        expected.thumbnail((1280,1280))
+        expected.thumbnail((960,960))
+        out = io.BytesIO()
+        expected.save(out,'JPEG',quality=60)
+        self.assertEqual(high[end:],out.getvalue())
+        self.assertEqual(image.size,(1920,1080))
+
+    def static_stream(self, delays, image=None):
+        from contextlib import nullcontext
+        from nx.remote_windows import Grant
+        r = Mock(lock=nullcontext(),changes=False)
+        g = r.grant = Grant.__new__(Grant)
+        ws = Mock()
+        g.session = ws.session = {'channels':{'/v2/control':object()}}
+        g.item,g.wid,g.frames = (1,),'w',{}
+        g.check_identity = Mock()
+        g.authority = Authority()
+        g.bounds = g.stream = None
+        image = image or Image.new('RGB',(1920,1080))
+        rect = (0,0,*image.size)
+        clock = Mock()
+        now = 100.
+        clock.monotonic.side_effect = lambda:now
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+            self.assertLess(now,140)
+        clock.sleep.side_effect = advance
+        sent = []
+        def send(data):
+            header = json.loads(data[4:4+int.from_bytes(data[:4],'big')])
+            sent.append((now,header['encoded'][0]))
+            self.assertLessEqual(len(data)+16,256*1024)
+        def ack(timeout):
+            advance(delays[len(sent)-1])
+            if len(sent)==len(delays):
+                g.stream = None
+            return json.dumps({'ack':len(sent)})
+        ws.send.side_effect,ws.recv.side_effect = send,ack
+        frames = iter([(image,1)])
+        with (patch('nx.remote_stream.observe'),patch('nx.remote_stream.threading.Thread'),
+              patch('nx.remote_stream.time',clock),
+              patch('nx.remote_stream.capture',return_value=nullcontext(lambda:next(frames,None))),
+              patch('nx.remote_stream.geometry',return_value=(rect,rect,96)),
+              patch('nx.remote_windows.geometry',return_value=(rect,rect,96))):
+            Streams.frames(r,ws,{'windowId':'w'})
+        return sent
+
+    def test_static_jpeg_requires_sustained_fast_ack(self):
+        sent = self.static_stream([.04]*47)
+        self.assertEqual([w for _,w in sent],[960]*46+[1280])
+        for (a,_),(b,_) in zip(sent,sent[1:]):
+            self.assertAlmostEqual(b-a,.75,delta=.016)
+
+    def test_late_bandwidth_drop_after_upshift(self):
+        sent = self.static_stream([.04]*46+[.493,.657,.04])
+        self.assertEqual([w for _,w in sent[-4:]],[960,1280,960,720])
+
+    def test_static_jpeg_limits_slow_ack(self):
+        sent = self.static_stream([.04,.55]+[.04]*8)
+        self.assertEqual([w for _,w in sent],[960,960,720]+[960]*7)
+        self.assertEqual([w for _,w in self.static_stream([.12,.2,.6,.6])],[960,960,960,720])
+
+    def test_static_jpeg_byte_budget(self):
+        dense = self.static_stream([.02]*4,self.textured_image(800))
+        self.assertEqual([w for _,w in dense],[960]*4)
+        medium = self.static_stream([.02]*5,self.textured_image(550))
+        self.assertEqual([w for _,w in medium],[960]*5)
+
+    def test_static_cache_recovers_resolution(self):
+        image = Image.new('RGB',(1920,1080))
+        for edge in (720,960,1280):
+            data = packet(image,{},edge)
+            length = int.from_bytes(data[:4],'big')
+            self.assertEqual(json.loads(data[4:4+length])['encoded'][0],edge)
+            self.assertEqual(image.size,(1920,1080))
+
     def test_empty_window_list_always_explains_itself(self):
         import time
         with fixture() as r:

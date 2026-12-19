@@ -14,6 +14,9 @@ def library(resources):
         entry.restype = c.c_void_p
     lib.read_latest.argtypes = [c.c_void_p, c.c_void_p, c.c_size_t, c.POINTER(c.c_int),
                                 c.POINTER(c.c_int), c.POINTER(c.c_int64)]
+    if hasattr(lib, 'capture_set_fence'):
+        lib.capture_set_fence.argtypes = [c.c_void_p, c.c_int64]
+        lib.capture_set_fence.restype = c.c_int
     lib.close.argtypes = [c.c_void_p]
     lib.close.restype = None
     return lib
@@ -85,6 +88,11 @@ def capture(resources, hwnd, *, monitor=False, overlay=False):
                 raise OSError('capture stopped')
             if rc:
                 return Image.frombytes('RGB', (w.value, h.value), buffer, 'raw', 'BGRX'), ticks.value
+        fence = getattr(lib, 'capture_set_fence', None)
+        if fence is not None:
+            def set_fence(ticks):
+                return fence(handle, int(ticks)) == 0
+            latest.fence = set_fence
         yield latest
     finally:
         lib.close(handle)

@@ -1,6 +1,6 @@
 const $=s=>document.querySelector(s);
 const clamp=(v,limit)=>Math.max(0,Math.min(limit,v));
-export function viewport(send,discardMove,release){
+export function viewport(send,discardMove,release,inputLease){
   const area=$('#pad'),plane=$('#plane'),cursor=$('#pointer'),mode=$('#mode');
   let direct=false,controlled=false,zoom=1,x=0,y=0,hold,start,multi,moved,meta,px=.5,py=.5;
   const fingers=new Map(),track=$('#trackpad'),stage=$('#screen'),work=$('#work');
@@ -67,7 +67,9 @@ export function viewport(send,discardMove,release){
     const [a,b=a]=fingers.values();
     return [(a.clientX+b.clientX)/2,(a.clientY+b.clientY)/2,Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)];
   }
+  let auxiliary;
   function cancel(){
+    auxiliary=null;
     const previous=anchor;
     anchor=null;
     clearTimeout(previous?.timeout);
@@ -103,8 +105,42 @@ export function viewport(send,discardMove,release){
   $('#slowBtn').onclick=()=>{slow=!slow;$('#slowBtn').classList.toggle('active',slow)};
   const actions=[['double_click'],['tap','right'],['middle_click'],['xbutton','back']];
   document.querySelectorAll('.aux-btn:not(#slowBtn)').forEach((b,i)=>{
-    b.onclick=()=>{if(!anchor&&controlled)send(actions[i][0],actions[i][1],{x:px,y:py})};
+    // A native button click can outlive the lease that saw pointerdown.
+    // cancel() retires the press on lease, target or protection changes.
+    b.onpointerdown=e=>{
+      const lease=controlled&&!anchor&&!b.disabled&&inputLease();
+      const overlap=auxiliary&&!auxiliary.up;
+      auxiliary=lease&&!overlap&&e.isPrimary&&e.button===0?{button:b,id:e.pointerId,lease}:null;
+    };
+    b.onpointerup=e=>{
+      if(auxiliary?.button===b&&auxiliary.id===e.pointerId)auxiliary.up=true;
+    };
+    b.onblur=()=>{if(auxiliary?.button===b)auxiliary=null};
+    b.onpointercancel=e=>{if(auxiliary?.id===e.pointerId)auxiliary=null};
+    b.onlostpointercapture=e=>{
+      // Touch implicitly releases capture between pointerup and click.
+      if(auxiliary?.id===e.pointerId&&!auxiliary.up)auxiliary=null;
+    };
+    b.onclick=e=>{
+      if(anchor||!controlled||b.disabled)return;
+      const keyboard=e.isTrusted&&e.detail===0&&!e.pointerType;
+      if(!keyboard){
+        const press=auxiliary;
+        if(!press?.up||press.button!==b||press.lease!==inputLease())return;
+        // Older engines expose native click as MouseEvent without an id.
+        if(e.pointerId==null ? !e.isTrusted : e.pointerId!==press.id)return;
+        auxiliary=null;
+      }
+      send(actions[i][0],actions[i][1],{x:px,y:py});
+    };
   });
+  // A mouse released outside its button does not deliver pointerup there.
+  const releaseAuxiliary=e=>{
+    if(auxiliary?.id!==e.pointerId)return;
+    if(e.type==='pointercancel'||!auxiliary.button.contains(e.target))auxiliary=null;
+  };
+  document.addEventListener('pointerup',releaseAuxiliary,true);
+  document.addEventListener('pointercancel',releaseAuxiliary,true);
   function visual(){
     const drag=anchor?.kind==='drag',scroll=anchor?.kind==='scroll';
     track.classList.toggle('drag-on',drag);

@@ -235,7 +235,7 @@ def mobile(browser,theme,out):
                               dict(type='authority',state=state,revision=revision,masked=masked,
                                    generation=7,epoch='demo',windowId='fixture',remainingMs=1999))
             authority('LOCAL_BUSY',1)
-            page.wait_for_selector('#authority:has-text("电脑正在操作")')
+            assert not page.is_visible('#authority')
             assert layout()==before
             assert page.locator('#keyboard').is_disabled()
             assert not pointer.is_visible()

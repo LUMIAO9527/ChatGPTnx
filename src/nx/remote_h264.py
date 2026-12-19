@@ -44,6 +44,14 @@ class AccessUnits:
 @contextmanager
 def encoder(resources, target, monitor, size, overlay=False):
     lib = library(resources)
+    fence_fn = getattr(lib, 'capture_set_fence', None)
+    if fence_fn is not None:
+        fence_fn.argtypes = [c.c_void_p, c.c_int64]
+        fence_fn.restype = c.c_int
+    ticks_fn = getattr(lib, 'h264_last_ticks', None)
+    if ticks_fn is not None:
+        ticks_fn.argtypes = [c.c_void_p]
+        ticks_fn.restype = c.c_int64
     ptr = c.c_void_p
     lib.h264_open.argtypes = [ptr,c.c_int,c.c_int,c.POINTER(w.RECT),c.POINTER(c.c_long)]
     lib.h264_open.restype = ptr
@@ -78,11 +86,17 @@ def encoder(resources, target, monitor, size, overlay=False):
             if n<0:
                 raise OSError('H264 read %08x'%(n & 0xffffffff))
             if n:
+                read.ticks = ticks_fn(codec) if ticks_fn is not None else None
                 return units.normalize(storage[:n],force),us.value
         lib.h264_name.argtypes = [ptr]
         lib.h264_name.restype = c.c_wchar_p
         read.wss_idle = wss is not None
         read.encoder_name = lib.h264_name(codec)
+        read.ticks = None
+        if fence_fn is not None:
+            def set_fence(ticks):
+                return fence_fn(handle, int(ticks)) == 0
+            read.fence = set_fence
         yield read, (rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top)
     finally:
         if codec:

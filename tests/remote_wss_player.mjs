@@ -21,11 +21,11 @@ function fixture(){
     close(){this.state='closed'}
   };
   const player=annexPlayer((id,action)=>acks.push([id,action]),()=>active,m=>draws.push(m.frameId));
-  function push(id,key=false,epoch='a'){
-    player.push({frameId:id,video:'annexb-v1',codec:'avc1.42401F',key,epoch,protection:1},new Uint8Array(8));
+  function push(id,key=false,epoch='a',protection=1){
+    player.push({frameId:id,video:'annexb-v1',codec:'avc1.42401F',key,epoch,protection},new Uint8Array(8));
   }
   function paint(){for(const [id,fn] of frames){frames.delete(id);fn()}}
-  return {acks,draws,closed,push,paint,player,mask(){active=false},fail(){decoder.callbacks.error()}};
+  return {acks,draws,closed,push,paint,player,get decoder(){return decoder},mask(){active=false},fail(){decoder.callbacks.error()}};
 }
 
 test('missing frame suppresses deltas until a fresh key frame',()=>{
@@ -64,4 +64,41 @@ test('a stalled compositor releases frames and requests JPEG',async()=>{
   f.paint();
   assert.deepEqual(f.acks,[[1,'jpeg'],[2,'jpeg']]);
   assert.deepEqual(f.closed,[1,2]);assert.deepEqual(f.draws,[]);
+});
+
+test('an empty prepared decoder requires a fresh key frame and matching protection',()=>{
+  const f=fixture();
+  f.push(1,true);f.paint();f.push(2);
+  const old=f.decoder;
+  f.player.reset('idr');
+  f.player.prepare({epoch:'a',protection:2});
+  const ready=f.decoder;
+  assert.notEqual(ready,old);
+  assert.equal(old.state,'closed');
+  f.push(3,false,'a',2);f.paint();
+  assert.deepEqual(f.draws,[1]);
+  assert.deepEqual(f.acks,[[1,undefined],[2,'idr'],[3,'idr']]);
+  f.push(4,true,'a',2);f.paint();
+  assert.equal(f.decoder,ready);
+  f.player.reset('idr');
+  f.player.prepare({epoch:'a',protection:3});
+  const other=f.decoder;
+  f.push(5,false,'a',4);
+  assert.equal(other.state,'closed');
+  f.push(6,true,'a',4);f.mask();f.paint();
+  assert.deepEqual(f.draws,[1,4]);
+  assert.deepEqual(f.acks.slice(-2),[[5,'idr'],[6,'idr']]);
+});
+
+test('speculative setup failure leaves normal key frame setup available',()=>{
+  const f=fixture();
+  f.push(1,true);f.paint();f.player.reset();
+  const old=f.decoder;
+  f.player.prepare({epoch:'other',protection:2});
+  assert.equal(f.decoder,old);
+  f.player.prepare({epoch:'a',protection:2});
+  f.fail();
+  f.push(2,true,'a',2);f.paint();
+  assert.deepEqual(f.draws,[1,2]);
+  assert.deepEqual(f.acks,[[1,undefined],[2,undefined]]);
 });
