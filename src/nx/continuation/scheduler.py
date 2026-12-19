@@ -346,9 +346,8 @@ class Continuation:
         with self.store.transaction() as data:
             for row in data['work'].values():
                 if self.waiting(row, origin) and fingerprint(self.paths.auth) == row['origin_auth_sha']:
-                    if self._pending_credentials(row):
-                        if row['state'] != 'delegated':
-                            stamp(row, state='blocked', reason='orca_reset_pending', note=NOTES['orca_reset_pending'])
+                    if self._pending_credentials(row) and row['state'] != 'delegated':
+                        stamp(row, state='blocked', reason='orca_reset_pending', note=NOTES['orca_reset_pending'])
                         continue
                     last = data['switches'][-1] if data['switches'] else {}
                     stamp(
@@ -697,14 +696,22 @@ class Continuation:
                     row['state'] in ('queued', 'blocked') and row.get('reason') == orca.STALE[1]
                     or row['state'] == 'delegated' and is_native_role(row.get('orca_role'))))
 
-    def _pending_limit_trigger(self, row, origin) -> bool:
+    @staticmethod
+    def _account_reset_due(row, now) -> bool:
+        reset = row.get('account_reset_at')
+        return number(reset) and 0 < reset <= now
+
+    def _pending_limit_trigger(self, row, origin, *, allow_reset=False) -> bool:
         now = time.time()
         end = row.get('completed_at')
+        reset_due = self._account_reset_due(row, now)
+        if reset_due and not allow_reset:
+            return False
         if (not self._pending_credentials(row) or not origin or row['origin'] != origin
                 or row.get('hidden') or row.get('paused') or row.get('unresolved') or row.get('claim')
                 or row.get('linked') or row.get('require_cancel') or row.get('queue_watch')
-                or not number(end) or not now - 600 <= end <= now + 60
-                or (row.get('account_reset_at') or now + 1) <= now
+                or not number(end) or end > now + 60
+                or (not reset_due and end < now - 600)
                 or not row.get('origin_auth_sha') or row['origin_auth_sha'] != fingerprint(self.paths.auth)
                 or self.store.consumed(row)):
             return False
@@ -785,7 +792,7 @@ class Continuation:
                 self._change(row, state='blocked', retry_source=True)
                 continue
             if self._pending_credentials(row):
-                if self._pending_limit_trigger(row, origin):
+                if self._pending_limit_trigger(row, origin, allow_reset=True):
                     events.append(row)
                 continue
             try:
@@ -833,8 +840,12 @@ class Continuation:
             return
         changes = {}
         delay = 5
-        if reason == 'confirm_quota':
-            delay = 15 if svc.refresh(origin, background=True).get('accepted') else 5
+        reset_checks = {event['thread_id'] for event in events if not event.get('refreshed')
+                        and self._pending_credentials(event) and self._account_reset_due(event, time.time())}
+        refreshed = False
+        if reason == 'confirm_quota' or (reason == 'quota_available' and reset_checks):
+            refreshed = bool(svc.refresh(origin, background=True).get('accepted'))
+            delay = 15 if refreshed else 5
         elif reason == 'no_candidate':
             if not all(e.get('refreshed') for e in events):
                 changes['refreshed'] = bool(svc.refresh(background=True).get('accepted'))
@@ -854,7 +865,8 @@ class Continuation:
                 row = data['work'].get(event['thread_id'])
                 if (row and self.waiting(row, origin) and row['revision'] == event.get('revision')
                         and row['wake_at'] == event.get('wake_at')):
-                    stamp(row, wake_at=time.time() + delay, **changes)
+                    row_changes = {**changes, 'refreshed': True} if refreshed and row['thread_id'] in reset_checks else changes
+                    stamp(row, wake_at=time.time() + delay, **row_changes)
 
     # ---- inspection, reservation, dispatch, observation -----------------
 

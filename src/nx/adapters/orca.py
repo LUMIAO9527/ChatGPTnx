@@ -345,7 +345,7 @@ class OrcaReader:
         if type(runtime) is not int or runtime <= 0:
             raise ValueError('runtimeFence')
         if lease['claimStatus'] == 'released' and owner is None:
-            if item.get('require_target_owner'):
+            if not observing and item.get('require_target_owner'):
                 raise Excluded(STALE[1])
             death = lease.get('deathEvidence')
             if death is None:

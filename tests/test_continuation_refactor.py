@@ -725,6 +725,49 @@ class TestSwitchFenceAndRollback(OrcaFlowBase):
         self.save_lease()
         self.done()
 
+    def test_recovered_home_observes_turn_after_target_owner_releases(self):
+        self.run_unconfirmed_source('local_bot_home')
+        self.owner['processStartTimeMs'] = self.paths.auth.stat().st_mtime_ns // 1000000 + 1
+        self.save_lease()
+        self.flow.tick()
+        row, = self.flow.rows()
+        self.assertTrue(row['require_target_owner'])
+        self.assertEqual((row['state'], self.sends()), ('sent', 1))
+
+        self.lease.update(claimStatus='released', runtimeFence=5, ownerProcess=None,
+                          deathEvidence=dict(kind='exit-observed', ownerFence=4))
+        self.save_lease()
+        self.restart()
+        self.flow.tick()
+        row, = self.flow.rows()
+        self.assertEqual((row['state'], row.get('linked'), self.sends()), ('done', self.turn, 1))
+
+    def test_pending_credentials_reach_confirmed_reset_recovery(self):
+        def before_poll():
+            self.configure_role('local_bot_home')
+            self.owner['processStartTimeMs'] = self.paths.auth.stat().st_mtime_ns // 1000000
+            self.save_lease()
+
+        query = self.query.run
+        with patch.object(Continuation, 'relay_due'):
+            self.setup_chain({**handoff.OFF, handoff.NATIVE: True}, before_poll=before_poll)
+        row, = self.flow.rows()
+        self.assertTrue(self.flow._pending_credentials(row))
+        reset_at = time.time() + 601
+        self.flow._change(row, account_reset_at=reset_at)
+
+        self.query.run = query
+        with patch.object(time, 'time', return_value=reset_at):
+            self.refresh()
+            self.flow.relay_due()
+            self.wait()
+        with patch.object(time, 'time', return_value=reset_at + 60):
+            self.flow.relay_due()
+        row, = self.flow.rows()
+        self.assertEqual((row['state'], row['reason']), ('blocked', 'orca_reset_pending'))
+        self.assertFalse(self.flow.waiting(row, A))
+        self.assertEqual((self.accounts.current(), self.sends()), (A, 0))
+
     def test_unconfirmed_home_switches_but_old_owner_cannot_send(self):
         self.run_unconfirmed_source('local_bot_home')
         self.flow.tick()
