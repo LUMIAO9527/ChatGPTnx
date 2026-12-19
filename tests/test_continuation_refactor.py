@@ -685,6 +685,80 @@ class TestReviewAndLongPause(OrcaFlowBase):
 
 
 class TestSwitchFenceAndRollback(OrcaFlowBase):
+    def run_unconfirmed_source(self, role, *, legacy=False):
+        def before_poll():
+            self.configure_role(role)
+            self.owner['processStartTimeMs'] = self.paths.auth.stat().st_mtime_ns // 1000000
+            self.save_lease()
+
+        relay = Continuation._relay
+
+        def assert_pre_switch(flow, origin, events):
+            self.assertEqual(origin, A)
+            self.assertEqual(self.accounts.current(), A)
+            details, = flow.details()
+            self.assertEqual(details['blocked'], 0)
+            item, = details['items']
+            expected = 'delegated' if role == 'structworker' else 'queued'
+            self.assertEqual(item['state'], expected)
+            self.assertEqual(details['waiting'], int(expected == 'queued'))
+            self.assertEqual(self.sends(), 0)
+            if legacy:
+                row, = flow.rows()
+                flow._change(row, state='blocked', orca_role=None)
+                events = flow.rows()
+            return relay(flow, origin, events)
+
+        with patch.object(Continuation, '_relay', autospec=True, side_effect=assert_pre_switch) as called:
+            self.setup_chain({**handoff.OFF, handoff.NATIVE: True}, before_poll=before_poll)
+            called.assert_called_once()
+        self.target()
+
+    def test_unconfirmed_structworker_switches_and_stays_native(self):
+        self.run_unconfirmed_source('structworker')
+        self.flow.tick()
+        self.assertEqual((self.flow.rows()[0]['state'], self.sends()), ('delegated', 0))
+
+    def test_unconfirmed_home_switches_and_sends_with_fresh_target_owner(self):
+        self.run_unconfirmed_source('local_bot_home', legacy=True)
+        self.owner['processStartTimeMs'] = self.paths.auth.stat().st_mtime_ns // 1000000 + 1
+        self.save_lease()
+        self.done()
+
+    def test_unconfirmed_home_switches_but_old_owner_cannot_send(self):
+        self.run_unconfirmed_source('local_bot_home')
+        self.flow.tick()
+        row, = self.flow.rows()
+        self.assertEqual((row['state'], row['reason'], self.sends()),
+                         ('blocked', 'orca_credentials_unconfirmed', 0))
+
+    def test_unconfirmed_home_switches_but_newer_turn_cannot_send(self):
+        self.run_unconfirmed_source('local_bot_home')
+        self.owner['processStartTimeMs'] = self.paths.auth.stat().st_mtime_ns // 1000000 + 1
+        self.save_lease()
+        with closing(sqlite3.connect(self.hist)) as db, db:
+            db.execute("INSERT INTO thread_turns VALUES (?,?,2,'inProgress',NULL,?,NULL)",
+                       (self.item['thread_id'], self.turn, time.time()))
+        self.flow.tick()
+        self.assertEqual((self.flow.rows()[0]['state'], self.sends()), ('blocked', 0))
+
+    def test_unconfirmed_home_respects_existing_send_claim(self):
+        self.run_unconfirmed_source('local_bot_home')
+        self.owner['processStartTimeMs'] = self.paths.auth.stat().st_mtime_ns // 1000000 + 1
+        self.save_lease()
+        row, = self.flow.rows()
+        with self.flow.store.transaction():
+            self.assertTrue(self.flow.store.append(row))
+        self.flow.tick()
+        self.assertEqual((self.flow.rows()[0]['state'], self.sends()), ('blocked', 0))
+
+    def test_open_orca_record_uses_orca_message_without_desktop_navigation(self):
+        self.run_unconfirmed_source('local_bot_home')
+        with patch.object(desktop, 'navigate_existing_task') as navigate:
+            result = self.bridge.open_resume_task(self.item['thread_id'])
+        self.assertEqual(result, {'ok': False, 'error': '这是 Orca 会话，请在 Orca 中打开原会话'})
+        navigate.assert_not_called()
+
     def test_fail_closed_when_rollback_rewrites_auth_mtime_after_old_owner(self):
         # Switch A -> B commits cleanly, then simulate failed switch to C that
         # rolls back auth.json bytes to B (newer mtime than original owner).

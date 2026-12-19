@@ -375,10 +375,14 @@ class Bridge:
         if not THREAD_ID.fullmatch(str(thread_id)):
             return {'ok': False, 'error': '任务编号不合法'}
         items = [item for session in self._service.get_resume_details() for item in session['items']]
-        matched = next((item for item in items if item['thread_id'] == thread_id or
-                        (item.get('is_subagent') and item.get('parent_thread_id') == thread_id)), None)
+        matched = next((item for item in items if item['thread_id'] == thread_id), None)
+        if not matched:
+            matched = next((item for item in items if item.get('is_subagent')
+                            and item.get('parent_thread_id') == thread_id and item.get('route') != 'orca'), None)
         if not matched:
             return {'ok': False, 'error': '任务记录已过期'}
+        if matched.get('route') == 'orca':
+            return {'ok': False, 'error': '这是 Orca 会话，请在 Orca 中打开原会话'}
         if matched.get('is_subagent'):
             thread_id = matched.get('parent_thread_id')
             if not THREAD_ID.fullmatch(str(thread_id)):

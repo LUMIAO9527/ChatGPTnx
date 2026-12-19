@@ -52,7 +52,8 @@ def display_item(row: dict, info: dict, *, retry_ready, uncertain: bool = False)
     state = row['state']
     thread = row['thread_id']
     sub = info.get('kind') == 'subagent'
-    open_target = info.get('parent_id') if sub else thread
+    route = row.get('channel') or row.get('route')
+    open_target = info.get('parent_id') if sub and route != 'orca' else thread
     retry = None
     if state == 'blocked' and (row.get('target') or row.get('retry_source')) and not sub:
         try:
@@ -67,6 +68,7 @@ def display_item(row: dict, info: dict, *, retry_ready, uncertain: bool = False)
             verified_account = intended_target
     item = dict(
         thread_id=thread,
+        route=route,
         revision=row['revision'],
         state=state,
         reason=_code(row.get('reason')),

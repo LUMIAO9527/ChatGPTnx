@@ -44,6 +44,12 @@ def _reason(error, logger):
     return reason
 
 
+class SourceCredentialsPending(Excluded):
+    def __init__(self, role):
+        super().__init__(STALE[1])
+        self.role = role
+
+
 class QueuePending(Excluded):
     """Unresolved queue card found; carries read-only watch scope [sid, epoch, fence]."""
 
@@ -339,6 +345,8 @@ class OrcaReader:
         if type(runtime) is not int or runtime <= 0:
             raise ValueError('runtimeFence')
         if lease['claimStatus'] == 'released' and owner is None:
+            if item.get('require_target_owner'):
+                raise Excluded(STALE[1])
             death = lease.get('deathEvidence')
             if death is None:
                 raise Excluded('orca_no_death_evidence')
@@ -359,8 +367,10 @@ class OrcaReader:
                 or (launched is not None and (type(launched['fence']) is not int or launched['fence'] != runtime))):
             raise Excluded(STALE[1])
         if start <= (home / 'auth.json').stat().st_mtime_ns // 1000000:
+            if source and limited:
+                raise SourceCredentialsPending(kind)
             # Only Orca can retire a usage-limited owner on the next ordinary send.
-            if (not automatic_limit or type(fence) is not int or fence != runtime
+            if (item.get('require_target_owner') or not automatic_limit or type(fence) is not int or fence != runtime
                     or home != (Path.home() / '.codex').resolve()
                     or start <= item.get('prior_commit_fence', 0)
                     or start > item.get('commit_fence', float('inf'))
@@ -668,6 +678,8 @@ def inspect(home, item, *, evict=False, source=False):
     limited = item.get('failure_kind') == 'usage_limit'
     binding = reader.binding(home, item, automatic_limit=evict, client=client, source=source)
     if source and not binding.current_account_turn:
+        if limited:
+            raise SourceCredentialsPending(binding.role)
         raise Excluded(STALE[1])
     if limited and source:
         if blocker := cli.system_account_blocker():

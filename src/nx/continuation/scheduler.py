@@ -203,7 +203,25 @@ class Continuation:
             data['switches'].append(fact)
             for row in data['work'].values():
                 if row['state'] == 'queued' and row.get('target'):
-                    self._carry_queued(row, data['switches'])
+                    if not row.get('require_target_owner'):
+                        self._carry_queued(row, data['switches'])
+                    continue
+                if (self._pending_credentials(row) and row['origin'] == origin
+                        and row['origin_auth_sha'] == before):
+                    # Bind this recovery to the commit that replaced the recorded origin.
+                    started = switch_started_at or fact['switch_at']
+                    times = [row.get(k) for k in ('started_at', 'completed_at', 'detected_at')]
+                    prior = data['switches'][-2]['switch_at'] if len(data['switches']) > 1 else 0
+                    if (not all(number(t) for t in times)
+                            or not prior < times[0] <= times[1] <= times[2] <= min(started, fact['switch_at'] + .001)
+                            or started - times[1] > 600
+                            or origin == target or before == auth or (balance and source != 'manual')
+                            or row.get('hidden') or row.get('claim') or row.get('unresolved')
+                            or row.get('linked') or row.get('require_cancel') or row.get('queue_watch')
+                            or self.store.consumed(row)):
+                        continue
+                    row['require_target_owner'] = True
+                    self._ready_account(row, fact)
                     continue
                 if quota_only:
                     continue
@@ -328,6 +346,10 @@ class Continuation:
         with self.store.transaction() as data:
             for row in data['work'].values():
                 if self.waiting(row, origin) and fingerprint(self.paths.auth) == row['origin_auth_sha']:
+                    if self._pending_credentials(row):
+                        if row['state'] != 'delegated':
+                            stamp(row, state='blocked', reason='orca_reset_pending', note=NOTES['orca_reset_pending'])
+                        continue
                     last = data['switches'][-1] if data['switches'] else {}
                     stamp(
                         row,
@@ -504,7 +526,16 @@ class Continuation:
                         continue
                 eligible.append(row)
             valid = eligible
-        return [r for r in valid if r['thread_id'] in triggering], valid, observed
+        switch_events = {r['thread_id']: r for r in valid if r['thread_id'] in triggering}
+        if source == 'auto-limit':
+            # A credential-bound limit can authorize selection without granting send authority.
+            for row in self.rows():
+                trigger = candidates.get(row['thread_id'])
+                if (row['thread_id'] in triggering and row['thread_id'] not in switch_events
+                        and row['revision'] == trigger.get('revision')
+                        and self._pending_limit_trigger(row, origin)):
+                    switch_events[row['thread_id']] = row
+        return list(switch_events.values()), valid, observed
 
     def validate_sources(self, events, *, manual=False):
         valid = []
@@ -517,6 +548,8 @@ class Continuation:
                         or live['revision'] != event['revision'] or not self.waiting(live, event['origin'])):
                     continue
                 row = copy.deepcopy(live)
+            if self._pending_credentials(row):
+                continue
             try:
                 role = row.get('orca_role')
                 self._source(row)
@@ -573,6 +606,7 @@ class Continuation:
                 wake_at=0,
             )
             stamp(row, state='queued', note='等待可用账号')
+            checking_source = False
             try:
                 if obstacle:
                     raise Blocked(NOTES.get(obstacle, '由其他工具管理'))
@@ -599,7 +633,11 @@ class Continuation:
                 elif kind == 'interrupted' or not origin or _before(start, active_since):
                     raise Blocked('未确认原账号')
                 else:
+                    checking_source = True
                     self._check_source(row, last)
+                    checking_source = False
+                    if kind == 'usage_limit' and not row.get('target') and is_native_role(row.get('orca_role')):
+                        stamp(row, **{**DELEGATED, 'note': '等待 Orca 原生接续'})
                     if kind == 'model_not_supported':
                         account = next((a for a in self.service.state.get('cache')['accounts']
                                         if a.get('email') == origin), origin)
@@ -610,7 +648,15 @@ class Continuation:
             except Exception as exc:
                 reason = self._diagnose(exc, row.get('route'), 'note_limit_events')
                 note = explain(exc, reason)
-                if auto_enabled and (retry := _recheck(row, exc)):
+                if (checking_source and isinstance(exc, orca.Excluded) and exc.args[0] == orca.STALE[1]
+                        and row.get('route') == 'orca' and row['failure_kind'] == 'usage_limit'
+                        and self._after_origin_commit(row, last)):
+                    role = getattr(exc, 'role', None)
+                    stamp(row, orca_role=role, paused=not auto_enabled,
+                          reason=orca.STALE[1], note='待切号 · 等待核验 Orca 凭据')
+                    if is_native_role(role):
+                        stamp(row, **{**DELEGATED, 'note': '等待 Orca 原生接续'})
+                elif auto_enabled and (retry := _recheck(row, exc)):
                     stamp(row, reason=reason, note=note, **retry)
                 elif (auto_enabled and row.get('route') == 'orca' and row.get('failure_kind') == 'usage_limit'
                       and reason == 'orca_unavailable'):
@@ -640,8 +686,43 @@ class Continuation:
         self.retire_events(events, origin, reason)
 
     @staticmethod
+    def _after_origin_commit(row, last) -> bool:
+        return (not last or row['origin_auth_sha'] != last['target_auth_sha']
+                or Continuation._strictly_after(row.get('started_at'), last['switch_at']))
+
+    @staticmethod
+    def _pending_credentials(row) -> bool:
+        return (row.get('route') == 'orca' and row.get('failure_kind') == 'usage_limit'
+                and not row.get('target') and (
+                    row['state'] in ('queued', 'blocked') and row.get('reason') == orca.STALE[1]
+                    or row['state'] == 'delegated' and is_native_role(row.get('orca_role'))))
+
+    def _pending_limit_trigger(self, row, origin) -> bool:
+        now = time.time()
+        end = row.get('completed_at')
+        if (not self._pending_credentials(row) or not origin or row['origin'] != origin
+                or row.get('hidden') or row.get('paused') or row.get('unresolved') or row.get('claim')
+                or row.get('linked') or row.get('require_cancel') or row.get('queue_watch')
+                or not number(end) or not now - 600 <= end <= now + 60
+                or (row.get('account_reset_at') or now + 1) <= now
+                or not row.get('origin_auth_sha') or row['origin_auth_sha'] != fingerprint(self.paths.auth)
+                or self.store.consumed(row)):
+            return False
+        with LOCK:
+            switches = self.store.data['switches']
+            if switches and not self._after_origin_commit(row, switches[-1]):
+                return False
+        try:
+            self._current(row)
+        except Exception as exc:
+            self._diagnose(exc, row.get('route'), 'limit_trigger')
+            return False
+        return True
+
+    @staticmethod
     def waiting(row, origin) -> bool:
-        return row['state'] == 'queued' and row['origin'] == origin and not row.get('target')
+        return (row['origin'] == origin and not row.get('target')
+                and (row['state'] == 'queued' or Continuation._pending_credentials(row)))
 
     def has_limit_origin(self, origin) -> bool:
         return any(self.waiting(r, origin) for r in self.rows())
@@ -663,7 +744,7 @@ class Continuation:
             self.set_limit_enabled(origin, enabled and origin not in excluded)
 
     def discard_origin(self, origin):
-        self.update_wait(origin, state='blocked', note='原账号已变化')
+        self.update_wait(origin, state='blocked', reason=None, note='原账号已变化')
 
     def cancel_active(self):
         with self.store.transaction() as data:
@@ -696,12 +777,16 @@ class Continuation:
         events = []
         for row in self.rows():
             if self.waiting(row, row['origin']) and origin != row['origin']:
-                self._change(row, state='blocked', note='原账号已变化')
+                self._change(row, state='blocked', reason=None, note='原账号已变化')
                 continue
             if not self.waiting(row, origin) or row.get('paused') or row['wake_at'] > time.time():
                 continue
             if _expired(row):
                 self._change(row, state='blocked', retry_source=True)
+                continue
+            if self._pending_credentials(row):
+                if self._pending_limit_trigger(row, origin):
+                    events.append(row)
                 continue
             try:
                 with LOCK:
@@ -718,6 +803,14 @@ class Continuation:
                 events.append(row)
             except Exception as error:
                 reason = self._diagnose(error, row.get('route'), 'due_sources')
+                if (isinstance(error, orca.SourceCredentialsPending)
+                        and row.get('route') == 'orca' and row['failure_kind'] == 'usage_limit'
+                        and self._after_origin_commit(row, last)):
+                    changes = dict(orca_role=error.role, reason=orca.STALE[1], note='待切号 · 等待核验 Orca 凭据')
+                    if is_native_role(error.role):
+                        changes.update(DELEGATED, note='等待 Orca 原生接续')
+                    self._change(row, **changes)
+                    continue
                 if retry := _recheck(row, error):
                     self._change(row, reason=reason, note=explain(error, reason), **retry)
                     continue
