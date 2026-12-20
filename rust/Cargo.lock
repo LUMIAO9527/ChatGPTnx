@@ -31,6 +31,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nx-transport"
+version = "0.1.0"
+dependencies = [
+ "nx-media",
+ "nx-proto",
+]
+
+[[package]]
 name = "nx-win"
 version = "0.1.0"
 dependencies = [

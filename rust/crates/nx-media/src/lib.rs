@@ -23,6 +23,10 @@ impl FrameQueue {
     pub fn needs_idr(&self) -> bool {
         self.reference.is_none()
     }
+    /// A popped frame was discarded before delivery.
+    pub fn invalidate_reference(&mut self) {
+        self.reference = None;
+    }
     fn drop_front(&mut self) {
         self.pending.pop_front();
         self.reference = None

@@ -80,7 +80,12 @@ unsafe extern "system" fn visit(hwnd: isize, data: isize) -> i32 {
         }
         let (mut created, mut exit, mut kernel, mut user) = (0, 0, 0, 0);
         let ok = GetProcessTimes(process, &mut created, &mut exit, &mut kernel, &mut user);
-        CloseHandle(process);
+        if CloseHandle(process) == 0 {
+            let error = io::Error::last_os_error();
+            use std::io::Write;
+            let _ = writeln!(io::stderr(), "CloseHandle(process) failed: {error}");
+            return 1;
+        }
         let mut current = 0;
         if ok != 0 && GetWindowThreadProcessId(hwnd, &mut current) != 0 && current == pid {
             // EnumWindows passes the original exclusive Vec pointer back unchanged.

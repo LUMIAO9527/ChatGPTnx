@@ -87,7 +87,21 @@ fn create(name: &str) -> io::Result<File> {
             512,
             &mut used,
         ))?;
+        let used = used as usize;
+        let header = 2 * std::mem::size_of::<usize>(); // SID_AND_ATTRIBUTES with padding
+        if !(header + 8..=std::mem::size_of_val(&user)).contains(&used) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let sid = *user.as_ptr().cast::<*mut c_void>();
+        let offset = (sid as usize).wrapping_sub(user.as_ptr() as usize);
+        if !(header..=used - 8).contains(&offset) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // SID header includes a byte count of 32-bit subauthorities.
+        let count = *user.as_ptr().cast::<u8>().add(offset + 1) as usize;
+        if offset + 8 + count * 4 > used {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let acl = acl.as_mut_ptr().cast();
         let sd = sd.as_mut_ptr().cast();
         check(InitializeAcl(acl, 512, 2))?;
@@ -182,7 +196,12 @@ impl Server {
         }
         let mut nonce = [0; 32];
         receive(&mut self.file, &mut nonce, deadline)?;
-        if nonce != self.nonce {
+        // Always consume all 32 differences, including after a mismatch.
+        let mut mismatch = 0u8;
+        for (a, b) in nonce.into_iter().zip(self.nonce) {
+            mismatch |= std::hint::black_box(a ^ b);
+        }
+        if mismatch != 0 {
             return Err(ErrorKind::PermissionDenied.into());
         }
         let (mut src, mut enc) = (SyntheticSource, SyntheticEncoder);

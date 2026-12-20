@@ -87,26 +87,8 @@ impl VideoEncoder<[u8; 16]> for SyntheticEncoder {
         })
     }
 }
-/// Native binding points. The surface will own the D3D11 texture until encode returns.
-pub mod native {
-    use super::*;
-    pub struct D3d11Surface {
-        _private: (),
-    }
-    pub struct WgcSource(pub WindowId);
-    pub struct MftEncoder;
-    impl CaptureSource for WgcSource {
-        type Surface = D3d11Surface;
-        fn capture(&mut self, _: u64, _: u64) -> io::Result<Self::Surface> {
-            Err(io::ErrorKind::Unsupported.into())
-        }
-    }
-    impl VideoEncoder<D3d11Surface> for MftEncoder {
-        fn encode(&mut self, _: D3d11Surface, _: Proof, _: u64, _: bool) -> io::Result<Frame> {
-            Err(io::ErrorKind::Unsupported.into())
-        }
-    }
-}
+#[cfg(all(windows, target_pointer_width = "64"))]
+pub mod native;
 
 #[test]
 fn dark_probe_is_latched_and_resize_restarts_observation() {

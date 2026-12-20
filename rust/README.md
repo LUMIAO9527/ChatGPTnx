@@ -1,10 +1,12 @@
 # NX 远控核心库
 
-工作区使用 Rust 2021 和标准库。五个 crate均可独立于桌面程序运行测试。
+工作区使用 Rust 2021 和标准库。六个 crate 均可独立于桌面程序运行测试。
 
 - `crates/nx-proto` 定义实验性 v2 消息和能力协商。固定 8 字节大端头包含版本、类型、两个保留标志字节和 32 位正文长度。控制正文上限 4 KiB，帧载荷上限 8 MiB。调用方还需执行协商后的较小限额。
 - `crates/nx-session` 由宿主管理租约和最近 64 帧的归属。帧的 session_epoch 对应宿主授权代次。请求编号在同一代次内严格递增，切窗后继续编号。仅将已确认可独立解码的帧标记为关键帧。
 - `crates/nx-media` 按目标管理编码帧队列、关键帧节奏、质量档位和各来源的编码退避。宿主传入单调时钟微秒值，RTT 和确认延迟使用毫秒。切窗时新建队列并请求关键帧。
+
+- `crates/nx-transport` 提供非阻塞 TCP 回环发送端。宿主负责认证、授权和定期调用 `Sender::poll`。收到 Hello 后协商能力，宿主调用 `switch` 开始新目标。控制队列上限 16 条，媒体队列上限 3 帧。发送端等待匹配的 Presented，再发送下一帧，丢弃超龄帧并在引用失效后等待新 IDR。帧载荷受协商值和 8 MiB 双重限制。心跳超时、撤销、断连均关闭连接。回环连接本身不提供身份认证。
 
 在 `rust/` 下执行以下命令。测试使用固定协议向量和合成帧，无需连接设备。
 
@@ -16,7 +18,7 @@ cargo fmt --check
 
 ## Windows 子进程
 
-- `crates/nx-win` 提供 QPC 微秒时钟和窗口目录，以 HWND、PID、进程创建时间识别窗口。持续近黑且尺寸稳定时仅请求一次探测，探测间隔至少 5 秒。WGC、D3D11、MFT 接口待绑定，调用返回 `Unsupported`。
+- `crates/nx-win` 提供 QPC 微秒时钟和窗口目录，以 HWND、PID、进程创建时间识别窗口。持续近黑且尺寸稳定时仅请求一次探测，探测间隔至少 5 秒。Windows x64 的 `native::Backend` 动态加载可信绝对路径下的 ABI 2 辅助库。每次切窗重新打开窗口并核对身份，采集票据绑定授权代次、窗口修订号和序号。编码时辅助库从 WGC 取帧，经 D3D11 转换后交给硬件 MFT。采样时间取自 WGC，Annex B 码流中只有带 SPS、PPS 的 IDR 才标为独立帧。
 - `crates/nx-remote` 包含会话状态机和单连接 Windows 命名管道服务。当前只传合成帧，输入仅校验和去重，不注入系统事件。
 
 运行 `cargo build -p nx-remote` 或 `cargo build --release -p nx-remote`，生成 `target/debug/nx-remote.exe` 或 `target/release/nx-remote.exe`。执行 `cargo test -p nx-remote --test pipe` 可验证真实管道和子进程退出。
@@ -27,4 +29,6 @@ cargo fmt --check
 2. `TargetSwitch` 的修订号从 1 递增。每次切换后从序号 1 的合成关键帧开始，收到匹配的 `Presented` 确认后发送下一帧。输入通过校验时模拟返回 `InputExecuted`，拒绝时只返回 `Received`。
 3. 连接、握手、授权共用 5 秒初始期限。授权后建议每秒发送携带当前代次的 `Heartbeat`。撤销、5 秒超时、协议错误或断管均清空会话并退出。重新授权需新建进程。
 
-B-3 将绑定真实窗口和 GPU 采集编码，并接入 Python 影子模式对照验证。
+可选探测时，将 `NX_CAPTURE_DLL` 设为本仓库当前源码构建的可信 `nx_capture.dll` 绝对路径，运行 `cargo test -p nx-win native::probe -- --nocapture`。探测只打开测试线程自建的屏幕外窗口。未指定 DLL 时跳过，桌面、采集或硬件编码不可用时输出原因。旧版 DLL 可能缺少 `h264_last_ticks`。
+
+B-4 计划在 Python 功能开关下接入子进程，对照 v2.3.1 进行影子测试和 A/B 性能测量。当前子进程仍使用合成帧和命名管道。

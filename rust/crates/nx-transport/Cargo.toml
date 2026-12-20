@@ -1,0 +1,9 @@
+[package]
+name = "nx-transport"
+edition.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+nx-proto.workspace = true
+nx-media = { path = "../nx-media" }
