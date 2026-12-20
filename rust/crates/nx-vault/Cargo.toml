@@ -1,0 +1,7 @@
+[package]
+name = "nx-vault"
+edition.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]

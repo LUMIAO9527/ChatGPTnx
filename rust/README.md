@@ -1,20 +1,55 @@
-# NX 远控核心库
+# ChatGPTnx v3.0 全 Rust 架构
 
-工作区使用 Rust 2021 和标准库。六个 crate 均可独立于桌面程序运行测试。
+工作区使用 Rust 2021 和标准库（无第三方 crate 依赖），所有 crate 均可独立于桌面程序运行测试。v3.0 的目标是单一原生架构替换 Python + C++ + C# + Node + PowerShell；`main` 上的 v2.3.2 在完整对等验证前保持不变。
 
-- `crates/nx-proto` 定义实验性 v2 消息和能力协商。固定 8 字节大端头包含版本、类型、两个保留标志字节和 32 位正文长度。控制正文上限 4 KiB，帧载荷上限 8 MiB。调用方还需执行协商后的较小限额。
-- `crates/nx-session` 由宿主管理租约和最近 64 帧的归属。帧的 session_epoch 对应宿主授权代次。请求编号在同一代次内严格递增，切窗后继续编号。仅将已确认可独立解码的帧标记为关键帧。
-- `crates/nx-media` 按目标管理编码帧队列、关键帧节奏、质量档位和各来源的编码退避。宿主传入单调时钟微秒值，RTT 和确认延迟使用毫秒。切窗时新建队列并请求关键帧。
+## Crate 地图
 
-- `crates/nx-transport` 提供非阻塞 TCP 回环发送端。宿主负责认证、授权和定期调用 `Sender::poll`。收到 Hello 后协商能力，宿主调用 `switch` 开始新目标。控制队列上限 16 条，媒体队列上限 3 帧。发送端等待匹配的 Presented，再发送下一帧，丢弃超龄帧并在引用失效后等待新 IDR。帧载荷受协商值和 8 MiB 双重限制。心跳超时、撤销、断连均关闭连接。回环连接本身不提供身份认证。
+| Crate | 状态 | 职责 |
+|---|---|---|
+| `crates/nx-proto` | 已有 | v2 消息帧、能力协商、固定 8 字节大端头、控制正文与帧载荷上限。 |
+| `crates/nx-session` | 已有 | 宿主管理租约、最近 64 帧归属、授权代次与请求编号。 |
+| `crates/nx-media` | 已有 | 编码帧队列、关键帧节奏、质量档位与各来源编码退避。 |
+| `crates/nx-transport` | 已有 | 非阻塞 TCP 回环发送端、能力协商、切换目标与心跳/撤销。 |
+| `crates/nx-win` | 已有 | QPC 时钟、窗口目录、WGC/D3D11/MFT 辅助库探测与采集边界。 |
+| `crates/nx-remote` | 已有 | 会话状态机与 Windows 命名管道单连接服务。 |
+| `crates/nx-vault` | C-1 | 原生账号保险库：Windows 当前用户 DPAPI (`CryptProtectData` / `CryptUnprotectData` 直接 FFI)、私有 DACL、原子替换、无 PowerShell。兼容读写 `auth.json`、加密快照、`accounts.txt`、`state.json` 设置与 `vault.json`；提供凭据 SHA-256 摘要、单次打开凭据事实与 `commit_fence`（mtime ms）、纯额度归一化与接力选择策略（5h/周窗口、耗尽判定、下一最优账号排序、抗抖动冷却）。 |
+| `crates/nx-continuation` | C-1 | 纯 Rust 接续域：单一归属分类器（仅 `structworker` / 活跃 `dispatch_contexts` assignee 保留原生，未知派工 fail-closed 为 `orca_dispatch_unknown`）、`send_once.jsonl` 只追加认领账本与崩溃恢复、`continuation.json` 兼容层、`#133` 安全不变量（切换前待定状态、快速切换路径与 owner 证明解耦、`_held_notice()` 单卡片规则、切换后重评估、严格旧进程证明与同字节回滚拒绝）、错误分类与有界指数退避、只读展示层。 |
+| `crates/nx-relay` | 计划 | 账号切换、额度查询与中继编排的统一原生服务（C-2）。 |
+| `crates/nx-desktop` | 计划 | 单可执行文件桌面壳：WebView2、托盘、HTTP 控制面与原生后端装配（C-2）。 |
+| Python / C++ / C# / Node / PowerShell | 迁移中 | v3.0 切换前保持 `main` 不变；C-2 起逐步由上述 Rust crate 接管。 |
 
-在 `rust/` 下执行以下命令。测试使用固定协议向量和合成帧，无需连接设备。
+## nx-vault 要点
+
+- DPAPI 仅使用当前 Windows 用户范围（`CRYPTPROTECT_UI_FORBIDDEN`，不加 `LOCAL_MACHINE`），熵固定为 `ChatGPTnx credentials v1`，信封格式为 `{"chatgptnx_credential":1,"protection":"dpapi-current-user","data":"..."}`。
+- 凭据路径在任何 I/O 前拒绝符号链接、重解析点与多重硬链接；私有目录/文件使用仅当前用户、`SYSTEM`、`Administrators` 的受保护 DACL。
+- 写入流程：同目录独占临时文件 → `fsync` → 读回校验/可选保留时间戳 → 原子替换；Windows 共享冲突按有界退避重试，失败保留原始字节并清理临时文件。
+- `CredentialFacts` 从同一打开句柄读取字节与 mtime，计算原始字节摘要、解密文档摘要、`account_key`（`sub|workspace`，无主体时 fail-closed）与 `commit_fence = mtime_ns / 1_000_000`。
+- 额度策略覆盖 `complete_windows` / 耗尽证据 / 后端允许或可用 credits 覆盖百分比、Plus/Pro 排序层级、显式挑选与 Pro/Plus 保留、余额均衡目标、模型拒绝与切换上限、以及自动/恢复/刷新冷却与单轮耗尽记录。
+- 所有 JSON 读写与现有 Python `json` / `serde_json` 文档语义兼容（UTF-8 BOM、CRLF、Unicode 转义、整型/浮点区分、对象键顺序无关比较）。
+
+## nx-continuation 要点
+
+- **归属**：`classify_ownership("orca", role)` 只把 `structworker` 判为 `orca_native`；`local_bot_home`、`bot_thread`、`external_bot_thread`、`ordinary_chat`、桌面与 CLI 均由 NX 接续；未知角色或派工状态返回 `unknown` + `orca_dispatch_unknown`，`split_client_owned_events` 以同一分类器切分事件。
+- **`#133` 安全不变量**：
+  - `send_once.jsonl` 只追加认领；认领前 `fsync`，崩溃后 `sending` 或已认领的 `queued` 行变为 `failed` + `unresolved`（“发送结果待核实”），不会重发；不完整尾行在下次追加前截断；`manual_ack` / `pre_send_abort` 必须匹配现有 claim 才能释放。
+  - 切换前未确认凭据保持待定（`queued` + `orca_credentials_unconfirmed`，原生角色为 `delegated`），不会提前显示“未发送”。
+  - `apply_commit` 验证切换前摘要、目标文档摘要与存活凭据后立即记录 `SwitchFact` 并推进匹配的待定/已排队行，不依赖逐会话 owner 证明；原生角色直接 `delegated`。
+  - `evaluate_held_notice` 仅允许恰好一张未编辑、无人值守、提交前（`accepted_at < commit_fence`）的 `trusted-local:orchestration:session:<sid>` 队列卡片，且状态序号必须为 `sequence - 1`；混合队列、人工卡片、未知来源、手动暂停与任何字段编辑均拒绝。
+  - `prove_old_process` / `limit_switch` / `dispatch_fence_guard` 要求旧进程启动时间、运行时栅栏、绑定账号与 `auth.json` mtime 栅栏全部一致；同字节回滚（摘要相同但 mtime 变新）与目标不匹配均 fail-closed。
+  - `prepare_missed_review` 仅重评估未被认领、未解决、非隐藏/暂停、最新失败回合的合格行，按 `ReviewAttempts` 有界指数退避（3s 起、每次翻倍、上限 60s）。
+- 错误分类覆盖 `orca_schema_drift`、`orca_dispatch_unknown`、`orca_queue_pending`、`orca_state_pending`、`orca_credentials_unconfirmed` 等全部既有 reason code 与中文提示；`recheck` 对可复核状态给出 `wake_at = now + 3s` 与 30 秒窗口。
+
+## 验证
+
+在 `rust/` 下执行（fail-fast）：
 
 ```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
+
+`nx-vault` 与 `nx-continuation` 的兼容性测试只使用合成 fixture（写入 `target/tmp`），不读取或修改真实 `~/.codex/auth.json`。
 
 ## Windows 子进程
 

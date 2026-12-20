@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "nx-continuation"
+version = "0.1.0"
+dependencies = [
+ "nx-vault",
+]
+
+[[package]]
 name = "nx-media"
 version = "0.1.0"
 dependencies = [
@@ -37,6 +44,10 @@ dependencies = [
  "nx-media",
  "nx-proto",
 ]
+
+[[package]]
+name = "nx-vault"
+version = "0.1.0"
 
 [[package]]
 name = "nx-win"
