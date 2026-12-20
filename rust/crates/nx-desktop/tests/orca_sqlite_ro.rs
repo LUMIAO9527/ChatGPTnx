@@ -198,6 +198,62 @@ impl SqliteReadSession for HookSession<'_> {
     }
 }
 
+struct AfterQuerySqlite {
+    inner: Winsqlite3,
+    hook: Rc<dyn Fn(&str)>,
+}
+
+impl SqliteRead for AfterQuerySqlite {
+    fn query(
+        &self,
+        db_path: &Path,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<Vec<SqlRow>, SqliteError> {
+        self.inner.query(db_path, sql, params)
+    }
+
+    fn probe(&self, db_path: &Path) -> Result<DatabaseProbe, SqliteError> {
+        self.inner.probe(db_path)
+    }
+
+    fn open_session<'a>(
+        &'a self,
+        db_path: &'a Path,
+    ) -> Result<Box<dyn SqliteReadSession + 'a>, SqliteError> {
+        let inner = self.inner.open_session(db_path)?;
+        Ok(Box::new(AfterQuerySession {
+            inner,
+            hook: Rc::clone(&self.hook),
+        }))
+    }
+}
+
+struct AfterQuerySession<'a> {
+    inner: Box<dyn SqliteReadSession + 'a>,
+    hook: Rc<dyn Fn(&str)>,
+}
+
+impl SqliteReadSession for AfterQuerySession<'_> {
+    fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<SqlRow>, SqliteError> {
+        let rows = self.inner.query(sql, params)?;
+        (self.hook)(sql);
+        Ok(rows)
+    }
+
+    fn probe(&self) -> Result<DatabaseProbe, SqliteError> {
+        self.inner.probe()
+    }
+
+    fn commit(&self) -> Result<(), SqliteError> {
+        self.inner.commit()
+    }
+
+    fn rollback(&self) -> Result<(), SqliteError> {
+        self.inner.rollback()
+    }
+}
+
 impl TestDb {
     fn open(path: &Path) -> Self {
         let wide: Vec<u16> = "winsqlite3.dll"
@@ -1501,7 +1557,10 @@ fn concurrent_managed_dispatch_and_acts_share_one_snapshot() {
         let triggered = Rc::clone(&triggered);
         let writer_slot = Rc::clone(&writer_slot);
         Rc::new(move |sql: &str| {
-            if !sql.contains("FROM bot_conversation_acts_for") {
+            // Fire immediately after the ownership SELECT completes, still
+            // inside the first transaction and before any second transaction
+            // (split implementation) could pin its own sqlite_master snapshot.
+            if !sql.contains("FROM dispatch_contexts") {
                 return;
             }
             if triggered.replace(true) {
@@ -1517,10 +1576,11 @@ fn concurrent_managed_dispatch_and_acts_share_one_snapshot() {
             );
         })
     };
-    let reader = OrcaRead::new(Some(temp.path().to_path_buf())).with_sqlite(Rc::new(HookSqlite {
-        inner: Winsqlite3::system(),
-        hook,
-    }));
+    let reader =
+        OrcaRead::new(Some(temp.path().to_path_buf())).with_sqlite(Rc::new(AfterQuerySqlite {
+            inner: Winsqlite3::system(),
+            hook,
+        }));
     let record = Json::object([(
         "location",
         Json::object([("executionHostId", Json::from("local"))]),
