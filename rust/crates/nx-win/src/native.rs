@@ -5,6 +5,7 @@ type Handle = *mut c_void;
 #[link(name = "kernel32")]
 extern "system" {
     fn LoadLibraryExW(path: *const u16, file: Handle, flags: u32) -> Handle;
+    fn FreeLibrary(module: Handle) -> i32;
     fn GetProcAddress(module: Handle, name: *const u8) -> Handle;
 }
 type Query = unsafe extern "C" fn() -> i32;
@@ -12,6 +13,7 @@ type Open = unsafe extern "C" fn(isize) -> Handle;
 type Close = unsafe extern "C" fn(Handle);
 type Init = unsafe extern "C" fn(Handle, i32, i32, *mut i32, *mut i32) -> Handle;
 type Read = unsafe extern "C" fn(Handle, Handle, *mut u8, i32, i32, *mut i64, i32, *mut i32) -> i32;
+type Fence = unsafe extern "C" fn(Handle, i64) -> i32;
 type Ticks = unsafe extern "C" fn(Handle) -> i64;
 
 pub struct Backend {
@@ -21,6 +23,7 @@ pub struct Backend {
     init: Init,
     finish: Close,
     read: Read,
+    fence: Fence,
     ticks: Ticks,
 }
 impl Backend {
@@ -38,6 +41,16 @@ impl Backend {
         if module.is_null() {
             return Err(io::Error::last_os_error());
         }
+        struct Loading(Handle);
+        impl Drop for Loading {
+            fn drop(&mut self) {
+                // SAFETY: this guard owns one load reference until all exports resolve.
+                unsafe {
+                    FreeLibrary(self.0);
+                }
+            }
+        }
+        let guard = Loading(module);
         macro_rules! symbol {
             ($name:literal,$ty:ty) => {{
                 // SAFETY: resident module and static NUL-terminated ASCII export name.
@@ -54,15 +67,18 @@ impl Backend {
         if unsafe { version() } != 2 {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        Ok(Rc::new(Self {
+        let api = Rc::new(Self {
             capability: symbol!("capability", Query),
             open: symbol!("open", Open),
             close: symbol!("close", Close),
             init: symbol!("h264_open", Init),
             finish: symbol!("h264_close", Close),
             read: symbol!("h264_read_wss", Read),
+            fence: symbol!("capture_set_fence", Fence),
             ticks: symbol!("h264_last_ticks", Ticks),
-        }))
+        });
+        std::mem::forget(guard);
+        Ok(api)
     }
     pub fn supported(&self) -> bool {
         // SAFETY: capability owns its own WinRT initialization and accepts no pointers.
@@ -148,6 +164,15 @@ impl Drop for Session {
 }
 pub struct WgcSource(Rc<Session>);
 impl WgcSource {
+    /// Request a fresh surface from a sparse source without repeating stale pixels.
+    pub fn refresh(&mut self) -> io::Result<()> {
+        let ticks = (monotonic_qpc_us() * 10) as i64;
+        // SAFETY: capture is live and thread-local. ABI expects QPC in 100 ns units.
+        if unsafe { (self.0.api.fence)(self.0.capture, ticks) } != 0 {
+            return Err(io::Error::other("WGC refresh failed"));
+        }
+        Ok(())
+    }
     pub fn content_rect(&self) -> [i32; 4] {
         self.0.rect
     }

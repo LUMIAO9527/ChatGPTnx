@@ -5,6 +5,8 @@ use nx_session::Session;
 use nx_win::{CaptureSource, VideoEncoder};
 use std::io::{self, ErrorKind};
 
+#[cfg(all(windows, target_pointer_width = "64"))]
+mod native;
 #[cfg(windows)]
 pub mod pipe;
 pub const SYNTHETIC: Capabilities = Capabilities {
@@ -21,6 +23,9 @@ fn invalid() -> io::Error {
 
 #[derive(Default)]
 pub struct Lifecycle {
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    native: Option<native::Native>,
+    offered: Option<Capabilities>,
     caps: Option<Capabilities>,
     session: Option<Session>,
     queue: Option<FrameQueue>,
@@ -68,7 +73,12 @@ impl Lifecycle {
             let Message::Hello(peer) = msg else {
                 return Err(invalid());
             };
-            self.caps = Some(SYNTHETIC.negotiate(peer).map_err(|_| invalid())?);
+            self.caps = Some(
+                self.offered
+                    .unwrap_or(SYNTHETIC)
+                    .negotiate(peer)
+                    .map_err(|_| invalid())?,
+            );
             return Ok(self.caps.map(Message::Capabilities));
         };
         let Some(session) = self.session.as_mut() else {
@@ -120,8 +130,18 @@ impl Lifecycle {
             seq,
         };
         let queue = self.queue.as_mut().ok_or_else(invalid)?;
-        let surface = src.capture(proof.target_rev, seq)?;
-        let frame = enc.encode(surface, proof, now, queue.needs_idr())?;
+        let idr = queue.needs_idr();
+        let mut fallback = || {
+            let surface = src.capture(proof.target_rev, seq)?;
+            Ok::<_, io::Error>((enc.encode(surface, proof, now, idr)?, now))
+        };
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        let (frame, now) = match &mut self.native {
+            Some(native) => native.frame(proof, idr)?,
+            None => fallback()?,
+        };
+        #[cfg(not(all(windows, target_pointer_width = "64")))]
+        let (frame, now) = fallback()?;
         if frame.proof != proof || frame.payload.len() > caps.max_frame as usize {
             return Err(invalid());
         }
