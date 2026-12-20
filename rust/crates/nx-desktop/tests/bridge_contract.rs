@@ -699,6 +699,30 @@ fn oversized_and_invalid_requests_are_rejected() {
         nested_response.get("id").is_some_and(Json::is_null),
         "missing top-level id must return null, not a nested decoy"
     );
+
+    for malformed_delimiter in [
+        format!(
+            "{{\"method\":\"set_preferences\",\"args\":[{{\"pad\":\"{}\"}},}},\"id\":\"decoy-after-mismatch\"]}}",
+            "x".repeat(MAX_REQUEST_BYTES)
+        ),
+        format!(
+            "{{\"method\":\"set_preferences\",\"args\":[{{\"pad\":\"{}\"]}},\"id\":\"decoy-after-mismatch-2\"}}",
+            "x".repeat(MAX_REQUEST_BYTES)
+        ),
+    ] {
+        let malformed_response = parse(
+            std::str::from_utf8(&bridge.dispatch_bytes(
+                generation,
+                malformed_delimiter.as_bytes(),
+            ))
+            .expect("utf8"),
+        );
+        assert_eq!(error_code(&malformed_response), "request_too_large");
+        assert!(
+            malformed_response.get("id").is_some_and(Json::is_null),
+            "mismatched delimiter must abort id scanning instead of accepting nested decoy"
+        );
+    }
 }
 
 #[test]

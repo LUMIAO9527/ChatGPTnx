@@ -679,20 +679,27 @@ fn skip_json_value(bytes: &[u8], index: usize) -> Option<usize> {
     match byte {
         b'"' => skip_json_string(bytes, cursor),
         b'{' | b'[' => {
-            let mut depth = 0usize;
+            let mut stack: Vec<u8> = Vec::new();
             while cursor < bytes.len() {
                 match bytes[cursor] {
                     b'"' => {
                         cursor = skip_json_string(bytes, cursor)?;
                     }
-                    b'{' | b'[' => {
-                        depth += 1;
+                    b'{' => {
+                        stack.push(b'}');
+                        cursor += 1;
+                    }
+                    b'[' => {
+                        stack.push(b']');
                         cursor += 1;
                     }
                     b'}' | b']' => {
-                        depth = depth.saturating_sub(1);
+                        let expected = stack.pop()?;
+                        if expected != bytes[cursor] {
+                            return None;
+                        }
                         cursor += 1;
-                        if depth == 0 {
+                        if stack.is_empty() {
                             return Some(cursor);
                         }
                     }
