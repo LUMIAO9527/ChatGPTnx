@@ -673,6 +673,7 @@ impl Service {
     /// Cancel one operation. Repeated cancellation is an explicit idempotent
     /// outcome rather than a second state change.
     pub fn cancel_operation(&mut self, operation_id: &str) -> CancelOutcome {
+        self.expire_operations();
         let outcome = match self.operations.get_mut(operation_id) {
             None => return CancelOutcome::NotFound,
             Some(record) => match record.state {
@@ -701,6 +702,7 @@ impl Service {
         revision: u64,
         result: Json,
     ) -> Result<Json, StaleResult> {
+        self.expire_operations();
         let current_revision = self.revision;
         let outcome = {
             let Some(record) = self.operations.get_mut(operation_id) else {

@@ -670,6 +670,35 @@ fn oversized_and_invalid_requests_are_rejected() {
     let malformed = parse(&bridge.dispatch(generation, "{\"id\":\"bad-json\","));
     assert_eq!(error_code(&malformed), "invalid_json");
     assert_eq!(malformed.get("id").and_then(Json::as_str), Some("bad-json"));
+
+    let decoy_before_top_level = format!(
+        "{{\"method\":\"set_preferences\",\"args\":[{{\"id\":\"decoy-id\",\"resume_message\":\"{}\"}}],\"id\":\"real-top-level\"}}",
+        "x".repeat(MAX_REQUEST_BYTES)
+    );
+    let decoy_response = parse(
+        std::str::from_utf8(&bridge.dispatch_bytes(generation, decoy_before_top_level.as_bytes()))
+            .expect("utf8"),
+    );
+    assert_eq!(error_code(&decoy_response), "request_too_large");
+    assert_eq!(
+        decoy_response.get("id").and_then(Json::as_str),
+        Some("real-top-level"),
+        "nested args id must not be mistaken for the top-level id"
+    );
+
+    let nested_only = format!(
+        "{{\"method\":\"set_preferences\",\"args\":[{{\"id\":\"decoy-only\",\"resume_message\":\"{}\"}}]}}",
+        "x".repeat(MAX_REQUEST_BYTES)
+    );
+    let nested_response = parse(
+        std::str::from_utf8(&bridge.dispatch_bytes(generation, nested_only.as_bytes()))
+            .expect("utf8"),
+    );
+    assert_eq!(error_code(&nested_response), "request_too_large");
+    assert!(
+        nested_response.get("id").is_some_and(Json::is_null),
+        "missing top-level id must return null, not a nested decoy"
+    );
 }
 
 #[test]
@@ -996,6 +1025,25 @@ fn retry_resume_task_matches_ui_dataset_string_revision() {
         )),
         "invalid_argument_count"
     );
+    for invalid in ["", "   ", "\t\n"] {
+        let response = call(
+            &mut bridge,
+            "retry_resume_task",
+            vec![Json::from(invalid), Json::from("thread-1")],
+        );
+        assert_eq!(
+            error_code(&response),
+            "invalid_argument_type",
+            "empty/whitespace revision must be rejected"
+        );
+    }
+    assert_eq!(
+        bridge::resolve_arguments(spec, &[Json::from("   "), Json::from("thread-1")]),
+        Err(ArgumentError::WrongType {
+            index: 0,
+            name: "revision",
+        })
+    );
 }
 
 #[test]
@@ -1075,6 +1123,45 @@ fn stale_operations_expire_and_eviction_is_bounded() {
     assert!(service
         .operation_token(last_id.as_deref().expect("last id"))
         .is_some());
+}
+
+#[test]
+fn late_result_after_ttl_is_rejected_without_manual_cleanup() {
+    let clock = FakeClock::new(1_700_000_000);
+    let ui = FakeUi::new();
+    let mut service = Service::with_ports(Ports {
+        clock: Box::new(clock.clone()),
+        files: Box::new(FakeFiles::new()),
+        process: Box::new(FakeProcess::new(false)),
+        http: Box::new(FakeHttp::new()),
+        orca: Box::new(FakeOrcaRead::new()),
+        ui: Box::new(ui),
+    });
+
+    let accepted = service.begin_operation("refresh", Some("manual"));
+    let operation_id = accepted
+        .get("operation_id")
+        .and_then(Json::as_str)
+        .expect("id")
+        .to_owned();
+    let revision = service.revision();
+    let token = service.operation_token(&operation_id).expect("token");
+    clock.set_monotonic(OPERATION_TTL_MS);
+
+    // Deliberately do NOT call expire_operations() first: completion itself
+    // must expire the idle operation and reject the late result.
+    assert_eq!(
+        service.complete_operation(
+            &operation_id,
+            revision,
+            Json::object([("ok", Json::Bool(true))])
+        ),
+        Err(StaleResult::UnknownOperation)
+    );
+    assert!(token.is_cancelled());
+    assert_eq!(service.active_operations(), 0);
+    assert_eq!(service.tracked_operations(), 0);
+    assert!(service.operation_token(&operation_id).is_none());
 }
 
 #[test]

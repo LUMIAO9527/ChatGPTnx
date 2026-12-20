@@ -581,6 +581,15 @@ pub fn resolve_arguments(spec: &MethodSpec, provided: &[Json]) -> Result<Vec<Jso
                 }
             }
         };
+        if param.name == "revision"
+            && param.ty == ParamType::Str
+            && value.as_str().is_some_and(|text| text.trim().is_empty())
+        {
+            return Err(ArgumentError::WrongType {
+                index,
+                name: param.name,
+            });
+        }
         resolved.push(value);
     }
     Ok(resolved)
@@ -634,70 +643,150 @@ fn safe_scalar_id(value: &Json) -> Json {
     }
 }
 
-fn bounded_prefix(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
+fn skip_ws(bytes: &[u8], mut index: usize) -> usize {
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
     }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
+    index
 }
 
-/// Best-effort extraction of a valid scalar `id` from a rejected request so
-/// the caller's pending Promise can still be settled instead of hanging.
-fn extract_safe_id(text: &str) -> Json {
-    let prefix = bounded_prefix(text, 4096);
-    let mut rest = prefix;
-    while let Some(position) = rest.find("\"id\"") {
-        let before = &rest[..position];
-        rest = &rest[position + 4..];
-        if !matches!(before.trim_end().chars().last(), Some('{') | Some(',')) {
-            continue;
+fn skip_json_string(bytes: &[u8], index: usize) -> Option<usize> {
+    if bytes.get(index) != Some(&b'"') {
+        return None;
+    }
+    let mut cursor = index + 1;
+    let mut escaped = false;
+    while cursor < bytes.len() {
+        let byte = bytes[cursor];
+        if escaped {
+            escaped = false;
+            cursor += 1;
+        } else if byte == b'\\' {
+            escaped = true;
+            cursor += 1;
+        } else if byte == b'"' {
+            return Some(cursor + 1);
+        } else {
+            cursor += 1;
         }
-        let Some(after_colon) = rest.trim_start().strip_prefix(':') else {
-            continue;
+    }
+    None
+}
+
+fn skip_json_value(bytes: &[u8], index: usize) -> Option<usize> {
+    let mut cursor = skip_ws(bytes, index);
+    let byte = *bytes.get(cursor)?;
+    match byte {
+        b'"' => skip_json_string(bytes, cursor),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            while cursor < bytes.len() {
+                match bytes[cursor] {
+                    b'"' => {
+                        cursor = skip_json_string(bytes, cursor)?;
+                    }
+                    b'{' | b'[' => {
+                        depth += 1;
+                        cursor += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.saturating_sub(1);
+                        cursor += 1;
+                        if depth == 0 {
+                            return Some(cursor);
+                        }
+                    }
+                    _ => cursor += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            while cursor < bytes.len()
+                && !matches!(
+                    bytes[cursor],
+                    b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r'
+                )
+            {
+                cursor += 1;
+            }
+            Some(cursor)
+        }
+    }
+}
+
+fn scalar_id_at(text: &str, index: usize) -> Json {
+    let bytes = text.as_bytes();
+    let Some(&byte) = bytes.get(index) else {
+        return Json::Null;
+    };
+    if byte == b'"' {
+        let Some(end) = skip_json_string(bytes, index) else {
+            return Json::Null;
         };
-        let value_text = after_colon.trim_start();
-        if value_text.starts_with('"') {
-            let bytes = value_text.as_bytes();
-            let mut escaped = false;
-            let mut end = None;
-            for (index, byte) in bytes.iter().enumerate().skip(1) {
-                if escaped {
-                    escaped = false;
-                } else if *byte == b'\\' {
-                    escaped = true;
-                } else if *byte == b'"' {
-                    end = Some(index);
-                    break;
-                }
-            }
-            if let Some(end) = end {
-                let literal = &value_text[..=end];
-                if let Ok(parsed @ Json::Str(_)) = Json::parse(literal) {
-                    return safe_scalar_id(&parsed);
-                }
-            }
-        } else if value_text.starts_with('-')
-            || value_text
-                .chars()
-                .next()
-                .is_some_and(|character| character.is_ascii_digit())
+        if let Ok(parsed @ Json::Str(_)) = Json::parse(&text[index..end]) {
+            return safe_scalar_id(&parsed);
+        }
+        return Json::Null;
+    }
+    if byte == b'-' || byte.is_ascii_digit() {
+        let mut cursor = index;
+        while cursor < bytes.len()
+            && !matches!(
+                bytes[cursor],
+                b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r'
+            )
         {
-            let end = value_text
-                .find(|character: char| {
-                    character == ',' || character == '}' || character.is_whitespace()
-                })
-                .unwrap_or(value_text.len());
-            let literal = &value_text[..end];
-            if let Ok(parsed @ Json::Int(_)) = Json::parse(literal) {
-                return safe_scalar_id(&parsed);
-            }
+            cursor += 1;
+        }
+        if let Ok(parsed @ Json::Int(_)) = Json::parse(&text[index..cursor]) {
+            return safe_scalar_id(&parsed);
         }
     }
     Json::Null
+}
+
+/// Best-effort extraction of a valid scalar top-level `id` property from a
+/// rejected request so the caller's pending Promise can still be settled.
+/// Nested objects (for example a decoy `id` inside `args`) are never read.
+fn extract_safe_id(text: &str) -> Json {
+    let bytes = text.as_bytes();
+    let mut cursor = skip_ws(bytes, 0);
+    if bytes.get(cursor) != Some(&b'{') {
+        return Json::Null;
+    }
+    cursor += 1;
+    loop {
+        cursor = skip_ws(bytes, cursor);
+        match bytes.get(cursor) {
+            Some(b'}') | None => return Json::Null,
+            Some(b',') => {
+                cursor += 1;
+            }
+            Some(b'"') => {
+                let Some(end) = skip_json_string(bytes, cursor) else {
+                    return Json::Null;
+                };
+                let key = match Json::parse(&text[cursor..end]) {
+                    Ok(Json::Str(key)) => key,
+                    _ => return Json::Null,
+                };
+                cursor = skip_ws(bytes, end);
+                if bytes.get(cursor) != Some(&b':') {
+                    return Json::Null;
+                }
+                cursor = skip_ws(bytes, cursor + 1);
+                if key == "id" {
+                    return scalar_id_at(text, cursor);
+                }
+                let Some(next) = skip_json_value(bytes, cursor) else {
+                    return Json::Null;
+                };
+                cursor = next;
+            }
+            _ => return Json::Null,
+        }
+    }
 }
 
 fn reflection_attempt(method: &str) -> bool {
