@@ -29,7 +29,7 @@ cargo fmt --check
 2. `TargetSwitch` 的修订号从 1 递增。每次切换后从序号 1 的关键帧开始，收到匹配的 `Presented` 确认后发送下一帧。输入通过校验时模拟返回 `InputExecuted`，拒绝时只返回 `Received`。
 3. 连接、握手、授权共用 5 秒初始期限。授权后建议每秒发送携带当前代次的 `Heartbeat`。撤销、5 秒超时、协议错误或断管均清空会话并退出。重新授权需新建进程。
 
-可选探测时，将 `NX_CAPTURE_DLL` 设为本仓库当前源码构建的可信 `nx_capture.dll` 绝对路径，运行 `cargo test -p nx-win native::probe -- --nocapture`。探测只打开测试线程自建的屏幕外窗口。未指定 DLL 时跳过，桌面、采集或硬件编码不可用时输出原因。旧版 DLL 可能缺少 `h264_last_ticks`。
+可选探测时，将 `NX_CAPTURE_DLL` 设为本仓库当前源码构建的可信 `nx_capture.dll` 绝对路径，运行 `cargo test -p nx-win native::probe -- --nocapture`。探测只打开测试线程自建的屏幕外窗口。未指定 DLL 时跳过，桌面、采集或硬件编码不可用时输出原因。旧版 DLL 可能缺少 `h264_last_ticks`。`capture_set_fence` 视为 ABI 2 可选扩展；缺失时稀疏窗口刷新会重建采集与编码器并强制关键帧。
 
 ## Python 实验入口与本地基准
 
@@ -45,3 +45,5 @@ cargo fmt --check
 | 屏幕外自建窗口 WGC / D3D11 / MFT | 20 | 76.74 | 383.83 | 331.15 | 333.87 | 108.97 | 74.13 |
 
 分位数从确认上一帧计至 Python 收完整帧，含等待新表面、编码和管道传输。屏幕外窗口更新稀疏，等待 150 毫秒后会请求刷新。此结果不能推算可见窗口帧率或手机端延迟。
+
+Phase B-5 的可见动画窗口 A/B 对比、原始样本与无头 Chromium WebCodecs 解码验证见 [BENCH_B5.md](BENCH_B5.md)。
