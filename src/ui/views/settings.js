@@ -15,7 +15,7 @@ window.NXSettingsContent = (()=>{
   }
   function relay(c) {
     const {data,esc,name,plan,icon}=c,excluded=new Set(data.settings.auto_relay_excluded||[]);
-    return `<div class="relay-account-list">${collection(c,'relay',data.accounts,a=>`<div class="relay-account-row collection-row"><span class="relay-account-identity"><span class="relay-account-name" title="${esc(name(a))} · ${esc(a.email)}">${esc(name(a))}</span><span class="badge">${esc(plan(a.plan))}</span></span>${c.selectionButton({label:name(a)+'参与自动接力',checked:!excluded.has(a.email),action:'auto-relay-account',email:a.email})}</div>`)}</div>`;
+    return `<div class="relay-account-list">${collection(c,'relay',data.accounts,a=>`<div class="relay-account-row collection-row"><span class="relay-account-identity"><span class="relay-account-name" title="${esc(a.email)}">${esc(name(a))}</span><span class="badge">${esc(plan(a.plan))}</span></span>${c.selectionButton({label:name(a)+'参与自动接力',checked:!excluded.has(a.email),action:'auto-relay-account',email:a.email})}</div>`)}</div>`;
   }
   function hotkeys(c) {
     const {data,ui,esc,name,hotkeyLabel}=c;
@@ -24,7 +24,7 @@ window.NXSettingsContent = (()=>{
       const conflict=!!h.shortcut&&h.registered===false&&!recording;
       const label=recording?'请按组合键':hotkeyLabel(h.shortcut);
       const hint=recording?'按组合键设置；Backspace 清除，Esc 取消':conflict?'快捷键已被占用，点击重新设置':'点击修改快捷键';
-      return `<div class="hotkey-row collection-row"><strong class="collection-name" title="${esc(a.email)}">${esc(name(a))}</strong><button type="button" class="keycap control control--small control--field ${recording?'recording':conflict?'conflict':!h.shortcut?'unset':''}" data-action="record-hotkey" data-email="${esc(a.email)}" aria-label="${esc(name(a)+'，'+label+'，'+hint)}" aria-describedby="hotkey-instructions" title="${esc(hint)}">${esc(label)}</button></div>`;
+      return `<div class="hotkey-row collection-row"><strong class="collection-name" title="${esc(a.email)}">${esc(name(a))}</strong><button type="button" class="keycap control control--small control--field ${recording?'recording':conflict?'conflict':!h.shortcut?'unset':''}" data-action="record-hotkey" data-email="${esc(a.email)}" aria-label="${esc(name(a)+'，'+label+'，'+hint)}" aria-describedby="hotkey-instructions"${conflict?' title="快捷键已被占用"':''}>${esc(label)}</button></div>`;
     })}</div><p id="hotkey-instructions" class="inline-help" aria-live="polite">${ui.recording?'按组合键 · Backspace 清除 · Esc 取消':'点击快捷键修改'}</p>`;
   }
   function earlyAnchor(c) {
@@ -53,7 +53,7 @@ window.NXSettingsContent = (()=>{
     return actionButton({content:confirming?'确认':icon('archive'),action:'resume-clear',size:'small',iconOnly:!confirming,
       tone:confirming?'danger':'neutral',confirmation:confirming,className:'resume-inline-clear',
       label:confirming?'确认清理已结束记录':'清理已结束记录',
-      title:confirming?'再次点击确认清理；进行中的接续会保留':'清理已结束记录',
+      title:confirming?'':'清理已结束记录',
       attrs:`aria-busy="${!!ui.resumeClearPending}" ${ui.resumeClearPending?'disabled':''}`});
   }
 
@@ -71,10 +71,10 @@ window.NXSettingsContent = (()=>{
     const compactTime=time;
     const retry=!subagent&&i.retry_action==='retry'&&i.revision;
     const ack=!subagent&&i.can_ack&&i.revision;
-    const result=retry||ack?actionButton({content:ack?'核对':'重试',action:ack?'ack-resume-task':'retry-resume-task',size:'small',tone:'danger',className:'resume-inline-retry',label:(ack?'核对未发送：':'重试接续：')+title,title:ack?'核对未发送':'重试接续',attrs:`data-revision="${esc(i.revision)}" data-value="${esc(i.thread_id)}"`}):esc(status);
-    const detail=reason?`<small class="resume-inline-reason">${esc(reason)}</small>`:'';
-    const hint=[title,i.state==='failed'?'接续失败':status,reason,i.remaining!=null?'剩余 '+i.remaining+' 次':'',compactTime,navigation].filter(Boolean).join(' · ');
-    return `<div class="resume-inline-row interaction-row${collection?' collection-row':''}${subagent?' is-subagent':''}"><button class="resume-inline-task control--embedded" ${target?`data-action="open-resume-task" data-value="${esc(target)}"`:'disabled'} aria-label="${esc(hint)}" title="${esc(hint)}"><i class="resume-inline-dot state-${stateClass}" aria-hidden="true"></i><span class="resume-inline-copy"><span class="resume-inline-title">${esc(title)}</span>${detail}</span><span class="resume-inline-time">${esc(compactTime)}</span></button><span class="resume-inline-result ${i.state==='failed'?'is-failed':''}">${result}</span></div>`;
+    const result=retry||ack?actionButton({content:ack?'核对':'重试',action:ack?'ack-resume-task':'retry-resume-task',size:'small',tone:'danger',className:'resume-inline-retry',label:(ack?'核对未发送：':'重试接续：')+title,attrs:`data-revision="${esc(i.revision)}" data-value="${esc(i.thread_id)}"`}):esc(status);
+    const detail=reason?`<small class="resume-inline-reason" title="${esc(reason)}">${esc(reason)}</small>`:'';
+    const hint=[title,i.state==='failed'?'接续失败':status,reason,compactTime,navigation].filter(Boolean).join(' · ');
+    return `<div class="resume-inline-row interaction-row${collection?' collection-row':''}${subagent?' is-subagent':''}"><button class="resume-inline-task control--embedded" ${target?`data-action="open-resume-task" data-value="${esc(target)}"`:'disabled'} aria-label="${esc(hint)}"${!target?` title="${subagent?'所属主任务未确认':'任务编号未确认'}"`:''}><i class="resume-inline-dot state-${stateClass}" aria-hidden="true"></i><span class="resume-inline-copy"><span class="resume-inline-title" title="${esc(title)}">${esc(title)}</span>${detail}</span><span class="resume-inline-time">${esc(compactTime)}</span></button><span class="resume-inline-result ${i.state==='failed'?'is-failed':''}">${result}</span></div>`;
   }
 
   function resumeHistory(c) {

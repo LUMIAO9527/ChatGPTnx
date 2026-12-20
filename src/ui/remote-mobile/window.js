@@ -205,6 +205,7 @@ export function windows(socket,command,note,requestWindows){
       const unsupported=!caps.extendedKeys&&!['Esc','Tab','Enter','Ctrl+C'].includes(b.dataset.key);
       b.disabled=!canType()||unsupported;
       if(unsupported)b.title='电脑端暂不支持';
+      else b.removeAttribute('title');
     }
 
   }

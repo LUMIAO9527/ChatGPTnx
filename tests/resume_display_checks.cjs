@@ -60,8 +60,8 @@ fs.mkdirSync(output, {recursive:true});
         const children=page.locator('.is-subagent');
         assert.equal(await children.count(),4);
         assert((await children.locator('.resume-inline-title').allTextContents()).every(text=>text.startsWith('后台子任务：')));
-        assert((await children.nth(0).locator('.resume-inline-task').getAttribute('title')).includes('该回合已处理，未重复操作'));
-        assert((await children.nth(3).locator('.resume-inline-task').getAttribute('title')).includes('结果未确认；已停止自动接续，请查看原任务'));
+        assert((await children.nth(0).locator('.resume-inline-reason').getAttribute('title')).includes('该回合已处理，未重复操作'));
+        assert((await children.nth(3).locator('.resume-inline-reason').getAttribute('title')).includes('结果未确认；已停止自动接续，请查看原任务'));
         assert.equal(await children.locator('[data-action="retry-resume-task"]').count(),0);
       });
       await page.evaluate(()=>{
@@ -83,13 +83,15 @@ fs.mkdirSync(output, {recursive:true});
         assert.equal(await button.isDisabled(),true);
         assert.equal(await button.getAttribute('data-action'),null);
         assert.equal(await button.getAttribute('data-value'),null);
-        assert((await button.getAttribute('title')).includes('所属主任务未确认，不能独立打开'));
+        assert.equal(await button.getAttribute('title'),'所属主任务未确认');
         await button.evaluate(element=>element.click());
         assert.equal(await page.evaluate(()=>window.resumeNavigationCalls.length),1);
       });
       await check(name('ordinary-task-keeps-own-navigation'),async()=>{
         await page.locator('[data-action="resume-page"][data-value="next"]').click();
         const button=page.locator('.resume-inline-row:not(.is-subagent) .resume-inline-task').first();
+        assert.equal(await button.getAttribute('title'),null);
+        assert.equal(await button.locator('.resume-inline-title').getAttribute('title'),await button.locator('.resume-inline-title').textContent());
         await button.click();
         await page.waitForFunction(()=>window.resumeNavigationCalls.length===2);
         assert.equal(await page.evaluate(()=>window.resumeNavigationCalls[1]),'ea10a953-d3a4-53b9-b010-6361794c2a22');
@@ -116,7 +118,7 @@ fs.mkdirSync(output, {recursive:true});
           await NXPreview.refresh();
         });
         assert.equal(await page.locator('.is-subagent [data-action="retry-resume-task"]').count(),0);
-        assert((await page.locator('.is-subagent .resume-inline-task').first().getAttribute('title')).includes('等待桌面连接恢复'));
+        assert((await page.locator('.is-subagent .resume-inline-reason').first().getAttribute('title')).includes('等待桌面连接恢复'));
       });
       await check(name('newly-skipped-child-has-specific-reason'),async()=>{
         await page.evaluate(async()=>{
@@ -125,7 +127,7 @@ fs.mkdirSync(output, {recursive:true});
           NXDemo.call=(method,...args)=>method==='get_resume_details'?structuredClone(details):call(method,...args);
           await NXPreview.refresh();
         });
-        assert((await page.locator('.is-subagent .resume-inline-task').first().getAttribute('title')).includes('后台子任务，不单独接续'));
+        assert((await page.locator('.is-subagent .resume-inline-reason').first().getAttribute('title')).includes('后台子任务，不单独接续'));
         assert.equal(await page.locator('.is-subagent [data-action="retry-resume-task"]').count(),0);
       });
       await load('resume-bridge-unavailable',appearance);

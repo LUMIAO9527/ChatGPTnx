@@ -96,7 +96,7 @@
     return fallback?`<template class="status-source" data-default="${esc(fallback)}"></template>`:'';
   }
   function wrapStatus(html,action='dismiss-status') {
-    return `<div class="status-notification">${html}${actionButton({content:icon('close'),action,size:'small',iconOnly:true,className:'status-dismiss',label:'收起状态提示',title:'收起提示，记录仍保留'})}</div>`;
+    return `<div class="status-notification">${html}${actionButton({content:icon('close'),action,size:'small',iconOnly:true,className:'status-dismiss',label:'收起状态提示',title:'收起状态提示'})}</div>`;
   }
   function selectStatus(surface){
     if(bridgeError)return {key:'bridge:'+bridgeId,bar:statusBar({text:'本地连接中断 · 点击重新连接',tone:'warning',action:'refresh-state'})};
@@ -156,6 +156,7 @@
     return hours>=24?`${Math.floor(hours/24)}天${hours%24}时`:hours?`${hours}时${minutes%60?`${minutes%60}分`:''}`:`${minutes}分`;
   }
   const dt=ts=>ts?new Date(ts*1000).toLocaleDateString('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit'}):'未提供';
+  const resetTitle=ts=>Number.isFinite(ts)?`重置时间 ${dateTime(ts)}`:'';
   const recordedDate=value=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value)?value.replaceAll('-','/'):null;
   const dateTime=ts=>new Date(ts*1000).toLocaleString('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
   function failure(a) {
@@ -176,7 +177,7 @@
       return `<div class="quota-failure quota-slot" role="group" aria-label="${esc(state.title)}">${icon('info')}<span class="quota-failure-copy"><strong>${esc(state.title)}</strong><small title="${esc(state.detail)}">${esc(state.detail)}</small></span>${retry&&state.action?`<button class="control control--large secondary" data-action="${state.action}" data-email="${esc(a.email)}" ${disabled()}>${esc(state.label)}</button>`:''}</div>`;
     }
     const duo=displayWindows(a).length>1;
-    return `<div class="quota-bars quota-slot ${duo?'duo':''}" aria-label="剩余额度">${displayWindows(a).slice(0,2).map(w=>`<div class="${100-w.used<=10?'low':''}"><div class="quota-bar-head" title="${esc(w.label)}剩余 ${remaining(w)}% · ${esc(reset(w.resets_at))}后重置"><span class="quota-label">${esc(w.label)}剩余</span><span class="reset mono" data-reset="${w.resets_at}" data-reset-compact>${compactReset(w.resets_at)}</span><b class="mono">${remaining(w)}%</b></div><div class="track"><span style="width:${remaining(w)}%"></span></div></div>`).join('')}</div>`;
+    return `<div class="quota-bars quota-slot ${duo?'duo':''}" aria-label="剩余额度">${displayWindows(a).slice(0,2).map(w=>`<div class="${100-w.used<=10?'low':''}"><div class="quota-bar-head"><span class="quota-label">${esc(w.label)}剩余</span><span class="reset mono" data-reset="${w.resets_at}" data-reset-compact title="${esc(resetTitle(w.resets_at))}">${compactReset(w.resets_at)}</span><b class="mono">${remaining(w)}%</b></div><div class="track"><span style="width:${remaining(w)}%"></span></div></div>`).join('')}</div>`;
   }
   const identity=accountIdentity;
   function accountCard(a, detail=false, note='') {
@@ -509,7 +510,7 @@
   const usageContent=()=>window.NXViews.usage(viewContext());
   function viewContext(){
     return {data,ui,config,api,refresh:()=>poll(true),esc,icon,tool,name,plan,now,duration,reset,compactReset,quotaValue,resetValue,
-      remaining,segmented,actionButton,selectionButton,switchButton,disabled,scopeUsage,math,metricsRow,countMarkup,short,durText,statuses,
+      remaining,resetTitle,segmented,actionButton,selectionButton,switchButton,disabled,scopeUsage,math,metricsRow,countMarkup,short,durText,statuses,
       link,settingsGroup,systemSettings,autoRelaySetting,taskContinuationSetting,
       notificationSettings,quotaSummary,accountChoice,statusBar,statusRegion,hotkeyLabel,dt,resumeContent,
       accountCard,accountRow,header,footer,relayButton,current,relay,age,creditValue,brandMark,avatar,accountIdentity};
@@ -574,7 +575,7 @@
         const pickIcon=waiting||picked?'close':exhausted?'clock':'baton';
         const actionArea=isCurrent?
           `<div class="detail-actions is-current"><button class="control control--large primary current-status" data-action="home" aria-label="当前使用，返回首页">${icon('check')}当前使用</button></div>`:
-          `<div class="detail-actions"><button class="control control--large primary" data-action="pick" ${attr} ${!waiting&&!picked&&(free||busy()||data.login||data.adding||data.reauth)?'disabled':''} aria-pressed="${waiting||picked}" title="${exhausted&&!waiting&&!free?'额度恢复并核验后自动接力':pickLabel}">${icon(pickIcon)}${pickLabel}</button><button class="control control--large secondary" data-action="switch" ${attr} ${busy()||data.login||data.adding?'disabled':''}>切换到此账号 ${icon('arrow')}</button></div>`;
+          `<div class="detail-actions"><button class="control control--large primary" data-action="pick" ${attr} ${!waiting&&!picked&&(free||busy()||data.login||data.adding||data.reauth)?'disabled':''} aria-pressed="${waiting||picked}" ${exhausted&&!waiting&&!free?'title="额度恢复后自动接力"':''}>${icon(pickIcon)}${pickLabel}</button><button class="control control--large secondary" data-action="switch" ${attr} ${busy()||data.login||data.adding?'disabled':''}>切换到此账号 ${icon('arrow')}</button></div>`;
         const archive=isCurrent?`<button class="danger-row unavailable" disabled title="切换到其他账号后可归档">${icon('archive')}归档账号</button>`:`<button class="danger-row" data-action="remove" ${attr}>${icon('archive')}归档账号</button>`;
         body=`${accountCard(a,true,isCurrent?'正在使用':'')}${actionArea}<div class="detail-compact"><button class="link-row detail-item detail-usage" data-action="usage-account" ${attr}>${icon('chart')}<span>个人用量</span>${icon('chevron')}</button>${window.NXEditors.account(viewContext(),a)}${resetCredits(a)}${window.NXVault.row(viewContext(),a)}<div class="detail-archive">${archive}<div class="detail-expiry-note">${esc(expiryNote)}</div></div></div>`;
         cls=`detail-body ${isCurrent?'is-current':''} has-credits${ui.resetExpanded.has(a.email)?' reset-expanded':''}${ui.vaultExpanded.has(a.email)?' vault-expanded':''}`;break;}
@@ -1473,7 +1474,6 @@
     if(ui.page==='remote')window.NXRemote.tick(remoteContext(),sheet);
     for(const el of app.querySelectorAll('[data-reset]')){
       const ts=Number(el.dataset.reset);el.textContent=el.hasAttribute('data-reset-compact')?compactReset(ts):reset(ts);
-      if(el.hasAttribute('data-reset-compact'))el.title=reset(ts)+'后重置';
     }
     const sig=data.accounts.map(a=>`${a.email}:${valid(a)}`).join('|');if(sig!==freshSignature){freshSignature=sig;renderHome();}
   },1000);

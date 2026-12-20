@@ -89,7 +89,7 @@ fs.mkdirSync(output, {recursive:true});
         assert.equal(await rows.nth(3).locator('[data-action="retry-resume-task"]').count(),0);
         assert.equal(await skipped.locator('.state-skipped').count(),1);
         assert.equal(await skipped.locator('[data-action="retry-resume-task"]').count(),0);
-        assert((await skipped.locator('.resume-inline-task').getAttribute('title'))
+        assert((await skipped.locator('.resume-inline-reason').getAttribute('title'))
           .includes('外部工具正在自行选号，已避让'));
         const reason=skipped.locator('.resume-inline-reason');
         assert(await reason.evaluate(element=>{

@@ -143,12 +143,10 @@ window.NXRemote = (() => {
   function view() {
     const {enabled, devices, sharing} = state;
     const controlling = !!sharing?.control;
-    const powerTitle = controlling ? '正在操控 '+esc(sharing.window)+' · 点击暂停远程连接'
-      : enabled ? '点击暂停远程连接' : '点击恢复远程连接';
     const locked = running || desktopStatus()==='switching' ? 'disabled' : '';
     const headActions = `<button type="button" class="remote-power" data-action="remote-toggle"
       data-enabled="${enabled}" aria-pressed="${enabled}" aria-label="${enabled?'暂停':'恢复'}远程连接"
-      data-controlling="${controlling}" title="${powerTitle}" ${locked}>
+      data-controlling="${controlling}" title="${enabled?'暂停':'恢复'}远程连接" ${locked}>
       <i class="remote-power-dot" aria-hidden="true"></i>${controlling?'操控中':enabled?'已开启':'已暂停'}</button>`;
     const base = {headActions, cls:'remote-body'};
     const active = sharing && devices.find(d=>sharing.id ? d.id===sharing.id : d.name===sharing.name);
@@ -185,7 +183,7 @@ window.NXRemote = (() => {
       <span class="sr-only" id="remote-permissions">${permission}</span>
       <div class="remote-decisions">
         <button type="button" data-action="remote-deny" ${attr}>拒绝</button>
-        <button type="button" data-action="remote-allow" aria-describedby="remote-permissions" title="${permission}" ${attr}>允许</button>
+        <button type="button" data-action="remote-allow" aria-describedby="remote-permissions" title="允许手机查看并操控窗口和整个屏幕" ${attr}>允许</button>
       </div>
     </section>`;
   }
