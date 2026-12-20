@@ -18,5 +18,6 @@ pub use bridge::{bridge_adapter_js, Bridge, MethodSpec, ParamSpec, ParamType, ME
 pub use orca_read::{valid_profile_id, OrcaRead, OrcaReadError, ProfileState};
 pub use service::{CancelOutcome, CancelToken, CommandError, FocusGuard, Service, StaleResult};
 pub use sqlite_ro::{
-    ReadOnlyConnection, SqlRow, SqlValue, SqliteError, SqliteLibrary, SqliteRead, Winsqlite3,
+    ReadOnlyConnection, SqlRow, SqlValue, SqliteError, SqliteLibrary, SqliteRead,
+    SqliteReadSession, Winsqlite3,
 };

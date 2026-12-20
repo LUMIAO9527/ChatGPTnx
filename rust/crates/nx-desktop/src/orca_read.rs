@@ -8,7 +8,7 @@
 //! reuse `nx-continuation` and persist only in this application's own store.
 
 use crate::ports::{empty_agent_usage_report, OrcaReadPort, PortError};
-use crate::sqlite_ro::{SqlRow, SqlValue, SqliteError, SqliteRead, Winsqlite3};
+use crate::sqlite_ro::{SqlRow, SqlValue, SqliteError, SqliteRead, SqliteReadSession, Winsqlite3};
 use nx_continuation::held_notice::{
     evaluate_held_notice, CommandReceipt, HeldNotice, HeldNoticeColumns, HeldNoticeInput, QueueCard,
 };
@@ -532,6 +532,16 @@ pub struct ResumeSnapshot {
     pub self_managed: bool,
 }
 
+struct HeldNoticeCheck<'a> {
+    session: &'a dyn SqliteReadSession,
+    session_id: &'a str,
+    epoch: &'a str,
+    item: &'a Json,
+    fence: i64,
+    schema: &'a DomainSchema,
+    bounds: Option<&'a UsageLimitBounds>,
+}
+
 /// Read-only Orca integration.
 #[derive(Clone)]
 pub struct OrcaRead {
@@ -607,6 +617,14 @@ impl OrcaRead {
         self.with_store_dir(store_dir)
     }
 
+    /// Explicitly disable continuation-store access for this reader. Useful
+    /// when only read-only Orca state is requested and no NX data directory
+    /// should be touched.
+    pub fn without_store(mut self) -> Self {
+        self.store_dir = None;
+        self
+    }
+
     pub fn with_sqlite(mut self, sqlite: Rc<dyn SqliteRead>) -> Self {
         self.sqlite = sqlite;
         self
@@ -621,33 +639,31 @@ impl OrcaRead {
         resolve_orca_root(self.root.as_deref())
     }
 
-    fn query(
+    fn query_in(
         &self,
-        db: &Path,
+        session: &dyn SqliteReadSession,
         sql: &str,
         params: &[SqlValue],
     ) -> Result<Vec<SqlRow>, OrcaReadError> {
-        self.sqlite
-            .query(db, sql, params)
+        session
+            .query(sql, params)
             .map_err(OrcaReadError::from_sqlite)
     }
 
-    fn require_table(
+    fn require_table_in(
         &self,
-        db: &Path,
+        session: &dyn SqliteReadSession,
         table: &str,
         required: &[&str],
     ) -> Result<BTreeSet<String>, OrcaReadError> {
-        if !self
-            .sqlite
-            .table_exists(db, table)
+        if !session
+            .table_exists(table)
             .map_err(OrcaReadError::from_sqlite)?
         {
             return Err(OrcaReadError::Schema(format!("missing table: {table}")));
         }
-        let columns = self
-            .sqlite
-            .table_columns(db, table)
+        let columns = session
+            .table_columns(table)
             .map_err(OrcaReadError::from_sqlite)?;
         for column in required {
             if !columns.contains(*column) {
@@ -659,19 +675,63 @@ impl OrcaRead {
         Ok(columns)
     }
 
-    fn probe_selected(
+    fn probe_selected_in(
         &self,
-        db: &Path,
+        session: &dyn SqliteReadSession,
         tables: &[(&str, &[&str])],
     ) -> Result<BTreeMap<String, BTreeSet<String>>, OrcaReadError> {
         let mut result = BTreeMap::new();
         for (table, required) in tables {
             result.insert(
                 (*table).to_owned(),
-                self.require_table(db, table, required)?,
+                self.require_table_in(session, table, required)?,
             );
         }
         Ok(result)
+    }
+
+    fn with_session<T>(
+        &self,
+        db: &Path,
+        operation: impl FnOnce(&dyn SqliteReadSession) -> Result<T, OrcaReadError>,
+    ) -> Result<T, OrcaReadError> {
+        let session = self
+            .sqlite
+            .open_session(db)
+            .map_err(OrcaReadError::from_sqlite)?;
+        match operation(session.as_ref()) {
+            Ok(value) => {
+                session.commit().map_err(OrcaReadError::from_sqlite)?;
+                Ok(value)
+            }
+            Err(error) => {
+                let _ = session.rollback();
+                Err(error)
+            }
+        }
+    }
+
+    fn with_journal_session<T>(
+        &self,
+        db: &Path,
+        operation: impl FnOnce(&dyn SqliteReadSession) -> Result<T, OrcaJournalError>,
+    ) -> Result<T, OrcaJournalError> {
+        let session = self
+            .sqlite
+            .open_session(db)
+            .map_err(|error| OrcaJournalError::from(OrcaReadError::from_sqlite(error)))?;
+        match operation(session.as_ref()) {
+            Ok(value) => {
+                session
+                    .commit()
+                    .map_err(|error| OrcaJournalError::from(OrcaReadError::from_sqlite(error)))?;
+                Ok(value)
+            }
+            Err(error) => {
+                let _ = session.rollback();
+                Err(error)
+            }
+        }
     }
 
     pub fn active_profile_id(&self) -> Result<String, OrcaReadError> {
@@ -707,56 +767,59 @@ impl OrcaRead {
             .join("profiles")
             .join(&profile_id)
             .join("profile-state.db");
-        self.require_table(&db, "profile_state_documents", &["domain", "payload"])?;
-        let rows = self.query(
-            &db,
-            "SELECT domain, payload FROM profile_state_documents WHERE domain IN (?1, ?2, ?3, ?4, ?5)",
-            &[
-                SqlValue::Text("settings".to_owned()),
-                SqlValue::Text("bots".to_owned()),
-                SqlValue::Text("folderWorkspaces".to_owned()),
-                SqlValue::Text("worktreeMeta".to_owned()),
-                SqlValue::Text("worktreeMetaByIdentity".to_owned()),
-            ],
-        )?;
-        let mut documents: BTreeMap<String, String> = BTreeMap::new();
-        for row in rows {
-            let domain = row
-                .str("domain")
-                .ok_or_else(|| OrcaReadError::Schema("profile domain is not text".to_owned()))?;
-            let payload = row
-                .str("payload")
-                .ok_or_else(|| OrcaReadError::Schema("profile payload is not text".to_owned()))?;
-            documents.insert(domain.to_owned(), payload.to_owned());
-        }
-        let settings = match documents.get("settings") {
-            Some(raw) => parse_json_object(raw, "settings")?,
-            None => Json::object([] as [(&str, Json); 0]),
-        };
-        let automatic_account_switching = match settings.get("automaticAccountSwitching") {
-            None => false,
-            Some(Json::Bool(value)) => *value,
-            Some(_) => {
-                return Err(OrcaReadError::Schema(
-                    "settings.automaticAccountSwitching must be a boolean".to_owned(),
-                ))
+        self.with_session(&db, |session| {
+            self.require_table_in(session, "profile_state_documents", &["domain", "payload"])?;
+            let rows = self.query_in(
+                session,
+                "SELECT domain, payload FROM profile_state_documents \
+                 WHERE domain IN (?1, ?2, ?3, ?4, ?5)",
+                &[
+                    SqlValue::Text("settings".to_owned()),
+                    SqlValue::Text("bots".to_owned()),
+                    SqlValue::Text("folderWorkspaces".to_owned()),
+                    SqlValue::Text("worktreeMeta".to_owned()),
+                    SqlValue::Text("worktreeMetaByIdentity".to_owned()),
+                ],
+            )?;
+            let mut documents: BTreeMap<String, String> = BTreeMap::new();
+            for row in rows {
+                let domain = row.str("domain").ok_or_else(|| {
+                    OrcaReadError::Schema("profile domain is not text".to_owned())
+                })?;
+                let payload = row.str("payload").ok_or_else(|| {
+                    OrcaReadError::Schema("profile payload is not text".to_owned())
+                })?;
+                documents.insert(domain.to_owned(), payload.to_owned());
             }
-        };
-        let bots = required_array_document(&documents, "bots")?;
-        let folder_workspaces = required_array_document(&documents, "folderWorkspaces")?;
-        let worktree_meta = required_object_document(&documents, "worktreeMeta")?;
-        let worktree_meta_by_identity = match documents.get("worktreeMetaByIdentity") {
-            Some(raw) => parse_json_object(raw, "worktreeMetaByIdentity")?,
-            None => Json::object([] as [(&str, Json); 0]),
-        };
-        Ok(ProfileState {
-            profile_id,
-            settings,
-            automatic_account_switching,
-            bots,
-            folder_workspaces,
-            worktree_meta,
-            worktree_meta_by_identity,
+            let settings = match documents.get("settings") {
+                Some(raw) => parse_json_object(raw, "settings")?,
+                None => Json::object([] as [(&str, Json); 0]),
+            };
+            let automatic_account_switching = match settings.get("automaticAccountSwitching") {
+                None => false,
+                Some(Json::Bool(value)) => *value,
+                Some(_) => {
+                    return Err(OrcaReadError::Schema(
+                        "settings.automaticAccountSwitching must be a boolean".to_owned(),
+                    ))
+                }
+            };
+            let bots = required_array_document(&documents, "bots")?;
+            let folder_workspaces = required_array_document(&documents, "folderWorkspaces")?;
+            let worktree_meta = required_object_document(&documents, "worktreeMeta")?;
+            let worktree_meta_by_identity = match documents.get("worktreeMetaByIdentity") {
+                Some(raw) => parse_json_object(raw, "worktreeMetaByIdentity")?,
+                None => Json::object([] as [(&str, Json); 0]),
+            };
+            Ok(ProfileState {
+                profile_id: profile_id.clone(),
+                settings,
+                automatic_account_switching,
+                bots,
+                folder_workspaces,
+                worktree_meta,
+                worktree_meta_by_identity,
+            })
         })
     }
 
@@ -786,19 +849,25 @@ impl OrcaRead {
 
     pub fn probe_domain_schema(&self) -> Result<DomainSchema, OrcaReadError> {
         let root = self.root()?;
-        self.probe_domain_path(&root.join("agent-session-domain.db"))
+        let db = root.join("agent-session-domain.db");
+        self.with_session(&db, |session| {
+            self.probe_schema_in(session, DOMAIN_REQUIRED, true)
+        })
     }
 
-    fn probe_domain_path(&self, db: &Path) -> Result<DomainSchema, OrcaReadError> {
-        let tables = self.probe_selected(db, DOMAIN_REQUIRED)?;
-        let ended_turn_counts = self
-            .sqlite
-            .table_exists(db, "journal_ended_turn_counts")
+    fn probe_schema_in(
+        &self,
+        session: &dyn SqliteReadSession,
+        required_tables: &[(&str, &[&str])],
+        probe_json: bool,
+    ) -> Result<DomainSchema, OrcaReadError> {
+        let tables = self.probe_selected_in(session, required_tables)?;
+        let ended_turn_counts = session
+            .table_exists("journal_ended_turn_counts")
             .map_err(OrcaReadError::from_sqlite)?;
         if ended_turn_counts {
-            let columns = self
-                .sqlite
-                .table_columns(db, "journal_ended_turn_counts")
+            let columns = session
+                .table_columns("journal_ended_turn_counts")
                 .map_err(OrcaReadError::from_sqlite)?;
             for required in ["session_id", "epoch", "count"] {
                 if !columns.contains(required) {
@@ -848,74 +917,21 @@ impl OrcaRead {
             ),
             tables,
         };
-        // Probe JSON capability on the same database; callers that rely on
-        // JSON SQLite functions must fail closed if it is unavailable.
-        let _ = self
-            .sqlite
-            .has_json_extract(db)
-            .map_err(OrcaReadError::from_sqlite)?;
+        if probe_json {
+            // Probe JSON capability on this same connection/transaction;
+            // callers relying on JSON functions fail closed when unavailable.
+            let _ = session
+                .has_json_extract()
+                .map_err(OrcaReadError::from_sqlite)?;
+        }
         Ok(schema)
     }
 
-    fn probe_journal_schema(&self, db: &Path) -> Result<DomainSchema, OrcaReadError> {
-        let tables = self.probe_selected(db, JOURNAL_REQUIRED)?;
-        let ended_turn_counts = self
-            .sqlite
-            .table_exists(db, "journal_ended_turn_counts")
-            .map_err(OrcaReadError::from_sqlite)?;
-        if ended_turn_counts {
-            let columns = self
-                .sqlite
-                .table_columns(db, "journal_ended_turn_counts")
-                .map_err(OrcaReadError::from_sqlite)?;
-            for required in ["session_id", "epoch", "count"] {
-                if !columns.contains(required) {
-                    return Err(OrcaReadError::Schema(format!(
-                        "missing column: journal_ended_turn_counts.{required}"
-                    )));
-                }
-            }
-        }
-        Ok(DomainSchema {
-            ended_turn_counts,
-            items_sequence: column_has(&tables, "journal_items", "sequence"),
-            items_signed_out: column_has(&tables, "journal_items", "signed_out"),
-            attempts_attempt_sequence: column_has(
-                &tables,
-                "journal_submission_attempts",
-                "attempt_sequence",
-            ),
-            attempts_attempt_index: column_has(
-                &tables,
-                "journal_submission_attempts",
-                "attempt_index",
-            ),
-            attempts_submitted_at: column_has(
-                &tables,
-                "journal_submission_attempts",
-                "submitted_at",
-            ),
-            attempts_steer_turn_item_id: column_has(
-                &tables,
-                "journal_submission_attempts",
-                "steer_turn_item_id",
-            ),
-            attempts_signed_out: column_has(&tables, "journal_submission_attempts", "signed_out"),
-            attempts_payload_json: column_has(
-                &tables,
-                "journal_submission_attempts",
-                "payload_json",
-            ),
-            cards_revision: column_has(&tables, "journal_queue_cards", "revision"),
-            cards_payload_json: column_has(&tables, "journal_queue_cards", "payload_json"),
-            receipts_method: column_has(&tables, "agent_session_command_receipts", "method"),
-            receipts_accepted_at: column_has(
-                &tables,
-                "agent_session_command_receipts",
-                "accepted_at",
-            ),
-            tables,
-        })
+    fn probe_journal_schema_in(
+        &self,
+        session: &dyn SqliteReadSession,
+    ) -> Result<DomainSchema, OrcaReadError> {
+        self.probe_schema_in(session, JOURNAL_REQUIRED, false)
     }
 
     pub fn submission_session(
@@ -925,46 +941,48 @@ impl OrcaRead {
     ) -> Result<String, OrcaReadError> {
         let root = self.root()?;
         let db = root.join("agent-session-domain.db");
-        self.require_table(
-            &db,
-            "journal_submission_attempts",
-            &[
-                "session_id",
-                "epoch",
-                "codex_thread_id",
-                "codex_turn_id",
-                "current",
-                "dispatch_state",
-            ],
-        )?;
-        self.require_table(&db, "journal_chat_state", &["session_id", "epoch"])?;
-        self.require_table(&db, "agent_session_records", &["session_id"])?;
-        let rows = self.query(
-            &db,
-            "SELECT DISTINCT a.session_id AS session_id \
-             FROM journal_submission_attempts a \
-             JOIN journal_chat_state USING(session_id, epoch) \
-             JOIN agent_session_records r USING(session_id) \
-             WHERE a.codex_thread_id=?1 AND a.codex_turn_id=?2 \
-               AND a.current=1 AND a.dispatch_state='accepted'",
-            &[
-                SqlValue::Text(thread_id.to_owned()),
-                SqlValue::Text(turn_id.to_owned()),
-            ],
-        )?;
-        let sessions: BTreeSet<String> = rows
-            .iter()
-            .filter_map(|row| row.str("session_id").map(str::to_owned))
-            .collect();
-        match sessions.len() {
-            1 => Ok(sessions.into_iter().next().unwrap_or_default()),
-            0 => Err(OrcaReadError::NotFound(
-                "no accepted submission attribution".to_owned(),
-            )),
-            _ => Err(OrcaReadError::Ambiguous(
-                "duplicate ownership attribution".to_owned(),
-            )),
-        }
+        self.with_session(&db, |session| {
+            self.require_table_in(
+                session,
+                "journal_submission_attempts",
+                &[
+                    "session_id",
+                    "epoch",
+                    "codex_thread_id",
+                    "codex_turn_id",
+                    "current",
+                    "dispatch_state",
+                ],
+            )?;
+            self.require_table_in(session, "journal_chat_state", &["session_id", "epoch"])?;
+            self.require_table_in(session, "agent_session_records", &["session_id"])?;
+            let rows = self.query_in(
+                session,
+                "SELECT DISTINCT a.session_id AS session_id \
+                 FROM journal_submission_attempts a \
+                 JOIN journal_chat_state USING(session_id, epoch) \
+                 JOIN agent_session_records r USING(session_id) \
+                 WHERE a.codex_thread_id=?1 AND a.codex_turn_id=?2 \
+                   AND a.current=1 AND a.dispatch_state='accepted'",
+                &[
+                    SqlValue::Text(thread_id.to_owned()),
+                    SqlValue::Text(turn_id.to_owned()),
+                ],
+            )?;
+            let sessions: BTreeSet<String> = rows
+                .iter()
+                .filter_map(|row| row.str("session_id").map(str::to_owned))
+                .collect();
+            match sessions.len() {
+                1 => Ok(sessions.into_iter().next().unwrap_or_default()),
+                0 => Err(OrcaReadError::NotFound(
+                    "no accepted submission attribution".to_owned(),
+                )),
+                _ => Err(OrcaReadError::Ambiguous(
+                    "duplicate ownership attribution".to_owned(),
+                )),
+            }
+        })
     }
 
     fn dispatch_ownership_checked(
@@ -973,30 +991,32 @@ impl OrcaRead {
     ) -> Result<DispatchOwnership, OrcaReadError> {
         let root = self.root()?;
         let db = root.join("orchestration.db");
-        self.require_table(
-            &db,
-            "dispatch_contexts",
-            &["assignee_orca_session_id", "status", "completed_at"],
-        )?;
-        let rows = self.query(
-            &db,
-            "SELECT COALESCE(status,'') AS status, completed_at AS completed_at \
-             FROM dispatch_contexts WHERE assignee_orca_session_id=?1",
-            &[SqlValue::Text(session_id.to_owned())],
-        )?;
-        let contexts: Vec<DispatchContextRow> = rows
-            .iter()
-            .map(|row| DispatchContextRow {
-                status: row.string_or("status", ""),
-                completed_at: match row.get("completed_at") {
-                    None | Some(SqlValue::Null) => None,
-                    Some(SqlValue::Integer(value)) => Some(*value as f64),
-                    Some(SqlValue::Real(value)) => Some(*value),
-                    Some(_) => Some(1.0),
-                },
-            })
-            .collect();
-        Ok(classify_dispatch_rows(&contexts))
+        self.with_session(&db, |session| {
+            self.require_table_in(
+                session,
+                "dispatch_contexts",
+                &["assignee_orca_session_id", "status", "completed_at"],
+            )?;
+            let rows = self.query_in(
+                session,
+                "SELECT COALESCE(status,'') AS status, completed_at AS completed_at \
+                 FROM dispatch_contexts WHERE assignee_orca_session_id=?1",
+                &[SqlValue::Text(session_id.to_owned())],
+            )?;
+            let contexts: Vec<DispatchContextRow> = rows
+                .iter()
+                .map(|row| DispatchContextRow {
+                    status: row.string_or("status", ""),
+                    completed_at: match row.get("completed_at") {
+                        None | Some(SqlValue::Null) => None,
+                        Some(SqlValue::Integer(value)) => Some(*value as f64),
+                        Some(SqlValue::Real(value)) => Some(*value),
+                        Some(_) => Some(1.0),
+                    },
+                })
+                .collect();
+            Ok(classify_dispatch_rows(&contexts))
+        })
     }
 
     /// Classify dispatch ownership. Missing SQLite itself is an explicit
@@ -1087,32 +1107,38 @@ impl OrcaRead {
         }
         let root = self.root()?;
         let orchestration = root.join("orchestration.db");
-        self.require_table(
-            &orchestration,
-            "dispatch_contexts",
-            &["assignee_orca_session_id", "status", "completed_at"],
-        )?;
-        self.require_table(&orchestration, "bot_conversation_acts_for", &["session_id"])?;
-        let acts = !self
-            .query(
-                &orchestration,
-                "SELECT 1 FROM bot_conversation_acts_for WHERE session_id=?1 LIMIT 1",
-                &[SqlValue::Text(session_id.to_owned())],
-            )?
-            .is_empty();
+        let acts = self.with_session(&orchestration, |session| {
+            self.require_table_in(
+                session,
+                "dispatch_contexts",
+                &["assignee_orca_session_id", "status", "completed_at"],
+            )?;
+            self.require_table_in(session, "bot_conversation_acts_for", &["session_id"])?;
+            Ok(!self
+                .query_in(
+                    session,
+                    "SELECT 1 FROM bot_conversation_acts_for \
+                     WHERE session_id=?1 LIMIT 1",
+                    &[SqlValue::Text(session_id.to_owned())],
+                )?
+                .is_empty())
+        })?;
         let domain = root.join("agent-session-domain.db");
-        self.require_table(
-            &domain,
-            "journal_connector_replies",
-            &["session_id", "sent_at"],
-        )?;
-        let pending_reply = !self
-            .query(
-                &domain,
-                "SELECT 1 FROM journal_connector_replies WHERE session_id=?1 AND sent_at IS NULL LIMIT 1",
-                &[SqlValue::Text(session_id.to_owned())],
-            )?
-            .is_empty();
+        let pending_reply = self.with_session(&domain, |session| {
+            self.require_table_in(
+                session,
+                "journal_connector_replies",
+                &["session_id", "sent_at"],
+            )?;
+            Ok(!self
+                .query_in(
+                    session,
+                    "SELECT 1 FROM journal_connector_replies \
+                     WHERE session_id=?1 AND sent_at IS NULL LIMIT 1",
+                    &[SqlValue::Text(session_id.to_owned())],
+                )?
+                .is_empty())
+        })?;
         let links = workspace_links(&profile, session_id);
         let connector_claim = record.get("connectorClaim").is_some_and(Json::truthy);
         let external_link = links
@@ -1160,14 +1186,25 @@ impl OrcaRead {
     pub fn pending_card(&self, session_id: &str, epoch: &str) -> Result<bool, OrcaReadError> {
         let root = self.root()?;
         let db = root.join("agent-session-domain.db");
-        self.require_table(
-            &db,
+        self.with_session(&db, |session| {
+            self.pending_card_in(session, session_id, epoch)
+        })
+    }
+
+    fn pending_card_in(
+        &self,
+        session: &dyn SqliteReadSession,
+        session_id: &str,
+        epoch: &str,
+    ) -> Result<bool, OrcaReadError> {
+        self.require_table_in(
+            session,
             "journal_queue_cards",
             &["session_id", "epoch", "state"],
         )?;
         Ok(!self
-            .query(
-                &db,
+            .query_in(
+                session,
                 "SELECT 1 FROM journal_queue_cards \
                  WHERE session_id=?1 AND epoch=?2 \
                    AND COALESCE(state,'') NOT IN ('dispatched','withdrawn') LIMIT 1",
@@ -1189,8 +1226,22 @@ impl OrcaRead {
     ) -> Result<Option<HeldNotice>, OrcaJournalError> {
         let root = self.root().map_err(OrcaJournalError::from)?;
         let db = root.join("agent-session-domain.db");
+        self.with_journal_session(&db, |session| {
+            self.idle_journal_in(session, session_id, epoch, item, fence, notice)
+        })
+    }
+
+    fn idle_journal_in(
+        &self,
+        session: &dyn SqliteReadSession,
+        session_id: &str,
+        epoch: &str,
+        item: &Json,
+        fence: i64,
+        notice: bool,
+    ) -> Result<Option<HeldNotice>, OrcaJournalError> {
         let schema = self
-            .probe_journal_schema(&db)
+            .probe_journal_schema_in(session)
             .map_err(OrcaJournalError::from)?;
         let thread_id = item
             .str_at("thread_id")
@@ -1251,8 +1302,8 @@ impl OrcaRead {
              ORDER BY original.ordinal"
         );
         let rows = self
-            .query(
-                &db,
+            .query_in(
+                session,
                 &sql,
                 &[
                     SqlValue::Text(session_id.to_owned()),
@@ -1279,39 +1330,43 @@ impl OrcaRead {
             return Err(OrcaJournalError::Excluded("orca_new_input".to_owned()));
         }
         let mut bounds: Option<UsageLimitBounds> = None;
-        if limited && rows.len() > 1 {
-            let bounds_value = self
-                .usage_limit_bounds_checked(session_id, epoch, thread_id, turn_id, Some(fence))
-                .map_err(|error| match error {
-                    OrcaJournalError::Excluded(code) => OrcaJournalError::Excluded(code),
-                    other => other,
-                })?;
-            if first >= bounds_value.opened_ordinal {
-                return Err(OrcaJournalError::Excluded("orca_new_input".to_owned()));
-            }
-            for row in rows.iter().skip(1) {
-                let ordinal = row
-                    .int("original_ordinal")
-                    .ok_or_else(|| OrcaJournalError::Excluded("orca_schema_drift".to_owned()))?;
-                let item_id = row.str("item_id").unwrap_or("").to_owned();
-                let target = row.str("steer_turn_item_id");
-                let scope_id = row.str("turn_scope");
-                let owner_fence = row.int("owner_fence");
-                if !(bounds_value.opened_ordinal < ordinal
-                    && ordinal < bounds_value.failed_ordinal
-                    && target == scope_id
-                    && target == Some(bounds_value.cut.turn_item_id.as_str())
-                    && owner_fence == Some(fence))
-                {
+        if limited {
+            let bounds_value = self.usage_limit_bounds_in(
+                session,
+                session_id,
+                epoch,
+                thread_id,
+                turn_id,
+                Some(fence),
+            )?;
+            if rows.len() > 1 {
+                if first >= bounds_value.opened_ordinal {
                     return Err(OrcaJournalError::Excluded("orca_new_input".to_owned()));
                 }
-                owned.insert((ordinal, item_id));
+                for row in rows.iter().skip(1) {
+                    let ordinal = row.int("original_ordinal").ok_or_else(|| {
+                        OrcaJournalError::Excluded("orca_schema_drift".to_owned())
+                    })?;
+                    let item_id = row.str("item_id").unwrap_or("").to_owned();
+                    let target = row.str("steer_turn_item_id");
+                    let scope_id = row.str("turn_scope");
+                    let owner_fence = row.int("owner_fence");
+                    if !(bounds_value.opened_ordinal < ordinal
+                        && ordinal < bounds_value.failed_ordinal
+                        && target == scope_id
+                        && target == Some(bounds_value.cut.turn_item_id.as_str())
+                        && owner_fence == Some(fence))
+                    {
+                        return Err(OrcaJournalError::Excluded("orca_new_input".to_owned()));
+                    }
+                    owned.insert((ordinal, item_id));
+                }
             }
             bounds = Some(bounds_value);
         }
         let users = self
-            .query(
-                &db,
+            .query_in(
+                session,
                 "SELECT ordinal, item_id FROM journal_items \
                  WHERE session_id=?1 AND epoch=?2 AND message_role='user' AND ordinal>=?3",
                 &[
@@ -1331,11 +1386,11 @@ impl OrcaRead {
             }
         }
         let queued = self
-            .pending_card(session_id, epoch)
+            .pending_card_in(session, session_id, epoch)
             .map_err(OrcaJournalError::from)?;
         let live = self
-            .query(
-                &db,
+            .query_in(
+                session,
                 "SELECT 1 FROM journal_items \
                  WHERE session_id=?1 AND epoch=?2 AND live_work LIMIT 1",
                 &[
@@ -1386,8 +1441,8 @@ impl OrcaRead {
         }
         if schema.ended_turn_counts {
             let ended = self
-                .query(
-                    &db,
+                .query_in(
+                    session,
                     "SELECT 1 FROM journal_ended_turn_counts \
                      WHERE session_id=?1 AND epoch=?2 AND count<=0 LIMIT 1",
                     &[
@@ -1409,7 +1464,15 @@ impl OrcaRead {
             }
         }
         let held = if queued && notice {
-            self.held_notice_checked(session_id, epoch, item, fence, &schema, bounds.as_ref())?
+            self.held_notice_in(HeldNoticeCheck {
+                session,
+                session_id,
+                epoch,
+                item,
+                fence,
+                schema: &schema,
+                bounds: bounds.as_ref(),
+            })?
         } else {
             None
         };
@@ -1440,21 +1503,35 @@ impl OrcaRead {
     ) -> Result<Option<HeldNotice>, OrcaJournalError> {
         let root = self.root().map_err(OrcaJournalError::from)?;
         let db = root.join("agent-session-domain.db");
-        let schema = self
-            .probe_journal_schema(&db)
-            .map_err(OrcaJournalError::from)?;
-        self.held_notice_checked(session_id, epoch, item, fence, &schema, None)
+        self.with_journal_session(&db, |session| {
+            let schema = self
+                .probe_journal_schema_in(session)
+                .map_err(OrcaJournalError::from)?;
+            self.held_notice_in(HeldNoticeCheck {
+                session,
+                session_id,
+                epoch,
+                item,
+                fence,
+                schema: &schema,
+                bounds: None,
+            })
+        })
     }
 
-    fn held_notice_checked(
+    fn held_notice_in(
         &self,
-        session_id: &str,
-        epoch: &str,
-        item: &Json,
-        fence: i64,
-        schema: &DomainSchema,
-        bounds: Option<&UsageLimitBounds>,
+        check: HeldNoticeCheck<'_>,
     ) -> Result<Option<HeldNotice>, OrcaJournalError> {
+        let HeldNoticeCheck {
+            session,
+            session_id,
+            epoch,
+            item,
+            fence,
+            schema,
+            bounds,
+        } = check;
         if item.str_at("failure_kind") != Some("usage_limit")
             || !matches!(item.str_at("source"), Some("auto-limit" | "manual"))
             || item.str_at("operation_id").is_none_or(str::is_empty)
@@ -1469,11 +1546,9 @@ impl OrcaRead {
         if !columns.all_present() {
             return Ok(None);
         }
-        let root = self.root().map_err(OrcaJournalError::from)?;
-        let db = root.join("agent-session-domain.db");
         let rows = self
-            .query(
-                &db,
+            .query_in(
+                session,
                 "SELECT c.message_id AS message_id, c.state AS state, c.revision AS revision, \
                         c.payload_json AS payload_json, r.accepted_at AS accepted_at, \
                         r.caller_key AS caller_key, r.method AS method, r.status AS status \
@@ -1535,7 +1610,8 @@ impl OrcaRead {
         let bounds_value = if let Some(bounds) = bounds {
             bounds.clone()
         } else {
-            match self.usage_limit_bounds_checked(
+            match self.usage_limit_bounds_in(
+                session,
                 session_id,
                 epoch,
                 item.str_at("thread_id").unwrap_or(""),
@@ -1547,8 +1623,8 @@ impl OrcaRead {
             }
         };
         let status_rows = self
-            .query(
-                &db,
+            .query_in(
+                session,
                 "SELECT sequence FROM journal_items \
                  WHERE session_id=?1 AND epoch=?2 AND ordinal=?3 \
                    AND kind='status' AND owner_fence=?4",
@@ -1566,13 +1642,14 @@ impl OrcaRead {
             None
         };
         let commit_fence = item.int_at("commit_fence").unwrap_or(fence);
+        let cards = [card];
         let input = HeldNoticeInput {
             session: session_id,
             epoch,
             item,
             commit_fence,
             columns,
-            cards: &[card],
+            cards: &cards,
             failure_bounds_verified: true,
             status_sequence,
             manual_stop: false,
@@ -1591,9 +1668,30 @@ impl OrcaRead {
     ) -> Result<UsageLimitBounds, OrcaJournalError> {
         let root = self.root().map_err(OrcaJournalError::from)?;
         let db = root.join("agent-session-domain.db");
+        self.with_journal_session(&db, |session| {
+            self.usage_limit_bounds_in(
+                session,
+                session_id,
+                epoch,
+                thread_id,
+                provider_turn_id,
+                required_owner_fence,
+            )
+        })
+    }
+
+    fn usage_limit_bounds_in(
+        &self,
+        session: &dyn SqliteReadSession,
+        session_id: &str,
+        epoch: &str,
+        thread_id: &str,
+        provider_turn_id: &str,
+        required_owner_fence: Option<i64>,
+    ) -> Result<UsageLimitBounds, OrcaJournalError> {
         let tables = self
-            .probe_selected(
-                &db,
+            .probe_selected_in(
+                session,
                 &[
                     (
                         "journal_items",
@@ -1627,9 +1725,8 @@ impl OrcaRead {
                 ],
             )
             .map_err(OrcaJournalError::from)?;
-        let json_available = self
-            .sqlite
-            .has_json_extract(&db)
+        let json_available = session
+            .has_json_extract()
             .map_err(|error| OrcaJournalError::from(OrcaReadError::from_sqlite(error)))?;
         if !json_available {
             return Err(OrcaJournalError::Excluded("orca_schema_drift".to_owned()));
@@ -1677,8 +1774,8 @@ impl OrcaRead {
                AND json_extract(s.payload_json,'$.body.failure.kind')='usageLimitReached'"
         );
         let rows = self
-            .query(
-                &db,
+            .query_in(
+                session,
                 &sql,
                 &[
                     SqlValue::Text(session_id.to_owned()),
@@ -1820,9 +1917,9 @@ impl OrcaRead {
         };
         let root = self.root()?;
         let db = root.join("agent-session-domain.db");
-        let result = (|| -> Result<Option<OwnerEvidence>, OrcaReadError> {
-            let rows = self.query(
-                &db,
+        let result = self.with_session(&db, |session| {
+            let rows = self.query_in(
+                session,
                 "SELECT a.dispatch_fence AS dispatch_fence, r.record_json AS record_json \
                  FROM journal_submission_attempts a \
                  JOIN journal_chat_state USING(session_id, epoch) \
@@ -1874,7 +1971,7 @@ impl OrcaRead {
                     .map(str::to_owned),
                 auth_mtime_ms,
             }))
-        })();
+        });
         match result {
             Ok(value) => Ok(value),
             Err(OrcaReadError::Unavailable(message)) => Err(OrcaReadError::Unavailable(message)),
@@ -1882,20 +1979,13 @@ impl OrcaRead {
         }
     }
 
-    fn default_fallback_store_dir(&self) -> Option<PathBuf> {
-        let root = self.root().ok()?;
-        let candidate = root.join("_data");
-        if candidate.join("continuation.json").is_file() {
-            Some(candidate)
-        } else {
-            None
-        }
-    }
-
+    /// Continuation state is only ever accessed through an explicitly
+    /// configured NX data directory (constructor/env). Never derive one under
+    /// the Orca root.
     pub fn continuation_dir(&self) -> Option<PathBuf> {
         self.store_dir
             .clone()
-            .or_else(|| self.default_fallback_store_dir())
+            .filter(|path| !path.as_os_str().is_empty())
     }
 
     fn load_store_rows(
@@ -1925,7 +2015,13 @@ impl OrcaRead {
             return metadata;
         };
         let db = root.join("agent-session-domain.db");
-        let Ok(rows) = self.query(&db, "SELECT record_json FROM agent_session_records", &[]) else {
+        let Ok(rows) = self.with_session(&db, |session| {
+            self.query_in(
+                session,
+                "SELECT record_json FROM agent_session_records",
+                &[],
+            )
+        }) else {
             return metadata;
         };
         for row in rows {

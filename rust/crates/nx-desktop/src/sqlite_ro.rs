@@ -9,6 +9,7 @@
 //! them. Database files are never created, migrated, checkpointed, or opened
 //! with `immutable`.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -164,6 +165,43 @@ pub struct DatabaseProbe {
     pub sqlite_version: String,
 }
 
+/// One read-only connection and one explicit read transaction. Every query in
+/// a single Orca decision uses this snapshot.
+pub trait SqliteReadSession {
+    fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<SqlRow>, SqliteError>;
+    fn probe(&self) -> Result<DatabaseProbe, SqliteError>;
+    fn commit(&self) -> Result<(), SqliteError>;
+    fn rollback(&self) -> Result<(), SqliteError>;
+
+    fn table_exists(&self, table: &str) -> Result<bool, SqliteError> {
+        let rows = self.query(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
+            &[SqlValue::Text(table.to_owned())],
+        )?;
+        Ok(!rows.is_empty())
+    }
+
+    fn table_columns(&self, table: &str) -> Result<BTreeSet<String>, SqliteError> {
+        // `pragma_table_info` is SQLite's table-valued form of
+        // `PRAGMA table_info` and accepts the table name as a bound value.
+        let rows = self.query(
+            "SELECT name FROM pragma_table_info(?1)",
+            &[SqlValue::Text(table.to_owned())],
+        )?;
+        let mut columns = BTreeSet::new();
+        for row in rows {
+            if let Some(name) = row.str("name") {
+                columns.insert(name.to_owned());
+            }
+        }
+        Ok(columns)
+    }
+
+    fn has_json_extract(&self) -> Result<bool, SqliteError> {
+        self.probe().map(|probe| probe.json_extract)
+    }
+}
+
 /// Narrow, injectable read-only database boundary.
 ///
 /// Production uses [`Winsqlite3`]. Tests may implement this trait directly or
@@ -207,6 +245,16 @@ pub trait SqliteRead {
     fn has_json_extract(&self, db_path: &Path) -> Result<bool, SqliteError> {
         self.probe(db_path).map(|probe| probe.json_extract)
     }
+
+    fn open_session<'a>(
+        &'a self,
+        db_path: &'a Path,
+    ) -> Result<Box<dyn SqliteReadSession + 'a>, SqliteError> {
+        let _ = db_path;
+        Err(SqliteError::Unavailable(
+            "this SqliteRead implementation does not provide read transactions".to_owned(),
+        ))
+    }
 }
 
 /// Production reader backed by the system `winsqlite3.dll`.
@@ -249,6 +297,15 @@ impl SqliteRead for Winsqlite3 {
     fn probe(&self, db_path: &Path) -> Result<DatabaseProbe, SqliteError> {
         let connection = self.open(db_path)?;
         connection.probe()
+    }
+
+    fn open_session<'a>(
+        &'a self,
+        db_path: &'a Path,
+    ) -> Result<Box<dyn SqliteReadSession + 'a>, SqliteError> {
+        let connection = self.open(db_path)?;
+        let session = ReadOnlySession::new(connection)?;
+        Ok(Box::new(session))
     }
 }
 
@@ -505,6 +562,63 @@ impl ReadOnlyConnection {
     }
 }
 
+/// One read-only connection executing one explicit read transaction.
+///
+/// The session starts `BEGIN DEFERRED` after the connection has verified
+/// `query_only` and `sqlite3_db_readonly`. Every query in a decision uses the
+/// same snapshot, `commit` closes the transaction on success, and `rollback`
+/// (or drop on any early return) closes it otherwise.
+struct ReadOnlySession {
+    connection: ReadOnlyConnection,
+    active: Cell<bool>,
+}
+
+impl ReadOnlySession {
+    fn new(connection: ReadOnlyConnection) -> Result<Self, SqliteError> {
+        connection.query("BEGIN DEFERRED", &[])?;
+        Ok(Self {
+            connection,
+            active: Cell::new(true),
+        })
+    }
+}
+
+impl SqliteReadSession for ReadOnlySession {
+    fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<SqlRow>, SqliteError> {
+        self.connection.query(sql, params)
+    }
+
+    fn probe(&self) -> Result<DatabaseProbe, SqliteError> {
+        self.connection.probe()
+    }
+
+    fn commit(&self) -> Result<(), SqliteError> {
+        if self.active.get() {
+            self.connection.query("COMMIT", &[])?;
+            self.active.set(false);
+        }
+        Ok(())
+    }
+
+    fn rollback(&self) -> Result<(), SqliteError> {
+        if self.active.get() {
+            let result = self.connection.query("ROLLBACK", &[]);
+            self.active.set(false);
+            result?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ReadOnlySession {
+    fn drop(&mut self) {
+        if self.active.get() {
+            let _ = self.connection.query("ROLLBACK", &[]);
+            self.active.set(false);
+        }
+    }
+}
+
 #[cfg(windows)]
 mod platform {
     use super::{SqlRow, SqlValue, SqliteError};
@@ -513,6 +627,7 @@ mod platform {
     use std::io;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
+    use std::path::PathBuf;
     use std::ptr::{null, null_mut};
 
     const SQLITE_OK: i32 = 0;
@@ -770,6 +885,7 @@ mod platform {
         library: Library,
         db: *mut c_void,
         pub readonly: i32,
+        path: PathBuf,
     }
 
     impl Connection {
@@ -818,6 +934,7 @@ mod platform {
                 library,
                 db,
                 readonly: -1,
+                path: path.to_path_buf(),
             };
             // SAFETY: db is a live SQLite connection and 250 is a bounded
             // integer busy timeout.
@@ -878,7 +995,7 @@ mod platform {
                         (self.library.api.finalize)(statement);
                     }
                 }
-                return Err(classify_error(code, message, Path::new("")));
+                return Err(classify_error(code, message, &self.path));
             }
             let guard = Statement {
                 api: &self.library.api,
@@ -941,7 +1058,7 @@ mod platform {
                 };
                 if code != SQLITE_OK {
                     let message = error_message(guard.api, self.db, code);
-                    return Err(classify_error(code, message, Path::new("")));
+                    return Err(classify_error(code, message, &self.path));
                 }
             }
             // SAFETY: statement is live and column_count only reads metadata.
@@ -976,9 +1093,13 @@ mod platform {
                             let value = match kind {
                                 SQLITE_NULL => SqlValue::Null,
                                 SQLITE_INTEGER => SqlValue::Integer(unsafe {
+                                    // SAFETY: statement is live, index is in
+                                    // range, and this column is INTEGER.
                                     (guard.api.column_int64)(guard.statement, index)
                                 }),
                                 SQLITE_FLOAT => SqlValue::Real(unsafe {
+                                    // SAFETY: statement is live, index is in
+                                    // range, and this column is FLOAT.
                                     (guard.api.column_double)(guard.statement, index)
                                 }),
                                 SQLITE_TEXT => {
@@ -1031,7 +1152,7 @@ mod platform {
                     SQLITE_DONE => break,
                     _ => {
                         let message = error_message(guard.api, self.db, code);
-                        return Err(classify_error(code, message, Path::new("")));
+                        return Err(classify_error(code, message, &self.path));
                     }
                 }
             }

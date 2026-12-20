@@ -13,9 +13,10 @@ use nx_desktop::ports::{
 use nx_desktop::service::Service;
 use nx_desktop::sqlite_ro::{
     sqlite_file_uri, DatabaseProbe, ReadOnlyConnection, SqlRow, SqlValue, SqliteError,
-    SqliteLibrary, SqliteRead,
+    SqliteLibrary, SqliteRead, SqliteReadSession, Winsqlite3,
 };
 use nx_vault::json::Json;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fs;
@@ -92,6 +93,30 @@ struct TestDb {
 
 struct WalUnavailableReader;
 
+struct WalUnavailableSession;
+
+impl SqliteReadSession for WalUnavailableSession {
+    fn query(&self, _sql: &str, _params: &[SqlValue]) -> Result<Vec<SqlRow>, SqliteError> {
+        Err(SqliteError::WalUnavailable(
+            "WAL dependency unavailable".to_owned(),
+        ))
+    }
+
+    fn probe(&self) -> Result<DatabaseProbe, SqliteError> {
+        Err(SqliteError::WalUnavailable(
+            "WAL dependency unavailable".to_owned(),
+        ))
+    }
+
+    fn commit(&self) -> Result<(), SqliteError> {
+        Ok(())
+    }
+
+    fn rollback(&self) -> Result<(), SqliteError> {
+        Ok(())
+    }
+}
+
 impl SqliteRead for WalUnavailableReader {
     fn query(
         &self,
@@ -108,6 +133,70 @@ impl SqliteRead for WalUnavailableReader {
         Err(SqliteError::WalUnavailable(
             "WAL dependency unavailable".to_owned(),
         ))
+    }
+
+    fn open_session<'a>(
+        &'a self,
+        _db_path: &'a Path,
+    ) -> Result<Box<dyn SqliteReadSession + 'a>, SqliteError> {
+        Ok(Box::new(WalUnavailableSession))
+    }
+}
+
+struct HookSqlite {
+    inner: Winsqlite3,
+    hook: Rc<dyn Fn(&str)>,
+}
+
+impl SqliteRead for HookSqlite {
+    fn query(
+        &self,
+        db_path: &Path,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<Vec<SqlRow>, SqliteError> {
+        self.inner.query(db_path, sql, params)
+    }
+
+    fn probe(&self, db_path: &Path) -> Result<DatabaseProbe, SqliteError> {
+        self.inner.probe(db_path)
+    }
+
+    fn open_session<'a>(
+        &'a self,
+        db_path: &'a Path,
+    ) -> Result<Box<dyn SqliteReadSession + 'a>, SqliteError> {
+        let inner = self.inner.open_session(db_path)?;
+        Ok(Box::new(HookSession {
+            inner,
+            hook: Rc::clone(&self.hook),
+        }))
+    }
+}
+
+struct HookSession<'a> {
+    inner: Box<dyn SqliteReadSession + 'a>,
+    hook: Rc<dyn Fn(&str)>,
+}
+
+impl SqliteReadSession for HookSession<'_> {
+    fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<SqlRow>, SqliteError> {
+        if sql.contains("FROM journal_queue_cards") && sql.contains("COALESCE(state,'')") {
+            (self.hook)(sql);
+        }
+        self.inner.query(sql, params)
+    }
+
+    fn probe(&self) -> Result<DatabaseProbe, SqliteError> {
+        self.inner.probe()
+    }
+
+    fn commit(&self) -> Result<(), SqliteError> {
+        self.inner.commit()
+    }
+
+    fn rollback(&self) -> Result<(), SqliteError> {
+        self.inner.rollback()
     }
 }
 
@@ -1210,4 +1299,178 @@ fn external_databases_are_never_mutated_and_continuation_survives_restart() {
             Ok(())
         })
         .expect("duplicate claim rejected");
+}
+
+#[test]
+fn unconfigured_nx_store_never_touches_orca_root() {
+    let temp = TempDir::new("no-fallback");
+    let root = temp.path().join("orca");
+    fs::create_dir_all(&root).expect("orca root");
+    write_profile_index(&root, "alpha", true);
+    write_profile(&root, "alpha", "{}", "[]", "[]", "{}");
+    let data_dir = root.join("_data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let trap = Json::object([
+        ("version", Json::Int(1)),
+        (
+            "work",
+            Json::object([(
+                "thread-1",
+                continuation_item("thread-1", "turn-1", "op-1", "queued", 10.0),
+            )]),
+        ),
+        ("history", Json::Array(Vec::new())),
+        ("switches", Json::Array(Vec::new())),
+        ("legacy", Json::Array(Vec::new())),
+        ("size", Json::Int(0)),
+    ]);
+    let trap_path = data_dir.join("continuation.json");
+    let trap_bytes = trap.to_pretty().expect("trap JSON").into_bytes();
+    fs::write(&trap_path, &trap_bytes).expect("write trap");
+    let before = snapshot_tree(&root);
+    let reader = OrcaRead::new(Some(root.clone())).without_store();
+    assert!(reader.continuation_dir().is_none());
+
+    let details = reader.continuation_snapshot(true).expect("details");
+    assert!(details.groups.is_empty());
+    assert!(details.summary.is_none());
+    assert!(!details.blocked);
+    let summary = reader.continuation_snapshot(false).expect("summary");
+    assert!(summary.summary.is_none());
+    let mut row = continuation_item("thread-1", "turn-1", "op-1", "queued", 10.0);
+    assert!(matches!(
+        reader.claim_once(&mut row),
+        Err(OrcaReadError::Unavailable(_))
+    ));
+
+    assert_tree_unchanged(&before, &snapshot_tree(&root));
+    assert!(!data_dir.join("continuation.lock").exists());
+    assert!(!data_dir.join("send_once.jsonl").exists());
+    assert_eq!(
+        fs::read(&trap_path).expect("trap bytes"),
+        trap_bytes,
+        "trap continuation file must remain untouched"
+    );
+}
+
+#[test]
+fn concurrent_manual_stop_and_queue_share_one_snapshot() {
+    let temp = TempDir::new("snapshot");
+    write_profile_index(temp.path(), "alpha", false);
+    write_profile(temp.path(), "alpha", "{}", "[]", "[]", "{}");
+    let domain_path = temp.path().join("agent-session-domain.db");
+    let writer = TestDb::open(&domain_path);
+    writer.exec(FULL_DOMAIN_SCHEMA);
+    writer.exec("PRAGMA journal_mode=WAL;");
+    insert_base_domain(&writer, "sid", "ep", "thread-1", "turn-1", 2);
+    writer.exec(
+        "INSERT INTO journal_queue_cards(session_id, epoch, state, message_id) \
+         VALUES ('sid', 'ep', 'paused', 'q1');",
+    );
+
+    let triggered = Rc::new(Cell::new(false));
+    let writer_slot = Rc::new(RefCell::new(Some(writer)));
+    let hook = {
+        let triggered = Rc::clone(&triggered);
+        let writer_slot = Rc::clone(&writer_slot);
+        Rc::new(move |_sql: &str| {
+            if triggered.replace(true) {
+                return;
+            }
+            let borrowed = writer_slot.borrow();
+            let writer = borrowed.as_ref().expect("writer remains open");
+            let stop = r#"{"sequence":99,"event":{"turnId":"turn-1","reason":"user-stop"}}"#;
+            writer.exec(&format!(
+                "UPDATE journal_chat_state SET queue_manual_stop_json={} \
+                 WHERE session_id='sid';",
+                sql_text(stop)
+            ));
+            writer.exec("DELETE FROM journal_queue_cards WHERE session_id='sid';");
+        })
+    };
+    let reader = OrcaRead::new(Some(temp.path().to_path_buf())).with_sqlite(Rc::new(HookSqlite {
+        inner: Winsqlite3::system(),
+        hook,
+    }));
+    let item = Json::object([
+        ("thread_id", Json::from("thread-1")),
+        ("turn_id", Json::from("turn-1")),
+    ]);
+    let result = reader.idle_journal("sid", "ep", &item, 2, false);
+    assert!(triggered.get(), "concurrent writer hook must have fired");
+    assert!(
+        matches!(result, Err(OrcaJournalError::QueuePending { .. })),
+        "single read transaction must keep the initial queued-card snapshot: {result:?}"
+    );
+
+    // The writer's commit is now visible to a fresh snapshot: manual stop wins.
+    let next = reader
+        .idle_journal("sid", "ep", &item, 2, false)
+        .expect_err("fresh transaction sees the committed manual stop");
+    assert_eq!(next.reason_code(), "user_stop");
+    writer_slot.borrow_mut().take();
+}
+
+#[test]
+fn single_item_unqueued_wrong_owner_fence_is_rejected() {
+    let temp = TempDir::new("single-owner");
+    write_profile_index(temp.path(), "alpha", false);
+    write_profile(temp.path(), "alpha", "{}", "[]", "[]", "{}");
+    let domain_path = temp.path().join("agent-session-domain.db");
+    let db = create_domain(&domain_path);
+    insert_base_domain(&db, "sid", "ep", "thread-1", "turn-1", 2);
+    insert_usage_limit(&db, "sid", "ep", "turn-1", 2, 3, 1_800_000_000_000);
+    drop(db);
+    let reader = OrcaRead::new(Some(temp.path().to_path_buf()));
+    let item = Json::object([
+        ("thread_id", Json::from("thread-1")),
+        ("turn_id", Json::from("turn-1")),
+        ("failure_kind", Json::from("usage_limit")),
+        ("source", Json::from("auto-limit")),
+        ("operation_id", Json::from("op-1")),
+        ("commit_fence", Json::Int(1_800_000_000_000)),
+    ]);
+    assert!(!reader.pending_card("sid", "ep").expect("no queue"));
+    let error = reader
+        .idle_journal("sid", "ep", &item, 2, false)
+        .expect_err("wrong owner_fence on single unqueued item must fail closed");
+    assert_eq!(error.reason_code(), "orca_limit_unverified");
+}
+
+#[test]
+fn wal_query_error_preserves_path_and_is_not_not_found() {
+    let temp = TempDir::new("wal-io");
+    let db_path = temp.path().join("wal-error.db");
+    let writer = TestDb::open(&db_path);
+    writer.exec(
+        "PRAGMA journal_mode=WAL;\
+         CREATE TABLE a(value TEXT);\
+         CREATE TABLE b(value TEXT);\
+         INSERT INTO a VALUES ('a');\
+         INSERT INTO b VALUES ('b');",
+    );
+    let connection = ReadOnlyConnection::open(&db_path).expect("open WAL database");
+    assert_eq!(
+        connection
+            .query("SELECT value FROM a", &[])
+            .expect("read a")[0]
+            .str("value"),
+        Some("a")
+    );
+    let wal_path = temp.path().join("wal-error.db-wal");
+    let wal_file = fs::OpenOptions::new()
+        .write(true)
+        .open(&wal_path)
+        .expect("open WAL file");
+    wal_file.set_len(64).expect("truncate WAL file");
+    let error = connection
+        .query("SELECT value FROM b", &[])
+        .expect_err("truncated WAL must produce an I/O error");
+    assert!(
+        matches!(error, SqliteError::WalUnavailable(_)),
+        "WAL I/O error should retain the existing WAL path, got {error:?}"
+    );
+    assert!(!matches!(error, SqliteError::NotFound(_)));
+    drop(connection);
+    drop(writer);
 }
