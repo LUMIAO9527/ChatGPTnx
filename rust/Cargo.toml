@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["crates/nx-proto", "crates/nx-session", "crates/nx-media"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+
+[workspace.dependencies]
+nx-proto = { path = "crates/nx-proto" }

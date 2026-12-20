@@ -1,0 +1,5 @@
+[package]
+name = "nx-proto"
+edition.workspace = true
+version.workspace = true
+publish = false
