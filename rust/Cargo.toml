@@ -1,6 +1,15 @@
 [workspace]
 resolver = "2"
-members = ["crates/nx-proto", "crates/nx-session", "crates/nx-media", "crates/nx-win", "crates/nx-remote", "crates/nx-transport"]
+members = [
+    "crates/nx-proto",
+    "crates/nx-session",
+    "crates/nx-media",
+    "crates/nx-win",
+    "crates/nx-remote",
+    "crates/nx-transport",
+    "crates/nx-vault",
+    "crates/nx-continuation",
+]
 
 [workspace.package]
 edition = "2021"
@@ -8,3 +17,4 @@ version = "0.1.0"
 
 [workspace.dependencies]
 nx-proto = { path = "crates/nx-proto" }
+nx-vault = { path = "crates/nx-vault" }
