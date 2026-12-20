@@ -1,0 +1,7 @@
+[package]
+name = "nx-relay"
+edition.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]

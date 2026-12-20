@@ -14,7 +14,7 @@
 | `crates/nx-remote` | 已有 | 会话状态机与 Windows 命名管道单连接服务。 |
 | `crates/nx-vault` | C-1 | 原生账号保险库：Windows 当前用户 DPAPI (`CryptProtectData` / `CryptUnprotectData` 直接 FFI)、私有 DACL、原子替换、无 PowerShell。兼容读写 `auth.json`、加密快照、`accounts.txt`、`state.json` 设置与 `vault.json`；提供凭据 SHA-256 摘要、单次打开凭据事实与 `commit_fence`（mtime ms）、纯额度归一化与接力选择策略（5h/周窗口、耗尽判定、下一最优账号排序、抗抖动冷却）。 |
 | `crates/nx-continuation` | C-1 | 纯 Rust 接续域：单一归属分类器（仅 `structworker` / 活跃 `dispatch_contexts` assignee 保留原生，未知派工 fail-closed 为 `orca_dispatch_unknown`）、`send_once.jsonl` 只追加认领账本与崩溃恢复、`continuation.json` 兼容层、`#133` 安全不变量（切换前待定状态、快速切换路径与 owner 证明解耦、`_held_notice()` 单卡片规则、切换后重评估、严格旧进程证明与同字节回滚拒绝）、错误分类与有界指数退避、只读展示层。 |
-| `crates/nx-relay` | 计划 | 账号切换、额度查询与中继编排的统一原生服务（C-2）。 |
+| `crates/nx-relay` | C-2a | 单进程原生云中继可执行文件，替代 Node `tools/nx-relay/server.mjs`；零第三方 crate，提供 `/healthz`、固定 11 个手机页面资源校验与注入、主机/手机 WebSocket 与 `v2/*` 密文转发、TURN 临时凭据、10 设备槽位上限与限流。 |
 | `crates/nx-desktop` | 计划 | 单可执行文件桌面壳：WebView2、托盘、HTTP 控制面与原生后端装配（C-2）。 |
 | Python / C++ / C# / Node / PowerShell | 迁移中 | v3.0 切换前保持 `main` 不变；C-2 起逐步由上述 Rust crate 接管。 |
 
@@ -50,6 +50,18 @@ cargo test --workspace
 ```
 
 `nx-vault` 与 `nx-continuation` 的兼容性测试只使用合成 fixture（写入 `target/tmp`），不读取或修改真实 `~/.codex/auth.json`。
+
+## nx-relay 要点（C-2a）
+
+- 仅使用标准库实现单进程 HTTP/1.1 与 RFC 6455 WebSocket 服务端，无第三方依赖；监听地址与端口由 `NX_BIND`（默认 `127.0.0.1`）和 `NX_PORT`（默认 `18767`）指定，`NX_ORIGIN` 必须是不带路径、查询或默认端口的 `https://` 来源。`NX_HOSTS`（默认 `hosts.json`）与 `NX_PUBLIC`（默认 `public`）指定主机登记表和 11 个手机静态资源目录。
+- 与 `tools/nx-relay/server.mjs` 对齐：`GET /healthz` 返回 `ok`；静态资源按审阅源码 SHA-256 校验（`b47c43b234a4b3d7cf3d06881b6fdcbd6194ae63fbe12661ce4990b714f03a8f`，统一 LF 后校验），缺失或截断时健康检查返回 503，首页返回手动恢复错误页，脚本与样式返回空 503；完成后注入内容版本 `?v=` 与 SRI，响应使用 `no-store`、CSP、`X-NX: 2` 等固定头。版本查询仅允许静态资源，API 不接受查询串。
+- 槽位路由 `/h/<主机ID>/<槽位>/` 与 `v2/pair`、`v2/session`、`v2/status`、`v2/accounts/switch`、`v2/resume/toggle` 仅转发密文（`X-NX-Box` 或 POST 原始体，base64url 解码长度至少 40；POST 上限 12288 字节，结果正文上限 32768 字节），不持有任何业务密钥、不记录载荷或密钥。每次请求经主机 WebSocket `http` 记录转交主机处理，结果以 `result` 回传，`v2/pair` 200 可附带 `__Host-nx_<id>` 的 `Set-Cookie`（`Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=34560000`）。
+- 主机通道 `/_relay/host` 与 `/_relay/frames` 使用 `nx.relay.v1` 子协议、无 `Origin`/`Cookie`、共享登记表 SHA-256 摘要校验与 16 路并发认证上限；主机最多登记 10 个槽位、最多 16 台在线电脑、32 路控制、4 路画面、128 个在途 HTTP，单台电脑最多 4 路控制和 1 路画面；超出 10 个槽位的 `bind` 与非法主机消息按原协议关闭主机连接并清理全部关联流。手机轨道通过 `v2/control` 与 `v2/frames` 建立，帧正文经 `/_relay/frames` 一次性令牌附线透传，控制与 HTTP 下行各限 32 KiB、画面单帧 256 KiB，服务端仅校验长度与顺序。
+- 保留固定限流桶（全局限 300、单 IP 60、登录 5/分钟、配对 4/秒突发 8、主机 12/秒突发 24、TURN 12/分钟突发 6、控制 60/秒突发 120），超限返回 429；路径拒绝 `?`、`#`、`%`、`..`、`//` 与未登记资源；请求头总长上限 8192 字节，单个连接最多 256 路，WebSocket 每 2 秒心跳并在 5.5 秒无 pong 时终止，所有流与定时器在断开或解绑时回收。
+- TURN 凭据在主机 `turn` 记录中签发：优先 `NX_TURN_SECRET`，否则读取 `/etc/turnserver/secret`，HMAC-SHA1 生成 600 秒用户名与凭据，`NX_TURN_TLS=1` 时额外返回 `turns:` 地址。Unix 上 `SIGHUP` 重新读取登记表，非法表保留上一次有效配置，摘要变化或移除的主机立即断开。
+- `crates/nx-relay/tests/loopback.rs` 使用临时目录与真实本地回环 TCP/WebSocket 验证：`/healthz`、完整资源 200 与缺失/篡改 fail-closed、10 槽位上限与第 11 个拒绝、429 限流、路径穿越拒绝、请求体上限、`v2/*` HTTP 与控制/画面 WebSocket 密文透传、Cookie 下发、主机/手机解绑与断开清理、1008/1013 关闭码与 ping/pong。
+
+运行 `cargo build --release -p nx-relay` 生成 `target/release/nx-relay.exe`（Linux 为 `nx-relay`）。测试只读取仓库内 `src/ui` 的固定资源并复制到 `target/tmp`，不修改 `src/` 或 `tools/`。
 
 ## Windows 子进程
 

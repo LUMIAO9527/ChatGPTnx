@@ -9,6 +9,7 @@ members = [
     "crates/nx-transport",
     "crates/nx-vault",
     "crates/nx-continuation",
+    "crates/nx-relay",
 ]
 
 [workspace.package]
