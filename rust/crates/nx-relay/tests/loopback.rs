@@ -74,6 +74,14 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str, damage: Option<(&str, &str)>) -> Self {
+        Self::build(name, damage, |_| {})
+    }
+
+    fn with_config(name: &str, adjust: impl FnOnce(&mut Config)) -> Self {
+        Self::build(name, None, adjust)
+    }
+
+    fn build(name: &str, damage: Option<(&str, &str)>, adjust: impl FnOnce(&mut Config)) -> Self {
         let temp = TempDir::new(name);
         let public = temp.0.join("public");
         copy_assets(&public);
@@ -97,7 +105,8 @@ impl Fixture {
         let sum = crypto::base64url_encode(&crypto::sha256(&secret));
         let hosts = temp.0.join("hosts.json");
         fs::write(&hosts, format!("{{\"{host_id}\":\"{sum}\"}}")).expect("write hosts");
-        let config = Config::new(ORIGIN, &hosts, &public, "127.0.0.1", 0).expect("config");
+        let mut config = Config::new(ORIGIN, &hosts, &public, "127.0.0.1", 0).expect("config");
+        adjust(&mut config);
         let running = Relay::bind(config).expect("bind relay");
         let addr = running.local_addr();
         Self {
@@ -226,6 +235,31 @@ fn parse_http(raw: &[u8]) -> HttpResponse {
         headers,
         body,
     }
+}
+
+fn raw_exchange(addr: SocketAddr, raw: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
+    let mut stream = TcpStream::connect(addr).map_err(|error| error.to_string())?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|error| error.to_string())?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|error| error.to_string())?;
+    stream.write_all(raw).map_err(|error| error.to_string())?;
+    let mut response = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => response.extend_from_slice(&buffer[..count]),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(response)
+}
+
+fn raw_http(addr: SocketAddr, raw: &[u8], timeout: Duration) -> HttpResponse {
+    parse_http(&raw_exchange(addr, raw, timeout).expect("raw exchange"))
 }
 
 fn simple_get(addr: SocketAddr, path: &str, host: Option<&str>) -> HttpResponse {
@@ -474,7 +508,7 @@ impl WsClient {
     }
 }
 
-fn connect_host(fixture: &Fixture) -> WsClient {
+fn try_connect_host(fixture: &Fixture) -> Result<WsClient, String> {
     let mut client = WsClient::connect(
         fixture.addr,
         "/_relay/host",
@@ -482,20 +516,25 @@ fn connect_host(fixture: &Fixture) -> WsClient {
         None,
         None,
         Some("nx.relay.v1"),
-    )
-    .expect("host handshake");
+    )?;
     client.send_json(&Json::Array(vec![
         Json::from("auth"),
         Json::from(fixture.host_id.as_str()),
         Json::from(fixture.host_secret.as_str()),
     ]));
-    let ready = client
-        .recv_json(Duration::from_secs(2))
-        .expect("ready record");
-    let array = ready.as_array().expect("ready array");
-    assert_eq!(array[0].as_str(), Some("ready"));
-    assert_eq!(array[1].as_str().unwrap().len(), 22);
-    client
+    let ready = client.recv_json(Duration::from_secs(2))?;
+    let array = ready.as_array().ok_or("ready record was not an array")?;
+    if array[0].as_str() != Some("ready") {
+        return Err("host was not accepted".to_owned());
+    }
+    if array[1].as_str().map(str::len) != Some(22) {
+        return Err("invalid ready epoch".to_owned());
+    }
+    Ok(client)
+}
+
+fn connect_host(fixture: &Fixture) -> WsClient {
+    try_connect_host(fixture).expect("host handshake")
 }
 
 fn slot_id(index: u8) -> String {
@@ -1216,4 +1255,361 @@ fn websocket_auth_close_and_host_teardown() {
         offline.body,
         "电脑暂时离线，请在电脑上开启远程连接。电脑恢复后本页会自动重连。".as_bytes()
     );
+}
+
+#[test]
+fn chunked_post_decodes_multiple_chunks() {
+    let fixture = Fixture::new("chunked-post", None);
+    let mut host = connect_host(&fixture);
+    let slot = slot_id(20);
+    bind_slot(&mut host, &slot);
+    let base = format!("/h/{}/{slot}/", fixture.host_id);
+    let body: Vec<u8> = (0..150u32).map(|index| (index * 7 % 251) as u8).collect();
+    let chunks = [&body[..97], &body[97..108], &body[108..]];
+    let mut raw = format!(
+        "POST {base}v2/pair HTTP/1.1\r\nHost: {ORIGIN_HOST}\r\nOrigin: {ORIGIN}\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    for (index, chunk) in chunks.iter().enumerate() {
+        raw.extend_from_slice(format!("{:x}", chunk.len()).as_bytes());
+        if index == 0 {
+            raw.extend_from_slice(b";ext=1");
+        }
+        raw.extend_from_slice(b"\r\n");
+        raw.extend_from_slice(chunk);
+        raw.extend_from_slice(b"\r\n");
+    }
+    raw.extend_from_slice(b"0\r\n\r\n");
+    let addr = fixture.addr;
+    let request_thread = thread::spawn(move || raw_http(addr, &raw, Duration::from_secs(5)));
+    let record = host.recv_json(Duration::from_secs(2)).expect("http record");
+    let fields = record.as_array().unwrap();
+    assert_eq!(fields[0].as_str(), Some("http"));
+    let id = fields[1].as_integer().unwrap();
+    assert_eq!(
+        fields[5].as_str(),
+        Some(crypto::base64url_encode(&body).as_str())
+    );
+    let reply_body = [0x42u8; 33];
+    host.send_json(&host_result_record(id, 200, &reply_body, None));
+    let response = request_thread.join().expect("thread");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, reply_body);
+    host.close_clean();
+}
+
+#[test]
+fn duplicate_content_length_and_conflicting_transfer_encoding_rejected() {
+    let fixture = Fixture::new("framing", None);
+    let duplicate = format!(
+        "GET /healthz HTTP/1.1\r\nHost: {ORIGIN_HOST}\r\nContent-Length: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    let response = raw_http(fixture.addr, duplicate.as_bytes(), Duration::from_secs(2));
+    assert_eq!(response.status, 400);
+    let conflict = format!(
+        "POST /healthz HTTP/1.1\r\nHost: {ORIGIN_HOST}\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    );
+    let response = raw_http(fixture.addr, conflict.as_bytes(), Duration::from_secs(2));
+    assert_eq!(response.status, 400);
+    assert_eq!(simple_get(fixture.addr, "/healthz", None).status, 200);
+}
+
+#[test]
+fn oversized_chunked_trailer_rejected() {
+    let fixture = Fixture::new("trailers", None);
+    let mut host = connect_host(&fixture);
+    let slot = slot_id(21);
+    bind_slot(&mut host, &slot);
+    let base = format!("/h/{}/{slot}/", fixture.host_id);
+    let prefix = format!(
+        "POST {base}v2/pair HTTP/1.1\r\nHost: {ORIGIN_HOST}\r\nOrigin: {ORIGIN}\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    );
+    let mut raw = prefix.clone().into_bytes();
+    raw.extend_from_slice(b"4\r\nabcd\r\n0\r\nX-Fill: ");
+    raw.extend_from_slice(&[b'a'; 9000]);
+    raw.extend_from_slice(b"\r\n\r\n");
+    let response = raw_http(fixture.addr, &raw, Duration::from_secs(2));
+    assert!(
+        matches!(response.status, 400 | 431),
+        "status {}",
+        response.status
+    );
+
+    let mut raw = prefix.into_bytes();
+    raw.extend_from_slice(b"4\r\nabcd\r\n0\r\n");
+    for _ in 0..1500 {
+        raw.extend_from_slice(b"X-A: b\r\n");
+    }
+    raw.extend_from_slice(b"\r\n");
+    let response = raw_http(fixture.addr, &raw, Duration::from_secs(2));
+    assert!(
+        matches!(response.status, 400 | 431),
+        "status {}",
+        response.status
+    );
+    host.close_clean();
+}
+
+#[test]
+fn slow_request_headers_and_body_time_out() {
+    let fixture = Fixture::with_config("slow-read", |config| {
+        config.headers_timeout = Duration::from_millis(400);
+        config.request_timeout = Duration::from_millis(400);
+        config.write_timeout = Duration::from_secs(2);
+    });
+    let mut stream = TcpStream::connect(fixture.addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    stream
+        .write_all(format!("GET /healthz HTTP/1.1\r\nHost: {ORIGIN_HOST}\r\n").as_bytes())
+        .unwrap();
+    let mut writer_stream = stream.try_clone().unwrap();
+    let writer = thread::spawn(move || {
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(80));
+            if writer_stream.write_all(b"X-A: b\r\n").is_err() {
+                break;
+            }
+        }
+    });
+    let started = std::time::Instant::now();
+    let mut response = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => response.extend_from_slice(&buffer[..count]),
+            Err(error) => panic!("unexpected read error: {error}"),
+        }
+    }
+    let elapsed = started.elapsed();
+    let _ = writer.join();
+    assert!(elapsed < Duration::from_secs(2), "elapsed {elapsed:?}");
+    assert_eq!(parse_http(&response).status, 408);
+
+    let mut host = connect_host(&fixture);
+    let slot = slot_id(22);
+    bind_slot(&mut host, &slot);
+    let base = format!("/h/{}/{slot}/", fixture.host_id);
+    let mut stream = TcpStream::connect(fixture.addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    stream
+        .write_all(
+            format!(
+                "POST {base}v2/pair HTTP/1.1\r\nHost: {ORIGIN_HOST}\r\nOrigin: {ORIGIN}\r\nContent-Type: application/octet-stream\r\nContent-Length: 100\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut writer_stream = stream.try_clone().unwrap();
+    let writer = thread::spawn(move || {
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(80));
+            if writer_stream.write_all(b"x").is_err() {
+                break;
+            }
+        }
+    });
+    let started = std::time::Instant::now();
+    let mut response = Vec::new();
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => response.extend_from_slice(&buffer[..count]),
+            Err(error) => panic!("unexpected read error: {error}"),
+        }
+    }
+    let elapsed = started.elapsed();
+    let _ = writer.join();
+    assert!(elapsed < Duration::from_secs(2), "elapsed {elapsed:?}");
+    assert_eq!(parse_http(&response).status, 408);
+    host.close_clean();
+}
+
+#[test]
+fn slow_client_write_times_out() {
+    let fixture = Fixture::with_config("slow-write", |config| {
+        config.write_timeout = Duration::from_millis(250);
+    });
+    let mut host = connect_host(&fixture);
+    let slot = slot_id(23);
+    bind_slot(&mut host, &slot);
+    let version = expected_version(&fixture.public);
+    let base = format!("/h/{}/{slot}/", fixture.host_id);
+    let request =
+        format!("GET {base}mobile.css?v={version} HTTP/1.1\r\nHost: {ORIGIN_HOST}\r\n\r\n");
+    let total_requests = 1200usize;
+    let payload = request.repeat(total_requests);
+    let asset_size = fs::read(fixture.public.join("mobile.css")).unwrap().len();
+    let one_response = asset_size + 600;
+    let mut stream = TcpStream::connect(fixture.addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let writer_stream = stream.try_clone().unwrap();
+    writer_stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let writer = thread::spawn(move || {
+        let _ = (&writer_stream).write_all(payload.as_bytes());
+    });
+    thread::sleep(Duration::from_millis(900));
+    let mut received = Vec::new();
+    let mut buffer = [0u8; 65536];
+    let started = std::time::Instant::now();
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => received.extend_from_slice(&buffer[..count]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                break;
+            }
+            Err(error) => panic!("unexpected read error: {error}"),
+        }
+    }
+    let elapsed = started.elapsed();
+    let _ = writer.join();
+    assert!(elapsed < Duration::from_secs(2), "elapsed {elapsed:?}");
+    assert!(
+        received.len() < total_requests * one_response,
+        "received {} bytes",
+        received.len()
+    );
+    assert_eq!(simple_get(fixture.addr, "/healthz", None).status, 200);
+    host.close_clean();
+}
+
+#[test]
+fn non_minimal_websocket_length_rejected() {
+    let fixture = Fixture::new("ws-minimal", None);
+    for (length_code, encoded) in [
+        (126u8, vec![0x00, 0x01]),
+        (127u8, 1u64.to_be_bytes().to_vec()),
+    ] {
+        let mut client = WsClient::connect(
+            fixture.addr,
+            "/_relay/host",
+            Some(ORIGIN_HOST),
+            None,
+            None,
+            Some("nx.relay.v1"),
+        )
+        .expect("handshake");
+        let mut frame = vec![0x82, 0x80 | length_code];
+        frame.extend_from_slice(&encoded);
+        frame.extend_from_slice(&[0, 0, 0, 0]);
+        frame.push(b'A');
+        client.stream.write_all(&frame).expect("write raw frame");
+        let event = client
+            .recv_event(Duration::from_secs(2))
+            .expect("close event");
+        assert!(matches!(event, WsEvent::Close(Some(1002))), "{event:?}");
+    }
+}
+
+#[test]
+fn reconnect_generation_isolates_old_phone_cleanup() {
+    let fixture = Fixture::new("generation", None);
+    let slot = slot_id(24);
+    let cookie = cookie_value();
+    let base = format!("/h/{}/{slot}/", fixture.host_id);
+    let cookie_header = format!("__Host-nx_{}={cookie}", fixture.host_id);
+    let mut host1 = connect_host(&fixture);
+    bind_slot(&mut host1, &slot);
+    let old_phone = WsClient::connect(
+        fixture.addr,
+        &format!("{base}v2/control"),
+        Some(ORIGIN_HOST),
+        Some(ORIGIN),
+        Some(&cookie_header),
+        None,
+    )
+    .expect("old phone handshake");
+    let open = host1.recv_json(Duration::from_secs(2)).expect("old open");
+    let old_id = open.as_array().unwrap()[1].as_integer().unwrap();
+    host1.close_clean();
+
+    let mut host2 = None;
+    for _ in 0..80 {
+        thread::sleep(Duration::from_millis(25));
+        if let Ok(candidate) = try_connect_host(&fixture) {
+            host2 = Some(candidate);
+            break;
+        }
+    }
+    let mut host2 = host2.expect("reconnected host");
+    assert_eq!(
+        bind_slot(&mut host2, &slot).as_array().unwrap()[0].as_str(),
+        Some("bound")
+    );
+    let mut new_phone = WsClient::connect(
+        fixture.addr,
+        &format!("{base}v2/control"),
+        Some(ORIGIN_HOST),
+        Some(ORIGIN),
+        Some(&cookie_header),
+        None,
+    )
+    .expect("new phone handshake");
+    let open = host2.recv_json(Duration::from_secs(2)).expect("new open");
+    let fields = open.as_array().unwrap();
+    assert_eq!(fields[0].as_str(), Some("open"));
+    let new_id = fields[1].as_integer().unwrap();
+    assert!(
+        new_id > old_id,
+        "stream generation reused: old={old_id}, new={new_id}"
+    );
+
+    drop(old_phone);
+    thread::sleep(Duration::from_millis(200));
+
+    let context16 = [0x11u8; 16];
+    host2.send_json(&Json::Array(vec![
+        Json::from("data"),
+        Json::Int(new_id),
+        Json::from(crypto::base64url_encode(&context16)),
+    ]));
+    assert_eq!(
+        new_phone
+            .recv_binary(Duration::from_secs(2))
+            .expect("new phone context"),
+        context16
+    );
+
+    let down = [0x33u8; 64];
+    host2.send_json(&Json::Array(vec![
+        Json::from("data"),
+        Json::Int(new_id),
+        Json::from(crypto::base64url_encode(&down)),
+    ]));
+    assert_eq!(
+        new_phone
+            .recv_binary(Duration::from_secs(2))
+            .expect("new phone data"),
+        down
+    );
+    let up = [0x44u8; 48];
+    new_phone.send_binary(&up);
+    let record = host2
+        .recv_json(Duration::from_secs(2))
+        .expect("data record");
+    let fields = record.as_array().unwrap();
+    assert_eq!(fields[0].as_str(), Some("data"));
+    assert_eq!(fields[1].as_integer(), Some(new_id));
+    assert_eq!(
+        fields[2].as_str(),
+        Some(crypto::base64url_encode(&up).as_str())
+    );
+    new_phone.close_clean();
+    host2.close_clean();
 }

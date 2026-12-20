@@ -37,6 +37,10 @@ pub struct Config {
     pub port: u16,
     pub turn_secret: Option<String>,
     pub turn_tls: bool,
+    pub headers_timeout: Duration,
+    pub request_timeout: Duration,
+    pub write_timeout: Duration,
+    pub idle_timeout: Duration,
 }
 
 impl Config {
@@ -73,6 +77,10 @@ impl Config {
             port,
             turn_secret: None,
             turn_tls: false,
+            headers_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(16),
+            idle_timeout: Duration::from_secs(16),
         })
     }
 }
@@ -252,7 +260,6 @@ struct Host {
     nonces: HashMap<String, i64>,
     slots: HashMap<String, i64>,
     streams: BTreeMap<u64, Stream>,
-    seq: u64,
     http: usize,
     video: bool,
 }
@@ -269,6 +276,7 @@ struct State {
     videos: usize,
     controls: usize,
     next_ws_id: u64,
+    next_stream_id: u64,
 }
 
 impl State {
@@ -391,6 +399,7 @@ impl Relay {
                 videos: 0,
                 controls: 0,
                 next_ws_id: 0,
+                next_stream_id: 0,
             }),
         });
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -521,26 +530,38 @@ fn handle_connection(
     peer_ip: IpAddr,
     shutdown: Arc<AtomicBool>,
 ) {
+    let headers_timeout = context.config.headers_timeout;
+    let request_timeout = context.config.request_timeout;
+    let write_timeout = context.config.write_timeout;
+    let idle_timeout = context.config.idle_timeout;
     let mut conn = Conn::new(stream);
+    conn.set_write_timeout(Some(write_timeout));
     let mut first = true;
     loop {
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        conn.set_read_timeout(Some(if first {
-            Duration::from_secs(5)
-        } else {
-            Duration::from_secs(16)
-        }));
-        let request = match conn.read_request() {
+        let request = match conn.read_request_bounded(
+            headers_timeout,
+            request_timeout,
+            if first { None } else { Some(idle_timeout) },
+        ) {
             Ok(Some(request)) => request,
             Ok(None) => break,
             Err(HttpError::TooLarge) => {
                 let _ = conn.write_all(&http::bad_request());
                 break;
             }
+            Err(HttpError::Timeout) => {
+                let _ = conn.write_all(&http::request_timeout());
+                break;
+            }
             Err(_) => break,
         };
+        if request.has_invalid_framing() {
+            let _ = conn.write_all(&http::bad_request());
+            break;
+        }
         first = false;
         if request.is_upgrade() {
             handle_upgrade(context, conn, request, peer_ip);
@@ -922,6 +943,39 @@ fn finish_stream(state: &mut State, host_id: &str, stream_id: u64, notify: bool)
     }
 }
 
+fn finish_owned_stream(
+    state: &mut State,
+    host_id: &str,
+    stream_id: u64,
+    ws_id: u64,
+    notify: bool,
+) -> bool {
+    let owned = state
+        .hosts
+        .get(host_id)
+        .and_then(|host| host.streams.get(&stream_id))
+        .is_some_and(|stream| match &stream.kind {
+            StreamKind::Http(_) => false,
+            StreamKind::Control { phone } => phone.id == ws_id,
+            StreamKind::Frames { phone, frame, .. } => {
+                phone.id == ws_id || frame.as_ref().is_some_and(|frame| frame.id == ws_id)
+            }
+        });
+    if owned {
+        finish_stream(state, host_id, stream_id, notify);
+    }
+    owned
+}
+
+fn alloc_stream_id(next_stream_id: &mut u64) -> Option<u64> {
+    let next = next_stream_id.checked_add(1)?;
+    if next > 0xffff_ffff {
+        return None;
+    }
+    *next_stream_id = next;
+    Some(next)
+}
+
 fn cleanup_host(state: &mut State, host: Host) {
     let State {
         attachments,
@@ -1102,6 +1156,12 @@ fn handle_http(
             Err(BodyError::TooLarge) => {
                 return HttpOutcome::Reply(Reply::text(413, "", "text/plain"));
             }
+            Err(BodyError::HeadersTooLarge) => {
+                return HttpOutcome::Reply(Reply::text(431, "", "text/plain"));
+            }
+            Err(BodyError::Timeout) => {
+                return HttpOutcome::Reply(Reply::text(408, "", "text/plain"));
+            }
             Err(_) => {
                 return HttpOutcome::Reply(Reply::text(403, "", "text/plain"));
             }
@@ -1122,7 +1182,10 @@ fn handle_http(
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let State {
-            hosts, requests, ..
+            hosts,
+            requests,
+            next_stream_id,
+            ..
         } = &mut *state;
         let Some(host) = hosts.get_mut(&host_id) else {
             return HttpOutcome::Reply(Reply::text(403, "", "text/plain"));
@@ -1130,12 +1193,13 @@ fn handle_http(
         if host.http >= 8 || *requests >= 128 {
             return HttpOutcome::Reply(Reply::offline());
         }
-        if !host.ws.is_open() || host.seq >= 0xffff_ffff {
+        if !host.ws.is_open() {
             return HttpOutcome::Reply(Reply::text(403, "", "text/plain"));
         }
-        let next_id = host.seq + 1;
+        let Some(next_id) = alloc_stream_id(next_stream_id) else {
+            return HttpOutcome::Reply(Reply::text(403, "", "text/plain"));
+        };
         let slot = Arc::new(HttpSlot::new());
-        host.seq = next_id;
         host.streams.insert(
             next_id,
             Stream {
@@ -1409,7 +1473,6 @@ fn run_internal(
                                                 nonces: HashMap::new(),
                                                 slots: HashMap::new(),
                                                 streams: BTreeMap::new(),
-                                                seq: 0,
                                                 http: 0,
                                                 video: false,
                                             },
@@ -1503,7 +1566,7 @@ fn run_internal(
                                 .state
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner());
-                            finish_stream(&mut state, &hid, sid, true);
+                            finish_owned_stream(&mut state, &hid, sid, ws_id, true);
                             break;
                         }
                     }
@@ -1542,7 +1605,7 @@ fn run_internal(
             }
         }
         if let Some((hid, sid)) = attachment {
-            finish_stream(&mut state, &hid, sid, true);
+            finish_owned_stream(&mut state, &hid, sid, ws_id, true);
         }
     }
     if !ws.close_sent() {
@@ -1560,6 +1623,7 @@ fn mobile_attach(
         attachments,
         videos,
         controls,
+        next_stream_id,
         ..
     } = state;
     let frames = info.path == "v2/frames";
@@ -1597,10 +1661,9 @@ fn mobile_attach(
             return Err(());
         }
     }
-    if host.seq >= 0xffff_ffff {
+    let Some(id) = alloc_stream_id(next_stream_id) else {
         return Err(());
-    }
-    let id = host.seq + 1;
+    };
     let token = if frames {
         Some(crypto::random_base64url(32))
     } else {
@@ -1620,7 +1683,6 @@ fn mobile_attach(
         },
         None => StreamKind::Control { phone: ws.clone() },
     };
-    host.seq = id;
     host.streams.insert(
         id,
         Stream {
@@ -1779,7 +1841,7 @@ fn run_mobile(
                         .state
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
-                    finish_stream(&mut state, &host_id, stream_id, true);
+                    finish_owned_stream(&mut state, &host_id, stream_id, ws_id, true);
                     break;
                 }
             }
@@ -1801,7 +1863,7 @@ fn run_mobile(
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         state.peers.remove(&ws_id);
-        finish_stream(&mut state, &host_id, stream_id, true);
+        finish_owned_stream(&mut state, &host_id, stream_id, ws_id, true);
     }
     if !ws.close_sent() {
         ws.terminate();
@@ -2205,19 +2267,27 @@ mod unix_signal {
         fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
     }
 
-    pub fn install() {
+    pub fn install() -> Result<(), String> {
         // SAFETY: the handler only stores to an atomic and the signal number is
         // the platform's SIGHUP constant on the supported Unix targets.
-        unsafe {
-            signal(1, handle_hup);
+        let previous = unsafe { signal(1, handle_hup) };
+        if previous == usize::MAX {
+            Err(format!(
+                "failed to install SIGHUP handler: {}",
+                std::io::Error::last_os_error()
+            ))
+        } else {
+            Ok(())
         }
     }
 }
 
 #[cfg(unix)]
-pub fn install_sighup() {
-    unix_signal::install();
+pub fn install_sighup() -> Result<(), String> {
+    unix_signal::install()
 }
 
 #[cfg(not(unix))]
-pub fn install_sighup() {}
+pub fn install_sighup() -> Result<(), String> {
+    Ok(())
+}

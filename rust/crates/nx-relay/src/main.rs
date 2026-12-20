@@ -9,7 +9,10 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    install_sighup();
+    if let Err(error) = install_sighup() {
+        eprintln!("nx-relay: {error}");
+        return ExitCode::from(1);
+    }
     let mut running = match Relay::bind(config) {
         Ok(running) => running,
         Err(error) => {

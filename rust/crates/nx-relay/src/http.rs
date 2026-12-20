@@ -2,35 +2,50 @@
 use crate::pages;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_HEADER_BYTES: usize = 8192;
 
 #[derive(Debug)]
 pub enum HttpError {
     Io,
+    Timeout,
     TooLarge,
     Malformed,
 }
 
 impl From<io::Error> for HttpError {
     fn from(error: io::Error) -> Self {
-        let _ = error;
-        Self::Io
+        if matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ) {
+            Self::Timeout
+        } else {
+            Self::Io
+        }
     }
 }
 
 #[derive(Debug)]
 pub enum BodyError {
     TooLarge,
+    HeadersTooLarge,
+    Timeout,
     Malformed,
     Io,
 }
 
 impl From<io::Error> for BodyError {
     fn from(error: io::Error) -> Self {
-        let _ = error;
-        Self::Io
+        if matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ) {
+            Self::Timeout
+        } else {
+            Self::Io
+        }
     }
 }
 
@@ -79,12 +94,36 @@ impl Request {
     }
 
     pub fn is_chunked(&self) -> bool {
-        self.header("transfer-encoding").is_some_and(|value| {
-            value
-                .split(',')
-                .map(str::trim)
-                .any(|candidate| candidate.eq_ignore_ascii_case("chunked"))
-        })
+        self.header_count("transfer-encoding") == 1
+            && self
+                .header("transfer-encoding")
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("chunked"))
+    }
+
+    pub fn has_invalid_framing(&self) -> bool {
+        let content_lengths = self.header_count("content-length");
+        let transfer_encodings = self.header_count("transfer-encoding");
+        if content_lengths > 1 || transfer_encodings > 1 {
+            return true;
+        }
+        if content_lengths > 0 && transfer_encodings > 0 {
+            return true;
+        }
+        if let Some(value) = self.header("content-length") {
+            let trimmed = value.trim();
+            if trimmed.is_empty()
+                || !trimmed.bytes().all(|byte| byte.is_ascii_digit())
+                || trimmed.parse::<usize>().is_err()
+            {
+                return true;
+            }
+        }
+        if let Some(value) = self.header("transfer-encoding") {
+            if !value.trim().eq_ignore_ascii_case("chunked") {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -96,6 +135,7 @@ pub struct Conn {
     stream: TcpStream,
     buffer: Vec<u8>,
     position: usize,
+    read_deadline: Option<Instant>,
 }
 
 impl Conn {
@@ -104,11 +144,12 @@ impl Conn {
             stream,
             buffer: Vec::new(),
             position: 0,
+            read_deadline: None,
         }
     }
 
-    pub fn set_read_timeout(&self, timeout: Option<Duration>) {
-        let _ = self.stream.set_read_timeout(timeout);
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) {
+        let _ = self.stream.set_write_timeout(timeout);
     }
 
     pub fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
@@ -128,6 +169,18 @@ impl Conn {
         if self.position > 0 {
             self.buffer.drain(..self.position);
             self.position = 0;
+        }
+        if let Some(deadline) = self.read_deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "read deadline exceeded",
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            self.stream
+                .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
         }
         let mut temporary = [0u8; 8192];
         let count = self.stream.read(&mut temporary)?;
@@ -191,7 +244,72 @@ impl Conn {
         }
     }
 
-    pub fn read_request(&mut self) -> Result<Option<Request>, HttpError> {
+    fn read_line_with_budget(&mut self, budget: &mut usize) -> Result<Vec<u8>, BodyError> {
+        loop {
+            if let Some(index) = self.available().iter().position(|byte| *byte == b'\n') {
+                let consumed = index + 1;
+                if consumed > *budget {
+                    return Err(BodyError::HeadersTooLarge);
+                }
+                *budget -= consumed;
+                let mut line = self.available()[..consumed].to_vec();
+                self.position += consumed;
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                return Ok(line);
+            }
+            if self.available().len() >= *budget {
+                return Err(BodyError::HeadersTooLarge);
+            }
+            let count = self.fill()?;
+            if count == 0 {
+                return Err(BodyError::Malformed);
+            }
+        }
+    }
+
+    pub fn read_request_bounded(
+        &mut self,
+        header_timeout: Duration,
+        request_timeout: Duration,
+        idle_timeout: Option<Duration>,
+    ) -> Result<Option<Request>, HttpError> {
+        if let Some(idle) = idle_timeout {
+            if self.available().is_empty() {
+                self.read_deadline = None;
+                let _ = self.stream.set_read_timeout(Some(idle));
+                match self.fill() {
+                    Ok(0) => return Ok(None),
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        let start = Instant::now();
+        let header_limit = header_timeout.min(request_timeout);
+        self.read_deadline = Some(start + header_limit);
+        let request_deadline = start + request_timeout;
+        let result = self.read_request_inner();
+        match result {
+            Ok(Some(request)) => {
+                self.read_deadline = Some(request_deadline);
+                Ok(Some(request))
+            }
+            other => other,
+        }
+    }
+
+    fn read_request_inner(&mut self) -> Result<Option<Request>, HttpError> {
         let mut budget = MAX_HEADER_BYTES;
         let Some(request_line) = self.read_line(&mut budget)? else {
             return Ok(None);
@@ -281,13 +399,23 @@ impl Conn {
                 let line = self.read_line_unbounded(256)?;
                 let text = String::from_utf8_lossy(&line);
                 let size_text = text.split(';').next().unwrap_or("").trim();
+                if size_text.is_empty() || !size_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(BodyError::Malformed);
+                }
                 let size =
                     usize::from_str_radix(size_text, 16).map_err(|_| BodyError::Malformed)?;
                 if size == 0 {
+                    let mut trailer_budget = MAX_HEADER_BYTES;
                     loop {
-                        let trailer = self.read_line_unbounded(MAX_HEADER_BYTES)?;
+                        let trailer = self.read_line_with_budget(&mut trailer_budget)?;
                         if trailer.is_empty() {
                             break;
+                        }
+                        if trailer[0] == b' ' || trailer[0] == b'\t' {
+                            return Err(BodyError::Malformed);
+                        }
+                        if !trailer.contains(&b':') || trailer[0] == b':' {
+                            return Err(BodyError::Malformed);
                         }
                     }
                     return Ok(body);
@@ -295,8 +423,8 @@ impl Conn {
                 if body.len().saturating_add(size) > limit {
                     return Err(BodyError::TooLarge);
                 }
-                while body.len() < size {
-                    let remaining = size - body.len();
+                let mut remaining = size;
+                while remaining > 0 {
                     if self.available().is_empty() {
                         let count = self.fill()?;
                         if count == 0 {
@@ -304,9 +432,10 @@ impl Conn {
                         }
                     }
                     let take = remaining.min(self.available().len());
-                    let chunk = self.available()[..take].to_vec();
+                    let start = self.position;
                     self.position += take;
-                    body.extend_from_slice(&chunk);
+                    body.extend_from_slice(&self.buffer[start..self.position]);
+                    remaining -= take;
                 }
                 let mut crlf = [0u8; 2];
                 for slot in &mut crlf {
@@ -338,9 +467,9 @@ impl Conn {
                 }
             }
             let take = (length - body.len()).min(self.available().len());
-            let chunk = self.available()[..take].to_vec();
+            let start = self.position;
             self.position += take;
-            body.extend_from_slice(&chunk);
+            body.extend_from_slice(&self.buffer[start..self.position]);
         }
         Ok(body)
     }
@@ -401,8 +530,10 @@ pub fn status_reason(status: u16) -> &'static str {
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
         429 => "Too Many Requests",
         503 => "Service Unavailable",
         _ => "OK",
@@ -512,6 +643,14 @@ pub fn switching_protocols(accept: &str, protocol: Option<&str>) -> Vec<u8> {
 pub fn bad_request() -> Vec<u8> {
     let mut output = Vec::new();
     output.extend_from_slice(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n");
+    output.extend_from_slice(b"Content-Type: text/plain; charset=utf-8\r\n");
+    output.extend_from_slice(b"Content-Length: 0\r\n\r\n");
+    output
+}
+
+pub fn request_timeout() -> Vec<u8> {
+    let mut output = Vec::new();
+    output.extend_from_slice(b"HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n");
     output.extend_from_slice(b"Content-Type: text/plain; charset=utf-8\r\n");
     output.extend_from_slice(b"Content-Length: 0\r\n\r\n");
     output

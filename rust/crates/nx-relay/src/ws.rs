@@ -17,6 +17,8 @@ pub const OP_PING: u8 = 9;
 pub const OP_PONG: u8 = 10;
 
 const MAX_QUEUED: usize = 262_144;
+const MAX_FRAME_OVERHEAD: usize = 10;
+const QUEUE_LIMIT: usize = MAX_QUEUED + MAX_FRAME_OVERHEAD;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
@@ -44,7 +46,7 @@ pub fn encode_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
 enum Out {
     Frame {
         frame: Vec<u8>,
-        payload_len: usize,
+        accounted: usize,
         close: bool,
     },
     Kill,
@@ -75,7 +77,7 @@ fn writer_loop(shared: Arc<WsShared>, receiver: mpsc::Receiver<Out>) {
             }
             Out::Frame {
                 frame,
-                payload_len,
+                accounted,
                 close,
             } => {
                 let result = {
@@ -86,9 +88,7 @@ fn writer_loop(shared: Arc<WsShared>, receiver: mpsc::Receiver<Out>) {
                     shared.terminate();
                     break;
                 }
-                if payload_len > 0 {
-                    subtract_queued(&shared, payload_len);
-                }
+                subtract_queued(&shared, accounted);
                 if close {
                     let _ = shared.stream.shutdown(Shutdown::Write);
                     break;
@@ -197,33 +197,22 @@ impl WsConn {
             return false;
         }
         let length = payload.len();
-        let mut queued = self.shared.queued.load(Ordering::Acquire);
-        loop {
-            if queued.saturating_add(length) > MAX_QUEUED {
-                self.terminate();
-                return false;
-            }
-            match self.shared.queued.compare_exchange_weak(
-                queued,
-                queued + length,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(current) => queued = current,
-            }
+        let accounted = encoded_len(length);
+        if !reserve_queued(&self.shared, accounted) {
+            self.terminate();
+            return false;
         }
         let frame = encode_frame(OP_BINARY, payload);
         if self
             .sender
             .send(Out::Frame {
                 frame,
-                payload_len: length,
+                accounted,
                 close: false,
             })
             .is_err()
         {
-            subtract_queued(&self.shared, length);
+            subtract_queued(&self.shared, accounted);
             self.terminate();
             return false;
         }
@@ -234,16 +223,22 @@ impl WsConn {
         if !self.shared.open.load(Ordering::Acquire) {
             return false;
         }
+        let accounted = encoded_len(payload.len());
+        if !reserve_queued(&self.shared, accounted) {
+            self.terminate();
+            return false;
+        }
         let frame = encode_frame(opcode, payload);
         if self
             .sender
             .send(Out::Frame {
                 frame,
-                payload_len: 0,
+                accounted,
                 close: false,
             })
             .is_err()
         {
+            subtract_queued(&self.shared, accounted);
             self.terminate();
             return false;
         }
@@ -267,12 +262,24 @@ impl WsConn {
             .close_deadline
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + CLOSE_GRACE);
+        let accounted = encoded_len(payload.len());
+        if !reserve_queued(&self.shared, accounted) {
+            self.terminate();
+            return;
+        }
         let frame = encode_frame(OP_CLOSE, payload);
-        let _ = self.sender.send(Out::Frame {
-            frame,
-            payload_len: 0,
-            close: true,
-        });
+        if self
+            .sender
+            .send(Out::Frame {
+                frame,
+                accounted,
+                close: true,
+            })
+            .is_err()
+        {
+            subtract_queued(&self.shared, accounted);
+            self.terminate();
+        }
     }
 
     pub fn close(&self, code: u16) {
@@ -407,7 +414,11 @@ impl Input {
                     )));
                 }
                 let bytes = self.take(2);
-                u64::from(u16::from_be_bytes([bytes[0], bytes[1]]))
+                let value = u64::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+                if value < 126 {
+                    return Err(ReadError::Protocol(1002));
+                }
+                value
             }
             127 => {
                 if !self.ensure(8)? {
@@ -420,7 +431,11 @@ impl Input {
                 if bytes[0] & 0x80 != 0 {
                     return Err(ReadError::Protocol(1002));
                 }
-                u64::from_be_bytes(bytes.try_into().expect("eight bytes"))
+                let value = u64::from_be_bytes(bytes.try_into().expect("eight bytes"));
+                if value <= 65_535 {
+                    return Err(ReadError::Protocol(1002));
+                }
+                value
             }
             other => u64::from(other),
         };
@@ -535,6 +550,129 @@ fn subtract_queued(shared: &WsShared, amount: usize) {
             .is_ok()
         {
             break;
+        }
+    }
+}
+
+fn encoded_len(payload_len: usize) -> usize {
+    payload_len
+        + if payload_len <= 125 {
+            2
+        } else if payload_len <= 65_535 {
+            4
+        } else {
+            10
+        }
+}
+
+fn reserve_queued(shared: &WsShared, amount: usize) -> bool {
+    if amount == 0 || amount > QUEUE_LIMIT {
+        return false;
+    }
+    let mut queued = shared.queued.load(Ordering::Acquire);
+    loop {
+        let Some(next) = queued.checked_add(amount) else {
+            return false;
+        };
+        if next > QUEUE_LIMIT {
+            return false;
+        }
+        match shared
+            .queued
+            .compare_exchange_weak(queued, next, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => return true,
+            Err(current) => queued = current,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    fn test_conn() -> (Arc<WsConn>, TcpStream, mpsc::Receiver<Out>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let client = TcpStream::connect(address).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        let shared = Arc::new(WsShared {
+            open: AtomicBool::new(true),
+            terminated: AtomicBool::new(false),
+            queued: AtomicUsize::new(0),
+            stream: server,
+        });
+        let (sender, receiver) = mpsc::channel();
+        let conn = Arc::new(WsConn {
+            id: 1,
+            shared,
+            sender,
+            close_deadline: Mutex::new(None),
+            close_sent: AtomicBool::new(false),
+            auth_pending: AtomicBool::new(false),
+            auth_deadline: Mutex::new(None),
+            alive_ms: AtomicU64::new(now_ms()),
+        });
+        (conn, client, receiver)
+    }
+
+    #[test]
+    fn control_frames_are_bounded_by_queue_limit() {
+        let (conn, _client, _receiver) = test_conn();
+        let payload = [0u8; 125];
+        let mut accepted = 0usize;
+        for _ in 0..5_000 {
+            if !conn.send_control(OP_PING, &payload) {
+                break;
+            }
+            accepted += 1;
+        }
+        assert!(accepted > 0);
+        assert!(accepted < 5_000);
+        assert!(!conn.is_open());
+        assert_eq!(
+            conn.shared.queued.load(Ordering::Acquire),
+            accepted * (payload.len() + 2)
+        );
+    }
+
+    #[test]
+    fn close_frame_respects_queue_limit() {
+        let (conn, _client, _receiver) = test_conn();
+        let payload = vec![0u8; MAX_QUEUED];
+        assert!(conn.send_binary(&payload));
+        assert_eq!(
+            conn.shared.queued.load(Ordering::Acquire),
+            MAX_QUEUED + MAX_FRAME_OVERHEAD
+        );
+        conn.send_close_payload(&1000u16.to_be_bytes());
+        assert!(!conn.is_open());
+        assert!(conn.shared.queued.load(Ordering::Acquire) <= QUEUE_LIMIT);
+    }
+
+    #[test]
+    fn non_minimal_frame_lengths_are_rejected() {
+        for (length_code, encoded) in [
+            (126u8, vec![0x00, 0x01]),
+            (127u8, 1u64.to_be_bytes().to_vec()),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let address = listener.local_addr().expect("addr");
+            let mut client = TcpStream::connect(address).expect("connect");
+            let (server, _) = listener.accept().expect("accept");
+            let mut frame = vec![0x82, 0x80 | length_code];
+            frame.extend_from_slice(&encoded);
+            frame.extend_from_slice(&[0, 0, 0, 0]);
+            frame.push(0x41);
+            client.write_all(&frame).expect("write");
+            let mut input = Input::new(server, Vec::new());
+            let mut fragments = FragState::default();
+            assert!(matches!(
+                input.read_event(1024, &mut fragments),
+                Err(ReadError::Protocol(1002))
+            ));
         }
     }
 }
