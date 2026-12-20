@@ -271,6 +271,21 @@ fn source_digest(files: &[(&str, &[u8])]) -> String {
     nx_vault::sha256::hex(&hasher.finalize())
 }
 
+fn escape_inline_json(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '<' => output.push_str("\\u003c"),
+            '>' => output.push_str("\\u003e"),
+            '&' => output.push_str("\\u0026"),
+            '\u{2028}' => output.push_str("\\u2028"),
+            '\u{2029}' => output.push_str("\\u2029"),
+            other => output.push(other),
+        }
+    }
+    output
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let root = manifest_dir.join("../../..");
@@ -356,9 +371,11 @@ fn main() {
         ("version", Json::from(version.clone())),
         ("limits", Json::object([("alias", Json::Int(alias_limit))])),
     ]);
-    let config_json = config
-        .to_compact()
-        .unwrap_or_else(|error| fail(format!("failed to encode NX_CONFIG: {error}")));
+    let config_json = escape_inline_json(
+        &config
+            .to_compact()
+            .unwrap_or_else(|error| fail(format!("failed to encode NX_CONFIG: {error}"))),
+    );
 
     let mut style_texts = Vec::new();
     for name in &styles {
@@ -395,15 +412,18 @@ fn main() {
         "data:image/png;base64,{}",
         nx_vault::base64::encode(&support_png)
     );
-    let brand_block = format!(
-        "window.NX_BRAND_MARK={};\nwindow.NX_SUPPORT_QR={};\n",
-        Json::Str(brand_svg)
+    let brand_mark_json = escape_inline_json(
+        &Json::Str(brand_svg)
             .to_compact()
             .unwrap_or_else(|error| fail(format!("failed to encode brand mark: {error}"))),
-        Json::Str(support_uri)
-            .to_compact()
-            .unwrap_or_else(|error| fail(format!("failed to encode support QR: {error}")))
     );
+    let support_json = escape_inline_json(
+        &Json::Str(support_uri)
+            .to_compact()
+            .unwrap_or_else(|error| fail(format!("failed to encode support QR: {error}"))),
+    );
+    let brand_block =
+        format!("window.NX_BRAND_MARK={brand_mark_json};\nwindow.NX_SUPPORT_QR={support_json};\n");
 
     let html = format!(
         "<!doctype html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>n× · ChatGPTnx</title><style>{css}</style></head>\n<body class=\"live\"><div id=\"app\"></div><script>window.NX_CONFIG=Object.freeze({config_json});\n{brand_block}{js}</script></body></html>"

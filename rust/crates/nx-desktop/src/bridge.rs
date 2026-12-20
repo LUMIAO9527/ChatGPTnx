@@ -168,7 +168,9 @@ pub const METHODS: &[MethodSpec] = &[
     MethodSpec {
         name: "retry_resume_task",
         params: &[
-            req_int("revision"),
+            // app.js passes `b.dataset.revision`, a string revision from the
+            // continuation row (not a JSON number).
+            req_str("revision"),
             req_str("thread_id"),
             opt_bool("confirm", false),
         ],
@@ -624,6 +626,80 @@ fn error_envelope(id: Json, code: &str, message: &str) -> Json {
     ])
 }
 
+fn safe_scalar_id(value: &Json) -> Json {
+    match value {
+        Json::Str(text) if !text.is_empty() && text.len() <= 128 => Json::Str(text.clone()),
+        Json::Int(number) => Json::Int(*number),
+        _ => Json::Null,
+    }
+}
+
+fn bounded_prefix(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Best-effort extraction of a valid scalar `id` from a rejected request so
+/// the caller's pending Promise can still be settled instead of hanging.
+fn extract_safe_id(text: &str) -> Json {
+    let prefix = bounded_prefix(text, 4096);
+    let mut rest = prefix;
+    while let Some(position) = rest.find("\"id\"") {
+        let before = &rest[..position];
+        rest = &rest[position + 4..];
+        if !matches!(before.trim_end().chars().last(), Some('{') | Some(',')) {
+            continue;
+        }
+        let Some(after_colon) = rest.trim_start().strip_prefix(':') else {
+            continue;
+        };
+        let value_text = after_colon.trim_start();
+        if value_text.starts_with('"') {
+            let bytes = value_text.as_bytes();
+            let mut escaped = false;
+            let mut end = None;
+            for (index, byte) in bytes.iter().enumerate().skip(1) {
+                if escaped {
+                    escaped = false;
+                } else if *byte == b'\\' {
+                    escaped = true;
+                } else if *byte == b'"' {
+                    end = Some(index);
+                    break;
+                }
+            }
+            if let Some(end) = end {
+                let literal = &value_text[..=end];
+                if let Ok(parsed @ Json::Str(_)) = Json::parse(literal) {
+                    return safe_scalar_id(&parsed);
+                }
+            }
+        } else if value_text.starts_with('-')
+            || value_text
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_ascii_digit())
+        {
+            let end = value_text
+                .find(|character: char| {
+                    character == ',' || character == '}' || character.is_whitespace()
+                })
+                .unwrap_or(value_text.len());
+            let literal = &value_text[..end];
+            if let Ok(parsed @ Json::Int(_)) = Json::parse(literal) {
+                return safe_scalar_id(&parsed);
+            }
+        }
+    }
+    Json::Null
+}
+
 fn reflection_attempt(method: &str) -> bool {
     method.starts_with('_')
         || method.contains('.')
@@ -694,8 +770,11 @@ impl Bridge {
     /// generation reported by the host.
     pub fn dispatch_bytes(&mut self, navigation_generation: u64, request: &[u8]) -> Vec<u8> {
         if request.len() > MAX_REQUEST_BYTES {
+            let id = std::str::from_utf8(request)
+                .map(extract_safe_id)
+                .unwrap_or(Json::Null);
             return error_envelope(
-                Json::Null,
+                id,
                 "request_too_large",
                 "bridge request exceeds the maximum size",
             )
@@ -734,7 +813,7 @@ impl Bridge {
     pub fn dispatch_str(&mut self, navigation_generation: u64, request: &str) -> Json {
         if request.len() > MAX_REQUEST_BYTES {
             return error_envelope(
-                Json::Null,
+                extract_safe_id(request),
                 "request_too_large",
                 "bridge request exceeds the maximum size",
             );
@@ -743,7 +822,7 @@ impl Bridge {
             Ok(message) => message,
             Err(_) => {
                 return error_envelope(
-                    Json::Null,
+                    extract_safe_id(request),
                     "invalid_json",
                     "bridge request is not valid JSON",
                 )
@@ -765,8 +844,9 @@ impl Bridge {
                 .iter()
                 .all(|(key, _)| matches!(key.as_str(), "id" | "method" | "args"))
         {
+            let id = message.get("id").map(safe_scalar_id).unwrap_or(Json::Null);
             return error_envelope(
-                message.get("id").cloned().unwrap_or(Json::Null),
+                id,
                 "invalid_envelope",
                 "bridge request must contain exactly id, method, and args",
             );
@@ -825,8 +905,10 @@ impl Bridge {
                 return error_envelope(id, argument_error_code(&error), &error.to_string())
             }
         };
-        let result = self.service.dispatch(&method, &resolved);
-        Json::object([("id", id), ("result", result)])
+        match self.service.dispatch(&method, &resolved) {
+            Ok(result) => Json::object([("id", id), ("result", result)]),
+            Err(error) => error_envelope(id, error.code, &error.message),
+        }
     }
 }
 
@@ -843,8 +925,27 @@ pub fn bridge_adapter_js() -> String {
 (() => {{
   'use strict';
   const methods = [{names}];
+  const maxRequestBytes = {max_request_bytes};
   const pending = new Map();
   let sequence = 0;
+  const utf8ByteLength = value => {{
+    let bytes = 0;
+    for (let index = 0; index < value.length; index++) {{
+      const code = value.charCodeAt(index);
+      if (code < 0x80) {{
+        bytes += 1;
+      }} else if (code < 0x800) {{
+        bytes += 2;
+      }} else if (code >= 0xd800 && code <= 0xdbff && index + 1 < value.length
+          && value.charCodeAt(index + 1) >= 0xdc00 && value.charCodeAt(index + 1) <= 0xdfff) {{
+        bytes += 4;
+        index++;
+      }} else {{
+        bytes += 3;
+      }}
+    }}
+    return bytes;
+  }};
   const host = window.chrome && window.chrome.webview;
   const api = {{}};
   for (const method of methods) {{
@@ -854,9 +955,20 @@ pub fn bridge_adapter_js() -> String {
         return;
       }}
       const id = 'nx-' + (++sequence);
+      let payload;
+      try {{
+        payload = JSON.stringify({{id, method, args}});
+      }} catch (error) {{
+        reject(error);
+        return;
+      }}
+      if (utf8ByteLength(payload) > maxRequestBytes) {{
+        reject(new Error('request_too_large'));
+        return;
+      }}
       pending.set(id, {{resolve, reject}});
       try {{
-        host.postMessage(JSON.stringify({{id, method, args}}));
+        host.postMessage(payload);
       }} catch (error) {{
         pending.delete(id);
         reject(error);
@@ -909,7 +1021,8 @@ pub fn bridge_adapter_js() -> String {
 }})();
 "#,
         marker = BRIDGE_ADAPTER_MARKER,
-        names = names
+        names = names,
+        max_request_bytes = MAX_REQUEST_BYTES
     )
 }
 

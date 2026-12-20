@@ -55,16 +55,17 @@ impl Clock for SystemClock {
 }
 
 /// Deterministic clock for unit tests.
+#[derive(Clone)]
 pub struct FakeClock {
-    unix: RefCell<i64>,
-    monotonic: RefCell<u64>,
+    unix: Rc<RefCell<i64>>,
+    monotonic: Rc<RefCell<u64>>,
 }
 
 impl FakeClock {
     pub fn new(unix: i64) -> Self {
         Self {
-            unix: RefCell::new(unix),
-            monotonic: RefCell::new(0),
+            unix: Rc::new(RefCell::new(unix)),
+            monotonic: Rc::new(RefCell::new(0)),
         }
     }
 

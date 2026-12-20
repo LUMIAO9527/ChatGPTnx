@@ -12,4 +12,4 @@ pub mod service;
 
 pub use assets::PRODUCT_VERSION;
 pub use bridge::{bridge_adapter_js, Bridge, MethodSpec, ParamSpec, ParamType, METHODS};
-pub use service::{CancelOutcome, CancelToken, FocusGuard, Service, StaleResult};
+pub use service::{CancelOutcome, CancelToken, CommandError, FocusGuard, Service, StaleResult};

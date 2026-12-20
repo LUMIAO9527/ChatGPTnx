@@ -5,7 +5,10 @@ use nx_desktop::bridge::{
 use nx_desktop::ports::{
     FakeClock, FakeFiles, FakeHttp, FakeOrcaRead, FakeProcess, FakeUi, Ports, UiCall,
 };
-use nx_desktop::service::{CancelOutcome, FocusGuard, Service, StaleResult, IMPLEMENTED_METHODS};
+use nx_desktop::service::{
+    CancelOutcome, FocusGuard, Service, StaleResult, IMPLEMENTED_METHODS, MAX_TRACKED_OPERATIONS,
+    OPERATION_TTL_MS,
+};
 use nx_vault::json::Json;
 use std::collections::HashSet;
 use std::fs;
@@ -152,6 +155,43 @@ fn ui_service(ui: &FakeUi) -> Service {
         orca: Box::new(FakeOrcaRead::new()),
         ui: Box::new(ui.clone()),
     })
+}
+
+fn assert_no_secret_fields_anywhere(value: &Json, path: &str) {
+    const FORBIDDEN: &[&str] = &[
+        "password",
+        "secret",
+        "token",
+        "material",
+        "exchange_code",
+        "exchange_url",
+        "recovery_codes",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "api_key",
+        "authorization",
+    ];
+    match value {
+        Json::Object(entries) => {
+            for (key, child) in entries {
+                assert!(
+                    !FORBIDDEN.contains(&key.as_str()),
+                    "secret key {path}.{key} leaked"
+                );
+                assert_no_secret_fields_anywhere(child, &format!("{path}.{key}"));
+            }
+        }
+        Json::Array(items) => {
+            for (index, child) in items.iter().enumerate() {
+                assert_no_secret_fields_anywhere(child, &format!("{path}[{index}]"));
+            }
+        }
+        Json::Str(text) => {
+            assert_ne!(text, "must-not-leak", "secret value leaked at {path}");
+        }
+        _ => {}
+    }
 }
 
 fn collect_files(directory: &Path, output: &mut Vec<PathBuf>) {
@@ -578,10 +618,58 @@ fn oversized_and_invalid_requests_are_rejected() {
         std::str::from_utf8(&bridge.dispatch_bytes(generation, huge.as_bytes())).expect("utf8"),
     );
     assert_eq!(error_code(&response), "request_too_large");
+    assert_eq!(
+        response.get("id").and_then(Json::as_str),
+        Some("big"),
+        "oversized request must echo a valid scalar id to settle the JS Promise"
+    );
+    let via_string = parse(&bridge.dispatch(generation, &huge));
+    assert_eq!(error_code(&via_string), "request_too_large");
+    assert_eq!(via_string.get("id").and_then(Json::as_str), Some("big"));
+
+    let numeric_id_huge = format!(
+        "{{\"id\":99,\"method\":\"set_preferences\",\"args\":[{{\"resume_message\":\"{}\"}}]}}",
+        "x".repeat(MAX_REQUEST_BYTES)
+    );
+    let numeric_response = parse(
+        std::str::from_utf8(&bridge.dispatch_bytes(generation, numeric_id_huge.as_bytes()))
+            .expect("utf8"),
+    );
+    assert_eq!(error_code(&numeric_response), "request_too_large");
+    assert_eq!(numeric_response.get("id").and_then(Json::as_i64), Some(99));
+
+    let unsafe_id_huge = format!(
+        "{{\"id\":{{\"nested\":1}},\"method\":\"set_preferences\",\"args\":[{{\"resume_message\":\"{}\"}}]}}",
+        "x".repeat(MAX_REQUEST_BYTES)
+    );
+    let unsafe_response = parse(
+        std::str::from_utf8(&bridge.dispatch_bytes(generation, unsafe_id_huge.as_bytes()))
+            .expect("utf8"),
+    );
+    assert_eq!(error_code(&unsafe_response), "request_too_large");
+    assert!(unsafe_response.get("id").is_some_and(Json::is_null));
+
+    let invalid_json_huge = format!(
+        "{{\"id\":\"broken-1\",\"method\":\"get_data\",\"args\":[{{}}{}",
+        "x".repeat(MAX_REQUEST_BYTES)
+    );
+    let invalid_response = parse(
+        std::str::from_utf8(&bridge.dispatch_bytes(generation, invalid_json_huge.as_bytes()))
+            .expect("utf8"),
+    );
+    assert_eq!(error_code(&invalid_response), "request_too_large");
+    assert_eq!(
+        invalid_response.get("id").and_then(Json::as_str),
+        Some("broken-1")
+    );
 
     let invalid_utf8 = bridge.dispatch_bytes(generation, &[0xff, 0xfe]);
     let response = parse(std::str::from_utf8(&invalid_utf8).expect("utf8"));
     assert_eq!(error_code(&response), "invalid_utf8");
+
+    let malformed = parse(&bridge.dispatch(generation, "{\"id\":\"bad-json\","));
+    assert_eq!(error_code(&malformed), "invalid_json");
+    assert_eq!(malformed.get("id").and_then(Json::as_str), Some("bad-json"));
 }
 
 #[test]
@@ -620,32 +708,24 @@ fn window_commands_validate_enums_and_focus_guard_is_monotonic() {
         Some(true)
     );
     assert_eq!(bridge.service().view(), "workspace");
-    let invalid_view = call_result(&mut bridge, "resize_panel", vec![Json::from("detail")]);
-    assert_eq!(invalid_view.get("ok").and_then(Json::as_bool), Some(false));
-    assert_eq!(
-        invalid_view.get("error").and_then(Json::as_str),
-        Some("invalid_view")
-    );
+    let invalid_view = call(&mut bridge, "resize_panel", vec![Json::from("detail")]);
+    assert_eq!(error_code(&invalid_view), "invalid_view");
+    assert!(invalid_view.get("result").is_none());
     assert_eq!(bridge.service().view(), "workspace");
 
     let dark = call_result(&mut bridge, "native_appearance", vec![Json::from("dark")]);
     assert_eq!(dark.get("ok").and_then(Json::as_bool), Some(true));
     assert_eq!(bridge.service().appearance(), ("dark", "glass"));
-    let invalid_appearance =
-        call_result(&mut bridge, "native_appearance", vec![Json::from("blue")]);
-    assert_eq!(
-        invalid_appearance.get("error").and_then(Json::as_str),
-        Some("invalid_appearance")
-    );
-    let invalid_material = call_result(
+    let invalid_appearance = call(&mut bridge, "native_appearance", vec![Json::from("blue")]);
+    assert_eq!(error_code(&invalid_appearance), "invalid_appearance");
+    assert!(invalid_appearance.get("result").is_none());
+    let invalid_material = call(
         &mut bridge,
         "native_appearance",
         vec![Json::from("light"), Json::from("matte")],
     );
-    assert_eq!(
-        invalid_material.get("error").and_then(Json::as_str),
-        Some("invalid_material")
-    );
+    assert_eq!(error_code(&invalid_material), "invalid_material");
+    assert!(invalid_material.get("result").is_none());
     assert_eq!(bridge.service().appearance(), ("dark", "glass"));
 
     let calls_before = ui.calls().len();
@@ -786,7 +866,7 @@ fn async_operation_id_separates_acceptance_from_final_result_and_drops_stale() {
         Err(StaleResult::AlreadyCompleted)
     );
 
-    // A state revision change makes an in-flight result stale.
+    // A wrong revision rejects and cleans up the active record.
     let second = service.begin_operation("switch", None);
     let second_id = second
         .get("operation_id")
@@ -794,52 +874,439 @@ fn async_operation_id_separates_acceptance_from_final_result_and_drops_stale() {
         .expect("id")
         .to_owned();
     let start_revision = service.revision();
-    let resized = service.dispatch("resize_panel", &[Json::from("workspace")]);
-    assert_eq!(resized.get("ok").and_then(Json::as_bool), Some(true));
+    let stale_revision = start_revision.saturating_sub(1);
+    let second_token = service.operation_token(&second_id).expect("token");
+    assert_eq!(
+        service.complete_operation(&second_id, stale_revision, final_result.clone()),
+        Err(StaleResult::StaleRevision {
+            expected: start_revision,
+            got: stale_revision,
+        })
+    );
+    assert!(second_token.is_cancelled());
+    assert_eq!(service.active_operations(), 0);
     assert_eq!(
         service.complete_operation(&second_id, start_revision, final_result.clone()),
-        Err(StaleResult::StaleRevision {
-            expected: service.revision(),
-            got: start_revision,
-        })
-    );
-    assert_eq!(
-        service.complete_operation(&second_id, service.revision(), final_result.clone()),
-        Err(StaleResult::StaleRevision {
-            expected: service.revision(),
-            got: service.revision(),
-        })
-    );
-    assert_eq!(
-        service.cancel_operation(&second_id),
-        CancelOutcome::Cancelled
+        Err(StaleResult::Cancelled)
     );
     assert_eq!(
         service.cancel_operation(&second_id),
         CancelOutcome::AlreadyCancelled
     );
-    assert_eq!(
-        service.complete_operation(&second_id, service.revision(), final_result.clone()),
-        Err(StaleResult::Cancelled)
-    );
     assert_eq!(service.cancel_operation("missing"), CancelOutcome::NotFound);
 
-    // A token cancelled from a cloned worker handle still rejects the result.
-    let third = service.begin_operation("refresh", Some("auto"));
+    // A new operation supersedes and cancels the previous active one.
+    let third = service.begin_operation("refresh", Some("manual"));
     let third_id = third
         .get("operation_id")
         .and_then(Json::as_str)
         .expect("id")
         .to_owned();
-    let token = service.operation_token(&third_id).expect("token");
-    assert_eq!(token.operation_id(), third_id);
-    assert!(!token.is_cancelled());
-    token.cancel();
-    assert_eq!(service.is_operation_cancelled(&third_id), Some(true));
+    let third_token = service.operation_token(&third_id).expect("token");
+    let fourth = service.begin_operation("switch", None);
+    let fourth_id = fourth
+        .get("operation_id")
+        .and_then(Json::as_str)
+        .expect("id")
+        .to_owned();
+    assert!(third_token.is_cancelled());
+    assert_eq!(service.active_operations(), 1);
     assert_eq!(
-        service.complete_operation(&third_id, service.revision(), final_result),
+        service.complete_operation(&third_id, service.revision(), final_result.clone()),
         Err(StaleResult::Cancelled)
     );
+
+    // A state mutation supersedes an active operation instead of leaving it
+    // Active forever.
+    let fourth_token = service.operation_token(&fourth_id).expect("token");
+    let resized = service
+        .dispatch("resize_panel", &[Json::from("workspace")])
+        .expect("resize");
+    assert_eq!(resized.get("ok").and_then(Json::as_bool), Some(true));
+    assert!(fourth_token.is_cancelled());
+    assert_eq!(service.active_operations(), 0);
+    assert_eq!(
+        service.complete_operation(&fourth_id, service.revision(), final_result.clone()),
+        Err(StaleResult::Cancelled)
+    );
+
+    // A token cancelled from a cloned worker handle still rejects the result.
+    let fifth = service.begin_operation("refresh", Some("auto"));
+    let fifth_id = fifth
+        .get("operation_id")
+        .and_then(Json::as_str)
+        .expect("id")
+        .to_owned();
+    let token = service.operation_token(&fifth_id).expect("token");
+    assert_eq!(token.operation_id(), fifth_id);
+    assert!(!token.is_cancelled());
+    token.cancel();
+    assert_eq!(service.is_operation_cancelled(&fifth_id), Some(true));
+    assert_eq!(
+        service.complete_operation(&fifth_id, service.revision(), final_result),
+        Err(StaleResult::Cancelled)
+    );
+    assert_eq!(service.active_operations(), 0);
+}
+
+#[test]
+fn retry_resume_task_matches_ui_dataset_string_revision() {
+    let app = fs::read_to_string(src_ui().join("app.js")).expect("app.js");
+    assert!(app.contains("run('retry_resume_task',b.dataset.revision,val,true)"));
+    assert!(app.contains("run('retry_resume_task',b.dataset.revision,val)"));
+
+    let spec = bridge::method_spec("retry_resume_task").expect("retry_resume_task");
+    assert_eq!(spec.params[0].name, "revision");
+    assert_eq!(spec.params[0].ty, bridge::ParamType::Str);
+    assert_eq!(spec.params[0].default, ParamDefault::Required);
+
+    let mut bridge = Bridge::new(Service::new());
+    let revision = "0123456789abcdef0123456789abcdef";
+    for args in [
+        vec![Json::from(revision), Json::from("thread-1")],
+        vec![
+            Json::from(revision),
+            Json::from("thread-1"),
+            Json::Bool(true),
+        ],
+    ] {
+        let response = call(&mut bridge, "retry_resume_task", args);
+        assert!(response.get("error").is_none());
+        assert_eq!(
+            response
+                .get("result")
+                .and_then(|result| result.get("error"))
+                .and_then(Json::as_str),
+            Some("unavailable_in_stage")
+        );
+    }
+    assert_eq!(
+        error_code(&call(
+            &mut bridge,
+            "retry_resume_task",
+            vec![Json::Int(42), Json::from("thread-1")]
+        )),
+        "invalid_argument_type"
+    );
+    assert_eq!(
+        error_code(&call(
+            &mut bridge,
+            "retry_resume_task",
+            vec![Json::from(revision)]
+        )),
+        "invalid_argument_count"
+    );
+}
+
+#[test]
+fn stale_operations_expire_and_eviction_is_bounded() {
+    let clock = FakeClock::new(1_700_000_000);
+    let ui = FakeUi::new();
+    let mut service = Service::with_ports(Ports {
+        clock: Box::new(clock.clone()),
+        files: Box::new(FakeFiles::new()),
+        process: Box::new(FakeProcess::new(false)),
+        http: Box::new(FakeHttp::new()),
+        orca: Box::new(FakeOrcaRead::new()),
+        ui: Box::new(ui),
+    });
+
+    let active = service.begin_operation("refresh", Some("manual"));
+    let active_id = active
+        .get("operation_id")
+        .and_then(Json::as_str)
+        .expect("id")
+        .to_owned();
+    let active_token = service.operation_token(&active_id).expect("token");
+    assert_eq!(service.tracked_operations(), 1);
+    assert_eq!(service.active_operations(), 1);
+    clock.set_monotonic(OPERATION_TTL_MS);
+    assert_eq!(service.expire_operations(), 1);
+    assert!(active_token.is_cancelled());
+    assert_eq!(service.tracked_operations(), 0);
+    assert_eq!(service.active_operations(), 0);
+    assert!(service.operation_token(&active_id).is_none());
+    assert_eq!(
+        service.complete_operation(&active_id, service.revision(), Json::Null),
+        Err(StaleResult::UnknownOperation)
+    );
+
+    let completed = service.begin_operation("refresh", None);
+    let completed_id = completed
+        .get("operation_id")
+        .and_then(Json::as_str)
+        .expect("id")
+        .to_owned();
+    let completed_revision = service.revision();
+    assert_eq!(
+        service
+            .complete_operation(&completed_id, completed_revision, Json::Null)
+            .expect("complete"),
+        Json::Null
+    );
+    assert_eq!(service.tracked_operations(), 1);
+    clock.set_monotonic(OPERATION_TTL_MS * 2);
+    assert_eq!(service.expire_operations(), 1);
+    assert_eq!(service.tracked_operations(), 0);
+
+    let mut first_id = None;
+    let mut first_token = None;
+    let mut last_id = None;
+    for index in 0..(MAX_TRACKED_OPERATIONS + 32) {
+        let accepted = service.begin_operation("refresh", Some("auto"));
+        let id = accepted
+            .get("operation_id")
+            .and_then(Json::as_str)
+            .expect("id")
+            .to_owned();
+        if index == 0 {
+            first_token = service.operation_token(&id);
+            first_id = Some(id.clone());
+        }
+        last_id = Some(id);
+    }
+    assert_eq!(service.tracked_operations(), MAX_TRACKED_OPERATIONS);
+    let first_token = first_token.expect("first token");
+    assert!(first_token.is_cancelled());
+    assert!(service
+        .operation_token(first_id.as_deref().expect("first id"))
+        .is_none());
+    assert_eq!(service.active_operations(), 1);
+    assert!(service
+        .operation_token(last_id.as_deref().expect("last id"))
+        .is_some());
+}
+
+#[test]
+fn public_port_json_uses_allowlist_projection_with_nested_secret_stripping() {
+    let orca = FakeOrcaRead::new();
+    let identity = "a".repeat(64);
+    let usage = Json::object([
+        (
+            "available",
+            Json::object([
+                ("codex", Json::Bool(true)),
+                ("token", Json::Bool(true)),
+                ("material", Json::Bool(true)),
+            ]),
+        ),
+        (
+            "rows",
+            Json::Array(vec![Json::object([
+                ("id", Json::from("codex")),
+                ("name", Json::from("Codex")),
+                ("platform", Json::from("codex")),
+                ("tokens", Json::from("123")),
+                (
+                    "costs",
+                    Json::Array(vec![Json::object([
+                        ("currency", Json::from("USD")),
+                        ("amount", Json::from("1.23")),
+                        ("token", Json::from("must-not-leak")),
+                    ])]),
+                ),
+                (
+                    "quota",
+                    Json::object([
+                        (
+                            "groups",
+                            Json::Array(vec![Json::object([
+                                ("name", Json::from("Gemini")),
+                                ("token", Json::from("must-not-leak")),
+                                (
+                                    "buckets",
+                                    Json::Array(vec![Json::object([
+                                        ("window", Json::from("5h")),
+                                        ("remaining_fraction", Json::Float(0.5)),
+                                        ("material", Json::from("must-not-leak")),
+                                    ])]),
+                                ),
+                            ])]),
+                        ),
+                        ("updated_at", Json::Int(5)),
+                        ("secret", Json::from("must-not-leak")),
+                    ]),
+                ),
+                ("secret", Json::from("must-not-leak")),
+                ("material", Json::from("must-not-leak")),
+                (
+                    "nested",
+                    Json::object([("token", Json::from("must-not-leak"))]),
+                ),
+            ])]),
+        ),
+        (
+            "stats",
+            Json::object([
+                (
+                    "codex",
+                    Json::object([
+                        ("tokens", Json::from("9")),
+                        ("input", Json::from("1")),
+                        ("secret", Json::from("must-not-leak")),
+                        ("material", Json::from("must-not-leak")),
+                    ]),
+                ),
+                (
+                    "codex_accounts",
+                    Json::object(vec![
+                        (
+                            identity.clone(),
+                            Json::object([
+                                ("tokens", Json::from("5")),
+                                ("token", Json::from("must-not-leak")),
+                            ]),
+                        ),
+                        (
+                            "token".to_owned(),
+                            Json::object([("tokens", Json::from("6"))]),
+                        ),
+                    ]),
+                ),
+                ("token", Json::from("must-not-leak")),
+                ("material", Json::from("must-not-leak")),
+            ]),
+        ),
+        (
+            "costs",
+            Json::Array(vec![Json::object([
+                ("currency", Json::from("CNY")),
+                ("amount", Json::from("2.00")),
+                ("unpriced_models", Json::Array(vec![Json::from("m1")])),
+                ("token", Json::from("must-not-leak")),
+            ])]),
+        ),
+        ("pending", Json::Bool(true)),
+        ("access_token", Json::from("must-not-leak")),
+        ("token", Json::from("must-not-leak")),
+        ("material", Json::from("must-not-leak")),
+    ]);
+    orca.set_cached_agent_usage(usage);
+    orca.set_resume_details(Json::Array(vec![Json::object([
+        ("id", Json::from("resume-1")),
+        ("phase", Json::from("queued")),
+        ("updated_at", Json::Int(10)),
+        ("token", Json::from("must-not-leak")),
+        ("material", Json::from("must-not-leak")),
+        (
+            "items",
+            Json::Array(vec![Json::object([
+                ("thread_id", Json::from("thread-1")),
+                ("revision", Json::from("revision-1")),
+                ("state", Json::from("queued")),
+                ("note", Json::from("hello")),
+                ("token", Json::from("must-not-leak")),
+                ("material", Json::from("must-not-leak")),
+                ("secret", Json::from("must-not-leak")),
+                (
+                    "nested",
+                    Json::object([("token", Json::from("must-not-leak"))]),
+                ),
+            ])]),
+        ),
+    ])]));
+    let ui = FakeUi::new();
+    let service = Service::with_ports(Ports {
+        clock: Box::new(FakeClock::new(1_700_000_000)),
+        files: Box::new(FakeFiles::new()),
+        process: Box::new(FakeProcess::new(false)),
+        http: Box::new(FakeHttp::new()),
+        orca: Box::new(orca),
+        ui: Box::new(ui),
+    });
+    let mut bridge = Bridge::new(service);
+
+    let initial = call_result(&mut bridge, "get_data", vec![Json::Bool(true)]);
+    let agent = initial.get("agent_usage").expect("agent_usage");
+    assert_eq!(
+        agent
+            .get("available")
+            .and_then(|available| available.get("codex"))
+            .and_then(Json::as_bool),
+        Some(true)
+    );
+    assert!(!agent
+        .get("available")
+        .expect("available")
+        .contains_key("token"));
+    assert_eq!(agent.get("pending").and_then(Json::as_bool), Some(true));
+    let row = &agent.get("rows").and_then(Json::as_array).expect("rows")[0];
+    assert_eq!(row.get("name").and_then(Json::as_str), Some("Codex"));
+    assert_eq!(row.get("tokens").and_then(Json::as_str), Some("123"));
+    assert!(!row.contains_key("secret"));
+    assert!(!row.contains_key("material"));
+    assert!(!row.contains_key("nested"));
+    assert!(!row.get("quota").expect("quota").contains_key("secret"));
+    let quota_group = &row
+        .get("quota")
+        .and_then(|quota| quota.get("groups"))
+        .and_then(Json::as_array)
+        .expect("groups")[0];
+    assert_eq!(
+        quota_group.get("name").and_then(Json::as_str),
+        Some("Gemini")
+    );
+    assert!(!quota_group.contains_key("token"));
+    assert!(!quota_group
+        .get("buckets")
+        .and_then(Json::as_array)
+        .expect("buckets")[0]
+        .contains_key("material"));
+    assert!(!row
+        .get("costs")
+        .and_then(Json::as_array)
+        .expect("row costs")[0]
+        .contains_key("token"));
+    let stats = agent.get("stats").expect("stats");
+    assert_eq!(
+        stats
+            .get("codex")
+            .and_then(|codex| codex.get("tokens"))
+            .and_then(Json::as_str),
+        Some("9")
+    );
+    assert!(!stats.get("codex").expect("codex").contains_key("secret"));
+    assert!(!stats.contains_key("token"));
+    let accounts = stats.get("codex_accounts").expect("codex_accounts");
+    assert_eq!(
+        accounts
+            .get(&identity)
+            .and_then(|entry| entry.get("tokens"))
+            .and_then(Json::as_str),
+        Some("5")
+    );
+    assert!(!accounts
+        .get(&identity)
+        .expect("identity")
+        .contains_key("token"));
+    assert!(!accounts.contains_key("token"));
+    assert!(!agent.contains_key("access_token"));
+    assert!(!agent.contains_key("token"));
+    assert!(!agent.contains_key("material"));
+    assert!(!agent.get("costs").and_then(Json::as_array).expect("costs")[0].contains_key("token"));
+    assert_no_secret_fields_anywhere(&initial, "get_data(initial)");
+
+    let resume = call_result(&mut bridge, "get_resume_details", vec![]);
+    let group = &resume.as_array().expect("groups")[0];
+    assert_eq!(group.get("id").and_then(Json::as_str), Some("resume-1"));
+    assert_eq!(group.get("phase").and_then(Json::as_str), Some("queued"));
+    assert!(!group.contains_key("token"));
+    assert!(!group.contains_key("material"));
+    let item = &group.get("items").and_then(Json::as_array).expect("items")[0];
+    assert_eq!(
+        item.get("thread_id").and_then(Json::as_str),
+        Some("thread-1")
+    );
+    assert_eq!(
+        item.get("revision").and_then(Json::as_str),
+        Some("revision-1")
+    );
+    assert_eq!(item.get("note").and_then(Json::as_str), Some("hello"));
+    assert!(!item.contains_key("token"));
+    assert!(!item.contains_key("material"));
+    assert!(!item.contains_key("secret"));
+    assert!(!item.contains_key("nested"));
+    assert_no_secret_fields_anywhere(&resume, "get_resume_details");
 }
 
 #[test]
@@ -854,6 +1321,7 @@ fn read_only_state_methods_and_unimplemented_unavailable_contract() {
     let expected_resume = Json::Array(vec![Json::object([
         ("id", Json::from("resume-1")),
         ("phase", Json::from("queued")),
+        ("items", Json::Array(Vec::new())),
     ])]);
     orca.set_resume_details(resume_fixture_with_secret);
     orca.set_cached_agent_usage(Json::object([
@@ -964,6 +1432,8 @@ fn read_only_state_methods_and_unimplemented_unavailable_contract() {
             "secret",
             "exchange_code",
             "recovery_codes",
+            "token",
+            "material",
             "access_token",
             "refresh_token",
             "id_token",
@@ -1089,6 +1559,25 @@ fn embedded_desktop_html_and_mobile_digest_table_are_complete() {
     assert!(with_setup.contains("window.NX_SETUP="));
     assert!(with_setup.contains("\nwindow.NX_CONFIG=Object.freeze("));
     assert!(with_setup.find("window.NX_SETUP=") < with_setup.find("window.NX_CONFIG="));
+    let brand_line = html
+        .lines()
+        .find(|line| line.starts_with("window.NX_BRAND_MARK="))
+        .expect("brand line");
+    assert!(
+        brand_line.starts_with("window.NX_BRAND_MARK=\"\\u003csvg"),
+        "inline brand JSON must escape '<'"
+    );
+    let hostile_setup = Json::object([
+        ("location", Json::from("</script><script>alert(1)</script>")),
+        ("unicode", Json::from("line\u{2028}sep\u{2029}end&<>")),
+    ]);
+    let hostile_html = assets::desktop_html_with_setup(&hostile_setup);
+    assert!(!hostile_html.contains("</script><script>alert(1)</script>"));
+    assert!(hostile_html.contains("\\u003c/script\\u003e\\u003cscript\\u003e"));
+    assert!(hostile_html.contains("\\u2028"));
+    assert!(hostile_html.contains("\\u2029"));
+    assert!(hostile_html.contains("\\u0026"));
+    assert!(hostile_html.contains("\\u003c\\u003e"));
 
     let remote_source =
         fs::read_to_string(root.join("src/nx/remote_assets.py")).expect("remote_assets.py");
@@ -1180,6 +1669,29 @@ fn bridge_adapter_installs_api_and_never_mentions_mobile() {
             "missing adapter method {name}"
         );
     }
+    assert!(script.contains("const maxRequestBytes = 65536;"));
+    assert!(script.contains("const utf8ByteLength = value =>"));
+    assert!(script.contains("if (utf8ByteLength(payload) > maxRequestBytes)"));
+    assert!(script.contains("reject(new Error('request_too_large'))"));
+    let size_check = script
+        .find("if (utf8ByteLength(payload) > maxRequestBytes)")
+        .expect("size check");
+    let reject = script
+        .find("reject(new Error('request_too_large'))")
+        .expect("size rejection");
+    let pending = script.find("pending.set(id").expect("pending registration");
+    let post = script
+        .find("host.postMessage(payload)")
+        .expect("postMessage");
+    assert!(size_check < reject);
+    assert!(
+        reject < pending,
+        "oversized request must reject before pending"
+    );
+    assert!(
+        pending < post,
+        "oversized request must reject before postMessage"
+    );
     assert!(script.matches("\"get_data\"").count() >= 1);
     let html = assets::desktop_html();
     assert!(!html.contains(BRIDGE_ADAPTER_MARKER));

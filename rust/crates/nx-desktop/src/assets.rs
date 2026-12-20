@@ -51,8 +51,25 @@ pub fn mobile_manifest() -> Json {
 pub fn desktop_html_with_setup(setup: &Json) -> String {
     let marker = "window.NX_CONFIG=";
     let encoded = setup.to_compact().unwrap_or_else(|_| "null".to_owned());
+    let encoded = escape_inline_json(&encoded);
     let insert = format!("window.NX_SETUP={encoded};\n{marker}");
     DESKTOP_HTML.replacen(marker, &insert, 1)
+}
+
+/// Escape JSON so it cannot terminate or confuse an inline `<script>` block.
+pub(crate) fn escape_inline_json(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '<' => output.push_str("\\u003c"),
+            '>' => output.push_str("\\u003e"),
+            '&' => output.push_str("\\u0026"),
+            '\u{2028}' => output.push_str("\\u2028"),
+            '\u{2029}' => output.push_str("\\u2029"),
+            other => output.push(other),
+        }
+    }
+    output
 }
 
 /// SHA-256 digest of the embedded desktop document (UTF-8 bytes).

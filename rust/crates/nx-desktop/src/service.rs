@@ -30,18 +30,31 @@ pub const IMPLEMENTED_METHODS: &[&str] = &[
     "quit",
 ];
 
-const MAX_TRACKED_OPERATIONS: usize = 256;
-const SECRET_FIELD_NAMES: &[&str] = &[
-    "password",
-    "secret",
-    "exchange_code",
-    "exchange_url",
-    "recovery_codes",
-    "access_token",
-    "refresh_token",
-    "id_token",
-    "authorization",
-];
+pub const MAX_TRACKED_OPERATIONS: usize = 256;
+pub const OPERATION_TTL_MS: u64 = 15 * 60 * 1000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl CommandError {
+    fn new(code: &'static str, message: &str) -> Self {
+        Self {
+            code,
+            message: message.to_owned(),
+        }
+    }
+}
+
+impl fmt::Display for CommandError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CommandError {}
 
 /// Cancellation handle for one accepted asynchronous operation.
 #[derive(Debug, Clone)]
@@ -84,6 +97,7 @@ struct OperationRecord {
     token: CancelToken,
     source: Option<String>,
     start_revision: u64,
+    started_at_ms: u64,
     state: OperationState,
 }
 
@@ -219,7 +233,7 @@ impl Service {
     }
 
     fn cached_agent_usage(&self) -> Json {
-        sanitize_public_fields(
+        project_usage_report(
             &self
                 .ports
                 .orca
@@ -327,48 +341,73 @@ impl Service {
 
     /// Resume groups are returned as an array directly, as the UI expects.
     pub fn get_resume_details(&self) -> Json {
-        match self.ports.orca.resume_details() {
-            Ok(value @ Json::Array(_)) => sanitize_public_fields(&value),
-            Ok(_) | Err(_) => Json::Array(Vec::new()),
-        }
+        self.ports
+            .orca
+            .resume_details()
+            .map(|value| project_resume_details(&value))
+            .unwrap_or_else(|_| Json::Array(Vec::new()))
     }
 
     pub fn chatgpt_status(&self) -> Json {
         Json::object([("running", Json::Bool(self.chatgpt_running()))])
     }
 
-    fn resize_panel(&mut self, args: &[Json]) -> Json {
+    fn resize_panel(&mut self, args: &[Json]) -> Result<Json, CommandError> {
         let view = match args.first() {
             None => "home",
             Some(Json::Str(value)) => value.as_str(),
-            Some(_) => return error_result("invalid_arguments"),
+            Some(_) => {
+                return Err(CommandError::new(
+                    "invalid_arguments",
+                    "view must be a string",
+                ))
+            }
         };
         if !matches!(view, "home" | "workspace") {
-            return error_result("invalid_view");
+            return Err(CommandError::new(
+                "invalid_view",
+                "panel view must be home or workspace",
+            ));
         }
         if self.ports.ui.resize_panel(view).is_err() {
-            return error_result("ui_unavailable");
+            return Ok(error_result("ui_unavailable"));
         }
         self.view = view.to_owned();
-        self.revision = self.revision.saturating_add(1);
-        Json::object([("ok", Json::Bool(true))])
+        self.bump_revision();
+        Ok(Json::object([("ok", Json::Bool(true))]))
     }
 
-    fn native_appearance(&mut self, args: &[Json]) -> Json {
+    fn native_appearance(&mut self, args: &[Json]) -> Result<Json, CommandError> {
         let appearance = match args.first() {
             Some(Json::Str(value)) => value.clone(),
-            _ => return error_result("invalid_arguments"),
+            _ => {
+                return Err(CommandError::new(
+                    "invalid_arguments",
+                    "appearance must be a string",
+                ))
+            }
         };
         let material = match args.get(1) {
             None => "glass".to_owned(),
             Some(Json::Str(value)) => value.clone(),
-            Some(_) => return error_result("invalid_arguments"),
+            Some(_) => {
+                return Err(CommandError::new(
+                    "invalid_arguments",
+                    "material must be a string",
+                ))
+            }
         };
         if !matches!(appearance.as_str(), "light" | "dark") {
-            return error_result("invalid_appearance");
+            return Err(CommandError::new(
+                "invalid_appearance",
+                "appearance must be light or dark",
+            ));
         }
         if !matches!(material.as_str(), "glass" | "solid") {
-            return error_result("invalid_material");
+            return Err(CommandError::new(
+                "invalid_material",
+                "material must be glass or solid",
+            ));
         }
         if self
             .ports
@@ -376,41 +415,64 @@ impl Service {
             .native_appearance(&appearance, &material)
             .is_err()
         {
-            return error_result("ui_unavailable");
+            return Ok(error_result("ui_unavailable"));
         }
         self.appearance = appearance;
         self.material = material;
-        self.revision = self.revision.saturating_add(1);
-        Json::object([("ok", Json::Bool(true))])
+        self.bump_revision();
+        Ok(Json::object([("ok", Json::Bool(true))]))
     }
 
-    fn set_panel_focus_guard(&mut self, args: &[Json]) -> Json {
+    fn set_panel_focus_guard(&mut self, args: &[Json]) -> Result<Json, CommandError> {
         if args.len() < 3 || args.len() > 4 {
-            return error_result("invalid_arguments");
+            return Err(CommandError::new(
+                "invalid_arguments",
+                "expected three or four arguments",
+            ));
         }
         let add_account_open = match &args[0] {
             Json::Bool(value) => *value,
-            _ => return error_result("invalid_arguments"),
+            _ => {
+                return Err(CommandError::new(
+                    "invalid_arguments",
+                    "add_account_open must be a boolean",
+                ))
+            }
         };
         let credentials_expanded = match &args[1] {
             Json::Bool(value) => *value,
-            _ => return error_result("invalid_arguments"),
+            _ => {
+                return Err(CommandError::new(
+                    "invalid_arguments",
+                    "credentials_expanded must be a boolean",
+                ))
+            }
         };
         let revision = match &args[2] {
             Json::Int(value) => *value,
-            _ => return error_result("invalid_arguments"),
+            _ => {
+                return Err(CommandError::new(
+                    "invalid_arguments",
+                    "revision must be an integer",
+                ))
+            }
         };
         let remote_open = match args.get(3) {
             None => false,
             Some(Json::Bool(value)) => *value,
-            Some(_) => return error_result("invalid_arguments"),
+            Some(_) => {
+                return Err(CommandError::new(
+                    "invalid_arguments",
+                    "remote_open must be a boolean",
+                ))
+            }
         };
         if revision <= self.focus_guard.revision {
-            return Json::object([
+            return Ok(Json::object([
                 ("ok", Json::Bool(true)),
                 ("applied", Json::Bool(false)),
                 ("revision", Json::Int(self.focus_guard.revision)),
-            ]);
+            ]));
         }
         if self
             .ports
@@ -423,7 +485,7 @@ impl Service {
             )
             .is_err()
         {
-            return error_result("ui_unavailable");
+            return Ok(error_result("ui_unavailable"));
         }
         self.focus_guard = FocusGuard {
             add_account_open,
@@ -431,51 +493,61 @@ impl Service {
             remote_open,
             revision,
         };
-        self.revision = self.revision.saturating_add(1);
-        Json::object([
+        self.bump_revision();
+        Ok(Json::object([
             ("ok", Json::Bool(true)),
             ("applied", Json::Bool(true)),
             ("revision", Json::Int(revision)),
-        ])
+        ]))
     }
 
-    fn hide(&mut self, args: &[Json]) -> Json {
+    fn hide(&mut self, args: &[Json]) -> Result<Json, CommandError> {
         let reason = match args.first() {
             None => "user",
             Some(Json::Str(value)) if !value.is_empty() && value.len() <= 64 => value.as_str(),
-            Some(_) => return error_result("invalid_arguments"),
+            Some(_) => {
+                return Err(CommandError::new(
+                    "invalid_arguments",
+                    "hide reason must be a short non-empty string",
+                ))
+            }
         };
         if self.ports.ui.hide(reason).is_err() {
-            return error_result("ui_unavailable");
+            return Ok(error_result("ui_unavailable"));
         }
         self.hidden_reason = Some(reason.to_owned());
-        self.revision = self.revision.saturating_add(1);
-        Json::object([("ok", Json::Bool(true))])
+        self.bump_revision();
+        Ok(Json::object([("ok", Json::Bool(true))]))
     }
 
-    fn quit(&mut self) -> Json {
+    fn quit(&mut self) -> Result<Json, CommandError> {
         if self.ports.ui.quit().is_err() {
-            return error_result("ui_unavailable");
+            return Ok(error_result("ui_unavailable"));
         }
         self.quitting = true;
-        self.revision = self.revision.saturating_add(1);
-        Json::object([("ok", Json::Bool(true))])
+        self.bump_revision();
+        Ok(Json::object([("ok", Json::Bool(true))]))
     }
 
     /// Dispatch one allow-listed method with already-resolved positional args.
-    pub fn dispatch(&mut self, method: &str, args: &[Json]) -> Json {
+    pub fn dispatch(&mut self, method: &str, args: &[Json]) -> Result<Json, CommandError> {
         match method {
             "get_data" => {
                 let initial = match args.first() {
                     None => false,
                     Some(Json::Bool(value)) => *value,
-                    Some(_) => return error_result("invalid_arguments"),
+                    Some(_) => {
+                        return Err(CommandError::new(
+                            "invalid_arguments",
+                            "initial must be a boolean",
+                        ))
+                    }
                 };
-                self.get_data(initial)
+                Ok(self.get_data(initial))
             }
-            "get_diagnostics" => self.get_diagnostics(),
-            "get_resume_details" => self.get_resume_details(),
-            "chatgpt_status" => self.chatgpt_status(),
+            "get_diagnostics" => Ok(self.get_diagnostics()),
+            "get_resume_details" => Ok(self.get_resume_details()),
+            "chatgpt_status" => Ok(self.chatgpt_status()),
             "resize_panel" => self.resize_panel(args),
             "native_appearance" => self.native_appearance(args),
             "set_panel_focus_guard" => self.set_panel_focus_guard(args),
@@ -483,10 +555,20 @@ impl Service {
             "quit" => self.quit(),
             other => {
                 if bridge::method_spec(other).is_none() {
-                    error_result_with_method("unknown_method", other)
+                    Ok(error_result_with_method("unknown_method", other))
                 } else {
-                    error_result_with_method("unavailable_in_stage", other)
+                    Ok(error_result_with_method("unavailable_in_stage", other))
                 }
+            }
+        }
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+        for record in self.operations.values_mut() {
+            if record.state == OperationState::Active && record.start_revision != self.revision {
+                record.token.cancel();
+                record.state = OperationState::Cancelled;
             }
         }
     }
@@ -494,13 +576,15 @@ impl Service {
     /// Accept an asynchronous action. The returned envelope is only an
     /// acknowledgement; it is never the final operation result.
     pub fn begin_operation(&mut self, kind: &str, source: Option<&str>) -> Json {
+        self.prune_operations();
+        self.bump_revision();
         let operation_id = nx_vault::random_hex(16);
-        self.revision = self.revision.saturating_add(1);
         let record = OperationRecord {
             kind: kind.to_owned(),
             token: CancelToken::new(operation_id.clone()),
             source: source.map(str::to_owned),
             start_revision: self.revision,
+            started_at_ms: self.ports.clock.monotonic_ms(),
             state: OperationState::Active,
         };
         self.operations.insert(operation_id.clone(), record);
@@ -517,20 +601,49 @@ impl Service {
     }
 
     fn prune_operations(&mut self) {
+        self.expire_operations();
         while self.operation_order.len() > MAX_TRACKED_OPERATIONS {
             let Some(oldest) = self.operation_order.first().cloned() else {
                 break;
             };
-            if self
-                .operations
-                .get(&oldest)
-                .is_some_and(|record| record.state == OperationState::Active)
-            {
-                break;
+            if let Some(record) = self.operations.get(&oldest) {
+                if record.state == OperationState::Active {
+                    record.token.cancel();
+                }
             }
             self.operation_order.remove(0);
             self.operations.remove(&oldest);
         }
+    }
+
+    /// Number of operation records retained for duplicate detection and
+    /// cancellation outcomes. Always bounded by `MAX_TRACKED_OPERATIONS`.
+    pub fn tracked_operations(&self) -> usize {
+        self.operations.len()
+    }
+
+    /// Expire active and finished operation records older than the TTL.
+    /// Active tokens are cancelled before their records are evicted.
+    pub fn expire_operations(&mut self) -> usize {
+        let now = self.ports.clock.monotonic_ms();
+        let mut expired = Vec::new();
+        for (operation_id, record) in &mut self.operations {
+            if now.saturating_sub(record.started_at_ms) >= OPERATION_TTL_MS {
+                if record.state == OperationState::Active {
+                    record.token.cancel();
+                    record.state = OperationState::Cancelled;
+                }
+                expired.push(operation_id.clone());
+            }
+        }
+        for operation_id in &expired {
+            self.operations.remove(operation_id);
+        }
+        if !expired.is_empty() {
+            self.operation_order
+                .retain(|operation_id| self.operations.contains_key(operation_id));
+        }
+        expired.len()
     }
 
     pub fn operation_token(&self, operation_id: &str) -> Option<CancelToken> {
@@ -573,7 +686,8 @@ impl Service {
             },
         };
         if outcome == CancelOutcome::Cancelled {
-            self.revision = self.revision.saturating_add(1);
+            self.bump_revision();
+            self.prune_operations();
         }
         outcome
     }
@@ -587,28 +701,43 @@ impl Service {
         revision: u64,
         result: Json,
     ) -> Result<Json, StaleResult> {
-        let Some(record) = self.operations.get_mut(operation_id) else {
-            return Err(StaleResult::UnknownOperation);
+        let current_revision = self.revision;
+        let outcome = {
+            let Some(record) = self.operations.get_mut(operation_id) else {
+                return Err(StaleResult::UnknownOperation);
+            };
+            match record.state {
+                OperationState::Cancelled => Err(StaleResult::Cancelled),
+                OperationState::Completed => Err(StaleResult::AlreadyCompleted),
+                OperationState::Active => {
+                    if record.token.is_cancelled() {
+                        record.state = OperationState::Cancelled;
+                        Err(StaleResult::Cancelled)
+                    } else if revision != current_revision || revision != record.start_revision {
+                        record.token.cancel();
+                        record.state = OperationState::Cancelled;
+                        Err(StaleResult::StaleRevision {
+                            expected: current_revision,
+                            got: revision,
+                        })
+                    } else {
+                        record.state = OperationState::Completed;
+                        Ok(())
+                    }
+                }
+            }
         };
-        match record.state {
-            OperationState::Cancelled => return Err(StaleResult::Cancelled),
-            OperationState::Completed => return Err(StaleResult::AlreadyCompleted),
-            OperationState::Active => {
-                if record.token.is_cancelled() {
-                    record.state = OperationState::Cancelled;
-                    return Err(StaleResult::Cancelled);
-                }
-                if revision != self.revision || revision != record.start_revision {
-                    return Err(StaleResult::StaleRevision {
-                        expected: self.revision,
-                        got: revision,
-                    });
-                }
-                record.state = OperationState::Completed;
+        match outcome {
+            Ok(()) => {
+                self.bump_revision();
+                self.prune_operations();
+                Ok(result)
+            }
+            Err(error) => {
+                self.prune_operations();
+                Err(error)
             }
         }
-        self.revision = self.revision.saturating_add(1);
-        Ok(result)
     }
 }
 
@@ -616,18 +745,418 @@ fn error_result(error: &str) -> Json {
     Json::object([("ok", Json::Bool(false)), ("error", Json::from(error))])
 }
 
-fn sanitize_public_fields(value: &Json) -> Json {
+fn field<'a>(entries: &'a [(String, Json)], name: &str) -> Option<&'a Json> {
+    entries
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value)
+}
+
+fn scalar_copy(value: &Json) -> Option<Json> {
     match value {
-        Json::Object(entries) => Json::Object(
-            entries
-                .iter()
-                .filter(|(key, _)| !SECRET_FIELD_NAMES.contains(&key.as_str()))
-                .map(|(key, child)| (key.clone(), sanitize_public_fields(child)))
-                .collect(),
-        ),
-        Json::Array(items) => Json::Array(items.iter().map(sanitize_public_fields).collect()),
-        other => other.clone(),
+        Json::Null | Json::Bool(_) | Json::Int(_) | Json::Float(_) | Json::Str(_) => {
+            Some(value.clone())
+        }
+        _ => None,
     }
+}
+
+fn push_scalar(out: &mut Vec<(String, Json)>, entries: &[(String, Json)], name: &str) {
+    if let Some(value) = field(entries, name).and_then(scalar_copy) {
+        out.push((name.to_owned(), value));
+    }
+}
+
+fn push_scalar_fields(out: &mut Vec<(String, Json)>, entries: &[(String, Json)], names: &[&str]) {
+    for name in names {
+        push_scalar(out, entries, name);
+    }
+}
+
+fn project_array(value: &Json, project: fn(&Json) -> Option<Json>) -> Json {
+    Json::Array(
+        value
+            .as_array()
+            .map(|items| items.iter().filter_map(project).collect())
+            .unwrap_or_default(),
+    )
+}
+
+const USAGE_PLATFORMS: &[&str] = &[
+    "codex",
+    "antigravity",
+    "dsh",
+    "claude",
+    "zcode",
+    "opencode",
+    "copilot",
+    "gemini",
+];
+const USAGE_SUMMARY_SCALARS: &[&str] = &[
+    "tokens",
+    "reasoning",
+    "input",
+    "cached",
+    "output",
+    "undated",
+    "cache_rate",
+];
+const USAGE_ROW_SCALARS: &[&str] = &[
+    "id",
+    "name",
+    "label",
+    "platform",
+    "active",
+    "archived",
+    "included",
+    "device_total",
+    "cumulative_only",
+    "route",
+    "wallet_status",
+    "wallet_at",
+    "updated_at",
+    "stale",
+    "lifetime_tokens",
+    "period_tokens",
+];
+const RESUME_GROUP_SCALARS: &[&str] = &[
+    "id",
+    "origin",
+    "target",
+    "intended_target",
+    "verified_account",
+    "scheduled_at",
+    "updated_at",
+    "phase",
+    "total",
+    "done",
+    "failed",
+    "blocked",
+    "delegated",
+    "waiting",
+    "seen",
+];
+const RESUME_ITEM_SCALARS: &[&str] = &[
+    "thread_id",
+    "route",
+    "revision",
+    "state",
+    "reason",
+    "note",
+    "title",
+    "is_subagent",
+    "parent_thread_id",
+    "open_target",
+    "retry_action",
+    "can_ack",
+    "intended_target",
+    "verified_account",
+    "account_unverified",
+    "start_unverified",
+];
+
+fn is_identity_key(key: &str) -> bool {
+    key.len() == 64
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn project_usage_report(value: &Json) -> Json {
+    let Some(entries) = value.as_object() else {
+        return empty_agent_usage_report();
+    };
+    let mut out = Vec::new();
+    if let Some(available) = field(entries, "available").and_then(Json::as_object) {
+        let mut projected = Vec::new();
+        for platform in USAGE_PLATFORMS {
+            if let Some(value) = field(available, platform).and_then(Json::as_bool) {
+                projected.push(((*platform).to_owned(), Json::Bool(value)));
+            }
+        }
+        out.push(("available".to_owned(), Json::Object(projected)));
+    }
+    if let Some(rows) = field(entries, "rows") {
+        out.push(("rows".to_owned(), project_array(rows, project_usage_row)));
+    }
+    if let Some(stats) = field(entries, "stats") {
+        if let Some(projected) = project_usage_stats(stats) {
+            out.push(("stats".to_owned(), projected));
+        }
+    }
+    if let Some(costs) = field(entries, "costs") {
+        out.push(("costs".to_owned(), project_costs(costs)));
+    }
+    if let Some(pending) = field(entries, "pending").and_then(Json::as_bool) {
+        out.push(("pending".to_owned(), Json::Bool(pending)));
+    }
+    push_scalar(&mut out, entries, "total_tokens");
+    if let Some(daily) = field(entries, "daily") {
+        out.push(("daily".to_owned(), project_daily(daily)));
+    }
+    if let Some(period) = field(entries, "period").and_then(project_period) {
+        out.push(("period".to_owned(), period));
+    }
+    if let Some(device) = field(entries, "device_usage").and_then(project_usage_row) {
+        out.push(("device_usage".to_owned(), device));
+    }
+    Json::Object(out)
+}
+
+fn append_usage_summary_fields(out: &mut Vec<(String, Json)>, entries: &[(String, Json)]) {
+    push_scalar_fields(out, entries, USAGE_SUMMARY_SCALARS);
+    for (name, projector) in [
+        ("models", project_models as fn(&Json) -> Json),
+        ("daily", project_daily),
+        ("costs", project_costs),
+    ] {
+        if let Some(value) = field(entries, name) {
+            out.push((name.to_owned(), projector(value)));
+        }
+    }
+    if let Some(period) = field(entries, "period").and_then(project_period) {
+        out.push(("period".to_owned(), period));
+    }
+}
+
+fn project_usage_summary(value: &Json) -> Option<Json> {
+    let entries = value.as_object()?;
+    let mut out = Vec::new();
+    append_usage_summary_fields(&mut out, entries);
+    Some(Json::Object(out))
+}
+
+fn project_usage_row(value: &Json) -> Option<Json> {
+    let entries = value.as_object()?;
+    let mut out = Vec::new();
+    push_scalar_fields(&mut out, entries, USAGE_ROW_SCALARS);
+    append_usage_summary_fields(&mut out, entries);
+    if let Some(quota) = field(entries, "quota").and_then(project_quota) {
+        out.push(("quota".to_owned(), quota));
+    }
+    if let Some(cumulative) = field(entries, "cumulative").and_then(project_usage_summary) {
+        out.push(("cumulative".to_owned(), cumulative));
+    }
+    if let Some(balances) = field(entries, "balances") {
+        out.push(("balances".to_owned(), project_balances(balances)));
+    }
+    if let Some(wallets) = field(entries, "wallets") {
+        out.push(("wallets".to_owned(), project_wallets(wallets)));
+    }
+    Some(Json::Object(out))
+}
+
+fn project_usage_stats(value: &Json) -> Option<Json> {
+    let entries = value.as_object()?;
+    let mut out = Vec::new();
+    for platform in USAGE_PLATFORMS {
+        if let Some(summary) = field(entries, platform).and_then(project_usage_summary) {
+            out.push(((*platform).to_owned(), summary));
+        }
+    }
+    if let Some(accounts) = field(entries, "codex_accounts").and_then(Json::as_object) {
+        let mut projected = Vec::new();
+        for (key, value) in accounts {
+            if is_identity_key(key) {
+                if let Some(summary) = project_usage_summary(value) {
+                    projected.push((key.clone(), summary));
+                }
+            }
+        }
+        out.push(("codex_accounts".to_owned(), Json::Object(projected)));
+    }
+    if let Some(models) = field(entries, "models") {
+        out.push(("models".to_owned(), project_models(models)));
+    }
+    Some(Json::Object(out))
+}
+
+fn project_quota(value: &Json) -> Option<Json> {
+    let entries = value.as_object()?;
+    let mut out = Vec::new();
+    if let Some(groups) = field(entries, "groups").and_then(Json::as_array) {
+        let projected = groups
+            .iter()
+            .filter_map(|group| {
+                let group = group.as_object()?;
+                let mut out = Vec::new();
+                push_scalar(&mut out, group, "name");
+                if let Some(buckets) = field(group, "buckets").and_then(Json::as_array) {
+                    let buckets = buckets
+                        .iter()
+                        .filter_map(|bucket| {
+                            let bucket = bucket.as_object()?;
+                            let mut out = Vec::new();
+                            push_scalar_fields(
+                                &mut out,
+                                bucket,
+                                &["window", "remaining_fraction", "reset_time"],
+                            );
+                            Some(Json::Object(out))
+                        })
+                        .collect();
+                    out.push(("buckets".to_owned(), Json::Array(buckets)));
+                }
+                Some(Json::Object(out))
+            })
+            .collect();
+        out.push(("groups".to_owned(), Json::Array(projected)));
+    }
+    push_scalar_fields(&mut out, entries, &["updated_at", "stale"]);
+    Some(Json::Object(out))
+}
+
+fn project_costs(value: &Json) -> Json {
+    let Some(items) = value.as_array() else {
+        return Json::Array(Vec::new());
+    };
+    Json::Array(
+        items
+            .iter()
+            .filter_map(|item| {
+                let entries = item.as_object()?;
+                let mut out = Vec::new();
+                push_scalar_fields(
+                    &mut out,
+                    entries,
+                    &[
+                        "currency",
+                        "price_version",
+                        "millionth_amount",
+                        "millionth_min",
+                        "amount",
+                        "amount_min",
+                        "amount_max",
+                        "pricing_status",
+                    ],
+                );
+                if let Some(models) = field(entries, "unpriced_models").and_then(Json::as_array) {
+                    out.push((
+                        "unpriced_models".to_owned(),
+                        Json::Array(
+                            models
+                                .iter()
+                                .filter_map(|model| model.as_str().map(Json::from))
+                                .collect(),
+                        ),
+                    ));
+                }
+                Some(Json::Object(out))
+            })
+            .collect(),
+    )
+}
+
+fn project_models(value: &Json) -> Json {
+    let Some(items) = value.as_array() else {
+        return Json::Array(Vec::new());
+    };
+    Json::Array(
+        items
+            .iter()
+            .filter_map(|item| {
+                let entries = item.as_object()?;
+                let mut out = Vec::new();
+                push_scalar_fields(&mut out, entries, &["name", "tokens"]);
+                Some(Json::Object(out))
+            })
+            .collect(),
+    )
+}
+
+fn project_daily(value: &Json) -> Json {
+    let Some(items) = value.as_array() else {
+        return Json::Array(Vec::new());
+    };
+    Json::Array(
+        items
+            .iter()
+            .filter_map(|item| {
+                let entries = item.as_object()?;
+                let mut out = Vec::new();
+                push_scalar_fields(&mut out, entries, &["date", "tokens", "complete"]);
+                Some(Json::Object(out))
+            })
+            .collect(),
+    )
+}
+
+fn project_period(value: &Json) -> Option<Json> {
+    let entries = value.as_object()?;
+    let mut out = Vec::new();
+    push_scalar_fields(
+        &mut out,
+        entries,
+        &["start", "end", "span_days", "recorded_tokens", "days"],
+    );
+    Some(Json::Object(out))
+}
+
+fn project_balances(value: &Json) -> Json {
+    let Some(items) = value.as_array() else {
+        return Json::Array(Vec::new());
+    };
+    Json::Array(
+        items
+            .iter()
+            .filter_map(|item| {
+                let entries = item.as_object()?;
+                let mut out = Vec::new();
+                push_scalar_fields(&mut out, entries, &["currency", "amount"]);
+                Some(Json::Object(out))
+            })
+            .collect(),
+    )
+}
+
+fn project_wallets(value: &Json) -> Json {
+    let Some(items) = value.as_array() else {
+        return Json::Array(Vec::new());
+    };
+    Json::Array(
+        items
+            .iter()
+            .filter_map(|item| {
+                let entries = item.as_object()?;
+                let mut out = Vec::new();
+                push_scalar_fields(
+                    &mut out,
+                    entries,
+                    &["kind", "currency", "amount", "status", "updated_at"],
+                );
+                Some(Json::Object(out))
+            })
+            .collect(),
+    )
+}
+
+fn project_resume_item(value: &Json) -> Option<Json> {
+    let entries = value.as_object()?;
+    let mut out = Vec::new();
+    push_scalar_fields(&mut out, entries, RESUME_ITEM_SCALARS);
+    Some(Json::Object(out))
+}
+
+fn project_resume_details(value: &Json) -> Json {
+    let Some(groups) = value.as_array() else {
+        return Json::Array(Vec::new());
+    };
+    Json::Array(
+        groups
+            .iter()
+            .filter_map(|group| {
+                let entries = group.as_object()?;
+                let mut out = Vec::new();
+                push_scalar_fields(&mut out, entries, RESUME_GROUP_SCALARS);
+                let items = field(entries, "items")
+                    .and_then(Json::as_array)
+                    .map(|items| items.iter().filter_map(project_resume_item).collect())
+                    .unwrap_or_default();
+                out.push(("items".to_owned(), Json::Array(items)));
+                Some(Json::Object(out))
+            })
+            .collect(),
+    )
 }
 
 fn error_result_with_method(error: &str, method: &str) -> Json {
