@@ -1,0 +1,19 @@
+[package]
+name = "nx-desktop"
+edition.workspace = true
+version.workspace = true
+publish = false
+build = "build.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "ChatGPTnx"
+path = "src/main.rs"
+
+[dependencies]
+nx-vault = { workspace = true }
+
+[build-dependencies]
+nx-vault = { workspace = true }

@@ -10,6 +10,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nx-desktop"
+version = "0.1.0"
+dependencies = [
+ "nx-vault",
+]
+
+[[package]]
 name = "nx-media"
 version = "0.1.0"
 dependencies = [
