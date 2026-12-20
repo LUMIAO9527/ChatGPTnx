@@ -21,6 +21,10 @@ name = "nx-proto"
 version = "0.1.0"
 
 [[package]]
+name = "nx-relay"
+version = "0.1.0"
+
+[[package]]
 name = "nx-remote"
 version = "0.1.0"
 dependencies = [
