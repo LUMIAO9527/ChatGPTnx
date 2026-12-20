@@ -23,8 +23,14 @@ pub struct Backend {
     init: Init,
     finish: Close,
     read: Read,
-    fence: Fence,
+    fence: Option<Fence>,
     ticks: Ticks,
+}
+fn export(module: Handle, name: &[u8]) -> Option<Handle> {
+    debug_assert!(name.last() == Some(&0));
+    // SAFETY: caller supplies a resident module and a NUL-terminated export name.
+    let ptr = unsafe { GetProcAddress(module, name.as_ptr()) };
+    (!ptr.is_null()).then_some(ptr)
 }
 impl Backend {
     /// Load once per sidecar. Keep the module resident for asynchronous MFT callbacks.
@@ -53,13 +59,17 @@ impl Backend {
         let guard = Loading(module);
         macro_rules! symbol {
             ($name:literal,$ty:ty) => {{
-                // SAFETY: resident module and static NUL-terminated ASCII export name.
-                let ptr = unsafe { GetProcAddress(module, concat!($name, "\0").as_ptr()) };
-                if ptr.is_null() {
-                    return Err(io::Error::last_os_error());
-                }
+                let ptr = export(module, concat!($name, "\0").as_bytes())
+                    .ok_or_else(io::Error::last_os_error)?;
                 // SAFETY: each export type matches the trusted helper's x64 C ABI.
                 unsafe { std::mem::transmute::<Handle, $ty>(ptr) }
+            }};
+        }
+        macro_rules! extension {
+            ($name:literal,$ty:ty) => {{
+                export(module, concat!($name, "\0").as_bytes())
+                    // SAFETY: each optional export type matches the trusted helper's x64 C ABI.
+                    .map(|ptr| unsafe { std::mem::transmute::<Handle, $ty>(ptr) })
             }};
         }
         let version = symbol!("abi_version", Query);
@@ -74,7 +84,7 @@ impl Backend {
             init: symbol!("h264_open", Init),
             finish: symbol!("h264_close", Close),
             read: symbol!("h264_read_wss", Read),
-            fence: symbol!("capture_set_fence", Fence),
+            fence: extension!("capture_set_fence", Fence),
             ticks: symbol!("h264_last_ticks", Ticks),
         });
         std::mem::forget(guard);
@@ -166,9 +176,10 @@ pub struct WgcSource(Rc<Session>);
 impl WgcSource {
     /// Request a fresh surface from a sparse source without repeating stale pixels.
     pub fn refresh(&mut self) -> io::Result<()> {
+        let fence = self.0.api.fence.ok_or(io::ErrorKind::Unsupported)?;
         let ticks = (monotonic_qpc_us() * 10) as i64;
         // SAFETY: capture is live and thread-local. ABI expects QPC in 100 ns units.
-        if unsafe { (self.0.api.fence)(self.0.capture, ticks) } != 0 {
+        if unsafe { fence(self.0.capture, ticks) } != 0 {
             return Err(io::Error::other("WGC refresh failed"));
         }
         Ok(())
@@ -248,6 +259,20 @@ impl VideoEncoder<D3d11Surface> for MftEncoder {
         })
     }
 }
+#[test]
+fn optional_abi_extension_absent_is_none() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> Handle;
+    }
+    let name: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+    // SAFETY: static NUL-terminated UTF-16 name and kernel32 is always loaded.
+    let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+    assert!(!module.is_null());
+    assert!(export(module, b"capture_set_fence\0").is_none());
+    assert!(export(module, b"GetTickCount\0").is_some());
+}
+
 #[test]
 fn annex_b_requires_parameter_sets_and_idr() {
     assert!(!independent(&[0, 0, 1, 0x65]));
