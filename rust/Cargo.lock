@@ -14,7 +14,24 @@ name = "nx-proto"
 version = "0.1.0"
 
 [[package]]
+name = "nx-remote"
+version = "0.1.0"
+dependencies = [
+ "nx-media",
+ "nx-proto",
+ "nx-session",
+ "nx-win",
+]
+
+[[package]]
 name = "nx-session"
+version = "0.1.0"
+dependencies = [
+ "nx-proto",
+]
+
+[[package]]
+name = "nx-win"
 version = "0.1.0"
 dependencies = [
  "nx-proto",

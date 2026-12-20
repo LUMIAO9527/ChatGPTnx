@@ -1,0 +1,11 @@
+[package]
+name = "nx-remote"
+edition.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+nx-proto.workspace = true
+nx-session = { path = "../nx-session" }
+nx-media = { path = "../nx-media" }
+nx-win = { path = "../nx-win" }

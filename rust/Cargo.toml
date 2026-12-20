@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/nx-proto", "crates/nx-session", "crates/nx-media"]
+members = ["crates/nx-proto", "crates/nx-session", "crates/nx-media", "crates/nx-win", "crates/nx-remote"]
 
 [workspace.package]
 edition = "2021"
