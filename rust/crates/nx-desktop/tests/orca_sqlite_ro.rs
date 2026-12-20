@@ -1,0 +1,1213 @@
+#![cfg(windows)]
+
+use nx_continuation::held_notice::HeldNotice;
+use nx_continuation::ownership::{classify_ownership, DispatchOwnership};
+use nx_continuation::store::{AppendMode, ContinuationStore};
+use nx_desktop::orca_read::{
+    ownership_for_role, resolve_orca_root, valid_profile_id, OrcaJournalError, OrcaRead,
+    OrcaReadError,
+};
+use nx_desktop::ports::{
+    FakeClock, FakeFiles, FakeHttp, FakeProcess, HeadlessUi, PortError, Ports,
+};
+use nx_desktop::service::Service;
+use nx_desktop::sqlite_ro::{
+    sqlite_file_uri, DatabaseProbe, ReadOnlyConnection, SqlRow, SqlValue, SqliteError,
+    SqliteLibrary, SqliteRead,
+};
+use nx_vault::json::Json;
+use std::collections::BTreeMap;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "nx-desktop-orca-{name}-{}-{counter}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+type FarProc = Option<unsafe extern "system" fn() -> isize>;
+type TestOpen =
+    unsafe extern "system" fn(*const c_char, *mut *mut c_void, i32, *const c_char) -> i32;
+type TestClose = unsafe extern "system" fn(*mut c_void) -> i32;
+type TestExec = unsafe extern "system" fn(
+    *mut c_void,
+    *const c_char,
+    Option<unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_char, *mut *mut c_char) -> i32>,
+    *mut c_void,
+    *mut *mut c_char,
+) -> i32;
+type TestErrMsg = unsafe extern "system" fn(*mut c_void) -> *const c_char;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn FreeLibrary(module: *mut c_void) -> i32;
+    fn GetProcAddress(module: *mut c_void, name: *const c_char) -> FarProc;
+}
+
+fn load_symbol<T: Copy>(module: *mut c_void, name: &str) -> T {
+    let name_bytes = format!("{name}\0");
+    // SAFETY: module is a live module handle and name_bytes is NUL-terminated.
+    let procedure = unsafe { GetProcAddress(module, name_bytes.as_ptr().cast()) };
+    let procedure = procedure.unwrap_or_else(|| panic!("missing test sqlite symbol {name}"));
+    // SAFETY: each requested symbol has the matching test FFI signature.
+    unsafe { std::mem::transmute_copy::<unsafe extern "system" fn() -> isize, T>(&procedure) }
+}
+
+/// Test-only writable SQLite handle. Production `src/` contains no writable
+/// SQLite entry point.
+struct TestDb {
+    module: *mut c_void,
+    db: *mut c_void,
+    exec_fn: TestExec,
+    errmsg_fn: TestErrMsg,
+    close_fn: TestClose,
+}
+
+struct WalUnavailableReader;
+
+impl SqliteRead for WalUnavailableReader {
+    fn query(
+        &self,
+        _db_path: &Path,
+        _sql: &str,
+        _params: &[SqlValue],
+    ) -> Result<Vec<SqlRow>, SqliteError> {
+        Err(SqliteError::WalUnavailable(
+            "WAL dependency unavailable".to_owned(),
+        ))
+    }
+
+    fn probe(&self, _db_path: &Path) -> Result<DatabaseProbe, SqliteError> {
+        Err(SqliteError::WalUnavailable(
+            "WAL dependency unavailable".to_owned(),
+        ))
+    }
+}
+
+impl TestDb {
+    fn open(path: &Path) -> Self {
+        let wide: Vec<u16> = "winsqlite3.dll"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: wide is NUL-terminated; the returned handle is checked.
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        assert!(!module.is_null(), "winsqlite3.dll is required for tests");
+        let open_fn: TestOpen = load_symbol(module, "sqlite3_open_v2");
+        let close_fn: TestClose = load_symbol(module, "sqlite3_close_v2");
+        let exec_fn: TestExec = load_symbol(module, "sqlite3_exec");
+        let errmsg_fn: TestErrMsg = load_symbol(module, "sqlite3_errmsg");
+        let path_text = CString::new(path.to_string_lossy().as_bytes()).expect("path CString");
+        let mut db = null_mut();
+        // SAFETY: path_text is live and db is writable output storage; flags
+        // select READWRITE|CREATE for the test fixture helper only.
+        let code = unsafe { open_fn(path_text.as_ptr(), &mut db, 2 | 4, std::ptr::null()) };
+        if code != 0 || db.is_null() {
+            let message = if db.is_null() {
+                format!("open failed with code {code}")
+            } else {
+                // SAFETY: db is live and errmsg returns a NUL-terminated string.
+                let pointer = unsafe { errmsg_fn(db) };
+                if pointer.is_null() {
+                    format!("open failed with code {code}")
+                } else {
+                    unsafe { CStr::from_ptr(pointer) }
+                        .to_string_lossy()
+                        .into_owned()
+                }
+            };
+            if !db.is_null() {
+                // SAFETY: db was allocated by sqlite3_open_v2.
+                unsafe {
+                    close_fn(db);
+                }
+            }
+            // SAFETY: module was loaded above and is released once.
+            unsafe {
+                FreeLibrary(module);
+            }
+            panic!("cannot open test database {}: {message}", path.display());
+        }
+        Self {
+            module,
+            db,
+            exec_fn,
+            errmsg_fn,
+            close_fn,
+        }
+    }
+
+    fn exec(&self, sql: &str) {
+        let text = CString::new(sql).expect("SQL CString");
+        // SAFETY: db is live, text is NUL-terminated, and null callback/error
+        // output are documented sqlite3_exec inputs.
+        let code = unsafe { (self.exec_fn)(self.db, text.as_ptr(), None, null_mut(), null_mut()) };
+        if code != 0 {
+            // SAFETY: db is live and errmsg returns a NUL-terminated string.
+            let pointer = unsafe { (self.errmsg_fn)(self.db) };
+            let message = if pointer.is_null() {
+                format!("SQLite error {code}")
+            } else {
+                unsafe { CStr::from_ptr(pointer) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            panic!("test SQL failed ({code}): {message}\nSQL: {sql}");
+        }
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        if !self.db.is_null() {
+            // SAFETY: db belongs to this test handle and is closed once.
+            unsafe {
+                (self.close_fn)(self.db);
+            }
+            self.db = null_mut();
+        }
+        // SAFETY: module was loaded by TestDb::open and is freed once.
+        unsafe {
+            FreeLibrary(self.module);
+        }
+    }
+}
+
+fn sql_text(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn json_text(value: &Json) -> String {
+    value.to_compact().expect("compact JSON")
+}
+
+fn write_profile_index(root: &Path, profile_id: &str, bom: bool) {
+    let mut bytes = Vec::new();
+    if bom {
+        bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    }
+    let document = Json::object([("activeProfileId", Json::from(profile_id))]);
+    bytes.extend_from_slice(json_text(&document).as_bytes());
+    fs::write(root.join("orca-profile-index.json"), bytes).expect("write profile index");
+}
+
+fn write_profile(
+    root: &Path,
+    profile_id: &str,
+    settings: &str,
+    bots: &str,
+    folders: &str,
+    worktree_meta: &str,
+) {
+    let folder = root.join("profiles").join(profile_id);
+    fs::create_dir_all(&folder).expect("profile dir");
+    let path = folder.join("profile-state.db");
+    let _ = fs::remove_file(&path);
+    let db = TestDb::open(&path);
+    let mut sql = String::from("CREATE TABLE profile_state_documents(domain TEXT, payload TEXT);");
+    for (domain, payload) in [
+        ("settings", settings),
+        ("bots", bots),
+        ("folderWorkspaces", folders),
+        ("worktreeMeta", worktree_meta),
+    ] {
+        sql.push_str(&format!(
+            "INSERT INTO profile_state_documents VALUES ({}, {});",
+            sql_text(domain),
+            sql_text(payload)
+        ));
+    }
+    db.exec(&sql);
+}
+
+fn write_orchestration(root: &Path, session_id: &str, status: &str, completed_at: Option<i64>) {
+    let path = root.join("orchestration.db");
+    let _ = fs::remove_file(&path);
+    let db = TestDb::open(&path);
+    let completed = completed_at
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "NULL".to_owned());
+    db.exec(&format!(
+        "CREATE TABLE dispatch_contexts(assignee_orca_session_id TEXT, status TEXT, completed_at);\
+         CREATE TABLE bot_conversation_acts_for(session_id TEXT);\
+         INSERT INTO dispatch_contexts VALUES ({}, {}, {});",
+        sql_text(session_id),
+        sql_text(status),
+        completed
+    ));
+}
+
+const FULL_DOMAIN_SCHEMA: &str = "\
+CREATE TABLE agent_session_records(session_id TEXT, record_json TEXT);\
+CREATE TABLE agent_session_tabs(session_id TEXT);\
+CREATE TABLE agent_session_background(session_id TEXT);\
+CREATE TABLE journal_chat_state(\
+  session_id TEXT, epoch TEXT, queue_manual_stop_json TEXT, queue_latest_stop_json TEXT);\
+CREATE TABLE journal_items(\
+  session_id TEXT, epoch TEXT, item_id TEXT, kind TEXT, ordinal INTEGER,\
+  provider_turn_id TEXT, owner_fence INTEGER, root INTEGER, hidden INTEGER,\
+  lifecycle_state TEXT, message_role TEXT, live_work INTEGER, unverified_end INTEGER,\
+  payload_json TEXT);\
+CREATE TABLE journal_submission_attempts(\
+  session_id TEXT, epoch TEXT, item_id TEXT, message_id TEXT, ordinal INTEGER,\
+  current INTEGER, dispatch_state TEXT, dispatch_fence INTEGER, codex_thread_id TEXT,\
+  codex_turn_id TEXT, accepted_sequence INTEGER);\
+CREATE TABLE journal_queue_cards(session_id TEXT, epoch TEXT, state TEXT, message_id TEXT);\
+CREATE TABLE agent_session_command_receipts(\
+  session_id TEXT, operation_id TEXT, caller_key TEXT, status TEXT);\
+CREATE TABLE journal_connector_replies(session_id TEXT, sent_at INTEGER);\
+ALTER TABLE journal_items ADD COLUMN sequence INTEGER;\
+ALTER TABLE journal_items ADD COLUMN signed_out INTEGER DEFAULT 0;\
+ALTER TABLE journal_submission_attempts ADD COLUMN attempt_sequence INTEGER;\
+ALTER TABLE journal_submission_attempts ADD COLUMN attempt_index INTEGER;\
+ALTER TABLE journal_submission_attempts ADD COLUMN submitted_at INTEGER;\
+ALTER TABLE journal_submission_attempts ADD COLUMN steer_turn_item_id TEXT;\
+ALTER TABLE journal_submission_attempts ADD COLUMN signed_out INTEGER DEFAULT 0;\
+ALTER TABLE journal_submission_attempts ADD COLUMN payload_json TEXT;\
+ALTER TABLE journal_queue_cards ADD COLUMN revision INTEGER;\
+ALTER TABLE journal_queue_cards ADD COLUMN payload_json TEXT;\
+ALTER TABLE agent_session_command_receipts ADD COLUMN method TEXT;\
+ALTER TABLE agent_session_command_receipts ADD COLUMN accepted_at INTEGER;\
+CREATE TABLE journal_ended_turn_counts(session_id TEXT, epoch TEXT, count INTEGER);\
+";
+
+fn create_domain(path: &Path) -> TestDb {
+    let _ = fs::remove_file(path);
+    let db = TestDb::open(path);
+    db.exec(FULL_DOMAIN_SCHEMA);
+    db
+}
+
+fn session_record(session_id: &str, thread_id: &str, fence: i64, owner_start_ms: i64) -> String {
+    let home = r"C:\synthetic\codex-home";
+    let record = Json::object([
+        ("sessionId", Json::from(session_id)),
+        ("provider", Json::from("codex")),
+        (
+            "location",
+            Json::object([("executionHostId", Json::from("local"))]),
+        ),
+        (
+            "providerHandleChain",
+            Json::Array(vec![Json::object([(
+                "handle",
+                Json::object([("threadId", Json::from(thread_id))]),
+            )])]),
+        ),
+        (
+            "accountHome",
+            Json::object([
+                ("variable", Json::from("CODEX_HOME")),
+                ("path", Json::from(home)),
+            ]),
+        ),
+        (
+            "launchedAccount",
+            Json::object([
+                ("route", Json::from("system")),
+                ("fence", Json::Int(fence)),
+                (
+                    "accountHome",
+                    Json::object([
+                        ("variable", Json::from("CODEX_HOME")),
+                        ("path", Json::from(home)),
+                    ]),
+                ),
+            ]),
+        ),
+        (
+            "lease",
+            Json::object([
+                ("runtimeKind", Json::from("native")),
+                ("unreconciled", Json::Bool(false)),
+                ("claimStatus", Json::from("live")),
+                ("runtimeFence", Json::Int(fence)),
+                (
+                    "ownerProcess",
+                    Json::object([
+                        ("hostId", Json::from("local")),
+                        ("processStartTimeMs", Json::Int(owner_start_ms)),
+                    ]),
+                ),
+            ]),
+        ),
+    ]);
+    json_text(&record)
+}
+
+fn insert_base_domain(
+    db: &TestDb,
+    session_id: &str,
+    epoch: &str,
+    thread_id: &str,
+    turn_id: &str,
+    fence: i64,
+) {
+    let record = session_record(session_id, thread_id, fence, 1_700_000_000_000);
+    db.exec(&format!(
+        "INSERT INTO agent_session_records VALUES ({}, {});\
+         INSERT INTO agent_session_tabs VALUES ({});\
+         INSERT INTO journal_chat_state VALUES ({}, {}, NULL, NULL);\
+         INSERT INTO journal_items(\
+           session_id, epoch, item_id, kind, ordinal, provider_turn_id, owner_fence, root, hidden,\
+           lifecycle_state, message_role, live_work, unverified_end, payload_json, sequence, signed_out\
+         ) VALUES ({}, {}, 'user1', 'message', 1, NULL, {fence}, 0, 0, NULL, 'user', 0, 0, '{{}}', 1, 0);\
+         INSERT INTO journal_submission_attempts(\
+           session_id, epoch, item_id, message_id, ordinal, current, dispatch_state, dispatch_fence,\
+           codex_thread_id, codex_turn_id, accepted_sequence, attempt_sequence, attempt_index,\
+           submitted_at, steer_turn_item_id, signed_out, payload_json\
+         ) VALUES ({}, {}, 'user1', 'original', 1, 1, 'accepted', {fence}, {}, {}, 7, 1, 1,\
+           1700000000000, NULL, 0, '{{}}');",
+        sql_text(session_id),
+        sql_text(&record),
+        sql_text(session_id),
+        sql_text(session_id),
+        sql_text(epoch),
+        sql_text(session_id),
+        sql_text(epoch),
+        sql_text(session_id),
+        sql_text(epoch),
+        sql_text(thread_id),
+        sql_text(turn_id),
+    ));
+}
+
+fn insert_usage_limit(
+    db: &TestDb,
+    session_id: &str,
+    epoch: &str,
+    turn_id: &str,
+    owner_fence: i64,
+    status_owner_fence: i64,
+    resets_at_ms: i64,
+) {
+    let status_payload = Json::object([
+        (
+            "turnScope",
+            Json::object([("turnItemId", Json::from("turn1"))]),
+        ),
+        (
+            "body",
+            Json::object([(
+                "failure",
+                Json::object([
+                    ("kind", Json::from("usageLimitReached")),
+                    (
+                        "usageLimit",
+                        Json::object([("resetsAt", Json::Int(resets_at_ms))]),
+                    ),
+                ]),
+            )]),
+        ),
+    ]);
+    db.exec(&format!(
+        "INSERT INTO journal_items(\
+           session_id, epoch, item_id, kind, ordinal, provider_turn_id, owner_fence, root, hidden,\
+           lifecycle_state, message_role, live_work, unverified_end, payload_json, sequence, signed_out\
+         ) VALUES ({}, {}, 'turn1', 'turn', 2, {}, {owner_fence}, 1, 0, 'completed', NULL, 0, 0,\
+           '{{}}', NULL, 0);\
+         INSERT INTO journal_items(\
+           session_id, epoch, item_id, kind, ordinal, provider_turn_id, owner_fence, root, hidden,\
+           lifecycle_state, message_role, live_work, unverified_end, payload_json, sequence, signed_out\
+         ) VALUES ({}, {}, 'status1', 'status', 3, NULL, {status_owner_fence}, 1, 0, NULL, NULL, 0, 0,\
+           {}, 99, 0);",
+        sql_text(session_id),
+        sql_text(epoch),
+        sql_text(turn_id),
+        sql_text(session_id),
+        sql_text(epoch),
+        sql_text(&json_text(&status_payload)),
+    ));
+}
+
+fn continuation_item(
+    thread_id: &str,
+    turn_id: &str,
+    operation_id: &str,
+    state: &str,
+    updated_at: f64,
+) -> Json {
+    Json::object([
+        ("thread_id", Json::from(thread_id)),
+        ("turn_id", Json::from(turn_id)),
+        ("revision", Json::from("rev-1")),
+        ("state", Json::from(state)),
+        ("failure_kind", Json::from("usage_limit")),
+        ("origin", Json::from("a@example.com")),
+        ("target", Json::from("b@example.com")),
+        ("operation_id", Json::from(operation_id)),
+        ("source", Json::from("auto-limit")),
+        ("commit_fence", Json::Int(1_800_000_000_000)),
+        ("updated_at", Json::Float(updated_at)),
+        ("note", Json::from("等待接续")),
+    ])
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FileSnapshot {
+    len: u64,
+    modified: Option<SystemTime>,
+    bytes: Vec<u8>,
+}
+
+fn snapshot_file(path: &Path) -> FileSnapshot {
+    let metadata = fs::metadata(path).expect("metadata");
+    FileSnapshot {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        bytes: fs::read(path).expect("read snapshot"),
+    }
+}
+
+fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, FileSnapshot> {
+    fn walk(root: &Path, current: &Path, out: &mut BTreeMap<PathBuf, FileSnapshot>) {
+        for entry in fs::read_dir(current).expect("read dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("relative path")
+                    .to_path_buf();
+                out.insert(relative, snapshot_file(&path));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn assert_tree_unchanged(
+    before: &BTreeMap<PathBuf, FileSnapshot>,
+    after: &BTreeMap<PathBuf, FileSnapshot>,
+) {
+    let mut differences = Vec::new();
+    for (path, snapshot) in before {
+        match after.get(path) {
+            None => differences.push(format!("{}: removed", path.display())),
+            Some(current) if current != snapshot => differences.push(format!(
+                "{}: len {}->{}, mtime {:?}->{:?}, bytes_equal={}",
+                path.display(),
+                snapshot.len,
+                current.len,
+                snapshot.modified,
+                current.modified,
+                snapshot.bytes == current.bytes
+            )),
+            Some(_) => {}
+        }
+    }
+    for path in after.keys() {
+        if !before.contains_key(path) {
+            differences.push(format!("{}: created", path.display()));
+        }
+    }
+    assert!(
+        differences.is_empty(),
+        "files changed: {}",
+        differences.join("; ")
+    );
+}
+
+#[test]
+fn uri_escaping_and_missing_dll_are_explicit() {
+    let path = PathBuf::from(r"C:\Synthetic Dir\db?#%.db");
+    let uri = sqlite_file_uri(&path).expect("uri");
+    assert_eq!(uri, "file:///C:/Synthetic%20Dir/db%3F%23%25.db?mode=ro");
+    assert!(!uri.contains("immutable"));
+    assert!(matches!(
+        sqlite_file_uri(Path::new("relative.db")),
+        Err(SqliteError::InvalidPath(_))
+    ));
+    assert!(valid_profile_id("alpha-1_x.y"));
+    assert!(!valid_profile_id(""));
+    assert!(!valid_profile_id("_alpha"));
+    assert!(!valid_profile_id("a/b"));
+    assert!(!valid_profile_id(&"a".repeat(65)));
+    assert_eq!(
+        resolve_orca_root(Some(path.as_path())).expect("explicit root"),
+        path
+    );
+
+    let temp = TempDir::new("missing-dll");
+    let missing = temp.path().join("does-not-exist.dll");
+    assert!(matches!(
+        SqliteLibrary::load_from(&missing),
+        Err(SqliteError::Unavailable(_))
+    ));
+    let db_path = temp.path().join("any.db");
+    assert!(matches!(
+        ReadOnlyConnection::open_with_dll(Some(&missing), &db_path),
+        Err(SqliteError::Unavailable(_))
+    ));
+
+    write_profile_index(temp.path(), "alpha", false);
+    write_profile(temp.path(), "alpha", "{}", "[]", "[]", "{}");
+    let reader = OrcaRead::new(Some(temp.path().to_path_buf())).with_dll_path(&missing);
+    let error = reader
+        .dispatch_ownership("sid")
+        .expect_err("missing DLL must not be silent");
+    assert!(matches!(error, OrcaReadError::Unavailable(_)));
+    assert!(error.is_unavailable());
+    assert!(matches!(
+        reader.probe_domain_schema(),
+        Err(OrcaReadError::Unavailable(_))
+    ));
+    let details = nx_desktop::ports::OrcaReadPort::resume_details(&reader);
+    assert!(matches!(details, Err(PortError::Unavailable)));
+}
+
+#[test]
+fn wal_read_only_query_succeeds_without_modification() {
+    let temp = TempDir::new("wal");
+    let db_path = temp.path().join("wal.db");
+    let writer = TestDb::open(&db_path);
+    writer.exec(
+        "PRAGMA journal_mode=WAL;\
+         CREATE TABLE values_table(value TEXT);\
+         INSERT INTO values_table VALUES ('wal-ok');",
+    );
+    // Keep the writer open so the WAL and SHM sidecars exist. The primary
+    // database and WAL bytes/mtimes must remain untouched by a read-only read;
+    // SQLite's SHM reader index may still update its own read marks.
+    let db_before = snapshot_file(&db_path);
+    let wal_path = temp.path().join("wal.db-wal");
+    let wal_before = snapshot_file(&wal_path);
+    let names_before: Vec<PathBuf> = snapshot_tree(temp.path()).into_keys().collect();
+    let connection = ReadOnlyConnection::open(&db_path).expect("read-only WAL open");
+    assert!(connection.uri().ends_with("?mode=ro"));
+    assert!(!connection.uri().contains("immutable"));
+    let rows = connection
+        .query("SELECT value FROM values_table", &[])
+        .expect("WAL read");
+    assert_eq!(rows[0].str("value"), Some("wal-ok"));
+    let probe = connection.probe().expect("probe");
+    assert!(probe.sqlite_master);
+    assert!(probe.pragma_table_info);
+    assert!(probe.json_extract);
+    assert!(probe.json_valid);
+    assert!(probe.query_only);
+    assert!(probe.readonly);
+    drop(connection);
+    assert_eq!(snapshot_file(&db_path), db_before);
+    assert_eq!(snapshot_file(&wal_path), wal_before);
+    let names_after: Vec<PathBuf> = snapshot_tree(temp.path()).into_keys().collect();
+    assert_eq!(
+        names_before, names_after,
+        "read-only WAL open created files"
+    );
+
+    // The read-only boundary maps a missing WAL dependency explicitly to
+    // Unknown rather than falling back to a read-write open.
+    let reader =
+        OrcaRead::new(Some(temp.path().to_path_buf())).with_sqlite(Rc::new(WalUnavailableReader));
+    assert_eq!(
+        reader.dispatch_ownership("sid").expect("fail closed"),
+        DispatchOwnership::Unknown
+    );
+    assert!(SqliteError::WalUnavailable("missing".to_owned()).is_unknown());
+    drop(writer);
+}
+
+#[test]
+fn busy_timeout_fails_closed_unknown_without_read_write_fallback() {
+    let temp = TempDir::new("busy");
+    write_profile_index(temp.path(), "alpha", false);
+    write_profile(temp.path(), "alpha", "{}", "[]", "[]", "{}");
+    write_orchestration(temp.path(), "sid", "dispatched", None);
+    let orch_path = temp.path().join("orchestration.db");
+    let writer = TestDb::open(&orch_path);
+    writer.exec("BEGIN EXCLUSIVE;");
+    let before = snapshot_file(&orch_path);
+    let reader = OrcaRead::new(Some(temp.path().to_path_buf()));
+    let started = Instant::now();
+    let ownership = reader
+        .dispatch_ownership("sid")
+        .expect("busy must map to Unknown, not an error");
+    let elapsed = started.elapsed();
+    assert_eq!(ownership, DispatchOwnership::Unknown);
+    assert!(
+        elapsed >= Duration::from_millis(230),
+        "expected ~250ms busy timeout, got {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "busy timeout took too long: {elapsed:?}"
+    );
+    assert_eq!(before, snapshot_file(&orch_path));
+    assert_eq!(
+        reader.resolve_orca_role(Some("thread-1"), Some("turn-1"), None),
+        "unknown"
+    );
+    writer.exec("ROLLBACK;");
+    drop(writer);
+}
+
+#[test]
+fn profile_bom_switch_and_invalid_documents_are_safe() {
+    let temp = TempDir::new("profile");
+    write_profile_index(temp.path(), "alpha", true);
+    write_profile(
+        temp.path(),
+        "alpha",
+        "{}",
+        r#"[{"id":"alpha-bot","chatSessionId":"sid","hostId":"local"}]"#,
+        "[]",
+        "{}",
+    );
+    write_profile(
+        temp.path(),
+        "beta",
+        r#"{"automaticAccountSwitching":true}"#,
+        r#"[{"id":"beta-bot","chatSessionId":"other","hostId":"local"}]"#,
+        r#"[{"id":"folder-beta"}]"#,
+        "{}",
+    );
+    let reader = OrcaRead::new(Some(temp.path().to_path_buf()));
+    assert_eq!(reader.active_profile_id().expect("profile"), "alpha");
+    let alpha = reader.read_profile_state().expect("alpha state");
+    assert_eq!(alpha.profile_id, "alpha");
+    assert!(!alpha.self_managed());
+    assert!(!alpha.automatic_account_switching);
+    assert_eq!(alpha.bots.as_array().expect("bots").len(), 1);
+
+    write_profile_index(temp.path(), "beta", true);
+    let beta = reader.read_profile_state().expect("beta state");
+    assert_eq!(beta.profile_id, "beta");
+    assert!(beta.self_managed());
+    assert_eq!(beta.folder_workspaces.as_array().expect("folders").len(), 1);
+
+    // Self-managed switching yields without projecting resume details.
+    let store_dir = temp.path().join("nx-data");
+    let mut store = ContinuationStore::open(&store_dir, 10.0).expect("store");
+    store
+        .transaction(10.0, |store| {
+            let mut work = Json::Object(Vec::new());
+            work.set(
+                "thread-1",
+                continuation_item("thread-1", "turn-1", "op-1", "queued", 10.0),
+            );
+            store.data.set("work", work);
+            Ok(())
+        })
+        .expect("seed work");
+    let yielding = reader.clone().with_store_dir(&store_dir);
+    let snapshot = yielding.continuation_snapshot(true).expect("snapshot");
+    assert!(snapshot.self_managed);
+    assert!(snapshot.groups.is_empty());
+    assert!(snapshot.summary.is_none());
+
+    // Invalid activeProfileId and non-boolean settings are rejected safely.
+    for invalid in ["../escape", "a/b", "_bad", &"a".repeat(65)] {
+        write_profile_index(temp.path(), invalid, false);
+        assert!(matches!(
+            reader.read_profile_state(),
+            Err(OrcaReadError::InvalidProfile(_))
+        ));
+    }
+    write_profile_index(temp.path(), "bad-settings", false);
+    write_profile(
+        temp.path(),
+        "bad-settings",
+        r#"{"automaticAccountSwitching":"yes"}"#,
+        "[]",
+        "[]",
+        "{}",
+    );
+    assert!(matches!(
+        reader.read_profile_state(),
+        Err(OrcaReadError::Schema(_))
+    ));
+
+    // Missing required table/column and missing profile document fail safe.
+    write_profile_index(temp.path(), "missing-doc", false);
+    write_profile(temp.path(), "missing-doc", "{}", "[]", "[]", "{}");
+    let db_path = temp
+        .path()
+        .join("profiles")
+        .join("missing-doc")
+        .join("profile-state.db");
+    let db = TestDb::open(&db_path);
+    db.exec("DELETE FROM profile_state_documents WHERE domain='bots';");
+    drop(db);
+    assert!(matches!(
+        reader.read_profile_state(),
+        Err(OrcaReadError::Schema(_))
+    ));
+    let db = TestDb::open(&db_path);
+    db.exec("ALTER TABLE profile_state_documents RENAME COLUMN payload TO data;");
+    drop(db);
+    assert!(matches!(
+        reader.read_profile_state(),
+        Err(OrcaReadError::Schema(_))
+    ));
+}
+
+#[test]
+fn ownership_attribution_is_unique_and_fail_closed() {
+    let temp = TempDir::new("ownership");
+    write_profile_index(temp.path(), "alpha", false);
+    write_profile(temp.path(), "alpha", "{}", "[]", "[]", "{}");
+    write_orchestration(temp.path(), "sid", "dispatched", None);
+    let domain_path = temp.path().join("agent-session-domain.db");
+    let db = create_domain(&domain_path);
+    insert_base_domain(&db, "sid", "ep", "thread-1", "turn-1", 2);
+    insert_usage_limit(&db, "sid", "ep", "turn-1", 2, 2, 1_800_000_000_000);
+    drop(db);
+    let reader = OrcaRead::new(Some(temp.path().to_path_buf()));
+    assert_eq!(
+        reader.dispatch_ownership("sid").expect("ownership"),
+        DispatchOwnership::Managed
+    );
+    assert_eq!(
+        reader.resolve_orca_role(Some("thread-1"), Some("turn-1"), None),
+        "structworker"
+    );
+    assert!(classify_ownership(Some("orca"), Some("structworker")).is_native());
+    assert_eq!(
+        ownership_for_role(Some("orca"), Some("structworker")),
+        nx_continuation::model::Ownership::OrcaNative
+    );
+    let record =
+        Json::parse(&session_record("sid", "thread-1", 2, 1_700_000_000_000)).expect("record");
+    let role = reader.role_for_record("sid", &record).expect("role");
+    assert_eq!(role.role, "structworker");
+    assert!(role.is_native());
+
+    // Unknown status must fail closed as unknown.
+    write_orchestration(temp.path(), "sid", "unexpected", None);
+    assert_eq!(
+        reader.dispatch_ownership("sid").expect("unknown status"),
+        DispatchOwnership::Unknown
+    );
+    assert_eq!(
+        reader.resolve_orca_role(Some("thread-1"), Some("turn-1"), None),
+        "unknown"
+    );
+    // Missing required ownership table/column also fails closed.
+    let orch = temp.path().join("orchestration.db");
+    let bad = TestDb::open(&orch);
+    bad.exec("ALTER TABLE dispatch_contexts RENAME COLUMN completed_at TO done_at;");
+    drop(bad);
+    assert_eq!(
+        reader.dispatch_ownership("sid").expect("schema drift"),
+        DispatchOwnership::Unknown
+    );
+    write_orchestration(temp.path(), "sid", "dispatched", None);
+
+    // Duplicate owner attribution must be rejected, never guessed from title.
+    let db = TestDb::open(&domain_path);
+    db.exec(&format!(
+        "INSERT INTO agent_session_records VALUES ('sid-2', {});\
+         INSERT INTO journal_chat_state VALUES ('sid-2', 'ep', NULL, NULL);\
+         INSERT INTO journal_submission_attempts(\
+           session_id, epoch, item_id, message_id, ordinal, current, dispatch_state, dispatch_fence,\
+           codex_thread_id, codex_turn_id, accepted_sequence, attempt_sequence, attempt_index,\
+           submitted_at, steer_turn_item_id, signed_out, payload_json\
+         ) VALUES ('sid-2', 'ep', 'user2', 'original-2', 1, 1, 'accepted', 2, 'thread-1', 'turn-1',\
+           7, 1, 1, 1700000000000, NULL, 0, '{{}}');",
+        sql_text(&session_record("sid-2", "thread-1", 2, 1_700_000_000_000))
+    ));
+    drop(db);
+    assert!(matches!(
+        reader.submission_session("thread-1", "turn-1"),
+        Err(OrcaReadError::Ambiguous(_))
+    ));
+    assert_eq!(
+        reader.resolve_orca_role(Some("thread-1"), Some("turn-1"), None),
+        "unknown"
+    );
+    assert!(matches!(
+        reader.resolve_orca_role_checked(Some("thread-1"), Some("turn-1"), None),
+        Err(OrcaReadError::Ambiguous(_))
+    ));
+}
+
+#[test]
+fn manual_stop_queue_cards_and_held_notice_checks() {
+    let temp = TempDir::new("journal");
+    write_profile_index(temp.path(), "alpha", false);
+    write_profile(temp.path(), "alpha", "{}", "[]", "[]", "{}");
+    let domain_path = temp.path().join("agent-session-domain.db");
+    let db = create_domain(&domain_path);
+    insert_base_domain(&db, "sid", "ep", "thread-1", "turn-1", 2);
+    insert_usage_limit(&db, "sid", "ep", "turn-1", 2, 2, 1_800_000_000_000);
+    let item = Json::object([
+        ("thread_id", Json::from("thread-1")),
+        ("turn_id", Json::from("turn-1")),
+        ("failure_kind", Json::from("usage_limit")),
+        ("source", Json::from("auto-limit")),
+        ("operation_id", Json::from("op-1")),
+        ("commit_fence", Json::Int(1_800_000_000_000)),
+    ]);
+    let reader = OrcaRead::new(Some(temp.path().to_path_buf()));
+    assert!(reader
+        .idle_journal("sid", "ep", &item, 2, false)
+        .expect("idle")
+        .is_none());
+    assert!(!reader.pending_card("sid", "ep").expect("card"));
+
+    // Manual stop document blocks continuation.
+    let stop = Json::object([
+        (
+            "event",
+            Json::object([
+                ("turnId", Json::from("turn-1")),
+                ("reason", Json::from("user-stop")),
+            ]),
+        ),
+        ("sequence", Json::Int(6)),
+    ]);
+    db.exec(&format!(
+        "UPDATE journal_chat_state SET queue_manual_stop_json={} WHERE session_id='sid';",
+        sql_text(&json_text(&stop))
+    ));
+    let error = reader
+        .idle_journal("sid", "ep", &item, 2, false)
+        .expect_err("manual stop");
+    assert_eq!(error.reason_code(), "user_stop");
+    db.exec("UPDATE journal_chat_state SET queue_manual_stop_json=NULL;");
+
+    // A pending queue card blocks unless it is the one clean held notice.
+    db.exec(
+        "INSERT INTO journal_queue_cards(session_id, epoch, state, message_id) \
+         VALUES ('sid', 'ep', 'paused', 'q1');",
+    );
+    assert!(reader.pending_card("sid", "ep").expect("card"));
+    let error = reader
+        .idle_journal("sid", "ep", &item, 2, false)
+        .expect_err("queue pending");
+    assert_eq!(error.reason_code(), "orca_queue_pending");
+    assert!(matches!(error, OrcaJournalError::QueuePending { .. }));
+    db.exec("UPDATE journal_queue_cards SET state='withdrawn' WHERE message_id='q1';");
+    assert!(!reader.pending_card("sid", "ep").expect("withdrawn card"));
+    assert!(reader
+        .idle_journal("sid", "ep", &item, 2, false)
+        .expect("withdrawn card is inert")
+        .is_none());
+    db.exec("DELETE FROM journal_queue_cards;");
+
+    // A single unedited unattended pre-commit orchestration card is allowed.
+    let payload = Json::object([
+        (
+            "queuedAt",
+            Json::object([("epoch", Json::from("ep")), ("sequence", Json::Int(100))]),
+        ),
+        ("unattended", Json::Bool(true)),
+        ("deliveryMode", Json::from("queue")),
+        ("optionsAgent", Json::from("codex")),
+        ("holdReason", Json::Null),
+        ("returnedReason", Json::Null),
+        ("returnedRejection", Json::Null),
+        ("consumedAs", Json::Null),
+    ]);
+    db.exec(&format!(
+        "INSERT INTO journal_queue_cards(session_id, epoch, state, message_id, revision, payload_json) \
+         VALUES ('sid', 'ep', 'waiting', 'notice', 1, {});\
+         INSERT INTO agent_session_command_receipts(\
+           session_id, operation_id, caller_key, status, method, accepted_at\
+         ) VALUES ('sid', 'notice', 'trusted-local:orchestration:session:sid', 'accepted',\
+           'agentSession.send', 1700000000000);",
+        sql_text(&json_text(&payload))
+    ));
+    let held = reader
+        .idle_journal("sid", "ep", &item, 2, true)
+        .expect("held notice")
+        .expect("allowed");
+    let _: &HeldNotice = &held;
+    assert_eq!(held.key, "notice");
+    assert_eq!(held.sequence, 100);
+    assert_eq!(held.accepted, 1_700_000_000_000);
+    // A changed revision rejects the held notice.
+    db.exec("UPDATE journal_queue_cards SET revision=2 WHERE message_id='notice';");
+    let error = reader
+        .idle_journal("sid", "ep", &item, 2, true)
+        .expect_err("revised card");
+    assert_eq!(error.reason_code(), "orca_queue_pending");
+    drop(db);
+}
+
+#[test]
+fn missing_domain_tables_and_columns_fail_closed_safely() {
+    let temp = TempDir::new("domain-schema");
+    write_profile_index(temp.path(), "alpha", false);
+    write_profile(temp.path(), "alpha", "{}", "[]", "[]", "{}");
+    let domain_path = temp.path().join("agent-session-domain.db");
+    let db = TestDb::open(&domain_path);
+    db.exec("CREATE TABLE journal_items(session_id TEXT, epoch TEXT);");
+    drop(db);
+    let reader = OrcaRead::new(Some(temp.path().to_path_buf()));
+    let item = Json::object([
+        ("thread_id", Json::from("thread-1")),
+        ("turn_id", Json::from("turn-1")),
+        ("failure_kind", Json::from("usage_limit")),
+    ]);
+    assert!(matches!(
+        reader.probe_domain_schema(),
+        Err(OrcaReadError::Schema(_))
+    ));
+    assert!(matches!(
+        reader.idle_journal("sid", "ep", &item, 2, false),
+        Err(OrcaJournalError::SchemaDrift(_))
+    ));
+
+    let _ = fs::remove_file(&domain_path);
+    let db = create_domain(&domain_path);
+    db.exec("ALTER TABLE journal_items RENAME COLUMN payload_json TO payload;");
+    drop(db);
+    assert!(matches!(
+        reader.probe_domain_schema(),
+        Err(OrcaReadError::Schema(_))
+    ));
+    let error = reader
+        .idle_journal("sid", "ep", &item, 2, false)
+        .expect_err("missing required column");
+    assert_eq!(error.reason_code(), "orca_schema_drift");
+}
+
+#[test]
+fn usage_limit_scope_and_owner_fence_checks() {
+    let temp = TempDir::new("usage");
+    write_profile_index(temp.path(), "alpha", false);
+    write_profile(temp.path(), "alpha", "{}", "[]", "[]", "{}");
+    let domain_path = temp.path().join("agent-session-domain.db");
+    let db = create_domain(&domain_path);
+    insert_base_domain(&db, "sid", "ep", "thread-1", "turn-1", 2);
+    insert_usage_limit(&db, "sid", "ep", "turn-1", 2, 2, 1_800_000_000_000);
+    drop(db);
+    let reader = OrcaRead::new(Some(temp.path().to_path_buf()));
+    let cut = reader
+        .usage_limit_cut("sid", "ep", "thread-1", "turn-1", Some(2))
+        .expect("usage limit cut");
+    assert_eq!(cut.turn_item_id, "turn1");
+    assert_eq!(cut.owner_fence, 2);
+    assert_eq!(cut.resets_at_ms, 1_800_000_000_000);
+    let bounds = reader
+        .usage_limit_bounds("sid", "ep", "thread-1", "turn-1", Some(2))
+        .expect("bounds");
+    assert_eq!(bounds.opened_ordinal, 2);
+    assert_eq!(bounds.failed_ordinal, 3);
+    assert!(matches!(
+        reader.usage_limit_cut("sid", "ep", "thread-1", "turn-1", Some(3)),
+        Err(OrcaJournalError::Excluded(code)) if code == "orca_limit_unverified"
+    ));
+
+    // A mismatched owner_fence or status scope fails closed.
+    let db = TestDb::open(&domain_path);
+    db.exec("UPDATE journal_items SET owner_fence=3 WHERE item_id='status1';");
+    drop(db);
+    assert!(matches!(
+        reader.usage_limit_cut("sid", "ep", "thread-1", "turn-1", Some(2)),
+        Err(OrcaJournalError::Excluded(code)) if code == "orca_limit_unverified"
+    ));
+    let db = TestDb::open(&domain_path);
+    db.exec(
+        "UPDATE journal_items SET owner_fence=2,\
+         payload_json=json_set(payload_json, '$.turnScope.turnItemId', 'other') \
+         WHERE item_id='status1';",
+    );
+    drop(db);
+    assert!(matches!(
+        reader.usage_limit_cut("sid", "ep", "thread-1", "turn-1", Some(2)),
+        Err(OrcaJournalError::Excluded(code)) if code == "orca_limit_unverified"
+    ));
+
+    // Owner evidence maps the synthetic lease and auth mtime fence.
+    let db = TestDb::open(&domain_path);
+    db.exec(
+        "UPDATE journal_items SET payload_json=\
+         '{\"turnScope\":{\"turnItemId\":\"turn1\"},\"body\":{\"failure\":{\
+           \"kind\":\"usageLimitReached\",\"usageLimit\":{\"resetsAt\":1800000000000}}}}' \
+         WHERE item_id='status1';",
+    );
+    drop(db);
+    let home = temp.path().join("codex-home");
+    fs::create_dir_all(&home).expect("home");
+    fs::write(home.join("auth.json"), b"{}").expect("auth");
+    let evidence = reader
+        .owner_evidence(
+            &home,
+            &Json::object([
+                ("thread_id", Json::from("thread-1")),
+                ("turn_id", Json::from("turn-1")),
+            ]),
+        )
+        .expect("evidence")
+        .expect("evidence row");
+    assert_eq!(evidence.dispatch_fence, Some(2));
+    assert_eq!(evidence.runtime, Some(2));
+    assert_eq!(evidence.claim_status.as_deref(), Some("live"));
+    assert_eq!(evidence.unreconciled, Some(false));
+    assert_eq!(evidence.owner_start_ms, Some(1_700_000_000_000));
+    assert_eq!(evidence.launched_fence, Some(2));
+    assert_eq!(evidence.launched_route.as_deref(), Some("system"));
+    assert!(evidence.auth_mtime_ms.is_some());
+}
+
+#[test]
+fn external_databases_are_never_mutated_and_continuation_survives_restart() {
+    let temp = TempDir::new("immutable");
+    let root = temp.path().join("orca");
+    let store_dir = temp.path().join("nx-data");
+    fs::create_dir_all(&root).expect("root");
+    write_profile_index(&root, "alpha", true);
+    write_profile(&root, "alpha", "{}", "[]", "[]", "{}");
+    write_orchestration(&root, "sid", "dispatched", None);
+    let domain_path = root.join("agent-session-domain.db");
+    let db = create_domain(&domain_path);
+    insert_base_domain(&db, "sid", "ep", "thread-1", "turn-1", 2);
+    insert_usage_limit(&db, "sid", "ep", "turn-1", 2, 2, 1_800_000_000_000);
+    drop(db);
+    let reader = OrcaRead::with_root_and_store(&root, &store_dir);
+    let item = Json::object([
+        ("thread_id", Json::from("thread-1")),
+        ("turn_id", Json::from("turn-1")),
+        ("failure_kind", Json::from("usage_limit")),
+        ("source", Json::from("auto-limit")),
+        ("operation_id", Json::from("op-1")),
+        ("commit_fence", Json::Int(1_800_000_000_000)),
+    ]);
+    let before = snapshot_tree(&root);
+    let profile = reader.read_profile_state().expect("profile");
+    assert_eq!(profile.profile_id, "alpha");
+    assert_eq!(
+        reader.dispatch_ownership("sid").expect("ownership"),
+        DispatchOwnership::Managed
+    );
+    assert_eq!(
+        reader.resolve_orca_role(Some("thread-1"), Some("turn-1"), None),
+        "structworker"
+    );
+    assert!(reader
+        .idle_journal("sid", "ep", &item, 2, false)
+        .expect("idle")
+        .is_none());
+    let _ = reader
+        .usage_limit_cut("sid", "ep", "thread-1", "turn-1", Some(2))
+        .expect("cut");
+    let _ = reader
+        .owner_evidence(&temp.path().join("missing-home"), &item)
+        .expect("owner evidence");
+    assert_tree_unchanged(&before, &snapshot_tree(&root));
+
+    // Persist a queued continuation in NX's own store and check that the
+    // service snapshot includes it without touching Orca databases.
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("time")
+        .as_secs_f64();
+    let mut store = ContinuationStore::open(&store_dir, now).expect("store");
+    store
+        .transaction(now, |store| {
+            let mut work = Json::Object(Vec::new());
+            work.set(
+                "thread-1",
+                continuation_item("thread-1", "turn-1", "op-1", "queued", now),
+            );
+            store.data.set("work", work);
+            Ok(())
+        })
+        .expect("seed continuation");
+    drop(store);
+
+    let service = Service::with_ports(Ports {
+        clock: Box::new(FakeClock::new(now as i64)),
+        files: Box::new(FakeFiles::new()),
+        process: Box::new(FakeProcess::new(false)),
+        http: Box::new(FakeHttp::new()),
+        orca: Box::new(reader.clone()),
+        ui: Box::new(HeadlessUi),
+    });
+    let data = service.get_data(false);
+    let summary = data.get("resume").expect("resume summary");
+    assert!(
+        !summary.is_null(),
+        "get_data must expose the resume summary"
+    );
+    assert_eq!(summary.str_at("id"), Some("op-1"));
+    assert_eq!(summary.str_at("phase"), Some("resuming"));
+    let details = service.get_resume_details();
+    let groups = details.as_array().expect("groups");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].str_at("id"), Some("op-1"));
+    assert_tree_unchanged(&before, &snapshot_tree(&root));
+
+    // Claim once, restart, and verify the append-only ledger prevents a
+    // duplicate resend and repairs sending/queued crash state.
+    let mut row = continuation_item("thread-1", "turn-1", "op-1", "queued", now);
+    let first = reader.claim_once(&mut row).expect("first claim");
+    assert!(first);
+    assert!(row.str_at("claim").is_some());
+    let ledger_path = store_dir.join("send_once.jsonl");
+    let ledger_after_first = fs::read(&ledger_path).expect("ledger");
+    assert_eq!(
+        ledger_after_first
+            .iter()
+            .filter(|byte| **byte == b'\n')
+            .count(),
+        1
+    );
+
+    let restarted = OrcaRead::with_root_and_store(&root, &store_dir);
+    let snapshot = restarted
+        .continuation_snapshot(true)
+        .expect("restarted snapshot");
+    assert!(!snapshot.blocked);
+    assert_eq!(snapshot.groups.len(), 1);
+    let item_view = &snapshot.groups[0]
+        .get("items")
+        .and_then(Json::as_array)
+        .expect("items")[0];
+    assert_eq!(item_view.str_at("state"), Some("failed"));
+    assert_eq!(item_view.str_at("note"), Some("发送结果待核实"));
+    assert_eq!(item_view.bool_at("can_ack"), Some(true));
+    let mut second_row = continuation_item("thread-1", "turn-1", "op-1", "queued", now);
+    let second = restarted.claim_once(&mut second_row).expect("second claim");
+    assert!(!second, "restart must not duplicate a claim");
+    assert_eq!(fs::read(&ledger_path).expect("ledger"), ledger_after_first);
+    assert_tree_unchanged(&before, &snapshot_tree(&root));
+
+    // The public claim API writes only the NX ledger, not the Orca DBs.
+    let mut direct_store = ContinuationStore::open(&store_dir, now).expect("store reopened");
+    let stored = direct_store.work_rows();
+    assert_eq!(stored.len(), 1);
+    assert!(stored[0].bool_at("unresolved").unwrap_or(false));
+    direct_store
+        .transaction(now, |store| {
+            let mut row = store.work_rows()[0].clone();
+            row.set("state", Json::from("queued"));
+            let result = store.append(&mut row, AppendMode::Claim, now)?;
+            assert!(!result);
+            Ok(())
+        })
+        .expect("duplicate claim rejected");
+}

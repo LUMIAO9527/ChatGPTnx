@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 nx-vault = { workspace = true }
+nx-continuation = { path = "../nx-continuation" }
 
 [build-dependencies]
 nx-vault = { workspace = true }

@@ -303,6 +303,19 @@ pub fn empty_agent_usage_report() -> Json {
 pub trait OrcaReadPort {
     fn resume_details(&self) -> Result<Json, PortError>;
     fn cached_agent_usage(&self) -> Result<Json, PortError>;
+
+    /// Optional compact resume summary derived from the same read-only state
+    /// as `resume_details`. The default keeps simple fakes working while the
+    /// real adapter can compute the summary in one snapshot.
+    fn resume_summary(&self) -> Result<Option<Json>, PortError> {
+        let value = self.resume_details()?;
+        let groups = value.as_array().unwrap_or(&[]);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs_f64())
+            .unwrap_or(0.0);
+        Ok(nx_continuation::presenter::build_summary(groups, None, now))
+    }
 }
 
 /// Default unavailable Orca read implementation.
