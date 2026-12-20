@@ -139,7 +139,7 @@ CASES = [
         await wait(phase==='paused'||phase==='resume'?500:1400);
         if(phase==='sharing' && (!$('.remote-device:first-child[data-sharing] .remote-sharing-stop')
           || $('.remote-power').innerText.trim()!=='操控中'
-          || $('.remote-power').title!=='正在操控 Orca · 点击暂停远程连接'))return false;
+          || $('.remote-power').title!=='暂停远程连接'))return false;
         if(phase==='idle' && $('.remote-power').innerText.trim()!=='已开启')return false;
         if(phase==='pending'){
           const pin=$('.remote-qr-card .remote-pin-code');

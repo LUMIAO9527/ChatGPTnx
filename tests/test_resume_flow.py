@@ -115,7 +115,7 @@ class Flow(FlowFixture):
             self.flow._change(self.flow.rows()[0], linked=follow['turn_id'], unresolved=False)
             self.flow = Continuation(self.service)
             self.assertEqual(self.flow.rows()[0]['chain'], kinds[:index+1])
-            self.assertEqual(self.flow.details()[0]['items'][0]['remaining'], 2-index)
+            self.assertNotIn('remaining', self.flow.details()[0]['items'][0])
             with patch.object(self.flow, '_source', return_value='cli'):
                 self.flow.note_limit_events([follow], A, True)
         row = self.flow.rows()[0]

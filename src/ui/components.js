@@ -144,7 +144,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   const planLabel = value => ({plus:'Plus',prolite:'Pro',pro:'Pro',free:'Free',go:'Go',team:'Team',business:'Business',enterprise:'Enterprise',edu:'Edu'}[String(value).trim().toLowerCase()] || (typeof value==='string'&&value!=='unknown'?'其他':'待查询'));
   const accountName = account => account?.alias || account?.email?.split('@')[0] || '未选择账号';
   // One glyph and one avatar recipe across all product surfaces.
-  const brandMark = (className='') => `<span class="mark ${className}" role="img" aria-label="n×" title="n× · 多个账号，一次接力">${window.NX_BRAND_MARK||''}</span>`;
+  const brandMark = (className='') => `<span class="mark ${className}" role="img" aria-label="n×">${window.NX_BRAND_MARK||''}</span>`;
   const avatar = (account,className='') => `<span class="avatar ${className}" aria-hidden="true">${esc(Array.from(accountName(account))[0]||'·')}</span>`;
   function accountIdentity(account,extra='') {
     const label=accountName(account);
@@ -183,7 +183,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     const cells=windows.map(w=>{
       return `<span class="roster-quota ${remaining(w)<=10?'danger':''}"><em>${esc(w.label)}</em><strong class="mono">${remaining(w)}%</strong></span>`;
     }).join('');
-    return `<span class="roster-quotas" style="--quota-count:${Math.max(1,windows.length)}" aria-label="${esc(windows.length?'剩余额度':'额度暂不可用')}" title="${esc(windows.length?'剩余额度':'额度暂不可用')}">${cells||'<span class="unavailable">额度暂不可用</span>'}</span>`;
+    return `<span class="roster-quotas" style="--quota-count:${Math.max(1,windows.length)}" aria-label="${esc(windows.length?'剩余额度':'额度暂不可用')}">${cells||'<span class="unavailable">额度暂不可用</span>'}</span>`;
   }
   return {esc, icon, tool, link, settingsGroup, actionButton, pagination, pagedList, listPageSize, selectionButton, switchButton, segmented, systemSettings, autoRelaySetting, taskContinuationSetting,
           notificationSettings, quotaSummary, quotaColumns, remaining, displayWindows, readableQuota, planLabel, accountName, accountChoice, creditValue, brandMark, avatar, accountIdentity};

@@ -79,7 +79,6 @@ def display_item(row: dict, info: dict, *, retry_ready, uncertain: bool = False)
         open_target=open_target,
         retry_action=retry,
         can_ack=bool(row.get('unresolved')),
-        remaining=max(0, 3 - len(row.get('chain', []))),
         intended_target=intended_target,
         verified_account=verified_account,
     )
