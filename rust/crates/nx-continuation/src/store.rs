@@ -9,6 +9,31 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+static PROCESS_LOCK: Mutex<()> = Mutex::new(());
+
+fn process_lock() -> MutexGuard<'static, ()> {
+    PROCESS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_store(lock_path: &Path) -> Result<nx_vault::FileLock, ContinuationError> {
+    let mut last_error = None;
+    for delay_ms in [0u64, 1, 2, 5, 10, 20, 40, 80] {
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        match exclusive_file_lock(lock_path) {
+            Ok(lock) => return Ok(lock),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(ContinuationError::store(last_error.unwrap_or_else(|| {
+        nx_vault::Error::credential("Cannot acquire continuation store lock")
+    })))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ClaimKey(pub Vec<String>);
@@ -105,7 +130,8 @@ impl ContinuationStore {
         let path = folder.join("continuation.json");
         let ledger_path = folder.join("send_once.jsonl");
         let lock_path = folder.join("continuation.lock");
-        let lock = exclusive_file_lock(&lock_path)?;
+        let _process_lock = process_lock();
+        let lock = lock_store(&lock_path)?;
         let mut data = default_document();
         let mut blocked = false;
         let mut recovery_path = None;
@@ -199,19 +225,22 @@ impl ContinuationStore {
         let mut repaired = Vec::with_capacity(entries.len());
         for (thread, mut row) in entries {
             let mut key = ClaimKey::from_row(&row)?;
+            let parsed_has_cut_key = row.get("cut_key").is_some_and(Json::truthy);
             // A crash between ledger fsync and projection replacement leaves a
-            // queued row with only the old provider IDs.
-            if !row.contains_key("cut_key") {
-                if let Some(alias) = self
-                    .aliases
-                    .get(&(thread.clone(), turn_id(&row).to_owned()))
-                {
-                    key = alias.clone();
+            // queued row with a missing/null `cut_key` or provider-only IDs.
+            // Resolve the canonical alias identity while holding the lock.
+            if let Some(canonical) = self.claimed_identity(&row) {
+                let differs_from_pair = match (row.str_at("thread_id"), row.str_at("turn_id")) {
+                    (Some(thread_id), Some(turn)) => canonical != ClaimKey::pair(thread_id, turn),
+                    _ => true,
+                };
+                if !parsed_has_cut_key && differs_from_pair {
                     row.set(
                         "cut_key",
-                        Json::Array(key.0.iter().map(Json::from).collect()),
+                        Json::Array(canonical.0.iter().map(Json::from).collect()),
                     );
                 }
+                key = canonical;
             }
             let state = row.str_at("state").unwrap_or("");
             if state == "sending" || (state == "queued" && self.claims.contains_key(&key)) {
@@ -293,9 +322,7 @@ impl ContinuationStore {
                     ))
                 }
             };
-            let key = cut_key
-                .clone()
-                .unwrap_or_else(|| ClaimKey::pair(&thread, &turn));
+            let key = cut_key.unwrap_or_else(|| ClaimKey::pair(&thread, &turn));
             let alias = (thread, turn);
             if matches!(cause.as_str(), "manual_ack" | "pre_send_abort") {
                 if claims.get(&key) != Some(&claim) {
@@ -307,9 +334,9 @@ impl ContinuationStore {
                 }
             } else {
                 claims.insert(key.clone(), claim);
-                if let Some(cut_key) = cut_key {
-                    aliases.insert(alias, cut_key);
-                }
+                // Track the provider-ID alias for every ledger claim, even
+                // when the recorded `cut_key` was null.
+                aliases.insert(alias, key);
             }
         }
         self.claims = claims;
@@ -342,24 +369,31 @@ impl ContinuationStore {
         if legacy_has {
             return true;
         }
-        let Ok(key) = ClaimKey::from_row(row) else {
-            return false;
-        };
-        if self.claims.contains_key(&key) {
-            return true;
-        }
-        if let (Some(thread), Some(turn)) = (row.str_at("thread_id"), row.str_at("turn_id")) {
-            if self.claims.contains_key(&ClaimKey::pair(thread, turn)) {
-                return true;
-            }
-        }
-        false
+        self.claimed_identity(row).is_some()
     }
 
     pub fn has_claim(&self, row: &Json) -> bool {
-        ClaimKey::from_row(row)
-            .ok()
-            .is_some_and(|key| self.claims.contains_key(&key))
+        self.claimed_identity(row).is_some()
+    }
+
+    /// Resolve the canonical claimed key for a row from its explicit
+    /// `cut_key`, the provider `(thread_id, turn_id)` key, and any recorded
+    /// alias mapping. Checks every identity before admitting a claim.
+    fn claimed_identity(&self, row: &Json) -> Option<ClaimKey> {
+        if let Ok(key) = ClaimKey::from_row(row) {
+            if self.claims.contains_key(&key) {
+                return Some(key);
+            }
+        }
+        let (Some(thread), Some(turn)) = (row.str_at("thread_id"), row.str_at("turn_id")) else {
+            return None;
+        };
+        let pair = ClaimKey::pair(thread, turn);
+        if self.claims.contains_key(&pair) {
+            return Some(pair);
+        }
+        let alias = self.aliases.get(&(thread.to_owned(), turn.to_owned()))?;
+        self.claims.contains_key(alias).then(|| alias.clone())
     }
 
     /// Append one ledger record before any adapter send. A crash after fsync
@@ -373,44 +407,17 @@ impl ContinuationStore {
         if self.blocked {
             return Err(ContinuationError::Blocked("continuation storage".into()));
         }
-        self.read_ledger()?;
-        let key = ClaimKey::from_row(row)?;
-        let (claim, cause, abort_reason) = match &mode {
-            AppendMode::Claim => {
-                if self.consumed(row) {
-                    return Ok(false);
-                }
-                let failure_kind = row
-                    .str_at("failure_kind")
-                    .ok_or_else(|| ContinuationError::store("row failure_kind missing"))?
-                    .to_owned();
-                (nx_vault::random_hex(16), failure_kind, None)
-            }
-            AppendMode::Ack => {
-                let claim = row
-                    .str_at("claim")
-                    .ok_or_else(|| ContinuationError::store("ack requires a claim"))?
-                    .to_owned();
-                if self.claims.get(&key) != Some(&claim) {
-                    return Ok(false);
-                }
-                (claim, "manual_ack".to_owned(), None)
-            }
-            AppendMode::Abort { reason } => {
-                let claim = row
-                    .str_at("claim")
-                    .ok_or_else(|| ContinuationError::store("abort requires a claim"))?
-                    .to_owned();
-                if self.claims.get(&key) != Some(&claim) {
-                    return Ok(false);
-                }
-                (
-                    claim,
-                    "pre_send_abort".to_owned(),
-                    reason.clone().filter(|value| !value.is_empty()),
-                )
-            }
+        let outer = self.depth == 0;
+        let _process_lock = if outer { Some(process_lock()) } else { None };
+        let _file_lock = if outer {
+            Some(lock_store(&self.lock_path)?)
+        } else {
+            None
         };
+        // Read the ledger while holding the exclusive lock so identity checks
+        // and the append observe one coherent state across processes.
+        self.read_ledger()?;
+        let row_key = ClaimKey::from_row(row)?;
         let thread_id = row
             .str_at("thread_id")
             .ok_or_else(|| ContinuationError::store("row thread_id missing"))?
@@ -419,7 +426,61 @@ impl ContinuationStore {
             .str_at("turn_id")
             .ok_or_else(|| ContinuationError::store("row turn_id missing"))?
             .to_owned();
-        let cut_key = row.get("cut_key").cloned().unwrap_or(Json::Null);
+        let (key, claim, cause, abort_reason) = match &mode {
+            AppendMode::Claim => {
+                if self.consumed(row) {
+                    return Ok(false);
+                }
+                let failure_kind = row
+                    .str_at("failure_kind")
+                    .ok_or_else(|| ContinuationError::store("row failure_kind missing"))?
+                    .to_owned();
+                (
+                    row_key.clone(),
+                    nx_vault::random_hex(16),
+                    failure_kind,
+                    None,
+                )
+            }
+            AppendMode::Ack => {
+                let claim = row
+                    .str_at("claim")
+                    .ok_or_else(|| ContinuationError::store("ack requires a claim"))?
+                    .to_owned();
+                let Some(key) = self.claimed_identity(row) else {
+                    return Ok(false);
+                };
+                if self.claims.get(&key) != Some(&claim) {
+                    return Ok(false);
+                }
+                (key, claim, "manual_ack".to_owned(), None)
+            }
+            AppendMode::Abort { reason } => {
+                let claim = row
+                    .str_at("claim")
+                    .ok_or_else(|| ContinuationError::store("abort requires a claim"))?
+                    .to_owned();
+                let Some(key) = self.claimed_identity(row) else {
+                    return Ok(false);
+                };
+                if self.claims.get(&key) != Some(&claim) {
+                    return Ok(false);
+                }
+                (
+                    key,
+                    claim,
+                    "pre_send_abort".to_owned(),
+                    reason.clone().filter(|value| !value.is_empty()),
+                )
+            }
+        };
+        let cut_key = if key == row_key {
+            row.get("cut_key").cloned().unwrap_or(Json::Null)
+        } else if key == ClaimKey::pair(&thread_id, &failed_turn_id) {
+            Json::Null
+        } else {
+            Json::Array(key.0.iter().map(Json::from).collect())
+        };
         let mut event = Json::object([
             ("thread_id", Json::from(thread_id)),
             ("failed_turn_id", Json::from(failed_turn_id)),
@@ -439,11 +500,19 @@ impl ContinuationStore {
                 .truncate(false)
                 .open(&self.ledger_path)
                 .map_err(ContinuationError::store)?;
+            let current_len = stream.metadata().map_err(ContinuationError::store)?.len();
+            let end = self.end as u64;
+            if current_len < end {
+                return Err(ContinuationError::store("ledger shrank"));
+            }
+            // Under the exclusive lock, trim only an incomplete trailing
+            // record lacking a terminating newline. Complete records written
+            // by a concurrent process are never truncated.
+            if current_len > end {
+                stream.set_len(end).map_err(ContinuationError::store)?;
+            }
             stream
-                .seek(SeekFrom::Start(self.end as u64))
-                .map_err(ContinuationError::store)?;
-            stream
-                .set_len(self.end as u64)
+                .seek(SeekFrom::Start(end))
                 .map_err(ContinuationError::store)?;
             let mut payload = event.to_bytes().map_err(ContinuationError::store)?;
             payload.push(b'\n');
@@ -479,8 +548,9 @@ impl ContinuationStore {
         operation: impl FnOnce(&mut Self) -> Result<T, ContinuationError>,
     ) -> Result<T, ContinuationError> {
         let outer = self.depth == 0;
-        let _lock = if outer {
-            Some(exclusive_file_lock(&self.lock_path)?)
+        let _process_lock = if outer { Some(process_lock()) } else { None };
+        let _file_lock = if outer {
+            Some(lock_store(&self.lock_path)?)
         } else {
             None
         };
@@ -554,10 +624,6 @@ impl ContinuationStore {
     pub fn digest_turn(turn: &str) -> String {
         digest_hex(turn.as_bytes())
     }
-}
-
-fn turn_id(row: &Json) -> &str {
-    row.str_at("turn_id").unwrap_or("")
 }
 
 fn required_keys_present(saved: &Json) -> bool {

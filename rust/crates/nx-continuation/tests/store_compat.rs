@@ -7,6 +7,7 @@ use nx_vault::sha256::digest_hex;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -146,13 +147,13 @@ fn fixture_document(legacy: Vec<String>, size: usize) -> Json {
 fn reads_python_fixture_and_repairs_crash_state() {
     let temp = TempDir::new("fixture");
     let folder = temp.path();
-    let cut = vec!["/root/orca", "sid", "ep", "turn-cut"];
+    let cut = ["/root/orca", "sid", "ep", "turn-cut"];
     let ledger = format!(
         "{}{}{}",
         ledger_event(
             "thread-claimed",
             "turn-claimed",
-            Some(cut.clone()),
+            Some(cut.to_vec()),
             "c1",
             "usage_limit",
         ),
@@ -210,9 +211,14 @@ fn reads_python_fixture_and_repairs_crash_state() {
     assert!(store.consumed(&legacy_row));
     let mut alias_row = claimed.clone();
     alias_row.remove("cut_key");
-    // The alias is applied while repairing persisted rows and never lets a fresh
-    // row bypass the ledger's cut-key claim by provider IDs alone.
-    assert!(!store.consumed(&alias_row));
+    // A row carrying only the claimed provider IDs, or a null cut_key, is an
+    // alias of the cut-key claim and must stay consumed.
+    assert!(store.consumed(&alias_row));
+    assert!(store.has_claim(&alias_row));
+    let mut null_cut_key = alias_row.clone();
+    null_cut_key.set("cut_key", Json::Null);
+    assert!(store.consumed(&null_cut_key));
+    assert!(store.has_claim(&null_cut_key));
     assert_eq!(
         ClaimKey::from_row(&alias_row).unwrap(),
         ClaimKey::pair("thread-claimed", "turn-claimed")
@@ -221,7 +227,7 @@ fn reads_python_fixture_and_repairs_crash_state() {
         ("thread_id", Json::from("thread-claimed")),
         ("turn_id", Json::from("turn-claimed")),
     ]);
-    assert!(!store.consumed(&duplicate));
+    assert!(store.consumed(&duplicate));
     assert!(!store.consumed(&untouched));
 
     // Projection now records the persisted ledger size and repaired rows.
@@ -583,4 +589,195 @@ fn malformed_ledger_records_and_claim_release_mismatch_block() {
         let store = ContinuationStore::open(folder, 600.0).unwrap();
         assert!(store.blocked, "expected blocked for {content:?}");
     }
+}
+
+#[test]
+fn cut_key_alias_blocks_duplicate_claims_for_stale_and_restarted_stores() {
+    let temp = TempDir::new("aliases");
+    let folder = temp.path();
+    let mut first = ContinuationStore::open(folder, 10.0).unwrap();
+    let mut stale_peer = ContinuationStore::open(folder, 10.0).unwrap();
+    let cut = ["/root/orca", "sid", "ep", "turn-cut"];
+    let mut claimed = Json::object([
+        ("thread_id", Json::from("thread-1")),
+        ("turn_id", Json::from("turn-1")),
+        ("revision", Json::from("rev")),
+        ("state", Json::from("queued")),
+        ("failure_kind", Json::from("usage_limit")),
+        (
+            "cut_key",
+            Json::Array(cut.iter().map(|value| Json::from(*value)).collect()),
+        ),
+    ]);
+    assert!(first.append(&mut claimed, AppendMode::Claim, 11.0).unwrap());
+    let claim = claimed.str_at("claim").unwrap().to_owned();
+
+    let mut missing_cut = Json::object([
+        ("thread_id", Json::from("thread-1")),
+        ("turn_id", Json::from("turn-1")),
+        ("state", Json::from("queued")),
+        ("failure_kind", Json::from("usage_limit")),
+    ]);
+    assert!(!stale_peer
+        .append(&mut missing_cut, AppendMode::Claim, 12.0)
+        .unwrap());
+    assert!(missing_cut.get("claim").is_none());
+    let mut null_cut = missing_cut.clone();
+    null_cut.set("cut_key", Json::Null);
+    assert!(!stale_peer
+        .append(&mut null_cut, AppendMode::Claim, 13.0)
+        .unwrap());
+    assert!(null_cut.get("claim").is_none());
+
+    assert_eq!(
+        fs::read_to_string(folder.join("send_once.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    let mut restarted = ContinuationStore::open(folder, 14.0).unwrap();
+    assert!(!restarted.blocked);
+    assert!(restarted.consumed(&missing_cut));
+    assert!(restarted.consumed(&null_cut));
+    assert!(restarted.has_claim(&missing_cut));
+    assert!(restarted.has_claim(&null_cut));
+    let mut retried = missing_cut.clone();
+    assert!(!restarted
+        .append(&mut retried, AppendMode::Claim, 15.0)
+        .unwrap());
+    assert!(retried.get("claim").is_none());
+    assert_eq!(
+        fs::read_to_string(folder.join("send_once.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(claimed.str_at("claim"), Some(claim.as_str()));
+}
+
+#[test]
+fn restart_repairs_queued_alias_row_with_null_cut_key() {
+    let temp = TempDir::new("null-cut-repair");
+    let folder = temp.path();
+    let cut = vec!["/root/orca", "sid", "ep", "turn-cut"];
+    let ledger = ledger_event(
+        "thread-1",
+        "turn-1",
+        Some(cut.clone()),
+        "claim-1",
+        "usage_limit",
+    );
+    fs::write(folder.join("send_once.jsonl"), &ledger).unwrap();
+    let mut document = default_document();
+    let mut work = Json::Object(Vec::new());
+    work.set(
+        "thread-1",
+        Json::object([
+            ("thread_id", Json::from("thread-1")),
+            ("turn_id", Json::from("turn-1")),
+            ("revision", Json::from("r1")),
+            ("state", Json::from("queued")),
+            ("failure_kind", Json::from("usage_limit")),
+            ("cut_key", Json::Null),
+            ("updated_at", Json::Float(1.0)),
+        ]),
+    );
+    document.set("work", work);
+    document.set("size", Json::Int(ledger.len() as i64));
+    fs::write(
+        folder.join("continuation.json"),
+        document.to_bytes().unwrap(),
+    )
+    .unwrap();
+
+    let store = ContinuationStore::open(folder, 20.0).unwrap();
+    assert!(!store.blocked);
+    let row = &store.work_rows()[0];
+    assert_eq!(row.str_at("state"), Some("failed"));
+    assert_eq!(row.bool_at("unresolved"), Some(true));
+    assert_eq!(row.str_at("claim"), Some("claim-1"));
+    assert_eq!(
+        row.get("cut_key").unwrap().as_array().unwrap(),
+        &cut.iter()
+            .map(|value| Json::from(*value))
+            .collect::<Vec<_>>()[..]
+    );
+}
+
+#[test]
+fn concurrent_append_keeps_every_record_and_restart_claims_all() {
+    const THREADS: usize = 6;
+    const PER_THREAD: usize = 8;
+    let temp = TempDir::new("concurrent-append");
+    let folder = temp.path();
+    let stores: Vec<ContinuationStore> = (0..THREADS)
+        .map(|_| ContinuationStore::open(folder, 100.0).unwrap())
+        .collect();
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let mut handles = Vec::new();
+    for (worker, mut store) in stores.into_iter().enumerate() {
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            let mut claims = Vec::new();
+            for index in 0..PER_THREAD {
+                let thread = format!("thread-{worker}-{index}");
+                let turn = format!("turn-{worker}-{index}");
+                let mut row = Json::object([
+                    ("thread_id", Json::from(&thread)),
+                    ("turn_id", Json::from(&turn)),
+                    ("state", Json::from("queued")),
+                    ("failure_kind", Json::from("usage_limit")),
+                ]);
+                let claimed = store
+                    .append(&mut row, AppendMode::Claim, 101.0 + index as f64)
+                    .unwrap();
+                assert!(claimed, "claim {thread}");
+                claims.push((thread, turn, row.str_at("claim").unwrap().to_owned()));
+            }
+            claims
+        }));
+    }
+    let mut all = Vec::new();
+    for handle in handles {
+        all.extend(handle.join().unwrap());
+    }
+    assert_eq!(all.len(), THREADS * PER_THREAD);
+
+    let ledger = fs::read_to_string(folder.join("send_once.jsonl")).unwrap();
+    let lines: Vec<&str> = ledger.lines().collect();
+    assert_eq!(lines.len(), THREADS * PER_THREAD);
+    let mut claims = std::collections::HashSet::new();
+    for line in &lines {
+        let event = Json::parse(line).unwrap();
+        assert!(claims.insert(event.str_at("claim").unwrap().to_owned()));
+    }
+    assert_eq!(claims.len(), THREADS * PER_THREAD);
+
+    let restarted = ContinuationStore::open(folder, 200.0).unwrap();
+    assert!(!restarted.blocked);
+    for (thread, turn, claim) in &all {
+        let row = Json::object([
+            ("thread_id", Json::from(thread)),
+            ("turn_id", Json::from(turn)),
+        ]);
+        assert!(restarted.consumed(&row), "{thread}/{turn}");
+        let null_row = Json::object([
+            ("thread_id", Json::from(thread)),
+            ("turn_id", Json::from(turn)),
+            ("cut_key", Json::Null),
+        ]);
+        assert!(restarted.consumed(&null_row), "{thread}/{turn}");
+        assert!(claims.contains(claim));
+    }
+    assert_eq!(
+        fs::read_to_string(folder.join("send_once.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        THREADS * PER_THREAD
+    );
 }

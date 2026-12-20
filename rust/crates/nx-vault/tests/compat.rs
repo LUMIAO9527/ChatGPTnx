@@ -250,6 +250,113 @@ fn atomic_replace_failure_preserves_original_and_cleans_temp() {
     fs::remove_file(&linked).unwrap();
 }
 
+#[cfg(windows)]
+fn dacl_is_protected(path: &Path) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const DACL_SECURITY_INFORMATION: u32 = 4;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetFileSecurityW(
+            file: *const u16,
+            info: u32,
+            descriptor: *mut c_void,
+            length: u32,
+            needed: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorControl(
+            descriptor: *mut c_void,
+            control: *mut u16,
+            revision: *mut u32,
+        ) -> i32;
+    }
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut needed = 0u32;
+    // SAFETY: sizing probe with a null buffer and zero length.
+    unsafe {
+        GetFileSecurityW(
+            wide.as_ptr(),
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+    }
+    assert!(needed > 0);
+    let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+    // SAFETY: buffer is aligned and large enough for `needed` bytes.
+    let ok = unsafe {
+        GetFileSecurityW(
+            wide.as_ptr(),
+            DACL_SECURITY_INFORMATION,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    assert_ne!(ok, 0);
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    // SAFETY: buffer holds a valid security descriptor from GetFileSecurityW.
+    let ok = unsafe {
+        GetSecurityDescriptorControl(buffer.as_mut_ptr().cast(), &mut control, &mut revision)
+    };
+    assert_ne!(ok, 0);
+    control & SE_DACL_PROTECTED != 0
+}
+
+#[cfg(windows)]
+#[test]
+fn atomic_private_failures_leave_existing_acls_untouched() {
+    let temp = TempDir::new("atomic-acl");
+    let folder = temp.path().join("private");
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("document.json");
+    fs::write(&path, b"original").unwrap();
+    let original_folder = dacl_is_protected(&folder);
+    let original_file = dacl_is_protected(&path);
+    assert!(!original_folder);
+    assert!(!original_file);
+
+    // Verify failure after temp creation: bytes preserved, temp removed, and
+    // neither the existing target nor its existing parent ACL is modified.
+    let error = atomic_replace_with(&path, b"replacement", true, None, |_| {
+        Err(Error::credential("synthetic verify failure"))
+    });
+    assert!(matches!(error, Err(Error::Credential(_))));
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+    assert_eq!(dacl_is_protected(&folder), original_folder);
+    assert_eq!(dacl_is_protected(&path), original_file);
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+
+    // Replace failure: renaming a file over an existing directory fails after
+    // temp creation and must not alter the directory or parent ACL.
+    let target_dir = folder.join("target-dir");
+    fs::create_dir_all(&target_dir).unwrap();
+    let original_target_dir = dacl_is_protected(&target_dir);
+    assert!(!original_target_dir);
+    assert!(atomic_replace_with(&target_dir, b"data", true, None, |_| Ok(())).is_err());
+    assert!(target_dir.is_dir());
+    assert_eq!(dacl_is_protected(&target_dir), original_target_dir);
+    assert_eq!(dacl_is_protected(&folder), original_folder);
+    assert!(fs::read_dir(&folder).unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .ends_with(".tmp")));
+
+    // Successful private replacement hardens the file and existing parent.
+    atomic_replace_with(&path, b"replacement", true, None, |_| Ok(())).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"replacement");
+    assert!(dacl_is_protected(&path));
+    assert!(dacl_is_protected(&folder));
+}
+
 #[test]
 fn settings_schema_normalizes_and_drops_unknown_or_legacy_keys() {
     let raw = Json::parse(

@@ -411,3 +411,28 @@ fn held_notice_rejects_every_edited_or_human_payload_variant() {
         Err("payload")
     );
 }
+
+#[test]
+fn held_notice_rejects_minimum_sequence_without_integer_underflow() {
+    let mut row = card();
+    row.payload_json = Some(clean_payload(EPOCH, i64::MIN));
+    for status_sequence in [None, Some(i64::MAX), Some(i64::MIN)] {
+        let input = HeldNoticeInput {
+            session: SID,
+            epoch: EPOCH,
+            item: &item("auto-limit"),
+            commit_fence: FENCE,
+            columns: columns(),
+            cards: std::slice::from_ref(&row),
+            failure_bounds_verified: true,
+            status_sequence,
+            manual_stop: false,
+            extra_user_input: false,
+        };
+        assert_eq!(
+            evaluate_held_notice(&input),
+            Err("status_sequence"),
+            "{status_sequence:?}"
+        );
+    }
+}

@@ -144,6 +144,21 @@ pub fn ready_account(row: &mut Json, fact: &SwitchFact, now: f64) {
         crate::model::stamp_json(row, &changes, now);
         return;
     }
+    if decision.is_unknown() {
+        let changes = Json::object([
+            ("state", Json::from("blocked")),
+            ("reason", Json::from("orca_dispatch_unknown")),
+            (
+                "note",
+                Json::from(note("orca_dispatch_unknown").unwrap_or("未确认 Orca 派工结构")),
+            ),
+            ("wake_at", Json::Int(0)),
+            ("recheck_until", Json::Int(0)),
+            ("retry_until", Json::Int(0)),
+        ]);
+        crate::model::stamp_json(row, &changes, now);
+        return;
+    }
     let changes = Json::object([
         ("state", Json::from("queued")),
         ("note", Json::from("等待接续")),
@@ -708,6 +723,21 @@ pub fn dispatch_fence_guard(
     current_account: Option<&str>,
     switches: &[SwitchFact],
 ) -> Result<(), Failure> {
+    dispatch_fence_guard_with_evidence(row, facts, current_account, switches, None)
+}
+
+/// Same final-dispatch guard, additionally proving target-owner process
+/// evidence whenever the row carries `require_target_owner`.
+///
+/// This is a pre-send guard only: the post-send observing path legitimately
+/// sees a released claim and is not gated here.
+pub fn dispatch_fence_guard_with_evidence(
+    row: &Json,
+    facts: Option<&CredentialFacts>,
+    current_account: Option<&str>,
+    switches: &[SwitchFact],
+    evidence: Option<&OwnerEvidence>,
+) -> Result<(), Failure> {
     let target = row.str_at("target");
     if target.is_none() || current_account != target {
         return Err(Failure::blocked("发送条件已变化"));
@@ -728,6 +758,14 @@ pub fn dispatch_fence_guard(
             || facts.mtime_ms() != fence.unwrap_or(0)
         {
             return Err(Failure::excluded(STALE_CODE));
+        }
+    }
+    if truthy_at(row, "require_target_owner") {
+        let Some(last) = switches.last() else {
+            return Err(Failure::blocked("未确认旧进程归属"));
+        };
+        if !prove_old_process(evidence, last, switches, Some(last.commit_fence)) {
+            return Err(Failure::blocked("未确认旧进程归属"));
         }
     }
     Ok(())
@@ -810,17 +848,15 @@ pub fn limit_switch(
             Err(Failure::blocked("目标凭据已重写"))
         };
     }
-    if let Some(index) = index_for_proof {
-        if item.str_at("route") == Some("orca") {
-            let first = &switches[index];
-            if !prove_old_process(
-                evidence,
-                first,
-                &switches[..=index],
-                Some(last.commit_fence),
-            ) {
-                return Err(Failure::blocked("未确认旧进程归属"));
-            }
+    let require_owner_proof = truthy_at(item, "require_target_owner")
+        || (item.str_at("route") == Some("orca") && index_for_proof.is_some());
+    if require_owner_proof {
+        let (first, chain) = match index_for_proof {
+            Some(index) => (&switches[index], &switches[..=index]),
+            None => (last, switches),
+        };
+        if !prove_old_process(evidence, first, chain, Some(last.commit_fence)) {
+            return Err(Failure::blocked("未确认旧进程归属"));
         }
     }
     Ok(true)

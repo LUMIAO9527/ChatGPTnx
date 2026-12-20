@@ -3,9 +3,9 @@ use nx_continuation::policy::{Failure, ReviewAttempts};
 use nx_continuation::presenter::{build_groups, PresenterOptions};
 use nx_continuation::switch::{
     apply_commit, apply_pre_switch_pending, carry_queued, direct_review, dispatch_fence_guard,
-    late_switch_row, limit_switch, missed_index, pending_credentials, pre_switch_pending,
-    prepare_missed_review, prove_old_process, ready_account, retire_row, CommitInput,
-    OwnerEvidence, PreparedReview, ReviewSettings,
+    dispatch_fence_guard_with_evidence, late_switch_row, limit_switch, missed_index,
+    pending_credentials, pre_switch_pending, prepare_missed_review, prove_old_process,
+    ready_account, retire_row, CommitInput, OwnerEvidence, PreparedReview, ReviewSettings,
 };
 use nx_vault::credential::CredentialFacts;
 use nx_vault::json::Json;
@@ -1102,4 +1102,150 @@ fn post_switch_review_selects_only_eligible_unclaimed_rows() {
     ready_account(&mut asleep, &switches[0], 100.0);
     assert_eq!(asleep.str_at("state"), Some("blocked"));
     assert_eq!(asleep.str_at("reason"), Some("orca_sleeping"));
+}
+
+#[test]
+fn unknown_dispatch_ownership_is_blocked_and_never_queued() {
+    let fact = make_fact(
+        "op-1",
+        "a@example.com",
+        "b@example.com",
+        "auto-limit",
+        1_000_000,
+        Some(995.0),
+    );
+    for role in [None, Some("unknown"), Some("unexpected_role")] {
+        let mut row = Json::object([
+            ("thread_id", Json::from("thread-1")),
+            ("turn_id", Json::from("turn-1")),
+            ("revision", Json::from("rev-1")),
+            ("state", Json::from("queued")),
+            ("route", Json::from("orca")),
+            ("failure_kind", Json::from("usage_limit")),
+            ("origin", Json::from("a@example.com")),
+            ("origin_auth_sha", Json::from(&fact.origin_auth_sha)),
+            ("reason", Json::from(STALE_CODE)),
+        ]);
+        if let Some(role) = role {
+            row.set("orca_role", Json::from(role));
+        }
+        ready_account(&mut row, &fact, 1_000.0);
+        assert_eq!(row.str_at("state"), Some("blocked"), "{role:?}");
+        assert_eq!(
+            row.str_at("reason"),
+            Some("orca_dispatch_unknown"),
+            "{role:?}"
+        );
+        assert_eq!(row.str_at("note"), Some("未确认 Orca 派工结构"));
+        assert_ne!(row.str_at("state"), Some("queued"));
+    }
+}
+
+#[test]
+fn require_target_owner_requires_process_evidence_without_missed_operation() {
+    let fence_ms = 1_700_000_000_123_i64;
+    let fact = make_fact(
+        "op-1",
+        "a@example.com",
+        "b@example.com",
+        "auto-limit",
+        fence_ms,
+        Some(1_700_000_000.0),
+    );
+    let switches = vec![fact.clone()];
+    let mut row = fact.to_json();
+    row.set("thread_id", Json::from("thread-1"));
+    row.set("turn_id", Json::from("turn-1"));
+    row.set("route", Json::from("orca"));
+    row.set("failure_kind", Json::from("usage_limit"));
+    row.set("require_target_owner", Json::Bool(true));
+    assert!(row.get("missed_operation").is_none());
+
+    let mut without_owner = row.clone();
+    assert_eq!(
+        limit_switch(&mut without_owner, &switches, Some(fence_ms), None),
+        Err(Failure::blocked("未确认旧进程归属"))
+    );
+    let evidence = OwnerEvidence {
+        dispatch_fence: Some(4),
+        runtime: Some(4),
+        claim_status: Some("live".to_owned()),
+        unreconciled: Some(false),
+        owner_start_ms: Some(1_699_999_999_000),
+        launched_fence: Some(4),
+        launched_route: Some("system".to_owned()),
+        auth_mtime_ms: Some(fence_ms),
+    };
+    let mut with_owner = row.clone();
+    assert_eq!(
+        limit_switch(&mut with_owner, &switches, Some(fence_ms), Some(&evidence)),
+        Ok(true)
+    );
+    let mut released = evidence.clone();
+    released.claim_status = Some("released".to_owned());
+    let mut with_released = row.clone();
+    assert_eq!(
+        limit_switch(
+            &mut with_released,
+            &switches,
+            Some(fence_ms),
+            Some(&released)
+        ),
+        Err(Failure::blocked("未确认旧进程归属"))
+    );
+
+    let mut live = base_facts((fence_ms as u64) * 1_000_000);
+    live.digest = fact.target_auth_sha.clone();
+    assert_eq!(
+        dispatch_fence_guard(&row, Some(&live), Some("b@example.com"), &switches),
+        Err(Failure::blocked("未确认旧进程归属"))
+    );
+    assert_eq!(
+        dispatch_fence_guard_with_evidence(
+            &row,
+            Some(&live),
+            Some("b@example.com"),
+            &switches,
+            None
+        ),
+        Err(Failure::blocked("未确认旧进程归属"))
+    );
+    assert_eq!(
+        dispatch_fence_guard_with_evidence(
+            &row,
+            Some(&live),
+            Some("b@example.com"),
+            &switches,
+            Some(&released)
+        ),
+        Err(Failure::blocked("未确认旧进程归属"))
+    );
+    assert_eq!(
+        dispatch_fence_guard_with_evidence(
+            &row,
+            Some(&live),
+            Some("b@example.com"),
+            &switches,
+            Some(&evidence)
+        ),
+        Ok(())
+    );
+
+    // Rows that never requested target-owner proof keep their prior behavior.
+    let mut no_requirement = row.clone();
+    no_requirement.remove("require_target_owner");
+    assert_eq!(
+        dispatch_fence_guard(
+            &no_requirement,
+            Some(&live),
+            Some("b@example.com"),
+            &switches
+        ),
+        Ok(())
+    );
+    let mut no_requirement_limit = no_requirement;
+    assert_eq!(
+        limit_switch(&mut no_requirement_limit, &switches, Some(fence_ms), None),
+        Ok(true)
+    );
 }

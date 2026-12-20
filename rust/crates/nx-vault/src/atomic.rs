@@ -74,14 +74,15 @@ where
     F: FnOnce(&Path) -> Result<()>,
 {
     let path = assert_safe_path(path)?;
+    let parent_existed = path.parent().is_some_and(Path::exists);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
-        if private {
+        // Harden a newly created directory immediately. An existing directory
+        // is only hardened after a successful replacement so a failed write
+        // never leaves modified ACLs behind.
+        if private && !parent_existed {
             win32::secure_path(parent)?;
         }
-    }
-    if private && path.exists() {
-        win32::secure_path(&path)?;
     }
     let file_name = path
         .file_name()
@@ -90,19 +91,23 @@ where
     let temp = path.with_file_name(format!(".{file_name}.{}.tmp", win32::random_hex(16)));
     let mut guard = TempGuard {
         path: temp.clone(),
-        armed: true,
+        armed: false,
     };
     {
         let mut stream = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temp)?;
+        // Arm the delete guard only after the temp file exists, and harden it
+        // before writing sensitive bytes. Any later failure removes only this
+        // temp file and leaves the target's ACL untouched.
+        guard.armed = true;
+        if private {
+            win32::secure_path(&temp)?;
+        }
         stream.write_all(data)?;
         stream.flush()?;
         stream.sync_all()?;
-    }
-    if private {
-        win32::secure_path(&temp)?;
     }
     verify(&temp)?;
     if let Some((accessed, modified)) = preserve_times_ns {
@@ -122,6 +127,11 @@ where
         match fs::rename(&temp, &path) {
             Ok(()) => {
                 guard.armed = false;
+                if private && parent_existed {
+                    if let Some(parent) = path.parent() {
+                        win32::secure_path(parent)?;
+                    }
+                }
                 return Ok(());
             }
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {

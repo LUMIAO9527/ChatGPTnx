@@ -167,14 +167,16 @@ fn split_client_owned_events_uses_single_classifier() {
     ]);
     let events = vec![event.clone()];
     let is_orca = |_thread: &str| true;
-    let system = split_client_owned_events(&events, &is_orca, false, "system", &|_| {
-        "structworker".to_owned()
-    });
-    assert_eq!(system.owned, Vec::<usize>::new());
-    assert!(system.unknown.is_empty());
-    assert_eq!(system.nx_events, vec![0]);
 
-    for (has_takeover, source) in [(true, "system"), (false, "managed")] {
+    // Dispatch ownership is authoritative regardless of managed/non-managed
+    // credential selection: non-managed selection must never send managed
+    // events to NX and must never send unknown ownership anywhere.
+    for (has_takeover, source) in [
+        (false, "system"),
+        (true, "system"),
+        (false, "managed"),
+        (true, "managed"),
+    ] {
         for role in [
             "ordinary_chat",
             "local_bot_home",
@@ -191,14 +193,14 @@ fn split_client_owned_events_uses_single_classifier() {
         let owned = split_client_owned_events(&events, &is_orca, has_takeover, source, &|_| {
             "structworker".to_owned()
         });
-        assert_eq!(owned.owned, vec![0]);
+        assert_eq!(owned.owned, vec![0], "{has_takeover} {source}");
         assert!(owned.unknown.is_empty());
         assert!(owned.nx_events.is_empty());
         let unknown = split_client_owned_events(&events, &is_orca, has_takeover, source, &|_| {
             "unknown".to_owned()
         });
         assert!(unknown.owned.is_empty());
-        assert_eq!(unknown.unknown, vec![0]);
+        assert_eq!(unknown.unknown, vec![0], "{has_takeover} {source}");
         assert!(unknown.nx_events.is_empty());
     }
     // Non-quota events and non-Orca originators stay with NX.

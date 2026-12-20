@@ -181,7 +181,10 @@ pub fn evaluate_held_notice(input: &HeldNoticeInput<'_>) -> Result<HeldNotice, &
     if !input.failure_bounds_verified {
         return Err("failure_bounds");
     }
-    if input.status_sequence != Some(sequence - 1) {
+    let Some(expected_sequence) = sequence.checked_sub(1) else {
+        return Err("status_sequence");
+    };
+    if input.status_sequence != Some(expected_sequence) {
         return Err("status_sequence");
     }
     Ok(HeldNotice {

@@ -166,8 +166,8 @@ pub struct SplitEvents {
 pub fn split_client_owned_events(
     events: &[Json],
     originator_of: &dyn Fn(&str) -> bool,
-    has_takeover: bool,
-    selection_source: &str,
+    _has_takeover: bool,
+    _selection_source: &str,
     resolve_role: &dyn Fn(&Json) -> String,
 ) -> SplitEvents {
     let candidates: Vec<usize> = events
@@ -186,14 +186,8 @@ pub fn split_client_owned_events(
             nx_events: (0..events.len()).collect(),
         };
     }
-    let external_managed = has_takeover || selection_source == "managed";
-    if !external_managed {
-        return SplitEvents {
-            owned: Vec::new(),
-            unknown: Vec::new(),
-            nx_events: (0..events.len()).collect(),
-        };
-    }
+    // Dispatch ownership is authoritative for every credential selection
+    // mode: managed/non-managed selection never changes who owns the turn.
     let mut owned = Vec::new();
     let mut unknown = Vec::new();
     let mut handled = vec![false; events.len()];
