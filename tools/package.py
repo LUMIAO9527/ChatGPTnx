@@ -15,12 +15,13 @@ RELAY = tuple('tools/nx-relay/'+name for name in (
 TOP = RELAY + ('README.md', 'README.en.md', 'USAGE.md', 'CHANGELOG.md', 'LICENSE', '.gitignore', 'accounts.sample.txt',
        'build.cmd', 'setup.cmd', 'start.cmd', 'preview.cmd', 'requirements.txt',
        'tests/remote_wss_player.mjs',
-       'requirements-dev.txt', 'requirements-browser.txt', 'docs/DESIGN.md', 'src/ui/vendor/jsQR.LICENSE', f'ChatGPTnx-v{APP_VERSION}.html')
-EXTENSIONS = {'.go', '.mod', '.sum', '.py', '.js', '.cjs', '.css', '.ps1', '.cs', '.cpp', '.ico', '.svg', '.html', '.png'}
+       'requirements-dev.txt', 'requirements-browser.txt', 'docs/DESIGN.md', 'src/ui/vendor/jsQR.LICENSE', f'ChatGPTnx-v{APP_VERSION}.html',
+       'rust/.gitignore', 'rust/Cargo.toml', 'rust/Cargo.lock', 'rust/README.md', 'rust/bench.py')
+EXTENSIONS = {'.go', '.mod', '.sum', '.py', '.js', '.cjs', '.css', '.ps1', '.cs', '.cpp', '.ico', '.svg', '.html', '.png', '.rs', '.toml'}
 
 def package(output: Path) -> int:
     files = [ROOT/name for name in TOP]
-    for folder in ('src','tests','tools','docs/images'):
+    for folder in ('src','tests','tools','docs/images','rust/crates'):
         files.extend(p for p in (ROOT/folder).rglob('*')
                      if 'node_modules' not in p.parts and 'nx-relay' not in p.parts
                      and p.is_file() and p.suffix in EXTENSIONS)

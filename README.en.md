@@ -48,11 +48,9 @@ Chinese narration and subtitles.
 
 https://github.com/user-attachments/assets/e1d24f80-0716-4bba-a024-7058e5c0b2e0
 
-## What’s new in 2.3.1
+## What’s new in 2.3.2
 
-Account switching now shows accurate status before the switch and uses a fast path when available. The account-switching and Orca continuation modules were refactored, with fixes for the 15:31 mail-card deadlock and Orca record routing. Remote window switching is smoother, with more reliable auxiliary-button and control-lease release.
-
-Mobile Web home v3 adds a collapsible built-in keyboard, hides the trackpad scroll strip, resumes control automatically, and adapts the portrait canvas to the remote window's aspect ratio. Paired devices resume from the relay root URL. The full one-time pairing link can be copied, and the relay enforces a 10-device limit with a consistent limit card.
+Desktop and mobile tooltips are shorter, and continuation records omit the remaining attempt count. Account switching, continuous control, and mobile pairing follow the 2.3.1 workflows.
 
 ## Key Capabilities
 
@@ -163,6 +161,6 @@ build.cmd
 
 <div align="center">
 
-[Latest Release](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Offline Demo](ChatGPTnx-v2.3.1.html) · [MIT License](LICENSE)
+[Latest Release](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Offline Demo](ChatGPTnx-v2.3.2.html) · [MIT License](LICENSE)
 
 </div>
