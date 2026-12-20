@@ -2,6 +2,7 @@
 import io
 import json
 import os
+from pathlib import Path
 import threading
 import time
 import unittest
@@ -10,9 +11,9 @@ from unittest.mock import MagicMock, Mock, patch
 import test_core
 from nx.core import Service
 from nx.credentials import read_credential_bytes
-from nx.isolated_login import Session, locate_browser
+from nx.isolated_login import Session, locate_browser, open_default_browser
 from nx.quota import Query, RPCError
-from nx.storage import atomic_bytes, fingerprint, strict_login_identity
+from nx.storage import atomic_bytes, fingerprint, identity, strict_login_identity
 
 A, B, C = 'a@example.com', 'b@example.com', 'new@example.com'
 
@@ -73,7 +74,8 @@ class IsolationTests(unittest.TestCase):
         self.s.query = Query(self.paths, lambda: {}, client=self.client)
         self.s.runner = Mock(wraps=f.runner)
         mock = patch('nx.core.Session')
-        self.session = mock.start().return_value
+        self.session_cls = mock.start()
+        self.session = self.session_cls.return_value
         self.addCleanup(mock.stop)
 
     def response(self, email):
@@ -202,6 +204,350 @@ class IsolationTests(unittest.TestCase):
         self.assertFalse(self.paths.snapshot(C).exists())
         self.assertIsNone(self.s.state.get('login'))
         self.s.runner.assert_not_called()
+
+    def test_current_reauth_updates_live_and_snapshot_without_cutting_session(self):
+        before = self.paths.auth.read_bytes()
+        raw = test_core.auth(A, {'chatgpt_plan_type': 'plus'})
+        self.session.poll.return_value = raw
+        self.client.get.return_value = self.response(A)
+        result = self.s.reauth_start(A)
+        self.assertTrue(result.get('accepted'), result)
+        self.wait()
+        self.assertTrue(self.s._isolated_login_active(), self.s.last_error)
+        self.assertEqual(self.paths.auth.read_bytes(), before)
+        self.assertEqual(self.s.accounts.current(), A)
+        self.assertIsNone(self.s.state.get('reauth'))
+        self.s.runner.assert_not_called()
+        self.assertTrue(self.s.tick_login())
+        self.wait()
+        self.assertIsNone(self.s.last_error)
+        self.assertEqual(read_credential_bytes(self.paths.snapshot(A)), raw)
+        self.assertEqual(self.paths.auth.read_bytes(), raw)
+        self.assertEqual(self.s.accounts.current(), A)
+        self.assertEqual(self.s.login_result['email'], A)
+        self.assertEqual(self.s.login_result['kind'], 'reauth')
+        self.assertEqual(self.s.login_result['message'], '登录已验证并保存')
+
+    def test_current_reauth_credential_survives_switch_roundtrip(self):
+        raw = test_core.auth(A, {'chatgpt_plan_type': 'plus', 'revision': 2})
+        self.session.poll.return_value = raw
+        self.client.get.return_value = self.response(A)
+        self.assertTrue(self.s.reauth_start(A).get('accepted'))
+        self.wait()
+        self.assertTrue(self.s.tick_login())
+        self.wait()
+        self.assertIsNone(self.s.last_error)
+        self.assertEqual(read_credential_bytes(self.paths.snapshot(A)), raw)
+        self.assertEqual(self.paths.auth.read_bytes(), raw)
+        self.assertTrue(self.s.switch(B)['accepted'])
+        self.wait(15)
+        self.assertIsNone(self.s.last_error)
+        self.assertEqual(self.s.accounts.current(), B)
+        self.assertEqual(read_credential_bytes(self.paths.snapshot(A)), raw)
+        self.assertTrue(self.s.switch(A)['accepted'])
+        self.wait(15)
+        self.assertIsNone(self.s.last_error)
+        self.assertEqual(self.s.accounts.current(), A)
+        self.assertEqual(self.paths.auth.read_bytes(), raw)
+
+    def test_current_reauth_consecutive_updates_keep_latest_credential(self):
+        for revision in (2, 3):
+            raw = test_core.auth(A, {'chatgpt_plan_type': 'plus', 'revision': revision})
+            self.session.poll.return_value = raw
+            self.client.get.return_value = self.response(A)
+            self.assertTrue(self.s.reauth_start(A).get('accepted'))
+            self.wait()
+            self.assertTrue(self.s.tick_login())
+            self.wait()
+            self.assertIsNone(self.s.last_error)
+            self.assertEqual(read_credential_bytes(self.paths.snapshot(A)), raw)
+            self.assertEqual(self.paths.auth.read_bytes(), raw)
+            self.assertEqual(self.s.accounts.current(), A)
+
+    def test_current_reauth_live_write_failure_rolls_back_snapshot_and_current(self):
+        before_snapshot = self.paths.snapshot(A).read_bytes()
+        before_live = self.paths.auth.read_bytes()
+        raw = test_core.auth(A, {'chatgpt_plan_type': 'plus', 'revision': 2})
+        self.session.poll.return_value = raw
+        self.client.get.return_value = self.response(A)
+        self.assertTrue(self.s.reauth_start(A).get('accepted'))
+        self.wait()
+        real_atomic = atomic_bytes
+
+        def fail_live(path, data, **kwargs):
+            if Path(path) == self.paths.auth:
+                raise OSError('fixture live write failure')
+            return real_atomic(path, data, **kwargs)
+
+        with patch('nx.core.atomic_bytes', side_effect=fail_live):
+            self.assertTrue(self.s.tick_login())
+            self.wait()
+        self.assertEqual(self.paths.auth.read_bytes(), before_live)
+        self.assertEqual(self.paths.snapshot(A).read_bytes(), before_snapshot)
+        self.assertEqual(self.s.accounts.current(), A)
+        self.assertIsNone(self.s.login_result)
+        self.assertIsNone(self.s.state.get('login'))
+        self.assertIn('保存当前账号新凭据失败', self.s.last_error['message'])
+
+    def test_current_reauth_wrong_identity_does_not_overwrite_current_or_snapshot(self):
+        before_auth = self.paths.auth.read_bytes()
+        before_snapshot = self.paths.snapshot(A).read_bytes()
+        self.session.poll.return_value = test_core.auth(B)
+        result = self.s.reauth_start(A)
+        self.assertTrue(result.get('accepted'), result)
+        self.wait()
+        self.assertTrue(self.s._isolated_login_active(), self.s.last_error)
+        self.assertTrue(self.s.tick_login())
+        self.wait()
+        self.assertEqual(self.paths.auth.read_bytes(), before_auth)
+        self.assertEqual(self.paths.snapshot(A).read_bytes(), before_snapshot)
+        self.assertEqual(self.s.accounts.current(), A)
+        self.assertIsNone(self.s.login_result)
+        self.assertIsNone(self.s.state.get('login'))
+
+    def test_current_reauth_rejects_changed_current_without_overwrite(self):
+        before_snapshot = self.paths.snapshot(A).read_bytes()
+        self.session.poll.return_value = test_core.auth(A, {'chatgpt_plan_type': 'plus'})
+        self.client.get.return_value = self.response(A)
+        result = self.s.reauth_start(A)
+        self.assertTrue(result.get('accepted'), result)
+        self.wait()
+        self.assertTrue(self.s._isolated_login_active(), self.s.last_error)
+        atomic_bytes(self.paths.auth, test_core.auth(B))
+        before_auth = self.paths.auth.read_bytes()
+        self.assertTrue(self.s.tick_login())
+        self.wait()
+        self.assertEqual(self.paths.auth.read_bytes(), before_auth)
+        self.assertEqual(self.paths.snapshot(A).read_bytes(), before_snapshot)
+        self.assertEqual(self.s.accounts.current(), B)
+        self.assertIsNone(self.s.login_result)
+        self.assertIsNone(self.s.state.get('login'))
+
+    def test_default_add_keeps_original_session_call_shape(self):
+        self.session_cls.reset_mock()
+        result = self.s.add_start()
+        self.assertTrue(result.get('accepted'), result)
+        self.wait()
+        self.session_cls.assert_called_once_with(self.paths.data)
+        self.assertTrue(self.s._isolated_login_active(), self.s.last_error)
+        self.assertTrue(self.s.add_cancel().get('accepted'))
+        self.wait()
+
+    def test_explicit_external_browser_is_not_owned_or_cleaned(self):
+        server = Mock()
+        server.stdin = io.BytesIO()
+        result = dict(type='chatgpt', loginId='test', authUrl='https://auth.openai.com/example')
+        messages = [dict(id=1, result={}), dict(id=2, result=result),
+                    dict(method='account/login/completed', params=dict(loginId='test', success=True))]
+        server.stdout = io.BytesIO(b''.join(json.dumps(m).encode()+b'\n' for m in messages))
+        opened = Mock(return_value=True)
+        session = Session(self.paths.data, browser_mode='external', browser_opener=opened)
+        with patch('nx.isolated_login.locate_codex', return_value='codex.cmd'), \
+                patch('nx.isolated_login.locate_browser', side_effect=AssertionError('browser lookup must not run')), \
+                patch('nx.isolated_login.start_child', return_value=(server, None)) as start, \
+                patch('nx.isolated_login.stop_child') as stop, \
+                patch.dict(os.environ, OPENAI_API_KEY='fixture'):
+            session.start()
+            self.assertEqual(start.call_count, 1)
+            opened.assert_called_once_with(result['authUrl'])
+            self.assertIsNone(session.browser)
+            self.assertFalse((session.root / 'browser').exists())
+            self.assertTrue((session.root / 'home').exists())
+            env = start.call_args.kwargs['env']
+            self.assertNotIn('OPENAI_API_KEY', env)
+            self.assertEqual(env['CODEX_HOME'], str(session.root / 'home'))
+            (session.root / 'home' / 'auth.json').write_bytes(test_core.auth(B))
+            self.assertEqual(session.poll(), test_core.auth(B))
+            session.close()
+            stop.assert_called_once()
+            self.assertIs(stop.call_args.args[0][0], server)
+            opened.assert_called_once()
+            self.assertFalse(session.root.exists())
+
+    def test_explicit_external_browser_failure_leaves_current_and_cleans_private_identity(self):
+        server = Mock()
+        server.stdin = io.BytesIO()
+        result = dict(type='chatgpt', loginId='test', authUrl='https://auth.openai.com/example')
+        server.stdout = io.BytesIO(b''.join(
+            json.dumps(m).encode() + b'\n' for m in [dict(id=1, result={}), dict(id=2, result=result)]
+        ))
+        before = self.paths.auth.read_bytes()
+        opened = Mock(side_effect=OSError('browser unavailable'))
+        session = Session(self.paths.data, browser_mode='external', browser_opener=opened)
+        with patch('nx.isolated_login.locate_codex', return_value='codex.cmd'), \
+                patch('nx.isolated_login.start_child', return_value=(server, None)) as start, \
+                patch('nx.isolated_login.stop_child') as stop, \
+                patch.dict(os.environ, OPENAI_API_KEY='fixture'):
+            with self.assertRaises(RuntimeError):
+                session.start()
+            session.close()
+            self.assertEqual(start.call_count, 1)
+            stop.assert_called_once()
+            self.assertFalse((session.root / 'browser').exists())
+            self.assertFalse(session.root.exists())
+        self.assertEqual(self.paths.auth.read_bytes(), before)
+        self.assertEqual(self.s.accounts.current(), A)
+        with self.assertRaises(ValueError):
+            Session(self.paths.data, browser_mode='invalid')
+
+    def test_external_browser_mode_uses_default_browser_without_profile_choice(self):
+        self.assertFalse(self.s.reauth_start(A, browser_mode='invalid')['ok'])
+        opener = Mock(return_value=True)
+        result = self.s.add_start(browser_mode='external', browser_opener=opener)
+        self.assertTrue(result.get('accepted'), result)
+        self.wait()
+        self.session_cls.assert_called_once_with(self.paths.data, browser_mode='external',
+                                                 browser_opener=opener)
+        self.assertTrue(self.s._isolated_login_active(), self.s.last_error)
+        self.assertTrue(self.s.add_cancel().get('accepted'))
+        self.wait()
+        self.session_cls.reset_mock()
+        with patch('nx.core.open_default_browser', return_value=True) as default_opener:
+            result = self.s.add_start(browser_mode='external')
+            self.assertTrue(result.get('accepted'), result)
+            self.wait()
+            self.session_cls.assert_called_once_with(self.paths.data, browser_mode='external',
+                                                     browser_opener=default_opener)
+            self.assertTrue(self.s.add_cancel().get('accepted'))
+            self.wait()
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows default browser shell')
+    def test_default_browser_opener_uses_shell_without_profile_job_or_url_leak(self):
+        with patch('nx.isolated_login.os.startfile') as start, \
+                patch('nx.isolated_login.start_child') as child, \
+                patch('nx.isolated_login.stop_child') as stop:
+            self.assertTrue(open_default_browser('https://auth.openai.com/example'))
+            start.assert_called_once_with('https://auth.openai.com/example')
+            child.assert_not_called()
+            stop.assert_not_called()
+        with patch('nx.isolated_login.os.startfile', side_effect=OSError('private-url')):
+            with self.assertRaises(RuntimeError) as error:
+                open_default_browser('https://auth.openai.com/example')
+            self.assertEqual(str(error.exception), '无法打开登录窗口，请重试')
+            self.assertNotIn('private-url', str(error.exception))
+
+    def test_external_session_without_explicit_opener_uses_default_shell(self):
+        server = Mock()
+        server.stdin = io.BytesIO()
+        result = dict(type='chatgpt', loginId='test', authUrl='https://auth.openai.com/example')
+        server.stdout = io.BytesIO(b''.join(
+            json.dumps(m).encode() + b'\n' for m in [dict(id=1, result={}), dict(id=2, result=result)]
+        ))
+        session = Session(self.paths.data, browser_mode='external')
+        with patch('nx.isolated_login.locate_codex', return_value='codex.cmd'), \
+                patch('nx.isolated_login.start_child', return_value=(server, None)) as start, \
+                patch('nx.isolated_login.stop_child') as stop, \
+                patch('nx.isolated_login.open_default_browser', return_value=True) as opened, \
+                patch.dict(os.environ, OPENAI_API_KEY='fixture'):
+            session.start()
+            self.assertEqual(start.call_count, 1)
+            opened.assert_called_once_with(result['authUrl'])
+            self.assertIsNone(session.browser)
+            self.assertFalse((session.root / 'browser').exists())
+            session.close()
+            stop.assert_called_once()
+            self.assertFalse(session.root.exists())
+
+    def test_login_url_rejects_control_characters_and_newlines_before_parsing(self):
+        for bad_url in ('https://auth.openai.com/example\n',
+                        'https://auth.openai.com/example\r',
+                        'https://auth.openai.com/example\t',
+                        'https://auth.openai.com/example\x00',
+                        'https://auth.openai.com/\u2028example'):
+            server = Mock()
+            server.stdin = io.BytesIO()
+            result = dict(type='chatgpt', loginId='test', authUrl=bad_url)
+            server.stdout = io.BytesIO(b''.join(
+                json.dumps(m).encode() + b'\n' for m in [dict(id=1, result={}), dict(id=2, result=result)]
+            ))
+            session = Session(self.paths.data)
+            with patch('nx.isolated_login.locate_codex', return_value='codex.cmd'), \
+                    patch('nx.isolated_login.locate_browser', return_value='msedge.exe'), \
+                    patch('nx.isolated_login.start_child', return_value=(server, None)) as start, \
+                    patch('nx.isolated_login.stop_child') as stop, \
+                    patch.dict(os.environ, OPENAI_API_KEY='fixture'):
+                with self.assertRaises(RuntimeError) as error:
+                    session.start()
+                self.assertEqual(str(error.exception), '登录地址无效')
+                self.assertEqual(start.call_count, 1)
+                session.close()
+                stop.assert_called_once()
+                self.assertFalse(session.root.exists())
+        server = Mock()
+        server.stdin = io.BytesIO()
+        result = dict(type='chatgpt', loginId='test', authUrl='https://auth.openai.com/x\r\n')
+        server.stdout = io.BytesIO(b''.join(
+            json.dumps(m).encode() + b'\n' for m in [dict(id=1, result={}), dict(id=2, result=result)]
+        ))
+        opened = Mock()
+        session = Session(self.paths.data, browser_mode='external', browser_opener=opened)
+        with patch('nx.isolated_login.locate_codex', return_value='codex.cmd'), \
+                patch('nx.isolated_login.start_child', return_value=(server, None)), \
+                patch('nx.isolated_login.stop_child'), \
+                patch.dict(os.environ, OPENAI_API_KEY='fixture'):
+            with self.assertRaises(RuntimeError):
+                session.start()
+            session.close()
+        opened.assert_not_called()
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows credential transaction')
+    def test_current_reauth_survives_real_switch_script_roundtrip(self):
+        script = (Path(__file__).resolve().parents[1] / 'src/switch_account.ps1').read_text(
+            encoding='utf-8')
+        marker = 'if ($RestoreProjects -and'
+        self.paths.ps1.write_text(script.replace(marker, '''
+function Session-AppProcesses {}
+function Stop-App { throw 'fixture: real desktop stop forbidden' }
+function Start-App { throw 'fixture: real desktop launch forbidden' }
+''' + marker, 1), encoding='utf-8')
+        self.s.runner = self.s._powershell
+        raw = test_core.auth(A, {'chatgpt_plan_type': 'plus', 'revision': 2})
+        self.session.poll.return_value = raw
+        self.client.get.return_value = self.response(A)
+        self.assertTrue(self.s.reauth_start(A).get('accepted'))
+        self.wait()
+        self.assertTrue(self.s.tick_login())
+        self.wait()
+        self.assertIsNone(self.s.last_error)
+        self.assertEqual(self.paths.auth.read_bytes(), raw)
+        self.assertEqual(read_credential_bytes(self.paths.snapshot(A)), raw)
+        self.assertTrue(self.s.switch(B)['accepted'])
+        self.wait()
+        self.assertIsNone(self.s.last_error)
+        self.assertEqual(self.s.accounts.current(), B)
+        self.assertEqual(read_credential_bytes(self.paths.snapshot(A)), raw)
+        self.assertTrue(self.s.switch(A)['accepted'])
+        self.wait()
+        self.assertIsNone(self.s.last_error)
+        self.assertEqual(self.s.accounts.current(), A)
+        self.assertEqual(self.paths.auth.read_bytes(), raw)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows credential transaction')
+    def test_current_reauth_survives_failed_real_switch_rollback(self):
+        script = (Path(__file__).resolve().parents[1] / 'src/switch_account.ps1').read_text(
+            encoding='utf-8')
+        marker = 'if ($RestoreProjects -and'
+        self.paths.ps1.write_text(script.replace(marker, '''
+function Session-AppProcesses { 'desktop fixture' }
+function Stop-App { }
+function Start-App { throw 'fixture launch failure' }
+''' + marker, 1), encoding='utf-8')
+        self.s.runner = self.s._powershell
+        raw = test_core.auth(A, {'chatgpt_plan_type': 'plus', 'revision': 2})
+        self.session.poll.return_value = raw
+        self.client.get.return_value = self.response(A)
+        self.assertTrue(self.s.reauth_start(A).get('accepted'))
+        self.wait()
+        self.assertTrue(self.s.tick_login())
+        self.wait()
+        self.assertEqual(self.paths.auth.read_bytes(), raw)
+        self.assertTrue(self.s.switch(B)['accepted'])
+        self.wait(15)
+        self.assertFalse(self.s.last_result['ok'])
+        self.assertEqual(self.s.accounts.current(), A)
+        self.assertEqual(self.paths.auth.read_bytes(), raw)
+        self.assertEqual(read_credential_bytes(self.paths.snapshot(A)), raw)
+        self.assertEqual(identity(self.paths.snapshot(B))[0], B)
 
     def test_restart_cleans_abandoned_session(self):
         folder = self.paths.data / 'isolated-login' / 'old'

@@ -145,7 +145,13 @@ class Fixture(unittest.TestCase):
         time.sleep(.04)
         if self.service.operation:return self.wait(timeout)
     def runner(self,*args):
-        if '-To' in args:atomic_bytes(self.paths.auth,self.paths.snapshot(args[-1]).read_bytes())
+        if '-To' in args:
+            # The real helper refreshes the current account's snapshot from the
+            # live credential after stopping the desktop and before replacing it.
+            if self.paths.auth.exists():
+                email,_=identity(self.paths.auth)
+                if email:atomic_bytes(self.paths.snapshot(email),self.paths.auth.read_bytes())
+            atomic_bytes(self.paths.auth,self.paths.snapshot(args[-1]).read_bytes())
         elif '-Park' in args:
             email,_=identity(self.paths.auth)
             if email:atomic_bytes(self.paths.snapshot(email),self.paths.auth.read_bytes())
@@ -657,13 +663,26 @@ class TransactionTests(Fixture):
         self.service.state.update(reauth={'email':'b@example.com','previous':'a@example.com','phase':'ready'})
         result=self.service.reauth_cancel();self.assertFalse(result['accepted'])
         self.assertIsNone(self.service.get_data()['reauth']);self.assertEqual(self.accounts.current(),'a@example.com')
-    def test_current_reauth_still_parks_and_restores(self):
-        self.service.reauth_start('a@example.com')
-        self.wait()
-        self.assertFalse(self.paths.auth.exists())
-        self.service.reauth_cancel()
-        self.wait()
+    def test_current_reauth_keeps_current_login_and_cancels_without_park(self):
+        original = self.paths.auth.read_bytes()
+        with patch('nx.core.Session') as session, \
+                patch.object(self.service, 'runner', wraps=self.runner) as runner:
+            result = self.service.reauth_start('a@example.com')
+            self.assertTrue(result.get('accepted'), result)
+            self.wait()
+            self.assertTrue(self.service._isolated_login_active(), self.service.last_error)
+            self.assertEqual(self.paths.auth.read_bytes(), original)
+            self.assertEqual(self.accounts.current(), 'a@example.com')
+            self.assertIsNone(self.service.state.get('reauth'))
+            session.return_value.close.assert_not_called()
+            result = self.service.reauth_cancel()
+            self.assertTrue(result.get('accepted'), result)
+            self.wait()
+            session.return_value.close.assert_called_once()
+            runner.assert_not_called()
+        self.assertEqual(self.paths.auth.read_bytes(), original)
         self.assertEqual(self.accounts.current(), 'a@example.com')
+        self.assertIsNone(self.service.state.get('login'))
 
     def test_unknown_switch_rejected(self):self.assertFalse(self.service.switch('other@example.com')['ok'])
     def test_add_login_status_tracks_external_login(self):

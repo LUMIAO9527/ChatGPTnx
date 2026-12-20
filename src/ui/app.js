@@ -22,6 +22,7 @@
   let workflowResume = false;
   let lastLoginResult = '';
   const ui = {page:null, email:null, locationTarget:null, history:[], scope:'all', usagePlatform:'all', agentUsage:null, agentUsageDays:null, agentRefreshing:false, days:30, usage:null, usageRevision:-1, submitted:null, recording:null, switchKind:'manual', quotaMetric:'quota', quotaScope:'relay', resumeDetails:[], resumePage:1, resumeClearConfirm:false, resumeClearPending:false, settingsScrollFloor:0, resumeExpanded:new Set(), resumeCollapsed:new Set(), resetExpanded:new Set(), vaultExpanded:new Set(), vaultReveal:null, vaultDraft:'', vaultEditor:null, disclosures:new Set(), collectionPages:{}, inlineLoading:{archives:'idle'}, inlineRequests:{}, messageDraft:null, metaDrafts:new Map(), fieldRevisions:new Map(),
+    useExistingBrowser:false,
     binding:null};
   let connected = false, bridgeError = '', acting = false, nativeDialog = false, previousFocus = null, previousFocusKey = null, freshSignature = '', pollTimer = null, panelVisible = !!config.demo;
   let addAccountOpen = false, credentialsExpanded = false, remoteOpen = false, focusGuardRevision = 0;
@@ -405,6 +406,9 @@
     if(!credentialPages.has(page))ui.vaultExpanded.clear();
     const aliases={automation:null,notifications:'notifications','relay-accounts':'relay',hotkeys:'hotkeys',archives:'archives','resume-message':'message','resume-clear':'resume-history'};
     const initial=page;
+    if(initial==='add'||initial==='reauth'){
+      ui.useExistingBrowser=false;
+    }
     if(Object.hasOwn(aliases,page))page='settings';
     if(page==='edit')page='detail';
     if(!credentialPages.has(page)||target!==ui.email)ui.vaultReveal=null;
@@ -461,6 +465,14 @@
     if(window.NXDataTransfer?.busy(ui.page))return;
     const saved=ui.history.pop();if(!saved){closeSheet();return;}
     ui.scope=saved.scope;ui.usagePlatform=saved.usagePlatform||'all';show(saved.page,saved.email,false,saved);
+  }
+  function openLoginButton(action, attrs=''){
+    return actionButton({content:'打开登录窗口 '+icon('arrow'),action,size:'large',
+      tone:'primary',confirmation:true,className:'',attrs});
+  }
+  function loginExistingToggle(disabled=false){
+    const checked=ui.useExistingBrowser===true;
+    return `<div class="toggle-line login-browser-toggle"><span>使用已有浏览器</span><button type="button" class="switch" role="switch" aria-label="使用已有浏览器" aria-checked="${checked}" data-action="login-existing-browser"${disabled?' disabled':''}><i aria-hidden="true"></i></button></div>`;
   }
   const detail=(label,value,hint='')=>`<div class="detail-line detail-item detail-value-row"><span>${esc(label)}</span><span class="right"><strong>${esc(value)}</strong>${hint?`<small>${esc(hint)}</small>`:''}</span></div>`;
   function resetCredits(a) {
@@ -617,8 +629,8 @@
           // click opens the e-mail, password and the live 2FA code. The title
           // replaces the decorative mark so all three rows fit without scrolling.
           const manage=!flow&&(a.email===data.current||controlOperation?.method!=='reauth_start');
-          body=`<h3 class="confirm-title">重新登录<br>${esc(name(a))}。</h3>${started?'':a.email===data.current?'<p class="note">将重启 ChatGPT 桌面端。</p>':'<p class="note">仅更新此账号。</p>'}<div class="detail-compact flow-credential-card">${window.NXVault.row(viewContext(),a,manage)}</div>${flowStatus||statusRegion(started||data.operation?statusBar({text:data.operation?.phase||progress?.message||'等待登录',tone:data.operation?'progress':'neutral',className:'flow-status'}):'')}`;
-          foot=flowFooter||(started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:`<button class="control control--large secondary" data-action="${pending?'cancel-reauth':'back'}">返回</button><button class="control control--large primary control--confirmation" data-action="start-reauth" ${attr} ${disabled()}>打开登录窗口</button>`);break;
+          body=`<h3 class="confirm-title">重新登录<br>${esc(name(a))}</h3>${started?'':'<p class="note">仅更新此账号。</p>'}<div class="detail-compact flow-credential-card">${window.NXVault.row(viewContext(),a,manage)}</div>${loginExistingToggle(!!flow||started)}${flowStatus||statusRegion(started||data.operation?statusBar({text:data.operation?.phase||progress?.message||'等待登录',tone:data.operation?'progress':'neutral',className:'flow-status'}):'')}`;
+          foot=flowFooter||(started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:`<button class="control control--large secondary" data-action="${pending?'cancel-reauth':'back'}">返回</button>`+openLoginButton('start-reauth',`${attr} ${disabled()}`));break;
         }
         footClass='add-footer';
         title='添加账号'; cls='add-body';
@@ -654,13 +666,14 @@
               <button class="confirm-account-more add-toggle control--embedded" data-action="toggle-add-fields" aria-expanded="${expanded}" aria-controls="add-fields">${expanded?'收起':locked?'查看':'填写'} ${icon('chevron')}</button>
             </div>
             <div id="add-fields" ${expanded?'':'hidden'}>${entry?window.NXVault.credentialDetails(viewContext(),entry,false):window.NXVault.addForm(draft,esc,locked)}</div></section>
+          ${loginExistingToggle(!!flow||!!data.adding)}
           ${flowStatus||(data.adding||draft.problem||draft.message?statusRegion(statusBar({text:message,className:'flow-status',
             tone:draft.problem?'error':data.operation?'progress':ready||ui.email&&!data.adding?'success':'neutral',
             symbol:draft.problem?'info':ready||ui.email&&!data.adding?'check':'clock'})):'')}`;
         foot=flowFooter||(data.adding?button('cancel-add','取消并恢复')+button('finish-add','重试验证','primary',!ready)
           :button('import-credential-open','导入已有凭据')+(savingForm
             ?button('add-save','保存资料','primary')
-            :button('start-add','打开登录窗口 '+icon('arrow'),'primary')));
+            :openLoginButton('start-add',busy()||addPending?'disabled':'')));
         break;
       }
       case 'scenarios':
@@ -1119,6 +1132,10 @@
       case 'retry-resume-task':await run('retry_resume_task',b.dataset.revision,val);break;
       case 'home':closeSheet();break;
       case 'detail':show('detail',target);break;
+      case 'login-existing-browser':
+        ui.useExistingBrowser=ui.useExistingBrowser!==true;
+        renderSheet();
+        break;
       case 'toggle-reset-credits':disclose(()=>{resetConfirmation=null;if(ui.resetExpanded.has(target))ui.resetExpanded.delete(target);else {ui.resetExpanded.add(target);ui.vaultExpanded.delete(target);clearCredentialForms();ui.disclosures.delete('meta:'+target);}renderSheet();});break;
       case 'toggle-vault':disclose(()=>{if(ui.vaultExpanded.has(target)){ui.vaultExpanded.delete(target);clearCredentialForms();}else {ui.vaultExpanded.add(target);ui.disclosures.delete('meta:'+target);ui.resetExpanded.delete(target);ui.collectionPages['reset:'+target]=1;}renderSheet();});break;
       case 'vault-import-authenticator': {
@@ -1244,7 +1261,7 @@
             addDraft.savedNotice=result.existing?'使用已存资料':'登录资料已保存';
           }
           if(action==='start-add'){
-            const result=await run('add_start',ui.email||null);
+            const result=await run('add_start',ui.email||null,ui.useExistingBrowser===true);
             if(result&&ui.page==='add'&&data.reauth?.email)show('reauth',data.reauth.email);
           }
         }finally{
@@ -1347,7 +1364,9 @@
       case 'switch-added':ui.switchKind='manual';await executeSwitch(addDraft.completed,b);break;
       case 'finish-add-view':closeSheet();break;
       case 'finish-add':await run('add_finish');break;
-      case 'start-reauth':await run('reauth_start',target);break;
+      case 'start-reauth':{
+        await run('reauth_start',target,ui.useExistingBrowser===true);
+        break;}
       case 'cancel-reauth':if(await run('reauth_cancel')&&navigation.current(ticket))closeSheet();break;
       case 'finish-reauth':await run('reauth_finish');break;
       case 'archives':show('archives');await loadInline('archives');break;

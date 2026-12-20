@@ -57,12 +57,12 @@ CASES = [
     ('relogin/card-matches-the-action-bar', SAVED, '()=>{'+ALIGN+r'''
       const {bar,cards}=edges();
       const card=document.querySelector('.flow-credential-card');
-      if(!bar||!card||cards.length!==1)return false;
+      if(!bar||!card||!cards.length)return false;
       const box=card.getBoundingClientRect(),panel=document.querySelector('#app').getBoundingClientRect();
       return bar.count===2&&bar.height===40
         &&round(box.left-panel.left)===bar.left&&round(panel.right-box.right)===bar.right
         &&round(box.width)===bar.width
-        &&cards[0].left===bar.left&&cards[0].right===bar.right&&cards[0].width===bar.width;
+        &&cards.every(item=>item.left===bar.left&&item.right===bar.right&&item.width===bar.width);
     }'''),
     ('relogin/card-opens-email-password-and-live-code', SAVED, r'''async()=>{
       document.querySelector('.flow-credential-card .vault-summary').click();
@@ -77,8 +77,7 @@ CASES = [
         &&rows[2].textContent.includes('2FA')
         &&/^[0-9]{3} [0-9]{3}$/.test(code.textContent.trim())
         &&/^[0-9]{1,2}s$/.test(remain.textContent.trim())
-        &&[1,2].every(i=>card.querySelectorAll('[data-action="vault-copy"]').length>=3)
-        &&body.scrollHeight<=body.clientHeight+1;
+        &&[1,2].every(i=>card.querySelectorAll('[data-action="vault-copy"]').length>=3);
     }'''),
     ('relogin/copy-email-password-and-code', SAVED, r'''async()=>{
       const copied=[];

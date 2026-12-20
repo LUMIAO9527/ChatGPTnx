@@ -84,7 +84,8 @@ window.NXDemo = (() => {
     state.login={mode:'isolated',kind,email,phase};
     state.login_progress={status:phase,message};
   }
-  function openLogin(kind,email){
+  function openLogin(kind,email,useExisting=false){
+    state.login_use_existing=useExisting===true;
     const result=operation(kind+'_start',email,()=>isolated(kind,email));
     if(result.accepted)isolated(kind,email,'starting','正在打开登录窗口');
     return result;
@@ -99,8 +100,9 @@ window.NXDemo = (() => {
       state.accounts.push(account);
     }
     Object.assign(account,{ok:true,error_code:null,err:null,fetched_at:sec()});
-    state.login_result={id:'demo-login-'+(++serial),kind,email:who,created,updated:!created,message:kind==='add'?(created?'账号已添加':'账号已更新'):'登录已验证并保存',quota_ok:true};
-    state.login=state.login_progress=null;
+    state.login_result={id:'demo-login-'+(++serial),kind,email:who,created,updated:!created,
+      message:kind==='add'?(created?'账号已添加':'账号已更新'):'登录已验证并保存',quota_ok:true};
+    state.login=state.login_progress=null;state.login_use_existing=false;
   }
   function demoRelayOrder() {
     const usable=a=>window.NXComponents.planLabel(a.plan)!=='Free'&&Number.isFinite(a.fetched_at)&&a.fetched_at>=0&&a.fetched_at<=sec()+60&&window.NXComponents.displayWindows(a).length>0&&window.NXComponents.displayWindows(a).every(w=>w.used<100&&w.resets_at>sec());
@@ -421,7 +423,10 @@ window.NXDemo = (() => {
       case 'remove':return operation('remove',email,()=>{if(email===state.current)throw new Error('请先切换，再归档当前账号');const a=state.accounts.find(a=>a.email===email);if(!a)throw new Error('账号不存在');archives.push({key:'archived-'+serial,email,archived_at:sec(),account:a});state.accounts=state.accounts.filter(a=>a.email!==email);});
       case 'get_archives':return clone(archives);
       case 'restore':return operation('restore',null,()=>{const a=archives.find(a=>a.key===email);if(a){state.accounts.push(a.account);archives=archives.filter(x=>x.key!==email);}});
-      case 'add_start':return openLogin('add',email);
+      case 'add_start':
+        if(email&&state.current&&String(email).toLowerCase()===state.current.toLowerCase())
+          return {ok:false,error:'这是当前账号，请使用重新登录'};
+        return openLogin('add',email,args[1]===true);
       case 'adopt_current':{
         if(!state.pending)return {ok:false,error:'桌面端尚未登录；请先在 ChatGPT 桌面端完成登录'};
         const who=state.pending;return operation('adopt',null,()=>{state.pending=null;
@@ -432,14 +437,11 @@ window.NXDemo = (() => {
       case 'choose_program_folder':return {ok:true,path:'D:\\Apps\\ChatGPTnx'};
       case 'keep_current_location':state.location=null;return {ok:true};
       case 'install_location':if(!state.location)return {ok:false,error:'程序文件夹已确认'};state.location=null;state.last_error=null;return {ok:true,accepted:true};
-      case 'reauth_start':
-        if(state.current!==email)return openLogin('reauth',email);
-        return operation('reauth_start',email,()=>{
-        previous=state.current;state.current=null;state.reauth={email,previous,phase:'login'};
-      });
+      case 'reauth_start':return openLogin('reauth',email,args[1]===true);
       case 'add_cancel':case 'reauth_cancel':return operation(method,null,()=>{
         if(state.reauth)state.current=previous;
         state.login=state.reauth=state.login_progress=null;
+        state.login_use_existing=false;
       });
       case 'add_finish':case 'reauth_finish':return operation(method,null,()=>{
         if(state.reauth){state.current=previous;isolated('reauth',previous);state.reauth=null;}
