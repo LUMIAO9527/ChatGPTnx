@@ -181,9 +181,7 @@ struct HookSession<'a> {
 
 impl SqliteReadSession for HookSession<'_> {
     fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<SqlRow>, SqliteError> {
-        if sql.contains("FROM journal_queue_cards") && sql.contains("COALESCE(state,'')") {
-            (self.hook)(sql);
-        }
+        (self.hook)(sql);
         self.inner.query(sql, params)
     }
 
@@ -1373,7 +1371,10 @@ fn concurrent_manual_stop_and_queue_share_one_snapshot() {
     let hook = {
         let triggered = Rc::clone(&triggered);
         let writer_slot = Rc::clone(&writer_slot);
-        Rc::new(move |_sql: &str| {
+        Rc::new(move |sql: &str| {
+            if !(sql.contains("FROM journal_queue_cards") && sql.contains("COALESCE(state,'')")) {
+                return;
+            }
             if triggered.replace(true) {
                 return;
             }
@@ -1473,4 +1474,68 @@ fn wal_query_error_preserves_path_and_is_not_not_found() {
     assert!(!matches!(error, SqliteError::NotFound(_)));
     drop(connection);
     drop(writer);
+}
+
+#[test]
+fn concurrent_managed_dispatch_and_acts_share_one_snapshot() {
+    let temp = TempDir::new("role-snapshot");
+    write_profile_index(temp.path(), "alpha", false);
+    write_profile(temp.path(), "alpha", "{}", "[]", "[]", "{}");
+    let domain_path = temp.path().join("agent-session-domain.db");
+    let domain = TestDb::open(&domain_path);
+    domain.exec("CREATE TABLE journal_connector_replies(session_id TEXT, sent_at INTEGER);");
+    drop(domain);
+
+    let orchestration_path = temp.path().join("orchestration.db");
+    let writer = TestDb::open(&orchestration_path);
+    writer.exec(
+        "PRAGMA journal_mode=WAL;\
+         CREATE TABLE dispatch_contexts(\
+           assignee_orca_session_id TEXT, status TEXT, completed_at);\
+         CREATE TABLE bot_conversation_acts_for(session_id TEXT);\
+         INSERT INTO bot_conversation_acts_for VALUES ('sid');",
+    );
+    let triggered = Rc::new(Cell::new(false));
+    let writer_slot = Rc::new(RefCell::new(Some(writer)));
+    let hook = {
+        let triggered = Rc::clone(&triggered);
+        let writer_slot = Rc::clone(&writer_slot);
+        Rc::new(move |sql: &str| {
+            if !sql.contains("FROM bot_conversation_acts_for") {
+                return;
+            }
+            if triggered.replace(true) {
+                return;
+            }
+            let borrowed = writer_slot.borrow();
+            let writer = borrowed.as_ref().expect("writer remains open");
+            writer.exec(
+                "BEGIN IMMEDIATE;\
+                 INSERT INTO dispatch_contexts VALUES ('sid','dispatched',NULL);\
+                 DELETE FROM bot_conversation_acts_for WHERE session_id='sid';\
+                 COMMIT;",
+            );
+        })
+    };
+    let reader = OrcaRead::new(Some(temp.path().to_path_buf())).with_sqlite(Rc::new(HookSqlite {
+        inner: Winsqlite3::system(),
+        hook,
+    }));
+    let record = Json::object([(
+        "location",
+        Json::object([("executionHostId", Json::from("local"))]),
+    )]);
+    let role = reader.role_for_record("sid", &record).expect("role");
+    assert!(triggered.get(), "concurrent writer hook must have fired");
+    assert_eq!(
+        role.role, "bot_thread",
+        "ownership and acts must come from the same pre-commit snapshot"
+    );
+    assert_eq!(role.ownership, DispatchOwnership::Inactive);
+
+    // A fresh call observes the writer's committed managed dispatch.
+    let fresh = reader.role_for_record("sid", &record).expect("fresh role");
+    assert_eq!(fresh.role, "structworker");
+    assert_eq!(fresh.ownership, DispatchOwnership::Managed);
+    writer_slot.borrow_mut().take();
 }

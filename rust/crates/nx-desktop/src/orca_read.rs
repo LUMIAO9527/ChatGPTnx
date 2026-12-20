@@ -992,31 +992,39 @@ impl OrcaRead {
         let root = self.root()?;
         let db = root.join("orchestration.db");
         self.with_session(&db, |session| {
-            self.require_table_in(
-                session,
-                "dispatch_contexts",
-                &["assignee_orca_session_id", "status", "completed_at"],
-            )?;
-            let rows = self.query_in(
-                session,
-                "SELECT COALESCE(status,'') AS status, completed_at AS completed_at \
-                 FROM dispatch_contexts WHERE assignee_orca_session_id=?1",
-                &[SqlValue::Text(session_id.to_owned())],
-            )?;
-            let contexts: Vec<DispatchContextRow> = rows
-                .iter()
-                .map(|row| DispatchContextRow {
-                    status: row.string_or("status", ""),
-                    completed_at: match row.get("completed_at") {
-                        None | Some(SqlValue::Null) => None,
-                        Some(SqlValue::Integer(value)) => Some(*value as f64),
-                        Some(SqlValue::Real(value)) => Some(*value),
-                        Some(_) => Some(1.0),
-                    },
-                })
-                .collect();
-            Ok(classify_dispatch_rows(&contexts))
+            self.dispatch_ownership_in(session, session_id)
         })
+    }
+
+    fn dispatch_ownership_in(
+        &self,
+        session: &dyn SqliteReadSession,
+        session_id: &str,
+    ) -> Result<DispatchOwnership, OrcaReadError> {
+        self.require_table_in(
+            session,
+            "dispatch_contexts",
+            &["assignee_orca_session_id", "status", "completed_at"],
+        )?;
+        let rows = self.query_in(
+            session,
+            "SELECT COALESCE(status,'') AS status, completed_at AS completed_at \
+             FROM dispatch_contexts WHERE assignee_orca_session_id=?1",
+            &[SqlValue::Text(session_id.to_owned())],
+        )?;
+        let contexts: Vec<DispatchContextRow> = rows
+            .iter()
+            .map(|row| DispatchContextRow {
+                status: row.string_or("status", ""),
+                completed_at: match row.get("completed_at") {
+                    None | Some(SqlValue::Null) => None,
+                    Some(SqlValue::Integer(value)) => Some(*value as f64),
+                    Some(SqlValue::Real(value)) => Some(*value),
+                    Some(_) => Some(1.0),
+                },
+            })
+            .collect();
+        Ok(classify_dispatch_rows(&contexts))
     }
 
     /// Classify dispatch ownership. Missing SQLite itself is an explicit
@@ -1086,7 +1094,23 @@ impl OrcaRead {
         record: &Json,
     ) -> Result<OrcaRoleInfo, OrcaReadError> {
         let profile = self.read_profile_state()?;
-        let ownership = self.dispatch_ownership(session_id)?;
+        let root = self.root()?;
+        let orchestration = root.join("orchestration.db");
+        // Ownership and bot acts must come from one snapshot so a concurrent
+        // managed dispatch cannot be paired with a newer/older acts read.
+        let (ownership, acts) = self.with_session(&orchestration, |session| {
+            let ownership = self.dispatch_ownership_in(session, session_id)?;
+            self.require_table_in(session, "bot_conversation_acts_for", &["session_id"])?;
+            let acts = !self
+                .query_in(
+                    session,
+                    "SELECT 1 FROM bot_conversation_acts_for \
+                     WHERE session_id=?1 LIMIT 1",
+                    &[SqlValue::Text(session_id.to_owned())],
+                )?
+                .is_empty();
+            Ok((ownership, acts))
+        })?;
         let workspace_id = record
             .get_path(&["location", "workspaceId"])
             .and_then(Json::as_str);
@@ -1105,24 +1129,6 @@ impl OrcaRead {
                 ownership,
             });
         }
-        let root = self.root()?;
-        let orchestration = root.join("orchestration.db");
-        let acts = self.with_session(&orchestration, |session| {
-            self.require_table_in(
-                session,
-                "dispatch_contexts",
-                &["assignee_orca_session_id", "status", "completed_at"],
-            )?;
-            self.require_table_in(session, "bot_conversation_acts_for", &["session_id"])?;
-            Ok(!self
-                .query_in(
-                    session,
-                    "SELECT 1 FROM bot_conversation_acts_for \
-                     WHERE session_id=?1 LIMIT 1",
-                    &[SqlValue::Text(session_id.to_owned())],
-                )?
-                .is_empty())
-        })?;
         let domain = root.join("agent-session-domain.db");
         let pending_reply = self.with_session(&domain, |session| {
             self.require_table_in(
