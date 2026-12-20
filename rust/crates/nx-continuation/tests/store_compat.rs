@@ -781,3 +781,29 @@ fn concurrent_append_keeps_every_record_and_restart_claims_all() {
         THREADS * PER_THREAD
     );
 }
+
+#[test]
+fn nested_transaction_opening_second_store_completes_without_deadlock() {
+    let temp = TempDir::new("nested-transaction");
+    let first_folder = temp.path().join("first");
+    let second_folder = temp.path().join("second");
+    let mut first = ContinuationStore::open(&first_folder, 100.0).unwrap();
+    let second_path = first
+        .transaction(101.0, |outer| {
+            let mut second = ContinuationStore::open(&second_folder, 102.0)?;
+            second.transaction(103.0, |inner| {
+                inner.data.set("nested", Json::from("committed"));
+                Ok(())
+            })?;
+            outer.data.set("outer", Json::from("committed"));
+            Ok(second.path.clone())
+        })
+        .unwrap();
+    assert_eq!(second_path, second_folder.join("continuation.json"));
+    let first_document =
+        Json::parse_bytes(&fs::read(first_folder.join("continuation.json")).unwrap()).unwrap();
+    assert_eq!(first_document.str_at("outer"), Some("committed"));
+    let second_document =
+        Json::parse_bytes(&fs::read(second_folder.join("continuation.json")).unwrap()).unwrap();
+    assert_eq!(second_document.str_at("nested"), Some("committed"));
+}

@@ -8,6 +8,10 @@ pub enum Error {
     Credential(&'static str),
     Invalid(&'static str),
     Unsupported(&'static str),
+    /// The replacement was already committed to disk, but tightening the
+    /// parent directory ACL afterwards failed. Callers must treat the new
+    /// bytes as live and must not report a failed write or roll back.
+    CommittedAcl(&'static str),
 }
 
 impl Error {
@@ -17,6 +21,11 @@ impl Error {
 
     pub fn invalid(message: &'static str) -> Self {
         Self::Invalid(message)
+    }
+
+    /// True when the write was committed before this error occurred.
+    pub fn is_committed(&self) -> bool {
+        matches!(self, Self::CommittedAcl(_))
     }
 }
 
@@ -28,6 +37,10 @@ impl fmt::Display for Error {
             Self::Credential(message) | Self::Invalid(message) | Self::Unsupported(message) => {
                 f.write_str(message)
             }
+            Self::CommittedAcl(message) => write!(
+                f,
+                "Write committed but parent directory permissions were not restricted: {message}"
+            ),
         }
     }
 }

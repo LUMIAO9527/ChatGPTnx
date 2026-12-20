@@ -62,7 +62,9 @@ impl Drop for TempGuard {
 }
 
 /// Write `data` to a fresh sibling temp file, fsync it, optionally verify it,
-/// then atomically replace `path`. The temp file is always cleaned up.
+/// then atomically replace `path`. The temp file is always cleaned up. If the
+/// rename commits but tightening an existing parent directory's ACL then
+/// fails, [`Error::CommittedAcl`] is returned and the new bytes stay live.
 pub fn atomic_replace_with<F>(
     path: &Path,
     data: &[u8],
@@ -72,6 +74,40 @@ pub fn atomic_replace_with<F>(
 ) -> Result<()>
 where
     F: FnOnce(&Path) -> Result<()>,
+{
+    atomic_replace_with_parent_hardener(
+        path,
+        data,
+        private,
+        preserve_times_ns,
+        verify,
+        win32::secure_path,
+    )
+}
+
+fn committed_acl_error(error: Error) -> Error {
+    match error {
+        Error::CommittedAcl(message) => Error::CommittedAcl(message),
+        Error::Credential(message) | Error::Invalid(message) | Error::Unsupported(message) => {
+            Error::CommittedAcl(message)
+        }
+        Error::Io(_) | Error::Json(_) => {
+            Error::CommittedAcl("Cannot restrict credential permissions")
+        }
+    }
+}
+
+fn atomic_replace_with_parent_hardener<F, H>(
+    path: &Path,
+    data: &[u8],
+    private: bool,
+    preserve_times_ns: Option<(u64, u64)>,
+    verify: F,
+    harden_parent: H,
+) -> Result<()>
+where
+    F: FnOnce(&Path) -> Result<()>,
+    H: FnOnce(&Path) -> Result<()>,
 {
     let path = assert_safe_path(path)?;
     let parent_existed = path.parent().is_some_and(Path::exists);
@@ -129,7 +165,9 @@ where
                 guard.armed = false;
                 if private && parent_existed {
                     if let Some(parent) = path.parent() {
-                        win32::secure_path(parent)?;
+                        if let Err(error) = harden_parent(parent) {
+                            return Err(committed_acl_error(error));
+                        }
                     }
                 }
                 return Ok(());
@@ -195,4 +233,70 @@ pub fn preserve_recovery(path: &Path, raw: &[u8], stem: &str) -> Result<PathBuf>
         }
     }
     Ok(recovery)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/tmp")
+                .join(format!(
+                    "nx-vault-atomic-{name}-{}-{counter}",
+                    std::process::id()
+                ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn committed_replace_reports_parent_acl_failure_without_losing_write() {
+        let temp = TempDir::new("post-commit-acl");
+        let folder = temp.path().join("private");
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("document.json");
+        atomic_replace(&path, b"original", false).unwrap();
+
+        let error = atomic_replace_with_parent_hardener(
+            &path,
+            b"replacement",
+            true,
+            None,
+            |_| Ok(()),
+            |parent| {
+                assert_eq!(parent, assert_safe_path(&folder).unwrap().as_path());
+                Err(Error::credential("synthetic parent ACL denial"))
+            },
+        )
+        .expect_err("post-commit parent ACL denial must be reported");
+
+        assert!(matches!(error, Error::CommittedAcl(_)));
+        assert!(error.is_committed());
+        assert!(error.to_string().contains("Write committed"));
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        let entries: Vec<_> = fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("document.json")]);
+    }
 }

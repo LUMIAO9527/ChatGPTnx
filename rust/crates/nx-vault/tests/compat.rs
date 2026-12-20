@@ -311,6 +311,92 @@ fn dacl_is_protected(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
+fn deny_parent_write_dac(path: &Path) {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 4;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            descriptor: *mut *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            descriptor: *mut c_void,
+            present: *mut i32,
+            dacl: *mut *mut c_void,
+            defaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            name: *mut u16,
+            object_type: u32,
+            security_info: u32,
+            owner: *mut c_void,
+            group: *mut c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> u32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    // Everyone may still create/write children (OICI FA is inherited), but
+    // WRITE_DAC on the directory itself is denied for both the owner (OW) and
+    // Everyone without inheritance.
+    let sddl: Vec<u16> = "D:P(D;;0x00040000;;;OW)(D;;0x00040000;;;WD)(A;OICI;FA;;;WD)"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: sddl is NUL-terminated and descriptor is local storage.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(ok, 0);
+    assert!(!descriptor.is_null());
+    let mut present = 0i32;
+    let mut defaulted = 0i32;
+    let mut dacl = std::ptr::null_mut();
+    // SAFETY: descriptor is valid until LocalFree; outputs are locals.
+    let ok =
+        unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) };
+    assert_ne!(ok, 0);
+    assert_ne!(present, 0);
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    // SAFETY: wide is NUL-terminated; descriptor owns the DACL passed in.
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            wide.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: descriptor is owned by this function.
+    unsafe {
+        LocalFree(descriptor);
+    }
+    assert_eq!(status, 0, "failed to deny parent WRITE_DAC");
+}
+
+#[cfg(windows)]
 #[test]
 fn atomic_private_failures_leave_existing_acls_untouched() {
     let temp = TempDir::new("atomic-acl");
@@ -355,6 +441,29 @@ fn atomic_private_failures_leave_existing_acls_untouched() {
     assert_eq!(fs::read(&path).unwrap(), b"replacement");
     assert!(dacl_is_protected(&path));
     assert!(dacl_is_protected(&folder));
+}
+
+#[cfg(windows)]
+#[test]
+fn atomic_private_parent_acl_denial_after_commit_reports_committed() {
+    let temp = TempDir::new("atomic-acl-committed");
+    let folder = temp.path().join("private");
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("document.json");
+    atomic_replace(&path, b"original", false).unwrap();
+    deny_parent_write_dac(&folder);
+
+    let error = atomic_replace_with(&path, b"replacement", true, None, |_| Ok(()))
+        .expect_err("parent ACL tightening must fail after the replacement commits");
+    assert!(matches!(error, Error::CommittedAcl(_)));
+    assert!(error.is_committed());
+    assert!(error.to_string().contains("Write committed"));
+    assert_eq!(fs::read(&path).unwrap(), b"replacement");
+    assert!(fs::read_dir(&folder).unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .ends_with(".tmp")));
 }
 
 #[test]

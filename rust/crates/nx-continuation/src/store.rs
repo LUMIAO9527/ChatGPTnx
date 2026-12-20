@@ -9,14 +9,42 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-static PROCESS_LOCK: Mutex<()> = Mutex::new(());
+/// Process-wide serialization keyed by canonical store lock path. A single
+/// global mutex would deadlock when a transaction callback opens a store in
+/// another directory, so each directory gets its own mutex.
+static PROCESS_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
 
-fn process_lock() -> MutexGuard<'static, ()> {
-    PROCESS_LOCK
+fn process_lock_key(lock_path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(lock_path) {
+        return canonical;
+    }
+    let parent = lock_path.parent().unwrap_or_else(|| Path::new("."));
+    let canonical_parent = fs::canonicalize(parent)
+        .or_else(|_| std::path::absolute(parent))
+        .unwrap_or_else(|_| parent.to_path_buf());
+    match lock_path.file_name() {
+        Some(name) => canonical_parent.join(name),
+        None => canonical_parent,
+    }
+}
+
+fn process_lock(lock_path: &Path) -> Arc<Mutex<()>> {
+    let key = process_lock_key(lock_path);
+    let locks = PROCESS_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = locks
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
+fn lock_process(slot: Option<&Arc<Mutex<()>>>) -> Option<MutexGuard<'_, ()>> {
+    slot.map(|mutex| {
+        mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    })
 }
 
 fn lock_store(lock_path: &Path) -> Result<nx_vault::FileLock, ContinuationError> {
@@ -130,7 +158,8 @@ impl ContinuationStore {
         let path = folder.join("continuation.json");
         let ledger_path = folder.join("send_once.jsonl");
         let lock_path = folder.join("continuation.lock");
-        let _process_lock = process_lock();
+        let process_slot = Some(process_lock(&lock_path));
+        let _process_guard = lock_process(process_slot.as_ref());
         let lock = lock_store(&lock_path)?;
         let mut data = default_document();
         let mut blocked = false;
@@ -408,7 +437,8 @@ impl ContinuationStore {
             return Err(ContinuationError::Blocked("continuation storage".into()));
         }
         let outer = self.depth == 0;
-        let _process_lock = if outer { Some(process_lock()) } else { None };
+        let process_slot = outer.then(|| process_lock(&self.lock_path));
+        let _process_guard = lock_process(process_slot.as_ref());
         let _file_lock = if outer {
             Some(lock_store(&self.lock_path)?)
         } else {
@@ -548,7 +578,8 @@ impl ContinuationStore {
         operation: impl FnOnce(&mut Self) -> Result<T, ContinuationError>,
     ) -> Result<T, ContinuationError> {
         let outer = self.depth == 0;
-        let _process_lock = if outer { Some(process_lock()) } else { None };
+        let process_slot = outer.then(|| process_lock(&self.lock_path));
+        let _process_guard = lock_process(process_slot.as_ref());
         let _file_lock = if outer {
             Some(lock_store(&self.lock_path)?)
         } else {
