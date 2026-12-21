@@ -7,7 +7,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT / 'tools'))
-from build import APP_VERSION, panel, ui_source_digest
+from build import DESKTOP_VERSION, panel, ui_source_digest
 from build_explorer import build_explorer
 
 
@@ -120,7 +120,7 @@ class RemoteDesktopPageContracts(unittest.TestCase):
     def test_offline_explorer_matches_current_sources(self):
         with tempfile.TemporaryDirectory() as folder:
             built = build_explorer(Path(folder) / 'explorer.html')
-        root = ROOT / f'ChatGPTnx-v{APP_VERSION}.html'
+        root = ROOT / f'ChatGPTnx-v{DESKTOP_VERSION}.html'
         self.assertEqual(root.read_text(encoding='utf-8'), built)
         self.assertIn(f'sourceDigest="{ui_source_digest()}"', built)
         for marker in ('请刷新后重新扫码', '配置中继地址', 'siteAddress', 'remote-address-copy'):

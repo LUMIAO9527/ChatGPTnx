@@ -114,8 +114,6 @@
   position: relative;
 }
 
-/* Reserve the QR, metadata, gap and address footprint for alternate states. */
-.remote-stage:has(.remote-glass-panel) { min-height: 266px; }
 
 /* 4.5a 光学纯白二维码卡（去黑边、黄金正方形、12px 光学静区） */
 .remote-qr-wrap {
@@ -208,25 +206,20 @@ button.remote-refresh-btn {
 .remote-refresh-btn:active:not(:disabled) { background: color-mix(in srgb, var(--ink) 10%, transparent); }
 .remote-refresh-btn .icon { width: 14px; height: 14px; }
 
-/* 4.5b 统一玻璃状态卡（用于：待批准确认码 / 中继配置 / 线路不可用） */
-.remote-glass-panel {
-  width: 100%;
-  padding: 16px 14px;
-  border-radius: var(--radius-card);
-  background: var(--surface);
-  border: 1px solid var(--line);
-  box-shadow: inset 0 0 0 1px var(--glass-card-edge), var(--glass-card-shadow);
-  display: flex; flex-direction: column; align-items: center; text-align: center; gap: 8px;
+/* All routes share the QR surface, quiet zone and address row. */
+.remote-qr-card.remote-glass-panel {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 8px; text-align: center; color: #181a20;
 }
 .remote-state-icon {
-  width: 38px; height: 38px; border-radius: 50%;
-  background: var(--surface-2); color: var(--ink);
-  display: grid; place-items: center;
+  flex: none; width: 36px; height: 36px; border-radius: 50%;
+  display: grid; place-items: center; background: #f0f2f5;
 }
-.remote-state-icon[data-tone="warn"] { color: var(--remote-warn); background: color-mix(in srgb, var(--remote-warn) 14%, transparent); }
-.remote-state-icon[data-tone="danger"] { color: var(--danger); background: color-mix(in srgb, var(--danger) 14%, transparent); }
+.remote-state-icon[data-tone="warn"] { color: #915002; background: #fff1dd; }
 .remote-glass-panel h3 { margin: 0; font-size: var(--font-title); font-weight: 640; line-height: 1.3; }
-.remote-glass-panel p { margin: 0; font-size: var(--font-small); color: var(--muted); line-height: 1.48; max-width: 240px; }
+.remote-glass-panel p { margin: 0; font-size: var(--font-small); color: #545b68; line-height: 1.45; }
+.remote-glass-panel p:empty { display: none; }
+.remote-glass-panel button { flex: none; margin-top: 3px; }
 
 /* 确认码特写 */
 .remote-confirmation {
@@ -256,7 +249,9 @@ button.remote-refresh-btn {
 }
 .remote-field:focus { border-color: var(--ink); }
 .remote-actions-row {
-  width: 100%; display: flex; gap: 8px; margin-top: 4px;
+  width: 100%; display: flex; gap: 8px;
+  /* Reserve the copy-link row and its gap even before a ticket exists. */
+  margin-bottom: calc(var(--control-size-small) + 10px);
 }
 /* 4.6 全宽网址复制条 (284px 严格对齐) */
 .remote-bar {
@@ -347,7 +342,6 @@ button.remote-refresh-btn {
 .remote-device .field { width:100%; min-width:0; min-height:0; height:var(--height-small); padding-block:2px; }
 .remote-device.remote-empty { justify-content:flex-start; color:var(--muted); font-size:var(--font-body); }
 
-.connection-link {background:none;color:var(--ink);font-size:var(--font-small);padding:3px 0;justify-self:start;text-decoration:underline;text-underline-offset:3px}
 
 .sheet[data-page="connection"] .sheet-head { height:48px; padding:0 14px; }
 .sheet[data-page="connection"] .sheet-body { padding:4px 14px 12px; }
@@ -365,7 +359,7 @@ button.remote-refresh-btn {
 .connection-page .segmented .control { font-size:12px; font-weight:650; }
 .connection-page .segmented::before { background:color-mix(in srgb,var(--status-surface) 83%,transparent); }
 .connection-page .segmented .control:not(.active) { color:var(--muted); }
-.connection-page .active::before,.connection-ready::before,.connection-note[data-ok="true"] output::before {
+.connection-ready::before,.connection-note[data-ok="true"] output::before {
   content:''; display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--ok);
   box-shadow:0 0 0 2px color-mix(in srgb,var(--ok) 22%,transparent); margin-right:7px;
 }

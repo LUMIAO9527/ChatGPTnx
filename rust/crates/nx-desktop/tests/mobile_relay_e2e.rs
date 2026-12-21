@@ -97,7 +97,7 @@ mod service_regressions {
             "test-relay",
             Json::parse(r#"{"relay_url":"   "}"#).unwrap(),
         );
-        assert_eq!(empty.str_at("error"), Some("官方中继待开通"));
+        assert_eq!(empty.str_at("error"), Some("请先配置自建中继地址"));
         assert_ne!(empty.str_at("error"), Some("unknown_remote_action"));
         let invalid = remote(
             &mut service,
