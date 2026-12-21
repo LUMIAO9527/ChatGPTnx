@@ -2710,6 +2710,38 @@ fn vault_get_data_never_leaks_secrets_and_secret_returns_only_requested_field() 
     assert_eq!(parsed.secret.as_deref(), Some("JBSWY3DPEHPK3PXP"));
 }
 
+#[test]
+fn labeled_delivery_and_legacy_delimiters_preserve_credential_fields() {
+    let email = "demo@example.com";
+    let password = "Abc!#@12XY&zDemo";
+    let secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+    for delivery in [
+        format!("  邮箱：{email}   G密码：{password}   2FA：{secret}  "),
+        format!("Email: {email}\tPwd： {password}\r\nSecret: {secret}"),
+        format!("{email}----{password}----{secret}"),
+        format!("{email}|{password}|{secret}"),
+        format!("{email}\t{password}\t{secret}"),
+    ] {
+        let record = parse_line(&delivery).unwrap();
+        assert_eq!(record.email, email);
+        assert_eq!(record.password, password);
+        assert_eq!(record.secret.as_deref(), Some(secret));
+    }
+}
+
+#[test]
+fn labeled_delivery_rejects_missing_duplicate_and_unknown_fields() {
+    for delivery in [
+        "arbitrary text",
+        "邮箱：demo@example.com",
+        "Pwd: Demo!",
+        "邮箱：demo@example.com 密码：Demo! Pwd: duplicate",
+        "邮箱：demo@example.com\n密码：Demo!\n备注：未知字段",
+    ] {
+        assert!(parse_line(delivery).is_err(), "{delivery}");
+    }
+}
+
 const BACKUP_PASSWORD: &str = "correct horse battery staple";
 const BACKUP_JSON: &str = r#"{"schema":1,"created_at":1700000000,"accounts":[{"email":"backup@example.com","archived":false,"credential":"eyJ0b2tlbnMiOnsiYWNjZXNzX3Rva2VuIjoiYSIsImlkX3Rva2VuIjoiZXlKaGJHY2lPaUp1YjI1bEluMC5leUp6ZFdJaU9pSnpJaXdpWlcxaGFXd2lPaUppWVdOcmRYQkFaWGhoYlhCc1pTNWpiMjBpTENKb2RIUndjem92TDJGd2FTNXZjR1Z1WVdrdVkyOXRMMkYxZEdnaU9uc2lZMmhoZEdkd2RGOWhZMk52ZFc1MFgybGtJam9pWVNKOWZRIiwiYWNjb3VudF9pZCI6ImEifX0=","meta":{"alias":"Backup"},"identity_key":"2fe5d35cd82a3132df78b1c369bc0298bc5364271c5189907439382c73f25d48"}],"settings":{"appearance":"dark","poll_minutes":15}}"#;
 const BACKUP_B64: &str = "TlhCQUNLMQAAAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobdzAOpniaxRbpgKjk7pAGn3BM/4DZBqKJ+QEs2viJcN+u87/F1oCVT6NizSLV2DYfOjpcM68zDUgrtOFCmOQcr2jMVcxItxiSNWRjkm3Pnv+K4TcFFdgPXyGHWfqGIOtA0/OLEmoTziSHOjhadmjtcuPm6fSpbRm05uy9AXNhI4nhDgLVveIE+/+XVQC2bJV4qYwi9OlCNzFeQFk1swv3SDrUTq+mxXzaxzCtyx824Sv/mk1FQkTGyEzJz9xLetr3QBDgJvs8U+gZw2WF/cMjnfqtGw6KcYNIjrTxxJ+SiLzTNG2qQc/0Ox9xVo2xseQVeRbbv1c6WhzjcRX3Rq4djd9HT6jJk0BkxIumJNXhTRE1xbF9h/7hRV29UFEnH8MB2KvVbHavkwoy04Aak1X2L8znH91hBuQdLZxwbpFcIE9SX07JIcPdF6Furgu0rBjMETdMMsvlgMMaMoc1rTBaQR5IYiEdaCXAgeeCs135VeXz5MugwrsiX9DabeXFP04wvxXjiFxR7Ohlxhr7ErQAfC+WkuKc3xa09KzBzUVaXD4AZE6RIabNHAmKvOGuwuxPzFeCfrELahqm4S2Qn+ODRZ8maFC+BSPLTLyvutbqJs5zk1yiyFxArZL6+aErIjRuCpnnsWLYSxIVw95TCTaLhaem7wCb3+8BBMb8+vjLZxmo2IJ9zyHj/RJbXI+lp6uOMWrGeUdPoiBhhenVtYtCodUDDuVelx2Nz6TpQvVzUCB4ZDXFo0UP0ja5SfQ=";

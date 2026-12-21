@@ -150,27 +150,31 @@ window.NXVault = (() => {
 
   function readDelivery(text) {
     const fields = {email:'', password:'', material:''};
-    const lines = text.trim().split(/\r?\n/).filter(line => line.trim());
+    const source = text.trim();
+    const labels = {邮箱:'email',账号:'email',email:'email',g密码:'password',密码:'password',
+      password:'password',pwd:'password','2fa':'material','2fa密钥':'material',密钥:'material',
+      totp:'material',secret:'material'};
+    const markers = [...source.matchAll(/(?:^|\s+)(邮箱|账号|email|g[ \t]*密码|密码|password|pwd|2fa(?:[ \t]*密钥)?|密钥|totp|secret)[ \t]*[:：]/gi)];
     let problem = '';
-    if (lines.length === 1 && !/^(邮箱|账号|email)\s*[:：]/i.test(lines[0])) {
-      const separator = lines[0].match(/-{4,}|\||\t+/)?.[0];
-      const parts = separator ? lines[0].split(separator) : [lines[0]];
+    if (markers[0]?.index === 0) {
+      const seen = new Set();
+      for (const [index, marker] of markers.entries()) {
+        const key = labels[marker[1].replace(/[ \t]/g,'').toLowerCase()];
+        if (seen.has(key)) { problem = '资料格式无法识别'; continue; }
+        const value = source.slice(marker.index + marker[0].length, markers[index + 1]?.index).trim();
+        const [first, ...extra] = value.split(/\r\n?|\n/);
+        if (extra.some(line => line.trim())) problem = '资料格式无法识别';
+        fields[key] = first.trim();
+        seen.add(key);
+      }
+    } else if (!/[\r\n]/.test(source)) {
+      const separator = source.match(/-{4,}|\||\t+/)?.[0];
+      const parts = separator ? source.split(separator) : [source];
       fields.email = parts[0].trim();
       if (parts.length <= 3) {
         fields.password = parts[1] ?? '';
         fields.material = (parts[2] ?? '').trim();
       } else problem = '密码与密钥的分隔符不明确';
-    } else {
-      const labels = {邮箱:'email',账号:'email',email:'email',密码:'password',password:'password',
-        '2fa':'material','2fa密钥':'material',密钥:'material',totp:'material'};
-      const seen = new Set();
-      for (const line of lines) {
-        const match = line.match(/^\s*([^:：]+?)\s*[:：][ \t]?(.*)$/);
-        const key = match && labels[match[1].replace(/\s/g,'').toLowerCase()];
-        if (!key || seen.has(key)) { problem = '资料格式无法识别'; continue; }
-        fields[key] = key === 'password' ? match[2] : match[2].trim();
-        seen.add(key);
-      }
     }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fields.email)) {
       fields.email = '';
@@ -183,8 +187,9 @@ window.NXVault = (() => {
   function addForm(draft, esc, locked) {
     const inputs = [['email','邮箱','text','输入邮箱地址'],['password','密码','password','输入密码'],['material','2FA 密钥','password','选填']];
     return '<fieldset class="add-fields" aria-label="登录资料" '+(locked?'disabled':'')+'>'+inputs.map(([key,label,type,placeholder]) =>
-      '<label><span>'+label+'</span><input placeholder="'+placeholder+'" class="field" id="add-'+key+'" type="'+type+'" autocomplete="off" spellcheck="false"></label>').join('') +
-      (draft.problem && draft.original ? '<details><summary>查看粘贴原文</summary><pre>'+esc(draft.original)+'</pre></details>' : '')+'</fieldset>';
+      '<label><span>'+label+'</span><input placeholder="'+placeholder+'" class="field" id="add-'+key+'" type="'+type+'" autocomplete="off" spellcheck="false"></label>').join('') + '</fieldset>' +
+      (draft.problem && draft.original ? '<div class="add-original"><p role="status">'+esc(draft.problem)+
+        '</p><pre class="field" tabindex="0" aria-label="粘贴原文">\n'+esc(draft.original)+'</pre></div>' : '');
   }
   function imports(c) {
     const batch = `<div class="vault-import"><textarea class="field" id="vault-import" rows="3"

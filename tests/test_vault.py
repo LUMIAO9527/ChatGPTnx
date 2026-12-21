@@ -12,10 +12,35 @@ import unittest
 from pathlib import Path
 
 from nx import totp
-from nx.account_vault import Vault, VaultError
+from nx.account_vault import Vault, VaultError, parse_line
 
 KEY = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'
 PASSWORD = 'Passw0rd-Letmein-42'
+
+
+class DeliveryParsingTests(unittest.TestCase):
+    def test_labeled_delivery_and_legacy_delimiters(self):
+        email, password = 'demo@example.com', 'Abc!#@12XY&zDemo'
+        for delivery in (
+            f'  邮箱：{email}   G密码：{password}   2FA：{KEY}  ',
+            f'Email: {email}\tPwd： {password}\r\nSecret: {KEY}',
+            f'{email}----{password}----{KEY}',
+            f'{email}|{password}|{KEY}',
+            f'{email}\t{password}\t{KEY}',
+        ):
+            with self.subTest(delivery=delivery):
+                self.assertEqual(parse_line(delivery), {
+                    'email': email, 'password': password, 'secret': KEY,
+                })
+
+    def test_unparseable_and_incomplete_delivery(self):
+        for delivery in (
+            'arbitrary text', '邮箱：demo@example.com', 'Pwd: Demo!',
+            '邮箱：demo@example.com 密码：Demo! Pwd: duplicate',
+            '邮箱：demo@example.com\n密码：Demo!\n备注：未知字段',
+        ):
+            with self.subTest(delivery=delivery), self.assertRaises(VaultError):
+                parse_line(delivery)
 
 
 class VaultTests(unittest.TestCase):

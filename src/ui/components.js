@@ -17,6 +17,7 @@ window.NXComponents = (() => {
     more:'M4 9h.01M9 9h.01M14 9h.01',
     plus:'M9 3v12M3 9h12', minus:'M4 9h10', chart:'M3 15V9M9 15V3M15 15V6', check:'M3 9l4 4 8-8', download:'M9 2v9M5 7l4 4 4-4M3 12v3h12v-3',
     copy:'M6 6h9v9H6zM3 12V3h9',
+    refresh:'M3.5 7a5.85 5.85 0 0 1 9.64-2.14L15 6.72M15 3v3.72h-3.72M14.5 11a5.85 5.85 0 0 1-9.64 2.14L3 11.28M3 15v-3.72h3.72',
     exchange:'M3 6h8M8 3l3 3-3 3M15 12H7M10 9l-3 3 3 3',
     chevron:'M7 4l5 5-5 5', baton:'M6 11l5-6a2 2 0 0 1 3 3l-5 6a2 2 0 0 1-3-3Z',
     archive:'M3 6h12v9H3zM2 3h14v3H2zM7 9h4', folder:'M2.5 6a2 2 0 0 1 2-2h3.2l1.6 2h6.2a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2V6Z', user:'M12 5a3 3 0 1 1-6 0 3 3 0 0 1 6 0M3 16v-2a6 6 0 0 1 12 0v2',

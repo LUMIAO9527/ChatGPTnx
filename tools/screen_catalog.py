@@ -134,11 +134,11 @@ for key,label,sc in [('reauth','重新登录 · 更新确认','reauth'),('reauth
 add(G,'add-complete','添加账号 · 已添加',route='add',scenario='add-complete')
 add(G,'add-complete-no-current','添加账号 · 尚无当前账号',route='add',scenario='add-complete-no-current')
 add(G,'reauth-card','重新登录 · 账密 2FA 卡片',route='reauth',scenario='reauth-saved',email='work-02@example.com',
-    note='页面上直接可点开该账号的邮箱、密码与实时 2FA 验证码；卡片左右边缘与底部双按钮同宽。')
+    note='卡片默认显示该账号的邮箱、密码与实时 2FA 验证码，左右边缘与底部操作栏同宽。')
 add(G,'reauth-card-open','重新登录 · 展开账密 2FA 卡片',route='reauth',scenario='reauth-saved',email='work-02@example.com',
-    steps=[click('toggle-vault')])
+    steps=[click('toggle-vault'),click('toggle-vault')])
 add(G,'reauth-card-empty','重新登录 · 未录入账密 2FA',route='reauth',scenario='reauth',email='remote@example.com',
-    steps=[click('toggle-vault')],note='未录入时给出补全入口，不显示空壳数据。')
+    note='密码与 2FA 两行提供补全入口。')
 add(G,'switch-confirm','切换账号 · 确认',route='confirm')
 add(G,'relay-confirm','账号接力 · 确认',route='confirm',kind='relay')
 add(G,'switch-in-progress','切换账号 · 正在切换',route='confirm',scenario='switching')

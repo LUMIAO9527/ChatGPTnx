@@ -27,7 +27,7 @@ def route_body(name):
     body = APP.split(marker)[1].split("case '")[0]
     if name == 'reauth':
         # The shared case continues into the add-only view after re-login exits.
-        body, separator, _ = body.partition("footClass='add-footer'")
+        body, separator, _ = body.partition("title='添加账号';")
         assert separator and "if(ui.page==='reauth')" in body
     return body
 
@@ -35,24 +35,22 @@ def route_body(name):
 class ReloginCardTests(unittest.TestCase):
     def test_relogin_renders_the_account_credential_card(self):
         body = route_body('reauth')
-        self.assertIn('flow-credential-card', body)
-        self.assertIn('window.NXVault.row(viewContext(),a,manage)', body)
+        self.assertIn('loginMaterial({', body)
+        self.assertIn('window.NXVault.credentialDetails(viewContext(),a,manage)', body)
 
-    def test_relogin_keeps_title_and_actions_without_a_decorative_mark(self):
+    def test_relogin_shares_the_login_hero_and_keeps_the_existing_actions(self):
         body = route_body('reauth')
-        self.assertIn('confirm-title', body)
-        self.assertNotIn('confirm-mark', body)
-        self.assertIn('${esc(name(a))}</h3>', body)
-        self.assertNotIn('${esc(name(a))}。</h3>', body)
+        self.assertIn("loginHero('refresh',title,'仅更新此账号',identity)", body)
+        self.assertIn("loginHero('plus','添加新账号'", APP)
         self.assertIn("openLoginButton('start-reauth'", body)
         self.assertIn("data-action=\"finish-reauth\"", body)
-        self.assertIn('仅更新此账号。', body)
         self.assertIn('data-action="finish-${flow.kind}"', body)
 
-    def test_single_lightweight_existing_browser_switch_and_shared_login_button(self):
-        self.assertIn('function loginExistingToggle', APP)
-        self.assertIn('data-action="login-existing-browser"', APP)
-        self.assertIn('使用已有浏览器', APP)
+    def test_shared_login_split_button_replaces_browser_switch(self):
+        self.assertNotIn('login-existing-browser', APP)
+        self.assertIn('aria-haspopup="menu"', APP)
+        self.assertIn('role="menuitemradio"', APP)
+        self.assertIn("['空白浏览器','默认浏览器']", APP)
         self.assertIn('function openLoginButton', APP)
         self.assertIn("openLoginButton('start-add'", APP)
         self.assertIn("openLoginButton('start-reauth'", APP)
@@ -99,7 +97,7 @@ class ReloginCardTests(unittest.TestCase):
             self.assertEqual(cases[key]['route'], 'reauth')
             self.assertEqual(cases[key]['expected'], 'reauth')
         self.assertEqual(cases['reauth-card-open']['steps'],
-                         [{'click': '[data-action="toggle-vault"]'}])
+                         [{'click': '[data-action="toggle-vault"]'}] * 2)
 
     def test_catalog_card_case_uses_the_saved_account(self):
         case = {case['id']: case for case in CASES}['reauth-card']
@@ -132,10 +130,9 @@ class FlowEdgeTests(unittest.TestCase):
                 self.assertIn('var(--flow-edge)', rule)
 
     def test_credential_card_uses_the_shared_row_geometry(self):
-        rule = re.search(r'\.flow-credential-card \{[^}]*\}', COMMON)
+        rule = re.search(r'\.login-material \.vault-line \{[^}]*\}', COMMON)
         self.assertIsNotNone(rule)
-        self.assertIn('--detail-row-size:var(--height-action)', rule[0])
-        self.assertIn('calc(var(--detail-row-size) * var(--control-radius-ratio))', rule[0])
+        self.assertIn('height:30px; min-height:30px', rule[0])
 
     def test_layout_audit_reports_a_card_that_leaves_the_action_bar(self):
         self.assertIn('流程主卡片未与底部操作栏同宽', PREVIEW)
