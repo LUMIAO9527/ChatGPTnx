@@ -78,14 +78,15 @@ impl Updates {
                     self.status = "ready";
                 }
                 _ if cancelled => self.status = "available",
-                _ if checking => {
+                _ => {
                     self.next_check = now.saturating_add(15 * 60);
                     self.status = "error";
-                    self.detail = "release check failed".into();
-                }
-                _ => {
-                    self.status = "error";
-                    self.detail = "release download failed".into();
+                    self.detail = if checking {
+                        "release check failed"
+                    } else {
+                        "release download failed"
+                    }
+                    .into();
                 }
             }
         }

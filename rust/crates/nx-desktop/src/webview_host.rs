@@ -384,6 +384,20 @@ pub struct WebViewRuntime<H: WebViewHost> {
 }
 
 impl<H: WebViewHost> WebViewRuntime<H> {
+    pub fn start_for_cli(
+        &mut self,
+        config: &WebViewConfig,
+        acknowledge: Option<impl FnOnce(&mut H) -> std::io::Result<()>>,
+    ) -> Result<i32, WebViewError> {
+        self.create(config)?;
+        self.navigate_desktop(None)?;
+        let acknowledge = acknowledge
+            .ok_or_else(|| WebViewError::new("host_unavailable", "window loop not started"))?;
+        acknowledge(self.host_mut())
+            .map_err(|error| WebViewError::new("update_ack_failed", error.to_string()))?;
+        Ok(0)
+    }
+
     pub fn new(host: H, service: Service) -> Self {
         Self {
             host,

@@ -1747,6 +1747,8 @@ mod win32 {
         let name = wide_null(name);
         let mut buffer = vec![0u16; 32768];
         let mut bytes = (buffer.len() * 2) as u32;
+        // SAFETY: The registry root is predefined, the names are NUL-terminated,
+        // and the writable buffer has the byte capacity supplied through bytes.
         let result = unsafe {
             RegGetValueW(
                 HKEY_CURRENT_USER,
@@ -1784,6 +1786,7 @@ mod win32 {
             .is_some_and(|value| value.eq_ignore_ascii_case(&root))
         {
             let key = wide_null(APP_KEY);
+            // SAFETY: The registry root is predefined and key is NUL-terminated.
             match unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, key.as_ptr()) } {
                 0 | 2 | 3 => {}
                 error => return Err(RegistryError::with_code(error as u32)),

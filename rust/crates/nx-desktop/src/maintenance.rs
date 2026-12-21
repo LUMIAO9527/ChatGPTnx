@@ -1,6 +1,8 @@
 //! Process and handshake primitives for maintenance helpers.
 use crate::updater::{document, err, integer, random_token, safe, text, valid_hex, write_doc};
 use nx_vault::{json::Json, sha256};
+#[cfg(windows)]
+use std::fs;
 use std::io::Result;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -8,6 +10,70 @@ use std::time::{Duration, Instant};
 
 pub const READY_TIMEOUT: Duration = Duration::from_secs(15);
 pub const POLL: Duration = Duration::from_millis(50);
+
+pub(crate) fn clean_batch(batch: &Path, remove_base: bool) -> Result<()> {
+    use crate::uninstaller::{SystemFiles, UninstallFiles};
+
+    let batch = safe(batch)?;
+    let base = batch.parent().ok_or_else(|| err("missing batch parent"))?;
+    #[cfg(windows)]
+    if safe(&std::env::current_exe()?)? == batch.join("helper.exe") {
+        // Windows keeps the running image mapped until this process exits.
+        for entry in fs::read_dir(&batch)? {
+            let path = entry?.path();
+            if path != batch.join("helper.exe") {
+                fs::remove_file(safe(&path)?)?;
+            }
+        }
+        return clean_running_helper(&batch, remove_base);
+    }
+    SystemFiles.remove_tree(&batch)?;
+    if remove_base {
+        SystemFiles.remove_empty(base)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn clean_running_helper(batch: &Path, remove_base: bool) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+
+    let system_root = std::env::var_os("SystemRoot").ok_or_else(|| err("missing SystemRoot"))?;
+    let powershell =
+        PathBuf::from(system_root).join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    // Use literal paths from the environment and remove only the helper and empty directories.
+    Command::new(powershell)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            r#"
+            $ErrorActionPreference = 'Stop'
+            $batch = $env:NX_MAINTENANCE_BATCH
+            $base = [IO.Path]::GetDirectoryName($batch)
+            $worker = Get-Process -Id ([int]$env:NX_MAINTENANCE_PID) -ErrorAction SilentlyContinue
+            if ($worker -and -not $worker.WaitForExit(45000)) { exit 1 }
+            foreach ($path in @($base, $batch)) {
+                if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { exit 1 }
+            }
+            [IO.File]::Delete([IO.Path]::Combine($batch, 'helper.exe'))
+            [IO.Directory]::Delete($batch)
+            if ($env:NX_MAINTENANCE_REMOVE_BASE -eq '1') {
+                try { [IO.Directory]::Delete($base) } catch [IO.IOException] {}
+            }
+            "#,
+        ])
+        .env("NX_MAINTENANCE_BATCH", batch)
+        .env("NX_MAINTENANCE_PID", std::process::id().to_string())
+        .env("NX_MAINTENANCE_REMOVE_BASE", if remove_base { "1" } else { "0" })
+        .current_dir(batch.parent().and_then(Path::parent).unwrap())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .spawn()?;
+    Ok(())
+}
 
 #[derive(Debug)]
 pub struct Parent {
@@ -195,6 +261,7 @@ mod process {
     }
     impl PlatformProcess {
         pub fn open(pid: u32) -> Result<Self> {
+            // SAFETY: OpenProcess takes scalar arguments and returns an owned handle on success.
             let handle = unsafe { OpenProcess(0x101000, 0, pid) };
             if handle.is_null() {
                 return Err(std::io::Error::last_os_error());
@@ -206,9 +273,14 @@ mod process {
             let [created, exit, kernel, user] = &mut times;
             let mut buf = vec![0; 32768];
             let mut length = buf.len() as u32;
-            if unsafe { GetProcessTimes(self.0, created, exit, kernel, user) } == 0
-                || unsafe { QueryFullProcessImageNameW(self.0, 0, buf.as_mut_ptr(), &mut length) }
-                    == 0
+            // SAFETY: The owned handle permits queries and the four output references
+            // point to distinct writable FILETIME values.
+            if unsafe { GetProcessTimes(self.0, created, exit, kernel, user) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: The handle permits queries and length initially describes the
+            // writable UTF-16 buffer capacity in code units.
+            if unsafe { QueryFullProcessImageNameW(self.0, 0, buf.as_mut_ptr(), &mut length) } == 0
             {
                 return Err(std::io::Error::last_os_error());
             }
@@ -219,6 +291,7 @@ mod process {
             ))
         }
         pub fn exited(&self, timeout: Duration) -> Result<bool> {
+            // SAFETY: The owned process handle has SYNCHRONIZE access and stays open during the wait.
             match unsafe {
                 WaitForSingleObject(self.0, timeout.as_millis().min(u32::MAX as u128 - 1) as u32)
             } {
@@ -230,6 +303,7 @@ mod process {
     }
     impl Drop for PlatformProcess {
         fn drop(&mut self) {
+            // SAFETY: This is the non-null handle uniquely owned by this wrapper.
             unsafe { CloseHandle(self.0) };
         }
     }

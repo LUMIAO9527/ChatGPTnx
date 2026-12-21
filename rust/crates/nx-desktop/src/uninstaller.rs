@@ -11,6 +11,9 @@ use std::fs;
 use std::io::{ErrorKind, Result};
 use std::path::{Path, PathBuf};
 
+pub const CONFIRM_PROMPT: &str =
+    "卸载 ChatGPTnx？\n\n是：保留账号与数据。\n否：删除此设备保存的账号与数据。\n取消：返回。";
+
 pub trait UninstallFiles {
     fn validate_tree(&self, path: &Path) -> Result<()>;
     fn remove_tree(&self, path: &Path) -> Result<()>;
@@ -166,6 +169,11 @@ pub fn apply_committed(
     if !updater::valid_token(token) || worker_pid == 0 {
         return Err(err("invalid uninstall handshake identity"));
     }
+    let exe = install_image(exe)?;
+    let batch = safe(batch)?;
+    if batch != base(&exe).join(token) {
+        return Err(err("invalid uninstall batch location"));
+    }
     let prepared = updater::document(&batch.join("prepared.json"))?;
     let commit = updater::document(&batch.join("commit.json"))?;
     if prepared.str_at("token") != Some(token)
@@ -174,7 +182,6 @@ pub fn apply_committed(
     {
         return Err(err("uninstall handshake mismatch"));
     }
-    let exe = install_image(exe)?;
     validate(files, &exe, keep)?;
     registry
         .remove_install_registration(&exe)
@@ -187,6 +194,7 @@ pub fn apply_committed(
     if !keep {
         files.remove_empty(root)?;
     }
+    maintenance::clean_batch(&batch, true)?;
     Ok(())
 }
 
@@ -213,13 +221,9 @@ fn confirm() -> Result<Option<bool>> {
         ) -> i32;
     }
     let caption: Vec<u16> = "ChatGPTnx".encode_utf16().chain([0]).collect();
-    let prompt: Vec<u16> = "?? ChatGPTnx?
-?????????????
-?????????????
-???????"
-        .encode_utf16()
-        .chain([0])
-        .collect();
+    let prompt: Vec<u16> = CONFIRM_PROMPT.encode_utf16().chain([0]).collect();
+    // SAFETY: Both strings are NUL-terminated UTF-16 buffers that live through
+    // the call. A null window requests an unowned message box.
     match unsafe {
         MessageBoxW(
             std::ptr::null_mut(),

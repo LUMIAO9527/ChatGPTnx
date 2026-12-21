@@ -91,10 +91,10 @@ pub(crate) fn fresh_batch(base: &Path, token: &str) -> Result<PathBuf> {
     fs::create_dir(&batch)?;
     Ok(batch)
 }
-pub(crate) fn lock(base: &Path) -> Result<File> {
-    let parent = base.parent().ok_or_else(|| err("missing install parent"))?;
-    let key = sha256::digest_hex(base.to_string_lossy().to_lowercase().as_bytes());
-    let path = safe(&parent.join(format!(".chatgptnx-{key}.lock")))?;
+pub fn lock(install_root: &Path) -> Result<File> {
+    let root = safe(install_root)?;
+    let key = sha256::digest_hex(root.to_string_lossy().to_lowercase().as_bytes());
+    let path = safe(&std::env::temp_dir().join(format!("chatgptnx-maintenance-{key}.lock")))?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -104,6 +104,7 @@ pub(crate) fn lock(base: &Path) -> Result<File> {
     file.try_lock().map_err(|e| err(e.to_string()))?;
     Ok(file)
 }
+
 pub(crate) fn install_image(exe: &Path) -> Result<PathBuf> {
     let exe = safe(exe)?;
     if !exe
@@ -450,6 +451,9 @@ pub trait Readiness {
 pub trait Candidate {
     fn pid(&self) -> u32;
     fn alive(&mut self) -> Result<bool>;
+    fn exited_successfully(&mut self) -> Result<bool> {
+        Ok(false)
+    }
     fn stop(&mut self) -> Result<()>;
 }
 impl Candidate for std::process::Child {
@@ -458,6 +462,9 @@ impl Candidate for std::process::Child {
     }
     fn alive(&mut self) -> Result<bool> {
         Ok(self.try_wait()?.is_none())
+    }
+    fn exited_successfully(&mut self) -> Result<bool> {
+        Ok(self.try_wait()?.is_some_and(|status| status.success()))
     }
     fn stop(&mut self) -> Result<()> {
         maintenance::stop(self)
@@ -500,15 +507,13 @@ fn try_start(port: &mut impl ApplyPort, launch: &Launch) -> Result<bool> {
         return Ok(false);
     };
     let deadline = Instant::now() + port.ack_timeout();
-    let check = (|| loop {
-        if !child.alive()? {
-            return Ok(false);
-        }
+    let check: Result<bool> = (|| loop {
+        let alive = child.alive()?;
         if launch.verify_ack(child.pid()).unwrap_or(false) {
             launch.image.load(&launch.executable)?;
-            return child.alive();
+            return Ok(child.alive()? || child.exited_successfully()?);
         }
-        if Instant::now() >= deadline {
+        if !alive || Instant::now() >= deadline {
             return Ok(false);
         }
         std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
@@ -609,7 +614,9 @@ impl Transaction {
                 version: self.current.clone(),
                 image: self.old.clone(),
             };
-            try_start(port, &launch)
+            let started = try_start(port, &launch);
+            maintenance::clean_batch(&launch.batch, false)?;
+            started
         })();
         self.finish(if matches!(recover, Ok(true)) {
             Outcome::RolledBack
@@ -619,10 +626,18 @@ impl Transaction {
     }
 
     fn finish(&self, outcome: Outcome) -> Result<Outcome> {
-        write_doc(
-            &self.batch.join("result.json"),
-            &Json::object([("status", Json::from(outcome.label()))]),
-        )?;
+        let backups = self.batch.parent().unwrap().join("backups");
+        let token = self.batch.file_name().unwrap().to_str().unwrap();
+        let backups = fresh_batch(&backups, token)?;
+        for name in ["previous.exe", "failed.exe"] {
+            let source = safe(&self.batch.join(name))?;
+            match fs::rename(source, safe(&backups.join(name))?) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        maintenance::clean_batch(&self.batch, false)?;
         Ok(outcome)
     }
 }

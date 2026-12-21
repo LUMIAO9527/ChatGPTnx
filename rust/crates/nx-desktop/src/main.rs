@@ -13,7 +13,7 @@ use nx_desktop::lifecycle::{self, Environment, OnceStatus, SingleInstancePort, S
 use nx_desktop::ports::Ports;
 use nx_desktop::service::Service;
 use nx_desktop::shell::Win32TraySignal;
-use nx_desktop::webview_host::{DynamicWebView2Host, WebViewConfig, WebViewError, WebViewRuntime};
+use nx_desktop::webview_host::{DynamicWebView2Host, WebViewConfig, WebViewRuntime};
 use nx_vault::json::Json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -280,21 +280,16 @@ fn run(args: &[String]) -> i32 {
             }
             let mut runtime = WebViewRuntime::new(DynamicWebView2Host::new(), service);
             let config = WebViewConfig::default();
-            let error = runtime
-                .create(&config)
-                .and_then(|()| runtime.navigate_desktop(None))
-                .and_then(|_| {
-                    if let Some(launch) = ack {
-                        launch.acknowledge(runtime.host_mut()).map_err(|error| {
-                            WebViewError::new("update_ack_failed", error.to_string())
-                        })?;
-                    }
-                    Ok(())
-                })
-                .err()
-                .unwrap_or_else(|| {
-                    WebViewError::new("host_unavailable", "window loop not started")
-                });
+            let error = match runtime.start_for_cli(
+                &config,
+                ack.map(|launch| move |host: &mut DynamicWebView2Host| launch.acknowledge(host)),
+            ) {
+                Ok(exit_code) => {
+                    port.release(handle);
+                    return exit_code;
+                }
+                Err(error) => error,
+            };
             let _ = print_json(&Json::object([
                 ("ok", Json::Bool(false)),
                 ("error", Json::from(error.code)),

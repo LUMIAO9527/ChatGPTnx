@@ -166,9 +166,91 @@ impl Drop for Fixture {
     }
 }
 
+#[test]
+fn successful_update_ack_returns_exit_zero() {
+    use nx_desktop::service::Service;
+    use nx_desktop::webview_host::{
+        DynamicWebView2Host, HostedDocument, WebViewConfig, WebViewError, WebViewHost,
+        WebViewRuntime,
+    };
+
+    #[derive(Default)]
+    struct ReadyHost(bool);
+    impl WebViewHost for ReadyHost {
+        fn create(&mut self, _: &WebViewConfig) -> std::result::Result<(), WebViewError> {
+            Ok(())
+        }
+        fn load(&mut self, _: u64, _: &HostedDocument) -> std::result::Result<(), WebViewError> {
+            self.0 = true;
+            Ok(())
+        }
+        fn run_script(&mut self, _: &str) -> std::result::Result<(), WebViewError> {
+            Ok(())
+        }
+        fn destroy(&mut self) -> std::result::Result<(), WebViewError> {
+            Ok(())
+        }
+    }
+
+    let config = WebViewConfig::default();
+    let mut runtime = WebViewRuntime::new(ReadyHost::default(), Service::new());
+    let exit = runtime
+        .start_for_cli(
+            &config,
+            Some(|host: &mut ReadyHost| {
+                assert!(host.0);
+                Ok(())
+            }),
+        )
+        .unwrap();
+    assert_eq!(exit, 0);
+
+    let mut runtime = WebViewRuntime::new(DynamicWebView2Host::new(), Service::new());
+    let error = runtime
+        .start_for_cli(
+            &config,
+            Some(|_: &mut DynamicWebView2Host| panic!("ACK without a live window")),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "webview2_unavailable");
+}
+
+#[test]
+fn uninstall_confirmation_uses_utf8_chinese() {
+    let prompt = nx_desktop::uninstaller::CONFIRM_PROMPT;
+    assert!(prompt.starts_with("卸载 ChatGPTnx？"));
+    assert!(prompt.contains("是：保留账号与数据。"));
+    assert!(prompt.contains("否：删除此设备保存的账号与数据。"));
+    assert!(prompt.contains("取消：返回。"));
+    assert!(!prompt.contains(['?', '\u{fffd}']));
+}
+
+#[test]
+fn maintenance_lock_uses_writable_temp_storage() {
+    let fixture = Fixture::new();
+    let lock = updater::lock(&fixture.install).unwrap();
+    assert!(updater::lock(&fixture.install).is_err());
+    assert_eq!(fs::read_dir(&fixture.home).unwrap().count(), 1);
+    let key = sha256::digest_hex(fixture.install.to_string_lossy().to_lowercase().as_bytes());
+    let path = std::env::temp_dir().join(format!("chatgptnx-maintenance-{key}.lock"));
+    assert!(path.is_file());
+    drop(lock);
+    fs::remove_file(path).unwrap();
+}
+
+fn backups(transaction: &Transaction) -> PathBuf {
+    transaction
+        .batch
+        .parent()
+        .unwrap()
+        .join("backups")
+        .join(transaction.batch.file_name().unwrap())
+}
+
 #[derive(Clone, Copy)]
 enum Ack {
     Good,
+    CleanExit,
     WrongToken,
     WrongPid,
     Dead,
@@ -178,6 +260,7 @@ enum Ack {
 struct FakeChild {
     pid: u32,
     live: bool,
+    clean_exit: bool,
     stops: std::rc::Rc<std::cell::Cell<usize>>,
 }
 impl Candidate for FakeChild {
@@ -186,6 +269,9 @@ impl Candidate for FakeChild {
     }
     fn alive(&mut self) -> Result<bool> {
         Ok(self.live)
+    }
+    fn exited_successfully(&mut self) -> Result<bool> {
+        Ok(self.clean_exit)
     }
     fn stop(&mut self) -> Result<()> {
         self.stops.set(self.stops.get() + 1);
@@ -239,7 +325,8 @@ impl ApplyPort for Processes {
         }
         Ok(Box::new(FakeChild {
             pid,
-            live: !matches!(ack, Ack::Dead),
+            live: !matches!(ack, Ack::Dead | Ack::CleanExit),
+            clean_exit: matches!(ack, Ack::CleanExit),
             stops: self.stops.clone(),
         }))
     }
@@ -259,14 +346,14 @@ fn upgrade_verifies_started_and_keeps_previous() {
     let fixture = Fixture::new();
     let transaction = fixture.transaction();
     let mut port = Processes {
-        acks: [Ack::Good].into(),
+        acks: [Ack::CleanExit].into(),
         ..Default::default()
     };
     assert_eq!(transaction.apply(&mut port).unwrap(), Outcome::Installed);
-    assert!(port.launches[0].verify_ack(101).unwrap());
+    assert!(!transaction.batch.exists());
     assert_eq!(fs::read(&transaction.executable).unwrap(), image(2));
     assert_eq!(
-        fs::read(transaction.batch.join("previous.exe")).unwrap(),
+        fs::read(backups(&transaction).join("previous.exe")).unwrap(),
         image(1)
     );
     assert!(transaction.apply(&mut port).is_err());
@@ -285,13 +372,14 @@ fn mismatched_or_dead_ack_and_timeout_trigger_fresh_recovery() {
         assert_eq!(port.stops.get(), 2);
         assert_eq!(fs::read(&transaction.executable).unwrap(), image(1));
         assert_eq!(
-            fs::read(transaction.batch.join("failed.exe")).unwrap(),
+            fs::read(backups(&transaction).join("failed.exe")).unwrap(),
             image(2)
         );
         assert_ne!(port.launches[0].token, port.launches[1].token);
         assert_ne!(port.launches[1].token, port.launches[2].token);
         assert_ne!(port.launches[1].batch, port.launches[2].batch);
-        assert!(port.launches[2].verify_ack(103).unwrap());
+        assert!(!transaction.batch.exists());
+        assert!(!port.launches[2].batch.exists());
     }
 }
 
@@ -308,7 +396,7 @@ fn locked_destination_keeps_old_image_and_still_requires_recovery_ack() {
     assert_eq!(port.launches[0].version, "3.0.0");
     assert_eq!(fs::read(&transaction.executable).unwrap(), image(1));
     assert_eq!(
-        fs::read(transaction.batch.join("failed.exe")).unwrap(),
+        fs::read(backups(&transaction).join("failed.exe")).unwrap(),
         image(2)
     );
 }
@@ -329,7 +417,7 @@ fn corrupt_previous_or_failed_recovery_ack_needs_recovery() {
         );
         assert_eq!(port.launches.len(), if corrupt { 2 } else { 3 });
         assert_eq!(
-            fs::read(transaction.batch.join("failed.exe")).unwrap(),
+            fs::read(backups(&transaction).join("failed.exe")).unwrap(),
             image(2)
         );
     }
@@ -405,9 +493,11 @@ fn uninstall_requires_matching_prepared_and_commit_and_obeys_keep() {
     for keep in [true, false] {
         let fixture = Fixture::new();
         let exe = fixture.install.join("ChatGPTnx.exe");
-        let batch = fixture.home.join("helper");
-        fs::create_dir(&batch).unwrap();
         let token = "b".repeat(32);
+        let staging = fixture.home.join(".chatgptnx-uninstall");
+        let batch = staging.join(&token);
+        fs::create_dir_all(&batch).unwrap();
+        fs::write(batch.join("helper.exe"), image(1)).unwrap();
         let data = ["_data", "accounts.txt", "snapshots"];
         for name in data {
             fs::write(fixture.install.join(name), b"user data").unwrap();
@@ -436,6 +526,8 @@ fn uninstall_requires_matching_prepared_and_commit_and_obeys_keep() {
             &Json::object([("token", Json::from(token.clone()))]),
         );
         run().unwrap();
+        assert!(!batch.exists());
+        assert!(!staging.exists());
         assert_eq!(registry.0, [(AUTOSTART_KEY.into(), AUTOSTART_VALUE.into())]);
         assert!(!exe.exists());
         assert!(!fixture.install.join("_wip/runtime").exists());
@@ -446,8 +538,75 @@ fn uninstall_requires_matching_prepared_and_commit_and_obeys_keep() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn running_uninstall_helper_removes_staging_after_exit() {
+    const FIXTURE_PATH: &str = "NX_TEST_UNINSTALL_HOME";
+    let token = "c".repeat(32);
+    if let Some(home) = std::env::var_os(FIXTURE_PATH) {
+        let home = PathBuf::from(home);
+        let batch = home.join(".chatgptnx-uninstall").join(&token);
+        let pid = std::process::id();
+        write_json(
+            &batch.join("prepared.json"),
+            &Json::object([
+                ("token", Json::from(token.clone())),
+                ("pid", Json::Int(pid.into())),
+            ]),
+        );
+        write_json(
+            &batch.join("commit.json"),
+            &Json::object([("token", Json::from(token.clone()))]),
+        );
+        apply_committed(
+            &SystemFiles,
+            &mut Registry::default(),
+            &home.join("installed/ChatGPTnx.exe"),
+            false,
+            &batch,
+            &token,
+            pid,
+        )
+        .unwrap();
+        assert!(batch.join("helper.exe").exists());
+        return;
+    }
+
+    let fixture = Fixture::new();
+    let staging = fixture.home.join(".chatgptnx-uninstall");
+    let batch = staging.join(token);
+    fs::create_dir_all(&batch).unwrap();
+    let helper = batch.join("helper.exe");
+    fs::copy(std::env::current_exe().unwrap(), &helper).unwrap();
+    let output = std::process::Command::new(&helper)
+        .args([
+            "--exact",
+            "running_uninstall_helper_removes_staging_after_exit",
+        ])
+        .env(FIXTURE_PATH, &fixture.home)
+        .current_dir(&batch)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while staging.exists() {
+        assert!(std::time::Instant::now() < deadline, "staging still exists");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!fixture.install.exists());
+}
+
 #[test]
 fn service_checks_again_after_failure_and_success_at_the_required_intervals() {
+    check_retry_intervals(false);
+}
+
+#[test]
+fn download_failure_schedules_a_check_after_fifteen_minutes() {
+    check_retry_intervals(true);
+}
+
+fn check_retry_intervals(download_failure: bool) {
     use nx_desktop::ports::{FakeClock, Ports};
     use nx_desktop::service::Service;
     use std::sync::Arc;
@@ -456,19 +615,23 @@ fn service_checks_again_after_failure_and_success_at_the_required_intervals() {
     let fixture = Fixture::new();
     let bytes = image(2);
     let hash = sha256::digest_hex(&bytes);
-    let source = Arc::new(Source::new(vec![
+    let mut responses = vec![
         response(503, Vec::new()),
         metadata(bytes.len(), &hash),
         metadata(bytes.len(), &hash),
-    ]));
+    ];
+    if download_failure {
+        responses.insert(0, metadata(bytes.len(), &hash));
+    }
+    let source = Arc::new(Source::new(responses));
     let clock = FakeClock::new(1);
     let ports = Ports {
         clock: Box::new(clock.clone()),
         ..Ports::headless()
     };
-    let service = Service::with_ports(ports)
+    let mut service = Service::with_ports(ports)
         .with_maintenance(fixture.install.join("ChatGPTnx.exe"), source.clone());
-    let status = || {
+    let status = |service: &Service| {
         service
             .get_data(false)
             .get("update")
@@ -477,26 +640,33 @@ fn service_checks_again_after_failure_and_success_at_the_required_intervals() {
             .unwrap()
             .to_owned()
     };
-    let await_status = |expected| {
+    let await_status = |service: &Service, expected| {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            if status() == expected {
+            if status(service) == expected {
                 break;
             }
             assert!(Instant::now() < deadline, "did not reach {expected}");
             std::thread::yield_now();
         }
     };
-    await_status("error");
+    if download_failure {
+        await_status(&service, "available");
+        assert_eq!(
+            service.dispatch("download_update", &[]).unwrap().get("ok"),
+            Some(&Json::Bool(true))
+        );
+    }
+    await_status(&service, "error");
     clock.advance(899);
-    assert_eq!(status(), "error");
+    assert_eq!(status(&service), "error");
     assert_eq!(source.0.lock().unwrap().len(), 2);
     clock.advance(1);
-    await_status("available");
+    await_status(&service, "available");
     clock.advance(6 * 60 * 60 - 1);
-    assert_eq!(status(), "available");
+    assert_eq!(status(&service), "available");
     assert_eq!(source.0.lock().unwrap().len(), 1);
     clock.advance(1);
-    await_status("available");
+    await_status(&service, "available");
     assert!(source.0.lock().unwrap().is_empty());
 }
