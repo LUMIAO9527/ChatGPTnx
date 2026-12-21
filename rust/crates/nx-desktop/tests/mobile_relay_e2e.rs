@@ -34,6 +34,414 @@ impl Desktop for FixtureDesktop {
         Some(self.resume)
     }
 }
+
+mod service_regressions {
+    use super::*;
+    use nx_desktop::ports::{
+        FakeClock, FakeFiles, FakeHttp, FakeOrcaRead, FakeProcess, FakeUi, HttpResponse, Ports,
+    };
+    use nx_desktop::relay_client::{encode, Client, Counters, Rejected, Slot, Wire};
+    use nx_desktop::service::Service;
+    use nx_desktop::vault_store::Store;
+    use nx_desktop::webview_host::{
+        HostedDocument, WebViewConfig, WebViewError, WebViewHost, WebViewRuntime,
+    };
+    use std::collections::VecDeque;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("nx-mobile-{name}-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(fs::canonicalize(&path).unwrap())
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fake_ports(http: FakeHttp) -> Ports {
+        Ports {
+            clock: Box::new(FakeClock::new(1_700_000_000)),
+            files: Box::new(FakeFiles::new()),
+            process: Box::new(FakeProcess::new(false)),
+            http: Box::new(http),
+            orca: Box::new(FakeOrcaRead::new()),
+            ui: Box::new(FakeUi::new()),
+        }
+    }
+
+    fn remote(service: &mut Service, action: &str, payload: Json) -> Json {
+        service
+            .dispatch("remote_connection", &[Json::from(action), payload])
+            .unwrap()
+    }
+
+    #[test]
+    fn test_relay_action_reports_steps_or_structured_error() {
+        let http = FakeHttp::new();
+        let mut service = Service::with_ports(fake_ports(http.clone()));
+        let empty = remote(
+            &mut service,
+            "test-relay",
+            Json::parse(r#"{"relay_url":"   "}"#).unwrap(),
+        );
+        assert_eq!(empty.str_at("error"), Some("官方中继待开通"));
+        assert_ne!(empty.str_at("error"), Some("unknown_remote_action"));
+        let invalid = remote(
+            &mut service,
+            "test-relay",
+            Json::parse(r#"{"relay_url":"http://relay.example.invalid"}"#).unwrap(),
+        );
+        assert_eq!(invalid.str_at("error"), Some("请检查 HTTPS 来源及电脑凭据"));
+        assert!(http.requests().is_empty());
+
+        http.push_response(HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: b"ok".to_vec(),
+        });
+        let result = remote(
+            &mut service,
+            "test-relay",
+            Json::parse(r#"{"relay_url":"https://relay.example.invalid/"}"#).unwrap(),
+        );
+        assert_eq!(result.str_at("error"), None);
+        let steps = result.get("steps").unwrap().as_array().unwrap();
+        let steps: Vec<&str> = steps.iter().filter_map(Json::as_str).collect();
+        assert_eq!(steps[0], "公网连接正常");
+        assert_eq!(steps[1], "证书有效");
+        assert_eq!(steps[2], "WSS 正常");
+        assert!(steps.contains(&"电脑待登记"));
+        let requests = http.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].url, "https://relay.example.invalid/healthz");
+
+        http.push_response(HttpResponse {
+            status: 503,
+            headers: Vec::new(),
+            body: Vec::new(),
+        });
+        let unhealthy = remote(
+            &mut service,
+            "test-relay",
+            Json::parse(r#"{"relay_url":"https://relay.example.invalid"}"#).unwrap(),
+        );
+        assert_eq!(unhealthy.str_at("error"), Some("检查 WSS 转发与子协议"));
+        let down = remote(
+            &mut service,
+            "test-relay",
+            Json::parse(r#"{"relay_url":"https://relay.example.invalid"}"#).unwrap(),
+        );
+        assert_eq!(down.str_at("error"), Some("检查公网地址、DNS 与端口"));
+
+        let configured = remote(
+            &mut service,
+            "configure-relay",
+            Json::parse(r#"{"relay_url":"https://relay.example.invalid"}"#).unwrap(),
+        );
+        assert!(configured
+            .str_at("registration")
+            .is_some_and(|value| !value.is_empty()));
+        http.push_response(HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: b"ok".to_vec(),
+        });
+        let registered = remote(
+            &mut service,
+            "test-relay",
+            Json::parse(r#"{"relay_url":"https://relay.example.invalid"}"#).unwrap(),
+        );
+        let steps = registered.get("steps").unwrap().as_array().unwrap();
+        assert!(steps
+            .iter()
+            .filter_map(Json::as_str)
+            .any(|step| step == "已登记"));
+    }
+
+    #[test]
+    fn configure_relay_returns_real_registration_status() {
+        let mut service = Service::new();
+        let configured = remote(
+            &mut service,
+            "configure-relay",
+            Json::parse(r#"{"relay_url":"https://relay.example.invalid/"}"#).unwrap(),
+        );
+        assert_eq!(
+            configured.str_at("relay_url"),
+            Some("https://relay.example.invalid")
+        );
+        let registration = configured
+            .str_at("registration")
+            .expect("configure-relay must return registration status");
+        assert!(!registration.is_empty());
+        let document = Json::parse(registration).unwrap();
+        let entries = document.as_object().unwrap();
+        assert_eq!(entries.len(), 1);
+        let (host, digest) = &entries[0];
+        assert_eq!(nx_vault::base64::decode_url(host).unwrap().len(), 16);
+        assert_eq!(
+            nx_vault::base64::decode_url(digest.as_str().unwrap())
+                .unwrap()
+                .len(),
+            32
+        );
+        let status = remote(&mut service, "status", Json::Null);
+        assert_eq!(status.str_at("registration"), Some(registration));
+        let again = remote(
+            &mut service,
+            "configure-relay",
+            Json::parse(r#"{"relay_url":"https://relay.example.invalid"}"#).unwrap(),
+        );
+        assert_eq!(again.str_at("registration"), Some(registration));
+        let reset = remote(
+            &mut service,
+            "configure-relay",
+            Json::parse(r#"{"relay_url":""}"#).unwrap(),
+        );
+        assert_eq!(reset.str_at("relay_url"), Some(""));
+        assert_eq!(reset.str_at("registration"), Some(""));
+
+        #[cfg(windows)]
+        {
+            let dir = TestDir::new("relay-registration");
+            let store = Store::new(dir.path().join("root"), dir.path().join("codex")).unwrap();
+            store.ensure_layout().unwrap();
+            let mut first = Service::new().with_store(store.clone());
+            let result = remote(
+                &mut first,
+                "configure-relay",
+                Json::parse(r#"{"relay_url":"https://relay.example.invalid"}"#).unwrap(),
+            );
+            let expected = result.str_at("registration").unwrap().to_owned();
+            assert!(!expected.is_empty());
+            let mut second = Service::new().with_store(store);
+            let status = remote(&mut second, "status", Json::Null);
+            assert_eq!(
+                status.str_at("relay_url"),
+                Some("https://relay.example.invalid")
+            );
+            assert_eq!(status.str_at("registration"), Some(expected.as_str()));
+        }
+    }
+
+    struct TestHost;
+    impl WebViewHost for TestHost {
+        fn create(&mut self, _: &WebViewConfig) -> Result<(), WebViewError> {
+            Ok(())
+        }
+        fn load(&mut self, _: u64, _: &HostedDocument) -> Result<(), WebViewError> {
+            Ok(())
+        }
+        fn run_script(&mut self, _: &str) -> Result<(), WebViewError> {
+            Ok(())
+        }
+        fn destroy(&mut self) -> Result<(), WebViewError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn poll_background_services_listener_requests_without_bridge_dispatch() {
+        let dir = TestDir::new("poll-background");
+        let store = Store::new(dir.path().join("root"), dir.path().join("codex")).unwrap();
+        store.ensure_layout().unwrap();
+        {
+            let mut setup = Service::new().with_store(store.clone());
+            let result = remote(&mut setup, "enter", Json::Null);
+            assert_eq!(result.bool_at("enabled"), Some(true));
+        }
+        let listener = Listener::bind(
+            Mode::Private,
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            Ipv4Addr::LOCALHOST,
+            32,
+            "",
+        )
+        .unwrap();
+        let addr = listener.addr().unwrap();
+        let mut service = Service::new().with_store(store);
+        service.attach_mobile_listener(listener).unwrap();
+        let mut runtime = WebViewRuntime::new(TestHost, service);
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        write!(
+            client,
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            addr.port()
+        )
+        .unwrap();
+        client.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut response = Vec::new();
+        loop {
+            runtime.poll_background();
+            let mut buffer = [0u8; 4096];
+            match client.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    response.extend_from_slice(&buffer[..count]);
+                    if response.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(error) => panic!("listener read failed: {error}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "poll_background did not service the listener request"
+            );
+        }
+        let text = String::from_utf8_lossy(&response);
+        assert!(
+            text.starts_with("HTTP/1.1 200 ") || text.starts_with("HTTP/1.1 403 "),
+            "unexpected listener response: {text}"
+        );
+    }
+
+    struct MemoryCounters;
+    impl Counters for MemoryCounters {
+        fn advance(&mut self, _slot: &str, _seq: u64) -> Result<(), Rejected> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct CaptureWire {
+        incoming: VecDeque<Json>,
+        sent: Vec<Json>,
+    }
+    impl Wire for CaptureWire {
+        fn send(&mut self, record: &Json) -> std::io::Result<()> {
+            self.sent.push(record.clone());
+            Ok(())
+        }
+        fn recv(&mut self) -> std::io::Result<Option<Json>> {
+            Ok(self.incoming.pop_front())
+        }
+    }
+
+    #[test]
+    fn identity_changed_revokes_active_relay_control() {
+        const ORIGIN: &str = "https://relay.example.invalid";
+        let host = encode(&[11; 16]);
+        let name = encode(&[31; 16]);
+        let mut state = appliance();
+        let mut wire = CaptureWire::default();
+        wire.incoming.push_back(Json::Array(vec![
+            Json::from("ready"),
+            Json::from(encode(&[9; 16])),
+        ]));
+        let mut client = Client::new(ORIGIN.into(), host.clone(), MemoryCounters);
+        client.authenticate(&mut wire, &encode(&[22; 32])).unwrap();
+        client.unlocked(true, &mut state);
+        let slots = || Slot::new(ORIGIN, &host, &name, [42; 32], [53; 32]).unwrap();
+        client.bind(slots(), 120).unwrap();
+        let phone = slots();
+        let payload = |data: Json| Json::Array(vec![data, Json::Null, Json::Null]);
+        let ticket = state
+            .issue(Mode::Relay, ORIGIN, Some(name.clone()), 100)
+            .unwrap();
+        let boxed = phone
+            .seal_request(
+                "/v2/pair",
+                1,
+                [1; 16],
+                &payload(Json::object([("ticket", Json::from(ticket))])),
+            )
+            .unwrap();
+        wire.incoming.push_back(Json::Array(vec![
+            Json::from("http"),
+            Json::Int(1),
+            Json::from(name.as_str()),
+            Json::from("v2/pair"),
+            Json::from(""),
+            Json::from(boxed),
+            Json::from("test-agent"),
+        ]));
+        let mut desktop = FixtureDesktop::default();
+        assert!(client
+            .service_one(&mut wire, &mut state, &mut desktop, 101)
+            .unwrap());
+        let first = wire.sent.last().unwrap().as_array().unwrap().to_vec();
+        assert_eq!(first.get(2).and_then(Json::as_i64), Some(202));
+        let proof = phone
+            .open_response(
+                "/v2/pair",
+                1,
+                [1; 16],
+                202,
+                first.get(3).and_then(Json::as_str).unwrap(),
+            )
+            .unwrap();
+        assert!(state.decide(proof.str_at("id").unwrap(), true, true, 102));
+        let boxed = phone
+            .seal_request("/v2/pair", 2, [2; 16], &payload(proof))
+            .unwrap();
+        wire.incoming.push_back(Json::Array(vec![
+            Json::from("http"),
+            Json::Int(2),
+            Json::from(name.as_str()),
+            Json::from("v2/pair"),
+            Json::from(""),
+            Json::from(boxed),
+            Json::from("test-agent"),
+        ]));
+        assert!(client
+            .service_one(&mut wire, &mut state, &mut desktop, 103)
+            .unwrap());
+        let paired = wire.sent.last().unwrap().as_array().unwrap().to_vec();
+        assert_eq!(paired.get(2).and_then(Json::as_i64), Some(200));
+        let cookie = paired.get(4).and_then(Json::as_str).unwrap().to_owned();
+        wire.incoming.push_back(Json::Array(vec![
+            Json::from("open"),
+            Json::Int(3),
+            Json::from(name.as_str()),
+            Json::from("v2/control"),
+            Json::from(cookie.as_str()),
+            Json::Null,
+        ]));
+        assert!(client
+            .service_one(&mut wire, &mut state, &mut desktop, 104)
+            .unwrap());
+        let opened = wire.sent.last().unwrap().as_array().unwrap().to_vec();
+        assert_eq!(opened.first().and_then(Json::as_str), Some("data"));
+
+        let epoch = state.epoch();
+        client.identity_changed(&mut state);
+        assert_ne!(state.epoch(), epoch);
+        wire.incoming
+            .push_back(Json::Array(vec![Json::from("bound"), Json::Null]));
+        assert!(client
+            .service_one(&mut wire, &mut state, &mut desktop, 105)
+            .unwrap());
+        let stale = wire.sent.last().unwrap().as_array().unwrap();
+        assert_eq!(stale.first().and_then(Json::as_str), Some("close"));
+        assert_eq!(stale.get(1).and_then(Json::as_i64), Some(3));
+    }
+}
 fn data(response: &Response) -> Json {
     Json::parse_bytes(&response.body).unwrap()
 }

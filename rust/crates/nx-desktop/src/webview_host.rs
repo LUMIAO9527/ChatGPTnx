@@ -141,6 +141,12 @@ pub trait WebViewHost {
     fn load(&mut self, generation: u64, document: &HostedDocument) -> Result<(), WebViewError>;
     fn run_script(&mut self, script: &str) -> Result<(), WebViewError>;
     fn destroy(&mut self) -> Result<(), WebViewError>;
+
+    /// Advance the native window message loop once. Returning `false` means
+    /// the loop has exited. Hosts without a loop keep the default.
+    fn pump(&mut self) -> Result<bool, WebViewError> {
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -395,6 +401,10 @@ impl<H: WebViewHost> WebViewRuntime<H> {
             .ok_or_else(|| WebViewError::new("host_unavailable", "window loop not started"))?;
         acknowledge(self.host_mut())
             .map_err(|error| WebViewError::new("update_ack_failed", error.to_string()))?;
+        self.poll_background();
+        while self.host.pump()? {
+            self.poll_background();
+        }
         Ok(0)
     }
 

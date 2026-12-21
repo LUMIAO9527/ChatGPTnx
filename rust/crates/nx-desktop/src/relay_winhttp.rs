@@ -5,6 +5,11 @@ use std::ptr::{null, null_mut};
 use nx_vault::json::Json;
 
 use crate::relay_client::{authority, Wire};
+
+const QUEUE_CAPACITY: usize = 16;
+const RECEIVE_POLL_MS: i32 = 50;
+const BACKPRESSURE_SLEEP_MS: u64 = 10;
+
 pub(crate) struct RelayTask {
     pub client: crate::relay_client::Client<crate::relay_client::FileCounters>,
     pub origin: String,
@@ -27,8 +32,8 @@ impl RelayTask {
         use std::sync::{atomic::AtomicBool, mpsc, Arc};
         let client = Client::new(origin.clone(), host.clone(), FileCounters(counters));
         let auth = client.auth(&encode(&credential));
-        let (to_worker, outbound) = mpsc::sync_channel(4);
-        let (inbound, to_service) = mpsc::sync_channel(4);
+        let (to_worker, outbound) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let (inbound, to_service) = mpsc::sync_channel(QUEUE_CAPACITY);
         let alive = Arc::new(AtomicBool::new(true));
         let worker_alive = alive.clone();
         let endpoint = origin.clone();
@@ -145,24 +150,7 @@ fn run_worker(
     wire.send(auth)?;
     let mut frame_channels = std::collections::BTreeMap::new();
     while alive.load(Ordering::Acquire) {
-        while let Ok(record) = outbound.try_recv() {
-            if let Some([op, id, token, nonce]) = record.as_array() {
-                if op.as_str() == Some("attach-frame") {
-                    let id = id.as_i64().ok_or(io::ErrorKind::InvalidData)?;
-                    let token = token.as_str().ok_or(io::ErrorKind::InvalidData)?;
-                    let nonce = nonce.as_str().ok_or(io::ErrorKind::InvalidData)?;
-                    frame_channels
-                        .insert(id, start_frames(origin, inbound.clone(), id, token, nonce)?);
-                    continue;
-                }
-            }
-            if let Some([op, id]) = record.as_array() {
-                if op.as_str() == Some("close") {
-                    frame_channels.remove(&id.as_i64().ok_or(io::ErrorKind::InvalidData)?);
-                }
-            }
-            wire.send(&record)?;
-        }
+        drain_outbound(origin, &mut wire, &outbound, &inbound, &mut frame_channels)?;
         match wire.recv() {
             Ok(Some(record)) => {
                 if let Some([op, id]) = record.as_array() {
@@ -170,7 +158,15 @@ fn run_worker(
                         frame_channels.remove(&id.as_i64().ok_or(io::ErrorKind::InvalidData)?);
                     }
                 }
-                inbound.try_send(record).map_err(io::Error::other)?;
+                deliver_inbound(
+                    &inbound,
+                    record,
+                    alive,
+                    origin,
+                    &mut wire,
+                    &outbound,
+                    &mut frame_channels,
+                )?;
             }
             Ok(None) => break,
             Err(error) if error.raw_os_error() == Some(12002) => (),
@@ -178,6 +174,90 @@ fn run_worker(
         }
     }
     Ok(())
+}
+
+fn drain_outbound(
+    origin: &str,
+    wire: &mut Wss,
+    outbound: &std::sync::mpsc::Receiver<Json>,
+    inbound: &std::sync::mpsc::SyncSender<Json>,
+    frame_channels: &mut std::collections::BTreeMap<i64, std::sync::mpsc::Sender<()>>,
+) -> io::Result<()> {
+    while let Ok(record) = outbound.try_recv() {
+        if let Some([op, id, token, nonce]) = record.as_array() {
+            if op.as_str() == Some("attach-frame") {
+                let id = id.as_i64().ok_or(io::ErrorKind::InvalidData)?;
+                let token = token.as_str().ok_or(io::ErrorKind::InvalidData)?;
+                let nonce = nonce.as_str().ok_or(io::ErrorKind::InvalidData)?;
+                frame_channels.insert(id, start_frames(origin, inbound.clone(), id, token, nonce)?);
+                continue;
+            }
+        }
+        if let Some([op, id]) = record.as_array() {
+            if op.as_str() == Some("close") {
+                frame_channels.remove(&id.as_i64().ok_or(io::ErrorKind::InvalidData)?);
+            }
+        }
+        wire.send(&record)?;
+    }
+    Ok(())
+}
+
+/// Apply bounded backpressure instead of tearing down a healthy link when the
+/// service-side inbound queue is momentarily full. Control replies keep
+/// flowing through the outbound queue while the inbound queue drains.
+fn deliver_inbound(
+    inbound: &std::sync::mpsc::SyncSender<Json>,
+    mut record: Json,
+    alive: &std::sync::atomic::AtomicBool,
+    origin: &str,
+    wire: &mut Wss,
+    outbound: &std::sync::mpsc::Receiver<Json>,
+    frame_channels: &mut std::collections::BTreeMap<i64, std::sync::mpsc::Sender<()>>,
+) -> io::Result<()> {
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc::TrySendError;
+    loop {
+        if !alive.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        match inbound.try_send(record) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Disconnected(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "mobile inbound queue is closed",
+                ))
+            }
+            Err(TrySendError::Full(returned)) => {
+                record = returned;
+                drain_outbound(origin, wire, outbound, inbound, frame_channels)?;
+                std::thread::sleep(std::time::Duration::from_millis(BACKPRESSURE_SLEEP_MS));
+            }
+        }
+    }
+}
+
+fn enqueue_inbound(
+    inbound: &std::sync::mpsc::SyncSender<Json>,
+    record: Json,
+    keep_alive: impl Fn() -> bool,
+) -> bool {
+    use std::sync::mpsc::TrySendError;
+    let mut record = record;
+    loop {
+        if !keep_alive() {
+            return false;
+        }
+        match inbound.try_send(record) {
+            Ok(()) => return true,
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full(returned)) => {
+                record = returned;
+                std::thread::sleep(std::time::Duration::from_millis(BACKPRESSURE_SLEEP_MS));
+            }
+        }
+    }
 }
 
 fn start_frames(
@@ -208,9 +288,11 @@ fn start_frames(
                                 Json::Int(id),
                                 Json::from(encode(&raw)),
                             ]);
-                            inbound
-                                .try_send(record)
-                                .map_err(|_| io::ErrorKind::WouldBlock)?;
+                            if !enqueue_inbound(&inbound, record, || {
+                                cancellation.try_recv() == Err(TryRecvError::Empty)
+                            }) {
+                                break;
+                            }
                         }
                         Ok(None) => break,
                         Err(error) if error.raw_os_error() == Some(12002) => (),
@@ -220,7 +302,11 @@ fn start_frames(
                 Ok(())
             };
             let _ = run();
-            let _ = inbound.try_send(Json::Array(vec![Json::from("close"), Json::Int(id)]));
+            let _ = enqueue_inbound(
+                &inbound,
+                Json::Array(vec![Json::from("close"), Json::Int(id)]),
+                || cancellation.try_recv() == Err(TryRecvError::Empty),
+            );
         })?;
     Ok(stop)
 }
@@ -400,6 +486,15 @@ impl Wss {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             let socket = Handle::new(WinHttpWebSocketCompleteUpgrade(request.0, 0))?;
+            // Keep the receive call short so the worker can drain queued
+            // outbound control traffic promptly between polls.
+            check(WinHttpSetTimeouts(
+                session.0,
+                4000,
+                4000,
+                4000,
+                RECEIVE_POLL_MS,
+            ))?;
             Ok(Self {
                 socket,
                 _connection: connection,

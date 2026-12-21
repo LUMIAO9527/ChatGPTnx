@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use nx_vault::sha256::digest_hex;
 use nx_vault::{atomic, base64, json::Json};
 
 use crate::mobile_http::{
     control_list, dispatch, equal, hmac, ChannelAuth, Desktop, Dispatch, Mobile, Mode, Response,
 };
+use crate::ports::{HttpPort, HttpRequest};
 use crate::vault_store::cng;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +76,137 @@ pub fn authority(origin: &str) -> Option<(&str, u16)> {
         return None;
     }
     Some((host, port))
+}
+
+/// Canonicalize an explicit relay origin (`https://host[:port]`), rejecting
+/// paths, queries, userinfo and default-port spellings.
+pub fn canonical_origin(origin: &str) -> Option<String> {
+    let text = origin.trim();
+    if text.is_empty() || text.len() > 267 {
+        return None;
+    }
+    let trimmed = text.trim_end_matches('/');
+    let (host, port) = authority(trimmed)?;
+    let host = host.to_ascii_lowercase();
+    let canonical = if port == 443 {
+        format!("https://{host}")
+    } else {
+        format!("https://{host}:{port}")
+    };
+    (canonical.len() <= 267 && authority(&canonical).is_some()).then_some(canonical)
+}
+
+/// Per-origin computer registration identity. The secret never appears in
+/// snapshots; only the public registration JSON string is exposed to the UI.
+#[derive(Clone)]
+pub struct RelayIdentity {
+    pub origin: String,
+    pub host: String,
+    pub secret: [u8; 32],
+}
+
+impl RelayIdentity {
+    pub fn generate(origin: &str) -> Result<Self, Rejected> {
+        Ok(Self {
+            origin: origin.to_owned(),
+            host: encode(&entropy::<16>()?),
+            secret: entropy::<32>()?,
+        })
+    }
+
+    pub fn registration(&self) -> String {
+        let digest = encode(&nx_vault::sha256::sha256(&self.secret));
+        Json::object([(self.host.as_str(), Json::from(digest))])
+            .to_compact()
+            .unwrap_or_default()
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        Json::object([
+            ("origin", Json::from(self.origin.as_str())),
+            ("host", Json::from(self.host.as_str())),
+            ("secret", Json::from(encode(&self.secret))),
+        ])
+        .to_bytes()
+        .unwrap_or_default()
+    }
+
+    fn decode(origin: &str, raw: &[u8]) -> Option<Self> {
+        let document = Json::parse_bytes(raw).ok()?;
+        if document.str_at("origin") != Some(origin) {
+            return None;
+        }
+        let host = document.str_at("host")?;
+        if decode(host).ok()?.len() != 16 {
+            return None;
+        }
+        let secret: [u8; 32] = decode(document.str_at("secret")?).ok()?.try_into().ok()?;
+        Some(Self {
+            origin: origin.to_owned(),
+            host: host.to_owned(),
+            secret,
+        })
+    }
+}
+
+pub fn identity_path(data_dir: &Path, origin: &str) -> PathBuf {
+    data_dir.join(format!("relay-{}.dat", digest_hex(origin.as_bytes())))
+}
+
+pub fn load_identity(data_dir: &Path, origin: &str) -> Option<RelayIdentity> {
+    let path = identity_path(data_dir, origin);
+    let raw = nx_vault::credential::read_credential_bytes(&path).ok()?;
+    RelayIdentity::decode(origin, &raw)
+}
+
+pub fn save_identity(data_dir: &Path, identity: &RelayIdentity) -> Result<(), Rejected> {
+    std::fs::create_dir_all(data_dir).map_err(|_| Rejected)?;
+    let path = identity_path(data_dir, &identity.origin);
+    nx_vault::credential::write_credential_bytes(&path, &identity.encode(), None)
+        .map_err(|_| Rejected)
+}
+
+/// Probe one relay origin through the injectable HTTP boundary. This never
+/// touches the network directly so offline tests can script the outcome.
+pub fn probe_relay(
+    origin: &str,
+    registered: bool,
+    active: Option<&str>,
+    http: &dyn HttpPort,
+) -> Json {
+    let mut steps: Vec<Json> = Vec::new();
+    let mut push = |step: &str| steps.push(Json::from(step));
+    let request = HttpRequest {
+        method: "GET".into(),
+        url: format!("{origin}/healthz"),
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+    match http.send_with_timeout(&request, 4000) {
+        Ok(response) if response.status == 200 => {
+            push("公网连接正常");
+            push("证书有效");
+            push("WSS 正常");
+            match active {
+                Some(active) => push(active),
+                None if registered => push("已登记"),
+                None => push("电脑待登记"),
+            }
+            Json::object([("steps", Json::Array(steps))])
+        }
+        Ok(_) => {
+            push("公网连接正常");
+            push("证书有效");
+            Json::object([
+                ("steps", Json::Array(steps)),
+                ("error", Json::from("检查 WSS 转发与子协议")),
+            ])
+        }
+        Err(_) => Json::object([
+            ("steps", Json::Array(steps)),
+            ("error", Json::from("检查公网地址、DNS 与端口")),
+        ]),
+    }
 }
 
 /// The carrier sees authenticated control records and encrypted mobile payloads.

@@ -317,8 +317,14 @@ pub struct Service {
     mobile_pair: Option<Json>,
     mobile_private: Option<Json>,
     mobile_relay: String,
+    mobile_enabled: bool,
+    mobile_started: bool,
+    mobile_identity: Option<String>,
+    relay_identity: Option<crate::relay_client::RelayIdentity>,
     #[cfg(windows)]
     relay_task: Option<crate::relay_winhttp::RelayTask>,
+    #[cfg(windows)]
+    relay_retry_at: Option<std::time::Instant>,
     ports: Ports,
     revision: u64,
     settings: Json,
@@ -413,6 +419,32 @@ fn private_listener(data: Option<&Json>) -> std::io::Result<crate::mobile_ws::Li
     )
 }
 
+fn relay_identity_in(
+    store: Option<&Store>,
+    cached: &mut Option<crate::relay_client::RelayIdentity>,
+    origin: &str,
+    create: bool,
+) -> Option<crate::relay_client::RelayIdentity> {
+    if let Some(identity) = cached.as_ref().filter(|identity| identity.origin == origin) {
+        return Some(identity.clone());
+    }
+    if let Some(identity) =
+        store.and_then(|store| crate::relay_client::load_identity(store.data_dir(), origin))
+    {
+        *cached = Some(identity.clone());
+        return Some(identity);
+    }
+    if !create {
+        return None;
+    }
+    let identity = crate::relay_client::RelayIdentity::generate(origin).ok()?;
+    if let Some(store) = store {
+        crate::relay_client::save_identity(store.data_dir(), &identity).ok()?;
+    }
+    *cached = Some(identity.clone());
+    Some(identity)
+}
+
 impl crate::mobile_http::Desktop for Service {
     fn snapshot(&mut self) -> Json {
         let current = self
@@ -478,8 +510,14 @@ impl Service {
             mobile_pair: None,
             mobile_private: None,
             mobile_relay: String::new(),
+            mobile_enabled: false,
+            mobile_started: false,
+            mobile_identity: None,
+            relay_identity: None,
             #[cfg(windows)]
             relay_task: None,
+            #[cfg(windows)]
+            relay_retry_at: None,
             revision: 0,
             settings,
             view: "home".to_owned(),
@@ -520,6 +558,7 @@ impl Service {
         self.pauses.set_continuation_paused(self.recovery_needed);
         self.pauses.set_remote_input_paused(self.recovery_needed);
         self.store = Some(store);
+        self.load_mobile_state();
         self
     }
 
@@ -1166,8 +1205,160 @@ impl Service {
         Ok(())
     }
 
-    /// Drain the bounded listener queue on the service's owning thread.
+    fn ensure_mobile(&mut self) -> Option<()> {
+        if self.mobile.is_none() {
+            let key = crate::relay_client::entropy::<32>().ok()?;
+            let mut mobile = crate::mobile_http::Mobile::new(key);
+            mobile.enforce_screen_gate();
+            mobile.enabled = self.mobile_enabled;
+            self.mobile = Some(mobile);
+        }
+        Some(())
+    }
+
+    fn load_mobile_state(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let path = store.data_dir().join("mobile.json");
+        let Ok(raw) = std::fs::read(path) else {
+            return;
+        };
+        if raw.len() > 8192 {
+            return;
+        }
+        let Ok(document) = Json::parse_bytes(&raw) else {
+            return;
+        };
+        if let Some(enabled) = document.bool_at("enabled") {
+            self.mobile_enabled = enabled;
+        }
+        if let Some(url) = document.str_at("relay_url") {
+            self.mobile_relay = crate::relay_client::canonical_origin(url).unwrap_or_default();
+        }
+        if let Some(private) = document.get("private") {
+            if private.is_null() {
+                self.mobile_private = None;
+            } else if private.as_object().is_some() {
+                self.mobile_private = Some(private.clone());
+            }
+        }
+    }
+
+    fn save_mobile_state(&self) -> Result<(), ()> {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(());
+        };
+        let path = store.data_dir().join("mobile.json");
+        let bytes = Json::object([
+            ("enabled", Json::Bool(self.mobile_enabled)),
+            ("relay_url", Json::from(self.mobile_relay.as_str())),
+            ("private", self.mobile_private.clone().unwrap_or(Json::Null)),
+        ])
+        .to_bytes()
+        .map_err(|_| ())?;
+        std::fs::create_dir_all(store.data_dir()).map_err(|_| ())?;
+        store.write_raw_private(&path, &bytes).map_err(|_| ())
+    }
+
+    fn restore_mobile_routes(&mut self) {
+        use crate::mobile_http::Mode;
+        if !self.mobile.as_ref().is_some_and(|mobile| mobile.enabled) {
+            return;
+        }
+        if self.store.is_some() {
+            self.recheck_wifi();
+            if !self
+                .mobile_listeners
+                .iter()
+                .any(|route| route.mode == Mode::Private)
+                && self.mobile_private.is_some()
+            {
+                if let Ok(listener) = private_listener(self.mobile_private.as_ref()) {
+                    let _ = self.attach_mobile_listener(listener);
+                }
+            }
+        }
+        #[cfg(windows)]
+        self.ensure_relay_attached();
+        self.mobile_started = true;
+    }
+
+    fn relay_identity_for(
+        &mut self,
+        origin: &str,
+        create: bool,
+    ) -> Option<crate::relay_client::RelayIdentity> {
+        relay_identity_in(
+            self.store.as_ref(),
+            &mut self.relay_identity,
+            origin,
+            create,
+        )
+    }
+
+    fn relay_registration(&mut self) -> String {
+        if self.mobile_relay.is_empty() {
+            return String::new();
+        }
+        let origin = self.mobile_relay.clone();
+        self.relay_identity_for(&origin, false)
+            .map(|identity| identity.registration())
+            .unwrap_or_default()
+    }
+
+    #[cfg(windows)]
+    fn ensure_relay_attached(&mut self) {
+        if self.mobile_relay.is_empty()
+            || !self.mobile.as_ref().is_some_and(|mobile| mobile.enabled)
+            || self.store.is_none()
+        {
+            return;
+        }
+        if let Some(link) = self.relay_task.as_ref() {
+            if link.origin == self.mobile_relay {
+                return;
+            }
+            self.relay_task = None;
+        }
+        if self
+            .relay_retry_at
+            .is_some_and(|at| std::time::Instant::now() < at)
+        {
+            return;
+        }
+        let origin = self.mobile_relay.clone();
+        let Some(identity) = self.relay_identity_for(&origin, false) else {
+            return;
+        };
+        if self
+            .attach_relay(origin, identity.host, identity.secret)
+            .is_err()
+        {
+            self.relay_retry_at =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        }
+    }
+
+    /// Drain the bounded listener queue and relay link on the service's
+    /// owning thread. Safe to call from a background poll before any bridge
+    /// dispatch has initialized the mobile state.
     pub fn poll_mobile(&mut self) {
+        let should_run =
+            self.mobile.is_some() || !self.mobile_listeners.is_empty() || self.mobile_enabled;
+        if !should_run {
+            return;
+        }
+        if self.ensure_mobile().is_none() {
+            return;
+        }
+        if self.mobile.as_ref().is_some_and(|mobile| mobile.enabled) {
+            if !self.mobile_started {
+                self.restore_mobile_routes();
+            }
+            #[cfg(windows)]
+            self.ensure_relay_attached();
+        }
         let Some(mut mobile) = self.mobile.take() else {
             return;
         };
@@ -1180,16 +1371,29 @@ impl Service {
             .as_ref()
             .and_then(|store| nx_vault::credential::identity(store.auth_path()))
             .and_then(|(email, account)| Some(format!("{}|{}", email?, account?)));
+        let identity_changed = self
+            .mobile_identity
+            .as_deref()
+            .is_some_and(|previous| previous != identity.as_deref().unwrap_or(""));
+        self.mobile_identity = Some(identity.clone().unwrap_or_default());
         mobile.observe(identity.as_deref().unwrap_or_default(), now);
-        let pending = self.mobile_listeners.iter().find_map(|listener| {
-            Some((listener.receive()?, listener.mode, listener.origin.clone()))
-        });
         if !unlocked {
             mobile.revoke_control();
         }
         #[cfg(windows)]
-        self.poll_relay(&mut mobile, now, unlocked);
-        if let Some((incoming, mode, origin)) = pending {
+        self.poll_relay(&mut mobile, now, unlocked, identity_changed);
+        #[cfg(not(windows))]
+        if identity_changed {
+            mobile.revoke_control();
+        }
+        for _ in 0..4 {
+            let Some((incoming, mode, origin)) =
+                self.mobile_listeners.iter().find_map(|listener| {
+                    Some((listener.receive()?, listener.mode, listener.origin.clone()))
+                })
+            else {
+                break;
+            };
             if std::time::Instant::now() < incoming.deadline {
                 let response = crate::mobile_http::handle(
                     &mut mobile,
@@ -1215,28 +1419,36 @@ impl Service {
         host: String,
         credential: [u8; 32],
     ) -> std::io::Result<()> {
-        if crate::relay_client::authority(&origin).is_none() {
-            return Err(std::io::ErrorKind::InvalidInput.into());
+        let origin = crate::relay_client::canonical_origin(&origin)
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        let counters = {
+            let store = self
+                .store
+                .as_ref()
+                .ok_or(std::io::ErrorKind::NotConnected)?;
+            store.data_dir().join("relay-sequence.json")
+        };
+        if self.ensure_mobile().is_none() {
+            return Err(std::io::Error::other("mobile state unavailable"));
         }
-        let store = self
-            .store
-            .as_ref()
-            .ok_or(std::io::ErrorKind::NotConnected)?;
-        let counters = store.data_dir().join("relay-sequence.json");
-        self.remote_connection(&[Json::from("status")]);
         self.revoke_mobile_control();
-        self.relay_task = Some(crate::relay_winhttp::RelayTask::start(
-            origin.clone(),
-            host,
-            credential,
-            counters,
-        )?);
+        let task =
+            crate::relay_winhttp::RelayTask::start(origin.clone(), host, credential, counters)?;
+        self.relay_task = Some(task);
         self.mobile_relay = origin;
+        self.relay_retry_at = None;
         Ok(())
     }
 
     #[cfg(windows)]
-    fn poll_relay(&mut self, mobile: &mut crate::mobile_http::Mobile, now: u64, unlocked: bool) {
+    fn poll_relay(
+        &mut self,
+        mobile: &mut crate::mobile_http::Mobile,
+        now: u64,
+        unlocked: bool,
+        identity_changed: bool,
+    ) {
+        let retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
         let Some(mut link) = self.relay_task.take() else {
             return;
         };
@@ -1246,9 +1458,13 @@ impl Service {
             if self.mobile_pair.as_ref().and_then(|row| row.str_at("mode")) == Some("relay") {
                 self.mobile_pair = None;
             }
+            self.relay_retry_at = retry_at;
             return;
         }
         link.client.unlocked(unlocked, mobile);
+        if identity_changed {
+            link.client.identity_changed(mobile);
+        }
         if link
             .client
             .stale_channels()
@@ -1256,15 +1472,17 @@ impl Service {
             .any(|record| !link.send(record))
         {
             link.client.disconnect(mobile);
+            self.relay_retry_at = retry_at;
             return;
         }
-        for _ in 0..4 {
+        for _ in 0..8 {
             let Some(record) = link.receive() else { break };
             let values = record.as_array().unwrap_or_default();
             let op = values.first().and_then(Json::as_str);
             if op == Some("ready") {
                 if link.client.ready(&record).is_err() {
                     link.client.disconnect(mobile);
+                    self.relay_retry_at = retry_at;
                     return;
                 }
                 continue;
@@ -1283,11 +1501,13 @@ impl Service {
                 Ok(replies) => {
                     if replies.into_iter().any(|reply| !link.send(reply)) {
                         link.client.disconnect(mobile);
+                        self.relay_retry_at = retry_at;
                         return;
                     }
                 }
                 Err(_) => {
                     link.client.disconnect(mobile);
+                    self.relay_retry_at = retry_at;
                     return;
                 }
             }
@@ -1296,9 +1516,21 @@ impl Service {
             self.relay_task = Some(link);
         } else {
             link.client.disconnect(mobile);
+            self.relay_retry_at = retry_at;
         }
     }
     pub fn revoke_mobile_control(&mut self) {
+        if let Some(mobile) = self.mobile.as_mut() {
+            mobile.revoke_control();
+        }
+    }
+
+    fn revoke_for_identity_change(&mut self) {
+        #[cfg(windows)]
+        if let (Some(mobile), Some(link)) = (self.mobile.as_mut(), self.relay_task.as_mut()) {
+            link.client.identity_changed(mobile);
+            return;
+        }
         if let Some(mobile) = self.mobile.as_mut() {
             mobile.revoke_control();
         }
@@ -1361,191 +1593,275 @@ impl Service {
                 Err(_) => error_result("invalid_or_unavailable_private_route"),
             };
         }
-        if self.mobile.is_none() {
-            let Ok(key) = crate::relay_client::entropy() else {
-                return error_result("mobile_random_unavailable");
+        if action == "test-relay" {
+            let raw = text("relay_url");
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Json::object([("error", Json::from("官方中继待开通"))]);
+            }
+            let Some(origin) = crate::relay_client::canonical_origin(trimmed) else {
+                return Json::object([("error", Json::from("请检查 HTTPS 来源及电脑凭据"))]);
             };
-            let mut mobile = crate::mobile_http::Mobile::new(key);
-            mobile.enforce_screen_gate();
-            self.mobile = Some(mobile);
+            let registered = self.relay_identity_for(&origin, false).is_some();
+            #[cfg(windows)]
+            let active = self
+                .relay_task
+                .as_ref()
+                .filter(|link| link.origin == origin)
+                .map(|link| {
+                    if link.client.is_ready() {
+                        "已登记"
+                    } else {
+                        "请检查当前登记状态"
+                    }
+                });
+            #[cfg(not(windows))]
+            let active: Option<&str> = None;
+            return crate::relay_client::probe_relay(
+                &origin,
+                registered,
+                active,
+                &*self.ports.http,
+            );
+        }
+        if self.ensure_mobile().is_none() {
+            return error_result("mobile_random_unavailable");
         }
         let now = self.mobile_now();
-        let starts = action == "enter"
-            || (action == "recheck" && self.mobile.as_ref().is_some_and(|mobile| mobile.enabled));
-        if starts && self.store.is_some() {
-            self.recheck_wifi();
-            if !self
-                .mobile_listeners
-                .iter()
-                .any(|route| route.mode == Mode::Private)
-                && self.mobile_private.is_some()
-            {
-                if let Ok(listener) = private_listener(self.mobile_private.as_ref()) {
-                    let _ = self.attach_mobile_listener(listener);
-                }
-            }
+        if action == "pair"
+            && text("mode") == "relay"
+            && self.mobile.as_ref().is_some_and(|mobile| mobile.enabled)
+        {
+            #[cfg(windows)]
+            self.ensure_relay_attached();
         }
-        let mobile = self.mobile.as_mut().unwrap();
         let mut error = "";
-        match action {
-            "status" | "recheck" => (),
-            "enter" => mobile.enabled = true,
-            "close" | "clear" => {
-                mobile.cancel();
-                self.mobile_pair = None;
-            }
-            "toggle" => {
-                mobile.enabled = !mobile.enabled;
-                mobile.cancel();
-                mobile.revoke_control();
-                self.mobile_pair = None;
-                if !mobile.enabled {
-                    self.mobile_listeners.clear();
-                    self.wifi_adapter = None;
-                    #[cfg(windows)]
-                    {
-                        self.relay_task = None;
+        let mut persist_state = false;
+        let mut attach_relay = false;
+        let mut restore_routes = false;
+        {
+            let mobile = self.mobile.as_mut().unwrap();
+            match action {
+                "status" => (),
+                "recheck" => {
+                    if mobile.enabled {
+                        restore_routes = true;
                     }
                 }
-            }
-            "stop" => mobile.revoke_control(),
-            "pair" => {
-                mobile.cancel();
-                self.mobile_pair = None;
-                #[cfg(windows)]
-                if text("mode") == "relay" {
-                    let issuing = mobile.available()
-                        && self
-                            .relay_task
-                            .as_mut()
-                            .is_some_and(|link| link.pair(mobile, now).is_ok());
-                    if !issuing {
+                "enter" => {
+                    mobile.enabled = true;
+                    restore_routes = true;
+                    persist_state = true;
+                }
+                "close" | "clear" => {
+                    mobile.cancel();
+                    self.mobile_pair = None;
+                }
+                "toggle" => {
+                    mobile.enabled = !mobile.enabled;
+                    mobile.cancel();
+                    mobile.revoke_control();
+                    self.mobile_pair = None;
+                    if !mobile.enabled {
+                        self.mobile_listeners.clear();
+                        self.wifi_adapter = None;
+                        self.mobile_started = false;
+                        #[cfg(windows)]
+                        {
+                            self.relay_task = None;
+                            self.relay_retry_at = None;
+                        }
+                    } else {
+                        restore_routes = true;
+                    }
+                    persist_state = true;
+                }
+                "stop" => mobile.revoke_control(),
+                "pair" => {
+                    mobile.cancel();
+                    self.mobile_pair = None;
+                    #[cfg(windows)]
+                    if text("mode") == "relay" {
+                        let issuing = mobile.available()
+                            && self
+                                .relay_task
+                                .as_mut()
+                                .is_some_and(|link| link.pair(mobile, now).is_ok());
+                        if !issuing {
+                            error = "route_unavailable";
+                        }
+                    }
+                    if let Some(listener) = self
+                        .mobile_listeners
+                        .iter()
+                        .find(|listener| listener.mode.name() == text("mode"))
+                    {
+                        if let Some(secret) =
+                            mobile.issue(listener.mode, &listener.origin, None, now)
+                        {
+                            self.mobile_pair = Some(Json::object([
+                                ("mode", Json::from(listener.mode.name())),
+                                (
+                                    "url",
+                                    Json::from(format!("{}/#pair={secret}", listener.origin)),
+                                ),
+                                ("qr", Json::from("")),
+                                ("expiresAt", Json::Int(now.saturating_add(120) as i64)),
+                            ]));
+                        }
+                    }
+                    if self.mobile_pair.is_none() && (text("mode") != "relay" || !mobile.pairing())
+                    {
                         error = "route_unavailable";
                     }
                 }
-                if let Some(listener) = self
-                    .mobile_listeners
-                    .iter()
-                    .find(|listener| listener.mode.name() == text("mode"))
-                {
-                    if let Some(secret) = mobile.issue(listener.mode, &listener.origin, None, now) {
-                        self.mobile_pair = Some(Json::object([
-                            ("mode", Json::from(listener.mode.name())),
-                            (
-                                "url",
-                                Json::from(format!("{}/#pair={secret}", listener.origin)),
-                            ),
-                            ("qr", Json::from("")),
-                            ("expiresAt", Json::Int(now.saturating_add(120) as i64)),
-                        ]));
+                "allow" | "deny" => {
+                    if !mobile.decide(text("id"), action == "allow", true, now) {
+                        error = "pairing_unavailable";
                     }
                 }
-                if self.mobile_pair.is_none() && (text("mode") != "relay" || !mobile.pairing()) {
-                    error = "route_unavailable";
-                }
-            }
-            "allow" | "deny" => {
-                if !mobile.decide(text("id"), action == "allow", true, now) {
-                    error = "pairing_unavailable";
-                }
-            }
-            "rename" => {
-                if !mobile.rename(text("deviceId"), text("name")) {
-                    error = "invalid_device";
-                }
-            }
-            "revoke" => {
-                if !mobile.revoke(text("deviceId")) {
-                    error = "invalid_device";
-                }
-            }
-            "configure-relay" => {
-                let url = text("relay_url").trim_end_matches('/');
-                if url.is_empty() || crate::relay_client::authority(url).is_some() {
-                    self.mobile_relay = url.into();
-                    #[cfg(windows)]
-                    {
-                        self.relay_task = None;
+                "rename" => {
+                    if !mobile.rename(text("deviceId"), text("name")) {
+                        error = "invalid_device";
                     }
-                    mobile.revoke_control();
-                    mobile.cancel();
-                    self.mobile_pair = None;
-                } else {
-                    error = "invalid_relay_url";
                 }
-            }
-            "configure-private" => {
-                if text("id").is_empty() {
-                    self.mobile_private = None;
-                    mobile.cancel_mode(Mode::Private);
-                    mobile.revoke_control();
-                    self.mobile_listeners
-                        .retain(|route| route.mode != Mode::Private);
-                } else {
-                    let listener = private_listener(data);
-                    match listener {
-                        Ok(listener) => {
-                            mobile.cancel_mode(Mode::Private);
-                            mobile.revoke_control();
-                            self.mobile_pair = None;
-                            self.mobile_private = data.cloned();
-                            self.mobile_listeners
-                                .retain(|existing| existing.mode != listener.mode);
-                            if mobile.enabled {
-                                match crate::mobile_listener::ListenerTask::start(listener) {
-                                    Ok(listener) => self.mobile_listeners.push(listener),
-                                    Err(_) => error = "private_route_unavailable",
-                                }
-                            }
+                "revoke" => {
+                    if !mobile.revoke(text("deviceId")) {
+                        error = "invalid_device";
+                    }
+                }
+                "configure-relay" => {
+                    let url = text("relay_url").trim().trim_end_matches('/');
+                    if url.is_empty() {
+                        self.mobile_relay.clear();
+                        self.relay_identity = None;
+                        #[cfg(windows)]
+                        {
+                            self.relay_task = None;
+                            self.relay_retry_at = None;
                         }
-                        Err(_) => error = "invalid_or_unavailable_private_route",
+                        mobile.revoke_control();
+                        mobile.cancel();
+                        self.mobile_pair = None;
+                        persist_state = true;
+                    } else if let Some(origin) = crate::relay_client::canonical_origin(url) {
+                        if relay_identity_in(
+                            self.store.as_ref(),
+                            &mut self.relay_identity,
+                            &origin,
+                            true,
+                        )
+                        .is_some()
+                        {
+                            self.mobile_relay = origin;
+                            #[cfg(windows)]
+                            {
+                                self.relay_task = None;
+                                self.relay_retry_at = None;
+                            }
+                            mobile.revoke_control();
+                            mobile.cancel();
+                            self.mobile_pair = None;
+                            persist_state = true;
+                            attach_relay = true;
+                        } else {
+                            error = "invalid_relay_url";
+                        }
+                    } else {
+                        error = "invalid_relay_url";
                     }
                 }
+                "configure-private" => {
+                    if text("id").is_empty() {
+                        self.mobile_private = None;
+                        mobile.cancel_mode(Mode::Private);
+                        mobile.revoke_control();
+                        self.mobile_listeners
+                            .retain(|route| route.mode != Mode::Private);
+                        persist_state = true;
+                    } else {
+                        let listener = private_listener(data);
+                        match listener {
+                            Ok(listener) => {
+                                mobile.cancel_mode(Mode::Private);
+                                mobile.revoke_control();
+                                self.mobile_pair = None;
+                                self.mobile_private = data.cloned();
+                                self.mobile_listeners
+                                    .retain(|existing| existing.mode != listener.mode);
+                                if mobile.enabled {
+                                    match crate::mobile_listener::ListenerTask::start(listener) {
+                                        Ok(listener) => self.mobile_listeners.push(listener),
+                                        Err(_) => error = "private_route_unavailable",
+                                    }
+                                }
+                                persist_state = true;
+                            }
+                            Err(_) => error = "invalid_or_unavailable_private_route",
+                        }
+                    }
+                }
+                _ => error = "unknown_remote_action",
             }
-            _ => error = "unknown_remote_action",
         }
-        if self
-            .mobile_pair
-            .as_ref()
-            .and_then(|row| row.int_at("expiresAt"))
-            .is_some_and(|end| end <= now as i64)
-            || !mobile.pairing()
-        {
-            self.mobile_pair = None;
+        self.mobile_enabled = self.mobile.as_ref().is_some_and(|mobile| mobile.enabled);
+        if restore_routes && self.mobile_enabled {
+            self.mobile_started = false;
+            self.restore_mobile_routes();
+        } else if attach_relay && self.mobile_enabled && !self.mobile_relay.is_empty() {
+            #[cfg(windows)]
+            self.ensure_relay_attached();
         }
-        #[cfg(windows)]
-        let (relay_ready, relay_issuing) =
-            self.relay_task.as_ref().map_or((false, false), |link| {
-                (
-                    link.client.is_ready(),
-                    link.pair_ack.is_some() && mobile.pairing(),
-                )
-            });
-        #[cfg(not(windows))]
-        let (relay_ready, relay_issuing) = (false, false);
+        if persist_state {
+            let _ = self.save_mobile_state();
+        }
+        let registration = self.relay_registration();
+        let (enabled, pending, devices, relay_ready, relay_issuing) = {
+            let mobile = self.mobile.as_mut().unwrap();
+            if self
+                .mobile_pair
+                .as_ref()
+                .and_then(|row| row.int_at("expiresAt"))
+                .is_some_and(|end| end <= now as i64)
+                || !mobile.pairing()
+            {
+                self.mobile_pair = None;
+            }
+            #[cfg(windows)]
+            let (relay_ready, relay_issuing) =
+                self.relay_task.as_ref().map_or((false, false), |link| {
+                    (
+                        link.client.is_ready(),
+                        link.pair_ack.is_some() && mobile.pairing(),
+                    )
+                });
+            #[cfg(not(windows))]
+            let (relay_ready, relay_issuing) = (false, false);
+            (
+                mobile.enabled,
+                mobile.pending(now),
+                mobile.devices(now),
+                relay_ready,
+                relay_issuing,
+            )
+        };
+        let preferred_mode = self
+            .mobile_listeners
+            .first()
+            .map_or("wifi", |listener| listener.mode.name());
         let ready = |mode: Mode| {
             self.mobile_listeners
                 .iter()
                 .any(|listener| listener.mode == mode)
         };
+        let pair = self.mobile_pair.clone().unwrap_or(Json::Null);
         Json::object([
-            ("enabled", Json::Bool(mobile.enabled)),
+            ("enabled", Json::Bool(enabled)),
             (
                 "desktop",
-                Json::from(if mobile.enabled {
-                    "connected"
-                } else {
-                    "paused"
-                }),
+                Json::from(if enabled { "connected" } else { "paused" }),
             ),
-            (
-                "preferred_mode",
-                Json::from(
-                    self.mobile_listeners
-                        .first()
-                        .map_or("wifi", |listener| listener.mode.name()),
-                ),
-            ),
+            ("preferred_mode", Json::from(preferred_mode)),
             (
                 "routes",
                 Json::object([
@@ -1573,18 +1889,18 @@ impl Service {
             ),
             ("private", self.mobile_private.clone().unwrap_or(Json::Null)),
             ("relay_url", Json::from(self.mobile_relay.as_str())),
-            ("registration", Json::Null),
+            ("registration", Json::from(registration)),
             ("issuing", Json::Bool(relay_issuing)),
-            ("pair", self.mobile_pair.clone().unwrap_or(Json::Null)),
-            ("pending", mobile.pending(now)),
-            ("devices", mobile.devices(now)),
+            ("pair", pair),
+            ("pending", pending),
+            ("devices", devices),
             ("sharing", Json::Null),
             ("alert", Json::Bool(false)),
             ("error", Json::from(error)),
             ("stopSave", Json::from("")),
             (
                 "pairingReady",
-                Json::Bool(mobile.enabled && (!self.mobile_listeners.is_empty() || relay_ready)),
+                Json::Bool(enabled && (!self.mobile_listeners.is_empty() || relay_ready)),
             ),
             ("deviceManagementReady", Json::Bool(true)),
         ])
@@ -2130,7 +2446,7 @@ impl Service {
         request.continuation_dir = Some(store.data_dir().to_path_buf());
 
         // Pause continuation and remote input for the whole switch window.
-        self.revoke_mobile_control();
+        self.revoke_for_identity_change();
         self.pauses.begin_switch();
         self.switching = true;
         let result = account_switch::switch_account(
