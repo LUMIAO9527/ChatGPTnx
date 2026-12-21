@@ -1,11 +1,8 @@
-use crate::remote_media_channel::{window_id, MediaChannels};
+use crate::remote_media_channel::{window_id, ChannelLease, MediaChannels};
 use nx_vault::{base64, json::Json, sha256::sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Weak,
-};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 const LIMIT: usize = 8192;
 const MAX_AGE: u64 = 400 * 86400;
@@ -237,7 +234,7 @@ struct Session {
     end: u64,
     seen: u64,
     results: VecDeque<(String, Json)>,
-    channels: BTreeMap<&'static str, Weak<AtomicBool>>,
+    channels: BTreeMap<&'static str, Weak<ChannelLease>>,
 }
 impl Session {
     fn revoke_channels(&mut self) {
@@ -245,7 +242,7 @@ impl Session {
             .into_values()
             .filter_map(|lease| lease.upgrade())
         {
-            lease.store(false, Ordering::Release);
+            lease.revoke();
         }
     }
 }
@@ -264,7 +261,7 @@ pub(crate) struct Channel {
 }
 
 pub(crate) struct ChannelAuth {
-    lease: Arc<AtomicBool>,
+    lease: Arc<ChannelLease>,
     csrf: String,
     owner: String,
     write: bool,
@@ -272,7 +269,7 @@ pub(crate) struct ChannelAuth {
 
 impl ChannelAuth {
     pub fn live(&self) -> bool {
-        self.lease.load(Ordering::Acquire)
+        self.lease.live()
     }
 
     pub(crate) fn connect(
@@ -588,11 +585,15 @@ impl Mobile {
         let session = self.sessions.get_mut(&sha256(secret.as_bytes()))?;
         if session.mode != mode
             || session.scope != scope
-            || session.channels.get(name).and_then(Weak::upgrade).is_some()
+            || session
+                .channels
+                .get(name)
+                .and_then(Weak::upgrade)
+                .is_some_and(|lease| lease.live())
         {
             return None;
         }
-        let lease = Arc::new(AtomicBool::new(true));
+        let lease = Arc::new(ChannelLease::new());
         session.channels.insert(name, Arc::downgrade(&lease));
         session.seen = now;
         Some(ChannelAuth {

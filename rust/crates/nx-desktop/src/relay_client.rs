@@ -252,11 +252,20 @@ impl<C: Counters> Client<C> {
         for reply in self.record(&record, mobile, desktop, now)? {
             wire.send(&reply)?;
         }
-        self.poll_media(|record| wire.send(&record))?;
+        self.poll_media(|record, permit| match permit {
+            Some(permit) => permit.write(|| wire.send(&record)),
+            None => wire.send(&record),
+        })?;
         Ok(true)
     }
 
-    pub fn poll_media(&mut self, mut send: impl FnMut(Json) -> io::Result<()>) -> io::Result<()> {
+    pub(crate) fn poll_media(
+        &mut self,
+        mut send: impl FnMut(
+            Json,
+            Option<crate::remote_media_channel::DeliveryPermit>,
+        ) -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut closed = Vec::new();
         for (&id, channel) in &mut self.channels {
             if channel.control || channel.rx == 0 {
@@ -269,33 +278,39 @@ impl<C: Counters> Client<C> {
                 .slots
                 .get(&channel.slot)
                 .ok_or(io::ErrorKind::InvalidData)?;
-            let mut sent = false;
+            let mut queued = None;
             if !channel.auth.live()
                 || channel.deadline <= Instant::now()
                 || channel.tx >= MAX_SEQ
                 || connection
-                    .deliver(|payload| {
+                    .deliver(|payload, permit| {
                         let ciphertext = channel
                             .encrypt(slot, payload)
                             .map_err(|_| io::ErrorKind::InvalidData)?;
-                        send(Json::Array(vec![
-                            Json::from("frame-data"),
-                            Json::Int(id),
-                            Json::from(ciphertext),
-                        ]))?;
-                        sent = true;
+                        queued = Some((
+                            Json::Array(vec![
+                                Json::from("frame-data"),
+                                Json::Int(id),
+                                Json::from(ciphertext),
+                            ]),
+                            permit,
+                        ));
                         Ok(())
                     })
                     .is_err()
             {
                 closed.push(id);
-            } else if sent {
-                channel.tx += 1;
+            } else if let Some((record, permit)) = queued {
+                if send(record, Some(permit)).is_ok() {
+                    channel.tx += 1;
+                } else {
+                    closed.push(id);
+                }
             }
         }
         for id in closed {
             self.channels.remove(&id);
-            send(close(id))?;
+            send(close(id), None)?;
         }
         Ok(())
     }

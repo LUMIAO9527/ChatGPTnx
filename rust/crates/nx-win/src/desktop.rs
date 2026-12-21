@@ -18,6 +18,7 @@ extern "system" {
 extern "system" {
     fn EnumWindows(callback: unsafe extern "system" fn(isize, isize) -> i32, data: isize) -> i32;
     fn GetShellWindow() -> isize;
+    fn GetAncestor(hwnd: isize, flags: u32) -> isize;
     fn GetDesktopWindow() -> isize;
     fn IsWindowVisible(hwnd: isize) -> i32;
     fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
@@ -38,6 +39,19 @@ pub fn monotonic_qpc_us() -> u64 {
     (ticks as i128 * 1_000_000 / hz as i128) as u64
 }
 pub struct Desktop;
+impl Desktop {
+    pub(crate) fn entry(hwnd: isize) -> Option<WindowEntry> {
+        let mut entries = Vec::<WindowEntry>::new();
+        // SAFETY: restrict lookup to one top-level HWND and pass the same
+        // writable storage used by the synchronous enumeration callback.
+        unsafe {
+            if hwnd != 0 && GetAncestor(hwnd, 2) == hwnd {
+                visit(hwnd, &mut entries as *mut _ as isize);
+            }
+        }
+        entries.pop()
+    }
+}
 impl WindowCatalog for Desktop {
     fn enumerate(&self) -> io::Result<Vec<WindowEntry>> {
         let mut entries = Vec::<WindowEntry>::new();

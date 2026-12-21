@@ -91,6 +91,10 @@ impl<C: Default> Lifecycle<C> {
             .map_err(|_| invalid())
     }
 
+    pub fn target_rev(&self) -> Option<u64> {
+        self.session.as_ref().map(Session::target_rev)
+    }
+
     pub fn active(&self) -> bool {
         self.session.is_some()
     }
@@ -160,6 +164,7 @@ impl<C: Default> Lifecycle<C> {
                 epoch: e,
                 target_rev,
             } if e == epoch && session.switch_target().map_err(|_| invalid())? == target_rev => {
+                self.pending = None;
                 if self.external {
                     return Ok(Some(msg));
                 }
@@ -170,6 +175,15 @@ impl<C: Default> Lifecycle<C> {
                 proof,
                 stage: Stage::Presented,
             } if self.pending == Some(proof) => proof.seq.checked_add(1).ok_or_else(invalid)?,
+            Message::Ack {
+                proof,
+                stage: Stage::Presented,
+            } if proof.session_epoch == epoch && proof.target_rev < session.target_rev() => {
+                return Ok(Some(Message::Ack {
+                    proof,
+                    stage: Stage::Received,
+                }));
+            }
             Message::Input(i) => {
                 let stage = if session.accept_input(i, now).is_ok() {
                     Stage::InputExecuted

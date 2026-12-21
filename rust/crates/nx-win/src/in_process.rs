@@ -1,6 +1,6 @@
 //! In-process Windows Graphics Capture. All COM objects stay on their creating thread.
 
-use crate::{CaptureSource, Desktop, WindowCatalog, WindowId};
+use crate::{CaptureSource, Desktop, WindowId};
 use std::{
     ffi::c_void,
     io,
@@ -300,11 +300,7 @@ impl WgcSource {
 }
 
 pub fn verify_window(target: WindowId) -> io::Result<()> {
-    if Desktop
-        .enumerate()?
-        .iter()
-        .any(|window| window.id == target)
-    {
+    if Desktop::entry(target.hwnd).is_some_and(|entry| entry.id == target) {
         Ok(())
     } else {
         Err(io::Error::new(
@@ -437,3 +433,107 @@ pub use encoder::MftEncoder;
 
 mod jpeg;
 pub use jpeg::JpegEncoder;
+
+#[cfg(test)]
+mod audit_capture {
+    use super::*;
+    use crate::VideoEncoder;
+    use nx_proto::Proof;
+    use std::time::{Duration, Instant};
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn CreateWindowExW(
+            ex: u32,
+            class: *const u16,
+            name: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            parent: isize,
+            menu: isize,
+            instance: isize,
+            parameter: Raw,
+        ) -> isize;
+        fn DestroyWindow(window: isize) -> i32;
+        fn UpdateWindow(window: isize) -> i32;
+    }
+
+    struct Window(isize);
+    impl Drop for Window {
+        fn drop(&mut self) {
+            // SAFETY: only the test-owned HWND is destroyed on its creator thread.
+            unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    #[test]
+    #[ignore = "opt-in test on an interactive Windows capture host"]
+    fn encodes_an_isolated_wgc_window() {
+        let class: Vec<_> = "STATIC\0".encode_utf16().collect();
+        let name: Vec<_> = "NX audit capture fixture\0".encode_utf16().collect();
+        // SAFETY: create one offscreen, non-activating test window. The built-in
+        // class and UTF-16 title outlive CreateWindowExW.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0x08000000,
+                class.as_ptr(),
+                name.as_ptr(),
+                0x90000000,
+                -30000,
+                -30000,
+                320,
+                240,
+                0,
+                0,
+                0,
+                null_mut(),
+            )
+        };
+        assert_ne!(hwnd, 0, "{}", io::Error::last_os_error());
+        let window = Window(hwnd);
+        let target = Desktop::entry(window.0).unwrap().id;
+        assert_eq!(target.pid, std::process::id());
+        let mut source = WgcSource::open(target).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let surface = loop {
+            // SAFETY: repaint only the fixture.
+            unsafe { UpdateWindow(window.0) };
+            match source.capture(1, 1) {
+                Ok(surface) => break surface,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("isolated WGC capture: {error}"),
+            }
+        };
+        let jpeg = JpegEncoder::new().unwrap().encode(&surface, 320).unwrap();
+        assert!(jpeg.starts_with(&[0xff, 0xd8]) && jpeg.ends_with(&[0xff, 0xd9]));
+        if let Some(directory) = std::env::var_os("NX_AUDIT_CAPTURE_DIR") {
+            std::fs::write(
+                std::path::PathBuf::from(directory).join("audit-fixture.jpg"),
+                &jpeg,
+            )
+            .unwrap();
+        }
+        let (width, height, sampled) = (surface.width, surface.height, surface.sample_us);
+        let proof = Proof {
+            session_epoch: 1,
+            target_rev: 1,
+            seq: 1,
+        };
+        let frame = MftEncoder::default()
+            .encode(surface, proof, sampled, true)
+            .unwrap();
+        assert!(frame.is_keyframe && frame.proof == proof);
+        eprintln!(
+            "isolated WGC {width}x{height}, JPEG {} bytes, MFT IDR {} bytes",
+            jpeg.len(),
+            frame.payload.len()
+        );
+    }
+}

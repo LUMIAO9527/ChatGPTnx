@@ -185,3 +185,32 @@ fn executable_bootstrap_and_clean_exit() {
     drop(file);
     assert!(child.wait().unwrap().success());
 }
+#[test]
+fn old_ack_after_switch_does_not_retire_the_new_idr() {
+    let (mut socket, worker, old) = start(3000);
+    let fresh = switch(&mut socket, 2);
+    assert_eq!(
+        exchange(
+            &mut socket,
+            Ack {
+                proof: old.proof,
+                stage: Stage::Presented
+            }
+        ),
+        Ack {
+            proof: old.proof,
+            stage: Stage::Received
+        }
+    );
+    let next = frame(exchange(
+        &mut socket,
+        Ack {
+            proof: fresh.proof,
+            stage: Stage::Presented,
+        },
+    ));
+    assert_eq!(next.proof.target_rev, 2);
+    assert_eq!(next.proof.seq, 2);
+    drop(socket);
+    let _ = worker.join().unwrap();
+}

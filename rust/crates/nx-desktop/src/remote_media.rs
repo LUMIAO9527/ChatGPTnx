@@ -40,6 +40,7 @@ impl RemoteMedia {
 
     pub fn attach(&mut self, target: WindowId, now: u64) -> io::Result<Proof> {
         self.revoke();
+        self.input.retry_cleanup()?;
         let epoch = self
             .epoch
             .checked_add(1)
@@ -62,13 +63,37 @@ impl RemoteMedia {
         })
     }
 
+    pub fn switch_target(&mut self, target: WindowId, now: u64) -> io::Result<Proof> {
+        let result = self.input.release_all();
+        self.reset_media();
+        self.target = None;
+        result?;
+        let target_rev = self
+            .session
+            .target_rev()
+            .and_then(|revision| revision.checked_add(1))
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let epoch = self.epoch;
+        self.lifecycle(Message::TargetSwitch { epoch, target_rev }, now)?;
+        self.target = Some(target);
+        Ok(Proof {
+            session_epoch: epoch,
+            target_rev,
+            seq: 1,
+        })
+    }
+
     pub fn revoke(&mut self) {
-        self.input.release_all();
+        let _ = self.input.release_all();
         if self.session.active() {
             let _ = self.lifecycle(Message::Revoke(self.epoch), 0);
         }
         self.target = None;
-        self.frames = Sender::frames(MAX_AGE_US);
+        self.reset_media();
+    }
+
+    fn reset_media(&mut self) {
+        self.frames.reset();
         self.keyframes = Keyframes::default();
         self.last_submitted = 0;
         self.presented = None;
@@ -88,7 +113,7 @@ impl RemoteMedia {
     pub fn submit(&mut self, frame: Frame, now: u64) -> bool {
         if !self.session.active()
             || frame.proof.session_epoch != self.epoch
-            || frame.proof.target_rev != 1
+            || Some(frame.proof.target_rev) != self.session.target_rev()
             || frame.proof.seq <= self.last_submitted
             || frame.payload.len() > nx_proto::MAX_FRAME
             || now
@@ -139,8 +164,12 @@ impl RemoteMedia {
         self.session.active()
     }
 
-    pub fn release_input(&mut self) {
-        self.input.release_all();
+    pub fn release_input(&mut self) -> io::Result<()> {
+        self.input.release_all()
+    }
+
+    pub fn retry_cleanup(&mut self) -> io::Result<()> {
+        self.input.retry_cleanup()
     }
 
     pub fn discard_queued(&mut self) {
@@ -154,7 +183,7 @@ impl RemoteMedia {
     }
 
     pub fn recover(&mut self) {
-        self.input.release_all();
+        let _ = self.input.release_all();
         self.frames = Sender::frames(MAX_AGE_US);
         self.keyframes.request();
         self.presented = None;

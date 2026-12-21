@@ -29,8 +29,9 @@ impl InputController for Recorded {
         self.0.lock().unwrap().push(event.clone());
         Ok(())
     }
-    fn release(&mut self, held: Held) {
+    fn release(&mut self, held: Held) -> io::Result<()> {
         self.0.lock().unwrap().push(Event::Up(held));
+        Ok(())
     }
 }
 
@@ -736,4 +737,110 @@ fn relay_client_delivers_encrypted_phone_media_on_the_attached_channel() {
     assert!(closed
         .iter()
         .any(|record| record.as_array().unwrap() == [Json::from("close"), Json::Int(5)]));
+}
+#[test]
+fn failed_cleanup_blocks_input_and_retries_before_reacquiring() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Flaky(Arc<AtomicUsize>);
+    impl InputController for Flaky {
+        fn execute(&mut self, _: WindowId, _: &Event) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn release(&mut self, _: Held) -> io::Result<()> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        }
+    }
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let mut input = InputGuard::new(Flaky(attempts.clone()));
+    input.execute(TARGET, Event::Down(Held::Key(17))).unwrap();
+    assert!(input.release_all().is_err());
+    assert!(input
+        .execute(TARGET, Event::Text("blocked".into()))
+        .is_err());
+    input
+        .acquire(WindowId { hwnd: 11, ..TARGET }, false)
+        .unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+#[test]
+fn ack_timeout_closes_phone_frames_and_rejects_old_control() {
+    let events = Recorded::default();
+    let mut mobile = Mobile::new([4; 32]);
+    mobile.enabled = true;
+    mobile.set_media(MediaChannels::new(Backend, events.clone()));
+    let (cookie, csrf) = pair(&mut mobile);
+    let mut control = Channel::open(
+        &mut mobile,
+        "/v2/control",
+        &cookie,
+        &format!(r#"{{"csrf":"{csrf}"}}"#),
+    );
+    control.packet();
+    let mut frames = Channel::open(
+        &mut mobile,
+        "/v2/frames",
+        &cookie,
+        &format!(r#"{{"csrf":"{csrf}","windowId":"a-14-1e"}}"#),
+    );
+    let packet = frames.packet();
+    let meta = phone_metadata(&packet.body);
+    let id = meta.int_at("frameId").unwrap();
+    let epoch = meta.int_at("epoch").unwrap();
+    let binding = format!(
+        r#""windowId":"a-14-1e","epoch":{epoch},"generation":{epoch},"protection":{epoch},"frameId":{id}"#
+    );
+    control.send(&format!(r#"{{"type":"acquire",{binding}}}"#));
+    let receipt = Json::parse_bytes(&control.packet().body).unwrap();
+    let lease = receipt.str_at("leaseId").unwrap();
+    assert_eq!(
+        frames.packet().opcode,
+        8,
+        "phone must observe the frame channel closing"
+    );
+    control.send(&format!(
+        r#"{{"type":"text","value":"stale","leaseId":"{lease}","seq":1,{binding}}}"#
+    ));
+    assert_eq!(control.packet().body, br#"{"type":"rejected"}"#);
+    assert!(events.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn in_process_target_switch_retires_old_pending_proof_and_requires_idr() {
+    let events = Recorded::default();
+    let mut media = RemoteMedia::new(InputGuard::new(events.clone()));
+    let first = media.attach(TARGET, 0).unwrap();
+    present(&mut media, first, 0);
+    media
+        .input(command(first, 1), Event::Down(Held::Key(17)), 0, false)
+        .unwrap();
+    let outstanding = Proof { seq: 2, ..first };
+    assert!(media.submit(fixture_frame(outstanding, 1, false), 1));
+    assert_eq!(media.next_frame(1).unwrap().proof, outstanding);
+    let next = media
+        .switch_target(WindowId { hwnd: 11, ..TARGET }, 2)
+        .unwrap();
+    assert_eq!(next.session_epoch, first.session_epoch);
+    assert_eq!(next.target_rev, first.target_rev + 1);
+    assert!(!media.presented(outstanding));
+    assert!(!media.submit(fixture_frame(outstanding, 2, true), 2));
+    assert!(media.submit(fixture_frame(next, 2, false), 2));
+    assert!(media.next_frame(2).is_none());
+    let idr = Proof { seq: 2, ..next };
+    present(&mut media, idr, 2);
+    media
+        .input(command(idr, 2), Event::Text("fresh".into()), 2, false)
+        .unwrap();
+    assert_eq!(
+        *events.0.lock().unwrap(),
+        [
+            Event::Down(Held::Key(17)),
+            Event::Up(Held::Key(17)),
+            Event::Text("fresh".into())
+        ]
+    );
 }

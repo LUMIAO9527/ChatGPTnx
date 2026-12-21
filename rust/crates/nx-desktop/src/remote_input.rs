@@ -27,12 +27,14 @@ pub trait InputController: Send {
     }
 
     fn execute(&mut self, target: WindowId, event: &Event) -> io::Result<()>;
-    fn release(&mut self, held: Held);
+    fn release(&mut self, held: Held) -> io::Result<()>;
 }
 
 pub struct InputGuard {
     controller: Box<dyn InputController>,
     held: BTreeSet<Held>,
+    cleanup: bool,
+    owner: Option<WindowId>,
 }
 
 impl InputGuard {
@@ -40,18 +42,27 @@ impl InputGuard {
         Self {
             controller: Box::new(controller),
             held: BTreeSet::new(),
+            cleanup: false,
+            owner: None,
         }
     }
 
     pub fn acquire(&mut self, target: WindowId, automatic: bool) -> io::Result<()> {
+        if self.cleanup || self.owner.is_some_and(|owner| owner != target) {
+            self.release_all()?;
+        }
         self.controller.acquire(target, automatic)
     }
 
     pub fn execute(&mut self, target: WindowId, event: Event) -> io::Result<()> {
+        if self.cleanup || self.owner.is_some_and(|owner| owner != target) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         match event {
             Event::Down(held) => {
                 if !self.held.contains(&held) {
                     // Track before calling the backend in case injection fails partway.
+                    self.owner = Some(target);
                     self.held.insert(held);
                     self.controller.execute(target, &event)?;
                 }
@@ -60,6 +71,9 @@ impl InputGuard {
                 if self.held.contains(&held) {
                     self.controller.execute(target, &event)?;
                     self.held.remove(&held);
+                    if self.held.is_empty() {
+                        self.owner = None;
+                    }
                 }
             }
             Event::Click(button) => {
@@ -81,15 +95,33 @@ impl InputGuard {
         Ok(())
     }
 
-    pub fn release_all(&mut self) {
-        for held in std::mem::take(&mut self.held) {
-            self.controller.release(held);
+    pub fn retry_cleanup(&mut self) -> io::Result<()> {
+        if self.cleanup {
+            self.release_all()?;
         }
+        Ok(())
+    }
+
+    pub fn release_all(&mut self) -> io::Result<()> {
+        let mut failure = None;
+        self.held
+            .retain(|held| match self.controller.release(*held) {
+                Ok(()) => false,
+                Err(error) => {
+                    failure = Some(error);
+                    true
+                }
+            });
+        self.cleanup = !self.held.is_empty();
+        if !self.cleanup {
+            self.owner = None;
+        }
+        failure.map_or(Ok(()), Err)
     }
 }
 
 impl Drop for InputGuard {
     fn drop(&mut self) {
-        self.release_all();
+        let _ = self.release_all();
     }
 }
