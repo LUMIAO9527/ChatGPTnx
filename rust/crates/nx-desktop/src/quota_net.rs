@@ -2040,7 +2040,7 @@ fn limits_payload(raw: &Json) -> Result<Json, Failure> {
         return Err(Failure::code_str("schema").with_phase("quota"));
     };
     let window = |value: Option<&Json>| -> Json {
-        let Some(value) = value else {
+        let Some(value) = value.filter(|v| !v.is_null()) else {
             return Json::Null;
         };
         if !matches!(value, Json::Object(_)) {
