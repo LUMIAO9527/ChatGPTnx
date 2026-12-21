@@ -1,27 +1,39 @@
-//! Native desktop shell for ChatGPTnx v3.0 (milestone C-2b-1b).
+//! Native desktop shell for ChatGPTnx v3.0 (milestone C-2b-2a).
 //!
 //! This crate contains the testable service core, replaceable ports, the
 //! explicit 88-method desktop bridge contract, build-time embedded UI assets,
-//! read-only SQLite access, and Orca continuation read wiring. The native
-//! WebView2/tray host is added in later batches.
+//! read-only SQLite access, Orca continuation read wiring, Windows lifecycle,
+//! tray/geometry/focus policy and the WebView2 host contract.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod account_switch;
 pub mod assets;
 pub mod bridge;
+pub mod lifecycle;
 pub mod login;
 pub mod orca_read;
 pub mod ports;
 pub mod quota_net;
 pub mod resume_dispatch;
 pub mod service;
+pub mod shell;
 pub mod sqlite_ro;
 pub mod vault_store;
+pub mod webview_host;
 
 pub use assets::PRODUCT_VERSION;
 pub use bridge::{bridge_adapter_js, Bridge, MethodSpec, ParamSpec, ParamType, METHODS};
+pub use lifecycle::{
+    acquire_single_instance, evaluate_location, parse_cli, resolve_root, run_once, CliOptions,
+    Environment, FileId, FileIdentitySource, LocationDecision, LocationIssue, LocationResolution,
+    OnceStatus, StartupMode, SystemFileIdentity,
+};
 pub use orca_read::{valid_profile_id, OrcaRead, OrcaReadError, ProfileState};
 pub use service::{CancelOutcome, CancelToken, CommandError, FocusGuard, Service, StaleResult};
+pub use shell::{
+    Appearance, CloseAction, FocusGuardController, GuardObservation, NativeAppearance, PanelView,
+    QuitAction, ShellActivity, TrayController, WindowMaterial,
+};
 pub use sqlite_ro::{
     ReadOnlyConnection, SqlRow, SqlValue, SqliteError, SqliteLibrary, SqliteRead,
     SqliteReadSession, Winsqlite3,

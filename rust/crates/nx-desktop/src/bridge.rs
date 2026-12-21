@@ -1104,6 +1104,15 @@ pub fn bridge_adapter_js() -> String {
     for (const entry of pending.values()) entry.reject(new Error('bridge_destroyed'));
     pending.clear();
   }};
+  try {{
+    Object.defineProperty(window, '__nxBridgeDestroy', {{
+      value: destroy,
+      configurable: false,
+      writable: false
+    }});
+  }} catch (_) {{
+    window.__nxBridgeDestroy = destroy;
+  }}
   window.addEventListener('pagehide', destroy);
   window.addEventListener('beforeunload', destroy);
   const ready = () => {{

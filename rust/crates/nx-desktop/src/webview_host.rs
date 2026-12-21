@@ -1,0 +1,798 @@
+//! Embedded WebView2 host contract and security policy.
+//!
+//! The desktop panel is served only from the synthetic origin
+//! `https://panel.invalid/`. Navigation, subframes, popups, downloads,
+//! permissions and remote resources are denied by default. The
+//! `window.pywebview.api` adapter is injected only into the main-frame desktop
+//! document, never into mobile assets. The native host itself is abstracted
+//! behind [`WebViewHost`]; when the WebView2 SDK static loader/headers are not
+//! present the dynamic loader reports an explicit `webview2_unavailable`
+//! error instead of downloading anything or faking a runtime.
+
+use crate::assets;
+use crate::bridge::{self, Bridge, BRIDGE_ADAPTER_MARKER, MAX_REQUEST_BYTES};
+use crate::service::Service;
+use nx_vault::json::Json;
+use std::fmt;
+use std::path::PathBuf;
+
+pub const SYNTHETIC_ORIGIN: &str = "https://panel.invalid";
+pub const SYNTHETIC_URL: &str = "https://panel.invalid/";
+pub const WEBVIEW2_LOADER_DLL: &str = "WebView2Loader.dll";
+pub const WEBVIEW2_ENVIRONMENT_ENTRY: &str = "CreateCoreWebView2EnvironmentWithOptions";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebViewError {
+    pub code: &'static str,
+    pub detail: String,
+}
+
+impl WebViewError {
+    pub fn new(code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn webview2_unavailable(detail: impl Into<String>) -> Self {
+        Self::new("webview2_unavailable", detail)
+    }
+
+    pub fn invalid_config(detail: impl Into<String>) -> Self {
+        Self::new("invalid_config", detail)
+    }
+}
+
+impl fmt::Display for WebViewError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.code, self.detail)
+    }
+}
+
+impl std::error::Error for WebViewError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebViewConfig {
+    pub title: String,
+    pub width: i32,
+    pub height: i32,
+    pub min_width: i32,
+    pub min_height: i32,
+    pub hidden: bool,
+    pub private_mode: bool,
+    pub debug: bool,
+    pub frameless: bool,
+    pub shadow: bool,
+    pub resizable: bool,
+    pub topmost: bool,
+    pub transparent: bool,
+    pub easy_drag: bool,
+    pub background_color: String,
+    pub origin: String,
+}
+
+impl Default for WebViewConfig {
+    fn default() -> Self {
+        Self {
+            title: "ChatGPTnx".to_owned(),
+            width: 312,
+            height: 458,
+            min_width: 300,
+            min_height: 96,
+            hidden: true,
+            private_mode: true,
+            debug: false,
+            frameless: true,
+            shadow: false,
+            resizable: false,
+            topmost: true,
+            transparent: false,
+            easy_drag: false,
+            background_color: "#ffffff".to_owned(),
+            origin: SYNTHETIC_ORIGIN.to_owned(),
+        }
+    }
+}
+
+pub fn validate_webview_config(config: &WebViewConfig) -> Result<(), WebViewError> {
+    if config.origin != SYNTHETIC_ORIGIN {
+        return Err(WebViewError::invalid_config(
+            "webview origin must be the synthetic panel origin",
+        ));
+    }
+    if config.debug {
+        return Err(WebViewError::invalid_config("debug mode is disabled"));
+    }
+    if !config.private_mode {
+        return Err(WebViewError::invalid_config("private mode is required"));
+    }
+    if config.transparent || config.easy_drag || config.resizable || config.shadow {
+        return Err(WebViewError::invalid_config(
+            "panel window must be opaque, fixed-size, frameless and non-draggable",
+        ));
+    }
+    if config.width < config.min_width || config.height < config.min_height {
+        return Err(WebViewError::invalid_config(
+            "panel size is below the minimum size",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentKind {
+    Desktop,
+    Mobile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedDocument {
+    pub kind: DocumentKind,
+    pub url: String,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+}
+
+/// Native WebView host boundary. Real Win32/WebView2 COM work lives behind
+/// this trait; tests and policy checks use a recording host.
+pub trait WebViewHost {
+    fn create(&mut self, config: &WebViewConfig) -> Result<(), WebViewError>;
+    fn load(&mut self, generation: u64, document: &HostedDocument) -> Result<(), WebViewError>;
+    fn run_script(&mut self, script: &str) -> Result<(), WebViewError>;
+    fn destroy(&mut self) -> Result<(), WebViewError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedResponse {
+    pub kind: DocumentKind,
+    pub url: String,
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceKind {
+    Document,
+    Script,
+    Stylesheet,
+    Image,
+    Font,
+    Fetch,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceRequest {
+    pub url: String,
+    pub kind: ResourceKind,
+    pub is_main_frame: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceDecision {
+    ServeDesktop,
+    Deny(&'static str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NavigationAttempt {
+    MainFrame { url: String },
+    Subframe { url: String },
+    NewWindow { url: String },
+    Download { url: String },
+    Permission { name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecurityDecision {
+    AllowDesktopDocument,
+    Deny(&'static str),
+}
+
+/// Strict synthetic URL parser: only `https://panel.invalid/` (and its
+/// `/index.html` entry) is accepted. Userinfo, ports, other hosts, queries,
+/// fragments, backslashes and control characters are rejected.
+fn synthetic_path(url: &str) -> Option<&str> {
+    if url.is_empty()
+        || url
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == b' ' || byte == b'\\')
+    {
+        return None;
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    if !authority.eq_ignore_ascii_case("panel.invalid") {
+        return None;
+    }
+    if path.contains('?') || path.contains('#') {
+        return None;
+    }
+    Some(path)
+}
+
+fn is_desktop_path(path: &str) -> bool {
+    matches!(path, "/" | "/index.html")
+}
+
+pub fn evaluate_resource_request(request: &ResourceRequest) -> ResourceDecision {
+    if !request.is_main_frame {
+        return ResourceDecision::Deny("subframe_rejected");
+    }
+    let Some(path) = synthetic_path(&request.url) else {
+        return ResourceDecision::Deny(if matches!(request.kind, ResourceKind::Document) {
+            "external_navigation_rejected"
+        } else {
+            "remote_resource_rejected"
+        });
+    };
+    if !matches!(request.kind, ResourceKind::Document) {
+        return ResourceDecision::Deny("remote_resource_rejected");
+    }
+    if !is_desktop_path(path) {
+        return ResourceDecision::Deny("not_found");
+    }
+    ResourceDecision::ServeDesktop
+}
+
+pub fn evaluate_navigation(attempt: &NavigationAttempt) -> SecurityDecision {
+    match attempt {
+        NavigationAttempt::MainFrame { url } => match synthetic_path(url) {
+            Some(path) if is_desktop_path(path) => SecurityDecision::AllowDesktopDocument,
+            _ => SecurityDecision::Deny("external_navigation_rejected"),
+        },
+        NavigationAttempt::Subframe { .. } => SecurityDecision::Deny("subframe_rejected"),
+        NavigationAttempt::NewWindow { .. } => SecurityDecision::Deny("popup_rejected"),
+        NavigationAttempt::Download { .. } => SecurityDecision::Deny("download_rejected"),
+        NavigationAttempt::Permission { .. } => SecurityDecision::Deny("permission_rejected"),
+    }
+}
+
+/// Inject the Promise adapter only into the trusted desktop document.
+pub fn inject_bridge_adapter(html: &str) -> String {
+    if html.contains(BRIDGE_ADAPTER_MARKER) {
+        return html.to_owned();
+    }
+    let block = format!("<script>{}</script>", bridge::bridge_adapter_js());
+    match html.find("</head>") {
+        Some(index) => {
+            let mut output = String::with_capacity(html.len() + block.len());
+            output.push_str(&html[..index]);
+            output.push_str(&block);
+            output.push_str(&html[index..]);
+            output
+        }
+        None => format!("{block}{html}"),
+    }
+}
+
+pub fn desktop_response(setup: Option<&Json>) -> HostedResponse {
+    let base = match setup {
+        Some(setup) => assets::desktop_html_with_setup(setup),
+        None => assets::desktop_html().to_owned(),
+    };
+    let html = inject_bridge_adapter(&base);
+    HostedResponse {
+        kind: DocumentKind::Desktop,
+        url: SYNTHETIC_URL.to_owned(),
+        status: 200,
+        content_type: "text/html; charset=utf-8",
+        body: html.into_bytes(),
+    }
+}
+
+fn mobile_content_type(name: &str) -> &'static str {
+    match name.rsplit('.').next().unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" => "application/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "png" => "image/png",
+        "svg" => "image/svg+xml",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Embedded mobile asset response. Mobile HTML/JS never receives the desktop
+/// bridge adapter and is never served from the synthetic desktop origin.
+pub fn mobile_response(name: &str) -> Option<HostedResponse> {
+    let asset = assets::mobile_asset(name)?;
+    Some(HostedResponse {
+        kind: DocumentKind::Mobile,
+        url: format!("/remote-mobile/{name}"),
+        status: 200,
+        content_type: mobile_content_type(name),
+        body: asset.bytes.to_vec(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingWebMessage {
+    pub origin: String,
+    pub is_main_frame: bool,
+    pub document_kind: DocumentKind,
+    pub navigation_generation: u64,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebMessageReply {
+    pub bytes: Vec<u8>,
+}
+
+impl WebMessageReply {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes).into_owned()
+    }
+
+    pub fn json(&self) -> Option<Json> {
+        Json::parse(&self.text()).ok()
+    }
+
+    pub fn error_code(&self) -> Option<String> {
+        self.json()?
+            .get("error")?
+            .get("code")?
+            .as_str()
+            .map(str::to_owned)
+    }
+}
+
+fn error_envelope(code: &str, message: &str) -> Vec<u8> {
+    Json::object([
+        ("id", Json::Null),
+        (
+            "error",
+            Json::object([("code", Json::from(code)), ("message", Json::from(message))]),
+        ),
+    ])
+    .to_compact()
+    .unwrap_or_else(|_| "{\"id\":null,\"error\":{\"code\":\"host_error\"}}".to_owned())
+    .into_bytes()
+}
+
+pub fn bridge_destroy_script() -> String {
+    "(function(){try{if(typeof window.__nxBridgeDestroy==='function'){window.__nxBridgeDestroy();}else{window.dispatchEvent(new Event('pagehide'));}}catch(_){}})();".to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestroyReport {
+    pub already_destroyed: bool,
+    pub rejected_promises: Vec<String>,
+    pub destroy_script_ran: bool,
+    pub host_destroyed: bool,
+}
+
+/// Runtime controller wiring the policy, bridge and native host together.
+pub struct WebViewRuntime<H: WebViewHost> {
+    host: H,
+    bridge: Bridge,
+    generation: u64,
+    document: Option<DocumentKind>,
+    host_created: bool,
+    created_config: Option<WebViewConfig>,
+    destroyed: bool,
+    pending_promises: Vec<String>,
+}
+
+impl<H: WebViewHost> WebViewRuntime<H> {
+    pub fn new(host: H, service: Service) -> Self {
+        Self {
+            host,
+            bridge: Bridge::new(service),
+            generation: 1,
+            document: None,
+            host_created: false,
+            created_config: None,
+            destroyed: false,
+            pending_promises: Vec::new(),
+        }
+    }
+
+    pub fn host(&self) -> &H {
+        &self.host
+    }
+
+    pub fn host_mut(&mut self) -> &mut H {
+        &mut self.host
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn document(&self) -> Option<DocumentKind> {
+        self.document
+    }
+
+    pub fn is_destroyed(&self) -> bool {
+        self.destroyed
+    }
+
+    pub fn created_config(&self) -> Option<&WebViewConfig> {
+        self.created_config.as_ref()
+    }
+
+    pub fn pending_promises(&self) -> &[String] {
+        &self.pending_promises
+    }
+
+    pub fn create(&mut self, config: &WebViewConfig) -> Result<(), WebViewError> {
+        if self.destroyed {
+            return Err(WebViewError::new(
+                "bridge_destroyed",
+                "webview host was destroyed",
+            ));
+        }
+        validate_webview_config(config)?;
+        self.host.create(config)?;
+        self.created_config = Some(config.clone());
+        self.host_created = true;
+        Ok(())
+    }
+
+    fn next_generation(&mut self) -> u64 {
+        self.generation = self.bridge.begin_navigation();
+        self.generation
+    }
+
+    pub fn navigate_desktop(
+        &mut self,
+        setup: Option<&Json>,
+    ) -> Result<HostedResponse, WebViewError> {
+        if self.destroyed {
+            return Err(WebViewError::new(
+                "bridge_destroyed",
+                "webview host was destroyed",
+            ));
+        }
+        let generation = self.next_generation();
+        let response = desktop_response(setup);
+        let document = HostedDocument {
+            kind: DocumentKind::Desktop,
+            url: response.url.clone(),
+            content_type: response.content_type,
+            body: response.body.clone(),
+        };
+        self.host.load(generation, &document)?;
+        self.document = Some(DocumentKind::Desktop);
+        Ok(response)
+    }
+
+    pub fn load_mobile(&mut self, name: &str) -> Result<HostedResponse, WebViewError> {
+        if self.destroyed {
+            return Err(WebViewError::new(
+                "bridge_destroyed",
+                "webview host was destroyed",
+            ));
+        }
+        let response = mobile_response(name)
+            .ok_or_else(|| WebViewError::new("asset_not_found", "mobile asset not found"))?;
+        let generation = self.next_generation();
+        let document = HostedDocument {
+            kind: DocumentKind::Mobile,
+            url: response.url.clone(),
+            content_type: response.content_type,
+            body: response.body.clone(),
+        };
+        self.host.load(generation, &document)?;
+        self.document = Some(DocumentKind::Mobile);
+        Ok(response)
+    }
+
+    pub fn serve_resource(&self, request: &ResourceRequest) -> ResourceDecision {
+        evaluate_resource_request(request)
+    }
+
+    pub fn handle_navigation(&mut self, attempt: &NavigationAttempt) -> SecurityDecision {
+        let decision = evaluate_navigation(attempt);
+        if matches!(decision, SecurityDecision::AllowDesktopDocument) {
+            if let Err(error) = self.navigate_desktop(None) {
+                if error.code == "bridge_destroyed" {
+                    return SecurityDecision::Deny("bridge_destroyed");
+                }
+                return SecurityDecision::Deny("navigation_failed");
+            }
+        }
+        decision
+    }
+
+    pub fn dispatch_web_message(&mut self, message: &IncomingWebMessage) -> WebMessageReply {
+        if self.destroyed {
+            return WebMessageReply {
+                bytes: error_envelope("bridge_destroyed", "webview host was destroyed"),
+            };
+        }
+        if !message.is_main_frame {
+            return WebMessageReply {
+                bytes: error_envelope("subframe_rejected", "web messages require the main frame"),
+            };
+        }
+        if message.origin != SYNTHETIC_ORIGIN {
+            return WebMessageReply {
+                bytes: error_envelope("origin_rejected", "web message origin is not trusted"),
+            };
+        }
+        if message.document_kind != DocumentKind::Desktop
+            || self.document != Some(DocumentKind::Desktop)
+        {
+            return WebMessageReply {
+                bytes: error_envelope(
+                    "wrong_document",
+                    "bridge is only available to the desktop panel",
+                ),
+            };
+        }
+        if message.navigation_generation != self.generation
+            || message.navigation_generation != self.bridge.navigation_generation()
+        {
+            return WebMessageReply {
+                bytes: error_envelope(
+                    "stale_navigation",
+                    "web message belongs to a stale navigation generation",
+                ),
+            };
+        }
+        if message.payload.len() > MAX_REQUEST_BYTES {
+            return WebMessageReply {
+                bytes: error_envelope(
+                    "request_too_large",
+                    "bridge request exceeds the maximum size",
+                ),
+            };
+        }
+        let bytes = self
+            .bridge
+            .dispatch_bytes(message.navigation_generation, &message.payload);
+        WebMessageReply { bytes }
+    }
+
+    pub fn register_pending(&mut self, id: impl Into<String>) {
+        self.pending_promises.push(id.into());
+    }
+
+    pub fn complete_pending(&mut self, id: &str) -> bool {
+        if let Some(index) = self
+            .pending_promises
+            .iter()
+            .position(|candidate| candidate == id)
+        {
+            self.pending_promises.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Destroy the host and reject every unfinished Promise. The injected
+    /// adapter's `__nxBridgeDestroy` hook rejects pending JS promises with
+    /// `bridge_destroyed`; host-side pending ids are returned to the caller.
+    pub fn destroy(&mut self) -> DestroyReport {
+        if self.destroyed {
+            return DestroyReport {
+                already_destroyed: true,
+                rejected_promises: Vec::new(),
+                destroy_script_ran: false,
+                host_destroyed: false,
+            };
+        }
+        self.destroyed = true;
+        self.document = None;
+        let rejected_promises = std::mem::take(&mut self.pending_promises);
+        let mut destroy_script_ran = false;
+        let mut host_destroyed = false;
+        if self.host_created {
+            let script = bridge_destroy_script();
+            destroy_script_ran = self.host.run_script(&script).is_ok();
+            host_destroyed = self.host.destroy().is_ok();
+            self.host_created = false;
+        }
+        DestroyReport {
+            already_destroyed: false,
+            rejected_promises,
+            destroy_script_ran,
+            host_destroyed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WebView2Probe {
+    pub loader_present: bool,
+    pub entrypoint_present: bool,
+    pub runtime_present: bool,
+}
+
+/// Dynamic loader abstraction for WebView2. It never downloads or links an SDK;
+/// it only probes an explicitly named loader DLL with the application/system
+/// search paths and reports what is present.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicWebView2Loader {
+    library_name: String,
+}
+
+impl Default for DynamicWebView2Loader {
+    fn default() -> Self {
+        Self {
+            library_name: WEBVIEW2_LOADER_DLL.to_owned(),
+        }
+    }
+}
+
+impl DynamicWebView2Loader {
+    pub fn new(library_name: impl Into<String>) -> Self {
+        Self {
+            library_name: library_name.into(),
+        }
+    }
+
+    pub fn library_name(&self) -> &str {
+        &self.library_name
+    }
+
+    pub fn probe(&self) -> WebView2Probe {
+        let mut probe = probe_dynamic_loader(&self.library_name);
+        probe.runtime_present = webview2_runtime_directory_present();
+        probe
+    }
+}
+
+/// Dynamic WebView2 host stub. Without the pinned SDK headers/static loader
+/// the COM environment cannot be created, so `create` always returns the
+/// explicit `webview2_unavailable` error with the probe detail.
+pub struct DynamicWebView2Host {
+    loader: DynamicWebView2Loader,
+    probe: WebView2Probe,
+}
+
+impl Default for DynamicWebView2Host {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DynamicWebView2Host {
+    pub fn new() -> Self {
+        let loader = DynamicWebView2Loader::default();
+        let probe = loader.probe();
+        Self { loader, probe }
+    }
+
+    pub fn with_loader_name(library_name: impl Into<String>) -> Self {
+        let loader = DynamicWebView2Loader::new(library_name);
+        let probe = loader.probe();
+        Self { loader, probe }
+    }
+
+    pub fn probe(&self) -> WebView2Probe {
+        self.probe
+    }
+
+    pub fn loader_name(&self) -> &str {
+        self.loader.library_name()
+    }
+}
+
+impl WebViewHost for DynamicWebView2Host {
+    fn create(&mut self, config: &WebViewConfig) -> Result<(), WebViewError> {
+        validate_webview_config(config)?;
+        self.probe = self.loader.probe();
+        if !self.probe.loader_present || !self.probe.entrypoint_present {
+            return Err(WebViewError::webview2_unavailable(format!(
+                "{} could not be loaded or does not export {WEBVIEW2_ENVIRONMENT_ENTRY}; \
+                 the WebView2 SDK static loader/headers are not present in this build",
+                self.loader.library_name()
+            )));
+        }
+        Err(WebViewError::webview2_unavailable(format!(
+            "{} exports {WEBVIEW2_ENVIRONMENT_ENTRY}, but the pinned WebView2 COM host \
+             binding is not linked into this build",
+            self.loader.library_name()
+        )))
+    }
+
+    fn load(&mut self, _generation: u64, _document: &HostedDocument) -> Result<(), WebViewError> {
+        Err(WebViewError::webview2_unavailable(
+            "WebView2 host is unavailable",
+        ))
+    }
+
+    fn run_script(&mut self, _script: &str) -> Result<(), WebViewError> {
+        Err(WebViewError::webview2_unavailable(
+            "WebView2 host is unavailable",
+        ))
+    }
+
+    fn destroy(&mut self) -> Result<(), WebViewError> {
+        Ok(())
+    }
+}
+
+fn webview2_runtime_directory_present() -> bool {
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("ProgramFiles(x86)")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
+        root.join("Microsoft")
+            .join("EdgeWebView")
+            .join("Application")
+            .is_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn probe_dynamic_loader(library_name: &str) -> WebView2Probe {
+    #[cfg(windows)]
+    {
+        win32::probe_loader(library_name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = library_name;
+        WebView2Probe::default()
+    }
+}
+
+#[cfg(windows)]
+mod win32 {
+    use super::{WebView2Probe, WEBVIEW2_ENVIRONMENT_ENTRY};
+    use std::ffi::c_void;
+
+    type FarProc = Option<unsafe extern "system" fn() -> isize>;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const std::os::raw::c_char) -> FarProc;
+        fn FreeLibrary(module: *mut c_void) -> i32;
+    }
+
+    pub fn probe_loader(library_name: &str) -> WebView2Probe {
+        const LOAD_LIBRARY_SEARCH_APPLICATION_DIR: u32 = 0x0000_0200;
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+        let wide: Vec<u16> = library_name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 string; restricted search
+        // flags keep the DLL load to the application directory or System32.
+        let module = unsafe {
+            LoadLibraryExW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return WebView2Probe::default();
+        }
+        let mut entrypoint = Vec::with_capacity(WEBVIEW2_ENVIRONMENT_ENTRY.len() + 1);
+        entrypoint.extend_from_slice(WEBVIEW2_ENVIRONMENT_ENTRY.as_bytes());
+        entrypoint.push(0);
+        // SAFETY: `module` is a loaded HMODULE and `entrypoint` is a
+        // NUL-terminated ASCII symbol name.
+        let function =
+            unsafe { GetProcAddress(module, entrypoint.as_ptr().cast::<std::os::raw::c_char>()) };
+        // SAFETY: `module` came from LoadLibraryExW and is released once.
+        unsafe {
+            let _ = FreeLibrary(module);
+        }
+        WebView2Probe {
+            loader_present: true,
+            entrypoint_present: function.is_some(),
+            runtime_present: false,
+        }
+    }
+}
