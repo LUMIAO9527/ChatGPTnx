@@ -323,7 +323,7 @@ fn run(args: &[String]) -> i32 {
     }
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    std::process::exit(run(&args));
+    std::process::ExitCode::from(run(&args) as u8)
 }

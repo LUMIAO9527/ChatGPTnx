@@ -607,6 +607,14 @@ impl Mobile {
         self.ticket = None;
         self.pending.clear();
     }
+    pub(crate) fn shutdown(&mut self, deadline: Instant) -> io::Result<()> {
+        self.enabled = false;
+        self.cancel();
+        let media = self.media.take();
+        self.revoke_control();
+        media.map_or(Ok(()), |media| media.shutdown(deadline))
+    }
+
     pub fn revoke_control(&mut self) {
         if let Some(media) = &self.media {
             media.revoke();

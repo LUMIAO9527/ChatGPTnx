@@ -395,17 +395,21 @@ impl<H: WebViewHost> WebViewRuntime<H> {
         config: &WebViewConfig,
         acknowledge: Option<impl FnOnce(&mut H) -> std::io::Result<()>>,
     ) -> Result<i32, WebViewError> {
-        self.create(config)?;
-        self.navigate_desktop(None)?;
-        let acknowledge = acknowledge
-            .ok_or_else(|| WebViewError::new("host_unavailable", "window loop not started"))?;
-        acknowledge(self.host_mut())
-            .map_err(|error| WebViewError::new("update_ack_failed", error.to_string()))?;
-        self.poll_background();
-        while self.host.pump()? {
+        let outcome = (|| {
+            self.create(config)?;
+            self.navigate_desktop(None)?;
+            let acknowledge = acknowledge
+                .ok_or_else(|| WebViewError::new("host_unavailable", "window loop not started"))?;
+            acknowledge(self.host_mut())
+                .map_err(|error| WebViewError::new("update_ack_failed", error.to_string()))?;
             self.poll_background();
-        }
-        Ok(0)
+            while self.host.pump()? {
+                self.poll_background();
+            }
+            Ok(())
+        })();
+        let clean = self.bridge.service_mut().shutdown();
+        outcome.map(|()| i32::from(!clean))
     }
 
     pub fn new(host: H, service: Service) -> Self {
@@ -615,6 +619,7 @@ impl<H: WebViewHost> WebViewRuntime<H> {
                 host_destroyed: false,
             };
         }
+        self.bridge.service_mut().shutdown();
         self.destroyed = true;
         self.document = None;
         let rejected_promises = std::mem::take(&mut self.pending_promises);

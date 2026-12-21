@@ -86,11 +86,20 @@ impl RemoteMedia {
 
     pub fn revoke(&mut self) {
         let _ = self.input.release_all();
+        self.retire();
+    }
+
+    pub(crate) fn retire(&mut self) {
         if self.session.active() {
             let _ = self.lifecycle(Message::Revoke(self.epoch), 0);
         }
         self.target = None;
         self.reset_media();
+    }
+
+    pub(crate) fn shutdown(&mut self, deadline: std::time::Instant) -> io::Result<()> {
+        self.retire();
+        self.input.shutdown(deadline)
     }
 
     fn reset_media(&mut self) {

@@ -171,7 +171,7 @@ struct Active {
 }
 
 #[derive(Clone)]
-pub struct MediaChannels(Arc<Mutex<State>>);
+pub struct MediaChannels(Arc<Mutex<State>>, Arc<AtomicBool>);
 
 struct State {
     media: RemoteMedia,
@@ -184,14 +184,32 @@ struct State {
     clock: Instant,
     health: EncoderHealth<()>,
     pause: Arc<AtomicBool>,
+    closing: Arc<AtomicBool>,
     desktop_available: Box<dyn Fn() -> bool + Send>,
     native_clock: bool,
 }
 
 impl State {
+    fn revoke_channels(&mut self) {
+        if let Some((_, lease)) = self.control.take() {
+            lease.revoke();
+        }
+        if let Some(lease) = self.frames.take() {
+            lease.revoke();
+        }
+    }
+
+    fn paused(&self) -> bool {
+        self.closing.load(Ordering::Acquire) || self.pause.load(Ordering::Acquire)
+    }
+
     fn stop(&mut self) {
         self.active = None;
-        self.media.revoke();
+        if self.closing.load(Ordering::Acquire) {
+            self.media.retire();
+        } else {
+            self.media.revoke();
+        }
     }
 
     fn now(&self) -> u64 {
@@ -203,7 +221,7 @@ impl State {
     }
 
     fn permitted(&self) -> bool {
-        !self.pause.load(Ordering::Acquire)
+        !self.paused()
             && (self.desktop_available)()
             && self.control.as_ref().is_some_and(|(_, lease)| lease.live())
             && self.frames.as_ref().is_some_and(|lease| lease.live())
@@ -224,7 +242,7 @@ impl State {
         self.check_deadline(self.now())?;
         let result = control.while_live(|| {
             frames.while_live(|| {
-                if self.pause.load(Ordering::Acquire) || !(self.desktop_available)() {
+                if self.paused() || !(self.desktop_available)() {
                     return Err(denied.into());
                 }
                 execute(self, self.now())
@@ -486,20 +504,25 @@ impl MediaChannels {
         desktop_available: impl Fn() -> bool + Send + 'static,
         native_clock: bool,
     ) -> Self {
-        Self(Arc::new(Mutex::new(State {
-            media: RemoteMedia::new(input),
-            backend: Arc::new(backend),
-            worker: None,
-            waiting: false,
-            control: None,
-            frames: None,
-            active: None,
-            clock: Instant::now(),
-            health: EncoderHealth::default(),
-            pause,
-            desktop_available: Box::new(desktop_available),
-            native_clock,
-        })))
+        let closing = Arc::new(AtomicBool::new(false));
+        Self(
+            Arc::new(Mutex::new(State {
+                media: RemoteMedia::new(input),
+                backend: Arc::new(backend),
+                worker: None,
+                waiting: false,
+                control: None,
+                frames: None,
+                active: None,
+                clock: Instant::now(),
+                health: EncoderHealth::default(),
+                pause,
+                closing: closing.clone(),
+                desktop_available: Box::new(desktop_available),
+                native_clock,
+            })),
+            closing,
+        )
     }
 
     #[cfg(windows)]
@@ -523,17 +546,65 @@ impl MediaChannels {
 
     pub(crate) fn revoke(&self) {
         let mut state = self.lock();
+        state.revoke_channels();
         state.stop();
-        if let Some((_, lease)) = state.control.take() {
-            lease.revoke();
-        }
-        if let Some(lease) = state.frames.take() {
-            lease.revoke();
-        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_hold(&self, held: Held) {
+        let mut state = self.lock();
+        let target = WindowId {
+            hwnd: 1,
+            pid: 2,
+            created_filetime: 3,
+        };
+        let proof = state.media.attach(target, 0).unwrap();
+        let frame = Frame {
+            proof,
+            sample_qpc_us: 0,
+            config_rev: 1,
+            is_keyframe: true,
+            payload: vec![1],
+        };
+        assert!(state.media.submit(frame, 0));
+        state.media.next_frame(0).unwrap();
+        assert!(state.media.presented(proof));
+        state
+            .media
+            .input(
+                Input {
+                    request_id: 1,
+                    lease_id: proof.session_epoch,
+                    proof,
+                },
+                Event::Down(held),
+                0,
+                false,
+            )
+            .unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admission_stopped(&self) -> bool {
+        self.1.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn stop_admission(&self) {
+        self.1.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn shutdown(&self, deadline: Instant) -> io::Result<()> {
+        let mut state = self.lock();
+        state.revoke_channels();
+        state.active = None;
+        state.media.shutdown(deadline)
     }
 
     pub(crate) fn revoke_expired(&self) {
         let mut state = self.lock();
+        if state.closing.load(Ordering::Acquire) {
+            return;
+        }
         let _ = state.media.retry_cleanup();
         if state
             .control
@@ -556,7 +627,7 @@ impl MediaChannels {
         control: bool,
     ) -> io::Result<Connection> {
         let mut state = self.lock();
-        if !lease.live() || state.pause.load(Ordering::Acquire) {
+        if !lease.live() || state.paused() {
             return Err(ErrorKind::PermissionDenied.into());
         }
         if control {
@@ -854,7 +925,7 @@ pub(crate) struct DeliveryPermit {
 impl DeliveryPermit {
     pub(crate) fn write(self, send: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         let mut state = self.hub.lock();
-        if state.pause.load(Ordering::Acquire)
+        if state.paused()
             || !(state.desktop_available)()
             || !state
                 .frames

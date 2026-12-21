@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nx_win::WindowId;
 
@@ -41,6 +41,7 @@ struct Pending {
 struct CleanupState {
     owner: Option<Arc<()>>,
     pending: Option<Pending>,
+    shutting_down: bool,
 }
 
 type Cleanup = Arc<Mutex<CleanupState>>;
@@ -49,6 +50,14 @@ fn retry_orphans(cleanup: &Cleanup) -> io::Result<MutexGuard<'_, CleanupState>> 
     let mut state = cleanup
         .lock()
         .map_err(|_| io::ErrorKind::PermissionDenied)?;
+    if state.shutting_down {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    retry_pending(&mut state)?;
+    Ok(state)
+}
+
+fn retry_pending(state: &mut CleanupState) -> io::Result<()> {
     if let Some(entry) = &mut state.pending {
         entry
             .held
@@ -60,7 +69,7 @@ fn retry_orphans(cleanup: &Cleanup) -> io::Result<MutexGuard<'_, CleanupState>> 
         state.owner = None;
         eprintln!("Remote input cleanup completed");
     }
-    Ok(state)
+    Ok(())
 }
 
 fn park_cleanup(cleanup: &Cleanup, pending: Pending) {
@@ -82,7 +91,10 @@ fn park_cleanup(cleanup: &Cleanup, pending: Pending) {
         .spawn(move || loop {
             std::thread::sleep(Duration::from_millis(250));
             let mut list = parked.lock().unwrap_or_else(|error| error.into_inner());
-            if retry_orphans(&retry_domain).is_ok() {
+            let mut state = retry_domain
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if state.shutting_down || retry_pending(&mut state).is_ok() {
                 list.retain(|domain| !Arc::ptr_eq(domain, &retry_domain));
                 break;
             }
@@ -200,7 +212,51 @@ impl InputGuard {
         Ok(())
     }
 
+    pub(crate) fn shutdown(&mut self, deadline: Instant) -> io::Result<()> {
+        {
+            // A running retry owns this lock until its release call returns.
+            // The normal-exit worker then becomes the sole cleanup owner.
+            let mut state = self
+                .domain
+                .lock()
+                .map_err(|_| io::ErrorKind::PermissionDenied)?;
+            state.shutting_down = true;
+            if !self.held.is_empty() {
+                debug_assert!(state.pending.is_none());
+                state.pending = Some(Pending {
+                    controller: self.controller.take().ok_or(io::ErrorKind::NotConnected)?,
+                    held: std::mem::take(&mut self.held),
+                });
+            }
+            self.cleanup = false;
+            self.owner = None;
+        }
+        loop {
+            {
+                let mut state = self
+                    .domain
+                    .lock()
+                    .map_err(|_| io::ErrorKind::PermissionDenied)?;
+                if state.pending.is_none() {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                if retry_pending(&mut state).is_ok() {
+                    return Ok(());
+                }
+            }
+            std::thread::sleep(
+                Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+    }
+
     pub fn release_all(&mut self) -> io::Result<()> {
+        if self.held.is_empty() {
+            return Ok(());
+        }
         let mut gate = self
             .domain
             .lock()
