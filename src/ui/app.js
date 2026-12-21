@@ -336,6 +336,7 @@
   function clearCredentialForms() {
     addDraft=null;addPending=null;
     sheet.querySelector('.add-fields')?.replaceChildren();
+    sheet.querySelector('.add-original')?.remove();
     const error=$('#credential-error');if(error)error.textContent='';
     ui.vaultEditor=null;
     clearBinding();
@@ -654,6 +655,7 @@
         const entry=window.NXVault.find(data,email);
         const expanded=draft.expanded??!!entry;
         const savingForm=expanded&&!entry&&!data.adding;
+        const inlineProblem=expanded&&!entry&&draft.problem&&draft.original;
         body=`<div class="add-intro"><div class="confirm-mark">${icon('plus')}</div>
           <div><h3 class="confirm-title">添加新账号</h3><p class="note">仅添加此账号。</p></div></div>
           <section class="add-material" aria-label="账号资料">
@@ -667,7 +669,7 @@
             </div>
             <div id="add-fields" ${expanded?'':'hidden'}>${entry?window.NXVault.credentialDetails(viewContext(),entry,false):window.NXVault.addForm(draft,esc,locked)}</div></section>
           ${loginExistingToggle(!!flow||!!data.adding)}
-          ${flowStatus||(data.adding||draft.problem||draft.message?statusRegion(statusBar({text:message,className:'flow-status',
+          ${flowStatus||(data.adding||(draft.problem&&!inlineProblem)||draft.message?statusRegion(statusBar({text:message,className:'flow-status',
             tone:draft.problem?'error':data.operation?'progress':ready||ui.email&&!data.adding?'success':'neutral',
             symbol:draft.problem?'info':ready||ui.email&&!data.adding?'check':'clock'})):'')}`;
         foot=flowFooter||(data.adding?button('cancel-add','取消并恢复')+button('finish-add','重试验证','primary',!ready)

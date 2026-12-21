@@ -127,7 +127,41 @@ def material_fields(material='', exchange_url=''):
     return fields
 
 
+_DELIVERY_LABELS = {
+    '邮箱': 'email', '账号': 'email', 'email': 'email',
+    'g密码': 'password', '密码': 'password', 'password': 'password', 'pwd': 'password',
+    '2fa': 'material', '2fa密钥': 'material', '密钥': 'material',
+    'totp': 'material', 'secret': 'material',
+}
+_DELIVERY_MARKER = re.compile(
+    r'(?:^|\s+)(邮箱|账号|email|g[ \t]*密码|密码|password|pwd|2fa(?:[ \t]*密钥)?|密钥|totp|secret)[ \t]*[:：]',
+    re.IGNORECASE,
+)
+
+
+def _parse_labeled_delivery(text):
+    markers = list(_DELIVERY_MARKER.finditer(text))
+    if not markers or markers[0].start() != 0:
+        return None
+    values = {}
+    for index, marker in enumerate(markers):
+        key = _DELIVERY_LABELS[re.sub(r'[ \t]', '', marker[1]).lower()]
+        end = markers[index + 1].start() if index + 1 < len(markers) else len(text)
+        value = text[marker.end():end].strip()
+        if key in values or '\n' in value or '\r' in value:
+            raise VaultError('资料格式无法识别')
+        values[key] = value
+    email = _clean_email(values.get('email'))
+    password = _clean_password(values.get('password'))
+    if not password:
+        raise VaultError('缺少密码')
+    return {'email': email, 'password': password, **material_fields(values.get('material', ''))}
+
+
 def parse_line(line):
+    labeled = _parse_labeled_delivery(line.strip())
+    if labeled is not None:
+        return labeled
     match = re.search(r'-{4,}|\||\t+', line.strip())
     if not match:
         raise VaultError('未识别账号资料的分隔符')

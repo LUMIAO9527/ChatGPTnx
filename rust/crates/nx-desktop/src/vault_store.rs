@@ -857,8 +857,63 @@ pub fn material_fields(material: &str, exchange_url: &str) -> Result<MaterialFie
     Ok(fields)
 }
 
-pub fn parse_line(line: &str) -> Result<VaultRecord> {
-    let line = line.trim();
+fn delivery_label(text: &str) -> Option<(usize, usize)> {
+    let end = text.find(|ch: char| matches!(ch, ':' | '：') || ch.is_whitespace())?;
+    let label = text[..end].to_ascii_lowercase();
+    let tail = text[end..].trim_start_matches([' ', '\t']);
+    let (field, tail) = match label.as_str() {
+        "邮箱" | "账号" | "email" => (0, tail),
+        "g密码" | "密码" | "password" | "pwd" => (1, tail),
+        "g" => (
+            1,
+            tail.strip_prefix("密码")?.trim_start_matches([' ', '\t']),
+        ),
+        "2fa" => (
+            2,
+            tail.strip_prefix("密钥")
+                .unwrap_or(tail)
+                .trim_start_matches([' ', '\t']),
+        ),
+        "2fa密钥" | "密钥" | "totp" | "secret" => (2, tail),
+        _ => return None,
+    };
+    let value = tail.strip_prefix([':', '：'])?;
+    Some((field, text.len() - value.len()))
+}
+
+fn labeled_delivery(line: &str) -> Result<Option<Vec<&str>>> {
+    let Some(mut current) = delivery_label(line) else {
+        return Ok(None);
+    };
+    let mut fields = [None; 3];
+    let mut boundary = false;
+    for (index, ch) in line.char_indices() {
+        if boundary && !ch.is_whitespace() && index >= current.1 {
+            if let Some((field, offset)) = delivery_label(&line[index..]) {
+                store_delivery_field(&mut fields[current.0], &line[current.1..index])?;
+                current = (field, index + offset);
+            }
+        }
+        boundary = ch.is_whitespace();
+    }
+    store_delivery_field(&mut fields[current.0], &line[current.1..])?;
+    let [email, password, material] = fields.map(Option::unwrap_or_default);
+    if password.is_empty() {
+        return Err(VaultError::new("缺少密码"));
+    }
+    Ok(Some(vec![email, password, material]))
+}
+
+fn store_delivery_field<'a>(slot: &mut Option<&'a str>, value: &'a str) -> Result<()> {
+    let value = value.trim();
+    if slot.is_some() || value.contains(['\r', '\n']) {
+        return Err(VaultError::new("资料格式无法识别"));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn delimited_delivery(line: &str) -> Result<Vec<&str>> {
     let bytes = line.as_bytes();
     let mut separator: Option<(usize, usize)> = None;
     let mut index = 0;
@@ -900,6 +955,15 @@ pub fn parse_line(line: &str) -> Result<VaultRecord> {
     if !(2..=4).contains(&parts.len()) {
         return Err(VaultError::new("请使用邮箱、密码、2FA 资料和可选兑换链接"));
     }
+    Ok(parts)
+}
+
+pub fn parse_line(line: &str) -> Result<VaultRecord> {
+    let line = line.trim();
+    let parts = match labeled_delivery(line)? {
+        Some(parts) => parts,
+        None => delimited_delivery(line)?,
+    };
     let email = clean_vault_email(parts[0])?;
     let password = parts[1];
     if password.chars().count() > 512 {

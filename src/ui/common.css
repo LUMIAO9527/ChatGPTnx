@@ -1037,7 +1037,9 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 }
 .add-body:has(#add-fields:not([hidden])) .add-intro .confirm-mark { flex:0 0 56px; margin:0; }
 .add-body:has(#add-fields:not([hidden])) .add-intro .note { margin-top:2px; }
-.add-material .vault-details { padding-bottom:0; }
+.add-material .vault-details { --credential-label-width:55px; padding:0; gap:0; }
+.add-material .vault-line { height:30px; min-height:30px; }
+.add-material .vault-line:first-child { border-top:1px solid var(--line); }
 /* Re-login carries the account's own password and 2FA card, on the same row
    geometry and column as every other flow card. */
 .flow-credential-card {
@@ -1062,8 +1064,14 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .add-fields input.field { min-width:0; flex:1; height:27px; min-height:27px; padding:3px 6px; background:transparent; border:1px solid transparent; border-radius:6px; font-size:var(--font-body); }
 .add-fields input.field:focus-visible { background:var(--surface); border-color:var(--muted); outline:none; }
 .add-fields input::placeholder { color:var(--muted); }
-.add-fields details { font-size:var(--font-caption); }
-.add-fields pre { white-space:pre-wrap; overflow-wrap:anywhere; }
+.add-original { padding:8px 0 10px; border-top:1px solid var(--line); }
+.add-original p { margin:0 0 6px; color:var(--muted); font-size:var(--font-caption); }
+.add-original pre.field {
+  min-height:0; max-height:90px; margin:0; padding:7px 8px; border-radius:6px; background:var(--bg);
+  font-size:var(--font-caption); white-space:pre-wrap; overflow-wrap:anywhere;
+  overflow:auto; user-select:text; cursor:text;
+}
+.add-original pre:focus-visible { outline:1px solid var(--ink); }
 
 /* One account: its own import and export page, same rows as the shared one. */
 .account-target { margin:0; display:flex; align-items:center; gap:var(--space-4); padding:var(--space-5) var(--space-6); }
