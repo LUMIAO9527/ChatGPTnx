@@ -1,6 +1,6 @@
 //! Single-flight bot review. No CLI or SQLite work on the window thread.
 use super::Service;
-use crate::ports::SystemClock;
+use crate::ports::{Clock, SystemClock};
 use crate::resume_dispatch::{
     CliFailure, CliFailureKind, NativeOrcaCli, OrcaCliRunner, ResumeDispatchOptions,
     ResumeDispatcher,
@@ -20,7 +20,8 @@ pub(super) struct BotPoll {
     cli: PathBuf,
     due: Instant,
     cancelled: Arc<AtomicBool>,
-    running: Option<JoinHandle<bool>>,
+    running: Option<JoinHandle<(bool, i64)>>,
+    watch_until: i64,
     pending: bool,
     until: Instant,
 }
@@ -104,7 +105,7 @@ fn read_settings(store: &Store) -> Option<Json> {
     Some(nx_vault::settings::settings_from_state(&doc))
 }
 
-fn review(store: Store, cli: PathBuf, cancelled: Arc<AtomicBool>) -> bool {
+fn review(store: Store, cli: PathBuf, cancelled: Arc<AtomicBool>, deadline: &mut i64) -> bool {
     if !store.data_dir().join("continuation.json").is_file()
         || crate::account_switch::journal_requires_recovery(&store).unwrap_or(true)
     {
@@ -136,12 +137,15 @@ fn review(store: Store, cli: PathBuf, cancelled: Arc<AtomicBool>) -> bool {
     );
     let options = ResumeDispatchOptions::default();
     if !cancelled.load(Ordering::Acquire) && dispatcher.discover_switched_bots(&options).is_err() {
+        // A busy journal can prevent discovery before the first row exists.
+        // Bound this fallback to the account change, never to the last retry.
+        *deadline = (*deadline).max(runner.commit.div_euclid(1000).saturating_add(5 * 3600));
         return true;
     }
     if cancelled.load(Ordering::Acquire) {
         return false;
     }
-    dispatcher
+    let retry = dispatcher
         .poll_switched_bots(message, &options)
         .map_or(true, |results| {
             results.is_empty()
@@ -156,7 +160,11 @@ fn review(store: Store, cli: PathBuf, cancelled: Arc<AtomicBool>) -> bool {
                         )
                     )
                 })
-        })
+        });
+    if let Ok(until) = dispatcher.pending_bot_deadline() {
+        *deadline = until.unwrap_or_default();
+    }
+    retry || *deadline > 0
 }
 
 impl Service {
@@ -168,6 +176,7 @@ impl Service {
             due: Instant::now(),
             cancelled: Arc::new(AtomicBool::new(false)),
             running: None,
+            watch_until: 0,
             pending: true,
             until: Instant::now() + Duration::from_secs(180),
         });
@@ -177,6 +186,7 @@ impl Service {
             task.cancelled.store(true, Ordering::Release);
             task.due = Instant::now();
             task.pending = true;
+            task.watch_until = 0;
             task.until = Instant::now() + Duration::from_secs(180);
         }
     }
@@ -191,13 +201,14 @@ impl Service {
             return true;
         }
         if let Some(done) = task.running.take() {
-            let pending = done.join().unwrap_or(false);
+            let (pending, deadline) = done.join().unwrap_or((true, task.watch_until));
             if !task.cancelled.load(Ordering::Acquire) {
                 task.pending = pending;
+                task.watch_until = deadline;
             }
         }
         let now = Instant::now();
-        if now >= task.until {
+        if now >= task.until && task.watch_until <= SystemClock.now_unix() {
             return false;
         }
         if !task.pending || now < task.due {
@@ -208,9 +219,10 @@ impl Service {
         let cancelled = task.cancelled.clone();
         let cli = task.cli.clone();
         let store = store.clone();
+        let mut deadline = task.watch_until;
         task.running = std::thread::Builder::new()
             .name("nx-bot-review".into())
-            .spawn(move || review(store, cli, cancelled))
+            .spawn(move || (review(store, cli, cancelled, &mut deadline), deadline))
             .ok();
         true
     }

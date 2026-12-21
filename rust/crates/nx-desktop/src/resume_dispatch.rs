@@ -1003,6 +1003,123 @@ impl<'a> ResumeDispatcher<'a> {
         Ok(added)
     }
 
+    /// Reconcile only the original operation, even after a new account switch.
+    /// This path never invokes the CLI or creates a new admission.
+    fn reconcile_bot_receipt(
+        &self,
+        store: &mut ContinuationStore,
+        row: &Json,
+    ) -> Result<Option<DispatchOutcome>, ResumeError> {
+        let Some(receipt) = row.get("receipt") else {
+            return Ok(None);
+        };
+        let (Some(saved), Some(op), Some(thread), Some(rev), Some(claim)) = (
+            receipt.get("binding"),
+            receipt.str_at("operation"),
+            row.str_at("thread_id"),
+            row.str_at("revision"),
+            row.str_at("claim"),
+        ) else {
+            return Ok(None);
+        };
+        let (Some(session), Some(epoch), Some(original)) = (
+            saved.str_at("session_id"),
+            saved.str_at("epoch"),
+            saved.int_at("fence"),
+        ) else {
+            return Ok(None);
+        };
+        if op.is_empty()
+            || receipt.str_at("request").is_none()
+            || receipt.str_at("request") != row.str_at("request_id")
+            || !store.consumed(row)
+        {
+            return Ok(None);
+        }
+        let queued = receipt.bool_at("queued") == Some(true);
+        let evidence = self
+            .reader
+            .receipt_evidence(session, epoch, thread, op, queued)
+            .map_err(map_read_error)?;
+        let (status, changes) = if evidence.withdrawn {
+            (
+                DispatchStatus::Failed {
+                    reason: "orca_cancelled".into(),
+                },
+                Json::object([
+                    ("state", Json::from("retired")),
+                    ("reason", Json::from("orca_cancelled")),
+                    ("note", Json::from("Orca 排队消息已撤回")),
+                ]),
+            )
+        } else if let (Some(turn), Some(fence)) = (evidence.turn_id, evidence.fence) {
+            if !valid_thread_id(&turn)
+                || Some(turn.as_str()) == row.str_at("turn_id")
+                || fence <= original
+            {
+                return Ok(None);
+            }
+            let b = self
+                .reader
+                .submission_binding(thread, &turn, None, Some(&self.codex_home))
+                .map_err(map_read_error)?;
+            if b.session_id != session
+                || b.epoch != epoch
+                || b.fence != fence
+                || !b.system_route
+                || b.unreconciled != Some(false)
+            {
+                return Ok(None);
+            }
+            // The accepted attempt ties the original operation to a specific
+            // Codex turn and dispatch fence. A later owner cannot attest to
+            // that earlier launch, so preserve its link for inspection only.
+            let Some(owner) = b.launched_fence else {
+                return Ok(None);
+            };
+            if owner < fence
+                || !(b.runtime_fence == Some(owner) && b.claim_status.as_deref() == Some("live")
+                    || b.retired_owner == Some(owner)
+                        && b.claim_status.as_deref() == Some("released"))
+            {
+                return Ok(None);
+            }
+            if owner > fence {
+                let mut outcome = DispatchOutcome::new(DispatchStatus::Blocked {
+                    reason: "orca_owner_changed".into(),
+                });
+                outcome.row = self.commit_row(
+                    store,
+                    thread,
+                    rev,
+                    Some(claim),
+                    Json::object([
+                        ("state", Json::from("retired")),
+                        ("linked", Json::from(turn)),
+                        ("reason", Json::from("orca_owner_changed")),
+                        ("note", Json::from("Orca 已受理，进程已更换，请核对原轮次")),
+                    ]),
+                )?;
+                return Ok(Some(outcome));
+            }
+            (
+                DispatchStatus::Done {
+                    linked_turn: turn.clone(),
+                },
+                Json::object([
+                    ("state", Json::from("done")),
+                    ("linked", Json::from(turn)),
+                    ("note", Json::from("已在 Orca 接续")),
+                ]),
+            )
+        } else {
+            return Ok(Some(DispatchOutcome::new(DispatchStatus::Sent { queued })));
+        };
+        let mut outcome = DispatchOutcome::new(status);
+        outcome.row = self.commit_row(store, thread, rev, Some(claim), changes)?;
+        Ok(Some(outcome))
+    }
+
     /// Only switch-bound, unclaimed bot rows are eligible. The original
     /// admission id is never retried by the automatic poller.
     pub fn poll_switched_bots(
@@ -1017,7 +1134,7 @@ impl<'a> ResumeDispatcher<'a> {
             return Ok(vec![]);
         }
         let now = self.clock.now_unix() as f64;
-        let store = self.open_store(now)?;
+        let mut store = self.open_store(now)?;
         if store.blocked {
             return Ok(vec![]);
         }
@@ -1029,6 +1146,18 @@ impl<'a> ResumeDispatcher<'a> {
         };
         let mut results = Vec::new();
         for row in store.work_rows() {
+            if row.str_at("state") == Some("sent")
+                && row.str_at("route") == Some("orca")
+                && matches!(
+                    row.str_at("orca_role"),
+                    Some("local_bot_home" | "bot_thread")
+                )
+            {
+                if let Some(outcome) = self.reconcile_bot_receipt(&mut store, &row)? {
+                    results.push(outcome)
+                }
+                continue;
+            }
             if row.str_at("route") != Some("orca")
                 || !matches!(
                     row.str_at("orca_role"),
@@ -1064,6 +1193,36 @@ impl<'a> ResumeDispatcher<'a> {
             )?);
         }
         Ok(results)
+    }
+
+    pub fn pending_bot_deadline(&self) -> Result<Option<i64>, ResumeError> {
+        let now = self.clock.now_unix();
+        let store = self.open_store(now as f64)?;
+        let mut deadline = None;
+        for row in store.work_rows() {
+            if !matches!(row.str_at("state"), Some("queued" | "sent"))
+                || row.str_at("route") != Some("orca")
+                || !matches!(
+                    row.str_at("orca_role"),
+                    Some("local_bot_home" | "bot_thread")
+                )
+                || row.bool_at("hidden") == Some(true)
+            {
+                continue;
+            }
+            let Some(commit) = row.int_at("commit_fence") else {
+                continue;
+            };
+            let until = row
+                .int_at("orca_reset_ms")
+                .unwrap_or_else(|| commit.saturating_add(5 * 3_600_000))
+                .min(commit.saturating_add(7 * 86_400_000))
+                / 1000;
+            if until > now {
+                deadline = Some(until.max(deadline.unwrap_or(0)))
+            }
+        }
+        Ok(deadline)
     }
 
     fn open_store(&self, now: f64) -> Result<ContinuationStore, ResumeError> {

@@ -4152,12 +4152,28 @@ fn switched_bot_poll_honors_pause_and_rechecks_new_input() {
         clock.advance(16);
         assert_eq!(poll().len(), 1);
         assert_eq!(cli.send_calls().len(), usize::from(!new_input));
-        assert!(poll().is_empty());
+        if new_input {
+            assert!(poll().is_empty());
+        } else {
+            assert!(matches!(poll()[0].status, DispatchStatus::Sent { .. }));
+            assert_eq!(cli.send_calls().len(), 1);
+        }
     }
 }
 
 #[test]
 fn switch_discovers_live_limited_home_before_release_without_existing_row() {
+    check_delayed_receipt(false, false);
+}
+#[test]
+fn switched_bot_tracks_queued_receipt_without_resending() {
+    check_delayed_receipt(true, false);
+}
+#[test]
+fn switched_bot_preserves_historical_turn_after_owner_changed() {
+    check_delayed_receipt(true, true);
+}
+fn check_delayed_receipt(queued: bool, restarted: bool) {
     let f = ResumeFixture::new("bot-discover", false);
     f.switched_bot(true);
     let mut store = ContinuationStore::open(&f.continuation_dir, 1_700_000_000.0).unwrap();
@@ -4177,9 +4193,53 @@ fn switch_discovers_live_limited_home_before_release_without_existing_row() {
     assert_eq!(dispatcher.discover_switched_bots(&opts).unwrap(), 0);
     assert!(cli.send_calls().is_empty());
     f.retire_bot(10);
+    if queued {
+        cli.push_send(Ok(cli.receipt_reply(
+            "op-default",
+            "req-default",
+            "admitted_queued",
+        )));
+    }
     let sent = dispatcher.poll_switched_bots("继续", &opts).unwrap();
     assert_eq!(sent.len(), 1);
     assert_eq!(cli.send_calls().len(), 1);
+    assert!(dispatcher.pending_bot_deadline().unwrap().is_some());
+    assert!(matches!(
+        dispatcher.poll_switched_bots("继续", &opts).unwrap()[0].status,
+        DispatchStatus::Sent { .. }
+    ));
+    let next = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    insert_attempt(
+        &f.db,
+        &f.session_id,
+        &f.epoch,
+        &f.thread_id,
+        next,
+        if queued {
+            "queued-result"
+        } else {
+            "op-default"
+        },
+        12,
+    );
+    if queued {
+        f.db.exec("UPDATE journal_submission_attempts SET payload_json=json_object('queuedMessageId','op-default') WHERE message_id='queued-result'");
+    }
+    f.db.exec("UPDATE agent_session_records SET record_json=json_set(record_json,'$.lease.claimStatus','live','$.lease.runtimeFence',12,'$.launchedAccount.fence',12);");
+    if restarted {
+        f.db.exec("UPDATE agent_session_records SET record_json=json_set(record_json,'$.lease.runtimeFence',14,'$.launchedAccount.fence',14);");
+    }
+    let results = dispatcher.poll_switched_bots("继续", &opts).unwrap();
+    if restarted {
+        assert!(matches!(results[0].status, DispatchStatus::Blocked { .. }));
+        let row = results[0].row.as_ref().unwrap();
+        assert_eq!(row.str_at("state"), Some("retired"));
+        assert_eq!(row.str_at("linked"), Some(next));
+    } else {
+        assert!(matches!(results[0].status, DispatchStatus::Done { .. }));
+    }
+    assert_eq!(cli.send_calls().len(), 1);
+    assert!(dispatcher.pending_bot_deadline().unwrap().is_none());
     assert!(dispatcher
         .poll_switched_bots("继续", &opts)
         .unwrap()
