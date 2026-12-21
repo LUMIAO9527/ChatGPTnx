@@ -163,7 +163,10 @@ fn reset_sync_hook(
     Arc::new(move |event| {
         let _ = events.lock().unwrap().send(event.to_owned());
         if event == "pre_send_check" {
-            let _ = wait_flag_timeout(&pre_send_gate, Duration::from_secs(5));
+            assert!(
+                wait_flag_timeout(&pre_send_gate, Duration::from_secs(5)),
+                "pre-send gate timed out"
+            );
         }
     })
 }
@@ -890,7 +893,7 @@ fn quota_reset_pending_reuse_survives_creator_fingerprint_mismatch() {
         .to_owned();
     assert_ne!(reuser_owner, creator_owner);
 
-    // The creator is paused immediately before quota_net.rs:1018; change the
+    // The creator is paused immediately before quota_net.rs:1045-1047; change the
     // credential so it takes the fingerprint-mismatch branch after reuse.
     fs::write(
         store.auth_path(),
