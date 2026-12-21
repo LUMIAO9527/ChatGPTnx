@@ -5,27 +5,41 @@ import test from 'node:test';
 globalThis.location=new URL('http://127.0.0.1/');
 const {annexPlayer}=await import('../src/ui/remote-mobile/window.js');
 
-function fixture(){
-  const acks=[],draws=[],closed=[],frames=new Map();
+const v1Offer={video:'annexb-v1',codec:'avc1.42401F'};
+const v2Offer={annexV2:'avc1.42C00D'};
+const v2Meta={video:'annexb-v2',codec:'avc1.42C00D',version:2,encoded:[320,240],configRev:1};
+
+function fixture({offer=v1Offer,supports=()=>true,accept=()=>true,displaySize}={}){
+  const acks=[],draws=[],closed=[],configurations=[],chunks=[],frames=new Map();
   let decoder,active=true,counter=0;
   globalThis.requestAnimationFrame=fn=>{frames.set(++counter,fn);return counter};
   globalThis.cancelAnimationFrame=id=>frames.delete(id);
   globalThis.EncodedVideoChunk=class{constructor(input){Object.assign(this,input)}};
   globalThis.VideoDecoder=class{
     constructor(callbacks){decoder=this;this.callbacks=callbacks}
-    configure(){}
+    configure(config){
+      configurations.push(config);
+      if(!supports(config))throw new DOMException('unsupported codec','NotSupportedError');
+      this.config=config;
+    }
     decode(chunk){
+      chunks.push(chunk);
+      if(!accept(chunk,this.config))throw new DOMException('rejected coded sample','DataError');
       const id=Math.round(chunk.timestamp/55556);
-      this.callbacks.output({timestamp:chunk.timestamp,close:()=>closed.push(id)});
+      const [displayWidth,displayHeight]=displaySize??[this.config.codedWidth,this.config.codedHeight];
+      this.callbacks.output({timestamp:chunk.timestamp,displayWidth,displayHeight,close:()=>closed.push(id)});
     }
     close(){this.state='closed'}
   };
-  const player=annexPlayer((id,action)=>acks.push([id,action]),()=>active,m=>draws.push(m.frameId));
-  function push(id,key=false,epoch='a',protection=1){
-    player.push({frameId:id,video:'annexb-v1',codec:'avc1.42401F',key,epoch,protection},new Uint8Array(8));
+  const player=annexPlayer((id,action)=>acks.push([id,action]),()=>active,m=>draws.push(m.frameId),offer);
+  function push(id,key=false,epoch='a',protection=1,metadata={}){
+    player.push({frameId:id,...v1Offer,key,epoch,protection,...metadata},new Uint8Array(8));
+  }
+  function baseline(id,key=false,epoch='a',metadata={}){
+    push(id,key,epoch,1,{...v2Meta,...metadata});
   }
   function paint(){for(const [id,fn] of frames){frames.delete(id);fn()}}
-  return {acks,draws,closed,push,paint,player,get decoder(){return decoder},mask(){active=false},fail(){decoder.callbacks.error()}};
+  return {acks,draws,closed,configurations,chunks,push,baseline,paint,player,get decoder(){return decoder},mask(){active=false},fail(){decoder.callbacks.error()}};
 }
 
 test('missing frame suppresses deltas until a fresh key frame',()=>{
@@ -33,6 +47,8 @@ test('missing frame suppresses deltas until a fresh key frame',()=>{
   f.push(1,true);f.paint();f.push(3);f.push(4);f.push(5,true);f.paint();
   assert.deepEqual(f.draws,[1,5]);
   assert.deepEqual(f.acks,[[1,undefined],[3,'idr'],[4,'idr'],[5,undefined]]);
+  assert.deepEqual(f.configurations.map(c=>c.codec),[v1Offer.codec,v1Offer.codec]);
+  assert.deepEqual(f.chunks.map(c=>c.type),['key','key']);
 });
 
 test('epoch, masking and detaching invalidate deferred draws',()=>{
@@ -101,4 +117,102 @@ test('speculative setup failure leaves normal key frame setup available',()=>{
   f.push(2,true,'a',2);f.paint();
   assert.deepEqual(f.draws,[1,2]);
   assert.deepEqual(f.acks,[[1,undefined],[2,undefined]]);
+});
+
+test('negotiated 42C00D configures the actual dimensions and decodes key then delta',()=>{
+  const f=fixture({offer:v2Offer});
+  f.baseline(1,true);f.paint();f.baseline(2);f.paint();
+  assert.deepEqual(f.configurations.map(c=>[c.codec,c.codedWidth,c.codedHeight]),[['avc1.42C00D',320,240]]);
+  assert.deepEqual(f.chunks.map(c=>c.type),['key','delta']);
+  assert.deepEqual(f.draws,[1,2]);
+  assert.deepEqual(f.acks,[[1,undefined],[2,undefined]]);
+});
+
+test('a dual offer still supports the old v1 host and its fixed codec configuration',()=>{
+  const f=fixture({offer:{...v1Offer,...v2Offer}});
+  f.push(1,true);f.paint();f.push(2);f.paint();
+  assert.deepEqual(f.configurations.map(c=>[c.codec,c.codedWidth,c.codedHeight]),[['avc1.42401F',1056,704]]);
+  assert.deepEqual(f.chunks.map(c=>c.type),['key','delta']);
+  assert.deepEqual(f.draws,[1,2]);
+  assert.deepEqual(f.acks,[[1,undefined],[2,undefined]]);
+});
+
+test('no compatible offer or an unsupported decoder requests JPEG without decoding',()=>{
+  for(const offer of [null,{},v1Offer,{annexV2:'avc1.42C01F'}]){
+    const f=fixture({offer});
+    f.baseline(1,true);f.paint();
+    assert.deepEqual(f.configurations,[]);
+    assert.deepEqual(f.chunks,[]);
+    assert.deepEqual(f.acks,[[1,'jpeg']]);
+    assert.deepEqual(f.draws,[]);
+  }
+  const noLegacy=fixture({offer:v2Offer});
+  noLegacy.push(1,true);noLegacy.paint();
+  assert.deepEqual(noLegacy.configurations,[]);
+  assert.deepEqual(noLegacy.acks,[[1,'jpeg']]);
+  const unsupported=fixture({offer:v2Offer,supports:()=>false});
+  unsupported.baseline(1,true);unsupported.baseline(2,true);unsupported.paint();
+  assert.equal(unsupported.configurations.length,1);
+  assert.equal(unsupported.decoder.state,'closed');
+  assert.deepEqual(unsupported.chunks,[]);
+  assert.deepEqual(unsupported.acks,[[1,'jpeg'],[2,'jpeg']]);
+  assert.deepEqual(unsupported.draws,[]);
+});
+
+test('mismatched v2 metadata or decoded dimensions cannot paint a frame',()=>{
+  for(const metadata of [
+    {codec:'avc1.42401F'},{version:1},{encoded:[353,240]},
+    {encoded:[352,352]},{configRev:0}
+  ]){
+    const f=fixture({offer:v2Offer});
+    f.baseline(1,true,'a',metadata);f.paint();
+    assert.deepEqual(f.configurations,[]);
+    assert.deepEqual(f.chunks,[]);
+    assert.deepEqual(f.acks,[[1,'jpeg']]);
+    assert.deepEqual(f.draws,[]);
+  }
+  const f=fixture({offer:v2Offer,displaySize:[352,256]});
+  f.baseline(1,true);f.paint();
+  assert.deepEqual(f.chunks.map(c=>c.type),['key']);
+  assert.deepEqual(f.closed,[1]);
+  assert.deepEqual(f.draws,[]);
+  assert.deepEqual(f.acks,[[1,'jpeg']]);
+});
+
+test('a decoder rejecting the coded key frame requests JPEG and suppresses later H.264',()=>{
+  const f=fixture({offer:v2Offer,accept:()=>false});
+  f.baseline(1,true);f.baseline(2);f.paint();
+  assert.deepEqual(f.chunks.map(c=>c.type),['key']);
+  assert.equal(f.decoder.state,'closed');
+  assert.deepEqual(f.draws,[]);
+  assert.deepEqual(f.acks,[[1,'jpeg'],[2,'jpeg']]);
+});
+
+test('v2 size, config revision, epoch and reconnect each require a fresh IDR',()=>{
+  const f=fixture({offer:v2Offer});
+  f.baseline(1,true);f.paint();
+  const old=f.decoder;
+  const resized={encoded:[352,256]};
+  f.baseline(2,false,'a',resized);f.paint();
+  assert.equal(old.state,'closed');
+  f.baseline(3,true,'a',resized);f.paint();
+  const big=f.decoder;
+  f.baseline(4,false,'a',{...resized,configRev:3});
+  assert.equal(big.state,'closed');
+  f.baseline(5,true,'a',{...resized,configRev:3});f.paint();
+  const previousEpoch=f.decoder;
+  f.baseline(6,false,'b',{...resized,configRev:3});
+  assert.equal(previousEpoch.state,'closed');
+  f.baseline(7,true,'b',{...resized,configRev:3});f.paint();
+  assert.deepEqual(f.draws,[1,3,5,7]);
+  assert.deepEqual(f.acks,[[1,undefined],[2,'idr'],[3,undefined],[4,'idr'],[5,undefined],[6,'idr'],[7,undefined]]);
+  assert.deepEqual(f.configurations.map(c=>[c.codedWidth,c.codedHeight]),[[320,240],[352,256],[352,256],[352,256]]);
+  f.player.reset();
+
+  const reconnected=fixture({offer:v2Offer});
+  reconnected.baseline(1,false,'b');reconnected.paint();
+  assert.deepEqual(reconnected.configurations,[]);
+  reconnected.baseline(2,true,'b');reconnected.paint();
+  assert.deepEqual(reconnected.draws,[2]);
+  assert.deepEqual(reconnected.acks,[[1,'idr'],[2,undefined]]);
 });

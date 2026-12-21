@@ -322,6 +322,26 @@ mod tests {
     }
 
     #[test]
+    fn legacy_sps_is_only_accepted_in_v1_and_wrong_baseline_level_is_rejected() {
+        // Same parser fixture used by the legacy transport tests. It asserts
+        // the wire contract, not whether a decoder can display the sample.
+        let legacy = [
+            0, 0, 0, 1, 0x27, 0x42, 0x40, 0x1f, 0x95, 0xb0, 0, 0, 0, 1, 0x28, 0xce, 0x3c, 0x80, 0,
+            0, 0, 1, 0x25, 0x88,
+        ];
+        let size = [320, 240];
+        let packet = annex_packet(frame(&legacy), size, size, AnnexMode::V1).unwrap();
+        let len = u32::from_be_bytes(packet.payload[..4].try_into().unwrap()) as usize;
+        let meta = Json::parse_bytes(&packet.payload[4..4 + len]).unwrap();
+        assert_eq!(meta.str_at("codec"), Some("avc1.42401F"));
+        assert_eq!(&packet.payload[4 + len..], legacy);
+        assert!(annex_packet(frame(&legacy), size, size, AnnexMode::Baseline).is_err());
+        let mut wrong_level = KEY.to_vec();
+        wrong_level[7] = 0x1f; // Synthetic bad input for the validator.
+        assert!(annex_packet(frame(&wrong_level), size, size, AnnexMode::Baseline).is_err());
+    }
+
+    #[test]
     fn mode_requires_explicit_browser_capability_and_preserves_old_offer() {
         if std::env::var("NX_WSS_H264").as_deref() == Ok("0") {
             return;
