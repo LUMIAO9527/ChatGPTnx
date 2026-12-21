@@ -2161,19 +2161,44 @@ mod win_cli {
     }
 
     fn terminate_process_tree(root_pid: u32, root_creation: Option<u64>) -> bool {
+        struct SnapshotProcess {
+            process_id: u32,
+            parent_process_id: u32,
+            creation_time: Option<u64>,
+            handle: Option<Handle>,
+        }
         // SAFETY: snapshot creation has no preconditions; handle is checked.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
             return false;
         }
-        let mut entries: Vec<(u32, u32)> = Vec::new();
+        let mut entries: Vec<SnapshotProcess> = Vec::new();
         // SAFETY: PROCESSENTRY32W is a POD layout and zeroed is valid.
         let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
         entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
         // SAFETY: snapshot is live and entry is valid writable storage.
         let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
         while more {
-            entries.push((entry.process_id, entry.parent_process_id));
+            let handle = open_cleanup_handle(entry.process_id);
+            let (creation_time, handle) = match handle {
+                Some(handle) => match query_creation_time(handle) {
+                    Some(creation_time) => (Some(creation_time), Some(handle)),
+                    None => {
+                        // SAFETY: handle is owned by this branch and closed once.
+                        unsafe {
+                            let _ = CloseHandle(handle);
+                        }
+                        (None, None)
+                    }
+                },
+                None => (None, None),
+            };
+            entries.push(SnapshotProcess {
+                process_id: entry.process_id,
+                parent_process_id: entry.parent_process_id,
+                creation_time,
+                handle,
+            });
             // SAFETY: snapshot is live and entry is valid writable storage.
             more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
         }
@@ -2181,13 +2206,13 @@ mod win_cli {
         unsafe {
             let _ = CloseHandle(snapshot);
         }
-        let mut targets: Vec<Handle> = Vec::new();
+        let mut targets: Vec<(Handle, u64)> = Vec::new();
         let mut frontier: Vec<(u32, u64)> = Vec::new();
         if let Some(root_creation) = root_creation {
             if let Some(handle) = open_cleanup_handle(root_pid) {
                 match query_creation_time(handle) {
                     Some(current) if current == root_creation => {
-                        targets.push(handle);
+                        targets.push((handle, root_creation));
                         frontier.push((root_pid, root_creation));
                     }
                     _ => {
@@ -2206,19 +2231,16 @@ mod win_cli {
             if parent_identity_reused(parent_pid, parent_creation) {
                 continue;
             }
-            for (process_id, parent_id) in &entries {
-                if *parent_id != parent_pid || *process_id == 0 || visited.contains(process_id) {
+            for entry in &mut entries {
+                if entry.parent_process_id != parent_pid
+                    || entry.process_id == 0
+                    || visited.contains(&entry.process_id)
+                {
                     continue;
                 }
-                visited.push(*process_id);
-                let Some(handle) = open_cleanup_handle(*process_id) else {
-                    continue;
-                };
-                let Some(creation) = query_creation_time(handle) else {
-                    // SAFETY: handle is owned by this branch and closed once.
-                    unsafe {
-                        let _ = CloseHandle(handle);
-                    }
+                visited.push(entry.process_id);
+                let (Some(creation), Some(handle)) = (entry.creation_time, entry.handle.take())
+                else {
                     continue;
                 };
                 if creation < parent_creation {
@@ -2229,13 +2251,24 @@ mod win_cli {
                     }
                     continue;
                 }
-                targets.push(handle);
-                frontier.push((*process_id, creation));
+                targets.push((handle, creation));
+                frontier.push((entry.process_id, creation));
+            }
+        }
+        for entry in &mut entries {
+            if let Some(handle) = entry.handle.take() {
+                // SAFETY: handle is owned by snapshot entry and closed once.
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
             }
         }
         let mut all_confirmed = true;
-        for handle in targets {
-            let confirmed = terminate_and_wait(handle);
+        for (handle, snapshot_creation) in targets {
+            // Re-check the exact snapshot-time creation time on the same kept
+            // handle before terminating; a PID-reused process cannot pass.
+            let confirmed = query_creation_time(handle) == Some(snapshot_creation)
+                && terminate_and_wait(handle);
             // SAFETY: handle is owned by this loop and closed exactly once.
             let closed = unsafe { CloseHandle(handle) } != 0;
             if !confirmed || !closed {
