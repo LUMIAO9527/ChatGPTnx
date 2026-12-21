@@ -1,4 +1,4 @@
-//! Only an explicit opt-in, recent desktop failure and confirmed exhausted
+//! Only an explicit opt-in, recent desktop or local Bot failure and confirmed exhausted
 //! quota can initiate a switch. Network probes never run on the UI thread.
 use super::{Json, QuotaNet, QuotaState, Service, Store};
 use crate::{
@@ -72,6 +72,13 @@ fn exhausted(value: &Json, email: &str, now: i64) -> Option<AccountQuota> {
         && !q.relay_exhaustion().is_empty())
     .then_some(q)
 }
+fn bot_trigger(store: &Store, now: i64, digest: &str) -> Option<Json> {
+    let ledger =
+        nx_continuation::store::ContinuationStore::open(store.data_dir(), now as f64).ok()?;
+    crate::OrcaRead::system()
+        .with_store_dir(store.data_dir())
+        .bot_limit_trigger(store.codex_home(), &ledger, now, digest, None)
+}
 fn prepare(store: Store, cancel: Arc<AtomicBool>) -> Option<Plan> {
     let now = SystemClock.now_unix();
     let settings = policy(&store)?;
@@ -89,8 +96,10 @@ fn prepare(store: Store, cancel: Arc<AtomicBool>) -> Option<Plan> {
     if !list.contains(&from) || excluded.contains(&from) || cancel.load(Ordering::Acquire) {
         return None;
     }
-    let trigger = desktop_resume::capture(&store, &NativeProcess, now, &before.digest).pop()?;
-    if !desktop_resume::idle(store.codex_home(), now)
+    let trigger = desktop_resume::capture(&store, &NativeProcess, now, &before.digest)
+        .pop()
+        .or_else(|| bot_trigger(&store, now, &before.digest))?;
+    if !desktop_resume::switch_idle(store.codex_home(), now, &NativeProcess, &trigger)
         || crate::account_switch::journal_requires_recovery(&store).unwrap_or(true)
     {
         return None;
@@ -201,13 +210,16 @@ impl Service {
                     && store
                         .read_accounts()
                         .is_ok_and(|a| a.contains(&p.to) && a.contains(&p.from))
-                    && desktop_resume::idle(store.codex_home(), now)
-                    && desktop_resume::capture(&store, &*self.ports.process, now, &p.before)
-                        .iter()
-                        .any(|r| {
-                            r.str_at("thread_id") == p.trigger.str_at("thread_id")
-                                && r.str_at("turn_id") == p.trigger.str_at("turn_id")
-                        })
+                    // The transaction checks the exact Bot session under the switch lock.
+                    && (p.trigger.str_at("bot_proof")==Some("live_system_v1") ||
+                        desktop_resume::idle(store.codex_home(),now) &&
+                        desktop_resume::capture(&store, &*self.ports.process, now, &p.before)
+                            .iter()
+                            .any(|r| {
+                                r.str_at("thread_id") == p.trigger.str_at("thread_id")
+                                    && r.str_at("turn_id") == p.trigger.str_at("turn_id")
+                            })
+                    )
                 {
                     w.due = Instant::now() + Duration::from_secs(60);
                     let mut request = crate::account_switch::SwitchRequest::auto_limit(

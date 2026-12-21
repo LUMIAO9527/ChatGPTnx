@@ -55,6 +55,23 @@ fn text(s: &str) -> SqlValue {
 }
 
 #[cfg(windows)]
+pub(crate) fn switch_idle(
+    home: &Path,
+    now: i64,
+    process: &dyn ProcessPort,
+    trigger: &Json,
+) -> bool {
+    if trigger.str_at("bot_proof") == Some("live_system_v1") {
+        match process.desktop_processes() {
+            Ok(list) if list.is_empty() => return true,
+            Err(_) => return false,
+            _ => {}
+        }
+    }
+    idle(home, now)
+}
+
+#[cfg(windows)]
 pub(crate) fn idle(home: &Path, now: i64) -> bool {
     let Some(path) = database(home, "thread_history_") else {
         return false;
@@ -700,6 +717,18 @@ pub(crate) fn poll(_: &Store, _: &OrcaRead, _: &Json, _: &AtomicBool) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn only_bot_may_switch_when_desktop_is_confirmed_absent() {
+        use crate::ports::{FakeProcess, UnavailableProcess};
+        let bot = Json::object([("bot_proof", "live_system_v1".into())]);
+        let absent = FakeProcess::new(false);
+        let home = Path::new("missing-test-home");
+        assert!(switch_idle(home, 1, &absent, &bot));
+        assert!(!switch_idle(home, 1, &UnavailableProcess, &bot));
+        assert!(!switch_idle(home, 1, &absent, &Json::Null));
+        assert!(!switch_idle(home, 1, &FakeProcess::new(true), &bot));
+    }
     struct Reply(Option<Json>);
     impl Bridge for Reply {
         fn request(&mut self, _: &str, _: Json) -> Option<Json> {

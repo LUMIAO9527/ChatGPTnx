@@ -2155,12 +2155,16 @@ impl<'a> AccountSwitch<'a> {
             };
             #[cfg(windows)]
             if request.kind == SwitchKind::AutoLimit {
-                if let Some(trigger) = request
-                    .events
-                    .as_deref()
-                    .unwrap_or_default()
-                    .iter()
-                    .find(|r| r.str_at("desktop_proof") == Some("submission_process_v1"))
+                if let Some(trigger) =
+                    request
+                        .events
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|r| {
+                            r.str_at("desktop_proof") == Some("submission_process_v1")
+                                || r.str_at("bot_proof") == Some("live_system_v1")
+                        })
                 {
                     let now = self.clock.now_unix();
                     let ledger = ContinuationStore::open(self.store.data_dir(), now as f64)
@@ -2169,11 +2173,30 @@ impl<'a> AccountSwitch<'a> {
                         })?;
                     if ledger.blocked
                         || ledger.consumed(trigger)
-                        || !desktop_turns.iter().any(|r| {
-                            r.str_at("thread_id") == trigger.str_at("thread_id")
-                                && r.str_at("turn_id") == trigger.str_at("turn_id")
+                        || !(if trigger.str_at("bot_proof") == Some("live_system_v1") {
+                            crate::OrcaRead::system()
+                                .with_store_dir(self.store.data_dir())
+                                .bot_limit_trigger(
+                                    self.store.codex_home(),
+                                    &ledger,
+                                    now,
+                                    &baseline_sha,
+                                    trigger.str_at("session"),
+                                )
+                                .as_ref()
+                                == Some(trigger)
+                        } else {
+                            desktop_turns.iter().any(|r| {
+                                r.str_at("thread_id") == trigger.str_at("thread_id")
+                                    && r.str_at("turn_id") == trigger.str_at("turn_id")
+                            })
                         })
-                        || !crate::desktop_resume::idle(self.store.codex_home(), now)
+                        || !crate::desktop_resume::switch_idle(
+                            self.store.codex_home(),
+                            now,
+                            self.process,
+                            trigger,
+                        )
                     {
                         return Err(SwitchFailure::new(
                             "trigger_changed",

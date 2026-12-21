@@ -410,6 +410,7 @@ impl OrcaRoleInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageLimitCut {
+    pub completed_ms: Option<i64>,
     pub turn_item_id: String,
     pub owner_fence: i64,
     pub resets_at_ms: i64,
@@ -974,6 +975,12 @@ impl OrcaRead {
     /// Inspect only the current accepted turn of local bot homes. Never scan
     /// historical prompts or treat managed child dispatches as home chats.
     pub(crate) fn bot_heads(&self) -> Result<Vec<(String, String, String)>, OrcaReadError> {
+        self.filtered_bot_heads(None)
+    }
+    fn filtered_bot_heads(
+        &self,
+        only: Option<&str>,
+    ) -> Result<Vec<(String, String, String)>, OrcaReadError> {
         let profile = self.read_profile_state()?;
         if profile.self_managed() {
             return Err(OrcaReadError::SelfManaged);
@@ -992,6 +999,9 @@ impl OrcaRead {
                 let Some(id) = bot.str_at("chatSessionId") else {
                     continue;
                 };
+                if only.is_some_and(|v| v != id) {
+                    continue;
+                }
                 let rows = self.query_in(session, HEAD, &[SqlValue::Text(id.to_owned())])?;
                 if let Some(row) = rows
                     .first()
@@ -1830,8 +1840,13 @@ impl OrcaRead {
             .map(|column| format!("a.{column}"))
             .collect::<Vec<_>>()
             .join(",");
+        let completed = if column_has(&tables, "journal_items", "turn_completed_at") {
+            "CAST(t.turn_completed_at AS INTEGER)"
+        } else {
+            "NULL"
+        };
         let sql = format!(
-            "SELECT t.item_id AS item_id, t.owner_fence AS turn_owner, \
+            "SELECT {completed} AS completed_ms, t.item_id AS item_id, t.owner_fence AS turn_owner, \
                     s.owner_fence AS status_owner, s.root AS root, s.hidden AS hidden, \
                     s.payload_json AS payload_json, a.dispatch_fence AS accepted, \
                     t.ordinal AS turn_ordinal, s.ordinal AS status_ordinal \
@@ -1944,6 +1959,7 @@ impl OrcaRead {
             .ok_or_else(|| OrcaJournalError::Excluded("orca_limit_unverified".to_owned()))?;
         Ok(UsageLimitBounds {
             cut: UsageLimitCut {
+                completed_ms: rows.first().and_then(|r| r.int("completed_ms")),
                 turn_item_id,
                 owner_fence,
                 resets_at_ms,
@@ -1986,6 +2002,109 @@ impl OrcaRead {
             provider_turn_id,
             required_owner_fence,
         )
+    }
+
+    /// Only a fresh failure from a system Bot launched under the current
+    /// credentials can initiate an account change. Never send from this probe.
+    pub fn bot_limit_trigger(
+        &self,
+        home: &Path,
+        ledger: &ContinuationStore,
+        now: i64,
+        digest: &str,
+        only: Option<&str>,
+    ) -> Option<Json> {
+        if ledger.blocked {
+            return None;
+        }
+        let auth = nx_vault::credential::credential_facts(&home.join("auth.json"))?;
+        if auth.digest != digest {
+            return None;
+        }
+        let ms = now.checked_mul(1000)?;
+        self.filtered_bot_heads(only)
+            .ok()?
+            .into_iter()
+            .find_map(|(id, thread, turn)| {
+                if !crate::resume_dispatch::valid_thread_id(&thread)
+                    || !crate::resume_dispatch::valid_thread_id(&turn)
+                {
+                    return None;
+                }
+                let b = self
+                    .submission_binding(&thread, &turn, None, Some(home))
+                    .ok()?;
+                let start = b.owner_start_ms?;
+                let submitted = b.submitted_ms?;
+                if b.session_id != id
+                    || b.role != "local_bot_home"
+                    || !b.latest_submission
+                    || !b.system_route
+                    || b.provider_change_pending
+                    || b.asleep
+                    || b.claim_status.as_deref() != Some("live")
+                    || b.unreconciled != Some(false)
+                    || b.fence <= 0
+                    || b.runtime_fence != Some(b.fence)
+                    || b.launched_fence != Some(b.fence)
+                    || start <= auth.mtime_ms()
+                    || submitted < start
+                    || submitted > ms
+                {
+                    return None;
+                }
+                let cut = self
+                    .usage_limit_cut(&id, &b.epoch, &thread, &turn, Some(b.fence))
+                    .ok()?;
+                // Older Orca versions only record submission time.
+                let completed = cut.completed_ms.unwrap_or(submitted);
+                if completed < submitted
+                    || !(ms.saturating_sub(300_000)..=ms).contains(&completed)
+                    || (b.native_continue_pending
+                        && b.native_turn
+                            .as_deref()
+                            .is_none_or(|t| t == cut.turn_item_id))
+                    || cut.resets_at_ms <= ms
+                    || b.cancelled_turn.as_deref() == Some(&cut.turn_item_id)
+                {
+                    return None;
+                }
+                let row = Json::object([
+                    ("thread_id", Json::from(&thread)),
+                    ("turn_id", Json::from(&turn)),
+                    ("failure_kind", "usage_limit".into()),
+                    ("route", "orca".into()),
+                    ("orca_role", Json::from(&b.role)),
+                    ("bot_proof", "live_system_v1".into()),
+                    ("session", id.as_str().into()),
+                    ("epoch", b.epoch.as_str().into()),
+                    ("owner_start", start.into()),
+                    ("fence", b.fence.into()),
+                    ("submitted", submitted.into()),
+                    ("completed", completed.into()),
+                    ("orca_turn_item", cut.turn_item_id.into()),
+                    ("orca_reset_ms", cut.resets_at_ms.into()),
+                    ("origin_auth_sha", digest.into()),
+                ]);
+                if ledger.consumed(&row)
+                    || ledger
+                        .data
+                        .get("work")
+                        .and_then(|w| w.get(&thread))
+                        .is_some_and(|r| {
+                            r.str_at("turn_id") == Some(&turn)
+                                || !matches!(r.str_at("state"), Some("done" | "retired"))
+                                || ["hidden", "paused", "unresolved"]
+                                    .iter()
+                                    .any(|k| r.get(k).is_some_and(Json::truthy))
+                        })
+                {
+                    return None;
+                }
+                self.idle_journal(&id, &b.epoch, &row, b.fence, false)
+                    .ok()?;
+                Some(row)
+            })
     }
 
     pub fn owner_evidence(

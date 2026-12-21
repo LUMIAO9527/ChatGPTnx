@@ -5010,3 +5010,56 @@ fn check_lazy_handoff(superseded: bool) {
     assert!(poll().is_empty());
     assert_eq!(cli.send_calls().len(), 1);
 }
+
+#[test]
+fn bot_only_limit_needs_recent_current_unclaimed_system_turn() {
+    let f = ResumeFixture::new("bot-only-limit", false);
+    let commit = f.switched_bot(true);
+    let now = commit / 1000 + 5;
+    let reader = f.reader();
+    let mut ledger = ContinuationStore::open(&f.continuation_dir, now as f64).unwrap();
+    let probe = |store: &ContinuationStore, time| {
+        reader.bot_limit_trigger(&f.codex_home, store, time, &f.target_auth_sha, None)
+    };
+    f.db.exec(&format!("UPDATE journal_submission_attempts SET submitted_at={};UPDATE agent_session_records SET record_json=json_set(record_json,'$.lease.ownerProcess.processStartTimeMs',{});UPDATE journal_items SET payload_json=json_set(payload_json,'$.body.failure.usageLimit.resetsAt',{}) WHERE item_id='status1'",commit+2000,commit+1000,commit+600000));
+    assert!(probe(&ledger, now).is_none());
+    ledger.data.set("work", Json::Object(vec![]));
+    let event = probe(&ledger, now).expect("Bot failure without desktop failure");
+    assert_eq!(event.str_at("thread_id"), Some(f.thread_id.as_str()));
+    assert_eq!(
+        event.str_at("turn_id"),
+        Some("fedcba98-7654-3210-fedc-ba9876543210")
+    );
+    assert!(probe(&ledger, now + 301).is_none());
+    assert!(reader
+        .bot_limit_trigger(&f.codex_home, &ledger, now, "wrong", None)
+        .is_none());
+    for change in [
+        "'$.stagedTargetSelection.agent','antigravity'",
+        "'$.usageLimitContinueCancel.turnItemId','turn1'",
+        "'$.usageLimitContinue.state','waiting'",
+        "'$.lease.runtimeFence',11",
+        "'$.lease.ownerProcess.processStartTimeMs',1700000000000",
+        "'$.lease.unreconciled',1",
+    ] {
+        f.db.exec(&format!("BEGIN;UPDATE agent_session_records SET record_json=json_set(record_json,{change});COMMIT;"));
+        assert!(probe(&ledger, now).is_none(), "{change}");
+        f.db.exec(&format!("UPDATE agent_session_records SET record_json=json_set(json_remove(record_json,'$.stagedTargetSelection','$.usageLimitContinueCancel','$.usageLimitContinue'),'$.lease.runtimeFence',10,'$.lease.ownerProcess.processStartTimeMs',{},'$.lease.unreconciled',json('false'))",commit+1000));
+        assert_eq!(probe(&ledger, now), Some(event.clone()));
+    }
+    assert!(reader
+        .bot_limit_trigger(
+            &f.codex_home,
+            &ledger,
+            now,
+            &f.target_auth_sha,
+            Some("different")
+        )
+        .is_none());
+    f.db.exec(&format!("ALTER TABLE journal_items ADD COLUMN turn_completed_at REAL;UPDATE journal_items SET turn_completed_at={} WHERE item_id='turn1'",commit+350000));
+    assert!(probe(&ledger, now).is_none());
+    assert!(probe(&ledger, now + 351).is_some());
+    let profile = TestDb::open(&f.orca_root.join("profiles/alpha/profile-state.db"));
+    profile.exec("UPDATE profile_state_documents SET payload=json_set(payload,'$[0].paused',json('true')) WHERE domain='bots'");
+    assert!(probe(&ledger, now).is_none());
+}
