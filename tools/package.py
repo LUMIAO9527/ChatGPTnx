@@ -16,14 +16,15 @@ TOP = RELAY + ('README.md', 'README.en.md', 'USAGE.md', 'CHANGELOG.md', 'LICENSE
        'build.cmd', 'setup.cmd', 'start.cmd', 'preview.cmd', 'requirements.txt',
        'tests/remote_wss_player.mjs',
        'requirements-dev.txt', 'requirements-browser.txt', 'docs/DESIGN.md', 'src/ui/vendor/jsQR.LICENSE', f'ChatGPTnx-v{APP_VERSION}.html',
-       'rust/.gitignore', 'rust/Cargo.toml', 'rust/Cargo.lock', 'rust/README.md', 'rust/bench.py')
+       'rust/.gitignore', 'rust/Cargo.toml', 'rust/Cargo.lock', 'rust/README.md', 'rust/bench.py',
+       'rust/bench_b5.py', 'rust/BENCH_B5.md', 'rust/webcodecs_check.py')
 EXTENSIONS = {'.go', '.mod', '.sum', '.py', '.js', '.cjs', '.css', '.ps1', '.cs', '.cpp', '.ico', '.svg', '.html', '.png', '.rs', '.toml'}
 
 def package(output: Path) -> int:
     files = [ROOT/name for name in TOP]
     for folder in ('src','tests','tools','docs/images','rust/crates'):
         files.extend(p for p in (ROOT/folder).rglob('*')
-                     if 'node_modules' not in p.parts and 'nx-relay' not in p.parts
+                     if 'node_modules' not in p.parts and not p.is_relative_to(ROOT/'tools/nx-relay')
                      and p.is_file() and p.suffix in EXTENSIONS)
     files = sorted(set(files),key=lambda p:p.relative_to(ROOT).as_posix())
     if any(not p.is_file() for p in files):

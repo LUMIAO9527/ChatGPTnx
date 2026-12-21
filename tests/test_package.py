@@ -15,6 +15,9 @@ class PackageTests(unittest.TestCase):
             target=Path(temp)/'source.zip';package(target)
             with zipfile.ZipFile(target) as archive:
                 names=set(archive.namelist())
+                for source in (ROOT/'rust/crates').rglob('*'):
+                    if source.is_file() and source.suffix in {'.rs','.toml','.js'}:
+                        self.assertIn(source.relative_to(ROOT).as_posix(),names)
                 for name in ('build.cmd','LICENSE','README.en.md','src/assets/nx.ico','src/nx/settings.py',
                              'src/nx/quota_policy.py','src/ui/runtime.js',
                              'src/ui/views/settings.js','tests/runtime_checks.cjs',
