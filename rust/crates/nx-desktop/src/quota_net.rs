@@ -848,6 +848,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         if key.is_empty() {
             return reset_error("identity_mismatch", "账号本地登录信息不完整，请重新登录");
         }
+        let attempt_id = nx_vault::random_hex(16);
         let (previous, other_pending) = match with_reset_records_lock(store, |records_path| {
             let records = read_reset_records(records_path)?;
             let previous = records.get(key.as_str()).cloned().unwrap_or(Json::Null);
@@ -953,6 +954,12 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                     .str_at("request_id")
                     .ok_or_else(|| "重置记录无法读取，请检查本地文件".to_owned())?
                     .to_owned();
+                // Claim ownership of the reused pending record before any
+                // dispatch so the original creator can never delete it.
+                let mut record = current_previous;
+                record.set("owner", Json::from(attempt_id.clone()));
+                records.set(key.as_str(), record);
+                write_reset_records(records_path, &records)?;
                 return Ok(PendingDecision::Post {
                     request_id: stored,
                     created: false,
@@ -963,6 +970,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 ("request_id", Json::from(request_id.clone())),
                 ("status", Json::from("pending")),
                 ("at", Json::Int(now_i)),
+                ("owner", Json::from(attempt_id.clone())),
             ]);
             records.set(key.as_str(), record);
             write_reset_records(records_path, &records)?;
@@ -1009,18 +1017,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         // Re-verify the credential fingerprint immediately before the POST.
         if store.raw_fingerprint(&path).as_deref() != Some(original_fp.as_str()) {
             if created_pending {
-                let _ = with_reset_records_lock(store, |records_path| {
-                    let mut records = read_reset_records(records_path)?;
-                    let matches = records.get(key.as_str()).is_some_and(|record| {
-                        record.str_at("status") == Some("pending")
-                            && record.str_at("request_id") == Some(post_request_id.as_str())
-                    });
-                    if matches {
-                        records.remove(key.as_str());
-                        write_reset_records(records_path, &records)?;
-                    }
-                    Ok(())
-                });
+                let _ = release_owned_pending_reset(store, &key, &post_request_id, &attempt_id);
             }
             return reset_error("identity_mismatch", "账号信息已变化，请重新打开详情");
         }
@@ -2758,6 +2755,33 @@ fn with_reset_records_lock<T>(
     Err("重置记录无法保存，请检查本地文件".to_owned())
 }
 
+/// Release a pending reset attempt only when this exact attempt created the
+/// record and still exclusively owns it. A reused or dispatched pending
+/// record is kept fail-closed.
+pub fn release_owned_pending_reset(
+    store: &Store,
+    key: &str,
+    request_id: &str,
+    attempt_id: &str,
+) -> bool {
+    let mut removed = false;
+    let result = with_reset_records_lock(store, |records_path| {
+        let mut records = read_reset_records(records_path)?;
+        let owned = records.get(key).is_some_and(|record| {
+            record.str_at("status") == Some("pending")
+                && record.str_at("request_id") == Some(request_id)
+                && record.str_at("owner") == Some(attempt_id)
+        });
+        if owned {
+            records.remove(key);
+            write_reset_records(records_path, &records)?;
+            removed = true;
+        }
+        Ok(())
+    });
+    result.is_ok() && removed
+}
+
 fn read_reset_records(path: &Path) -> Result<Json, String> {
     let raw = match fs::read(path) {
         Ok(raw) => raw,
@@ -2813,6 +2837,12 @@ impl HttpPort for WinHttpPort {
 }
 
 #[cfg(windows)]
+#[doc(hidden)]
+pub fn winhttp_probe_request_receive_timeout(timeout_ms: u64) -> Result<u32, PortError> {
+    winhttp_impl::probe_request_receive_timeout(timeout_ms)
+}
+
+#[cfg(windows)]
 mod winhttp_impl {
     use super::{HttpRequest, HttpResponse, MAX_RESPONSE_BYTES};
     use crate::ports::PortError;
@@ -2828,6 +2858,7 @@ mod winhttp_impl {
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
     const WINHTTP_QUERY_RAW_HEADERS_CRLF: u32 = 22;
+    const WINHTTP_OPTION_RECEIVE_TIMEOUT: u32 = 6;
     pub(super) const DEFAULT_TIMEOUT_MS: u64 = 45_000;
     const ERROR_WINHTTP_TIMEOUT: i32 = 12_002;
 
@@ -2892,6 +2923,12 @@ mod winhttp_impl {
             bytes_to_read: u32,
             bytes_read: *mut u32,
         ) -> i32;
+        fn WinHttpQueryOption(
+            handle: *mut c_void,
+            option: u32,
+            buffer: *mut c_void,
+            length: *mut u32,
+        ) -> i32;
         fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
     }
 
@@ -2942,6 +2979,84 @@ mod winhttp_impl {
             return Err(failure("winhttp timeout setup failed", deadline));
         }
         Ok(())
+    }
+
+    fn query_u32_option(handle: *mut c_void, option: u32) -> Result<u32, PortError> {
+        let mut value = 0u32;
+        let mut length = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(u32::MAX);
+        // SAFETY: handle is live and value/length are valid storage for a u32.
+        let ok = unsafe {
+            WinHttpQueryOption(handle, option, (&mut value as *mut u32).cast(), &mut length)
+        };
+        if ok == 0 {
+            return Err(PortError::Io("winhttp query option failed".to_owned()));
+        }
+        Ok(value)
+    }
+
+    pub fn probe_request_receive_timeout(timeout_ms: u64) -> Result<u32, PortError> {
+        if timeout_ms == 0 {
+            return Err(PortError::Timeout);
+        }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let agent = wide("ChatGPTnx/timeout-probe");
+        // SAFETY: agent is NUL-terminated; optional proxy arguments are null.
+        let session_raw = unsafe {
+            WinHttpOpen(
+                agent.as_ptr(),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                null(),
+                null(),
+                0,
+            )
+        };
+        if session_raw.is_null() {
+            return Err(PortError::Io("winhttp open failed".to_owned()));
+        }
+        let session = Handle(session_raw);
+        // Put a different timeout on the session handle so a regression that
+        // applies phase timeouts to the session instead of the request handle
+        // is observable.
+        // SAFETY: session handle is live and timeout values are plain integers.
+        let ok = unsafe {
+            WinHttpSetTimeouts(
+                session.0,
+                DEFAULT_TIMEOUT_MS as i32,
+                DEFAULT_TIMEOUT_MS as i32,
+                DEFAULT_TIMEOUT_MS as i32,
+                DEFAULT_TIMEOUT_MS as i32,
+            )
+        };
+        if ok == 0 {
+            return Err(failure("winhttp timeout setup failed", deadline));
+        }
+        let server = wide("chatgpt.com");
+        // SAFETY: session is live and server is NUL-terminated.
+        let connect_raw = unsafe { WinHttpConnect(session.0, server.as_ptr(), 443, 0) };
+        if connect_raw.is_null() {
+            return Err(failure("winhttp connect failed", deadline));
+        }
+        let connect = Handle(connect_raw);
+        let verb = wide("GET");
+        let object = wide("/backend-api/wham/usage");
+        // SAFETY: connect handle is live and strings are NUL-terminated.
+        let request_raw = unsafe {
+            WinHttpOpenRequest(
+                connect.0,
+                verb.as_ptr(),
+                object.as_ptr(),
+                null(),
+                null(),
+                null(),
+                WINHTTP_FLAG_SECURE,
+            )
+        };
+        if request_raw.is_null() {
+            return Err(failure("winhttp request failed", deadline));
+        }
+        let request_handle = Handle(request_raw);
+        apply_remaining_timeouts(request_handle.0, deadline)?;
+        query_u32_option(request_handle.0, WINHTTP_OPTION_RECEIVE_TIMEOUT)
     }
 
     pub fn send(request: &HttpRequest, timeout_ms: u64) -> Result<HttpResponse, PortError> {
@@ -3065,7 +3180,7 @@ mod winhttp_impl {
         } else {
             body.as_mut_ptr().cast()
         };
-        apply_remaining_timeouts(session.0, deadline)?;
+        apply_remaining_timeouts(request_handle.0, deadline)?;
         // SAFETY: all handles are live; header/body buffers remain valid for
         // the duration of the call and lengths match those buffers.
         let sent = unsafe {
@@ -3082,7 +3197,7 @@ mod winhttp_impl {
         if sent == 0 {
             return Err(failure("winhttp send failed", deadline));
         }
-        apply_remaining_timeouts(session.0, deadline)?;
+        apply_remaining_timeouts(request_handle.0, deadline)?;
         // SAFETY: request handle is live and reserved is null.
         let received = unsafe { WinHttpReceiveResponse(request_handle.0, null_mut()) };
         if received == 0 {
@@ -3149,7 +3264,7 @@ mod winhttp_impl {
         let mut chunk = [0u8; 16 * 1024];
         loop {
             let mut read = 0u32;
-            apply_remaining_timeouts(session.0, deadline)?;
+            apply_remaining_timeouts(request_handle.0, deadline)?;
             // SAFETY: request handle is live and chunk is writable for its size.
             let ok = unsafe {
                 WinHttpReadData(

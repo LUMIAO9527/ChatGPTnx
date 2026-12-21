@@ -768,6 +768,146 @@ fn quota_reset_fingerprint_change_before_delivery_drops_success() {
 }
 
 #[test]
+fn quota_reset_pending_reuse_survives_creator_fingerprint_mismatch() {
+    let dir = TestDir::new("quota-reset-reuse-owner");
+    let email = "quota@example.com";
+    let (store, raw) = setup_store(&dir, email, "acct-1", true, "quota");
+    let key = nx_desktop::vault_store::credential_identity_key(&raw, email).unwrap();
+    let request_id = "11111111-2222-4333-8444-555555555555";
+    let records_path = store.data_dir().join("reset-attempts.json");
+    let mut seeded = Json::Object(Vec::new());
+    seeded.set(
+        &key,
+        Json::object([
+            ("credit_id", Json::from("credit-1")),
+            ("request_id", Json::from(request_id)),
+            ("status", Json::from("pending")),
+            ("at", Json::Int(1_700_000_000)),
+            ("owner", Json::from("creator-attempt")),
+        ]),
+    );
+    fs::write(&records_path, seeded.to_bytes().unwrap()).unwrap();
+    let state = QuotaState::new(store.clone());
+    let clock = SyncClock::new(1_700_000_000);
+    let http = ReuseBlockingHttp::new();
+    let result = std::thread::scope(|scope| {
+        let reuser = scope.spawn(|| {
+            let net = QuotaNet::new(&http, &clock, &state);
+            net.consume_reset(email, "credit-1", request_id)
+        });
+        {
+            let (lock, cond) = &*http.post_started;
+            let mut started = lock.lock().unwrap();
+            while !*started {
+                started = cond.wait(started).unwrap();
+            }
+        }
+        let in_flight = Json::parse_bytes(&fs::read(&records_path).unwrap()).unwrap();
+        let record = in_flight.get(key.as_str()).expect("pending record");
+        assert_eq!(record.str_at("status"), Some("pending"));
+        assert!(
+            http.requests()
+                .iter()
+                .any(|request| request.method == "POST"),
+            "the reusing attempt must already be dispatching"
+        );
+        assert_ne!(
+            record.str_at("owner"),
+            Some("creator-attempt"),
+            "the reusing attempt must claim ownership before dispatch"
+        );
+        let removed = nx_desktop::quota_net::release_owned_pending_reset(
+            &store,
+            &key,
+            request_id,
+            "creator-attempt",
+        );
+        assert!(
+            !removed,
+            "a creator pre-send failure must not delete a pending record already reused or dispatched"
+        );
+        let after_release = Json::parse_bytes(&fs::read(&records_path).unwrap()).unwrap();
+        assert_eq!(
+            after_release
+                .get(key.as_str())
+                .and_then(|record| record.str_at("status")),
+            Some("pending")
+        );
+        http.release_post();
+        reuser.join().unwrap()
+    });
+    assert_eq!(result.str_at("error_code"), Some("reset_uncertain"));
+    let after = Json::parse_bytes(&fs::read(&records_path).unwrap()).unwrap();
+    assert_eq!(
+        after
+            .get(key.as_str())
+            .and_then(|record| record.str_at("status")),
+        Some("pending")
+    );
+
+    // An ambiguous legacy pending record without an owner is never released.
+    let mut ambiguous = Json::Object(Vec::new());
+    ambiguous.set(
+        &key,
+        Json::object([
+            ("credit_id", Json::from("credit-1")),
+            ("request_id", Json::from(request_id)),
+            ("status", Json::from("pending")),
+            ("at", Json::Int(1_700_000_000)),
+        ]),
+    );
+    fs::write(&records_path, ambiguous.to_bytes().unwrap()).unwrap();
+    assert!(!nx_desktop::quota_net::release_owned_pending_reset(
+        &store,
+        &key,
+        request_id,
+        "creator-attempt"
+    ));
+    assert_eq!(
+        Json::parse_bytes(&fs::read(&records_path).unwrap())
+            .unwrap()
+            .get(key.as_str())
+            .and_then(|record| record.str_at("status")),
+        Some("pending")
+    );
+
+    // Only an unambiguous sole-owned pending record is released.
+    let mut sole = Json::Object(Vec::new());
+    sole.set(
+        &key,
+        Json::object([
+            ("credit_id", Json::from("credit-1")),
+            ("request_id", Json::from(request_id)),
+            ("status", Json::from("pending")),
+            ("at", Json::Int(1_700_000_000)),
+            ("owner", Json::from("sole-attempt")),
+        ]),
+    );
+    fs::write(&records_path, sole.to_bytes().unwrap()).unwrap();
+    assert!(nx_desktop::quota_net::release_owned_pending_reset(
+        &store,
+        &key,
+        request_id,
+        "sole-attempt"
+    ));
+    assert!(Json::parse_bytes(&fs::read(&records_path).unwrap())
+        .unwrap()
+        .get(key.as_str())
+        .is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn quota_winhttp_request_handle_uses_remaining_timeout() {
+    let receive =
+        nx_desktop::quota_net::winhttp_probe_request_receive_timeout(1_000).expect("probe");
+    assert!(
+        (500..=1_000).contains(&receive),
+        "request handle receive timeout must derive from the shared budget, got {receive} ms"
+    );
+}
+
+#[test]
 fn quota_shared_deadline_limits_each_http_phase() {
     let dir = TestDir::new("quota-deadline");
     let email = "quota@example.com";
@@ -1874,6 +2014,72 @@ impl HttpPort for ConcurrentResetHttp {
                 .url
                 .ends_with("/wham/rate-limit-reset-credits/consume")
         {
+            return Ok(response_json(
+                200,
+                &Json::object([("code", Json::from("mystery"))]),
+            ));
+        }
+        Err(PortError::Io(format!(
+            "unexpected request {} {}",
+            request.method, request.url
+        )))
+    }
+}
+
+struct ReuseBlockingHttp {
+    requests: Arc<Mutex<Vec<HttpRequest>>>,
+    post_started: Arc<(Mutex<bool>, Condvar)>,
+    post_release: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl ReuseBlockingHttp {
+    fn new() -> Self {
+        Self {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            post_started: Arc::new((Mutex::new(false), Condvar::new())),
+            post_release: Arc::new((Mutex::new(false), Condvar::new())),
+        }
+    }
+
+    fn release_post(&self) {
+        let (lock, cond) = &*self.post_release;
+        *lock.lock().unwrap() = true;
+        cond.notify_all();
+    }
+
+    fn requests(&self) -> Vec<HttpRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl HttpPort for ReuseBlockingHttp {
+    fn send(&self, request: &HttpRequest) -> Result<HttpResponse, PortError> {
+        self.requests.lock().unwrap().push(request.clone());
+        if request.method == "GET" && request.url.ends_with("/wham/usage") {
+            return Ok(response_json(
+                200,
+                &usage_body("quota@example.com", "acct-1", 1_700_000_000, 100.0, 10_000),
+            ));
+        }
+        if request.method == "GET" && request.url.ends_with("/wham/rate-limit-reset-credits") {
+            return Ok(response_json(200, &reset_body("acct-1", "credit-1")));
+        }
+        if request.method == "POST"
+            && request
+                .url
+                .ends_with("/wham/rate-limit-reset-credits/consume")
+        {
+            {
+                let (lock, cond) = &*self.post_started;
+                *lock.lock().unwrap() = true;
+                cond.notify_all();
+            }
+            {
+                let (lock, cond) = &*self.post_release;
+                let guard = lock.lock().unwrap();
+                let _ =
+                    cond.wait_timeout_while(guard, Duration::from_secs(5), |released| !*released);
+            }
             return Ok(response_json(
                 200,
                 &Json::object([("code", Json::from("mystery"))]),
