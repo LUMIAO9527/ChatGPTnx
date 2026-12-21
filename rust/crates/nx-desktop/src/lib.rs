@@ -38,3 +38,8 @@ pub use sqlite_ro::{
     ReadOnlyConnection, SqlRow, SqlValue, SqliteError, SqliteLibrary, SqliteRead,
     SqliteReadSession, Winsqlite3,
 };
+
+mod maintenance;
+pub mod uninstaller;
+mod update_state;
+pub mod updater;

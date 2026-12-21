@@ -39,6 +39,8 @@ impl std::error::Error for CliError {}
 pub struct CliOptions {
     pub once: bool,
     pub uninstall: bool,
+    pub maintenance_helper: Option<(bool, PathBuf)>,
+    pub plan_digest: Option<String>,
     pub home: Option<PathBuf>,
     pub selfcheck_report: Option<PathBuf>,
     pub locate_task: Option<String>,
@@ -135,6 +137,16 @@ pub fn parse_cli(args: &[String]) -> Result<CliOptions, CliError> {
                 reject_inline(flag, inline)?;
                 options.uninstall = true;
             }
+            "--apply-update" | "--uninstall-helper" => {
+                if options.maintenance_helper.is_some() {
+                    return Err(CliError("multiple maintenance modes".into()));
+                }
+                let batch = take_value(args, &mut index, flag, inline)?;
+                options.maintenance_helper = Some((flag == "--apply-update", PathBuf::from(batch)));
+            }
+            "--plan-digest" => {
+                options.plan_digest = Some(take_value(args, &mut index, flag, inline)?);
+            }
             "--home" => {
                 options.home = Some(PathBuf::from(take_value(args, &mut index, flag, inline)?));
             }
@@ -193,6 +205,27 @@ pub fn parse_cli(args: &[String]) -> Result<CliOptions, CliError> {
             other => return Err(CliError(format!("unexpected argument: {other}"))),
         }
         index += 1;
+    }
+    if let Some(helper) = options.maintenance_helper.clone() {
+        let digest = options.plan_digest.clone();
+        if options
+            != (CliOptions {
+                maintenance_helper: Some(helper),
+                plan_digest: digest.clone(),
+                ..CliOptions::default()
+            })
+            || !digest
+                .as_deref()
+                .is_some_and(|digest| crate::updater::valid_hex(digest, 64))
+        {
+            return Err(CliError("invalid maintenance helper arguments".into()));
+        }
+        return Ok(options);
+    }
+    if options.plan_digest.is_some() {
+        return Err(CliError(
+            "plan digest requires maintenance helper mode".into(),
+        ));
     }
     if options.update_ack.is_some() != options.update_token.is_some() {
         return Err(CliError(

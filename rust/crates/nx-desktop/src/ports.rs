@@ -1121,6 +1121,21 @@ pub struct HttpResponse {
 pub trait HttpPort {
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, PortError>;
 
+    fn send_bounded(
+        &self,
+        request: &HttpRequest,
+        limit: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<HttpResponse, PortError> {
+        let response = self.send(request)?;
+        if cancel.load(std::sync::atomic::Ordering::Acquire) || response.body.len() > limit {
+            return Err(PortError::Io(
+                "request cancelled or response exceeds limit".into(),
+            ));
+        }
+        Ok(response)
+    }
+
     /// Send using a timeout budget derived from the caller's shared deadline.
     /// Default fakes remain compatible by forwarding to `send`.
     fn send_with_timeout(

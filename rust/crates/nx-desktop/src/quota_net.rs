@@ -2850,6 +2850,21 @@ pub struct WinHttpPort;
 
 #[cfg(windows)]
 impl HttpPort for WinHttpPort {
+    fn send_bounded(
+        &self,
+        request: &HttpRequest,
+        limit: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<HttpResponse, PortError> {
+        if request.method != "GET"
+            || !crate::updater::allow_url(&request.url)
+            || !request.body.is_empty()
+        {
+            return Err(PortError::Io("invalid release request".into()));
+        }
+        winhttp_impl::send_release(request, limit, cancel)
+    }
+
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, PortError> {
         winhttp_impl::send(request, winhttp_impl::DEFAULT_TIMEOUT_MS)
     }
@@ -2877,6 +2892,7 @@ mod winhttp_impl {
     use crate::ports::PortError;
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
@@ -3369,7 +3385,7 @@ mod winhttp_impl {
             body: Vec::new(),
         };
         let probe = ProbeWinHttp::new();
-        let response = send_with(&request, timeout_ms, &probe)?;
+        let response = send_with(&request, timeout_ms, &probe, None)?;
         if response.status != 200 {
             return Err(PortError::Io("winhttp probe failed".to_owned()));
         }
@@ -3384,13 +3400,22 @@ mod winhttp_impl {
     }
 
     pub fn send(request: &HttpRequest, timeout_ms: u64) -> Result<HttpResponse, PortError> {
-        send_with(request, timeout_ms, &RealWinHttp)
+        send_with(request, timeout_ms, &RealWinHttp, None)
+    }
+
+    pub fn send_release(
+        request: &HttpRequest,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Result<HttpResponse, PortError> {
+        send_with(request, 180_000, &RealWinHttp, Some((limit, cancel)))
     }
 
     fn send_with<A: WinHttpApi + ?Sized>(
         request: &HttpRequest,
         timeout_ms: u64,
         api: &A,
+        release: Option<(usize, &AtomicBool)>,
     ) -> Result<HttpResponse, PortError> {
         if !matches!(request.method.as_str(), "GET" | "POST") {
             return Err(invalid_request());
@@ -3402,12 +3427,23 @@ mod winhttp_impl {
         {
             return Err(invalid_request());
         }
-        let Some(rest) = request.url.strip_prefix("https://chatgpt.com") else {
-            return Err(invalid_request());
+        let (host, rest) = if release.is_some() {
+            let rest = request
+                .url
+                .strip_prefix("https://")
+                .ok_or_else(invalid_request)?;
+            let slash = rest.find('/').ok_or_else(invalid_request)?;
+            (&rest[..slash], &rest[slash..])
+        } else {
+            let rest = request
+                .url
+                .strip_prefix("https://chatgpt.com")
+                .ok_or_else(invalid_request)?;
+            if !rest.starts_with("/backend-api/") {
+                return Err(invalid_request());
+            }
+            ("chatgpt.com", rest)
         };
-        if !rest.starts_with("/backend-api/") {
-            return Err(invalid_request());
-        }
         if timeout_ms == 0 {
             return Err(PortError::Timeout);
         }
@@ -3419,7 +3455,7 @@ mod winhttp_impl {
         }
         let session = Handle(session_raw);
         apply_remaining_timeouts(api, session.0, deadline)?;
-        let server = wide("chatgpt.com");
+        let server = wide(host);
         apply_remaining_timeouts(api, session.0, deadline)?;
         let connect_raw = api.connect(session.0, server.as_ptr(), 443);
         if connect_raw.is_null() {
@@ -3557,7 +3593,11 @@ mod winhttp_impl {
         }
         let mut response_body = Vec::new();
         let mut chunk = [0u8; 16 * 1024];
-        loop {
+        let limit = release.map_or(MAX_RESPONSE_BYTES, |(limit, _)| limit);
+        while release.is_none() || status == 200 {
+            if release.is_some_and(|(_, cancel)| cancel.load(Ordering::Acquire)) {
+                return Err(PortError::Io("release request cancelled".into()));
+            }
             let mut read = 0u32;
             apply_remaining_timeouts(api, request_handle.0, deadline)?;
             let ok = api.read_data(
@@ -3573,8 +3613,8 @@ mod winhttp_impl {
                 break;
             }
             response_body.extend_from_slice(&chunk[..read as usize]);
-            if response_body.len() > MAX_RESPONSE_BYTES {
-                response_body.truncate(MAX_RESPONSE_BYTES + 1);
+            if response_body.len() > limit {
+                response_body.truncate(limit + 1);
                 break;
             }
         }

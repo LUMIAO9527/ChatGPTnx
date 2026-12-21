@@ -3213,3 +3213,9 @@ mod cng {
         Err(VaultError::new("Windows backup encryption is required"))
     }
 }
+
+// Maintenance tokens must come from the system RNG on Windows.
+#[cfg(windows)]
+pub(crate) fn maintenance_random_bytes(buffer: &mut [u8]) -> std::io::Result<()> {
+    cng::random_bytes(buffer).map_err(|error| std::io::Error::other(error.0))
+}

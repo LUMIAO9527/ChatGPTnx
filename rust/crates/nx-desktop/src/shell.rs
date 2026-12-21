@@ -373,6 +373,9 @@ pub trait RegistryPort {
     fn set_string(&mut self, key: &str, value_name: &str, value: &str)
         -> Result<(), RegistryError>;
     fn delete_value(&mut self, key: &str, value_name: &str) -> Result<(), RegistryError>;
+    fn remove_install_registration(&mut self, _executable: &Path) -> Result<(), RegistryError> {
+        self.delete_value(AUTOSTART_KEY, AUTOSTART_VALUE)
+    }
 }
 
 pub fn autostart_command(executable: &Path) -> String {
@@ -1211,6 +1214,10 @@ impl RegistryPort for Win32Registry {
     fn delete_value(&mut self, key: &str, value_name: &str) -> Result<(), RegistryError> {
         win32::registry_delete_value(key, value_name)
     }
+
+    fn remove_install_registration(&mut self, executable: &Path) -> Result<(), RegistryError> {
+        win32::remove_install_registration(executable)
+    }
 }
 
 #[cfg(windows)]
@@ -1473,6 +1480,16 @@ mod win32 {
             data: *const u8,
             data_size: u32,
         ) -> i32;
+        fn RegGetValueW(
+            key: *mut c_void,
+            subkey: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn RegDeleteKeyW(key: *mut c_void, subkey: *const u16) -> i32;
         fn RegDeleteValueW(key: *mut c_void, value_name: *const u16) -> i32;
         fn RegCloseKey(key: *mut c_void) -> i32;
     }
@@ -1721,6 +1738,59 @@ mod win32 {
         };
         if result != 0 {
             return Err(RegistryError::with_code(result.unsigned_abs()));
+        }
+        Ok(())
+    }
+
+    fn registry_string(key: &str, name: &str) -> Result<Option<String>, RegistryError> {
+        let key = wide_null(key);
+        let name = wide_null(name);
+        let mut buffer = vec![0u16; 32768];
+        let mut bytes = (buffer.len() * 2) as u32;
+        // SAFETY: The registry root is predefined, the names are NUL-terminated,
+        // and the writable buffer has the byte capacity supplied through bytes.
+        let result = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                2,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        match result {
+            0 => {
+                let len = buffer
+                    .iter()
+                    .position(|ch| *ch == 0)
+                    .unwrap_or(buffer.len());
+                Ok(Some(String::from_utf16_lossy(&buffer[..len])))
+            }
+            2 | 3 => Ok(None),
+            error => Err(RegistryError::with_code(error as u32)),
+        }
+    }
+
+    pub fn remove_install_registration(exe: &std::path::Path) -> Result<(), RegistryError> {
+        const APP_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ChatGPTnx";
+        let expected = super::autostart_command(exe);
+        if registry_string(super::AUTOSTART_KEY, super::AUTOSTART_VALUE)?
+            .is_some_and(|value| value.eq_ignore_ascii_case(&expected))
+        {
+            registry_delete_value(super::AUTOSTART_KEY, super::AUTOSTART_VALUE)?;
+        }
+        let root = exe.parent().unwrap().to_string_lossy();
+        if registry_string(APP_KEY, "InstallLocation")?
+            .is_some_and(|value| value.eq_ignore_ascii_case(&root))
+        {
+            let key = wide_null(APP_KEY);
+            // SAFETY: The registry root is predefined and key is NUL-terminated.
+            match unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, key.as_ptr()) } {
+                0 | 2 | 3 => {}
+                error => return Err(RegistryError::with_code(error as u32)),
+            }
         }
         Ok(())
     }

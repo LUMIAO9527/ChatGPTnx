@@ -13,7 +13,7 @@ use nx_desktop::lifecycle::{self, Environment, OnceStatus, SingleInstancePort, S
 use nx_desktop::ports::Ports;
 use nx_desktop::service::Service;
 use nx_desktop::shell::Win32TraySignal;
-use nx_desktop::webview_host::{DynamicWebView2Host, WebViewConfig, WebViewError, WebViewHost};
+use nx_desktop::webview_host::{DynamicWebView2Host, WebViewConfig, WebViewRuntime};
 use nx_vault::json::Json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -112,6 +112,25 @@ fn run(args: &[String]) -> i32 {
             return 2;
         }
     };
+    if let Some((apply, batch)) = &options.maintenance_helper {
+        let result = std::env::current_exe().and_then(|exe| {
+            let digest = options.plan_digest.as_deref().unwrap_or_default();
+            if *apply {
+                nx_desktop::updater::apply_helper(batch, digest, &exe)
+                    .map(|outcome| outcome == nx_desktop::updater::Outcome::Installed)
+            } else {
+                nx_desktop::uninstaller::helper(batch, digest, &exe).map(|()| true)
+            }
+        });
+        return match result {
+            Ok(true) => 0,
+            Ok(false) => 1,
+            Err(error) => {
+                eprintln!("{error}");
+                1
+            }
+        };
+    }
     if options.help {
         println!(
             "ChatGPTnx {PRODUCT_VERSION}\n\
@@ -213,11 +232,64 @@ fn run(args: &[String]) -> i32 {
                 port.release(handle);
                 return 1;
             }
-            let mut host = DynamicWebView2Host::new();
+            let ack = match &mode {
+                lifecycle::StartupMode::UpdateAck { ack, token } => {
+                    let result = current_exe
+                        .as_deref()
+                        .ok_or_else(|| std::io::Error::other("missing executable"))
+                        .and_then(|exe| {
+                            nx_desktop::updater::Launch::load(exe, ack, token, PRODUCT_VERSION)
+                        });
+                    match result {
+                        Ok(launch) => Some(launch),
+                        Err(error) => {
+                            eprintln!("{error}");
+                            port.release(handle);
+                            return 1;
+                        }
+                    }
+                }
+                lifecycle::StartupMode::Uninstall => {
+                    let result = current_exe
+                        .as_deref()
+                        .ok_or_else(|| std::io::Error::other("missing executable"))
+                        .and_then(|exe| nx_desktop::uninstaller::confirm_and_prepare(exe, &root));
+                    port.release(handle);
+                    return match result {
+                        Ok(()) => 0,
+                        Err(error) => {
+                            eprintln!("{error}");
+                            1
+                        }
+                    };
+                }
+                _ => None,
+            };
+            let mut service = Service::new();
+            if let Some(exe) = current_exe.filter(|exe| {
+                exe.parent() == Some(root.as_path())
+                    && exe
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.eq_ignore_ascii_case("ChatGPTnx.exe"))
+            }) {
+                service = service.with_maintenance(
+                    exe,
+                    std::sync::Arc::new(nx_desktop::updater::SystemReleaseSource),
+                );
+            }
+            let mut runtime = WebViewRuntime::new(DynamicWebView2Host::new(), service);
             let config = WebViewConfig::default();
-            let error = host.create(&config).err().unwrap_or_else(|| {
-                WebViewError::new("host_unavailable", "window loop not started")
-            });
+            let error = match runtime.start_for_cli(
+                &config,
+                ack.map(|launch| move |host: &mut DynamicWebView2Host| launch.acknowledge(host)),
+            ) {
+                Ok(exit_code) => {
+                    port.release(handle);
+                    return exit_code;
+                }
+                Err(error) => error,
+            };
             let _ = print_json(&Json::object([
                 ("ok", Json::Bool(false)),
                 ("error", Json::from(error.code)),
