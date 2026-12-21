@@ -150,17 +150,29 @@ fn wait_flag_timeout(flag: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
     *guard
 }
 
-fn wait_for_flag(flag: &(Mutex<bool>, Condvar), label: &str) {
-    assert!(
-        wait_flag_timeout(flag, Duration::from_secs(5)),
-        "timed out waiting for {label}"
-    );
-}
-
 fn set_flag(flag: &(Mutex<bool>, Condvar)) {
     let (lock, cond) = flag;
     *lock.lock().unwrap() = true;
     cond.notify_all();
+}
+
+fn reset_sync_hook(
+    events: Arc<Mutex<std::sync::mpsc::Sender<String>>>,
+    pre_send_gate: Arc<(Mutex<bool>, Condvar)>,
+) -> Arc<dyn Fn(&str) + Send + Sync> {
+    Arc::new(move |event| {
+        let _ = events.lock().unwrap().send(event.to_owned());
+        if event == "pre_send_check" {
+            let _ = wait_flag_timeout(&pre_send_gate, Duration::from_secs(5));
+        }
+    })
+}
+
+fn recv_reset_event(rx: &std::sync::mpsc::Receiver<String>, expected: &str) {
+    let event = rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|error| panic!("timed out waiting for {expected}: {error}"));
+    assert_eq!(event, expected);
 }
 
 // ---- fake native process / fake app-server -----------------------------
@@ -801,51 +813,29 @@ fn quota_reset_pending_reuse_survives_creator_fingerprint_mismatch() {
     .unwrap();
     let request_id = "11111111-2222-4333-8444-555555555555";
     let records_path = store.data_dir().join("reset-attempts.json");
-    let creator_usage_seen = Arc::new((Mutex::new(false), Condvar::new()));
-    let creator_usage_release = Arc::new((Mutex::new(false), Condvar::new()));
-    let creator_detail = Arc::new((Mutex::new(false), Condvar::new()));
     let http_creator = {
-        let seen = creator_usage_seen.clone();
-        let release = creator_usage_release.clone();
-        let detail = creator_detail.clone();
         HandlerHttp::new(move |request| {
             if request.method == "GET" && request.url.ends_with("/wham/usage") {
-                set_flag(&seen);
-                if !wait_flag_timeout(&release, Duration::from_secs(5)) {
-                    return response(500, b"gate timeout".to_vec());
-                }
                 return response_json(
                     200,
                     &usage_body(email, "acct-1", 1_700_000_000, 100.0, 10_000),
                 );
             }
             if request.method == "GET" && request.url.ends_with("/wham/rate-limit-reset-credits") {
-                set_flag(&detail);
                 return response_json(200, &reset_body("acct-1", "credit-1"));
             }
             response(500, b"{}".to_vec())
         })
     };
-    let reuser_usage_seen = Arc::new((Mutex::new(false), Condvar::new()));
-    let reuser_usage_release = Arc::new((Mutex::new(false), Condvar::new()));
-    let reuser_detail = Arc::new((Mutex::new(false), Condvar::new()));
     let http_reuser = {
-        let seen = reuser_usage_seen.clone();
-        let release = reuser_usage_release.clone();
-        let detail = reuser_detail.clone();
         HandlerHttp::new(move |request| {
             if request.method == "GET" && request.url.ends_with("/wham/usage") {
-                set_flag(&seen);
-                if !wait_flag_timeout(&release, Duration::from_secs(5)) {
-                    return response(500, b"gate timeout".to_vec());
-                }
                 return response_json(
                     200,
                     &usage_body(email, "acct-1", 1_700_000_000, 100.0, 10_000),
                 );
             }
             if request.method == "GET" && request.url.ends_with("/wham/rate-limit-reset-credits") {
-                set_flag(&detail);
                 return response_json(200, &reset_body("acct-1", "credit-1"));
             }
             response(500, b"{}".to_vec())
@@ -854,58 +844,83 @@ fn quota_reset_pending_reuse_survives_creator_fingerprint_mismatch() {
     let state_creator = QuotaState::new(store.clone());
     let state_reuser = QuotaState::new(store.clone());
     let clock = SyncClock::new(1_700_000_000);
-    let (_, reuser_result) = std::thread::scope(|scope| {
-        let creator = scope.spawn(|| {
-            let net = QuotaNet::new(&http_creator, &clock, &state_creator);
-            net.consume_reset(email, "credit-1", request_id)
-        });
-        let reuser = scope.spawn(|| {
-            let net = QuotaNet::new(&http_reuser, &clock, &state_reuser);
-            net.consume_reset(email, "credit-1", request_id)
-        });
-        // Both calls pass stage one before the shared reset-records lock is
-        // held; stage two then serializes creator creation and reuse claim.
-        wait_for_flag(&creator_usage_seen, "creator usage request");
-        wait_for_flag(&reuser_usage_seen, "reuser usage request");
-        let held_lock =
-            nx_vault::exclusive_file_lock(&store.data_dir().join(".reset-attempts.lock")).unwrap();
-        set_flag(&creator_usage_release);
-        wait_for_flag(&creator_detail, "creator reset detail");
-        std::thread::sleep(Duration::from_millis(20));
-        assert!(
-            !creator.is_finished(),
-            "creator must wait inside stage two on the held reset records lock"
-        );
-        set_flag(&reuser_usage_release);
-        wait_for_flag(&reuser_detail, "reuser reset detail");
-        std::thread::sleep(Duration::from_millis(30));
-        assert!(
-            !reuser.is_finished(),
-            "reuser must finish reset_read and block on the reset records mutex"
-        );
-        // Rotate auth.json to a large credential after both reset_read checks.
-        let mut rotated =
-            Json::parse_bytes(&make_auth(email, "acct-1", "sub-1", "rotated")).unwrap();
-        rotated.set("pad", Json::from("x".repeat(1_900_000)));
-        let rotated_bytes = rotated.to_bytes().unwrap();
-        assert!(rotated_bytes.len() < nx_desktop::vault_store::MAX_CREDENTIAL_BYTES);
-        fs::write(store.auth_path(), &rotated_bytes).unwrap();
-        drop(held_lock);
-        let creator_result = creator.join().unwrap();
-        let reuser_result = reuser.join().unwrap();
-        assert_eq!(creator_result.bool_at("ok"), Some(false));
-        assert_eq!(
-            creator_result.str_at("error_code"),
-            Some("identity_mismatch")
-        );
-        let in_flight = Json::parse_bytes(&fs::read(&records_path).unwrap()).unwrap();
-        let record = in_flight
-            .get(key.as_str())
-            .expect("creator pre-send mismatch must not delete the reused pending record");
-        assert_eq!(record.str_at("status"), Some("pending"));
-        assert_ne!(record.str_at("owner"), None);
-        (creator_result, reuser_result)
+    let (creator_event_tx, creator_event_rx) = std::sync::mpsc::channel();
+    let creator_pre_send = Arc::new((Mutex::new(false), Condvar::new()));
+    state_creator.set_reset_sync_hook(Some(reset_sync_hook(
+        Arc::new(Mutex::new(creator_event_tx)),
+        creator_pre_send.clone(),
+    )));
+    let (reuser_event_tx, reuser_event_rx) = std::sync::mpsc::channel();
+    let reuser_pre_send = Arc::new((Mutex::new(false), Condvar::new()));
+    state_reuser.set_reset_sync_hook(Some(reset_sync_hook(
+        Arc::new(Mutex::new(reuser_event_tx)),
+        reuser_pre_send.clone(),
+    )));
+    let (creator_tx, creator_rx) = std::sync::mpsc::channel();
+    let (reuser_tx, reuser_rx) = std::sync::mpsc::channel();
+    let creator_clock = clock.clone();
+    let _creator_thread = std::thread::spawn(move || {
+        let net = QuotaNet::new(&http_creator, &creator_clock, &state_creator);
+        let _ = creator_tx.send(net.consume_reset(email, "credit-1", request_id));
     });
+    recv_reset_event(&creator_event_rx, "reset_read_done");
+    recv_reset_event(&creator_event_rx, "pre_send_check");
+    let pending_before_reuse = Json::parse_bytes(&fs::read(&records_path).unwrap()).unwrap();
+    let creator_owner = pending_before_reuse
+        .get(key.as_str())
+        .and_then(|record| record.str_at("owner"))
+        .expect("creator must have created the pending record before pre-send check")
+        .to_owned();
+
+    let _reuser_thread = std::thread::spawn(move || {
+        let net = QuotaNet::new(&http_reuser, &clock, &state_reuser);
+        let _ = reuser_tx.send(net.consume_reset(email, "credit-1", request_id));
+    });
+    recv_reset_event(&reuser_event_rx, "reset_read_done");
+    recv_reset_event(&reuser_event_rx, "ownership_transferred");
+    recv_reset_event(&reuser_event_rx, "pre_send_check");
+    let transferred = Json::parse_bytes(&fs::read(&records_path).unwrap()).unwrap();
+    let transferred_record = transferred
+        .get(key.as_str())
+        .expect("reused pending record must exist after ownership transfer");
+    assert_eq!(transferred_record.str_at("status"), Some("pending"));
+    let reuser_owner = transferred_record
+        .str_at("owner")
+        .expect("reuser must own the pending record")
+        .to_owned();
+    assert_ne!(reuser_owner, creator_owner);
+
+    // The creator is paused immediately before quota_net.rs:1018; change the
+    // credential so it takes the fingerprint-mismatch branch after reuse.
+    fs::write(
+        store.auth_path(),
+        make_auth(email, "acct-1", "sub-1", "rotated"),
+    )
+    .unwrap();
+
+    set_flag(&creator_pre_send);
+    let creator_result = creator_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("creator completion timed out");
+    assert_eq!(creator_result.bool_at("ok"), Some(false));
+    assert_eq!(
+        creator_result.str_at("error_code"),
+        Some("identity_mismatch")
+    );
+    let after_creator = Json::parse_bytes(&fs::read(&records_path).unwrap()).unwrap();
+    let after_creator_record = after_creator
+        .get(key.as_str())
+        .expect("creator pre-send mismatch must not delete the reused pending record");
+    assert_eq!(after_creator_record.str_at("status"), Some("pending"));
+    assert_eq!(
+        after_creator_record.str_at("owner"),
+        Some(reuser_owner.as_str())
+    );
+
+    set_flag(&reuser_pre_send);
+    let reuser_result = reuser_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reuser completion timed out");
     assert_eq!(
         reuser_result.str_at("error_code"),
         Some("identity_mismatch")
@@ -913,6 +928,7 @@ fn quota_reset_pending_reuse_survives_creator_fingerprint_mismatch() {
     let after = Json::parse_bytes(&fs::read(&records_path).unwrap()).unwrap();
     let record = after.get(key.as_str()).expect("pending record");
     assert_eq!(record.str_at("status"), Some("pending"));
+    assert_eq!(record.str_at("owner"), Some(reuser_owner.as_str()));
 }
 
 #[cfg(windows)]

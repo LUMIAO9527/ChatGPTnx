@@ -96,10 +96,14 @@ impl Flight {
 /// Shared, thread-safe quota query state. A fresh `QuotaNet` borrows the
 /// injected HTTP/clock ports and this state, so in-flight coalescing and
 /// policy cooldowns are shared across callers.
+#[doc(hidden)]
+pub type ResetSyncHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct QuotaState {
     store: Store,
     in_flight: Mutex<HashMap<FlightKey, Arc<Flight>>>,
     probes: Mutex<HashSet<String>>,
+    reset_sync_hook: Mutex<Option<ResetSyncHook>>,
 }
 
 impl QuotaState {
@@ -108,11 +112,31 @@ impl QuotaState {
             store,
             in_flight: Mutex::new(HashMap::new()),
             probes: Mutex::new(HashSet::new()),
+            reset_sync_hook: Mutex::new(None),
         }
     }
 
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    #[doc(hidden)]
+    pub fn set_reset_sync_hook(&self, hook: Option<ResetSyncHook>) {
+        *self
+            .reset_sync_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    fn notify_reset_sync(&self, event: &str) {
+        let hook = self
+            .reset_sync_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(event);
+        }
     }
 }
 
@@ -909,6 +933,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 return reset_error_json(code, &message);
             }
         };
+        self.state.notify_reset_sync("reset_read_done");
         if !retrying {
             let available = bank
                 .get("credits")
@@ -960,6 +985,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 record.set("owner", Json::from(attempt_id.clone()));
                 records.set(key.as_str(), record);
                 write_reset_records(records_path, &records)?;
+                self.state.notify_reset_sync("ownership_transferred");
                 return Ok(PendingDecision::Post {
                     request_id: stored,
                     created: false,
@@ -1014,6 +1040,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             .unwrap_or_default()
             .into_bytes(),
         };
+        self.state.notify_reset_sync("pre_send_check");
         // Re-verify the credential fingerprint immediately before the POST.
         if store.raw_fingerprint(&path).as_deref() != Some(original_fp.as_str()) {
             if created_pending {
