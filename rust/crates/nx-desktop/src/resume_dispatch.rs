@@ -337,12 +337,6 @@ fn base_cli_command(plan: &OrcaCliCommand) -> Command {
     for (key, value) in &plan.env {
         command.env(key, value);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
     command
 }
 
@@ -1858,16 +1852,14 @@ mod win_cli {
     use super::{base_cli_command, reap_child_bounded, CliFailure, OrcaCliCommand};
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
     use std::time::{Duration, Instant};
 
     type Handle = *mut c_void;
+    type FarProc = Option<unsafe extern "system" fn() -> isize>;
 
-    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
-    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
-    const PROCESS_SET_QUOTA: u32 = 0x0100;
-    const PROCESS_TERMINATE: u32 = 0x0001;
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
     const WAIT_OBJECT_0: u32 = 0;
     const WAIT_TIMEOUT: u32 = 0x0000_0102;
     const WAIT_FAILED: u32 = 0xFFFF_FFFF;
@@ -1909,26 +1901,6 @@ mod win_cli {
         peak_job_memory_used: usize,
     }
 
-    #[repr(C)]
-    struct ProcessEntry32W {
-        size: u32,
-        usage: u32,
-        process_id: u32,
-        default_heap_id: usize,
-        module_id: u32,
-        threads: u32,
-        parent_process_id: u32,
-        priority_class: i32,
-        flags: u32,
-        exe_file: [u16; 260],
-    }
-
-    #[repr(C)]
-    struct FileTime {
-        low: u32,
-        high: u32,
-    }
-
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
@@ -1940,20 +1912,11 @@ mod win_cli {
         ) -> i32;
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
         fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
-        fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> Handle;
-        fn TerminateProcess(process: Handle, exit_code: u32) -> i32;
         fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
-        fn GetProcessTimes(
-            process: Handle,
-            creation: *mut FileTime,
-            exit: *mut FileTime,
-            kernel: *mut FileTime,
-            user: *mut FileTime,
-        ) -> i32;
         fn CloseHandle(handle: Handle) -> i32;
-        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
-        fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
-        fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
+        fn LoadLibraryW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const std::os::raw::c_char) -> FarProc;
+        fn FreeLibrary(module: *mut c_void) -> i32;
         fn PeekNamedPipe(
             pipe: Handle,
             buffer: *mut c_void,
@@ -2000,22 +1963,14 @@ mod win_cli {
             Some(job)
         }
 
-        fn assign(&self, process_id: u32) {
-            // SAFETY: OpenProcess returns an owned handle checked before use.
-            unsafe {
-                let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, process_id);
-                if !process.is_null() {
-                    let _ = AssignProcessToJobObject(self.0, process);
-                    let _ = CloseHandle(process);
-                }
-            }
+        fn assign(&self, process: Handle) -> bool {
+            // SAFETY: process is the live owned handle from CreateProcessW.
+            unsafe { AssignProcessToJobObject(self.0, process) != 0 }
         }
 
-        fn terminate(&self) {
+        fn terminate(&self) -> bool {
             // SAFETY: self.0 is a live job handle until Drop.
-            unsafe {
-                let _ = TerminateJobObject(self.0, 1);
-            }
+            unsafe { TerminateJobObject(self.0, 1) != 0 }
         }
     }
 
@@ -2077,82 +2032,42 @@ mod win_cli {
         false
     }
 
-    fn query_creation_time(handle: Handle) -> Option<u64> {
-        // SAFETY: the four FILETIME outputs are valid writable locals.
-        let mut creation = FileTime { low: 0, high: 0 };
-        let mut exit = FileTime { low: 0, high: 0 };
-        let mut kernel = FileTime { low: 0, high: 0 };
-        let mut user = FileTime { low: 0, high: 0 };
-        let ok =
-            unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
-        if ok == 0 {
-            return None;
-        }
-        Some((u64::from(creation.high) << 32) | u64::from(creation.low))
-    }
-
-    fn query_pid_creation_time(process_id: u32) -> Option<u64> {
-        // SAFETY: OpenProcess returns an owned handle checked before use.
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
-        if handle.is_null() {
-            return None;
-        }
-        let creation = query_creation_time(handle);
-        // SAFETY: handle is owned by this function and closed once.
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
-        creation
-    }
-
-    fn open_cleanup_handle(process_id: u32) -> Option<Handle> {
-        // SAFETY: OpenProcess returns an owned handle checked before use.
-        let handle = unsafe {
-            OpenProcess(
-                PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-                0,
-                process_id,
-            )
-        };
-        (!handle.is_null()).then_some(handle)
-    }
-
-    fn parent_identity_reused(process_id: u32, expected_creation: u64) -> bool {
-        // SAFETY: OpenProcess returns an owned handle checked before use.
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
-        if handle.is_null() {
-            // The parent exited and its PID is not currently mapped.
+    fn resume_process(process: Handle) -> bool {
+        let module_name: Vec<u16> = "ntdll.dll"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: module_name is NUL-terminated; ntdll is a system DLL.
+        let module = unsafe { LoadLibraryW(module_name.as_ptr()) };
+        if module.is_null() {
             return false;
         }
-        let current = query_creation_time(handle);
-        // SAFETY: handle is owned by this function and closed once.
+        // SAFETY: module is live and symbol is NUL-terminated.
+        let procedure = unsafe { GetProcAddress(module, c"NtResumeProcess".as_ptr()) };
+        let resumed = if let Some(procedure) = procedure {
+            // SAFETY: NtResumeProcess has this NTAPI signature.
+            let resume: unsafe extern "system" fn(Handle) -> i32 =
+                unsafe { std::mem::transmute(procedure) };
+            // SAFETY: process is the live owned child process handle.
+            unsafe { resume(process) == 0 }
+        } else {
+            false
+        };
+        // SAFETY: module is owned by this function and freed once.
         unsafe {
-            let _ = CloseHandle(handle);
+            let _ = FreeLibrary(module);
         }
-        match current {
-            Some(creation) => creation != expected_creation,
-            None => true,
-        }
+        resumed
     }
 
-    fn terminate_and_wait(handle: Handle) -> bool {
+    fn wait_owned_child(handle: Handle) -> bool {
+        // The CreateProcessW child handle is owned by std::process::Child and
+        // already carries SYNCHRONIZE; it is never reopened by PID.
         for _ in 0..2 {
-            // SAFETY: handle was opened with PROCESS_TERMINATE and SYNCHRONIZE.
-            let terminated = unsafe { TerminateProcess(handle, 1) };
-            // SAFETY: handle is live and owned by the caller.
-            let wait = unsafe { WaitForSingleObject(handle, 100) };
-            match wait {
+            // SAFETY: handle is the live owned child handle and has SYNCHRONIZE.
+            match unsafe { WaitForSingleObject(handle, 100) } {
                 WAIT_OBJECT_0 => return true,
-                WAIT_TIMEOUT => {
-                    if terminated == 0 {
-                        // The process may have exited between calls; retry wait once.
-                        // SAFETY: handle is still live and owned by the caller.
-                        return matches!(
-                            unsafe { WaitForSingleObject(handle, 100) },
-                            WAIT_OBJECT_0
-                        );
-                    }
-                }
+                WAIT_TIMEOUT => continue,
                 WAIT_FAILED => return false,
                 _ => return false,
             }
@@ -2160,146 +2075,45 @@ mod win_cli {
         false
     }
 
-    fn terminate_process_tree(root_pid: u32, root_creation: Option<u64>) -> bool {
-        struct SnapshotProcess {
-            process_id: u32,
-            parent_process_id: u32,
-            creation_time: Option<u64>,
-            handle: Option<Handle>,
-        }
-        // SAFETY: snapshot creation has no preconditions; handle is checked.
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
-            return false;
-        }
-        let mut entries: Vec<SnapshotProcess> = Vec::new();
-        // SAFETY: PROCESSENTRY32W is a POD layout and zeroed is valid.
-        let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
-        entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
-        // SAFETY: snapshot is live and entry is valid writable storage.
-        let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
-        while more {
-            let handle = open_cleanup_handle(entry.process_id);
-            let (creation_time, handle) = match handle {
-                Some(handle) => match query_creation_time(handle) {
-                    Some(creation_time) => (Some(creation_time), Some(handle)),
-                    None => {
-                        // SAFETY: handle is owned by this branch and closed once.
-                        unsafe {
-                            let _ = CloseHandle(handle);
-                        }
-                        (None, None)
-                    }
-                },
-                None => (None, None),
-            };
-            entries.push(SnapshotProcess {
-                process_id: entry.process_id,
-                parent_process_id: entry.parent_process_id,
-                creation_time,
-                handle,
-            });
-            // SAFETY: snapshot is live and entry is valid writable storage.
-            more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
-        }
-        // SAFETY: snapshot is owned by this function and closed once.
-        unsafe {
-            let _ = CloseHandle(snapshot);
-        }
-        let mut targets: Vec<(Handle, u64)> = Vec::new();
-        let mut frontier: Vec<(u32, u64)> = Vec::new();
-        if let Some(root_creation) = root_creation {
-            if let Some(handle) = open_cleanup_handle(root_pid) {
-                match query_creation_time(handle) {
-                    Some(current) if current == root_creation => {
-                        targets.push((handle, root_creation));
-                        frontier.push((root_pid, root_creation));
-                    }
-                    _ => {
-                        // The root exited and its PID is gone or reused; never
-                        // terminate a process that is not our verified root.
-                        // SAFETY: handle is owned by this branch and closed once.
-                        unsafe {
-                            let _ = CloseHandle(handle);
-                        }
-                    }
-                }
-            }
-        }
-        let mut visited = vec![root_pid];
-        while let Some((parent_pid, parent_creation)) = frontier.pop() {
-            if parent_identity_reused(parent_pid, parent_creation) {
-                continue;
-            }
-            for entry in &mut entries {
-                if entry.parent_process_id != parent_pid
-                    || entry.process_id == 0
-                    || visited.contains(&entry.process_id)
-                {
-                    continue;
-                }
-                visited.push(entry.process_id);
-                let (Some(creation), Some(handle)) = (entry.creation_time, entry.handle.take())
-                else {
-                    continue;
-                };
-                if creation < parent_creation {
-                    // PID reuse or an unrelated process: refuse to terminate.
-                    // SAFETY: handle is owned by this branch and closed once.
-                    unsafe {
-                        let _ = CloseHandle(handle);
-                    }
-                    continue;
-                }
-                targets.push((handle, creation));
-                frontier.push((entry.process_id, creation));
-            }
-        }
-        for entry in &mut entries {
-            if let Some(handle) = entry.handle.take() {
-                // SAFETY: handle is owned by snapshot entry and closed once.
-                unsafe {
-                    let _ = CloseHandle(handle);
-                }
-            }
-        }
-        let mut all_confirmed = true;
-        for (handle, snapshot_creation) in targets {
-            // Re-check the exact snapshot-time creation time on the same kept
-            // handle before terminating; a PID-reused process cannot pass.
-            let confirmed = query_creation_time(handle) == Some(snapshot_creation)
-                && terminate_and_wait(handle);
-            // SAFETY: handle is owned by this loop and closed exactly once.
-            let closed = unsafe { CloseHandle(handle) } != 0;
-            if !confirmed || !closed {
-                all_confirmed = false;
-            }
-        }
-        all_confirmed
+    fn stop_owned_tree(
+        job: &WinJob,
+        child: &mut std::process::Child,
+        child_handle: Handle,
+    ) -> bool {
+        let job_terminated = job.terminate();
+        // Only the direct owned child handle is killed; descendants belong to
+        // the kernel Job Object and were terminated above.
+        let _ = child.kill();
+        let waited = wait_owned_child(child_handle);
+        reap_child_bounded(child);
+        job_terminated && waited
     }
 
-    fn terminate_tree(job: Option<&WinJob>, root_pid: u32, root_creation: Option<u64>) {
-        if let Some(job) = job {
-            job.terminate();
-        }
-        if !terminate_process_tree(root_pid, root_creation) {
-            // The verified tree wait failed; the Job Object handle drop still
-            // terminates any members that were assigned to it.
-            if let Some(job) = job {
-                job.terminate();
-            }
-        }
+    fn abort_suspended_child(job: &WinJob, child: &mut std::process::Child, child_handle: Handle) {
+        let _ = job.terminate();
+        let _ = child.kill();
+        let _ = wait_owned_child(child_handle);
+        reap_child_bounded(child);
     }
 
     pub fn run(plan: &OrcaCliCommand) -> Result<(Vec<u8>, bool), CliFailure> {
-        let job = WinJob::create();
-        let mut child = base_cli_command(plan)
+        let Some(job) = WinJob::create() else {
+            // Never spawn a child without kernel-owned job containment.
+            return Err(CliFailure::unavailable("Orca 账号接口暂不可用"));
+        };
+        let mut command = base_cli_command(plan);
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        let mut child = command
             .spawn()
             .map_err(|_| CliFailure::unavailable("Orca 账号接口暂不可用"))?;
-        let root_pid = child.id();
-        let root_creation = query_pid_creation_time(root_pid);
-        if let Some(job) = &job {
-            job.assign(root_pid);
+        let child_handle = child.as_raw_handle() as Handle;
+        if !job.assign(child_handle) {
+            abort_suspended_child(&job, &mut child, child_handle);
+            return Err(CliFailure::unavailable("Orca 账号接口暂不可用"));
+        }
+        if !resume_process(child_handle) {
+            abort_suspended_child(&job, &mut child, child_handle);
+            return Err(CliFailure::unavailable("Orca 账号接口暂不可用"));
         }
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -2332,9 +2146,9 @@ mod win_cli {
                     Ok(Some(_)) => child_exited = true,
                     Ok(None) => {}
                     Err(_) => {
-                        terminate_tree(job.as_ref(), root_pid, root_creation);
-                        let _ = child.kill();
-                        reap_child_bounded(&mut child);
+                        if !stop_owned_tree(&job, &mut child, child_handle) {
+                            let _ = job.terminate();
+                        }
                         return Err(CliFailure::unavailable("Orca 账号接口暂不可用"));
                     }
                 }
@@ -2344,9 +2158,9 @@ mod win_cli {
             }
             if Instant::now() >= deadline {
                 timed_out = true;
-                terminate_tree(job.as_ref(), root_pid, root_creation);
-                let _ = child.kill();
-                reap_child_bounded(&mut child);
+                if !stop_owned_tree(&job, &mut child, child_handle) {
+                    let _ = job.terminate();
+                }
                 let cleanup_deadline = Instant::now() + Duration::from_millis(100);
                 loop {
                     if !stdout_eof {
