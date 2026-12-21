@@ -20,7 +20,7 @@ use std::{
 extern "system" {
     fn SHCreateMemStream(bytes: *const u8, len: u32) -> Ptr;
 }
-struct Loader(Ptr);
+pub(super) struct Loader(pub(super) Ptr);
 impl Drop for Loader {
     fn drop(&mut self) {
         if self.0.is_null() {
@@ -101,6 +101,7 @@ pub(super) struct Panel {
     controller: Com,
     appearance: Option<(bool, bool)>,
     env: Rc<Com>,
+    backdrop: Option<super::backdrop::Backdrop>,
     window: Window,
     inbox: Inbox,
     loaded: bool,
@@ -130,6 +131,7 @@ impl Panel {
             controller,
             appearance: None,
             env: Rc::new(env),
+            backdrop: None,
             window,
             inbox: Rc::default(),
             loaded: false,
@@ -154,13 +156,33 @@ impl Panel {
         check(invoke!(self.controller.0,6,i32,Bounds=>rect))?;
         self.window.restyle = false;
         if let Some((dark, glass)) = self.appearance {
-            let mode =
-                super::material::apply(self.window.hwnd, &self.controller, w, h, dark, glass);
+            let mode = super::material::apply(
+                &mut self.backdrop,
+                self.window.hwnd,
+                &self.controller,
+                w,
+                h,
+                dark,
+                glass,
+            );
+            self.window.shape(w, h, dark, mode == "blur");
             self.script(&format!(
                 "window.nxNativeBackdrop?.('{mode}',{{width:{w},height:{h}}})"
             ))?;
         }
         Ok(())
+    }
+    #[cfg(test)]
+    pub fn verify_edges(&mut self) {
+        assert!(self.backdrop.is_some(), "no backdrop");
+        self.window.visible = true;
+        self.bounds().unwrap();
+        self.window.reveal();
+        self.window.check_layers(true);
+        self.pump().unwrap();
+        self.window.hide();
+        self.window.check_layers(false);
+        self.notify_visibility(false).unwrap();
     }
     pub fn load(&mut self, generation: u64, doc: &HostedDocument) -> Result<()> {
         if self.loaded || doc.kind != DocumentKind::Desktop || doc.url != SYNTHETIC_URL {

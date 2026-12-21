@@ -1,6 +1,9 @@
 //! Keep the WebView alpha and Windows backdrop in sync. Only the background
 //! is transparent; foreground controls and glyphs retain full opacity.
-use super::com::{iid, wide, Com, Ptr};
+use super::{
+    backdrop::Backdrop,
+    com::{iid, wide, Com, Ptr},
+};
 use std::{mem::size_of, ptr::null_mut};
 
 #[repr(C)]
@@ -26,12 +29,6 @@ struct Attribute {
 #[link(name = "user32")]
 extern "system" {
     fn SystemParametersInfoW(action: u32, size: u32, data: *mut Contrast, flags: u32) -> i32;
-    fn SetWindowRgn(hwnd: Ptr, region: Ptr, redraw: i32) -> i32;
-}
-#[link(name = "gdi32")]
-extern "system" {
-    fn CreateRoundRectRgn(x: i32, y: i32, right: i32, bottom: i32, w: i32, h: i32) -> Ptr;
-    fn DeleteObject(region: Ptr) -> i32;
 }
 #[link(name = "kernel32")]
 extern "system" {
@@ -56,11 +53,12 @@ extern "system" {
 }
 #[link(name = "dwmapi")]
 extern "system" {
+    fn DwmSetWindowAttribute(hwnd: Ptr, key: u32, value: *const i32, len: u32) -> i32;
     fn DwmIsCompositionEnabled(enabled: *mut i32) -> i32;
     fn DwmExtendFrameIntoClientArea(hwnd: Ptr, margins: *const [i32; 4]) -> i32;
 }
 
-fn allowed() -> bool {
+pub(super) fn allowed() -> bool {
     let mut high = Contrast {
         size: size_of::<Contrast>() as u32,
         flags: 0,
@@ -107,7 +105,7 @@ fn accent(hwnd: Ptr, on: bool) -> bool {
         };
         let set: unsafe extern "system" fn(Ptr, *mut Attribute) -> i32 = std::mem::transmute(p);
         let mut policy = Accent {
-            state: if on { 3 } else { 0 },
+            state: if on { 5 } else { 0 },
             flags: 0,
             color: 0,
             animation: 0,
@@ -121,6 +119,7 @@ fn accent(hwnd: Ptr, on: bool) -> bool {
     }
 }
 pub(super) fn apply(
+    backdrop: &mut Option<Backdrop>,
     hwnd: Ptr,
     controller: &Com,
     w: i32,
@@ -130,34 +129,33 @@ pub(super) fn apply(
 ) -> &'static str {
     let dpi = crate::shell::window_dpi(hwnd as isize);
     let radius = ((16 * dpi + 48) / 96).max(1) as i32;
-    // SAFETY: SetWindowRgn transfers ownership only on success.
-    let clipped = unsafe {
-        let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
-        if region.is_null() {
-            false
-        } else if SetWindowRgn(hwnd, region, 1) == 0 {
-            DeleteObject(region);
-            false
-        } else {
-            true
-        }
-    };
-    if !clipped {
-        // A failed resize must not leave a smaller previous view clipping the new one.
-        unsafe {
-            SetWindowRgn(hwnd, null_mut(), 1);
-        }
+    unsafe {
+        DwmSetWindowAttribute(hwnd, 33, &1, 4);
+        DwmSetWindowAttribute(hwnd, 34, &-2, 4);
     }
     // ICoreWebView2Controller2::put_DefaultBackgroundColor, packed ARGB bytes.
     let ctl = controller.query(iid(0xc979903e_d4ca_4228_92eb_47ee3fa96eab));
     if glass
-        && clipped
         && allowed()
         && ctl.as_ref().is_ok_and(|c| c.flag(27, 0).is_ok())
         && unsafe { DwmExtendFrameIntoClientArea(hwnd, &[-1; 4]) } >= 0
-        && accent(hwnd, true)
+        && (unsafe { DwmSetWindowAttribute(hwnd, 17, &1, 4) } >= 0 || accent(hwnd, true))
+        && {
+            if backdrop.is_none() {
+                *backdrop = Backdrop::new(hwnd).ok();
+            }
+            backdrop
+                .as_ref()
+                .is_some_and(|b| b.show(w, h, radius).is_ok())
+        }
     {
         return "blur";
+    }
+    if let Some(b) = backdrop {
+        b.hide();
+    }
+    unsafe {
+        DwmSetWindowAttribute(hwnd, 17, &0, 4);
     }
     accent(hwnd, false);
     unsafe {

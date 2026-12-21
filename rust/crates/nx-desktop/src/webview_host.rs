@@ -16,7 +16,11 @@ use nx_vault::json::Json;
 use std::fmt;
 use std::path::PathBuf;
 #[cfg(windows)]
+mod backdrop;
+#[cfg(windows)]
 mod com;
+#[cfg(windows)]
+mod corners;
 #[cfg(windows)]
 mod material;
 #[cfg(windows)]
@@ -1009,6 +1013,31 @@ fn private_panel_round_trip() {
         );
         assert!(runtime.host.pump().unwrap());
         runtime.deliver().unwrap();
+    }
+    if std::env::var_os("NX_VERIFY_GLASS").is_some() {
+        assert!(material::allowed());
+        runtime
+            .host
+            .run_script(
+                r#"(async()=>{
+            const api=window.pywebview.api;
+            await api.native_appearance(document.documentElement.dataset.appearance,'glass');
+            for(let i=0;i<60;i++){
+                if(document.documentElement.dataset.backdrop==='blur'){
+                    await api.hide('glass_verified');return;
+                }
+                await new Promise(resolve=>setTimeout(resolve,25));
+            }
+        })()"#,
+            )
+            .unwrap();
+        while runtime.bridge.service().hidden_reason() != Some("glass_verified") {
+            assert!(Instant::now() < end, "host backdrop did not reach the page");
+            assert!(runtime.host.pump().unwrap());
+            runtime.deliver().unwrap();
+        }
+        let panel = runtime.host.panel.as_mut().unwrap();
+        panel.verify_edges();
     }
     runtime.host.run_script("window.lifecycle=[];for(const key of ['nxShown','nxHidden']){const old=window[key];window[key]=()=>{window.lifecycle.push(key);old()}}").unwrap();
     let panel = runtime.host.panel.as_mut().unwrap();

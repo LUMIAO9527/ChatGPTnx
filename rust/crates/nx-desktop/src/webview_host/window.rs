@@ -143,6 +143,7 @@ pub(super) struct Window {
     pub pinned: bool,
     pub visible: bool,
     pub restyle: bool,
+    edges: super::corners::Edges,
 }
 impl Window {
     pub fn new() -> Result<Self> {
@@ -202,6 +203,7 @@ impl Window {
                 pinned: false,
                 visible: false,
                 restyle: false,
+                edges: Default::default(),
             })
         }
     }
@@ -237,7 +239,26 @@ impl Window {
         }
         Bounds(0, 0, rect.width(), rect.height())
     }
+    pub fn shape(&mut self, w: i32, h: i32, dark: bool, glass: bool) {
+        let r = ((16 * shell::window_dpi(self.hwnd as isize) + 48) / 96).max(1) as i32;
+        let bgra = match (glass, dark) {
+            (true, true) => [255, 237, 226, 59],
+            (true, false) => [255, 255, 255, 196],
+            (false, true) => [29, 29, 29, 255],
+            (false, false) => [255; 4],
+        };
+        if !self.edges.apply(self.hwnd, w, h, r, bgra) {
+            self.edges.reset(self.hwnd);
+        }
+        self.edges
+            .visible(unsafe { IsWindowVisible(self.hwnd) } != 0);
+    }
+    #[cfg(test)]
+    pub fn check_layers(&self, visible: bool) {
+        self.edges.check(visible);
+    }
     pub fn hide(&mut self) {
+        self.edges.visible(false);
         self.visible = false;
         unsafe {
             ShowWindow(self.hwnd, 0);
@@ -283,6 +304,7 @@ impl Window {
         if self.visible && unsafe { IsWindowVisible(self.hwnd) } == 0 {
             unsafe {
                 ShowWindow(self.hwnd, 5);
+                self.edges.visible(true);
                 SetForegroundWindow(self.hwnd);
             }
         }
@@ -294,6 +316,7 @@ impl Drop for Window {
             self.tray.destroy();
         }
         unsafe {
+            self.edges.clear();
             DestroyWindow(self.hwnd);
             UnregisterClassW(self.name.as_ptr(), self.module);
         }
