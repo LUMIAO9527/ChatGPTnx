@@ -56,7 +56,7 @@ fn send(c: &mut TcpStream, s: &mut Sender, m: Message, now: u64) {
 fn frame(target_rev: u64, seq: u64, t: u64, key: bool) -> Frame {
     Frame {
         proof: Proof {
-            session_epoch: 7,
+            session_epoch: if target_rev == 1 { 7 } else { 8 },
             target_rev,
             seq,
         },
@@ -130,7 +130,7 @@ fn loopback() {
     s.poll(104).unwrap();
     assert_eq!(receive(&mut c), Message::Frame(idr));
     s.frame(frame(2, 3, 105, false), 105).unwrap();
-    send(&mut c, &mut s, Message::Revoke(7), 105);
+    send(&mut c, &mut s, Message::Revoke(8), 105);
     assert_eq!(c.read(&mut [0]).unwrap(), 0);
     assert_eq!(s.poll(106).unwrap_err().kind(), ErrorKind::NotConnected);
 }

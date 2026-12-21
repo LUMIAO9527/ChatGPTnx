@@ -9,7 +9,7 @@ use nx_win::{SyntheticEncoder, SyntheticSource};
 
 use crate::remote_input::{Event, InputGuard};
 
-const MAX_AGE_US: u64 = 1_000_000;
+pub(crate) const MAX_AGE_US: u64 = 1_000_000;
 
 pub struct RemoteMedia {
     epoch: u64,
@@ -75,9 +75,10 @@ impl RemoteMedia {
             .ok_or(io::ErrorKind::NotConnected)?;
         let epoch = self.epoch;
         self.lifecycle(Message::TargetSwitch { epoch, target_rev }, now)?;
+        self.epoch = self.session.epoch().ok_or(io::ErrorKind::NotConnected)?;
         self.target = Some(target);
         Ok(Proof {
-            session_epoch: epoch,
+            session_epoch: self.epoch,
             target_rev,
             seq: 1,
         })

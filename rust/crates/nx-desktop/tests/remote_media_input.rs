@@ -361,7 +361,7 @@ fn system_capture_probe_returns_capability_or_explicit_error() {
 fn lock_pause_stop_and_identity_change_retire_live_control() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    for reason in ["lock", "pause", "stop", "identity", "revoke"] {
+    for reason in ["lock", "pause", "stop", "identity", "revoke", "expire"] {
         let events = Recorded::default();
         let paused = Arc::new(AtomicBool::new(false));
         let unlocked = Arc::new(AtomicBool::new(true));
@@ -401,6 +401,7 @@ fn lock_pause_stop_and_identity_change_retire_live_control() {
             "lock" => unlocked.store(false, Ordering::Release),
             "pause" => paused.store(true, Ordering::Release),
             "identity" => mobile.observe("beta", 100),
+            "expire" => mobile.observe("alpha", 1_000_000),
             "stop" => mobile.revoke_control(),
             "revoke" => {
                 let devices = mobile.devices(100);
@@ -824,7 +825,7 @@ fn in_process_target_switch_retires_old_pending_proof_and_requires_idr() {
     let next = media
         .switch_target(WindowId { hwnd: 11, ..TARGET }, 2)
         .unwrap();
-    assert_eq!(next.session_epoch, first.session_epoch);
+    assert_eq!(next.session_epoch, first.session_epoch + 1);
     assert_eq!(next.target_rev, first.target_rev + 1);
     assert!(!media.presented(outstanding));
     assert!(!media.submit(fixture_frame(outstanding, 2, true), 2));
@@ -835,6 +836,67 @@ fn in_process_target_switch_retires_old_pending_proof_and_requires_idr() {
     media
         .input(command(idr, 2), Event::Text("fresh".into()), 2, false)
         .unwrap();
+    assert_eq!(
+        *events.0.lock().unwrap(),
+        [
+            Event::Down(Held::Key(17)),
+            Event::Up(Held::Key(17)),
+            Event::Text("fresh".into())
+        ]
+    );
+}
+
+#[test]
+fn nx_proto_reattach_publishes_rotated_epoch_and_first_idr() {
+    let events = Recorded::default();
+    let mut mobile = Mobile::new([4; 32]);
+    mobile.enabled = true;
+    mobile.set_media(MediaChannels::new(Backend, events.clone()));
+    let (cookie, csrf) = pair(&mut mobile);
+    let mut control = Channel::open(
+        &mut mobile,
+        "/v2/control",
+        &cookie,
+        &format!(r#"{{"csrf":"{csrf}"}}"#),
+    );
+    control.packet();
+    let mut frames = Channel::open(
+        &mut mobile,
+        "/v2/frames",
+        &cookie,
+        &format!(r#"{{"csrf":"{csrf}","windowId":"a-14-1e","video":"nx-proto"}}"#),
+    );
+    let first = frames.frame();
+    frames.ack(first.proof);
+    control.input(first.proof, 1, r#""type":"key_down","key":17"#);
+    let outstanding = frames.frame();
+    frames.send(r#"{"type":"attach","windowId":"a-14-1e"}"#);
+    let reply = Json::parse_bytes(&frames.packet().body).unwrap();
+    let fresh = frames.frame();
+    assert_eq!(fresh.proof.session_epoch, first.proof.session_epoch + 1);
+    assert_eq!(fresh.proof.target_rev, first.proof.target_rev + 1);
+    assert_eq!(
+        reply.int_at("epoch"),
+        Some(fresh.proof.session_epoch as i64)
+    );
+    assert_eq!(
+        reply.int_at("targetRev"),
+        Some(fresh.proof.target_rev as i64)
+    );
+    assert!(fresh.is_keyframe);
+    let stale = outstanding.proof;
+    frames.send(&format!(
+        r#"{{"epoch":{},"targetRev":{},"frameSeq":{}}}"#,
+        stale.session_epoch, stale.target_rev, stale.seq
+    ));
+    assert_eq!(frames.packet().body, br#"{"type":"rejected"}"#);
+    frames.ack(fresh.proof);
+    control.send(&format!(
+        r#"{{"epoch":{},"targetRev":{},"frameSeq":{},"lease":{},"seq":2,"type":"text","text":"stale"}}"#,
+        first.proof.session_epoch, first.proof.target_rev, first.proof.seq, first.proof.session_epoch
+    ));
+    assert_eq!(control.packet().body, br#"{"type":"rejected"}"#);
+    control.input(fresh.proof, 1, r#""type":"text","text":"fresh""#);
     assert_eq!(
         *events.0.lock().unwrap(),
         [

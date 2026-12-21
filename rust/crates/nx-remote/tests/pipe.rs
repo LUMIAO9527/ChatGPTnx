@@ -48,12 +48,12 @@ fn switch(f: &mut File, target_rev: u64) -> Sample {
     let sample = frame(exchange(
         f,
         TargetSwitch {
-            epoch: 42,
+            epoch: 42 + target_rev.saturating_sub(2),
             target_rev,
         },
     ));
     assert!(sample.is_keyframe);
-    assert_eq!(sample.proof.session_epoch, 42);
+    assert_eq!(sample.proof.session_epoch, 41 + target_rev);
     assert_eq!(sample.proof.target_rev, target_rev);
     sample
 }
@@ -119,14 +119,14 @@ fn pacing_switch_input_and_revoke() {
             stage: Stage::Received
         }
     );
-    for (request_id, stage) in [(8, Stage::Received), (9, Stage::InputExecuted)] {
+    for (request_id, stage) in [(1, Stage::InputExecuted), (1, Stage::Received)] {
         assert_eq!(
             exchange(
                 &mut f,
                 Input(Request {
                     proof: fresh.proof,
+                    lease_id: fresh.proof.session_epoch,
                     request_id,
-                    ..request
                 })
             ),
             Ack {
@@ -135,8 +135,8 @@ fn pacing_switch_input_and_revoke() {
             }
         );
     }
-    assert_eq!(exchange(&mut f, Heartbeat(42)), Heartbeat(42));
-    send(&mut f, Revoke(42));
+    assert_eq!(exchange(&mut f, Heartbeat(43)), Heartbeat(43));
+    send(&mut f, Revoke(43));
     w.join().unwrap().unwrap();
 }
 #[test]

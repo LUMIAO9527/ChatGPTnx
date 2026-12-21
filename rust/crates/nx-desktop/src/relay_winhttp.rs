@@ -2,8 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::io;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use nx_vault::json::Json;
@@ -17,14 +16,14 @@ struct Outbound {
     permit: Option<DeliveryPermit>,
 }
 
-struct QueuedFrame {
-    raw: Vec<u8>,
-    permit: DeliveryPermit,
+pub(crate) struct QueuedFrame {
+    pub(crate) raw: Vec<u8>,
+    pub(crate) permit: DeliveryPermit,
 }
 
 struct FrameRoute {
     output: mpsc::SyncSender<QueuedFrame>,
-    live: std::sync::Arc<ChannelLease>,
+    live: Arc<ChannelLease>,
 }
 
 impl Drop for FrameRoute {
@@ -43,7 +42,7 @@ pub(crate) struct RelayTask {
     host: String,
     inbox: std::sync::mpsc::Receiver<Json>,
     outbox: std::sync::mpsc::SyncSender<Outbound>,
-    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    alive: Arc<ChannelLease>,
     pub pair_ack: Option<(String, Json)>,
     renewals: std::collections::BTreeMap<String, u64>,
 }
@@ -56,12 +55,12 @@ impl RelayTask {
         counters: std::path::PathBuf,
     ) -> io::Result<Self> {
         use crate::relay_client::{encode, Client, FileCounters};
-        use std::sync::{atomic::AtomicBool, mpsc, Arc};
+        use std::sync::mpsc;
         let client = Client::new(origin.clone(), host.clone(), FileCounters(counters));
         let auth = client.auth(&encode(&credential));
         let (to_worker, outbound) = mpsc::sync_channel(QUEUE_CAPACITY);
         let (inbound, to_service) = mpsc::sync_channel(QUEUE_CAPACITY);
-        let alive = Arc::new(AtomicBool::new(true));
+        let alive = Arc::new(ChannelLease::new());
         let worker_alive = alive.clone();
         let endpoint = origin.clone();
         std::thread::Builder::new()
@@ -83,7 +82,7 @@ impl RelayTask {
     }
 
     pub fn alive(&self) -> bool {
-        self.alive.load(std::sync::atomic::Ordering::Acquire)
+        self.alive.live()
     }
     pub fn receive(&self) -> Option<Json> {
         self.inbox.try_recv().ok()
@@ -168,23 +167,22 @@ impl RelayTask {
     }
 }
 
-struct WorkerAlive(std::sync::Arc<std::sync::atomic::AtomicBool>);
+struct WorkerAlive(Arc<ChannelLease>);
 impl Drop for WorkerAlive {
     fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::Release);
+        self.0.revoke();
     }
 }
 impl Drop for RelayTask {
     fn drop(&mut self) {
-        self.alive
-            .store(false, std::sync::atomic::Ordering::Release);
+        self.alive.revoke();
     }
 }
 
 fn run_worker(
     origin: &str,
     auth: &Json,
-    alive: &std::sync::atomic::AtomicBool,
+    alive: &Arc<ChannelLease>,
     inbound: std::sync::mpsc::SyncSender<Json>,
     outbound: std::sync::mpsc::Receiver<Outbound>,
 ) -> io::Result<()> {
@@ -205,7 +203,7 @@ fn run_worker(
 
 fn run_control(
     origin: &str,
-    alive: &AtomicBool,
+    alive: &Arc<ChannelLease>,
     inbound: &mpsc::SyncSender<Json>,
     outbound: mpsc::Receiver<Outbound>,
     send: impl FnMut(&Json) -> io::Result<()> + Send,
@@ -219,12 +217,12 @@ fn run_control(
             .name("nx-relay-writer".into())
             .spawn_scoped(scope, move || {
                 let result = write_outbound(origin, alive, &outbound, inbound, frames, send);
-                alive.store(false, Ordering::Release);
+                alive.revoke();
                 shutdown();
                 result
             })?;
         let result = read_inbound(alive, inbound, frames, &mut recv);
-        alive.store(false, Ordering::Release);
+        alive.revoke();
         let write_result = writer
             .join()
             .map_err(|_| io::Error::other("relay writer panicked"))?;
@@ -235,16 +233,16 @@ fn run_control(
 type FrameChannels = Mutex<BTreeMap<i64, FrameRoute>>;
 
 fn read_inbound(
-    alive: &AtomicBool,
+    alive: &Arc<ChannelLease>,
     inbound: &mpsc::SyncSender<Json>,
     frame_channels: &FrameChannels,
     mut recv: impl FnMut() -> io::Result<Option<Json>>,
 ) -> io::Result<()> {
-    while alive.load(Ordering::Acquire) {
+    while alive.live() {
         match recv() {
             Ok(Some(record)) => {
                 close_frame_channel(frame_channels, &record)?;
-                if !enqueue_inbound(inbound, record, || alive.load(Ordering::Acquire)) {
+                if !enqueue_inbound(inbound, record, || alive.live()) {
                     break;
                 }
             }
@@ -258,15 +256,15 @@ fn read_inbound(
 
 fn write_outbound(
     origin: &str,
-    alive: &AtomicBool,
+    alive: &Arc<ChannelLease>,
     outbound: &mpsc::Receiver<Outbound>,
     inbound: &mpsc::SyncSender<Json>,
     frame_channels: &FrameChannels,
     mut send: impl FnMut(&Json) -> io::Result<()>,
 ) -> io::Result<()> {
-    while alive.load(Ordering::Acquire) {
+    while alive.live() {
         let Outbound { record, permit } = match outbound.recv_timeout(WRITER_STOP_POLL) {
-            Ok(record) if alive.load(Ordering::Acquire) => record,
+            Ok(record) if alive.live() => record,
             Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
         };
@@ -275,10 +273,10 @@ fn write_outbound(
                 let id = id.as_i64().ok_or(io::ErrorKind::InvalidData)?;
                 let token = token.as_str().ok_or(io::ErrorKind::InvalidData)?;
                 let nonce = nonce.as_str().ok_or(io::ErrorKind::InvalidData)?;
-                frame_channels
-                    .lock()
-                    .unwrap()
-                    .insert(id, start_frames(origin, inbound.clone(), id, token, nonce)?);
+                frame_channels.lock().unwrap().insert(
+                    id,
+                    start_frames(origin, alive.clone(), inbound.clone(), id, token, nonce)?,
+                );
                 continue;
             }
         }
@@ -298,7 +296,7 @@ fn write_outbound(
                     drop(channels);
                     let close = Json::Array(vec![Json::from("close"), Json::Int(id)]);
                     send(&close)?;
-                    if !enqueue_inbound(inbound, close, || alive.load(Ordering::Acquire)) {
+                    if !enqueue_inbound(inbound, close, || alive.live()) {
                         break;
                     }
                 }
@@ -345,6 +343,7 @@ fn enqueue_inbound(
 
 fn start_frames(
     origin: &str,
+    carrier: Arc<ChannelLease>,
     inbound: std::sync::mpsc::SyncSender<Json>,
     id: i64,
     token: &str,
@@ -362,39 +361,24 @@ fn start_frames(
         .spawn(move || {
             let run = || -> io::Result<()> {
                 let mut wire = Wss::connect_path(&origin, "/_relay/frames")?;
-                worker_route.while_live(|| {
-                    wire.send(&attach)?;
-                    wire.send_binary(&nonce)
+                carrier.while_live(|| {
+                    worker_route.while_live(|| {
+                        wire.send(&attach)?;
+                        wire.send_binary(&nonce)
+                    })
                 })?;
-                let live = AtomicBool::new(true);
                 let socket = &wire.socket;
                 std::thread::scope(|scope| {
-                    let live = &live;
                     let route = &worker_route;
+                    let carrier = &carrier;
                     let writer = scope.spawn(move || {
-                        while live.load(Ordering::Acquire) {
-                            match outgoing.recv_timeout(WRITER_STOP_POLL) {
-                                Ok(frame) if live.load(Ordering::Acquire) => {
-                                    if frame
-                                        .permit
-                                        .write(|| {
-                                            route.while_live(|| {
-                                                socket.send_binary_limit(&frame.raw, 262_144)
-                                            })
-                                        })
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                }
-                                Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                            }
-                        }
-                        live.store(false, Ordering::Release);
+                        write_frames(carrier, route, &outgoing, |raw| {
+                            socket.send_binary_limit(raw, 262_144)
+                        });
+                        route.revoke();
                         socket.shutdown();
                     });
-                    while live.load(Ordering::Acquire) {
+                    while carrier.live() && worker_route.live() {
                         match socket.receive_binary(&mut wire.pending) {
                             Ok(Some(raw)) => {
                                 let record = Json::Array(vec![
@@ -403,7 +387,7 @@ fn start_frames(
                                     Json::from(encode(&raw)),
                                 ]);
                                 if !enqueue_inbound(&inbound, record, || {
-                                    live.load(Ordering::Acquire)
+                                    carrier.live() && worker_route.live()
                                 }) {
                                     break;
                                 }
@@ -413,7 +397,6 @@ fn start_frames(
                         }
                     }
                     worker_route.revoke();
-                    live.store(false, Ordering::Release);
                     writer
                         .join()
                         .map_err(|_| io::Error::other("frame writer panicked"))
@@ -426,6 +409,30 @@ fn start_frames(
         output,
         live: live_route,
     })
+}
+
+pub(crate) fn write_frames(
+    carrier: &ChannelLease,
+    route: &ChannelLease,
+    outgoing: &mpsc::Receiver<QueuedFrame>,
+    mut send: impl FnMut(&[u8]) -> io::Result<()>,
+) {
+    while carrier.live() && route.live() {
+        match outgoing.recv_timeout(WRITER_STOP_POLL) {
+            Ok(frame) => {
+                // Lock order is carrier, route, media topology and channel leases.
+                // Expiry is checked under all these locks immediately before send.
+                if carrier
+                    .while_live(|| route.while_live(|| frame.permit.write(|| send(&frame.raw))))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
 }
 
 type Raw = *mut c_void;
@@ -724,7 +731,7 @@ mod tests {
         let worker = std::thread::spawn(move || {
             run_control(
                 "https://relay.example.invalid",
-                &AtomicBool::new(true),
+                &Arc::new(ChannelLease::new()),
                 &inbound,
                 outbound,
                 |record| {

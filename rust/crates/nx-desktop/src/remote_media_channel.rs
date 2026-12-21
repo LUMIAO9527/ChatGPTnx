@@ -209,14 +209,36 @@ impl State {
             && self.frames.as_ref().is_some_and(|lease| lease.live())
     }
 
-    fn phone_control(&mut self, message: &Json, lease: &ChannelLease) -> io::Result<Json> {
+    fn input_authorized<T>(
+        &mut self,
+        owner: &Arc<ChannelLease>,
+        execute: impl FnOnce(&mut Self, u64) -> io::Result<T>,
+    ) -> io::Result<T> {
         let denied = ErrorKind::PermissionDenied;
-        if !lease.live() || !self.permitted() {
-            self.stop();
+        let (_, control) = self.control.as_ref().ok_or(denied)?;
+        if !Arc::ptr_eq(control, owner) {
             return Err(denied.into());
         }
-        let now = self.now();
-        self.check_deadline(now)?;
+        let control = control.clone();
+        let frames = self.frames.clone().ok_or(denied)?;
+        self.check_deadline(self.now())?;
+        let result = control.while_live(|| {
+            frames.while_live(|| {
+                if self.pause.load(Ordering::Acquire) || !(self.desktop_available)() {
+                    return Err(denied.into());
+                }
+                execute(self, self.now())
+            })
+        });
+        if !control.live() || !frames.live() || !self.media.active() {
+            self.stop();
+            frames.revoke();
+        }
+        result
+    }
+
+    fn phone_control(&mut self, message: &Json, now: u64) -> io::Result<Json> {
+        let denied = ErrorKind::PermissionDenied;
         let active = self.active.as_mut().ok_or(denied)?;
         let kind = message.str_at("type").ok_or(ErrorKind::InvalidData)?;
         let epoch = active.proof.session_epoch;
@@ -331,11 +353,6 @@ impl State {
             if result.is_err() {
                 let _ = self.media.release_input();
                 active.gesture = None;
-                if !self.media.active() {
-                    if let Some(frames) = &self.frames {
-                        frames.revoke();
-                    }
-                }
                 receipt.set("type", Json::from("rejected"));
                 receipt.set("seq", Json::Int(request as i64));
                 return Ok(receipt);
@@ -438,7 +455,13 @@ impl MediaChannels {
         backend: impl MediaBackend + 'static,
         input: impl InputController + 'static,
     ) -> Self {
-        Self::with_gate(backend, input, Arc::default(), || true, false)
+        Self::with_gate(
+            backend,
+            InputGuard::new(input),
+            Arc::default(),
+            || true,
+            false,
+        )
     }
 
     pub fn with_gates(
@@ -447,18 +470,24 @@ impl MediaChannels {
         paused: Arc<AtomicBool>,
         desktop_available: impl Fn() -> bool + Send + 'static,
     ) -> Self {
-        Self::with_gate(backend, input, paused, desktop_available, false)
+        Self::with_gate(
+            backend,
+            InputGuard::new(input),
+            paused,
+            desktop_available,
+            false,
+        )
     }
 
     fn with_gate(
         backend: impl MediaBackend + 'static,
-        input: impl InputController + 'static,
+        input: InputGuard,
         pause: Arc<AtomicBool>,
         desktop_available: impl Fn() -> bool + Send + 'static,
         native_clock: bool,
     ) -> Self {
         Self(Arc::new(Mutex::new(State {
-            media: RemoteMedia::new(InputGuard::new(input)),
+            media: RemoteMedia::new(input),
             backend: Arc::new(backend),
             worker: None,
             waiting: false,
@@ -477,7 +506,7 @@ impl MediaChannels {
     pub(crate) fn native(pause: Arc<AtomicBool>) -> Self {
         Self::with_gate(
             Native,
-            Native,
+            InputGuard::native(Native),
             pause,
             crate::mobile_ws::interactive_desktop,
             true,
@@ -616,24 +645,7 @@ impl Connection {
         Ok(proof)
     }
 
-    pub(crate) fn command(&self, message: &Json) -> io::Result<()> {
-        if !self.control && message.str_at("type") == Some("attach") {
-            if self
-                .hub
-                .lock()
-                .active
-                .as_ref()
-                .is_none_or(|active| active.phone)
-            {
-                return Err(ErrorKind::PermissionDenied.into());
-            }
-            self.attach(
-                message.str_at("windowId").ok_or(ErrorKind::InvalidData)?,
-                false,
-                false,
-            )?;
-            return Ok(());
-        }
+    fn command(&self, message: &Json) -> io::Result<bool> {
         if !self.lease.live() {
             return Err(ErrorKind::PermissionDenied.into());
         }
@@ -647,21 +659,24 @@ impl Connection {
         if self.control {
             if message.str_at("type") == Some("leave") {
                 state.stop();
-                return Ok(());
+                return Ok(true);
             }
             let input = Input {
                 request_id: number(message, "seq")?,
                 lease_id: number(message, "lease")?,
                 proof: proof(message)?,
             };
-            return state.media.input(input, event(message)?, now, false);
+            state.input_authorized(&self.lease, |state, now| {
+                state.media.input(input, event(message)?, now, false)
+            })?;
+            return Ok(true);
         }
         let ack = proof(message)?;
         if state.active.as_ref().is_some_and(|active| {
-            ack.session_epoch == active.proof.session_epoch
+            ack.session_epoch < active.proof.session_epoch
                 && ack.target_rev < active.proof.target_rev
         }) {
-            return Ok(());
+            return Ok(false);
         }
         if !state.active.as_ref().is_some_and(|active| active.written)
             || !state.media.presented(ack)
@@ -675,13 +690,34 @@ impl Connection {
         if message.str_at("video") == Some("idr") {
             state.media.recover();
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn reply(&self, message: &Json) -> io::Result<Option<Json>> {
         let kind = message.str_at("type").unwrap_or("");
         if self.control && matches!(kind, "ping" | "windows" | "hideWindows") {
             return Ok(Some(response("pong")));
+        }
+        if !self.control && kind == "attach" {
+            if self
+                .hub
+                .lock()
+                .active
+                .as_ref()
+                .is_none_or(|active| active.phone)
+            {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            let proof = self.attach(
+                message.str_at("windowId").ok_or(ErrorKind::InvalidData)?,
+                false,
+                false,
+            )?;
+            return Ok(Some(Json::object([
+                ("type", Json::from("ack")),
+                ("epoch", Json::Int(proof.session_epoch as i64)),
+                ("targetRev", Json::Int(proof.target_rev as i64)),
+            ])));
         }
         if !self.control && message.get("ack").is_some() {
             let mut state = self.hub.lock();
@@ -730,11 +766,13 @@ impl Connection {
                 ])));
             }
             if state.active.as_ref().is_some_and(|active| active.phone) {
-                return state.phone_control(message, &self.lease).map(Some);
+                return state
+                    .input_authorized(&self.lease, |state, now| state.phone_control(message, now))
+                    .map(Some);
             }
         }
-        self.command(message)?;
-        Ok(Some(response("ack")))
+        let accepted = self.command(message)?;
+        Ok(Some(response(if accepted { "ack" } else { "rejected" })))
     }
 
     pub(crate) fn deliver(
@@ -834,12 +872,27 @@ impl DeliveryPermit {
         state.check_deadline(now)?;
         let (_, control) = state.control.as_ref().ok_or(ErrorKind::PermissionDenied)?;
         // Hold topology, epoch and both channel authorizations through the write.
-        control.while_live(|| self.frames.while_live(send))?;
-        state
-            .active
-            .as_mut()
-            .ok_or(ErrorKind::NotConnected)?
-            .written = true;
+        control.while_live(|| {
+            self.frames.while_live(|| {
+                let (_, sampled) = state
+                    .active
+                    .as_ref()
+                    .and_then(|active| active.delivered)
+                    .ok_or(ErrorKind::NotConnected)?;
+                if state
+                    .now()
+                    .checked_sub(sampled)
+                    .is_none_or(|age| age > crate::remote_media::MAX_AGE_US)
+                {
+                    return Err(ErrorKind::TimedOut.into());
+                }
+                send()
+            })
+        })?;
+        let sent = state.now();
+        let active = state.active.as_mut().ok_or(ErrorKind::NotConnected)?;
+        active.written = true;
+        active.sent_at = Some(sent);
         Ok(())
     }
 }
@@ -1155,6 +1208,69 @@ mod tests {
         });
         hub.revoke();
         assert!(!frames.lease.live());
+    }
+
+    #[test]
+    fn input_execution_holds_both_expiring_channel_leases() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, frames, _permit) = channels(&hub);
+        hub.lock()
+            .input_authorized(&control.lease, |_, _| {
+                assert!(control.lease.0.try_lock().is_err());
+                assert!(frames.lease.0.try_lock().is_err());
+                Ok(())
+            })
+            .unwrap();
+        frames.lease.revoke();
+        assert!(hub
+            .lock()
+            .input_authorized(&control.lease, |_, _| {
+                panic!("expired frames lease allowed input")
+            })
+            .map(|_: ()| ())
+            .is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn carrier_and_frame_route_shutdown_block_queued_final_sends() {
+        for close_carrier in [false, true] {
+            let hub = MediaChannels::new(Fixture, Fixture);
+            let (_control, _frames, permit) = channels(&hub);
+            let carrier = ChannelLease::new();
+            let route = ChannelLease::new();
+            let (queued, next) = mpsc::sync_channel(1);
+            queued
+                .send(crate::relay_winhttp::QueuedFrame {
+                    raw: vec![1],
+                    permit,
+                })
+                .ok()
+                .unwrap();
+            if close_carrier {
+                carrier.revoke();
+            } else {
+                route.revoke();
+            }
+            crate::relay_winhttp::write_frames(&carrier, &route, &next, |_| {
+                panic!("closed relay path wrote a queued frame")
+            });
+            assert!(next.try_recv().is_ok());
+        }
+    }
+
+    #[test]
+    fn final_writer_rejects_old_sample_before_ack_deadline() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (_control, _frames, permit) = channels(&hub);
+        hub.lock().clock -= std::time::Duration::from_millis(1100);
+        assert_eq!(
+            permit
+                .write(|| panic!("stale capture reached the socket"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::TimedOut
+        );
     }
 
     #[test]

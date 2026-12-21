@@ -79,6 +79,22 @@ impl Session {
         self.target = next;
         Ok(next)
     }
+    pub fn rotate_target(&mut self, epoch: u64, revision: u64, now: u64) -> Result<(), Denied> {
+        let lease = self.lease.ok_or(Denied::Closed)?;
+        if epoch != self.epoch || self.target.checked_add(1) != Some(revision) || now >= lease.until
+        {
+            return Err(Denied::InvalidLease);
+        }
+        let next = nx_proto::target_switch_epoch(epoch, revision).ok_or(Denied::InvalidLease)?;
+        self.switch_target()?;
+        if epoch != next {
+            self.epoch = next;
+            self.lease = Some(Lease { id: next, ..lease });
+            self.last_request = None;
+        }
+        Ok(())
+    }
+
     fn check(&mut self, p: Proof, now: u64) -> Result<Lease, Denied> {
         let lease = self.lease.ok_or(Denied::Closed)?;
         if now >= lease.until {

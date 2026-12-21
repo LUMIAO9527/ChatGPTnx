@@ -43,6 +43,16 @@ impl Capabilities {
     }
 }
 
+/// TargetSwitch carries the current epoch. Subsequent targets retire that
+/// epoch and derive the next one identically at both ends of the stream.
+pub fn target_switch_epoch(epoch: u64, target_rev: u64) -> Option<u64> {
+    match target_rev {
+        0 => None,
+        1 => Some(epoch),
+        _ => epoch.checked_add(1).filter(|next| *next < u64::MAX),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Proof {
     pub session_epoch: u64,

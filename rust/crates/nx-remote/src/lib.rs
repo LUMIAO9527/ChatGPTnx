@@ -91,6 +91,10 @@ impl<C: Default> Lifecycle<C> {
             .map_err(|_| invalid())
     }
 
+    pub fn epoch(&self) -> Option<u64> {
+        self.session.as_ref().map(Session::auth_epoch)
+    }
+
     pub fn target_rev(&self) -> Option<u64> {
         self.session.as_ref().map(Session::target_rev)
     }
@@ -158,12 +162,16 @@ impl<C: Default> Lifecycle<C> {
         };
         let epoch = session.auth_epoch();
         let seq = match msg {
-            Message::Revoke(_) => return Ok(None),
-            Message::Heartbeat(n) if n == epoch => return Ok(Some(msg)),
+            Message::Revoke(n) if n == epoch => return Ok(None),
+            Message::Revoke(n) if n < epoch => return Ok(Some(Message::Heartbeat(epoch))),
+            Message::Heartbeat(n) if n <= epoch => return Ok(Some(Message::Heartbeat(epoch))),
             Message::TargetSwitch {
                 epoch: e,
                 target_rev,
-            } if e == epoch && session.switch_target().map_err(|_| invalid())? == target_rev => {
+            } => {
+                session
+                    .rotate_target(e, target_rev, now)
+                    .map_err(|_| invalid())?;
                 self.pending = None;
                 if self.external {
                     return Ok(Some(msg));
@@ -178,7 +186,7 @@ impl<C: Default> Lifecycle<C> {
             Message::Ack {
                 proof,
                 stage: Stage::Presented,
-            } if proof.session_epoch == epoch && proof.target_rev < session.target_rev() => {
+            } if proof.session_epoch < epoch => {
                 return Ok(Some(Message::Ack {
                     proof,
                     stage: Stage::Received,
@@ -198,7 +206,7 @@ impl<C: Default> Lifecycle<C> {
             _ => return Err(invalid()),
         };
         let proof = Proof {
-            session_epoch: epoch,
+            session_epoch: session.auth_epoch(),
             target_rev: session.target_rev(),
             seq,
         };

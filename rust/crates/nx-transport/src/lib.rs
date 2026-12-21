@@ -149,11 +149,14 @@ impl Sender {
             return Err(ErrorKind::NotConnected.into());
         }
         let target_rev = self.target.checked_add(1).ok_or(ErrorKind::InvalidInput)?;
+        let next_epoch =
+            nx_proto::target_switch_epoch(self.epoch, target_rev).ok_or(ErrorKind::InvalidInput)?;
         self.enqueue(Message::TargetSwitch {
             epoch: self.epoch,
             target_rev,
         })?;
         self.target = target_rev;
+        self.epoch = next_epoch;
         self.media.reset();
         // A partially sent packet must finish before the switch on this stream.
         if self.sending.take().is_some() && self.written == 0 {
@@ -204,6 +207,12 @@ impl Sender {
                 Message::Heartbeat(e) if self.ready && e == self.epoch => {
                     self.heartbeat = Instant::now();
                     self.enqueue(Message::Heartbeat(e))?;
+                }
+                Message::Ack { proof, .. } if self.ready && proof.session_epoch < self.epoch => {
+                    return Ok(None);
+                }
+                Message::Heartbeat(e) | Message::Revoke(e) if self.ready && e < self.epoch => {
+                    return Ok(None);
                 }
                 Message::Ack { proof, stage }
                     if self.ready && proof.session_epoch == self.epoch =>
