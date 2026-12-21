@@ -256,13 +256,8 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 .with_phase("credentials")
                 .to_json(email, now_i, false);
         }
-        let Some(before) = store.raw_fingerprint(&path) else {
-            return Failure::code_str("credential_unreadable")
-                .with_phase("credentials")
-                .to_json(email, now_i, false);
-        };
-        let raw_bytes = match store.read_credential_file(&path) {
-            Ok(bytes) => bytes,
+        let (raw_bytes, before) = match store.read_credential_file_with_fingerprint(&path) {
+            Ok(value) => value,
             Err(_) => {
                 return Failure::code_str("credential_unreadable")
                     .with_phase("credentials")
@@ -697,31 +692,39 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         phase: &str,
         deadline_ms: u64,
     ) -> Result<HttpResponse, Failure> {
-        if self.clock.monotonic_ms() >= deadline_ms {
+        let now = self.clock.monotonic_ms();
+        if now >= deadline_ms {
             return Err(Failure::code_str("timeout").with_phase(phase));
         }
+        let remaining_ms = deadline_ms.saturating_sub(now).max(1);
         let started = self.clock.monotonic_ms();
-        let response = self.http.send(request).map_err(|error| {
-            let code = match error {
-                PortError::Timeout => "timeout",
-                PortError::Unavailable | PortError::Io(_) => "network",
-                PortError::Invalid(_) => "schema",
-            };
-            let transport = if code == "timeout" {
-                "timeout"
-            } else {
-                "connection_error"
-            };
-            Failure::code_str(code).with_details(Json::object([
-                ("phase", Json::from(phase)),
-                ("transport_error", Json::from(transport)),
-                ("timeout_ms", Json::Int(0)),
-                (
-                    "elapsed_ms",
-                    Json::Int(self.clock.monotonic_ms().saturating_sub(started) as i64),
-                ),
-            ]))
-        })?;
+        let response = self
+            .http
+            .send_with_timeout(request, remaining_ms)
+            .map_err(|error| {
+                let code = match error {
+                    PortError::Timeout => "timeout",
+                    PortError::Unavailable | PortError::Io(_) => "network",
+                    PortError::Invalid(_) => "schema",
+                };
+                let transport = if code == "timeout" {
+                    "timeout"
+                } else {
+                    "connection_error"
+                };
+                Failure::code_str(code).with_details(Json::object([
+                    ("phase", Json::from(phase)),
+                    ("transport_error", Json::from(transport)),
+                    (
+                        "timeout_ms",
+                        Json::Int(i64::try_from(remaining_ms).unwrap_or(i64::MAX)),
+                    ),
+                    (
+                        "elapsed_ms",
+                        Json::Int(self.clock.monotonic_ms().saturating_sub(started) as i64),
+                    ),
+                ]))
+            })?;
         if self.clock.monotonic_ms() >= deadline_ms {
             return Err(Failure::code_str("timeout").with_phase(phase));
         }
@@ -800,7 +803,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         if credit_id.is_empty() || credit_id.chars().count() > 256 {
             return reset_error("reset_credit", "请刷新重置详情后再使用");
         }
-        let Some(request_id) = normalize_uuid(request_id) else {
+        let Some(mut request_id) = normalize_uuid(request_id) else {
             return reset_error("reset_request", "重置确认已失效，请重新确认");
         };
         let store = &self.state.store;
@@ -818,8 +821,8 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 }
             }
         };
-        let raw = match store.read_credential_file(&path) {
-            Ok(raw) => raw,
+        let (raw, original_fp) = match store.read_credential_file_with_fingerprint(&path) {
+            Ok(value) => value,
             Err(_) => {
                 return reset_error("identity_mismatch", "账号本地登录信息不完整，请重新登录")
             }
@@ -841,19 +844,23 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         {
             return reset_error("identity_mismatch", "账号本地登录信息不完整，请重新登录");
         }
-        let Some(original_fp) = store.raw_fingerprint(&path) else {
-            return reset_error("identity_mismatch", "账号信息已变化，请重新打开详情");
-        };
         let key = credential_identity_key(&raw, email).unwrap_or_default();
         if key.is_empty() {
             return reset_error("identity_mismatch", "账号本地登录信息不完整，请重新登录");
         }
-        let records_path = store.data_dir().join("reset-attempts.json");
-        let mut records = match read_reset_records(&records_path) {
-            Ok(records) => records,
+        let (previous, other_pending) = match with_reset_records_lock(store, |records_path| {
+            let records = read_reset_records(records_path)?;
+            let previous = records.get(key.as_str()).cloned().unwrap_or(Json::Null);
+            let other_pending = records.as_object().is_some_and(|entries| {
+                entries.iter().any(|(record_key, record)| {
+                    record_key != &key && record.str_at("status") == Some("pending")
+                })
+            });
+            Ok((previous, other_pending))
+        }) {
+            Ok(value) => value,
             Err(error) => return reset_error("reset_state", &error),
         };
-        let previous = records.get(&key).cloned().unwrap_or(Json::Null);
         if previous.str_at("status") == Some("complete")
             && previous.str_at("request_id") == Some(request_id.as_str())
         {
@@ -864,15 +871,12 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             return reset_success(&outcome);
         }
         let retrying = previous.str_at("status") == Some("pending");
-        for (record_key, record) in records.as_object().unwrap_or(&[]) {
-            if record_key != &key && record.str_at("status") == Some("pending") {
-                return reset_error(
-                    "reset_pending",
-                    "另一个账号有未确认的重置结果，请先恢复该账号后点击重试",
-                );
-            }
+        if other_pending {
+            return reset_error(
+                "reset_pending",
+                "另一个账号有未确认的重置结果，请先恢复该账号后点击重试",
+            );
         }
-        let mut request_id = request_id;
         if retrying {
             if previous.str_at("credit_id") != Some(credit_id) {
                 return reset_error("reset_pending", "请先重试上一次尚未确认的重置");
@@ -917,17 +921,75 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             if !available {
                 return reset_error("reset_credit", "这次重置已不可用，请刷新详情");
             }
+        }
+        let decision = match with_reset_records_lock(store, |records_path| {
+            let mut records = read_reset_records(records_path)?;
+            let current_previous = records.get(key.as_str()).cloned().unwrap_or(Json::Null);
+            if current_previous.str_at("status") == Some("complete")
+                && current_previous.str_at("request_id") == Some(request_id.as_str())
+            {
+                if current_previous.str_at("credit_id") != Some(credit_id) {
+                    return Ok(PendingDecision::RequestMismatch);
+                }
+                let outcome = current_previous
+                    .str_at("outcome")
+                    .unwrap_or("reset")
+                    .to_owned();
+                return Ok(PendingDecision::Complete(outcome));
+            }
+            let other_pending = records.as_object().is_some_and(|entries| {
+                entries.iter().any(|(record_key, record)| {
+                    record_key != &key && record.str_at("status") == Some("pending")
+                })
+            });
+            if other_pending {
+                return Ok(PendingDecision::Blocked);
+            }
+            if current_previous.str_at("status") == Some("pending") {
+                if current_previous.str_at("credit_id") != Some(credit_id) {
+                    return Ok(PendingDecision::Blocked);
+                }
+                let stored = current_previous
+                    .str_at("request_id")
+                    .ok_or_else(|| "重置记录无法读取，请检查本地文件".to_owned())?
+                    .to_owned();
+                return Ok(PendingDecision::Post {
+                    request_id: stored,
+                    created: false,
+                });
+            }
             let record = Json::object([
                 ("credit_id", Json::from(credit_id)),
                 ("request_id", Json::from(request_id.clone())),
                 ("status", Json::from("pending")),
                 ("at", Json::Int(now_i)),
             ]);
-            records.set(&key, record);
-            if let Err(error) = write_reset_records(&records_path, &records) {
-                return reset_error("reset_state", &error);
+            records.set(key.as_str(), record);
+            write_reset_records(records_path, &records)?;
+            Ok(PendingDecision::Post {
+                request_id: request_id.clone(),
+                created: true,
+            })
+        }) {
+            Ok(value) => value,
+            Err(error) => return reset_error("reset_state", &error),
+        };
+        let (post_request_id, created_pending) = match decision {
+            PendingDecision::Post {
+                request_id,
+                created,
+            } => (request_id, created),
+            PendingDecision::Complete(outcome) => return reset_success(&outcome),
+            PendingDecision::Blocked => {
+                return reset_error(
+                    "reset_pending",
+                    "另一个账号有未确认的重置结果，请先恢复该账号后点击重试",
+                )
             }
-        }
+            PendingDecision::RequestMismatch => {
+                return reset_error("reset_request", "重置确认与所选次数不匹配")
+            }
+        };
         let consume_request = HttpRequest {
             method: "POST".to_owned(),
             url: format!("{BASE_URL}{RESET_CONSUME_ENDPOINT}"),
@@ -938,12 +1000,30 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             },
             body: Json::object([
                 ("credit_id", Json::from(credit_id)),
-                ("redeem_request_id", Json::from(request_id.clone())),
+                ("redeem_request_id", Json::from(post_request_id.clone())),
             ])
             .to_compact()
             .unwrap_or_default()
             .into_bytes(),
         };
+        // Re-verify the credential fingerprint immediately before the POST.
+        if store.raw_fingerprint(&path).as_deref() != Some(original_fp.as_str()) {
+            if created_pending {
+                let _ = with_reset_records_lock(store, |records_path| {
+                    let mut records = read_reset_records(records_path)?;
+                    let matches = records.get(key.as_str()).is_some_and(|record| {
+                        record.str_at("status") == Some("pending")
+                            && record.str_at("request_id") == Some(post_request_id.as_str())
+                    });
+                    if matches {
+                        records.remove(key.as_str());
+                        write_reset_records(records_path, &records)?;
+                    }
+                    Ok(())
+                });
+            }
+            return reset_error("identity_mismatch", "账号信息已变化，请重新打开详情");
+        }
         let response = match self.send_request(&consume_request, "reset_credits", deadline_ms) {
             Ok(response) => response,
             Err(_) => return reset_error("reset_uncertain", "重置结果未确认，请点击重试"),
@@ -958,14 +1038,12 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         let Some(outcome) = outcome else {
             return reset_error("reset_uncertain", "重置结果未确认，请点击重试");
         };
-        if let Some(record) = records.get_mut(&key) {
-            record.set("status", Json::from("complete"));
-            record.set("outcome", Json::from(outcome.clone()));
+        // Never deliver a success result once the credential changed before or
+        // during delivery, and never ignore the follow-up verification.
+        if store.raw_fingerprint(&path).as_deref() != Some(original_fp.as_str()) {
+            return reset_error("identity_mismatch", "账号信息已变化，请重新打开详情");
         }
-        if let Err(error) = write_reset_records(&records_path, &records) {
-            return reset_error("reset_state", &error);
-        }
-        let _ = self.reset_read(
+        if let Err(failure) = self.reset_read(
             email,
             &path,
             &original_fp,
@@ -973,7 +1051,28 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             &document.account_id,
             deadline_ms,
             now_i,
-        );
+        ) {
+            if failure.error_code.as_str() == Some("identity_mismatch") {
+                return reset_error_json(failure.error_code, &failure.message);
+            }
+        }
+        if store.raw_fingerprint(&path).as_deref() != Some(original_fp.as_str()) {
+            return reset_error("identity_mismatch", "账号信息已变化，请重新打开详情");
+        }
+        if let Err(error) = with_reset_records_lock(store, |records_path| {
+            let mut records = read_reset_records(records_path)?;
+            let Some(record) = records.get_mut(key.as_str()) else {
+                return Err("重置记录无法保存，请检查本地文件".to_owned());
+            };
+            if record.str_at("request_id") != Some(post_request_id.as_str()) {
+                return Err("重置记录无法保存，请检查本地文件".to_owned());
+            }
+            record.set("status", Json::from("complete"));
+            record.set("outcome", Json::from(outcome.clone()));
+            write_reset_records(records_path, &records)
+        }) {
+            return reset_error("reset_state", &error);
+        }
         reset_success(&outcome)
     }
 
@@ -2625,6 +2724,40 @@ fn normalize_uuid(input: &str) -> Option<String> {
     ))
 }
 
+enum PendingDecision {
+    Post { request_id: String, created: bool },
+    Complete(String),
+    Blocked,
+    RequestMismatch,
+}
+
+static RESET_RECORDS_LOCK: Mutex<()> = Mutex::new(());
+
+fn with_reset_records_lock<T>(
+    store: &Store,
+    work: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    let _process = RESET_RECORDS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let lock_path = store.data_dir().join(".reset-attempts.lock");
+    let mut last_error = None;
+    for delay_ms in [0u64, 1, 2, 5, 10, 20, 40, 80] {
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        match atomic::exclusive_file_lock(&lock_path) {
+            Ok(_lock) => {
+                let records_path = store.data_dir().join("reset-attempts.json");
+                return work(&records_path);
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let _ = last_error;
+    Err("重置记录无法保存，请检查本地文件".to_owned())
+}
+
 fn read_reset_records(path: &Path) -> Result<Json, String> {
     let raw = match fs::read(path) {
         Ok(raw) => raw,
@@ -2667,7 +2800,15 @@ pub struct WinHttpPort;
 #[cfg(windows)]
 impl HttpPort for WinHttpPort {
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, PortError> {
-        winhttp_impl::send(request)
+        winhttp_impl::send(request, winhttp_impl::DEFAULT_TIMEOUT_MS)
+    }
+
+    fn send_with_timeout(
+        &self,
+        request: &HttpRequest,
+        timeout_ms: u64,
+    ) -> Result<HttpResponse, PortError> {
+        winhttp_impl::send(request, timeout_ms)
     }
 }
 
@@ -2677,6 +2818,7 @@ mod winhttp_impl {
     use crate::ports::PortError;
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
+    use std::time::{Duration, Instant};
 
     const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
@@ -2686,7 +2828,8 @@ mod winhttp_impl {
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
     const WINHTTP_QUERY_RAW_HEADERS_CRLF: u32 = 22;
-    const TIMEOUT_MS: i32 = 45_000;
+    pub(super) const DEFAULT_TIMEOUT_MS: u64 = 45_000;
+    const ERROR_WINHTTP_TIMEOUT: i32 = 12_002;
 
     #[link(name = "winhttp")]
     extern "system" {
@@ -2773,7 +2916,35 @@ mod winhttp_impl {
         PortError::Invalid("fixed HTTPS origin required".to_owned())
     }
 
-    pub fn send(request: &HttpRequest) -> Result<HttpResponse, PortError> {
+    fn remaining_timeout_ms(deadline: Instant) -> Result<i32, PortError> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(PortError::Timeout);
+        }
+        let remaining = deadline.saturating_duration_since(now).as_millis().max(1);
+        Ok(remaining.min(i32::MAX as u128) as i32)
+    }
+
+    fn failure(message: &str, deadline: Instant) -> PortError {
+        let last_error = std::io::Error::last_os_error().raw_os_error();
+        if Instant::now() >= deadline || last_error == Some(ERROR_WINHTTP_TIMEOUT) {
+            PortError::Timeout
+        } else {
+            PortError::Io(message.to_owned())
+        }
+    }
+
+    fn apply_remaining_timeouts(handle: *mut c_void, deadline: Instant) -> Result<(), PortError> {
+        let remaining = remaining_timeout_ms(deadline)?;
+        // SAFETY: handle is live and all timeout values are plain integers.
+        let ok = unsafe { WinHttpSetTimeouts(handle, remaining, remaining, remaining, remaining) };
+        if ok == 0 {
+            return Err(failure("winhttp timeout setup failed", deadline));
+        }
+        Ok(())
+    }
+
+    pub fn send(request: &HttpRequest, timeout_ms: u64) -> Result<HttpResponse, PortError> {
         if !matches!(request.method.as_str(), "GET" | "POST") {
             return Err(invalid_request());
         }
@@ -2790,6 +2961,10 @@ mod winhttp_impl {
         if !rest.starts_with("/backend-api/") {
             return Err(invalid_request());
         }
+        if timeout_ms == 0 {
+            return Err(PortError::Timeout);
+        }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let agent = wide(&format!("ChatGPTnx/{}", crate::assets::PRODUCT_VERSION));
         // SAFETY: agent is NUL-terminated; optional proxy arguments are null.
         let session_raw = unsafe {
@@ -2805,15 +2980,13 @@ mod winhttp_impl {
             return Err(PortError::Io("winhttp open failed".to_owned()));
         }
         let session = Handle(session_raw);
-        // SAFETY: session handle is live; timeouts are plain integers.
-        unsafe {
-            WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS);
-        }
+        apply_remaining_timeouts(session.0, deadline)?;
         let server = wide("chatgpt.com");
+        apply_remaining_timeouts(session.0, deadline)?;
         // SAFETY: session is live and server is NUL-terminated.
         let connect_raw = unsafe { WinHttpConnect(session.0, server.as_ptr(), 443, 0) };
         if connect_raw.is_null() {
-            return Err(PortError::Io("winhttp connect failed".to_owned()));
+            return Err(failure("winhttp connect failed", deadline));
         }
         let connect = Handle(connect_raw);
         let verb = wide(&request.method);
@@ -2831,28 +3004,34 @@ mod winhttp_impl {
             )
         };
         if request_raw.is_null() {
-            return Err(PortError::Io("winhttp request failed".to_owned()));
+            return Err(failure("winhttp request failed", deadline));
         }
         let request_handle = Handle(request_raw);
         let redirect_policy: u32 = 0;
         // SAFETY: request handle is live and option points to a u32 policy.
-        unsafe {
+        let policy_ok = unsafe {
             WinHttpSetOption(
                 request_handle.0,
                 WINHTTP_OPTION_REDIRECT_POLICY,
                 (&redirect_policy as *const u32).cast_mut().cast(),
                 4,
-            );
+            )
+        };
+        if policy_ok == 0 {
+            return Err(failure("winhttp redirect policy failed", deadline));
         }
         let disabled: u32 = WINHTTP_DISABLE_REDIRECTS;
         // SAFETY: request handle is live and option points to a u32 feature mask.
-        unsafe {
+        let disable_ok = unsafe {
             WinHttpSetOption(
                 request_handle.0,
                 WINHTTP_OPTION_DISABLE_FEATURE,
                 (&disabled as *const u32).cast_mut().cast(),
                 4,
-            );
+            )
+        };
+        if disable_ok == 0 {
+            return Err(failure("winhttp disable redirects failed", deadline));
         }
         let mut header_text = String::new();
         for (name, value) in &request.headers {
@@ -2886,6 +3065,7 @@ mod winhttp_impl {
         } else {
             body.as_mut_ptr().cast()
         };
+        apply_remaining_timeouts(session.0, deadline)?;
         // SAFETY: all handles are live; header/body buffers remain valid for
         // the duration of the call and lengths match those buffers.
         let sent = unsafe {
@@ -2900,12 +3080,13 @@ mod winhttp_impl {
             )
         };
         if sent == 0 {
-            return Err(PortError::Io("winhttp send failed".to_owned()));
+            return Err(failure("winhttp send failed", deadline));
         }
+        apply_remaining_timeouts(session.0, deadline)?;
         // SAFETY: request handle is live and reserved is null.
         let received = unsafe { WinHttpReceiveResponse(request_handle.0, null_mut()) };
         if received == 0 {
-            return Err(PortError::Io("winhttp receive failed".to_owned()));
+            return Err(failure("winhttp receive failed", deadline));
         }
         let mut status = 0u32;
         let mut status_length = 4u32;
@@ -2968,6 +3149,7 @@ mod winhttp_impl {
         let mut chunk = [0u8; 16 * 1024];
         loop {
             let mut read = 0u32;
+            apply_remaining_timeouts(session.0, deadline)?;
             // SAFETY: request handle is live and chunk is writable for its size.
             let ok = unsafe {
                 WinHttpReadData(
@@ -2978,7 +3160,7 @@ mod winhttp_impl {
                 )
             };
             if ok == 0 {
-                return Err(PortError::Io("winhttp read failed".to_owned()));
+                return Err(failure("winhttp read failed", deadline));
             }
             if read == 0 {
                 break;

@@ -223,6 +223,7 @@ impl AppServerLaunch {
     pub fn env_value(&self, key: &str) -> Option<&OsStr> {
         self.env
             .iter()
+            .rev()
             .find(|(name, _)| name.to_string_lossy().eq_ignore_ascii_case(key))
             .map(|(_, value)| value.as_os_str())
     }
@@ -601,6 +602,17 @@ pub struct HttpResponse {
 /// HTTP transport boundary; live quota/login networking arrives in C-2b-1c.
 pub trait HttpPort {
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, PortError>;
+
+    /// Send using a timeout budget derived from the caller's shared deadline.
+    /// Default fakes remain compatible by forwarding to `send`.
+    fn send_with_timeout(
+        &self,
+        request: &HttpRequest,
+        timeout_ms: u64,
+    ) -> Result<HttpResponse, PortError> {
+        let _ = timeout_ms;
+        self.send(request)
+    }
 }
 
 /// Default unavailable HTTP implementation.

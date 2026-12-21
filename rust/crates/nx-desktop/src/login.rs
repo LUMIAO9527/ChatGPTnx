@@ -18,6 +18,7 @@ use nx_vault::json::Json;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,6 +38,29 @@ pub const STRIPPED_ENV: [&str; 8] = [
     "CHATGPT_ACCESS_TOKEN",
     "OPENAI_FEDERATION_TOKEN",
 ];
+
+/// Build a clean child environment for an isolated login flow. Sensitive
+/// variables are removed, any inherited `CODEX_HOME` (Windows environment
+/// keys are case-insensitive) is stripped, and exactly one isolated
+/// `CODEX_HOME` is appended.
+pub fn build_isolated_environment<I>(inherited: I, home: &Path) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    let mut environment: Vec<(OsString, OsString)> = inherited
+        .into_iter()
+        .filter(|(key, _)| {
+            let text = key.to_string_lossy();
+            let upper = text.to_ascii_uppercase();
+            !STRIPPED_ENV.contains(&upper.as_str()) && !text.eq_ignore_ascii_case("CODEX_HOME")
+        })
+        .collect();
+    environment.push((
+        OsString::from("CODEX_HOME"),
+        home.as_os_str().to_os_string(),
+    ));
+    environment
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginKind {
@@ -172,6 +196,23 @@ pub trait CommitIo {
     fn read_snapshot(&self, store: &Store, email: &str) -> std::result::Result<Vec<u8>, String>;
     fn write_live(&self, store: &Store, raw: &[u8]) -> std::result::Result<(), String>;
     fn read_live(&self, store: &Store) -> std::result::Result<Vec<u8>, String>;
+    /// Read the current on-disk snapshot bytes before a commit. `Ok(None)` is
+    /// a proven absence only; any I/O failure must be `Err` (never absence).
+    fn read_original_snapshot(
+        &self,
+        store: &Store,
+        email: &str,
+    ) -> std::result::Result<Option<Vec<u8>>, String> {
+        let path = store
+            .snapshot_path(email)
+            .map_err(|error| error.to_string())?;
+        read_original_file(&path).map_err(|error| error.to_string())
+    }
+    /// Read the current on-disk live credential bytes. `Ok(None)` is a
+    /// proven absence only; any I/O failure must be `Err` (never absence).
+    fn read_original_live(&self, store: &Store) -> std::result::Result<Option<Vec<u8>>, String> {
+        read_original_file(store.auth_path()).map_err(|error| error.to_string())
+    }
     fn restore_snapshot(
         &self,
         store: &Store,
@@ -247,6 +288,14 @@ impl CommitIo for StoreIo {
                 .remove_if_exists(store.auth_path())
                 .map_err(|error| error.to_string()),
         }
+    }
+}
+
+fn read_original_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -405,6 +454,33 @@ fn remove_private_root(root: &Path, id: &str) {
             Err(_) => continue,
         }
     }
+}
+
+fn read_bounded_auth_file(path: &Path) -> std::result::Result<Vec<u8>, LoginFailure> {
+    let file = fs::File::open(path)
+        .map_err(|_| LoginFailure::new("credential", "未读取到完整登录凭据", false))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| LoginFailure::new("credential", "未读取到完整登录凭据", false))?;
+    if !metadata.is_file() {
+        return Err(LoginFailure::new(
+            "credential",
+            "未读取到完整登录凭据",
+            false,
+        ));
+    }
+    if metadata.len() > LOGIN_BYTES_CAP as u64 {
+        return Err(LoginFailure::new("credential", "登录凭据大小异常", false));
+    }
+    let mut raw = Vec::new();
+    let limit = (LOGIN_BYTES_CAP as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut raw)
+        .map_err(|_| LoginFailure::new("credential", "未读取到完整登录凭据", false))?;
+    if raw.is_empty() || raw.len() > LOGIN_BYTES_CAP {
+        return Err(LoginFailure::new("credential", "登录凭据大小异常", false));
+    }
+    Ok(raw)
 }
 
 pub struct LoginEngine<'a> {
@@ -591,7 +667,7 @@ impl<'a> LoginEngine<'a> {
         let home = root.join("home");
         let cwd = root.join("cwd");
         let browser_dir = root.join("browser");
-        let manifest = self.manifest();
+        let manifest = self.manifest()?;
         let mut flow = LoginFlow {
             id,
             kind,
@@ -654,16 +730,7 @@ impl<'a> LoginEngine<'a> {
         fs::write(&config_path, b"cli_auth_credentials_store = \"file\"\n")
             .map_err(|_| LoginFailure::new("isolated_root", "无法准备私有登录目录", false))?;
         let _ = secure_private_path(&config_path);
-        let mut environment: Vec<(OsString, OsString)> = std::env::vars_os()
-            .filter(|(key, _)| {
-                let upper = key.to_string_lossy().to_ascii_uppercase();
-                !STRIPPED_ENV.contains(&upper.as_str())
-            })
-            .collect();
-        environment.push((
-            OsString::from("CODEX_HOME"),
-            flow.home.as_os_str().to_os_string(),
-        ));
+        let environment = build_isolated_environment(std::env::vars_os(), &flow.home);
         let codex = self.process.locate_codex().map_err(|error| match error {
             PortError::Invalid(message) | PortError::Io(message) => {
                 LoginFailure::new("codex_missing", &message, false)
@@ -799,24 +866,27 @@ impl<'a> LoginEngine<'a> {
         Ok(())
     }
 
-    fn manifest(&self) -> Manifest {
+    fn manifest(&self) -> std::result::Result<Manifest, LoginFailure> {
         let accounts_digest = self.store.raw_fingerprint(self.store.order_path());
-        let mut snapshot_names: Vec<String> = fs::read_dir(self.store.snapshots_dir())
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter(|entry| {
-                        entry.path().extension().and_then(|value| value.to_str()) == Some("json")
-                    })
-                    .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut snapshot_names = Vec::new();
+        let entries = fs::read_dir(self.store.snapshots_dir()).map_err(|_| {
+            LoginFailure::new("snapshot_list", "无法读取账号快照目录，请重试", false)
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|_| {
+                LoginFailure::new("snapshot_list", "无法读取账号快照目录，请重试", false)
+            })?;
+            if entry.path().extension().and_then(|value| value.to_str()) == Some("json") {
+                if let Some(name) = entry.file_name().to_str() {
+                    snapshot_names.push(name.to_owned());
+                }
+            }
+        }
         snapshot_names.sort();
-        Manifest {
+        Ok(Manifest {
             accounts_digest,
             snapshot_names,
-        }
+        })
     }
 
     pub fn cancel(&self, flow: &mut LoginFlow) -> Json {
@@ -854,8 +924,12 @@ impl<'a> LoginEngine<'a> {
                     if failure.retryable {
                         flow.retry = true;
                         if flow.raw.is_none() {
-                            flow.deadline_ms =
-                                self.clock.monotonic_ms().saturating_add(LOGIN_TIMEOUT_MS);
+                            let renewal = if flow.completed {
+                                AUTH_FILE_WINDOW_MS
+                            } else {
+                                LOGIN_TIMEOUT_MS
+                            };
+                            flow.deadline_ms = self.clock.monotonic_ms().saturating_add(renewal);
                         }
                     } else {
                         flow.cleanup();
@@ -1064,16 +1138,7 @@ impl<'a> LoginEngine<'a> {
                 return Err(LoginFailure::new("cancelled", "登录操作已取消", false));
             }
             if auth_path.is_file() {
-                let metadata = fs::metadata(&auth_path)
-                    .map_err(|_| LoginFailure::new("credential", "未读取到完整登录凭据", false))?;
-                if metadata.len() > LOGIN_BYTES_CAP as u64 {
-                    return Err(LoginFailure::new("credential", "登录凭据大小异常", false));
-                }
-                let raw = fs::read(&auth_path)
-                    .map_err(|_| LoginFailure::new("credential", "未读取到完整登录凭据", false))?;
-                if raw.is_empty() || raw.len() > LOGIN_BYTES_CAP {
-                    return Err(LoginFailure::new("credential", "登录凭据大小异常", false));
-                }
+                let raw = read_bounded_auth_file(&auth_path)?;
                 if Json::parse_bytes(&raw).is_ok() {
                     return Ok(raw);
                 }
@@ -1121,7 +1186,11 @@ impl<'a> LoginEngine<'a> {
         if cancel.is_cancelled() {
             return Err(LoginFailure::new("cancelled", "登录操作已取消", false));
         }
-        let current_manifest = self.manifest();
+        let _store_lock = nx_vault::exclusive_store_lock(self.store.snapshots_dir())
+            .map_err(|_| LoginFailure::new("snapshot_lock", "账号凭据存储忙，请重试", false))?;
+        let current_manifest = self
+            .manifest()
+            .map_err(|_| LoginFailure::new("snapshot_changed", "账号快照已变化，请重试", false))?;
         if current_manifest != manifest {
             return Err(LoginFailure::new(
                 "snapshot_changed",
@@ -1172,20 +1241,50 @@ impl<'a> LoginEngine<'a> {
         if cancel.is_cancelled() {
             return Err(LoginFailure::new("cancelled", "登录操作已取消", false));
         }
-        let snapshot_path = self
-            .store
+        self.store
             .snapshot_path(email)
             .map_err(|error| LoginFailure::new("snapshot", &error.0, false))?;
-        let previous_snapshot = fs::read(&snapshot_path).ok();
+        let previous_snapshot = match self
+            .io
+            .read_original_snapshot(self.store, email)
+            .map_err(|_| LoginFailure::new("snapshot_read", "无法读取账号快照，请重试", false))?
+        {
+            Some(bytes) => Some(bytes),
+            None if created => None,
+            None => {
+                return Err(LoginFailure::new(
+                    "snapshot_changed",
+                    "账号快照已变化，请重试",
+                    false,
+                ))
+            }
+        };
         let previous_live = if live_baseline.is_some() {
-            Some(self.store.read_live_raw().map_err(|_| {
-                LoginFailure::new("live_read", "保存当前账号新凭据失败，请重试", false)
-            })?)
+            let bytes = self
+                .io
+                .read_original_live(self.store)
+                .map_err(|_| {
+                    LoginFailure::new("live_read", "保存当前账号新凭据失败，请重试", false)
+                })?
+                .ok_or_else(|| {
+                    LoginFailure::new("live_changed", "当前账号已变化，请重试", false)
+                })?;
+            Some(bytes)
         } else {
             None
         };
         let previous_order = if created {
-            fs::read(self.store.order_path()).ok()
+            match fs::read(self.store.order_path()) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => {
+                    return Err(LoginFailure::new(
+                        "order_read",
+                        "无法读取账号清单，请重试",
+                        false,
+                    ))
+                }
+            }
         } else {
             None
         };
@@ -1224,20 +1323,28 @@ impl<'a> LoginEngine<'a> {
         })();
         if let Err(_message) = write_result {
             let mut rollback_failed = false;
-            if self
-                .io
-                .restore_snapshot(self.store, email, previous_snapshot.as_deref())
-                .is_err()
-            {
+            // Delete the snapshot on rollback only when its previous absence
+            // was proven (`created` with an explicit NotFound read). A
+            // previously existing or unreadable snapshot is never deleted.
+            let snapshot_restore = if previous_snapshot.is_some() || created {
+                self.io
+                    .restore_snapshot(self.store, email, previous_snapshot.as_deref())
+                    .is_err()
+            } else {
+                true
+            };
+            if snapshot_restore {
                 rollback_failed = true;
             }
-            if live_baseline.is_some()
-                && self
-                    .io
-                    .restore_live(self.store, previous_live.as_deref())
-                    .is_err()
-            {
-                rollback_failed = true;
+            if live_baseline.is_some() {
+                match previous_live.as_deref() {
+                    Some(original) => {
+                        if self.io.restore_live(self.store, Some(original)).is_err() {
+                            rollback_failed = true;
+                        }
+                    }
+                    None => rollback_failed = true,
+                }
             }
             if let Some(original) = previous_order.as_deref() {
                 if self
@@ -1363,12 +1470,13 @@ pub fn validate_auth_url(url: &str) -> bool {
 
 pub fn retryable_code(code: &Json) -> bool {
     match code {
-        Json::Str(value) => matches!(
-            value.as_str(),
-            "network" | "timeout" | "429" | "500" | "502" | "503" | "504"
-        ),
+        Json::Str(value) => matches!(value.as_str(), "network" | "timeout"),
         Json::Int(value) => matches!(*value, 429 | 500 | 502 | 503 | 504),
-        Json::Float(value) => matches!(*value as i64, 429 | 500 | 502 | 503 | 504),
+        Json::Float(value) => {
+            value.is_finite()
+                && value.fract() == 0.0
+                && matches!(*value as i64, 429 | 500 | 502 | 503 | 504)
+        }
         _ => false,
     }
 }

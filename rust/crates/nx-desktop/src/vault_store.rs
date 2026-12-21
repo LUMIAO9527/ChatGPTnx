@@ -290,6 +290,16 @@ impl Store {
         Ok(credential::read_credential_bytes(path)?)
     }
 
+    /// Read a credential once and derive its on-disk fingerprint from the
+    /// exact same bytes, avoiding a split read across credential and digest.
+    pub fn read_credential_file_with_fingerprint(&self, path: &Path) -> Result<(Vec<u8>, String)> {
+        let safe = atomic::assert_safe_path(path)?;
+        let raw = fs::read(&safe)?;
+        let fingerprint = sha256::digest_hex(&raw);
+        let decoded = credential::decode_credential_bytes(&raw)?;
+        Ok((decoded, fingerprint))
+    }
+
     pub fn read_live_raw(&self) -> Result<Vec<u8>> {
         let path = atomic::assert_safe_path(&self.auth)?;
         Ok(fs::read(path)?)
@@ -707,9 +717,11 @@ fn tree(path: &Path) -> Result<Vec<PathBuf>> {
     };
     let mut found = vec![path.clone()];
     if metadata.is_dir() {
-        let mut children: Vec<PathBuf> = fs::read_dir(&path)?
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .collect();
+        let mut children = Vec::new();
+        for entry in fs::read_dir(&path)? {
+            let entry = entry?;
+            children.push(entry.path());
+        }
         children.sort();
         for child in children {
             found.extend(tree(&child)?);
@@ -2180,10 +2192,86 @@ fn sha1(data: &[u8]) -> [u8; 20] {
 #[cfg(windows)]
 mod platform {
     use super::*;
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
 
     const SE_FILE_OBJECT: u32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 4;
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const FILE_SHARE_ALL: u32 = 7;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+    const ACL_SIZE_INFORMATION: u32 = 2;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        attributes: u32,
+        creation: FileTime,
+        access: FileTime,
+        write: FileTime,
+        volume: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+
+    #[repr(C)]
+    struct AclSizeInformation {
+        ace_count: u32,
+        acl_bytes_in_use: u32,
+        acl_bytes_free: u32,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct FileIdentity {
+        volume: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+
+    struct OwnedHandle(*mut c_void);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: this guard owns the handle opened by CreateFileW.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct OwnedLocal(*mut c_void);
+
+    impl Drop for OwnedLocal {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: this guard owns memory allocated by LocalAlloc/GetSecurityInfo.
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
 
     #[link(name = "advapi32")]
     extern "system" {
@@ -2212,15 +2300,38 @@ mod platform {
             dacl: *mut *mut std::ffi::c_void,
             defaulted: *mut i32,
         ) -> i32;
-        fn SetNamedSecurityInfoW(
-            name: *mut u16,
+        fn GetSecurityDescriptorControl(
+            descriptor: *mut c_void,
+            control: *mut u16,
+            revision: *mut u32,
+        ) -> i32;
+        fn SetSecurityInfo(
+            handle: *mut c_void,
             object_type: u32,
             security_info: u32,
-            owner: *mut std::ffi::c_void,
-            group: *mut std::ffi::c_void,
-            dacl: *mut std::ffi::c_void,
-            sacl: *mut std::ffi::c_void,
+            owner: *mut c_void,
+            group: *mut c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
         ) -> u32;
+        fn GetSecurityInfo(
+            handle: *mut c_void,
+            object_type: u32,
+            security_info: u32,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn GetAclInformation(
+            acl: *mut c_void,
+            information: *mut c_void,
+            length: u32,
+            class: u32,
+        ) -> i32;
+        fn GetAce(acl: *mut c_void, index: u32, ace: *mut *mut c_void) -> i32;
+        fn EqualSid(first: *mut c_void, second: *mut c_void) -> i32;
     }
 
     #[link(name = "kernel32")]
@@ -2228,6 +2339,19 @@ mod platform {
         fn LocalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
         fn GetCurrentProcess() -> *mut std::ffi::c_void;
         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut c_void,
+            creation: u32,
+            flags: u32,
+            template: *mut c_void,
+        ) -> *mut c_void;
+        fn GetFileInformationByHandle(
+            handle: *mut c_void,
+            information: *mut ByHandleFileInformation,
+        ) -> i32;
     }
 
     fn current_sid() -> Result<String> {
@@ -2289,67 +2413,313 @@ mod platform {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn secure_private_path(path: &Path) -> Result<()> {
-        use std::os::windows::ffi::OsStrExt;
-        let sid = current_sid()?;
-        let is_directory = path.is_dir();
-        let inherit = if is_directory { "OICI" } else { "" };
-        let sddl = format!("D:P(A;{inherit};FA;;;{sid})(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA)");
-        let sddl_wide = wide(&sddl);
-        let mut descriptor = std::ptr::null_mut();
-        // SAFETY: sddl is NUL-terminated and descriptor is local out storage.
-        let converted = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl_wide.as_ptr(),
-                1,
-                &mut descriptor,
-                std::ptr::null_mut(),
+    fn open_with_identity(path: &Path) -> Result<(OwnedHandle, FileIdentity, u32)> {
+        let mut path_wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        path_wide.push(0);
+        // SAFETY: path_wide is NUL-terminated and all optional pointers are null.
+        let handle = unsafe {
+            CreateFileW(
+                path_wide.as_ptr(),
+                READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_ALL,
+                null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
             )
         };
-        if converted == 0 || descriptor.is_null() {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(VaultError::new(
+                "Cannot open credential path for protection",
+            ));
+        }
+        let handle = OwnedHandle(handle);
+        let (identity, attributes) = handle_facts(handle.0)?;
+        Ok((handle, identity, attributes))
+    }
+
+    fn handle_facts(handle: *mut c_void) -> Result<(FileIdentity, u32)> {
+        // SAFETY: BY_HANDLE_FILE_INFORMATION is plain-old-data.
+        let mut information: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+        // SAFETY: handle is live and information points to writable storage.
+        let ok = unsafe { GetFileInformationByHandle(handle, &mut information) };
+        if ok == 0 {
+            return Err(VaultError::new("Cannot verify credential file identity"));
+        }
+        let identity = FileIdentity {
+            volume: information.volume,
+            index_high: information.index_high,
+            index_low: information.index_low,
+        };
+        Ok((identity, information.attributes))
+    }
+
+    fn verify_identity(expected: FileIdentity, actual: FileIdentity) -> Result<()> {
+        if expected == actual {
+            Ok(())
+        } else {
+            Err(VaultError::new("Credential file identity changed"))
+        }
+    }
+
+    fn descriptor_dacl(descriptor: *mut c_void) -> Result<*mut c_void> {
+        let mut present = 0i32;
+        let mut defaulted = 0i32;
+        let mut dacl = null_mut();
+        // SAFETY: descriptor is live and outputs are local storage.
+        let read = unsafe {
+            GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+        };
+        if read == 0 || present == 0 || dacl.is_null() {
             return Err(VaultError::new(
                 "Cannot prepare private credential permissions",
             ));
         }
-        let result = (|| {
-            let mut present = 0i32;
-            let mut defaulted = 0i32;
-            let mut dacl = std::ptr::null_mut();
-            // SAFETY: descriptor is valid until freed below and outputs are
-            // local storage.
-            let read = unsafe {
-                GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
-            };
-            if read == 0 {
-                return Err(VaultError::new(
-                    "Cannot prepare private credential permissions",
-                ));
+        Ok(dacl)
+    }
+
+    fn acl_ace_count(dacl: *mut c_void) -> Result<u32> {
+        // SAFETY: ACL_SIZE_INFORMATION is plain-old-data.
+        let mut information: AclSizeInformation = unsafe { std::mem::zeroed() };
+        // SAFETY: dacl is live and information is writable for its size.
+        let ok = unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut information as *mut AclSizeInformation).cast(),
+                std::mem::size_of::<AclSizeInformation>() as u32,
+                ACL_SIZE_INFORMATION,
+            )
+        };
+        if ok == 0 {
+            return Err(VaultError::new("Cannot verify credential ACL"));
+        }
+        Ok(information.ace_count)
+    }
+
+    fn ace_signature(ace: *mut c_void) -> Result<(u8, u8, u32, *mut c_void)> {
+        if ace.is_null() {
+            return Err(VaultError::new("Cannot verify credential ACL"));
+        }
+        let bytes = ace.cast::<u8>();
+        // SAFETY: GetAce returns a pointer to a complete ACE header.
+        let (kind, flags, size) = unsafe {
+            (
+                *bytes,
+                *bytes.add(1),
+                bytes.add(2).cast::<u16>().read_unaligned(),
+            )
+        };
+        // The fields of an ACCESS_ALLOWED_ACE start with ACE_HEADER (4 bytes)
+        // followed by Mask (4 bytes) and SidStart; a SID is at least 8 bytes.
+        if kind != ACCESS_ALLOWED_ACE_TYPE || (size as usize) < 16 {
+            return Err(VaultError::new("Cannot verify credential ACL"));
+        }
+        // SAFETY: the ACE size covers the mask and SID fields read here.
+        let (mask, sid) = unsafe {
+            (
+                bytes.add(4).cast::<u32>().read_unaligned(),
+                bytes.add(8).cast::<c_void>(),
+            )
+        };
+        Ok((kind, flags, mask, sid))
+    }
+
+    fn verify_private_acl(expected_sd: *mut c_void, actual_sd: *mut c_void) -> Result<()> {
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        // SAFETY: actual_sd is a valid security descriptor for this call.
+        let ok = unsafe { GetSecurityDescriptorControl(actual_sd, &mut control, &mut revision) };
+        if ok == 0 || control & SE_DACL_PROTECTED == 0 {
+            return Err(VaultError::new("Cannot verify credential ACL"));
+        }
+        let expected = descriptor_dacl(expected_sd)?;
+        let actual = descriptor_dacl(actual_sd)?;
+        let expected_count = acl_ace_count(expected)?;
+        let actual_count = acl_ace_count(actual)?;
+        if expected_count == 0 || expected_count != actual_count {
+            return Err(VaultError::new("Cannot verify credential ACL"));
+        }
+        let mut matched = vec![false; expected_count as usize];
+        for index in 0..actual_count {
+            let mut ace = null_mut();
+            // SAFETY: actual DACL is live and ace receives a borrowed ACE pointer.
+            if unsafe { GetAce(actual, index, &mut ace) } == 0 || ace.is_null() {
+                return Err(VaultError::new("Cannot verify credential ACL"));
             }
-            let mut path_wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-            path_wide.push(0);
-            // SAFETY: path_wide is NUL-terminated and the descriptor owns the
-            // DACL passed to the API for the duration of the call.
-            let status = unsafe {
-                SetNamedSecurityInfoW(
-                    path_wide.as_mut_ptr(),
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    dacl,
-                    std::ptr::null_mut(),
+            let (kind, flags, mask, sid) = ace_signature(ace)?;
+            let mut found = None;
+            for expected_index in 0..expected_count {
+                if matched[expected_index as usize] {
+                    continue;
+                }
+                let mut expected_ace = null_mut();
+                // SAFETY: expected DACL is live and index is in range.
+                if unsafe { GetAce(expected, expected_index, &mut expected_ace) } == 0
+                    || expected_ace.is_null()
+                {
+                    return Err(VaultError::new("Cannot verify credential ACL"));
+                }
+                let (other_kind, other_flags, other_mask, other_sid) = ace_signature(expected_ace)?;
+                // SAFETY: both SID pointers are valid for the duration of the ACL.
+                if kind == other_kind
+                    && flags == other_flags
+                    && mask == other_mask
+                    && unsafe { EqualSid(sid, other_sid) } != 0
+                {
+                    found = Some(expected_index);
+                    break;
+                }
+            }
+            let Some(found) = found else {
+                return Err(VaultError::new("Cannot verify credential ACL"));
+            };
+            matched[found as usize] = true;
+        }
+        if !matched.iter().all(|value| *value) {
+            return Err(VaultError::new("Cannot verify credential ACL"));
+        }
+        Ok(())
+    }
+
+    fn read_verified_acl(handle: *mut c_void, expected_sd: *mut c_void) -> Result<()> {
+        let mut actual_sd_ptr = null_mut();
+        // SAFETY: handle is live and actual_sd_ptr receives an owned descriptor.
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut actual_sd_ptr,
+            )
+        };
+        if status != 0 || actual_sd_ptr.is_null() {
+            return Err(VaultError::new("Cannot verify credential ACL"));
+        }
+        let actual_sd = OwnedLocal(actual_sd_ptr);
+        verify_private_acl(expected_sd, actual_sd.0)
+    }
+
+    pub fn secure_private_path(path: &Path) -> Result<()> {
+        let path = atomic::assert_safe_path(path)?;
+        let sid = current_sid()?;
+        let (first, identity_before, attributes) = open_with_identity(&path)?;
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(VaultError::new(
+                "Credential path contains a link or reparse point",
+            ));
+        }
+        let is_directory = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        let inherit = if is_directory { "OICI" } else { "" };
+        let sddl = format!("D:P(A;{inherit};FA;;;{sid})(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA)");
+        let sddl_wide = wide(&sddl);
+        let mut descriptor_ptr = null_mut();
+        // SAFETY: sddl is NUL-terminated and descriptor_ptr is local out storage.
+        let converted = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_wide.as_ptr(),
+                1,
+                &mut descriptor_ptr,
+                null_mut(),
+            )
+        };
+        if converted == 0 || descriptor_ptr.is_null() {
+            return Err(VaultError::new(
+                "Cannot prepare private credential permissions",
+            ));
+        }
+        let descriptor = OwnedLocal(descriptor_ptr);
+        let expected_dacl = descriptor_dacl(descriptor.0)?;
+        // SAFETY: first owns a live handle and descriptor owns the DACL passed in.
+        let status = unsafe {
+            SetSecurityInfo(
+                first.0,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                expected_dacl,
+                null_mut(),
+            )
+        };
+        if status != 0 {
+            return Err(VaultError::new("Cannot restrict credential permissions"));
+        }
+        let (identity_after, _) = handle_facts(first.0)?;
+        verify_identity(identity_before, identity_after)?;
+        read_verified_acl(first.0, descriptor.0)?;
+        // Re-open by path to ensure the path still resolves to the same
+        // protected object and that its on-disk ACL matches the expected DACL.
+        let (second, identity_by_path, path_attributes) = open_with_identity(&path)?;
+        if path_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || identity_by_path != identity_before
+        {
+            return Err(VaultError::new("Credential file identity changed"));
+        }
+        let (identity_rechecked, _) = handle_facts(second.0)?;
+        verify_identity(identity_before, identity_rechecked)?;
+        read_verified_acl(second.0, descriptor.0)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn descriptor(sddl: &str) -> OwnedLocal {
+            let sddl_wide = wide(sddl);
+            let mut pointer = null_mut();
+            // SAFETY: sddl_wide is NUL-terminated and pointer is local storage.
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl_wide.as_ptr(),
+                    1,
+                    &mut pointer,
+                    null_mut(),
                 )
             };
-            if status != 0 {
-                return Err(VaultError::new("Cannot restrict credential permissions"));
-            }
-            Ok(())
-        })();
-        // SAFETY: descriptor is owned by this function and freed exactly once.
-        unsafe {
-            LocalFree(descriptor);
+            assert_ne!(ok, 0);
+            assert!(!pointer.is_null());
+            OwnedLocal(pointer)
         }
-        result
+
+        #[test]
+        fn identity_and_acl_checks_reject_mismatches() {
+            let identity = FileIdentity {
+                volume: 1,
+                index_high: 2,
+                index_low: 3,
+            };
+            assert!(verify_identity(identity, identity).is_ok());
+            let error = verify_identity(
+                identity,
+                FileIdentity {
+                    index_low: 4,
+                    ..identity
+                },
+            )
+            .expect_err("identity mismatch must fail");
+            assert!(error.0.contains("identity"));
+
+            let expected = descriptor("D:P(A;;FA;;;WD)");
+            let same = descriptor("D:P(A;;FA;;;WD)");
+            assert!(verify_private_acl(expected.0, same.0).is_ok());
+            let different = descriptor("D:P(A;;FA;;;WD)(A;;FA;;;SY)");
+            let error =
+                verify_private_acl(expected.0, different.0).expect_err("extra ACE must fail");
+            assert!(error.0.contains("ACL"));
+            let unprotected = descriptor("D:(A;;FA;;;WD)");
+            let error = verify_private_acl(expected.0, unprotected.0)
+                .expect_err("unprotected DACL must fail");
+            assert!(error.0.contains("ACL"));
+            let wrong_rights = descriptor("D:P(A;;FR;;;WD)");
+            let error =
+                verify_private_acl(expected.0, wrong_rights.0).expect_err("wrong mask must fail");
+            assert!(error.0.contains("ACL"));
+        }
     }
 
     pub mod cng_impl {

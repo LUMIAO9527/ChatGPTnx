@@ -206,6 +206,70 @@ impl AppServerConnection for FakeConnection {
     fn close(&mut self) {}
 }
 
+struct IdleConnection {
+    queue: VecDeque<String>,
+    clock: Arc<AtomicU64>,
+    step_ms: u64,
+    idle_calls: Arc<AtomicU64>,
+}
+
+impl AppServerConnection for IdleConnection {
+    fn send_line(&mut self, _line: &str) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    fn recv_line(&mut self, _timeout_ms: u64) -> Result<Option<String>, PortError> {
+        if let Some(line) = self.queue.pop_front() {
+            return Ok(Some(line));
+        }
+        self.idle_calls.fetch_add(1, Ordering::SeqCst);
+        self.clock.fetch_add(self.step_ms, Ordering::SeqCst);
+        Ok(None)
+    }
+
+    fn close(&mut self) {}
+}
+
+struct IdleProcess {
+    script: Vec<String>,
+    clock: Arc<AtomicU64>,
+    step_ms: u64,
+    idle_calls: Arc<AtomicU64>,
+}
+
+impl ProcessPort for IdleProcess {
+    fn chatgpt_running(&self) -> Result<bool, PortError> {
+        Ok(false)
+    }
+
+    fn running_names(&self) -> Result<Vec<String>, PortError> {
+        Ok(Vec::new())
+    }
+
+    fn locate_codex(&self) -> Result<PathBuf, PortError> {
+        Ok(PathBuf::from(r"C:\fake\codex.exe"))
+    }
+
+    fn spawn_app_server(
+        &self,
+        _launch: &AppServerLaunch,
+    ) -> Result<Box<dyn AppServerConnection>, PortError> {
+        Ok(Box::new(IdleConnection {
+            queue: self.script.iter().cloned().collect(),
+            clock: self.clock.clone(),
+            step_ms: self.step_ms,
+            idle_calls: self.idle_calls.clone(),
+        }))
+    }
+
+    fn open_login_browser(
+        &self,
+        _request: &BrowserLaunch,
+    ) -> Result<Option<Box<dyn ChildProcess>>, PortError> {
+        Ok(None)
+    }
+}
+
 impl ProcessPort for FakeCodexProcess {
     fn chatgpt_running(&self) -> Result<bool, PortError> {
         Ok(false)
@@ -393,6 +457,92 @@ impl CommitIo for FailingLiveIo {
     }
 }
 
+struct InjectedIo {
+    inner: StoreIo,
+    old_snapshot_error: bool,
+    corrupt_snapshot_write: bool,
+    probe_lock_enabled: bool,
+    lock_held_probes: Option<Arc<AtomicU64>>,
+}
+
+impl InjectedIo {
+    fn new() -> Self {
+        Self {
+            inner: StoreIo,
+            old_snapshot_error: false,
+            corrupt_snapshot_write: false,
+            probe_lock_enabled: false,
+            lock_held_probes: None,
+        }
+    }
+
+    fn probe_lock(&self, store: &Store) {
+        if !self.probe_lock_enabled {
+            return;
+        }
+        if let Some(probes) = &self.lock_held_probes {
+            if nx_vault::exclusive_store_lock(store.snapshots_dir()).is_err() {
+                probes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+impl CommitIo for InjectedIo {
+    fn write_snapshot(&self, store: &Store, email: &str, raw: &[u8]) -> Result<(), String> {
+        self.probe_lock(store);
+        if self.corrupt_snapshot_write {
+            if let Ok(path) = store.snapshot_path(email) {
+                let _ = fs::write(path, b"corrupted-partial-snapshot");
+            }
+            return Err("simulated snapshot write failure".to_owned());
+        }
+        self.inner.write_snapshot(store, email, raw)
+    }
+
+    fn read_snapshot(&self, store: &Store, email: &str) -> Result<Vec<u8>, String> {
+        self.inner.read_snapshot(store, email)
+    }
+
+    fn write_live(&self, store: &Store, raw: &[u8]) -> Result<(), String> {
+        self.inner.write_live(store, raw)
+    }
+
+    fn read_live(&self, store: &Store) -> Result<Vec<u8>, String> {
+        self.inner.read_live(store)
+    }
+
+    fn read_original_snapshot(
+        &self,
+        store: &Store,
+        email: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if self.old_snapshot_error {
+            return Err("simulated old snapshot read failure".to_owned());
+        }
+        self.inner.read_original_snapshot(store, email)
+    }
+
+    fn read_original_live(&self, store: &Store) -> Result<Option<Vec<u8>>, String> {
+        self.inner.read_original_live(store)
+    }
+
+    fn restore_snapshot(
+        &self,
+        store: &Store,
+        email: &str,
+        original: Option<&[u8]>,
+    ) -> Result<(), String> {
+        self.probe_lock(store);
+        self.inner.restore_snapshot(store, email, original)
+    }
+
+    fn restore_live(&self, store: &Store, original: Option<&[u8]>) -> Result<(), String> {
+        self.probe_lock(store);
+        self.inner.restore_live(store, original)
+    }
+}
+
 fn login_ports(process: FakeCodexProcess, clock: FakeClock) -> Ports {
     Ports {
         clock: Box::new(clock),
@@ -404,8 +554,272 @@ fn login_ports(process: FakeCodexProcess, clock: FakeClock) -> Ports {
     }
 }
 
-// ---- login tests -------------------------------------------------------
+// ---- quota concurrency/fingerprint/deadline tests ----------------------
 
+#[test]
+fn quota_consume_reset_concurrent_calls_preserve_pending_record() {
+    let dir = TestDir::new("quota-reset-concurrent");
+    let (store, current, other) = setup_two_accounts(&dir);
+    let state = QuotaState::new(store.clone());
+    let clock = SyncClock::new(1_700_000_000);
+    let http = ConcurrentResetHttp::new();
+    let (first, second) = std::thread::scope(|scope| {
+        let one = scope.spawn(|| {
+            let net = QuotaNet::new(&http, &clock, &state);
+            net.consume_reset(
+                &current,
+                "credit-current",
+                "11111111-2222-4333-8444-555555555555",
+            )
+        });
+        let two = scope.spawn(|| {
+            let net = QuotaNet::new(&http, &clock, &state);
+            net.consume_reset(
+                &other,
+                "credit-other",
+                "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            )
+        });
+        (one.join().unwrap(), two.join().unwrap())
+    });
+    let results = [&first, &second];
+    let posts: Vec<_> = http
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == "POST")
+        .collect();
+    assert_eq!(
+        posts.len(),
+        1,
+        "only one pending reset attempt may be posted at a time"
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| result.str_at("error_code") == Some("reset_uncertain"))
+            .count(),
+        1,
+        "the posted attempt must remain pending: {first:?} {second:?}"
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| result.str_at("error_code") == Some("reset_pending"))
+            .count(),
+        1,
+        "the concurrent account must be blocked: {first:?} {second:?}"
+    );
+    let records_path = store.data_dir().join("reset-attempts.json");
+    let records = Json::parse_bytes(&fs::read(&records_path).unwrap()).unwrap();
+    let entries = records.as_object().unwrap();
+    assert_eq!(entries.len(), 1);
+    let (_key, record) = entries.first().unwrap();
+    assert_eq!(record.str_at("status"), Some("pending"));
+    let posted_credit = Json::parse_bytes(&posts[0].body)
+        .unwrap()
+        .str_at("credit_id")
+        .unwrap()
+        .to_owned();
+    assert_eq!(record.str_at("credit_id"), Some(posted_credit.as_str()));
+}
+
+#[test]
+fn quota_reset_fingerprint_change_before_post_sends_no_post() {
+    let dir = TestDir::new("quota-reset-fp-before-post");
+    let email = "quota@example.com";
+    let (store, _raw) = setup_store(&dir, email, "acct-1", true, "quota");
+    let state = QuotaState::new(store.clone());
+    let clock = FakeClock::new(1_700_000_000);
+    let auth_path = store.auth_path().to_path_buf();
+    let rotated = make_auth(email, "acct-1", "sub-1", "rotated");
+    let email_owned = email.to_owned();
+    let http = HandlerHttp::new(move |request| {
+        if request.method == "GET" && request.url.ends_with("/wham/usage") {
+            return response_json(
+                200,
+                &usage_body(&email_owned, "acct-1", 1_700_000_000, 100.0, 10_000),
+            );
+        }
+        if request.method == "GET" && request.url.ends_with("/wham/rate-limit-reset-credits") {
+            fs::write(&auth_path, &rotated).unwrap();
+            return response_json(200, &reset_body("acct-1", "credit-1"));
+        }
+        response(500, b"{}".to_vec())
+    });
+    let net = QuotaNet::new(&http, &clock, &state);
+    let result = net.consume_reset(email, "credit-1", "11111111-2222-4333-8444-555555555555");
+    assert_eq!(result.bool_at("ok"), Some(false));
+    assert_eq!(result.str_at("error_code"), Some("identity_mismatch"));
+    assert!(
+        !http
+            .requests()
+            .iter()
+            .any(|request| request.method == "POST"),
+        "a changed fingerprint must prevent the consume POST"
+    );
+    let records_path = store.data_dir().join("reset-attempts.json");
+    if records_path.exists() {
+        let records = Json::parse_bytes(&fs::read(&records_path).unwrap()).unwrap();
+        assert!(
+            !records
+                .as_object()
+                .unwrap()
+                .iter()
+                .any(|(_, record)| record.str_at("status") == Some("pending")),
+            "no pending attempt may remain when POST was never sent"
+        );
+    }
+}
+
+#[test]
+fn quota_reset_fingerprint_change_before_delivery_drops_success() {
+    // Mutation during the POST response itself.
+    let dir = TestDir::new("quota-reset-fp-during-post");
+    let email = "quota@example.com";
+    let (store, _raw) = setup_store(&dir, email, "acct-1", true, "quota");
+    let state = QuotaState::new(store.clone());
+    let clock = FakeClock::new(1_700_000_000);
+    let auth_path = store.auth_path().to_path_buf();
+    let rotated = make_auth(email, "acct-1", "sub-1", "rotated");
+    let email_owned = email.to_owned();
+    let http = HandlerHttp::new(move |request| {
+        if request.method == "GET" && request.url.ends_with("/wham/usage") {
+            return response_json(
+                200,
+                &usage_body(&email_owned, "acct-1", 1_700_000_000, 100.0, 10_000),
+            );
+        }
+        if request.method == "GET" && request.url.ends_with("/wham/rate-limit-reset-credits") {
+            return response_json(200, &reset_body("acct-1", "credit-1"));
+        }
+        if request.method == "POST"
+            && request
+                .url
+                .ends_with("/wham/rate-limit-reset-credits/consume")
+        {
+            fs::write(&auth_path, &rotated).unwrap();
+            return response_json(200, &Json::object([("code", Json::from("reset"))]));
+        }
+        response(500, b"{}".to_vec())
+    });
+    let net = QuotaNet::new(&http, &clock, &state);
+    let result = net.consume_reset(email, "credit-1", "11111111-2222-4333-8444-555555555555");
+    assert_eq!(result.bool_at("ok"), Some(false));
+    assert_eq!(result.str_at("error_code"), Some("identity_mismatch"));
+    assert_eq!(
+        http.requests()
+            .iter()
+            .filter(|request| request.method == "POST")
+            .count(),
+        1
+    );
+    let records =
+        Json::parse_bytes(&fs::read(store.data_dir().join("reset-attempts.json")).unwrap())
+            .unwrap();
+    let (_key, record) = records.as_object().unwrap().first().unwrap();
+    assert_eq!(record.str_at("status"), Some("pending"));
+
+    // Mutation during the follow-up delivery verification GET.
+    let dir = TestDir::new("quota-reset-fp-followup");
+    let (store, _raw) = setup_store(&dir, email, "acct-1", true, "quota");
+    let state = QuotaState::new(store.clone());
+    let auth_path = store.auth_path().to_path_buf();
+    let rotated = make_auth(email, "acct-1", "sub-1", "rotated-followup");
+    let email_owned = email.to_owned();
+    let posted = Arc::new(AtomicBool::new(false));
+    let mutated = Arc::new(AtomicBool::new(false));
+    let posted_handler = posted.clone();
+    let mutated_handler = mutated.clone();
+    let http = HandlerHttp::new(move |request| {
+        if request.method == "GET" && request.url.ends_with("/wham/usage") {
+            if posted_handler.load(Ordering::SeqCst)
+                && !mutated_handler.swap(true, Ordering::SeqCst)
+            {
+                fs::write(&auth_path, &rotated).unwrap();
+            }
+            return response_json(
+                200,
+                &usage_body(&email_owned, "acct-1", 1_700_000_000, 100.0, 10_000),
+            );
+        }
+        if request.method == "GET" && request.url.ends_with("/wham/rate-limit-reset-credits") {
+            return response_json(200, &reset_body("acct-1", "credit-1"));
+        }
+        if request.method == "POST"
+            && request
+                .url
+                .ends_with("/wham/rate-limit-reset-credits/consume")
+        {
+            posted_handler.store(true, Ordering::SeqCst);
+            return response_json(200, &Json::object([("code", Json::from("reset"))]));
+        }
+        response(500, b"{}".to_vec())
+    });
+    let net = QuotaNet::new(&http, &clock, &state);
+    let result = net.consume_reset(email, "credit-1", "11111111-2222-4333-8444-555555555555");
+    assert_eq!(result.bool_at("ok"), Some(false));
+    assert_eq!(result.str_at("error_code"), Some("identity_mismatch"));
+    assert!(mutated.load(Ordering::SeqCst));
+    let records =
+        Json::parse_bytes(&fs::read(store.data_dir().join("reset-attempts.json")).unwrap())
+            .unwrap();
+    let (_key, record) = records.as_object().unwrap().first().unwrap();
+    assert_eq!(record.str_at("status"), Some("pending"));
+}
+
+#[test]
+fn quota_shared_deadline_limits_each_http_phase() {
+    let dir = TestDir::new("quota-deadline");
+    let email = "quota@example.com";
+    let (store, _raw) = setup_store(&dir, email, "acct-1", true, "quota");
+    let state = QuotaState::new(store);
+    let monotonic = Arc::new(AtomicU64::new(0));
+    let clock = AtomicClock {
+        monotonic: monotonic.clone(),
+    };
+    let http = TimeoutTrackingHttp {
+        monotonic: monotonic.clone(),
+        responses: Arc::new(Mutex::new(VecDeque::from([
+            response_json(
+                200,
+                &usage_body(email, "acct-1", 1_700_000_000, 20.0, 10_000),
+            ),
+            response_json(200, &reset_body("acct-1", "credit-1")),
+        ]))),
+        timeouts: Arc::new(Mutex::new(Vec::new())),
+        advance_per_request_ms: 10_000,
+    };
+    let net = QuotaNet::new(&http, &clock, &state);
+    let result = net.refresh(email, true, None);
+    assert_eq!(result.bool_at("ok"), Some(true));
+    let timeouts = http.timeouts.lock().unwrap().clone();
+    assert_eq!(timeouts, vec![45_000, 35_000]);
+
+    // Once the shared deadline expires no further phase starts.
+    let dir = TestDir::new("quota-deadline-expired");
+    let (store, _raw) = setup_store(&dir, email, "acct-1", true, "quota");
+    let state = QuotaState::new(store);
+    let monotonic = Arc::new(AtomicU64::new(0));
+    let clock = AtomicClock {
+        monotonic: monotonic.clone(),
+    };
+    let http = TimeoutTrackingHttp {
+        monotonic: monotonic.clone(),
+        responses: Arc::new(Mutex::new(VecDeque::from([response_json(
+            200,
+            &usage_body(email, "acct-1", 1_700_000_000, 20.0, 10_000),
+        )]))),
+        timeouts: Arc::new(Mutex::new(Vec::new())),
+        advance_per_request_ms: 50_000,
+    };
+    let net = QuotaNet::new(&http, &clock, &state);
+    let result = net.refresh(email, true, None);
+    assert_eq!(result.bool_at("ok"), Some(false));
+    assert_eq!(result.str_at("error_code"), Some("timeout"));
+    assert_eq!(http.timeouts.lock().unwrap().clone(), vec![45_000]);
+}
+
+// ---- login tests -------------------------------------------------------
 #[test]
 fn login_default_isolated_and_strict_reuse_existing_and_native_launch() {
     let dir = TestDir::new("login-default");
@@ -420,8 +834,10 @@ fn login_default_isolated_and_strict_reuse_existing_and_native_launch() {
     let clock = FakeClock::new(1_700_000_000);
     let engine = LoginEngine::new(&store, &process, &clock);
     std::env::set_var("OPENAI_API_KEY", "must-not-leak");
+    std::env::set_var("CODEX_HOME", r"C:\inherited\wrong-codex-home");
     let mut flow = engine.start_add(None, false).expect("start isolated");
     std::env::remove_var("OPENAI_API_KEY");
+    std::env::remove_var("CODEX_HOME");
     assert_eq!(flow.kind(), LoginKind::Add);
     assert!(!flow.use_existing());
     let launches = process.launches();
@@ -444,6 +860,15 @@ fn login_default_isolated_and_strict_reuse_existing_and_native_launch() {
     assert_eq!(
         launch.env_value("CODEX_HOME").map(PathBuf::from),
         Some(flow.home().to_path_buf())
+    );
+    assert_eq!(
+        launch
+            .env
+            .iter()
+            .filter(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case("CODEX_HOME"))
+            .count(),
+        1,
+        "isolated CODEX_HOME must replace any inherited entry"
     );
     assert!(!launch.env.iter().any(|(key, _)| {
         nx_desktop::login::STRIPPED_ENV
@@ -517,6 +942,60 @@ fn login_default_isolated_and_strict_reuse_existing_and_native_launch() {
     let failure = engine.start_add(None, false).expect_err("missing codex");
     assert_eq!(failure.code, "codex_missing");
     assert!(failure.message.contains("codex.exe"));
+}
+
+#[test]
+fn login_env_strips_inherited_codex_home_and_last_write_wins() {
+    use nx_desktop::login::build_isolated_environment;
+    use std::ffi::OsString;
+    let home = Path::new(r"C:\isolated\home");
+    let inherited = vec![
+        (
+            OsString::from("CODEX_HOME"),
+            OsString::from(r"C:\inherited\one"),
+        ),
+        (
+            OsString::from("codex_home"),
+            OsString::from(r"C:\inherited\two"),
+        ),
+        (
+            OsString::from("OPENAI_API_KEY"),
+            OsString::from("must-not-leak"),
+        ),
+        (OsString::from("PATH"), OsString::from(r"C:\bin")),
+    ];
+    let environment = build_isolated_environment(inherited, home);
+    let codex_home: Vec<_> = environment
+        .iter()
+        .filter(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case("CODEX_HOME"))
+        .collect();
+    assert_eq!(codex_home.len(), 1);
+    assert_eq!(PathBuf::from(codex_home[0].1.as_os_str()), home);
+    assert!(!environment
+        .iter()
+        .any(|(key, _)| { key.to_string_lossy().eq_ignore_ascii_case("OPENAI_API_KEY") }));
+    assert!(environment
+        .iter()
+        .any(|(key, value)| key == "PATH" && value == "C:\\bin"));
+
+    let launch = AppServerLaunch {
+        codex: PathBuf::from(r"C:\fake\codex.exe"),
+        args: Vec::new(),
+        cwd: PathBuf::new(),
+        home: home.to_path_buf(),
+        env: vec![
+            (OsString::from("CODEX_HOME"), OsString::from(r"C:\first")),
+            (
+                OsString::from("codex_home"),
+                OsString::from(r"C:\isolated\home"),
+            ),
+        ],
+    };
+    assert_eq!(
+        launch.env_value("CODEX_HOME").map(PathBuf::from),
+        Some(home.to_path_buf()),
+        "fake process env lookup must use last-write-wins"
+    );
 }
 
 #[test]
@@ -755,6 +1234,130 @@ fn login_current_reauth_dual_file_rollback_on_live_write_failure() {
 }
 
 #[test]
+fn login_commit_old_snapshot_read_error_aborts_without_changes() {
+    let dir = TestDir::new("login-old-read-error");
+    let store = dir.store();
+    store.ensure_layout().unwrap();
+    let email = "oldread@example.com";
+    let old_raw = make_auth(email, "acct-1", "sub-1", "old");
+    store.write_snapshot(email, &old_raw).unwrap();
+    write_accounts(&store, &[email]);
+    store.write_live_raw(&old_raw).unwrap();
+    let snapshot_before = fs::read(store.snapshot_path(email).unwrap()).unwrap();
+    let live_before = fs::read(store.auth_path()).unwrap();
+    let order_before = fs::read(store.order_path()).unwrap();
+    let process = FakeCodexProcess::new(login_script(
+        "login-1",
+        "https://auth.openai.com/x",
+        "login-1",
+        true,
+    ));
+    let clock = FakeClock::new(1_700_000_000);
+    let io = InjectedIo {
+        old_snapshot_error: true,
+        ..InjectedIo::new()
+    };
+    let engine = LoginEngine::with_io(&store, &process, &clock, &io);
+    let mut flow = engine.start_reauth(email, false).expect("start reauth");
+    fs::write(
+        flow.home().join("auth.json"),
+        make_auth(email, "acct-1", "sub-1", "new"),
+    )
+    .unwrap();
+    let result = engine.finish(&mut flow, &OkVerifier::default());
+    assert_eq!(result.bool_at("ok"), Some(false));
+    assert_eq!(result.str_at("error_code"), Some("snapshot_read"));
+    assert_eq!(
+        fs::read(store.snapshot_path(email).unwrap()).unwrap(),
+        snapshot_before,
+        "unreadable old snapshot must never be overwritten or deleted"
+    );
+    assert_eq!(fs::read(store.auth_path()).unwrap(), live_before);
+    assert_eq!(fs::read(store.order_path()).unwrap(), order_before);
+}
+
+#[test]
+fn login_commit_rollback_preserves_existing_files_on_write_failure() {
+    let dir = TestDir::new("login-rollback-write");
+    let store = dir.store();
+    store.ensure_layout().unwrap();
+    let email = "rollback@example.com";
+    let old_raw = make_auth(email, "acct-1", "sub-1", "old");
+    store.write_snapshot(email, &old_raw).unwrap();
+    write_accounts(&store, &[email]);
+    store.write_live_raw(&old_raw).unwrap();
+    let snapshot_before = fs::read(store.snapshot_path(email).unwrap()).unwrap();
+    let live_before = fs::read(store.auth_path()).unwrap();
+    let order_before = fs::read(store.order_path()).unwrap();
+    let process = FakeCodexProcess::new(login_script(
+        "login-1",
+        "https://auth.openai.com/x",
+        "login-1",
+        true,
+    ));
+    let clock = FakeClock::new(1_700_000_000);
+    let io = InjectedIo {
+        corrupt_snapshot_write: true,
+        ..InjectedIo::new()
+    };
+    let engine = LoginEngine::with_io(&store, &process, &clock, &io);
+    let mut flow = engine.start_reauth(email, false).expect("start reauth");
+    fs::write(
+        flow.home().join("auth.json"),
+        make_auth(email, "acct-1", "sub-1", "new"),
+    )
+    .unwrap();
+    let result = engine.finish(&mut flow, &OkVerifier::default());
+    assert_eq!(result.bool_at("ok"), Some(false));
+    assert_eq!(result.str_at("error_code"), Some("save_failed"));
+    assert_eq!(
+        fs::read(store.snapshot_path(email).unwrap()).unwrap(),
+        snapshot_before,
+        "existing snapshot must be restored on write failure"
+    );
+    assert_eq!(
+        fs::read(store.auth_path()).unwrap(),
+        live_before,
+        "existing live credential must be preserved"
+    );
+    assert_eq!(fs::read(store.order_path()).unwrap(), order_before);
+}
+
+#[test]
+fn login_commit_holds_credentials_lock_across_critical_section() {
+    let dir = TestDir::new("login-commit-lock");
+    let store = dir.store();
+    store.ensure_layout().unwrap();
+    let process = FakeCodexProcess::new(login_script(
+        "login-1",
+        "https://auth.openai.com/x",
+        "login-1",
+        true,
+    ));
+    let clock = FakeClock::new(1_700_000_000);
+    let probes = Arc::new(AtomicU64::new(0));
+    let io = InjectedIo {
+        probe_lock_enabled: true,
+        lock_held_probes: Some(probes.clone()),
+        ..InjectedIo::new()
+    };
+    let engine = LoginEngine::with_io(&store, &process, &clock, &io);
+    let mut flow = engine.start_add(None, false).expect("start");
+    fs::write(
+        flow.home().join("auth.json"),
+        make_auth("locked@example.com", "acct-1", "sub-1", "locked"),
+    )
+    .unwrap();
+    let result = engine.finish(&mut flow, &OkVerifier::default());
+    assert_eq!(result.str_at("email"), Some("locked@example.com"));
+    assert_eq!(result.bool_at("created"), Some(true));
+    assert!(
+        probes.load(Ordering::SeqCst) >= 1,
+        "snapshots/.credentials.lock must be held during commit writes"
+    );
+}
+
+#[test]
 fn login_stale_snapshot_and_live_baselines_are_rejected() {
     let dir = TestDir::new("login-baseline");
     let store = dir.store();
@@ -888,6 +1491,112 @@ fn login_retryable_verify_failure_and_quota_cache_failure_keep_saved_login() {
     assert!(store
         .read_snapshot("saved@example.com")
         .is_ok_and(|raw| strict_login_identity(&raw).unwrap().0 == "saved@example.com"));
+}
+
+#[test]
+fn login_rejects_oversized_auth_file_with_bounded_read() {
+    let dir = TestDir::new("login-oversized");
+    let store = dir.store();
+    store.ensure_layout().unwrap();
+    let process = FakeCodexProcess::new(login_script(
+        "login-1",
+        "https://auth.openai.com/x",
+        "login-1",
+        true,
+    ));
+    let clock = FakeClock::new(1_700_000_000);
+    let engine = LoginEngine::new(&store, &process, &clock);
+    let mut flow = engine.start_add(None, false).expect("start");
+    let oversized = vec![b'{'; nx_desktop::login::LOGIN_BYTES_CAP + 1];
+    fs::write(flow.home().join("auth.json"), oversized).unwrap();
+    let result = engine.finish(&mut flow, &OkVerifier::default());
+    assert_eq!(result.bool_at("ok"), Some(false));
+    assert_eq!(result.str_at("error_code"), Some("credential"));
+    assert!(
+        result
+            .str_at("error")
+            .is_some_and(|message| message.contains("大小异常")),
+        "unexpected failure: {result:?}"
+    );
+    assert!(flow.is_finished());
+    assert_eq!(
+        fs::read_dir(store.snapshots_dir())
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().path().is_file())
+            .count(),
+        0,
+        "oversized credential must not be committed"
+    );
+}
+
+#[test]
+fn login_retry_after_completed_auth_window_uses_short_renewal() {
+    let dir = TestDir::new("login-renew");
+    let store = dir.store();
+    store.ensure_layout().unwrap();
+    let script = login_script("login-1", "https://auth.openai.com/x", "login-1", true);
+    let clock_ms = Arc::new(AtomicU64::new(0));
+    let idle_calls = Arc::new(AtomicU64::new(0));
+    let process = IdleProcess {
+        script,
+        clock: clock_ms.clone(),
+        step_ms: 4_000,
+        idle_calls: idle_calls.clone(),
+    };
+    let clock = AtomicClock {
+        monotonic: clock_ms,
+    };
+    let engine = LoginEngine::new(&store, &process, &clock);
+    let mut flow = engine.start_add(None, false).expect("start");
+    let verifier = OkVerifier::default();
+    let first = engine.finish(&mut flow, &verifier);
+    assert_eq!(first.bool_at("ok"), Some(false));
+    assert_eq!(first.str_at("error_code"), Some("timeout"));
+    assert_eq!(first.bool_at("retryable"), Some(true));
+    assert!(flow.is_retrying());
+    let before = idle_calls.load(Ordering::SeqCst);
+    let second = engine.finish(&mut flow, &verifier);
+    let used = idle_calls.load(Ordering::SeqCst) - before;
+    assert_eq!(second.str_at("error_code"), Some("timeout"));
+    assert_eq!(second.bool_at("retryable"), Some(true));
+    assert!(
+        used <= 2,
+        "completed auth window renewal must stay short, used {used} idle polls"
+    );
+}
+
+#[test]
+fn login_retryable_status_codes_match_spec() {
+    use nx_desktop::login::retryable_code;
+    for code in [
+        Json::from("network"),
+        Json::from("timeout"),
+        Json::Int(429),
+        Json::Int(500),
+        Json::Int(502),
+        Json::Int(503),
+        Json::Int(504),
+    ] {
+        assert!(retryable_code(&code), "expected retryable: {code:?}");
+    }
+    for code in [
+        Json::from("429"),
+        Json::from("500"),
+        Json::from("502"),
+        Json::from("503"),
+        Json::from("504"),
+        Json::from("400"),
+        Json::Int(400),
+        Json::Int(401),
+        Json::Int(403),
+        Json::Int(404),
+        Json::Int(501),
+        Json::Int(505),
+        Json::Float(500.5),
+        Json::Null,
+    ] {
+        assert!(!retryable_code(&code), "expected non-retryable: {code:?}");
+    }
 }
 
 #[test]
@@ -1031,6 +1740,149 @@ impl HttpPort for ScriptedHttp {
             .unwrap()
             .pop_front()
             .ok_or_else(|| PortError::Io("no scripted response".to_owned()))
+    }
+}
+
+struct HandlerHttp {
+    requests: Arc<Mutex<Vec<HttpRequest>>>,
+    handler: Box<dyn Fn(&HttpRequest) -> HttpResponse + Send + Sync>,
+}
+
+impl HandlerHttp {
+    fn new<F>(handler: F) -> Self
+    where
+        F: Fn(&HttpRequest) -> HttpResponse + Send + Sync + 'static,
+    {
+        Self {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            handler: Box::new(handler),
+        }
+    }
+
+    fn requests(&self) -> Vec<HttpRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl HttpPort for HandlerHttp {
+    fn send(&self, request: &HttpRequest) -> Result<HttpResponse, PortError> {
+        self.requests.lock().unwrap().push(request.clone());
+        Ok((self.handler)(request))
+    }
+}
+
+#[derive(Clone)]
+struct AtomicClock {
+    monotonic: Arc<AtomicU64>,
+}
+
+impl Clock for AtomicClock {
+    fn now_unix(&self) -> i64 {
+        1_700_000_000
+    }
+
+    fn monotonic_ms(&self) -> u64 {
+        self.monotonic.load(Ordering::SeqCst)
+    }
+}
+
+struct TimeoutTrackingHttp {
+    monotonic: Arc<AtomicU64>,
+    responses: Arc<Mutex<VecDeque<HttpResponse>>>,
+    timeouts: Arc<Mutex<Vec<u64>>>,
+    advance_per_request_ms: u64,
+}
+
+impl TimeoutTrackingHttp {
+    fn next_response(&self) -> Result<HttpResponse, PortError> {
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| PortError::Io("no scripted response".to_owned()))
+    }
+}
+
+impl HttpPort for TimeoutTrackingHttp {
+    fn send(&self, _request: &HttpRequest) -> Result<HttpResponse, PortError> {
+        self.monotonic
+            .fetch_add(self.advance_per_request_ms, Ordering::SeqCst);
+        self.next_response()
+    }
+
+    fn send_with_timeout(
+        &self,
+        _request: &HttpRequest,
+        timeout_ms: u64,
+    ) -> Result<HttpResponse, PortError> {
+        self.timeouts.lock().unwrap().push(timeout_ms);
+        self.monotonic
+            .fetch_add(self.advance_per_request_ms, Ordering::SeqCst);
+        self.next_response()
+    }
+}
+
+struct ConcurrentResetHttp {
+    requests: Arc<Mutex<Vec<HttpRequest>>>,
+    barrier: Arc<std::sync::Barrier>,
+}
+
+impl ConcurrentResetHttp {
+    fn new() -> Self {
+        Self {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            barrier: Arc::new(std::sync::Barrier::new(2)),
+        }
+    }
+
+    fn requests(&self) -> Vec<HttpRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl HttpPort for ConcurrentResetHttp {
+    fn send(&self, request: &HttpRequest) -> Result<HttpResponse, PortError> {
+        self.requests.lock().unwrap().push(request.clone());
+        let account = request
+            .headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("ChatGPT-Account-Id"))
+            .map(|(_, value)| value.as_str())
+            .unwrap_or("");
+        let email = match account {
+            "acct-current" => "current@example.com",
+            "acct-other" => "other@example.com",
+            _ => "",
+        };
+        if request.method == "GET" && request.url.ends_with("/wham/usage") {
+            return Ok(response_json(
+                200,
+                &usage_body(email, account, 1_700_000_000, 100.0, 10_000),
+            ));
+        }
+        if request.method == "GET" && request.url.ends_with("/wham/rate-limit-reset-credits") {
+            self.barrier.wait();
+            let credit = if email == "current@example.com" {
+                "credit-current"
+            } else {
+                "credit-other"
+            };
+            return Ok(response_json(200, &reset_body(account, credit)));
+        }
+        if request.method == "POST"
+            && request
+                .url
+                .ends_with("/wham/rate-limit-reset-credits/consume")
+        {
+            return Ok(response_json(
+                200,
+                &Json::object([("code", Json::from("mystery"))]),
+            ));
+        }
+        Err(PortError::Io(format!(
+            "unexpected request {} {}",
+            request.method, request.url
+        )))
     }
 }
 
@@ -1891,4 +2743,125 @@ fn vault_protect_migrates_expired_plaintext_and_totp_vector() {
         parsed.exchange_url.as_deref(),
         Some("https://example.com/redeem?secret=JBSWY3DPEHPK3PXP")
     );
+}
+
+#[cfg(windows)]
+fn set_protected_sddl(path: &Path, sddl: &str) {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 4;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            descriptor: *mut *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            descriptor: *mut c_void,
+            present: *mut i32,
+            dacl: *mut *mut c_void,
+            defaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            name: *mut u16,
+            object_type: u32,
+            security_info: u32,
+            owner: *mut c_void,
+            group: *mut c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> u32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: sddl_wide is NUL-terminated and descriptor is local out storage.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_wide.as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(ok, 0);
+    let mut present = 0i32;
+    let mut defaulted = 0i32;
+    let mut dacl = std::ptr::null_mut();
+    // SAFETY: descriptor is valid until LocalFree below; outputs are locals.
+    let ok =
+        unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) };
+    assert_ne!(ok, 0);
+    let mut path_wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    path_wide.push(0);
+    // SAFETY: path_wide is NUL-terminated and descriptor owns the DACL passed in.
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            path_wide.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: descriptor is owned by this helper and freed exactly once.
+    unsafe {
+        LocalFree(descriptor);
+    }
+    assert_eq!(status, 0, "failed to set test SDDL on {}", path.display());
+}
+
+#[cfg(windows)]
+#[test]
+fn vault_protect_propagates_directory_enumeration_errors() {
+    let dir = TestDir::new("vault-enum-error");
+    let store = dir.store();
+    store.ensure_layout().unwrap();
+    let locked = store.snapshots_dir().join("locked");
+    fs::create_dir_all(&locked).unwrap();
+    set_protected_sddl(&locked, "D:P(D;;0x00000001;;;WD)(A;;FA;;;WD)");
+    let error = store
+        .protect()
+        .expect_err("directory enumeration error must propagate");
+    assert!(!error.0.is_empty());
+    set_protected_sddl(&locked, "D:P(A;;FA;;;WD)");
+    let _ = fs::remove_dir_all(&locked);
+}
+
+#[cfg(windows)]
+#[test]
+fn vault_secure_private_path_fails_closed_on_acl_error() {
+    let dir = TestDir::new("vault-acl-fail");
+    let file = dir.path().join("acl-fail.txt");
+    fs::write(&file, b"secret").unwrap();
+    set_protected_sddl(
+        &file,
+        "D:P(D;;0x00040000;;;OW)(D;;0x00040000;;;WD)(A;;FA;;;WD)",
+    );
+    let error = nx_desktop::vault_store::secure_private_path(&file)
+        .expect_err("ACL protection failure must be reported");
+    assert!(!error.0.is_empty());
+    let _ = fs::remove_file(&file);
+}
+
+#[cfg(windows)]
+#[test]
+fn vault_secure_private_path_verifies_identity_and_acl_on_success() {
+    let dir = TestDir::new("vault-acl-ok");
+    let file = dir.path().join("private.txt");
+    fs::write(&file, b"secret").unwrap();
+    nx_desktop::vault_store::secure_private_path(&file).unwrap();
+    // A second pass must also verify the identity and read back the DACL.
+    nx_desktop::vault_store::secure_private_path(&file).unwrap();
 }
