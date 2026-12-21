@@ -1438,7 +1438,7 @@
   });
   app.addEventListener('compositionstart',event=>{if(event.target.matches('.field'))composingField=event.target;});
   app.addEventListener('compositionend',()=>{composingField=null;if(deferredSheet){deferredSheet=false;renderSheet();}});
-  if(config.demo)app.addEventListener('paste',event=>{
+  if(config.demo||window.chrome?.webview)app.addEventListener('paste',event=>{
     if(!credentialPages.has(ui.page)||!ui.binding||ui.binding.busy||ui.binding.pending||event.target.closest?.('input,textarea'))return;
     const image=[...(event.clipboardData?.files||[])].find(file=>file.type.startsWith('image/'));
     if(!image)return;

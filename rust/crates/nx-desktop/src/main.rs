@@ -43,6 +43,8 @@ fn desktop_service(root: &Path) -> Result<Service, String> {
     let cli = std::env::var_os("LOCALAPPDATA")
         .map(|local| PathBuf::from(local).join("Programs/orca/resources/bin/orca.exe"))
         .unwrap_or_default();
+    #[cfg(windows)]
+    service.enable_hotkeys();
     service.enable_bot_poll(cli);
     Ok(service)
 }
@@ -216,32 +218,30 @@ fn run(args: &[String]) -> i32 {
             }
         }
         Ok(lifecycle::AcquireOutcome::Acquired { handle, .. }) => {
-            if let StartupRoute::SetupRequired {
-                broken,
-                mode: setup_mode,
-            } = &route
-            {
-                let message = if *broken {
-                    "ChatGPTnx 的位置设置不完整，请重新打开程序完成设置。"
-                } else {
-                    "请先完成首次设置：重新打开 ChatGPTnx 并选择程序文件夹。"
+            if matches!(route, StartupRoute::SetupRequired { .. }) {
+                let Some(exe) = current_exe.clone() else {
+                    port.release(handle);
+                    return 1;
                 };
-                let _ = print_json(&Json::object([
-                    ("ok", Json::Bool(false)),
-                    ("error", Json::from("setup_required")),
-                    ("detail", Json::from(message)),
-                    ("mode", Json::from(setup_mode.name())),
-                    ("root", Json::from(root.to_string_lossy().to_string())),
-                    ("setup_required", Json::Bool(true)),
-                    ("broken", Json::Bool(*broken)),
-                    (
-                        "starts_remote_control",
-                        Json::Bool(setup_mode.starts_remote_control()),
-                    ),
-                ]));
-                eprintln!("{message}");
+                let host = DynamicWebView2Host::new().with_profile(root.join("_wip/webview2"));
+                let mut runtime = WebViewRuntime::new(host, Service::for_setup(root.clone(), exe));
+                let result = runtime.start_for_cli(
+                    &WebViewConfig {
+                        hidden: false,
+                        ..Default::default()
+                    },
+                    None::<fn(&mut DynamicWebView2Host) -> std::io::Result<()>>,
+                );
+                let restart = runtime.restart_path();
+                drop(runtime);
                 port.release(handle);
-                return 1;
+                if let Some(exe) = restart {
+                    return match restart_setup(&root, &exe) {
+                        Ok(()) => 0,
+                        Err(_) => 1,
+                    };
+                }
+                return result.unwrap_or(1);
             }
             let ack = match &mode {
                 lifecycle::StartupMode::UpdateAck { ack, token } => {
@@ -304,7 +304,14 @@ fn run(args: &[String]) -> i32 {
             };
             let error = match runtime.start_for_cli(
                 &config,
-                ack.map(|launch| move |host: &mut DynamicWebView2Host| launch.acknowledge(host)),
+                Some(move |host: &mut DynamicWebView2Host| {
+                    if let Some(launch) = ack {
+                        launch.acknowledge(host)?;
+                    }
+                    #[cfg(windows)]
+                    setup_ready::signal();
+                    Ok(())
+                }),
             ) {
                 Ok(exit_code) => {
                     port.release(handle);
@@ -348,4 +355,85 @@ fn run(args: &[String]) -> i32 {
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     std::process::ExitCode::from(run(&args) as u8)
+}
+
+// Commit the redirect only after the new panel completes its bridge handshake.
+fn restart_setup(root: &Path, exe: &Path) -> std::io::Result<()> {
+    let target = exe
+        .parent()
+        .ok_or_else(|| std::io::Error::other("invalid executable"))?;
+    if target == root {
+        return Command::new(exe).spawn().map(|_| ());
+    }
+    #[cfg(windows)]
+    setup_ready::launch(exe)?;
+    #[cfg(not(windows))]
+    Command::new(exe).spawn()?;
+    let data = Json::object([("moved_to", target.to_string_lossy().to_string().into())])
+        .to_bytes()
+        .map_err(std::io::Error::other)?;
+    nx_vault::atomic::atomic_replace(&root.join(lifecycle::LOCATION_MARKER), &data, false)
+        .map_err(std::io::Error::other)
+}
+#[cfg(windows)]
+mod setup_ready {
+    use super::*;
+    use std::io;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(sa: usize, manual: i32, initial: i32, name: *const u16) -> usize;
+        fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> usize;
+        fn SetEvent(h: usize) -> i32;
+        fn WaitForSingleObject(h: usize, ms: u32) -> u32;
+        fn CloseHandle(h: usize) -> i32;
+    }
+    struct Event(usize);
+    impl Drop for Event {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+    fn name(id: u32) -> Vec<u16> {
+        format!("Local\\ChatGPTnx-Setup-{id}")
+            .encode_utf16()
+            .chain([0])
+            .collect()
+    }
+    pub fn signal() {
+        if std::env::var_os("NX_SETUP_CHILD").is_none() {
+            return;
+        }
+        // The named event belongs to this process ID. The creator may not yet
+        // have returned from CreateProcess, so tolerate a short scheduling race.
+        for _ in 0..20 {
+            let h = unsafe { OpenEventW(2, 0, name(std::process::id()).as_ptr()) };
+            if h != 0 {
+                let event = Event(h);
+                unsafe {
+                    SetEvent(event.0);
+                }
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    pub fn launch(exe: &Path) -> io::Result<()> {
+        let mut child = Command::new(exe).env("NX_SETUP_CHILD", "1").spawn()?;
+        let h = unsafe { CreateEventW(0, 1, 0, name(child.id()).as_ptr()) };
+        if h == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let event = Event(h);
+        for _ in 0..250 {
+            if child.try_wait()?.is_some() {
+                break;
+            }
+            if unsafe { WaitForSingleObject(event.0, 100) } == 0 {
+                return Ok(());
+            }
+        }
+        Err(io::Error::other("setup handshake failed"))
+    }
 }

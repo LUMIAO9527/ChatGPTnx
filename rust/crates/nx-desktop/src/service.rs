@@ -29,9 +29,47 @@ use std::sync::Arc;
 #[cfg(windows)]
 mod auto_limit;
 pub(crate) mod bot_resume;
+mod operations;
 mod preferences;
 
 pub const IMPLEMENTED_METHODS: &[&str] = &[
+    "retry_query",
+    "dismiss_error",
+    "refresh",
+    "remove",
+    "adopt_current",
+    "choose_program_folder",
+    "keep_current_location",
+    "install_location",
+    "vault_open_exchange",
+    "authenticator_preview",
+    "authenticator_commit",
+    "authenticator_cancel",
+    "authenticator_choose",
+    "mfa_preview",
+    "mfa_choose",
+    "mfa_clipboard",
+    "mfa_commit",
+    "mfa_cancel",
+    "credential_import_choose",
+    "credential_import_save",
+    "credential_import_clear",
+    "account_export_credential",
+    "account_copy_login",
+    "account_save_login",
+    "account_import_login",
+    "account_import_credential",
+    "set_account_hotkey",
+    "set_relay_pick",
+    "cancel_relay_pick",
+    "read_usage",
+    "get_archives",
+    "restore",
+    "get_usage_all",
+    "read_usage_all",
+    "read_agent_usage",
+    "refresh_usage_scope",
+    "get_subscription",
     "set_account_meta",
     "update_account_meta",
     "read_account_clipboard",
@@ -354,6 +392,7 @@ fn report_shutdown_failure(reason: &str) {
 }
 
 pub struct Service {
+    extra: operations::Pending,
     bot_resume: Option<bot_resume::BotPoll>,
     #[cfg(windows)]
     auto_limit: Option<auto_limit::Watcher>,
@@ -546,6 +585,7 @@ impl Service {
         settings.set("relay_pick", Json::Null);
         Self {
             ports,
+            extra: Default::default(),
             bot_resume: None,
             #[cfg(windows)]
             auto_limit: None,
@@ -618,7 +658,11 @@ impl Service {
         let store = Store::new(root, codex_home).map_err(|error| error.0)?;
         store.ensure_layout().map_err(|error| error.0)?;
         store.protect().map_err(|error| error.0)?;
-        let _ = crate::vault_store::recover_transaction(&store);
+        {
+            let _guard = nx_vault::exclusive_store_lock(store.snapshots_dir())
+                .map_err(|_| "busy".to_owned())?;
+            crate::vault_store::recover_transaction(&store).map_err(|e| e.0)?;
+        }
         Ok(Self::with_ports(ports).with_store(store))
     }
 
@@ -821,6 +865,7 @@ impl Service {
             .values()
             .filter(|record| record.state == OperationState::Active)
             .count()
+            + usize::from(self.extra.operation.is_some())
     }
 
     fn chatgpt_running(&self) -> bool {
@@ -866,7 +911,10 @@ impl Service {
             ("updated", Json::Null),
             ("accounts", accounts),
             ("current", current),
-            ("operation", Json::Null),
+            (
+                "operation",
+                self.extra.operation.clone().unwrap_or(Json::Null),
+            ),
             ("switching", Json::Null),
             ("refreshing", Json::Bool(false)),
             ("background_refreshing", Json::Bool(false)),
@@ -898,23 +946,26 @@ impl Service {
                 self.login_result.clone().unwrap_or(Json::Null),
             ),
             ("update", self.update_snapshot()),
-            ("last_error", Json::Null),
-            ("last_result", Json::Null),
+            ("last_error", self.extra.error.clone().unwrap_or(Json::Null)),
+            (
+                "last_result",
+                self.extra.result.clone().unwrap_or(Json::Null),
+            ),
             ("recent_results", Json::Array(Vec::new())),
-            ("hotkeys", Json::Array(Vec::new())),
+            ("hotkeys", self.hotkey_rows()),
             ("settings", self.settings.clone()),
-            ("relay_wait", Json::Null),
+            ("relay_wait", self.relay_wait()),
             ("terminal_relay", Json::Object(Vec::new())),
             ("relay_email", Json::Null),
             ("auto_relay_email", Json::Null),
             ("relay_order", Json::Array(Vec::new())),
             ("chatgpt_running", Json::Bool(self.chatgpt_running())),
             ("pending", Json::Null),
-            ("location", Json::Null),
-            ("usage_revision", Json::Int(0)),
+            ("location", self.setup_data().unwrap_or(Json::Null)),
+            ("usage_revision", Json::Int(self.extra.usage_revision)),
             ("vault", vault),
             ("vault_error", vault_error),
-            ("mfa_pending", Json::Null),
+            ("mfa_pending", self.pending_codes()),
             (
                 "resume",
                 self.ports
@@ -1183,6 +1234,10 @@ impl Service {
         }
         let deadline = std::time::Instant::now() + budget;
         self.quitting = true;
+        #[cfg(windows)]
+        self.close_hotkeys();
+        #[cfg(windows)]
+        self.stop_queries();
         self.bot_resume.take();
         self.pauses.set_remote_input_paused(true);
         if let Some(media) = self.mobile.as_ref().and_then(|mobile| mobile.media()) {
@@ -1250,6 +1305,20 @@ impl Service {
 
     /// Dispatch one allow-listed method with already-resolved positional args.
     pub fn dispatch(&mut self, method: &str, args: &[Json]) -> Result<Json, CommandError> {
+        if self.setup_data().is_some()
+            && !matches!(
+                method,
+                "get_data"
+                    | "choose_program_folder"
+                    | "keep_current_location"
+                    | "install_location"
+                    | "quit"
+                    | "hide"
+                    | "set_panel_focus_guard"
+            )
+        {
+            return Ok(error_result("setup_required"));
+        }
         if method != "quit" {
             self.poll_mobile();
         }
@@ -1349,13 +1418,8 @@ impl Service {
             "set_panel_focus_guard" => self.set_panel_focus_guard(args),
             "hide" => self.hide(args),
             "quit" => self.quit(),
-            other => {
-                if bridge::method_spec(other).is_none() {
-                    Ok(error_result_with_method("unknown_method", other))
-                } else {
-                    Ok(error_result_with_method("unavailable_in_stage", other))
-                }
-            }
+            other if bridge::method_spec(other).is_some() => Ok(self.operation(other, args)),
+            other => Ok(error_result_with_method("unknown_method", other)),
         }
     }
 
@@ -2507,7 +2571,7 @@ impl Service {
         else {
             return Self::vault_unavailable();
         };
-        self.usage_results.insert(email.to_owned(), result.clone());
+        self.record_usage(&store, email, result.clone());
         self.bump_revision();
         result
     }

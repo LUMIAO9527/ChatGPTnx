@@ -563,7 +563,9 @@ pub fn resolve_arguments(spec: &MethodSpec, provided: &[Json]) -> Result<Vec<Jso
     let mut resolved = Vec::with_capacity(spec.params.len());
     for (index, param) in spec.params.iter().enumerate() {
         let value = if let Some(value) = provided.get(index) {
-            if !matches_type(param.ty, value) {
+            if !(matches_type(param.ty, value)
+                || param.name == "days" && value.as_str() == Some("all"))
+            {
                 return Err(ArgumentError::WrongType {
                     index,
                     name: param.name,
@@ -1078,6 +1080,7 @@ pub fn bridge_adapter_js() -> String {
       }}
     }});
   }}
+  {qr_input}
   Object.freeze(api);
   const bridge = Object.freeze({{api}});
   try {{
@@ -1132,6 +1135,7 @@ pub fn bridge_adapter_js() -> String {
   }}
 }})();
 "#,
+        qr_input = include_str!("qr_input.js"),
         marker = BRIDGE_ADAPTER_MARKER,
         names = names,
         max_request_bytes = MAX_REQUEST_BYTES

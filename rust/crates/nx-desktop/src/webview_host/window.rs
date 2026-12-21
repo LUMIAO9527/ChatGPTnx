@@ -100,6 +100,10 @@ extern "system" fn procedure(h: Ptr, m: u32, w: usize, l: isize) -> isize {
     ACTION.set(ACTION.get() | action);
     0
 }
+thread_local! {static HOTKEY:std::cell::Cell<Option<i32>>=const{std::cell::Cell::new(None)};}
+pub(super) fn take_hotkey() -> Option<i32> {
+    HOTKEY.take()
+}
 pub(super) fn messages() -> bool {
     // SAFETY: MSG is filled by PeekMessageW before use; we dispatch only
     // messages removed from this thread's queue.
@@ -108,6 +112,10 @@ pub(super) fn messages() -> bool {
         for _ in 0..96 {
             if PeekMessageW(&mut msg, null_mut(), 0, 0, 1) == 0 {
                 break;
+            }
+            if msg.msg == 0x312 && msg.hwnd.is_null() {
+                HOTKEY.set(Some(msg.w as i32));
+                continue;
             }
             if msg.msg == 0x12 {
                 return false;

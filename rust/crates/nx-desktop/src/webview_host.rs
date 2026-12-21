@@ -288,7 +288,11 @@ pub fn inject_bridge_adapter(html: &str) -> String {
     if html.contains(BRIDGE_ADAPTER_MARKER) {
         return html.to_owned();
     }
-    let block = format!("<script>{}</script>", bridge::bridge_adapter_js());
+    let block = format!(
+        "<script>{}</script><script>{}</script>",
+        include_str!("../../../../src/ui/vendor/jsQR.js"),
+        bridge::bridge_adapter_js()
+    );
     match html.find("</head>") {
         Some(index) => {
             let mut output = String::with_capacity(html.len() + block.len());
@@ -433,7 +437,8 @@ impl<H: WebViewHost> WebViewRuntime<H> {
     ) -> Result<i32, WebViewError> {
         let outcome = (|| {
             self.create(config)?;
-            self.navigate_desktop(None)?;
+            let setup = self.bridge.service().setup_data();
+            self.navigate_desktop(setup.as_ref())?;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
             while self.host.needs_handshake() {
                 if std::time::Instant::now() >= deadline || !self.host.pump()? {
@@ -480,6 +485,9 @@ impl<H: WebViewHost> WebViewRuntime<H> {
         &self.host
     }
 
+    pub fn restart_path(&self) -> Option<std::path::PathBuf> {
+        self.bridge.service().restart_path()
+    }
     pub fn host_mut(&mut self) -> &mut H {
         &mut self.host
     }
@@ -499,6 +507,10 @@ impl<H: WebViewHost> WebViewRuntime<H> {
     /// Process queued mobile work on the same thread as bridge commands.
     pub fn poll_background(&mut self) {
         if !self.destroyed {
+            #[cfg(windows)]
+            if let Some(id) = window::take_hotkey() {
+                self.bridge.service_mut().handle_hotkey(id)
+            }
             self.bridge.service_mut().poll_bot_resume();
             self.bridge.service_mut().poll_mobile();
         }

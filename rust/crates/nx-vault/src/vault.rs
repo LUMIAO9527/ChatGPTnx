@@ -323,6 +323,29 @@ impl Vault {
     }
 
     pub fn put(&mut self, email: Option<&str>, input: PutInput) -> Result<Entry> {
+        let previous = self.entries.clone();
+        let result = self
+            .stage(email, input)
+            .and_then(|entry| self.save().map(|_| entry));
+        if result.is_err() {
+            self.entries = previous;
+        }
+        result
+    }
+
+    pub fn put_many(&mut self, changes: Vec<(String, PutInput)>) -> Result<()> {
+        let previous = self.entries.clone();
+        let result = changes
+            .into_iter()
+            .try_for_each(|(email, input)| self.stage(Some(&email), input).map(|_| ()))
+            .and_then(|_| self.save());
+        if result.is_err() {
+            self.entries = previous;
+        }
+        result
+    }
+
+    fn stage(&mut self, email: Option<&str>, input: PutInput) -> Result<Entry> {
         let clean_email = clean_email(email)?;
         let key = clean_email.to_lowercase();
         let current = self.entries.get(&key).cloned();
@@ -401,17 +424,6 @@ impl Vault {
             },
         };
         self.entries.insert(key.clone(), entry.clone());
-        if let Err(error) = self.save() {
-            match current {
-                Some(previous) => {
-                    self.entries.insert(key, previous);
-                }
-                None => {
-                    self.entries.remove(&key);
-                }
-            }
-            return Err(error);
-        }
         Ok(entry)
     }
 

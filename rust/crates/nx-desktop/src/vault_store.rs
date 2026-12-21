@@ -2035,10 +2035,20 @@ impl BackupSession {
 
 const TRANSFER_JOURNAL: &str = "transfer-transaction.json";
 
-fn commit_transaction(store: &Store, writes: &[(PathBuf, Vec<u8>)]) -> Result<()> {
+pub(crate) fn commit_transaction(store: &Store, writes: &[(PathBuf, Vec<u8>)]) -> Result<()> {
+    commit_changes(store, writes, None)
+}
+pub(crate) fn commit_changes(
+    store: &Store,
+    writes: &[(PathBuf, Vec<u8>)],
+    remove: Option<&Path>,
+) -> Result<()> {
+    if store.data_dir().join(TRANSFER_JOURNAL).exists() {
+        return Err(VaultError::new("请先恢复未完成的事务"));
+    }
     let mut entries = Vec::new();
-    let mut previous: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
-    for (target, _) in writes {
+
+    for target in writes.iter().map(|(p, _)| p.as_path()).chain(remove) {
         let safe = atomic::assert_safe_path(target)?;
         let relative = safe
             .strip_prefix(&store.root)
@@ -2055,38 +2065,24 @@ fn commit_transaction(store: &Store, writes: &[(PathBuf, Vec<u8>)]) -> Result<()
             ("path", Json::from(relative)),
             ("old", Json::from(old)),
         ]));
-        previous.push((safe, old_bytes));
     }
     let journal_path = store.data_dir().join(TRANSFER_JOURNAL);
     let journal = Json::object([("schema", Json::Int(1)), ("entries", Json::Array(entries))]);
     store.write_raw_private(&journal_path, &dump_document(&journal)?)?;
-    let mut written: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
-    for ((target, data), (safe, old)) in writes.iter().zip(previous) {
+    for (target, data) in writes {
         if let Err(error) = store.write_raw_private(target, data) {
-            for (path, bytes) in written.into_iter().rev() {
-                let _ = restore_old(&path, bytes);
-            }
-            let _ = restore_old(&safe, old);
-            let _ = fs::remove_file(&journal_path);
+            recover_transaction(store)?;
             return Err(error);
         }
-        written.push((safe, old));
     }
-    let _ = fs::remove_file(&journal_path);
+    if let Some(path) = remove {
+        if let Err(error) = store.remove_if_exists(path) {
+            recover_transaction(store)?;
+            return Err(error);
+        }
+    }
+    store.remove_if_exists(&journal_path)?;
     Ok(())
-}
-
-fn restore_old(path: &Path, old: Option<Vec<u8>>) -> Result<()> {
-    match old {
-        Some(bytes) => {
-            atomic::atomic_replace(path, &bytes, true)?;
-            Ok(())
-        }
-        None => {
-            let _ = fs::remove_file(path);
-            Ok(())
-        }
-    }
 }
 
 pub fn recover_transaction(store: &Store) -> Result<()> {
@@ -2135,7 +2131,7 @@ pub fn recover_transaction(store: &Store) -> Result<()> {
         }
         match entry.get("old") {
             None | Some(Json::Null) => {
-                let _ = fs::remove_file(&target);
+                store.remove_if_exists(&target)?;
             }
             Some(Json::Str(encoded)) => {
                 let old =
@@ -2145,7 +2141,7 @@ pub fn recover_transaction(store: &Store) -> Result<()> {
             Some(_) => return Err(VaultError::new("导入恢复记录不完整")),
         }
     }
-    let _ = fs::remove_file(&safe);
+    store.remove_if_exists(&safe)?;
     Ok(())
 }
 

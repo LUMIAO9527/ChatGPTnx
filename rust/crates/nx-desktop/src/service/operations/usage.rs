@@ -1,0 +1,450 @@
+use super::*;
+use crate::quota_net::{resume_policy_at, QueryMode};
+use std::collections::{BTreeMap, HashSet};
+pub(super) fn day(timestamp: i64) -> String {
+    // Proleptic Gregorian civil date, with the Unix epoch as day zero.
+    let z = timestamp.div_euclid(86400) + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+fn count(v: &Json) -> Option<u64> {
+    v.as_str()
+        .and_then(|s| s.parse().ok())
+        .or_else(|| v.as_i64()?.try_into().ok())
+}
+pub(super) fn key(s: &Store, email: &str) -> Option<String> {
+    let raw = if s.current_account().as_deref() == Some(email) {
+        s.read_live_raw()
+    } else {
+        s.read_snapshot(email)
+    }
+    .ok()?;
+    crate::vault_store::credential_identity_key(&raw, email).ok()
+}
+fn cached(v: &Json) -> Json {
+    let mut clean = Json::Object(vec![]);
+    for k in [
+        "ok",
+        "source",
+        "scope",
+        "fetched_at",
+        "attempted_at",
+        "identity_key",
+    ] {
+        if let Some(x @ (Json::Int(_) | Json::Bool(_) | Json::Str(_) | Json::Float(_))) = v.get(k) {
+            clean.set(k, x.clone())
+        }
+    }
+    let mut summary = Json::Object(vec![]);
+    for k in [
+        "lifetimeTokens",
+        "peakDailyTokens",
+        "longestRunningTurnSec",
+        "currentStreakDays",
+        "longestStreakDays",
+    ] {
+        if let Some(n) = v.get("summary").and_then(|s| s.get(k)).and_then(count) {
+            summary.set(k, n.to_string().into())
+        }
+    }
+    clean.set("summary", summary);
+    clean.set(
+        "dailyUsageBuckets",
+        Json::Array(
+            v.get("dailyUsageBuckets")
+                .and_then(Json::as_array)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|b| {
+                    let date = b.str_at("startDate")?;
+                    if date.len() != 10 || !date.bytes().all(|c| c.is_ascii_digit() || c == b'-') {
+                        return None;
+                    }
+                    Some(Json::object([
+                        ("startDate", date.into()),
+                        ("tokens", count(b.get("tokens")?)?.to_string().into()),
+                    ]))
+                })
+                .collect(),
+        ),
+    );
+    clean
+}
+impl Service {
+    fn activity(&self, s: &Store, days: i64, scope: Option<&str>) -> Result<Json> {
+        let now = self.ports.clock.now_unix();
+        let all = days == i64::MAX;
+        let days = if all {
+            now.div_euclid(86400) + 1
+        } else {
+            days.clamp(1, 3650)
+        };
+        let start = day(now - (days - 1) * 86400);
+        let end = day(now);
+        let state = raw_state(s)?;
+        let mut rows = vec![];
+        let mut seen = HashSet::new();
+        let mut sum = 0u128;
+        let mut included = 0usize;
+        let mut dates = BTreeMap::<String, (u128, usize)>::new();
+        for account in self.public_accounts().as_array().unwrap_or_default() {
+            let email = account.str_at("email").ok_or("invalid_account")?;
+            if scope.is_some_and(|v| v != email) {
+                continue;
+            }
+            let id = key(s, email).unwrap_or_else(|| format!("email:{email}"));
+            let mut value = self
+                .usage_results
+                .get(email)
+                .or_else(|| state.get("usage")?.get(email))
+                .map(cached)
+                .unwrap_or(Json::Null);
+            let duplicate = !seen.insert(id.clone());
+            let status = if duplicate {
+                "duplicate"
+            } else if value == Json::Null {
+                "pending"
+            } else if value.str_at("identity_key") != Some(&id) {
+                value = Json::Null;
+                "identity_changed"
+            } else if value.bool_at("ok") != Some(true)
+                || value.str_at("source") != Some("account/usage/read")
+            {
+                "unavailable"
+            } else if value
+                .get_path(&["summary", "lifetimeTokens"])
+                .and_then(count)
+                .is_none()
+            {
+                "missing_total"
+            } else {
+                "ready"
+            };
+            let mut subtotal = 0u128;
+            let mut n = 0usize;
+            let tokens = value
+                .get_path(&["summary", "lifetimeTokens"])
+                .and_then(count);
+            if status == "ready" {
+                sum += tokens.unwrap_or_default() as u128;
+                included += 1
+            }
+            if matches!(status, "ready" | "missing_total") {
+                let mut unique = HashSet::new();
+                for b in value
+                    .get("dailyUsageBuckets")
+                    .and_then(Json::as_array)
+                    .unwrap_or_default()
+                {
+                    let date = b.str_at("startDate").unwrap_or("");
+                    if date < start.as_str() || date > end.as_str() || !unique.insert(date) {
+                        continue;
+                    }
+                    let amount = b.get("tokens").and_then(count).unwrap_or_default() as u128;
+                    let e = dates.entry(date.to_owned()).or_default();
+                    e.0 += amount;
+                    e.1 += 1;
+                    subtotal += amount;
+                    n += 1;
+                }
+            }
+            rows.push(Json::object([
+                ("email", email.into()),
+                ("alias", account.str_at("alias").unwrap_or("").into()),
+                ("plan", account.str_at("plan").unwrap_or("unknown").into()),
+                ("status", status.into()),
+                ("identity_key", id.into()),
+                ("included", (status == "ready").into()),
+                ("tokens", tokens.map(|n| n.to_string()).into()),
+                ("period_days", n.into()),
+                (
+                    "period_tokens",
+                    (n > 0).then(|| subtotal.to_string()).into(),
+                ),
+                (
+                    "fetched_at",
+                    value.get("fetched_at").cloned().unwrap_or(Json::Null),
+                ),
+                ("usage", value),
+            ]))
+        }
+        let total = dates.values().map(|e| e.0).sum::<u128>();
+        let complete =
+            !all && dates.len() == days as usize && dates.values().all(|e| e.1 == seen.len());
+        // For all-time reports the first observed day, not the scan lower
+        // bound, determines the length of the chart.
+        let span = if all {
+            dates.keys().next().map_or(0, |first| {
+                let (mut lo, mut hi) = (0, days - 1);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if day(now - mid * 86400).as_str() > first.as_str() {
+                        lo = mid + 1
+                    } else {
+                        hi = mid
+                    }
+                }
+                lo + 1
+            })
+        } else {
+            days
+        };
+        let period = Json::object([
+            ("days", if all { "all".into() } else { days.into() }),
+            (
+                "start",
+                if all {
+                    dates.keys().next().cloned().into()
+                } else {
+                    start.into()
+                },
+            ),
+            ("end", end.into()),
+            ("span_days", span.into()),
+            ("complete", complete.into()),
+            (
+                "recorded_tokens",
+                (!dates.is_empty()).then(|| total.to_string()).into(),
+            ),
+        ]);
+        let daily = dates
+            .into_iter()
+            .map(|(date, (tokens, n))| {
+                Json::object([
+                    ("date", date.into()),
+                    ("tokens", tokens.to_string().into()),
+                    ("accounts", n.into()),
+                    ("complete", (n == seen.len()).into()),
+                ])
+            })
+            .collect();
+        Ok(Json::object([
+            ("ok", true.into()),
+            ("source", "account/usage/read".into()),
+            ("scope", "chatgpt_account_activity".into()),
+            ("rows", Json::Array(rows)),
+            ("daily", Json::Array(daily)),
+            ("period", period),
+            (
+                "total_tokens",
+                (included > 0).then(|| sum.to_string()).into(),
+            ),
+            ("unique_accounts", seen.len().into()),
+            ("included_accounts", included.into()),
+            (
+                "total_complete",
+                (included > 0 && seen.len() == included).into(),
+            ),
+            ("generated_at", now.into()),
+        ]))
+    }
+    pub(super) fn usage_operation(
+        &mut self,
+        s: &Store,
+        m: &str,
+        args: &[Json],
+        email: &str,
+    ) -> Result<Json> {
+        let mut out = ok();
+        let now = self.ports.clock.now_unix();
+        if m == "dismiss_error" {
+            if self.extra.error.as_ref().and_then(|e| e.str_at("id")) == Some(email) {
+                self.extra.error = None
+            }
+            return Ok(out);
+        }
+        let days = if args.first().and_then(Json::as_str) == Some("all") {
+            i64::MAX
+        } else {
+            args.first().and_then(Json::as_i64).unwrap_or(30)
+        };
+        if m == "read_usage_all" {
+            return self.activity(s, days, None);
+        }
+        if m == "read_agent_usage" {
+            let mut report = self.cached_agent_usage();
+            if report
+                .get("rows")
+                .and_then(Json::as_array)
+                .is_none_or(|a| a.is_empty())
+            {
+                report = self.extra.logs.read(
+                    s,
+                    if days == i64::MAX {
+                        now.div_euclid(86400) + 1
+                    } else {
+                        days.clamp(1, 3650)
+                    },
+                    now,
+                    args.get(3) == Some(&Json::Bool(true)),
+                    self.ports.process.usage_home(),
+                );
+            }
+            let platform = args.get(1).and_then(Json::as_str).unwrap_or("all");
+            let scope = args.get(2).and_then(Json::as_str);
+            if let Some(rows) = report.get("rows").and_then(Json::as_array) {
+                report.set(
+                    "rows",
+                    Json::Array(
+                        rows.iter()
+                            .filter(|r| {
+                                (platform == "all" || r.str_at("platform") == Some(platform))
+                                    && scope.is_none_or(|v| {
+                                        r.str_at("email") == Some(v)
+                                            || r.str_at("account") == Some(v)
+                                    })
+                            })
+                            .cloned()
+                            .collect(),
+                    ),
+                )
+            }
+            if platform != "all" || scope.is_some() {
+                let mut stats = Json::Object(vec![]);
+                if scope.is_none() {
+                    if let Some(value) = report.get("stats").and_then(|v| v.get(platform)) {
+                        stats.set(platform, value.clone())
+                    }
+                }
+                if let Some(email) = scope {
+                    if let Some(mut summary) = key(s, email)
+                        .and_then(|k| report.get_path(&["stats", "codex_accounts", &k]))
+                        .filter(|_| matches!(platform, "codex" | "all"))
+                        .cloned()
+                    {
+                        stats.set("codex", summary.clone());
+                        summary.set("platform", "codex".into());
+                        summary.set("email", email.into());
+                        summary.set("id", format!("agent:codex:{email}").into());
+                        summary.set("included", true.into());
+                        report.set("rows", Json::Array(vec![summary]));
+                    }
+                }
+                report.set("stats", stats);
+                report.set("costs", Json::Array(vec![]));
+                report.remove("device_usage");
+            }
+            if args.get(4).and_then(Json::as_bool) != Some(false)
+                && matches!(platform, "all" | "codex")
+            {
+                report.set("activity", self.activity(s, days, scope)?)
+            }
+            return Ok(report);
+        }
+        let mut accounts = s.read_accounts().map_err(|_| "accounts_unavailable")?;
+        let current = s.current_account();
+        if !email.is_empty() {
+            accounts.retain(|e| e == email);
+            if accounts.is_empty() {
+                return Err("账号不存在");
+            }
+        } else if matches!(m, "retry_query" | "get_subscription" | "read_usage") {
+            return Err("账号不存在");
+        }
+        accounts.sort_by_key(|e| Some(e) != current.as_ref());
+        if m == "read_usage" {
+            let data = self.activity(s, days, Some(email))?;
+            return Ok(data
+                .get("rows")
+                .and_then(Json::as_array)
+                .and_then(|r| r.first())
+                .and_then(|r| r.get("usage"))
+                .cloned()
+                .unwrap_or(Json::Null));
+        }
+        if m == "retry_query" {
+            resume_policy_at(
+                self.quota_state.as_ref().ok_or("policy_unavailable")?,
+                email,
+                now as f64,
+            )
+            .map_err(|_| "policy_unavailable")?;
+        }
+        if m == "get_subscription" {
+            let id = key(s, email).ok_or("invalid_login")?;
+            let previous = self.extra.subscriptions.get(email).filter(|v| {
+                v.str_at("identity_key") == Some(&id)
+                    && v.int_at("checked_at")
+                        .is_some_and(|t| (0..21600).contains(&now.saturating_sub(t)))
+            });
+            let mut value =
+                if let Some(v) = previous.filter(|_| args.get(1) != Some(&Json::Bool(true))) {
+                    v.clone()
+                } else {
+                    self.quota_net_result(|n| {
+                        n.query(
+                            email,
+                            current.as_deref() == Some(email),
+                            QueryMode::Subscription,
+                            None,
+                        )
+                    })
+                    .ok_or("network_unavailable")?
+                };
+            if value.bool_at("ok") != Some(true) {
+                return Ok(value);
+            }
+            value.set("identity_key", id.into());
+            self.extra
+                .subscriptions
+                .insert(email.to_owned(), value.clone());
+            out.set("subscription", value);
+            out.set("accepted", false.into());
+            return Ok(out);
+        }
+        #[cfg(windows)]
+        if self.bot_resume.is_some() {
+            return self.start_queries(s, m, accounts, args.first() == Some(&Json::Bool(true)));
+        }
+        let mut failed = 0usize;
+        let count = accounts.len() * if m == "refresh_usage_scope" { 2 } else { 1 };
+        for name in accounts {
+            if matches!(m, "get_usage_all" | "refresh_usage_scope") {
+                let force = m == "refresh_usage_scope" || args.first() == Some(&Json::Bool(true));
+                let v = self.get_usage(&[Json::from(&name), force.into()]);
+                if v.bool_at("ok") == Some(false) {
+                    failed += 1
+                }
+            }
+            if m != "get_usage_all" {
+                let result = self.refresh_one(&[Json::from(&name)]);
+                if result.bool_at("ok") == Some(false) {
+                    failed += 1;
+                    self.extra.error = Some(Json::object([
+                        ("id", token()?.into()),
+                        ("email", name.into()),
+                        ("message", "额度查询失败".into()),
+                    ]))
+                }
+            }
+        }
+        out.set("accepted", false.into());
+        if failed > 0 && failed == count {
+            return Err("查询失败");
+        }
+        out.set("failed", failed.into());
+        Ok(out)
+    }
+    pub(in crate::service) fn record_usage(&mut self, s: &Store, email: &str, mut value: Json) {
+        if value.bool_at("ok") != Some(true) {
+            return;
+        }
+        let Some(id) = key(s, email) else { return };
+        value.set("identity_key", id.into());
+        let _ = update_state(s, |state| {
+            let mut usage = state.get("usage").cloned().unwrap_or(Json::Object(vec![]));
+            usage.set(email, value.clone());
+            state.set("usage", usage);
+            Ok(())
+        });
+        self.usage_results.insert(email.to_owned(), value);
+        self.extra.usage_revision += 1;
+    }
+}

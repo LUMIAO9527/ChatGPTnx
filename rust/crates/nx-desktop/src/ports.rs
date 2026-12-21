@@ -186,6 +186,15 @@ impl Files for FakeFiles {
 /// these injected hooks to exercise a fake `app-server` without any live
 /// process; `NativeProcess` provides the real Windows implementation.
 pub trait ProcessPort {
+    fn usage_home(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+    fn choose_paths(&self, _kind: &str, _name: &str) -> Result<Vec<std::path::PathBuf>, PortError> {
+        Err(PortError::Unavailable)
+    }
+    fn open_exchange(&self, _url: &str) -> Result<(), PortError> {
+        Err(PortError::Unavailable)
+    }
     fn desktop_turn_owner(&self, _pid: u32, _started: i64, _thread: &str, _turn: &str) -> bool {
         false
     }
@@ -585,8 +594,24 @@ fn locate_codex_on_path() -> Result<PathBuf, PortError> {
 
 #[cfg(windows)]
 mod clipboard;
+#[cfg(windows)]
+mod dialogs;
 
 impl ProcessPort for NativeProcess {
+    fn usage_home(&self) -> Option<std::path::PathBuf> {
+        std::env::var_os("USERPROFILE").map(Into::into)
+    }
+    #[cfg(windows)]
+    fn choose_paths(&self, kind: &str, name: &str) -> Result<Vec<std::path::PathBuf>, PortError> {
+        dialogs::choose(kind, name)
+    }
+    #[cfg(windows)]
+    fn open_exchange(&self, url: &str) -> Result<(), PortError> {
+        if !url.starts_with("https://") || url.contains(['"', '\r', '\n', '\0']) {
+            return Err(PortError::Unavailable);
+        }
+        open_default_browser_url(url)
+    }
     fn desktop_turn_owner(&self, pid: u32, started: i64, thread: &str, turn: &str) -> bool {
         crate::desktop_resume::desktop_runtime(pid, started)
             && crate::desktop_resume::no_orca(&crate::OrcaRead::system(), thread, turn)

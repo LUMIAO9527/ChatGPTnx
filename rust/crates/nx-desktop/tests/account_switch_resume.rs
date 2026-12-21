@@ -4393,3 +4393,346 @@ fn retired_bot_can_replace_completed_turn_but_never_resume_cancelled_turn() {
         assert_eq!(cli.send_calls().len(), usize::from(!cancelled));
     }
 }
+
+struct FileChoice(PathBuf);
+impl ProcessPort for FileChoice {
+    fn chatgpt_running(&self) -> Result<bool, PortError> {
+        Ok(false)
+    }
+    fn running_names(&self) -> Result<Vec<String>, PortError> {
+        Ok(vec![])
+    }
+    fn choose_paths(&self, _: &str, _: &str) -> Result<Vec<PathBuf>, PortError> {
+        Ok(vec![self.0.clone()])
+    }
+}
+fn rpc(s: &mut Service, m: &str, args: &[Json]) -> Json {
+    s.dispatch(m, args).unwrap()
+}
+#[test]
+fn native_account_operations() {
+    let f = build_fixture("native-roster", true, false);
+    f.store
+        .write_snapshot("a@example.com", &f.source_raw)
+        .unwrap();
+    let mut s = Service::new().with_store(f.store.clone());
+    let a = Json::from("a@example.com");
+    let b = Json::from("b@example.com");
+    for (m, args, expected) in [
+        ("remove", vec![a.clone()], false),
+        ("restore", vec!["../auth.json".into()], false),
+        (
+            "set_account_hotkey",
+            vec![a.clone(), "ctrl+alt+2".into()],
+            false,
+        ),
+        (
+            "set_account_hotkey",
+            vec![a.clone(), "ctrl+shift+5".into()],
+            true,
+        ),
+        ("set_relay_pick", vec![a], false),
+        ("set_relay_pick", vec![b.clone()], true),
+        ("cancel_relay_pick", vec![b.clone()], true),
+        ("set_relay_pick", vec![b.clone()], true),
+        ("remove", vec![b], true),
+    ] {
+        let v = rpc(&mut s, m, &args);
+        assert_eq!(
+            v.bool_at("ok"),
+            Some(expected),
+            "{m} {:?}",
+            v.str_at("error")
+        );
+    }
+    assert_eq!(
+        s.get_data(false).get_path(&["settings", "relay_pick"]),
+        Some(&Json::Null)
+    );
+    let list = rpc(&mut s, "get_archives", &[]);
+    let k = list.as_array().unwrap()[0].get("key").unwrap().clone();
+    assert_eq!(rpc(&mut s, "restore", &[k]).bool_at("ok"), Some(true));
+    assert_eq!(f.store.read_accounts().unwrap().len(), 2);
+}
+#[test]
+fn native_import_review_and_commit() {
+    let f = build_fixture("native-import", true, false);
+    f.store
+        .write_snapshot("a@example.com", &f.source_raw)
+        .unwrap();
+    let path = f.store.root().join("test.json");
+    fs::write(
+        &path,
+        make_auth("c@example.com", "ws-c", "sub-c", "user-c", "sample"),
+    )
+    .unwrap();
+    let mut ports = Ports::headless();
+    ports.process = Box::new(FileChoice(path));
+    let mut s = Service::with_ports(ports).with_store(f.store.clone());
+    let review = rpc(&mut s, "credential_import_choose", &[]);
+    assert!(!review.to_compact().unwrap().contains("refresh-sample"));
+    assert_eq!(review.get("accounts").unwrap().as_array().unwrap().len(), 1);
+    assert_eq!(
+        rpc(&mut s, "credential_import_save", &[]).int_at("added"),
+        Some(1)
+    );
+    assert_eq!(
+        rpc(&mut s, "credential_import_save", &[]).bool_at("ok"),
+        Some(false)
+    );
+    assert_eq!(f.store.read_accounts().unwrap().len(), 3);
+}
+#[test]
+fn native_otp_preview_and_confirmation() {
+    let f = build_fixture("native-otp", true, false);
+    f.store
+        .write_snapshot("a@example.com", &f.source_raw)
+        .unwrap();
+    let mut s = Service::new().with_store(f.store.clone());
+    let email = Json::from("a@example.com");
+    let preview = rpc(
+        &mut s,
+        "authenticator_preview",
+        &[Json::object([(
+            "text",
+            "otpauth://totp/OpenAI:a%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=OpenAI".into(),
+        )])],
+    );
+    assert!(!preview.to_compact().unwrap().contains("JBSWY"));
+    let selected = Json::object([("id", "0".into()), ("email", email.clone())]);
+    let payload = Json::object([
+        ("token", preview.get("token").unwrap().clone()),
+        ("selections", Json::Array(vec![selected])),
+    ]);
+    assert_eq!(
+        rpc(
+            &mut s,
+            "authenticator_commit",
+            std::slice::from_ref(&payload)
+        )
+        .int_at("imported"),
+        Some(1)
+    );
+    assert_eq!(
+        rpc(&mut s, "authenticator_commit", &[payload]).bool_at("ok"),
+        Some(false)
+    );
+    let preview = rpc(
+        &mut s,
+        "mfa_preview",
+        &[Json::object([
+            ("email", email.clone()),
+            ("secret", "JBSWY3DPEHPK3PXP".into()),
+        ])],
+    );
+    assert_eq!(preview.str_at("code").unwrap().len(), 6);
+    let mut p = Json::object([
+        ("email", email),
+        ("token", preview.get("token").unwrap().clone()),
+    ]);
+    assert_eq!(
+        rpc(&mut s, "mfa_commit", &[p.clone()]).bool_at("ok"),
+        Some(false)
+    );
+    p.set("confirmed", true.into());
+    assert_eq!(rpc(&mut s, "mfa_commit", &[p]).bool_at("ok"), Some(true));
+}
+#[test]
+fn native_location_rejects_arbitrary_folder_and_existing_files() {
+    let dir = TestDir::new("setup");
+    let exe = dir.path().join("ChatGPTnx.exe");
+    fs::write(&exe, b"fixture").unwrap();
+    let mut s = Service::for_setup(dir.path().to_owned(), exe);
+    let target = dir.path().join("ChatGPTnx");
+    let arg = Json::from(target.to_string_lossy().to_string());
+    assert_eq!(
+        rpc(&mut s, "install_location", &["invalid".into()]).bool_at("ok"),
+        Some(false)
+    );
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("existing"), b"preserve").unwrap();
+    assert_eq!(
+        rpc(&mut s, "install_location", &[arg]).bool_at("ok"),
+        Some(false)
+    );
+    assert_eq!(fs::read(target.join("existing")).unwrap(), b"preserve");
+    assert_eq!(
+        rpc(&mut s, "keep_current_location", &[]).bool_at("ok"),
+        Some(true)
+    );
+}
+
+#[test]
+fn native_usage_filters_stale_identity_and_deduplicates_rollouts() {
+    let f = build_fixture("native-usage", true, false);
+    f.store
+        .write_snapshot("a@example.com", &f.source_raw)
+        .unwrap();
+    let id =
+        nx_desktop::vault_store::credential_identity_key(&f.source_raw, "a@example.com").unwrap();
+    let usage = Json::object([
+        ("identity_key", id.into()),
+        ("source", "account/usage/read".into()),
+        ("ok", true.into()),
+        (
+            "summary",
+            Json::object([("lifetimeTokens", "9007199254740993".into())]),
+        ),
+        (
+            "dailyUsageBuckets",
+            Json::Array(vec![Json::object([
+                ("startDate", "2023-11-14".into()),
+                ("tokens", 100.into()),
+            ])]),
+        ),
+    ]);
+    let state = Json::object([(
+        "usage",
+        Json::object([("a@example.com", usage.clone()), ("b@example.com", usage)]),
+    )]);
+    f.store
+        .write_raw_private(&f.store.state_path(), &state.to_bytes().unwrap())
+        .unwrap();
+    let sessions = f.codex_home.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let line = r#"{"timestamp":"2023-11-14T15:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":45},"last_token_usage":{"input_tokens":40,"cached_input_tokens":30,"output_tokens":5,"total_tokens":45}}}}"#;
+    fs::write(
+        sessions.join("rollout-test.jsonl"),
+        format!(
+            "{}\n{line}\n{line}\n",
+            r#"{"type":"session_meta","payload":{"user_id":"sub-source","account_id":"ws-source"}}"#
+        ),
+    )
+    .unwrap();
+    let mut ports = Ports::headless();
+    ports.clock = Box::new(FakeClock::new(1700000000));
+    let mut s = Service::with_ports(ports).with_store(f.store.clone());
+    let spec = nx_desktop::bridge::method_spec("read_usage_all").unwrap();
+    let args = nx_desktop::bridge::resolve_arguments(spec, &["all".into()]).unwrap();
+    assert_eq!(
+        rpc(&mut s, "read_usage_all", &args)
+            .get("period")
+            .unwrap()
+            .str_at("days"),
+        Some("all")
+    );
+    assert_eq!(
+        rpc(&mut s, "read_usage_all", &args)
+            .get("period")
+            .unwrap()
+            .int_at("span_days"),
+        Some(1)
+    );
+    let report = rpc(&mut s, "read_usage_all", &[1.into()]);
+    assert_eq!(report.str_at("total_tokens"), Some("9007199254740993"));
+    assert_eq!(
+        report.get("period").unwrap().str_at("recorded_tokens"),
+        Some("100")
+    );
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let report = rpc(&mut s, "read_agent_usage", &[1.into()]);
+        if report.bool_at("scanning") != Some(true) {
+            assert_eq!(
+                report
+                    .get_path(&["stats", "codex", "tokens"])
+                    .and_then(Json::as_str),
+                Some("45")
+            );
+            break;
+        }
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let scoped = rpc(
+        &mut s,
+        "read_agent_usage",
+        &[1.into(), "codex".into(), "a@example.com".into()],
+    );
+    assert_eq!(
+        scoped
+            .get_path(&["stats", "codex", "tokens"])
+            .and_then(Json::as_str),
+        Some("45")
+    );
+    let other = rpc(
+        &mut s,
+        "read_agent_usage",
+        &[1.into(), "codex".into(), "b@example.com".into()],
+    );
+    assert!(other.get_path(&["stats", "codex"]).is_none());
+}
+#[test]
+fn native_import_rechecks_after_review() {
+    let f = build_fixture("native-recheck", true, false);
+    let raw = make_auth("c@example.com", "ws-c", "sub-c", "user-c", "sample");
+    let path = f.store.root().join("test.json");
+    fs::write(&path, &raw).unwrap();
+    let mut ports = Ports::headless();
+    ports.process = Box::new(FileChoice(path));
+    let mut s = Service::with_ports(ports).with_store(f.store.clone());
+    assert_eq!(
+        rpc(&mut s, "credential_import_choose", &[]).bool_at("ok"),
+        Some(true)
+    );
+    f.store.write_snapshot("c@example.com", &raw).unwrap();
+    let fingerprint = f.store.snapshot_raw_fingerprint("c@example.com");
+    assert_eq!(
+        rpc(&mut s, "credential_import_save", &[]).bool_at("ok"),
+        Some(false)
+    );
+    assert_eq!(
+        f.store.snapshot_raw_fingerprint("c@example.com"),
+        fingerprint
+    );
+    assert_eq!(
+        rpc(&mut s, "credential_import_clear", &[]).bool_at("ok"),
+        Some(true)
+    );
+}
+
+#[test]
+fn native_archive_replays_interrupted_move() {
+    let f = build_fixture("journal-archive", true, false);
+    let snapshot = f.store.snapshot_path("b@example.com").unwrap();
+    let old = fs::read(&snapshot).unwrap();
+    let removed = f.store.removed_dir().join("b@example.com.123.sample.json");
+    fs::create_dir_all(f.store.removed_dir()).unwrap();
+    let entry = |path: &Path, old: Json| {
+        Json::object([
+            (
+                "path",
+                path.strip_prefix(f.store.root())
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .into(),
+            ),
+            ("old", old),
+        ])
+    };
+    let journal = Json::object([
+        ("schema", 1.into()),
+        (
+            "entries",
+            Json::Array(vec![
+                entry(&removed, Json::Null),
+                entry(&snapshot, base64::encode(&old).into()),
+                entry(
+                    f.store.order_path(),
+                    base64::encode(&fs::read(f.store.order_path()).unwrap()).into(),
+                ),
+            ]),
+        ),
+    ]);
+    let path = f.store.data_dir().join("transfer-transaction.json");
+    f.store
+        .write_raw_private(&path, &journal.to_bytes().unwrap())
+        .unwrap();
+    fs::rename(&snapshot, &removed).unwrap();
+    write_accounts(&f.store, &["a@example.com"]);
+    nx_desktop::vault_store::recover_transaction(&f.store).unwrap();
+    assert!(fs::read(snapshot).unwrap() == old);
+    assert!(!removed.exists() && !path.exists());
+    assert_eq!(f.store.read_accounts().unwrap().len(), 2);
+}

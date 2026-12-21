@@ -307,7 +307,7 @@ fn registers_exactly_the_88_spec_methods_and_matches_ui_calls() {
         let spec_entry = bridge::method_spec(name).unwrap_or_else(|| panic!("missing {name}"));
         assert_eq!(spec_entry.name, name);
     }
-    assert_eq!(IMPLEMENTED_METHODS.len(), 51);
+    assert_eq!(IMPLEMENTED_METHODS.len(), METHODS.len());
     for name in IMPLEMENTED_METHODS {
         assert!(bridge::is_known_method(name));
     }
@@ -422,7 +422,7 @@ fn unknown_reflection_and_malformed_envelopes_are_rejected() {
     assert_eq!(business.get("ok").and_then(Json::as_bool), Some(false));
     assert_eq!(
         business.get("error").and_then(Json::as_str),
-        Some("unavailable_in_stage")
+        Some("store_unavailable")
     );
     assert_eq!(
         business.get("method").and_then(Json::as_str),
@@ -1573,34 +1573,7 @@ fn read_only_state_methods_and_unimplemented_unavailable_contract() {
     assert_no_secret_keys(&resume, "get_resume_details");
 
     for spec in METHODS {
-        if IMPLEMENTED_METHODS.contains(&spec.name) {
-            continue;
-        }
-        let response = call(&mut bridge, spec.name, bridge::sample_arguments(spec));
-        assert!(
-            response.get("error").is_none(),
-            "{} protocol error",
-            spec.name
-        );
-        let result = response.get("result").expect("result");
-        assert_eq!(
-            result.get("ok").and_then(Json::as_bool),
-            Some(false),
-            "{} must not fake ok:true",
-            spec.name
-        );
-        assert_eq!(
-            result.get("error").and_then(Json::as_str),
-            Some("unavailable_in_stage"),
-            "{}",
-            spec.name
-        );
-        assert_eq!(
-            result.get("method").and_then(Json::as_str),
-            Some(spec.name),
-            "{}",
-            spec.name
-        );
+        assert!(IMPLEMENTED_METHODS.contains(&spec.name), "{}", spec.name);
     }
 }
 

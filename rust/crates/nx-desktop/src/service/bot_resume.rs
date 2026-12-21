@@ -206,6 +206,10 @@ impl Service {
         }
     }
     pub(crate) fn poll_bot_resume(&mut self) -> bool {
+        #[cfg(windows)]
+        if self.poll_queries() {
+            return true;
+        }
         let options = self.resume_dispatch_options();
         if !options.enabled || options.blocked || self.login_flow.is_some() {
             return false;
