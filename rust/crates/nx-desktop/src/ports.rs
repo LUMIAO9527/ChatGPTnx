@@ -8,7 +8,9 @@
 use nx_vault::json::Json;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -18,6 +20,7 @@ pub enum PortError {
     Unavailable,
     Io(String),
     Invalid(String),
+    Timeout,
 }
 
 impl fmt::Display for PortError {
@@ -25,6 +28,7 @@ impl fmt::Display for PortError {
         match self {
             Self::Unavailable => formatter.write_str("port unavailable in this stage"),
             Self::Io(message) | Self::Invalid(message) => formatter.write_str(message),
+            Self::Timeout => formatter.write_str("port operation timed out"),
         }
     }
 }
@@ -176,9 +180,87 @@ impl Files for FakeFiles {
 }
 
 /// Process observation boundary (no shell or script launcher in this stage).
+///
+/// `locate_codex`, `spawn_app_server` and `open_login_browser` have unavailable
+/// defaults so simple test fakes keep working. The C-2b-1c login flow uses
+/// these injected hooks to exercise a fake `app-server` without any live
+/// process; `NativeProcess` provides the real Windows implementation.
 pub trait ProcessPort {
     fn chatgpt_running(&self) -> Result<bool, PortError>;
     fn running_names(&self) -> Result<Vec<String>, PortError>;
+
+    fn locate_codex(&self) -> Result<PathBuf, PortError> {
+        Err(PortError::Unavailable)
+    }
+
+    fn spawn_app_server(
+        &self,
+        _launch: &AppServerLaunch,
+    ) -> Result<Box<dyn AppServerConnection>, PortError> {
+        Err(PortError::Unavailable)
+    }
+
+    fn open_login_browser(
+        &self,
+        _request: &BrowserLaunch,
+    ) -> Result<Option<Box<dyn ChildProcess>>, PortError> {
+        Err(PortError::Unavailable)
+    }
+}
+
+/// One native `codex.exe app-server` launch request. The environment is
+/// already stripped by the login flow; no shell or `.cmd` launcher is used.
+#[derive(Clone)]
+pub struct AppServerLaunch {
+    pub codex: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub home: PathBuf,
+    pub env: Vec<(OsString, OsString)>,
+}
+
+impl AppServerLaunch {
+    pub fn env_value(&self, key: &str) -> Option<&OsStr> {
+        self.env
+            .iter()
+            .find(|(name, _)| name.to_string_lossy().eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.as_os_str())
+    }
+}
+
+/// One line-oriented JSON-RPC connection to a spawned `app-server`.
+pub trait AppServerConnection {
+    fn send_line(&mut self, line: &str) -> Result<(), PortError>;
+    /// Wait up to `timeout_ms` for one stdout line. `Ok(None)` is a normal
+    /// timeout; a closed pipe is an error.
+    fn recv_line(&mut self, timeout_ms: u64) -> Result<Option<String>, PortError>;
+    fn close(&mut self);
+}
+
+/// A browser child owned by the login flow (only private-profile browsers).
+pub trait ChildProcess {
+    fn is_exited(&mut self) -> bool;
+    fn terminate(&mut self);
+}
+
+#[derive(Clone)]
+pub struct BrowserLaunch {
+    pub url: String,
+    pub reuse_existing: bool,
+    pub profile_dir: Option<PathBuf>,
+    pub cwd: PathBuf,
+    pub env: Vec<(OsString, OsString)>,
+}
+
+impl fmt::Debug for BrowserLaunch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BrowserLaunch")
+            .field("reuse_existing", &self.reuse_existing)
+            .field("profile_dir", &self.profile_dir)
+            .field("url", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Default unavailable process implementation.
@@ -225,6 +307,279 @@ impl ProcessPort for FakeProcess {
 
     fn running_names(&self) -> Result<Vec<String>, PortError> {
         Ok(self.names.borrow().clone())
+    }
+}
+
+/// Real Windows process implementation used by native login wiring.
+///
+/// It only launches `codex.exe` directly (never a shell or `.cmd` shim) and
+/// opens browser URLs through the OS association or a private browser
+/// profile. Lifecycle/tray observation for other methods arrives later.
+pub struct NativeProcess;
+
+fn locate_codex_on_path() -> Result<PathBuf, PortError> {
+    let Some(path) = std::env::var_os("PATH") else {
+        return Err(PortError::Invalid(
+            "未找到原生 codex.exe（不支持 .cmd 回退）".to_owned(),
+        ));
+    };
+    let mut saw_cmd = false;
+    for directory in std::env::split_paths(&path) {
+        let candidate = directory.join("codex.exe");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        let shim = directory.join("codex.cmd");
+        if shim.is_file() {
+            saw_cmd = true;
+        }
+    }
+    let message = if saw_cmd {
+        "未找到原生 codex.exe（不支持 .cmd 回退）"
+    } else {
+        "未找到原生 codex.exe"
+    };
+    Err(PortError::Invalid(message.to_owned()))
+}
+
+impl ProcessPort for NativeProcess {
+    fn chatgpt_running(&self) -> Result<bool, PortError> {
+        Err(PortError::Unavailable)
+    }
+
+    fn running_names(&self) -> Result<Vec<String>, PortError> {
+        Err(PortError::Unavailable)
+    }
+
+    fn locate_codex(&self) -> Result<PathBuf, PortError> {
+        locate_codex_on_path()
+    }
+
+    fn spawn_app_server(
+        &self,
+        launch: &AppServerLaunch,
+    ) -> Result<Box<dyn AppServerConnection>, PortError> {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        let mut command = Command::new(&launch.codex);
+        command
+            .args(&launch.args)
+            .current_dir(&launch.cwd)
+            .env_clear();
+        for (key, value) in &launch.env {
+            command.env(key, value);
+        }
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|_| PortError::Io("无法启动 Codex 登录进程".to_owned()))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| PortError::Io("无法连接 Codex 登录进程".to_owned()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| PortError::Io("无法连接 Codex 登录进程".to_owned()))?;
+        let (sender, receiver) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                match line {
+                    Ok(line) => {
+                        if sender.send(line).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Box::new(NativeAppServer {
+            child: Some(child),
+            stdin: Some(stdin),
+            receiver,
+        }))
+    }
+
+    fn open_login_browser(
+        &self,
+        request: &BrowserLaunch,
+    ) -> Result<Option<Box<dyn ChildProcess>>, PortError> {
+        if request.reuse_existing {
+            #[cfg(windows)]
+            {
+                open_default_browser_url(&request.url)?;
+                return Ok(None);
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = request;
+                return Err(PortError::Unavailable);
+            }
+        }
+        let profile = request
+            .profile_dir
+            .as_ref()
+            .ok_or_else(|| PortError::Invalid("登录浏览器目录不可用".to_owned()))?;
+        let browser = locate_isolated_browser().ok_or_else(|| {
+            PortError::Invalid("请安装 Microsoft Edge 或 Google Chrome".to_owned())
+        })?;
+        use std::process::{Command, Stdio};
+        let mut command = Command::new(browser);
+        command
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--new-window")
+            .arg(&request.url)
+            .current_dir(&request.cwd)
+            .env_clear();
+        for (key, value) in &request.env {
+            command.env(key, value);
+        }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = command
+            .spawn()
+            .map_err(|_| PortError::Io("无法打开登录窗口，请重试".to_owned()))?;
+        Ok(Some(Box::new(NativeChild { child: Some(child) })))
+    }
+}
+
+fn locate_isolated_browser() -> Option<PathBuf> {
+    for relative in [
+        "Microsoft/Edge/Application/msedge.exe",
+        "Google/Chrome/Application/chrome.exe",
+    ] {
+        for key in ["ProgramFiles(x86)", "ProgramFiles", "ProgramW6432"] {
+            if let Some(base) = std::env::var_os(key) {
+                let path = PathBuf::from(&base).join(relative);
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn open_default_browser_url(url: &str) -> Result<(), PortError> {
+    use std::ffi::c_void;
+    use std::ptr::null;
+    const SW_SHOWNORMAL: i32 = 1;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show: i32,
+        ) -> *mut c_void;
+    }
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let operation = wide("open");
+    let file = wide(url);
+    // SAFETY: both UTF-16 buffers are NUL-terminated for the duration of the
+    // call and optional pointer arguments are null.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            file.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (result as isize) <= 32 {
+        return Err(PortError::Io("无法打开登录窗口，请重试".to_owned()));
+    }
+    Ok(())
+}
+
+struct NativeAppServer {
+    child: Option<std::process::Child>,
+    stdin: Option<std::process::ChildStdin>,
+    receiver: std::sync::mpsc::Receiver<String>,
+}
+
+impl AppServerConnection for NativeAppServer {
+    fn send_line(&mut self, line: &str) -> Result<(), PortError> {
+        use std::io::Write;
+        let stream = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| PortError::Io("登录进程已关闭".to_owned()))?;
+        stream
+            .write_all(line.as_bytes())
+            .and_then(|_| stream.write_all(b"\n"))
+            .and_then(|_| stream.flush())
+            .map_err(|_| PortError::Io("登录进程已关闭".to_owned()))
+    }
+
+    fn recv_line(&mut self, timeout_ms: u64) -> Result<Option<String>, PortError> {
+        match self
+            .receiver
+            .recv_timeout(std::time::Duration::from_millis(timeout_ms))
+        {
+            Ok(line) => Ok(Some(line)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(child) = self.child.as_mut() {
+                    if child.try_wait().ok().flatten().is_some() {
+                        return Err(PortError::Io("登录进程已退出".to_owned()));
+                    }
+                }
+                Ok(None)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(PortError::Io("登录进程已退出".to_owned()))
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        self.stdin.take();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+struct NativeChild {
+    child: Option<std::process::Child>,
+}
+
+impl ChildProcess for NativeChild {
+    fn is_exited(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .and_then(|child| child.try_wait().ok().flatten())
+            .is_some()
+    }
+
+    fn terminate(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 

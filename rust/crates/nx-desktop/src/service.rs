@@ -9,7 +9,10 @@
 
 use crate::assets::PRODUCT_VERSION;
 use crate::bridge;
+use crate::login::{LoginEngine, LoginFlow, LoginKind};
 use crate::ports::{empty_agent_usage_report, Ports};
+use crate::quota_net::{QuotaNet, QuotaState};
+use crate::vault_store::{BackupSession, Store};
 use nx_vault::json::Json;
 use nx_vault::settings::default_settings;
 use std::collections::HashMap;
@@ -28,6 +31,27 @@ pub const IMPLEMENTED_METHODS: &[&str] = &[
     "set_panel_focus_guard",
     "hide",
     "quit",
+    "vault_secret",
+    "vault_import",
+    "vault_forget",
+    "vault_save",
+    "vault_fill_preview",
+    "vault_fill_apply",
+    "backup_info",
+    "backup_choose",
+    "backup_unlock",
+    "backup_clear",
+    "backup_import",
+    "backup_export",
+    "add_start",
+    "add_cancel",
+    "add_finish",
+    "reauth_start",
+    "reauth_cancel",
+    "reauth_finish",
+    "consume_reset",
+    "get_usage",
+    "refresh_one",
 ];
 
 pub const MAX_TRACKED_OPERATIONS: usize = 256;
@@ -156,6 +180,14 @@ pub struct Service {
     operations: HashMap<String, OperationRecord>,
     operation_order: Vec<String>,
     last_operation_id: Option<String>,
+    store: Option<Store>,
+    backup: BackupSession,
+    login_flow: Option<LoginFlow>,
+    login_result: Option<Json>,
+    login_progress: Option<Json>,
+    quota_state: Option<QuotaState>,
+    quota_results: HashMap<String, Json>,
+    usage_results: HashMap<String, Json>,
 }
 
 impl Default for Service {
@@ -186,7 +218,52 @@ impl Service {
             operations: HashMap::new(),
             operation_order: Vec::new(),
             last_operation_id: None,
+            store: None,
+            backup: BackupSession::default(),
+            login_flow: None,
+            login_result: None,
+            login_progress: None,
+            quota_state: None,
+            quota_results: HashMap::new(),
+            usage_results: HashMap::new(),
         }
+    }
+
+    /// Attach an opened credential store and its shared quota state.
+    pub fn with_store(mut self, store: Store) -> Self {
+        self.quota_state = Some(QuotaState::new(store.clone()));
+        self.store = Some(store);
+        self
+    }
+
+    /// Open and protect a credential store, failing closed on any startup
+    /// protection/verification error.
+    pub fn open(
+        root: impl AsRef<std::path::Path>,
+        codex_home: impl AsRef<std::path::Path>,
+        ports: Ports,
+    ) -> Result<Self, String> {
+        let store = Store::new(root, codex_home).map_err(|error| error.0)?;
+        store.ensure_layout().map_err(|error| error.0)?;
+        store.protect().map_err(|error| error.0)?;
+        let _ = crate::vault_store::recover_transaction(&store);
+        Ok(Self::with_ports(ports).with_store(store))
+    }
+
+    pub fn store(&self) -> Option<&Store> {
+        self.store.as_ref()
+    }
+
+    pub fn login_flow(&mut self) -> Option<&mut LoginFlow> {
+        self.login_flow.as_mut()
+    }
+
+    pub fn login_result(&self) -> Option<&Json> {
+        self.login_result.as_ref()
+    }
+
+    pub fn backup_session(&self) -> &BackupSession {
+        &self.backup
     }
 
     pub fn ports(&self) -> &Ports {
@@ -245,22 +322,63 @@ impl Service {
     /// Public state snapshot shared with the UI. Only allow-listed fields are
     /// copied; no vault secret, login token, or raw credential can appear.
     pub fn get_data(&self, initial: bool) -> Json {
+        let (vault, vault_error) = match &self.store {
+            Some(store) => match store.vault_public() {
+                Ok(value) => (value, Json::Null),
+                Err(error) => (Json::Array(Vec::new()), Json::from(error.0)),
+            },
+            None => (Json::Array(Vec::new()), Json::Null),
+        };
+        let accounts = self.public_accounts();
+        let current = self
+            .store
+            .as_ref()
+            .and_then(Store::current_account)
+            .map_or(Json::Null, Json::from);
+        let flow_json = self.login_flow.as_ref().map_or(Json::Null, login_flow_json);
+        let flow_kind = self.login_flow.as_ref().map(LoginFlow::kind);
+        let retrying = self.login_flow.as_ref().is_some_and(LoginFlow::is_retrying);
+        let add_login_status = match (flow_kind, retrying) {
+            (Some(LoginKind::Add), false) => "waiting",
+            (Some(LoginKind::Add), true) => "retry",
+            _ => "inactive",
+        };
         let mut data = Json::object([
             ("version", Json::from(PRODUCT_VERSION)),
             ("updated", Json::Null),
-            ("accounts", Json::Array(Vec::new())),
-            ("current", Json::Null),
+            ("accounts", accounts),
+            ("current", current),
             ("operation", Json::Null),
             ("switching", Json::Null),
             ("refreshing", Json::Bool(false)),
             ("background_refreshing", Json::Bool(false)),
-            ("login", Json::Null),
-            ("adding", Json::Bool(false)),
+            (
+                "login",
+                if flow_kind.is_some() {
+                    flow_json.clone()
+                } else {
+                    Json::Null
+                },
+            ),
+            ("adding", Json::Bool(flow_kind == Some(LoginKind::Add))),
             ("add_state", Json::Null),
-            ("add_login_status", Json::from("inactive")),
-            ("reauth", Json::Null),
-            ("login_progress", Json::Null),
-            ("login_result", Json::Null),
+            ("add_login_status", Json::from(add_login_status)),
+            (
+                "reauth",
+                if flow_kind == Some(LoginKind::Reauth) {
+                    flow_json
+                } else {
+                    Json::Null
+                },
+            ),
+            (
+                "login_progress",
+                self.login_progress.clone().unwrap_or(Json::Null),
+            ),
+            (
+                "login_result",
+                self.login_result.clone().unwrap_or(Json::Null),
+            ),
             (
                 "update",
                 Json::object([
@@ -285,8 +403,8 @@ impl Service {
             ("pending", Json::Null),
             ("location", Json::Null),
             ("usage_revision", Json::Int(0)),
-            ("vault", Json::Array(Vec::new())),
-            ("vault_error", Json::Null),
+            ("vault", vault),
+            ("vault_error", vault_error),
             ("mfa_pending", Json::Null),
             (
                 "resume",
@@ -556,6 +674,30 @@ impl Service {
             "get_diagnostics" => Ok(self.get_diagnostics()),
             "get_resume_details" => Ok(self.get_resume_details()),
             "chatgpt_status" => Ok(self.chatgpt_status()),
+            "vault_secret" => Ok(self.vault_secret(args.first())),
+            "vault_import" => Ok(self.vault_import(args.first())),
+            "vault_save" => Ok(self.vault_save(args.first())),
+            "vault_forget" => Ok(self.vault_forget(args.first())),
+            "vault_fill_preview" => Ok(self.vault_fill(args.first(), false)),
+            "vault_fill_apply" => Ok(self.vault_fill(args.first(), true)),
+            "backup_info" => Ok(self.backup_info()),
+            "backup_choose" => Ok(error_result_with_method(
+                "file_dialog_unavailable",
+                "backup_choose",
+            )),
+            "backup_unlock" => Ok(self.backup_unlock(args.first())),
+            "backup_clear" => Ok(self.backup_clear()),
+            "backup_import" => Ok(self.backup_import(args.first())),
+            "backup_export" => Ok(self.backup_export(args)),
+            "add_start" => Ok(self.add_start(args)),
+            "add_cancel" => Ok(self.add_cancel()),
+            "add_finish" => Ok(self.add_finish()),
+            "reauth_start" => Ok(self.reauth_start(args)),
+            "reauth_cancel" => Ok(self.reauth_cancel()),
+            "reauth_finish" => Ok(self.reauth_finish()),
+            "consume_reset" => Ok(self.consume_reset(args)),
+            "get_usage" => Ok(self.get_usage(args)),
+            "refresh_one" => Ok(self.refresh_one(args)),
             "resize_panel" => self.resize_panel(args),
             "native_appearance" => self.native_appearance(args),
             "set_panel_focus_guard" => self.set_panel_focus_guard(args),
@@ -569,6 +711,563 @@ impl Service {
                 }
             }
         }
+    }
+
+    fn vault_unavailable() -> Json {
+        Json::object([
+            ("ok", Json::Bool(false)),
+            ("error", Json::from("账号库不可用")),
+        ])
+    }
+
+    fn payload_object(payload: Option<&Json>) -> Option<&Json> {
+        payload.filter(|value| matches!(value, Json::Object(_)))
+    }
+
+    pub fn vault_secret(&self, payload: Option<&Json>) -> Json {
+        let Some(store) = self.store.as_ref() else {
+            return Self::vault_unavailable();
+        };
+        let Some(payload) = Self::payload_object(payload) else {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("没有这个账号的记录")),
+            ]);
+        };
+        let email = payload.str_at("email").unwrap_or("");
+        let field = payload.str_at("field").unwrap_or("password");
+        match store.vault_secret(email, field) {
+            Ok(value) => Json::object([("ok", Json::Bool(true)), ("value", Json::from(value))]),
+            Err(error) => Json::object([("ok", Json::Bool(false)), ("error", Json::from(error.0))]),
+        }
+    }
+
+    pub fn vault_import(&self, payload: Option<&Json>) -> Json {
+        let Some(store) = self.store.as_ref() else {
+            return Self::vault_unavailable();
+        };
+        let text = Self::payload_object(payload)
+            .and_then(|value| value.str_at("text"))
+            .unwrap_or("");
+        store.vault_import(text)
+    }
+
+    pub fn vault_save(&self, payload: Option<&Json>) -> Json {
+        let Some(store) = self.store.as_ref() else {
+            return Self::vault_unavailable();
+        };
+        let Some(payload) = Self::payload_object(payload) else {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("账号资料格式不正确")),
+            ]);
+        };
+        store.vault_save(payload)
+    }
+
+    pub fn vault_forget(&self, payload: Option<&Json>) -> Json {
+        let Some(store) = self.store.as_ref() else {
+            return Self::vault_unavailable();
+        };
+        let email = Self::payload_object(payload)
+            .and_then(|value| value.str_at("email"))
+            .unwrap_or("");
+        match store.vault_forget(email) {
+            Ok(removed) => {
+                Json::object([("ok", Json::Bool(true)), ("removed", Json::Bool(removed))])
+            }
+            Err(error) => Json::object([("ok", Json::Bool(false)), ("error", Json::from(error.0))]),
+        }
+    }
+
+    pub fn vault_fill(&self, payload: Option<&Json>, commit: bool) -> Json {
+        let Some(store) = self.store.as_ref() else {
+            return Self::vault_unavailable();
+        };
+        let Some(payload) = Self::payload_object(payload) else {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("请粘贴账号资料")),
+            ]);
+        };
+        let text = payload.str_at("text").unwrap_or("");
+        let replace = payload.bool_at("replace") == Some(true);
+        store.vault_fill(text, replace, commit)
+    }
+
+    pub fn backup_select_bytes(&mut self, raw: Vec<u8>, name: &str) -> Json {
+        match self.backup.select_bytes(raw, name) {
+            Ok(()) => Json::object([
+                ("ok", Json::Bool(true)),
+                ("filename", Json::from(self.backup.name().to_owned())),
+            ]),
+            Err(error) => Json::object([("ok", Json::Bool(false)), ("error", Json::from(error.0))]),
+        }
+    }
+
+    pub fn backup_select_path(&mut self, path: &std::path::Path) -> Json {
+        match self.backup.select_path(path) {
+            Ok(()) => Json::object([
+                ("ok", Json::Bool(true)),
+                ("filename", Json::from(self.backup.name().to_owned())),
+            ]),
+            Err(error) => Json::object([("ok", Json::Bool(false)), ("error", Json::from(error.0))]),
+        }
+    }
+
+    fn backup_info(&self) -> Json {
+        match self.store.as_ref() {
+            Some(store) => self.backup.info(store),
+            None => Json::object([
+                ("ok", Json::Bool(true)),
+                ("archived_count", Json::Int(0)),
+                ("archived_accounts", Json::Array(Vec::new())),
+            ]),
+        }
+    }
+
+    fn backup_unlock(&mut self, payload: Option<&Json>) -> Json {
+        let Some(store) = self.store.as_ref() else {
+            return Self::vault_unavailable();
+        };
+        let password = payload.and_then(Json::as_str).unwrap_or("");
+        self.backup.unlock(store, password)
+    }
+
+    fn backup_clear(&mut self) -> Json {
+        self.backup.clear();
+        Json::object([("ok", Json::Bool(true))])
+    }
+
+    fn backup_import(&mut self, payload: Option<&Json>) -> Json {
+        let Some(store) = self.store.as_ref() else {
+            return Self::vault_unavailable();
+        };
+        let Some(options) = Self::payload_object(payload) else {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("导入选项不合法")),
+            ]);
+        };
+        self.backup.import_selected(store, options)
+    }
+
+    fn backup_export(&self, args: &[Json]) -> Json {
+        let Some(store) = self.store.as_ref() else {
+            return Self::vault_unavailable();
+        };
+        let Some(options) = args
+            .first()
+            .filter(|value| matches!(value, Json::Object(_)))
+        else {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("导出选项不合法")),
+            ]);
+        };
+        let password = args.get(1).and_then(Json::as_str).unwrap_or("");
+        let Some(path) = options.str_at("path") else {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("文件选择不可用")),
+            ]);
+        };
+        match self
+            .backup
+            .export(store, options, password, std::path::Path::new(path))
+        {
+            Ok(result) => result,
+            Err(error) => Json::object([("ok", Json::Bool(false)), ("error", Json::from(error.0))]),
+        }
+    }
+
+    fn login_unavailable() -> Json {
+        Json::object([
+            ("ok", Json::Bool(false)),
+            ("error", Json::from("账号库不可用")),
+        ])
+    }
+
+    fn login_engine_parts(&self) -> Option<(Store, &Ports)> {
+        let store = self.store.clone()?;
+        Some((store, &self.ports))
+    }
+
+    pub fn add_start(&mut self, args: &[Json]) -> Json {
+        if self.store.is_none() {
+            return Self::login_unavailable();
+        }
+        if self.login_flow.is_some() {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("已在登录流程中")),
+            ]);
+        }
+        let email = args
+            .first()
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let use_existing = matches!(args.get(1), Some(Json::Bool(true)));
+        let Some((store, ports)) = self.login_engine_parts() else {
+            return Self::login_unavailable();
+        };
+        let engine = LoginEngine::new(&store, &*ports.process, &*ports.clock);
+        match engine.start_add(email.as_deref(), use_existing) {
+            Ok(flow) => {
+                let id = flow.id().to_owned();
+                self.login_result = None;
+                self.login_progress = Some(Json::object([
+                    ("kind", Json::from("add")),
+                    ("status", Json::from("waiting")),
+                    ("message", Json::from("等待登录")),
+                ]));
+                self.login_flow = Some(flow);
+                self.bump_revision();
+                Json::object([
+                    ("ok", Json::Bool(true)),
+                    ("accepted", Json::Bool(true)),
+                    ("id", Json::from(id)),
+                ])
+            }
+            Err(failure) => failure.to_json(),
+        }
+    }
+
+    pub fn reauth_start(&mut self, args: &[Json]) -> Json {
+        if self.store.is_none() {
+            return Self::login_unavailable();
+        }
+        let Some(email) = args.first().and_then(Json::as_str) else {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("账号不在清单中")),
+            ]);
+        };
+        if self.login_flow.is_some() {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("已在重新登录流程中")),
+            ]);
+        }
+        let use_existing = matches!(args.get(1), Some(Json::Bool(true)));
+        let Some((store, ports)) = self.login_engine_parts() else {
+            return Self::login_unavailable();
+        };
+        let engine = LoginEngine::new(&store, &*ports.process, &*ports.clock);
+        match engine.start_reauth(email, use_existing) {
+            Ok(flow) => {
+                let id = flow.id().to_owned();
+                self.login_result = None;
+                self.login_progress = Some(Json::object([
+                    ("kind", Json::from("reauth")),
+                    ("status", Json::from("waiting")),
+                    ("message", Json::from("等待登录")),
+                ]));
+                self.login_flow = Some(flow);
+                self.bump_revision();
+                Json::object([
+                    ("ok", Json::Bool(true)),
+                    ("accepted", Json::Bool(true)),
+                    ("id", Json::from(id)),
+                ])
+            }
+            Err(failure) => failure.to_json(),
+        }
+    }
+
+    pub fn add_finish(&mut self) -> Json {
+        self.finish_login(LoginKind::Add)
+    }
+
+    pub fn reauth_finish(&mut self) -> Json {
+        self.finish_login(LoginKind::Reauth)
+    }
+
+    fn finish_login(&mut self, kind: LoginKind) -> Json {
+        let Some(store) = self.store.clone() else {
+            return Self::login_unavailable();
+        };
+        let missing = match kind {
+            LoginKind::Add => "请先开始添加账号",
+            LoginKind::Reauth => "请先开始重新登录",
+        };
+        let Some(flow) = self.login_flow.as_mut() else {
+            return Json::object([("ok", Json::Bool(false)), ("error", Json::from(missing))]);
+        };
+        if flow.kind() != kind {
+            return Json::object([("ok", Json::Bool(false)), ("error", Json::from(missing))]);
+        }
+        let engine = LoginEngine::new(&store, &*self.ports.process, &*self.ports.clock);
+        let result = match self.quota_state.as_ref() {
+            Some(state) => {
+                let net = QuotaNet::new(&*self.ports.http, &*self.ports.clock, state);
+                engine.finish(flow, &net)
+            }
+            None => {
+                return Json::object([
+                    ("ok", Json::Bool(false)),
+                    ("error", Json::from("账号库不可用")),
+                ])
+            }
+        };
+        if result.contains_key("id") && result.contains_key("quota_ok") {
+            self.login_result = Some(result.clone());
+            self.login_progress = None;
+            self.login_flow = None;
+            self.bump_revision();
+            return result;
+        }
+        if result.bool_at("retryable") == Some(true) {
+            self.login_progress = Some(Json::object([
+                ("kind", Json::from(kind.as_str())),
+                ("status", Json::from("retry")),
+                ("message", Json::from("验证未完成，请重试")),
+            ]));
+            self.bump_revision();
+            return result;
+        }
+        self.login_progress = None;
+        self.login_flow = None;
+        self.bump_revision();
+        result
+    }
+
+    pub fn add_cancel(&mut self) -> Json {
+        self.cancel_login(LoginKind::Add)
+    }
+
+    pub fn reauth_cancel(&mut self) -> Json {
+        self.cancel_login(LoginKind::Reauth)
+    }
+
+    fn cancel_login(&mut self, kind: LoginKind) -> Json {
+        let Some(store) = self.store.clone() else {
+            return Self::login_unavailable();
+        };
+        let Some(flow) = self.login_flow.as_mut() else {
+            return Json::object([("ok", Json::Bool(true)), ("accepted", Json::Bool(false))]);
+        };
+        if flow.kind() != kind {
+            return Json::object([("ok", Json::Bool(true)), ("accepted", Json::Bool(false))]);
+        }
+        let engine = LoginEngine::new(&store, &*self.ports.process, &*self.ports.clock);
+        let result = engine.cancel(flow);
+        if result.bool_at("accepted") == Some(true) {
+            self.login_flow = None;
+            self.login_progress = None;
+            self.bump_revision();
+        }
+        result
+    }
+
+    fn quota_net_result<F>(&self, work: F) -> Option<Json>
+    where
+        F: FnOnce(&QuotaNet<'_, dyn crate::ports::HttpPort, dyn crate::ports::Clock>) -> Json,
+    {
+        let state = self.quota_state.as_ref()?;
+        let net = QuotaNet::new(&*self.ports.http, &*self.ports.clock, state);
+        Some(work(&net))
+    }
+
+    pub fn get_usage(&mut self, args: &[Json]) -> Json {
+        let Some(store) = self.store.clone() else {
+            return Self::vault_unavailable();
+        };
+        let Some(email) = args.first().and_then(Json::as_str) else {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("账号不存在")),
+            ]);
+        };
+        let force = matches!(args.get(1), Some(Json::Bool(true)));
+        let accounts = store.read_accounts().unwrap_or_default();
+        if !accounts
+            .iter()
+            .any(|saved| saved.eq_ignore_ascii_case(email))
+        {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("账号不存在")),
+            ]);
+        }
+        if !force {
+            if let Some(previous) = self.usage_results.get(email) {
+                if previous.bool_at("ok") == Some(true) {
+                    let fresh = previous.int_at("fetched_at").is_some_and(|stamp| {
+                        let age = self.ports.clock.now_unix() - stamp;
+                        (0..600).contains(&age)
+                    });
+                    if fresh {
+                        return previous.clone();
+                    }
+                }
+            }
+        }
+        let current = store
+            .current_account()
+            .is_some_and(|value| value.eq_ignore_ascii_case(email));
+        let Some(result) = self.quota_net_result(|net| net.query_usage(email, current, None))
+        else {
+            return Self::vault_unavailable();
+        };
+        self.usage_results.insert(email.to_owned(), result.clone());
+        self.bump_revision();
+        result
+    }
+
+    pub fn refresh_one(&mut self, args: &[Json]) -> Json {
+        let Some(store) = self.store.clone() else {
+            return Self::vault_unavailable();
+        };
+        let Some(email) = args.first().and_then(Json::as_str) else {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("账号不存在")),
+            ]);
+        };
+        let current = store
+            .current_account()
+            .is_some_and(|value| value.eq_ignore_ascii_case(email));
+        let Some(result) = self.quota_net_result(|net| net.refresh(email, current, None)) else {
+            return Self::vault_unavailable();
+        };
+        self.quota_results.insert(email.to_owned(), result.clone());
+        self.bump_revision();
+        result
+    }
+
+    pub fn consume_reset(&mut self, args: &[Json]) -> Json {
+        if self.store.is_none() {
+            return Self::vault_unavailable();
+        }
+        let email = args.first().and_then(Json::as_str).unwrap_or("");
+        let credit_id = args.get(1).and_then(Json::as_str).unwrap_or("");
+        let request_id = args.get(2).and_then(Json::as_str).unwrap_or("");
+        let Some(result) =
+            self.quota_net_result(|net| net.consume_reset(email, credit_id, request_id))
+        else {
+            return Self::vault_unavailable();
+        };
+        self.bump_revision();
+        result
+    }
+
+    fn public_accounts(&self) -> Json {
+        let Some(store) = self.store.as_ref() else {
+            return Json::Array(Vec::new());
+        };
+        let emails = store.read_accounts().unwrap_or_default();
+        let state = nx_vault::settings::read_state(&store.state_path()).ok();
+        let meta = state
+            .as_ref()
+            .and_then(|value| value.get("account_meta"))
+            .cloned()
+            .unwrap_or(Json::Object(Vec::new()));
+        let cached_rows: Vec<Json> = state
+            .as_ref()
+            .and_then(|value| value.get("cache"))
+            .and_then(|cache| cache.get("accounts"))
+            .and_then(Json::as_array)
+            .map(<[Json]>::to_vec)
+            .unwrap_or_default();
+        let current = store.current_account();
+        Json::Array(
+            emails
+                .iter()
+                .map(|email| {
+                    let source = self.quota_results.get(email).cloned().or_else(|| {
+                        cached_rows.iter().find_map(|row| {
+                            if row
+                                .str_at("email")
+                                .is_some_and(|value| value.eq_ignore_ascii_case(email))
+                            {
+                                Some(row.clone())
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    let mut row = Json::object([
+                        ("email", Json::from(email)),
+                        ("ok", Json::Bool(false)),
+                        ("err", Json::from("等待首次查询")),
+                        ("windows", Json::Array(Vec::new())),
+                        ("plan", Json::from("unknown")),
+                    ]);
+                    if let Some(source) = source {
+                        for key in [
+                            "ok",
+                            "err",
+                            "error_code",
+                            "plan",
+                            "windows",
+                            "credits",
+                            "credit_info",
+                            "credits_declared",
+                            "allowed",
+                            "limit_reached",
+                            "reject_reason",
+                            "banked_resets",
+                            "bucket",
+                            "other_buckets",
+                            "fetched_at",
+                            "attempted_at",
+                            "paused",
+                            "retry_at",
+                            "identity_verified",
+                            "identity_key",
+                            "quota_credential",
+                        ] {
+                            if let Some(value) = source.get(key) {
+                                if matches!(
+                                    value,
+                                    Json::Null
+                                        | Json::Bool(_)
+                                        | Json::Int(_)
+                                        | Json::Float(_)
+                                        | Json::Str(_)
+                                ) || matches!(key, "windows" | "banked_resets" | "credit_info")
+                                {
+                                    row.set(key, value.clone());
+                                } else if key == "other_buckets" {
+                                    if let Some(items) = value.as_array() {
+                                        row.set(
+                                            key,
+                                            Json::Array(
+                                                items
+                                                    .iter()
+                                                    .filter_map(|item| {
+                                                        item.as_str().map(Json::from)
+                                                    })
+                                                    .collect(),
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(account_meta) = meta.get(email) {
+                        for key in ["alias", "subscription_date"] {
+                            if let Some(value) = account_meta.get(key) {
+                                if value.as_str().is_some_and(|text| !text.is_empty()) {
+                                    row.set(key, value.clone());
+                                }
+                            }
+                        }
+                    }
+                    if current
+                        .as_deref()
+                        .is_some_and(|value| value.eq_ignore_ascii_case(email))
+                    {
+                        row.set("current", Json::Bool(true));
+                    }
+                    row
+                })
+                .collect(),
+        )
     }
 
     fn bump_revision(&mut self) {
@@ -753,6 +1452,23 @@ impl Service {
 
 fn error_result(error: &str) -> Json {
     Json::object([("ok", Json::Bool(false)), ("error", Json::from(error))])
+}
+
+fn login_flow_json(flow: &LoginFlow) -> Json {
+    Json::object([
+        ("id", Json::from(flow.id())),
+        ("mode", Json::from("isolated")),
+        ("kind", Json::from(flow.kind().as_str())),
+        ("email", flow.target_email().map_or(Json::Null, Json::from)),
+        (
+            "phase",
+            Json::from(if flow.is_retrying() {
+                "retry"
+            } else {
+                "waiting"
+            }),
+        ),
+    ])
 }
 
 fn field<'a>(entries: &'a [(String, Json)], name: &str) -> Option<&'a Json> {
