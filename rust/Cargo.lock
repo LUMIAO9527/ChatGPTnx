@@ -17,7 +17,8 @@ dependencies = [
  "nx-media",
  "nx-proto",
  "nx-relay",
- "nx-session",
+ "nx-remote",
+ "nx-transport",
  "nx-vault",
  "nx-win",
 ]

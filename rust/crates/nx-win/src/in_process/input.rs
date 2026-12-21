@@ -54,6 +54,7 @@ struct Input {
 unsafe extern "system" {
     fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
     fn GetForegroundWindow() -> isize;
+    fn SetForegroundWindow(window: isize) -> i32;
     fn GetAncestor(window: isize, flag: u32) -> isize;
     fn GetCursorPos(point: *mut Point) -> i32;
     fn WindowFromPoint(point: Point) -> isize;
@@ -124,6 +125,15 @@ fn foreground(window: WindowId) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+pub fn acquire(window: WindowId, automatic: bool) -> io::Result<()> {
+    verify_window(window)?;
+    if !automatic && foreground(window).is_err() {
+        // SAFETY: the caller requested activation of this verified HWND.
+        unsafe { SetForegroundWindow(window.hwnd) };
+    }
+    foreground(window)
 }
 
 fn hit(window: WindowId, point: Point) -> bool {
@@ -198,13 +208,15 @@ pub fn mouse_button(window: Option<WindowId>, button: u8, down: bool) -> io::Res
     } else if down {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let flag = match button {
-        0 => 2,
-        1 => 0x20,
-        2 => 8,
+    let (flag, data) = match button {
+        0 => (2, 0),
+        1 => (0x20, 0),
+        2 => (8, 0),
+        3 => (0x80, 1),
+        4 => (0x80, 2),
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
-    send(&[mouse(0, 0, if down { flag } else { flag << 1 }, 0)])
+    send(&[mouse(0, 0, if down { flag } else { flag << 1 }, data)])
 }
 
 pub fn keyboard(window: Option<WindowId>, vk: u16, down: bool) -> io::Result<()> {
@@ -221,9 +233,17 @@ pub fn keyboard(window: Option<WindowId>, vk: u16, down: bool) -> io::Result<()>
 }
 
 pub fn wheel(window: WindowId, delta: i16) -> io::Result<()> {
+    scroll(window, delta, 0x800)
+}
+
+pub fn horizontal_wheel(window: WindowId, delta: i16) -> io::Result<()> {
+    scroll(window, delta, 0x1000)
+}
+
+fn scroll(window: WindowId, delta: i16, flag: u32) -> io::Result<()> {
     foreground(window)?;
     cursor_on(window)?;
-    send(&[mouse(0, 0, 0x800, i32::from(delta) as u32)])
+    send(&[mouse(0, 0, flag, i32::from(delta) as u32)])
 }
 
 pub fn text(window: WindowId, value: &str) -> io::Result<()> {

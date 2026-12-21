@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -251,7 +252,52 @@ impl<C: Counters> Client<C> {
         for reply in self.record(&record, mobile, desktop, now)? {
             wire.send(&reply)?;
         }
+        self.poll_media(|record| wire.send(&record))?;
         Ok(true)
+    }
+
+    pub fn poll_media(&mut self, mut send: impl FnMut(Json) -> io::Result<()>) -> io::Result<()> {
+        let mut closed = Vec::new();
+        for (&id, channel) in &mut self.channels {
+            if channel.control || channel.rx == 0 {
+                continue;
+            }
+            let Some(connection) = &channel.connection else {
+                continue;
+            };
+            let slot = self
+                .slots
+                .get(&channel.slot)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            let mut sent = false;
+            if !channel.auth.live()
+                || channel.deadline <= Instant::now()
+                || channel.tx >= MAX_SEQ
+                || connection
+                    .deliver(|payload| {
+                        let ciphertext = channel
+                            .encrypt(slot, payload)
+                            .map_err(|_| io::ErrorKind::InvalidData)?;
+                        send(Json::Array(vec![
+                            Json::from("frame-data"),
+                            Json::Int(id),
+                            Json::from(ciphertext),
+                        ]))?;
+                        sent = true;
+                        Ok(())
+                    })
+                    .is_err()
+            {
+                closed.push(id);
+            } else if sent {
+                channel.tx += 1;
+            }
+        }
+        for id in closed {
+            self.channels.remove(&id);
+            send(close(id))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn stale_channels(&mut self) -> Vec<Json> {
@@ -338,6 +384,7 @@ impl<C: Counters> Client<C> {
             id,
             RelayChannel {
                 auth,
+                connection: None,
                 slot: name.into(),
                 context: format!("/v2/{kind}|{nonce}"),
                 control: kind == "control",
@@ -398,27 +445,59 @@ impl<C: Counters> Client<C> {
             if !channel.auth.verify(&message) {
                 return Err(Rejected);
             }
-            if !channel.control {
-                channel.rx += 1;
-                channel.deadline = Instant::now() + Duration::from_secs(6);
-                return Ok(None);
+            let media = mobile.media();
+            channel.connection = channel
+                .auth
+                .connect(media.as_ref(), channel.control)
+                .map_err(|_| Rejected)?;
+            if channel.control {
+                let mut list = control_list(mobile, desktop, now);
+                if channel.connection.is_some() {
+                    crate::mobile_http::add_windows(&mut list, media.as_ref());
+                }
+                Some(list)
+            } else {
+                if let Some(connection) = &channel.connection {
+                    connection
+                        .attach(
+                            message.str_at("windowId").ok_or(Rejected)?,
+                            true,
+                            crate::remote_media_channel::annex_offered(&message),
+                        )
+                        .map_err(|_| Rejected)?;
+                }
+                None
             }
-            control_list(mobile, desktop, now)
-        } else if message.str_at("type") == Some("ping") {
-            Json::object([("type", Json::from("pong"))])
+        } else if channel.control && message.str_at("type") == Some("windows") {
+            let mut list = control_list(mobile, desktop, now);
+            let media = mobile.media();
+            if channel.connection.is_some() {
+                crate::mobile_http::add_windows(&mut list, media.as_ref());
+            }
+            Some(list)
+        } else if let Some(connection) = &channel.connection {
+            match connection.reply(&message) {
+                Ok(reply) => reply,
+                Err(_) if !channel.control => return Err(Rejected),
+                Err(_) => Some(Json::object([("type", Json::from("rejected"))])),
+            }
+        } else if channel.control {
+            Some(Json::object([(
+                "type",
+                Json::from(if message.str_at("type") == Some("ping") {
+                    "pong"
+                } else {
+                    "rejected"
+                }),
+            )]))
         } else {
-            Json::object([("type", Json::from("rejected"))])
+            return Err(Rejected);
         };
-        let (key, aad) = slot.derive(&format!("down|{}", channel.context), channel.tx, None);
-        let reply = encode(&seal(
-            &key,
-            &Slot::request_nonce(channel.tx),
-            &aad,
-            &reply.to_bytes().map_err(|_| Rejected)?,
-        )?);
         channel.rx += 1;
-        channel.tx += 1;
         channel.deadline = Instant::now() + Duration::from_secs(6);
+        let Some(reply) = reply else { return Ok(None) };
+        let reply = channel.encrypt(slot, &reply.to_bytes().map_err(|_| Rejected)?)?;
+        channel.tx += 1;
         Ok(Some(data_record(id, reply)))
     }
 }
@@ -432,12 +511,25 @@ fn data_record(id: i64, payload: String) -> Json {
 
 struct RelayChannel {
     auth: ChannelAuth,
+    connection: Option<crate::remote_media_channel::Connection>,
     slot: String,
     context: String,
     control: bool,
     rx: u64,
     tx: u64,
     deadline: Instant,
+}
+
+impl RelayChannel {
+    fn encrypt(&self, slot: &Slot, payload: &[u8]) -> Result<String, Rejected> {
+        let (key, aad) = slot.derive(&format!("down|{}", self.context), self.tx, None);
+        Ok(encode(&seal(
+            &key,
+            &Slot::request_nonce(self.tx),
+            &aad,
+            payload,
+        )?))
+    }
 }
 
 /// Cleartext carrier restricted to isolated loopback tests. Production uses WSS.
@@ -605,6 +697,31 @@ impl Slot {
         let mut nonce = [0; 12];
         nonce[4..].copy_from_slice(&seq.to_be_bytes());
         nonce
+    }
+
+    pub fn seal_channel_command(
+        &self,
+        context: &str,
+        seq: u64,
+        command: &Json,
+    ) -> Result<String, Rejected> {
+        let (key, aad) = self.derive(&format!("up|{context}"), seq, None);
+        Ok(encode(&seal(
+            &key,
+            &Self::request_nonce(seq),
+            &aad,
+            &command.to_bytes().map_err(|_| Rejected)?,
+        )?))
+    }
+
+    pub fn open_channel_payload(
+        &self,
+        context: &str,
+        seq: u64,
+        ciphertext: &str,
+    ) -> Result<Vec<u8>, Rejected> {
+        let (key, aad) = self.derive(&format!("down|{context}"), seq, None);
+        open(&key, &Self::request_nonce(seq), &aad, &decode(ciphertext)?)
     }
 
     pub fn seal_request(

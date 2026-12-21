@@ -275,6 +275,17 @@ impl ChannelAuth {
         self.lease.load(Ordering::Acquire)
     }
 
+    pub(crate) fn connect(
+        &self,
+        media: Option<&MediaChannels>,
+        control: bool,
+    ) -> io::Result<Option<crate::remote_media_channel::Connection>> {
+        media
+            .filter(|_| self.write)
+            .map(|media| media.connect(&self.owner, self.lease.clone(), control))
+            .transpose()
+    }
+
     pub fn verify(&self, hello: &Json) -> bool {
         self.live()
             && hello
@@ -295,6 +306,25 @@ pub(crate) fn control_list(mobile: &mut Mobile, desktop: &mut impl Desktop, now:
         ("note", Json::from("unavailable")),
         ("status", status),
     ])
+}
+
+pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>) {
+    if let Some(windows) = media.and_then(|media| media.windows().ok()) {
+        let windows = windows
+            .into_iter()
+            .take(12)
+            .map(|entry| {
+                let title: String = entry.title.chars().take(96).collect();
+                Json::object([
+                    ("id", Json::from(window_id(entry.id))),
+                    ("title", Json::from(title)),
+                ])
+            })
+            .collect();
+        list.set("windows", Json::Array(windows));
+        list.set("supported", Json::Bool(true));
+        list.set("note", Json::from(""));
+    }
 }
 
 fn upgrade(
@@ -371,41 +401,19 @@ impl Channel {
             return send(stream, 8, &1008u16.to_be_bytes(), false);
         }
         let control = self.initial.is_some();
-        let connection = if let Some(media) = self.media.as_ref().filter(|_| self.auth.write) {
-            Some(media.connect(&self.auth.owner, self.auth.lease.clone(), control)?)
-        } else {
-            None
-        };
+        let connection = self.auth.connect(self.media.as_ref(), control)?;
         if let Some(channel) = connection.as_ref().filter(|_| !control) {
             let window = hello
                 .as_ref()
                 .and_then(|value| value.str_at("windowId"))
                 .ok_or(io::ErrorKind::InvalidData)?;
-            channel.attach(window)?;
+            let phone = hello.as_ref().and_then(|value| value.str_at("video")) != Some("nx-proto");
+            channel.attach(window, phone, false)?;
             stream.set_write_timeout(Some(Duration::from_millis(50)))?;
         }
-        if let Some(mut initial) = self.initial {
-            if let Some(windows) = self
-                .media
-                .as_ref()
-                .filter(|_| self.auth.write)
-                .and_then(|media| media.windows().ok())
-            {
-                let windows = windows
-                    .into_iter()
-                    .take(12)
-                    .map(|entry| {
-                        let title: String = entry.title.chars().take(96).collect();
-                        Json::object([
-                            ("id", Json::from(window_id(entry.id))),
-                            ("title", Json::from(title)),
-                        ])
-                    })
-                    .collect();
-                initial.set("windows", Json::Array(windows));
-                initial.set("supported", Json::Bool(true));
-                initial.set("note", Json::from(""));
-            }
+        let mut initial = self.initial;
+        if let Some(initial) = initial.as_mut() {
+            add_windows(initial, self.media.as_ref().filter(|_| self.auth.write));
             send(
                 stream,
                 1,
@@ -434,36 +442,49 @@ impl Channel {
             }
             let deadline = now + Duration::from_millis(if control { 100 } else { 16 });
             match frames.recv(stream, deadline) {
-                Ok(packet) => {
-                    match packet.opcode {
-                        8 => {
-                            drop(connection);
-                            return send(stream, 8, &packet.body, false);
-                        }
-                        9 => send(stream, 10, &packet.body, false)?,
-                        10 if packet.body == counter.to_be_bytes() => {
-                            expired = None;
-                            ping_at = now + Duration::from_secs(2);
-                        }
-                        1 => {
-                            let message = Json::parse_bytes(&packet.body).ok();
-                            let reply: &[u8] =
-                                if message.as_ref().and_then(|value| value.str_at("type"))
-                                    == Some("ping")
-                                {
-                                    br#"{"type":"pong"}"#
-                                } else if message.as_ref().zip(connection.as_ref()).is_some_and(
-                                    |(message, channel)| channel.command(message).is_ok(),
-                                ) {
-                                    br#"{"type":"ack"}"#
-                                } else {
-                                    br#"{"type":"rejected"}"#
-                                };
-                            send(stream, 1, reply, false)?;
-                        }
-                        _ => (),
+                Ok(packet) => match packet.opcode {
+                    8 => {
+                        drop(connection);
+                        return send(stream, 8, &packet.body, false);
                     }
-                }
+                    9 => send(stream, 10, &packet.body, false)?,
+                    10 if packet.body == counter.to_be_bytes() => {
+                        expired = None;
+                        ping_at = now + Duration::from_secs(2);
+                    }
+                    1 => {
+                        let message = Json::parse_bytes(&packet.body).ok();
+                        let reply = match (message.as_ref(), connection.as_ref()) {
+                            (Some(message), _) if message.str_at("type") == Some("windows") => {
+                                if let Some(list) = initial.as_mut() {
+                                    add_windows(
+                                        list,
+                                        self.media.as_ref().filter(|_| self.auth.write),
+                                    );
+                                }
+                                initial.clone()
+                            }
+                            (Some(message), Some(channel)) => match channel.reply(message) {
+                                Ok(reply) => reply,
+                                Err(error) if !control => return Err(error),
+                                Err(_) => Some(Json::object([("type", Json::from("rejected"))])),
+                            },
+                            (Some(message), _) if message.str_at("type") == Some("ping") => {
+                                Some(Json::object([("type", Json::from("pong"))]))
+                            }
+                            _ => Some(Json::object([("type", Json::from("rejected"))])),
+                        };
+                        if let Some(reply) = reply {
+                            send(
+                                stream,
+                                1,
+                                &reply.to_bytes().map_err(io::Error::other)?,
+                                false,
+                            )?;
+                        }
+                    }
+                    _ => (),
+                },
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => (),
                 Err(error) => return Err(error),
             }
@@ -498,6 +519,9 @@ impl Drop for Mobile {
     }
 }
 impl Mobile {
+    pub(crate) fn media(&self) -> Option<MediaChannels> {
+        self.media.clone()
+    }
     pub fn new(key: [u8; 32]) -> Self {
         Self {
             key,

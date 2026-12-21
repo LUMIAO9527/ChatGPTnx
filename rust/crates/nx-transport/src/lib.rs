@@ -11,6 +11,54 @@ use std::{
 
 const CONTROL_DEPTH: usize = 16;
 const MEDIA_DEPTH: usize = 3;
+/// Media side of a sender, also driven directly by in-process transports.
+pub struct FrameSender {
+    queue: FrameQueue,
+    pending: Option<Proof>,
+    age: u64,
+}
+
+impl FrameSender {
+    pub fn needs_idr(&self) -> bool {
+        self.queue.needs_idr()
+    }
+
+    pub fn push(&mut self, frame: Frame, now: u64) {
+        self.queue.push(frame, now);
+    }
+
+    pub fn pop(&mut self, now: u64) -> Option<Frame> {
+        if self.pending.is_some() {
+            return None;
+        }
+        self.queue.pop(now)
+    }
+
+    pub fn sent(&mut self, proof: Proof) {
+        self.pending = Some(proof);
+    }
+
+    pub fn presented(&mut self, proof: Proof) -> bool {
+        if self.pending != Some(proof) {
+            return false;
+        }
+        self.pending = None;
+        true
+    }
+
+    pub fn invalidate_reference(&mut self) {
+        self.queue.invalidate_reference();
+    }
+
+    pub fn discard_queued(&mut self) {
+        self.queue = FrameQueue::new(MEDIA_DEPTH, self.age);
+    }
+
+    pub fn reset(&mut self) {
+        *self = Sender::frames(self.age);
+    }
+}
+
 pub struct Sender {
     socket: TcpStream,
     caps: Capabilities,
@@ -21,9 +69,8 @@ pub struct Sender {
     heartbeat: Instant,
     timeout: Duration,
     control: VecDeque<Message>,
-    media: FrameQueue,
+    media: FrameSender,
     sending: Option<(Proof, u64)>,
-    waiting: Option<Proof>,
     input: Vec<u8>,
     output: Vec<u8>,
     written: usize,
@@ -31,6 +78,14 @@ pub struct Sender {
 }
 
 impl Sender {
+    pub fn frames(age: u64) -> FrameSender {
+        FrameSender {
+            queue: FrameQueue::new(MEDIA_DEPTH, age),
+            pending: None,
+            age,
+        }
+    }
+
     /// The host supplies a previously authorized epoch. TCP itself has no authentication.
     pub fn new(
         socket: TcpStream,
@@ -58,9 +113,8 @@ impl Sender {
             heartbeat: Instant::now(),
             timeout,
             control: VecDeque::new(),
-            media: FrameQueue::new(MEDIA_DEPTH, age_us),
+            media: Self::frames(age_us),
             sending: None,
-            waiting: None,
             input: vec![],
             output: vec![],
             written: 0,
@@ -100,22 +154,20 @@ impl Sender {
             target_rev,
         })?;
         self.target = target_rev;
-        self.media = FrameQueue::new(MEDIA_DEPTH, self.age);
+        self.media.reset();
         // A partially sent packet must finish before the switch on this stream.
         if self.sending.take().is_some() && self.written == 0 {
             self.output.clear()
         }
-        self.waiting = None;
         Ok(target_rev)
     }
     pub fn revoke(&mut self) {
         self.closed = true;
         self.sending = None;
         self.control.clear();
-        self.media = FrameQueue::new(MEDIA_DEPTH, self.age);
+        self.media.reset();
         self.input.clear();
         self.output.clear();
-        self.waiting = None;
         let _ = self.socket.shutdown(Shutdown::Both);
     }
     /// Call regularly even without socket readiness to enforce heartbeat expiry.
@@ -156,8 +208,8 @@ impl Sender {
                 Message::Ack { proof, stage }
                     if self.ready && proof.session_epoch == self.epoch =>
                 {
-                    if stage == Stage::Presented && self.waiting == Some(proof) {
-                        self.waiting = None
+                    if stage == Stage::Presented {
+                        self.media.presented(proof);
                     }
                 }
                 _ => return Err(ErrorKind::InvalidData.into()),
@@ -176,9 +228,6 @@ impl Sender {
         }
         if self.output.is_empty() {
             let next = self.control.pop_front().or_else(|| {
-                if self.waiting.is_some() {
-                    return None;
-                }
                 let f = self.media.pop(now_us)?;
                 self.sending = Some((f.proof, f.sample_qpc_us));
                 Some(Message::Frame(f))
@@ -195,7 +244,7 @@ impl Sender {
                     if self.written == self.output.len() {
                         self.output.clear();
                         if let Some((proof, _)) = self.sending.take() {
-                            self.waiting = Some(proof)
+                            self.media.sent(proof)
                         }
                         self.written = 0
                     }

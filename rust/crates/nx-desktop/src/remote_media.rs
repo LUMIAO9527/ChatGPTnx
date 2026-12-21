@@ -1,41 +1,40 @@
 use std::io;
 
-use nx_media::{FrameQueue, Keyframes, Quality, Tier};
-use nx_proto::{Frame, Input, Proof};
-use nx_session::Session;
+use nx_media::{Keyframes, Quality, Tier};
+use nx_proto::{Frame, Input, Message, Proof, Stage};
+use nx_remote::{Lifecycle, SYNTHETIC};
+use nx_transport::{FrameSender, Sender};
 pub use nx_win::{CaptureSource, VideoEncoder, WindowCatalog, WindowId};
+use nx_win::{SyntheticEncoder, SyntheticSource};
 
 use crate::remote_input::{Event, InputGuard};
 
 const MAX_AGE_US: u64 = 1_000_000;
-const QUEUE_DEPTH: usize = 4;
 
 pub struct RemoteMedia {
     epoch: u64,
-    session: Option<Session>,
+    session: Lifecycle<()>,
     target: Option<WindowId>,
     input: InputGuard,
-    frames: FrameQueue,
+    frames: FrameSender,
     keyframes: Keyframes,
     quality: Quality,
     last_submitted: u64,
     presented: Option<Proof>,
-    pending: Option<Proof>,
 }
 
 impl RemoteMedia {
     pub fn new(input: InputGuard) -> Self {
         Self {
             epoch: 0,
-            session: None,
+            session: Lifecycle::in_process(),
             target: None,
             input,
-            frames: FrameQueue::new(QUEUE_DEPTH, MAX_AGE_US),
+            frames: Sender::frames(MAX_AGE_US),
             keyframes: Keyframes::default(),
             quality: Quality::default(),
             last_submitted: 0,
             presented: None,
-            pending: None,
         }
     }
 
@@ -46,14 +45,15 @@ impl RemoteMedia {
             .checked_add(1)
             .ok_or(io::ErrorKind::InvalidInput)?;
         self.epoch = epoch;
-        let mut session = Session::new(epoch, MAX_AGE_US);
-        session
-            .grant(epoch, epoch, u64::MAX, now)
-            .map_err(|error| io::Error::other(format!("{error:?}")))?;
-        let target_rev = session
-            .switch_target()
-            .map_err(|error| io::Error::other(format!("{error:?}")))?;
-        self.session = Some(session);
+        self.session = Lifecycle::in_process();
+        let target_rev = 1;
+        for message in [
+            Message::Hello(SYNTHETIC),
+            Message::AuthEpoch(epoch),
+            Message::TargetSwitch { epoch, target_rev },
+        ] {
+            self.lifecycle(message, now)?;
+        }
         self.target = Some(target);
         Ok(Proof {
             session_epoch: epoch,
@@ -64,15 +64,14 @@ impl RemoteMedia {
 
     pub fn revoke(&mut self) {
         self.input.release_all();
-        if let Some(mut session) = self.session.take() {
-            session.revoke();
+        if self.session.active() {
+            let _ = self.lifecycle(Message::Revoke(self.epoch), 0);
         }
         self.target = None;
-        self.frames = FrameQueue::new(QUEUE_DEPTH, MAX_AGE_US);
+        self.frames = Sender::frames(MAX_AGE_US);
         self.keyframes = Keyframes::default();
         self.last_submitted = 0;
         self.presented = None;
-        self.pending = None;
     }
 
     pub fn quality(&mut self, now: u64, rtt_ms: u32, ack_lag_ms: u32) -> Tier {
@@ -87,11 +86,9 @@ impl RemoteMedia {
     }
 
     pub fn submit(&mut self, frame: Frame, now: u64) -> bool {
-        let Some(session) = &self.session else {
-            return false;
-        };
-        if frame.proof.session_epoch != session.auth_epoch()
-            || frame.proof.target_rev != session.target_rev()
+        if !self.session.active()
+            || frame.proof.session_epoch != self.epoch
+            || frame.proof.target_rev != 1
             || frame.proof.seq <= self.last_submitted
             || frame.payload.len() > nx_proto::MAX_FRAME
             || now
@@ -106,36 +103,60 @@ impl RemoteMedia {
     }
 
     pub fn next_frame(&mut self, now: u64) -> Option<Frame> {
-        let session = self.session.as_mut()?;
-        if self.pending.is_some() {
-            return None;
-        }
         let frame = self.frames.pop(now)?;
-        if session.record_frame(&frame, now).is_err() {
+        if self.session.record_external_frame(&frame, now).is_err() {
             self.frames.invalidate_reference();
             return None;
         }
         if frame.is_keyframe {
             self.keyframes.on_idr(now);
         }
-        self.pending = Some(frame.proof);
+        self.frames.sent(frame.proof);
         Some(frame)
     }
 
     pub fn presented(&mut self, proof: Proof) -> bool {
-        if self.pending != Some(proof) {
+        if !self.frames.presented(proof) {
             return false;
         }
-        self.pending = None;
         self.presented = Some(proof);
         true
     }
 
+    fn lifecycle(&mut self, message: Message, now: u64) -> io::Result<Option<Message>> {
+        self.session
+            .handle(message, now, &mut SyntheticSource, &mut SyntheticEncoder)
+    }
+
+    pub fn acquire_input(&mut self, automatic: bool) -> io::Result<()> {
+        self.input.acquire(
+            self.target.ok_or(io::ErrorKind::PermissionDenied)?,
+            automatic,
+        )
+    }
+
+    pub fn active(&self) -> bool {
+        self.session.active()
+    }
+
+    pub fn release_input(&mut self) {
+        self.input.release_all();
+    }
+
+    pub fn discard_queued(&mut self) {
+        self.frames.discard_queued();
+        self.keyframes.request();
+    }
+
+    pub fn discard_pending(&mut self) {
+        self.frames.reset();
+        self.keyframes.request();
+    }
+
     pub fn recover(&mut self) {
         self.input.release_all();
-        self.frames = FrameQueue::new(QUEUE_DEPTH, MAX_AGE_US);
+        self.frames = Sender::frames(MAX_AGE_US);
         self.keyframes.request();
-        self.pending = None;
         self.presented = None;
     }
 
@@ -145,11 +166,18 @@ impl RemoteMedia {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let denied = io::ErrorKind::PermissionDenied;
-        let session = self.session.as_mut().ok_or(denied)?;
         if self.presented != Some(input.proof) {
             return Err(denied.into());
         }
-        session.accept_input(input, now).map_err(|_| denied)?;
+        if !matches!(
+            self.lifecycle(Message::Input(input), now)?,
+            Some(Message::Ack {
+                stage: Stage::InputExecuted,
+                ..
+            })
+        ) {
+            return Err(denied.into());
+        }
         let result = self.input.execute(self.target.ok_or(denied)?, event);
         if result.is_err() {
             self.revoke();

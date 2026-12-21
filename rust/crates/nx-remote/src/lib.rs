@@ -1,6 +1,6 @@
 //! One host connection owns exactly one authorization epoch.
 use nx_media::FrameQueue;
-use nx_proto::{Capabilities, Message, Proof, Stage, MAX_FRAME, VERSION};
+use nx_proto::{Capabilities, Frame, Message, Proof, Stage, MAX_FRAME, VERSION};
 use nx_session::Session;
 use nx_win::{CaptureSource, VideoEncoder};
 use std::io::{self, ErrorKind};
@@ -22,17 +22,75 @@ fn invalid() -> io::Error {
 }
 
 #[derive(Default)]
-pub struct Lifecycle {
+pub struct PipeCapture {
     #[cfg(all(windows, target_pointer_width = "64"))]
     native: Option<native::Native>,
+}
+
+pub struct Lifecycle<C = PipeCapture> {
+    capture: C,
+    capture_frame: CaptureFrame<C>,
     offered: Option<Capabilities>,
     caps: Option<Capabilities>,
     session: Option<Session>,
     queue: Option<FrameQueue>,
     pending: Option<Proof>,
     closed: bool,
+    external: bool,
 }
-impl Lifecycle {
+impl Default for Lifecycle {
+    fn default() -> Self {
+        Self::new(
+            PipeCapture::default(),
+            |capture, proof, idr| {
+                #[cfg(all(windows, target_pointer_width = "64"))]
+                if let Some(native) = &mut capture.native {
+                    return native.frame(proof, idr).map(Some);
+                }
+                let _ = (capture, proof, idr);
+                Ok(None)
+            },
+            false,
+        )
+    }
+}
+
+impl Lifecycle<()> {
+    /// Capture and pacing are owned by the embedding host.
+    pub fn in_process() -> Self {
+        Self::new((), |_, _, _| Ok(None), true)
+    }
+}
+
+type CaptureFrame<C> = fn(&mut C, Proof, bool) -> io::Result<Option<(Frame, u64)>>;
+
+impl<C: Default> Lifecycle<C> {
+    fn new(capture: C, capture_frame: CaptureFrame<C>, external: bool) -> Self {
+        Self {
+            capture,
+            capture_frame,
+            external,
+            offered: None,
+            caps: None,
+            session: None,
+            queue: None,
+            pending: None,
+            closed: false,
+        }
+    }
+
+    pub fn record_external_frame(&mut self, frame: &Frame, now: u64) -> io::Result<()> {
+        if !self.external || frame.payload.len() > self.caps.ok_or_else(invalid)?.max_frame as usize
+        {
+            return Err(invalid());
+        }
+        self.session
+            .as_mut()
+            .ok_or_else(invalid)?
+            .record_frame(frame, now)
+            .map_err(|_| invalid())
+    }
+
     pub fn active(&self) -> bool {
         self.session.is_some()
     }
@@ -40,10 +98,8 @@ impl Lifecycle {
         if let Some(mut session) = self.session.take() {
             session.revoke()
         }
-        *self = Self {
-            closed: true,
-            ..Default::default()
-        };
+        *self = Self::new(C::default(), self.capture_frame, self.external);
+        self.closed = true;
     }
     /// None terminates the connection. Rejected input gets no execution receipt.
     pub fn handle<S: CaptureSource, E: VideoEncoder<S::Surface>>(
@@ -104,6 +160,9 @@ impl Lifecycle {
                 epoch: e,
                 target_rev,
             } if e == epoch && session.switch_target().map_err(|_| invalid())? == target_rev => {
+                if self.external {
+                    return Ok(Some(msg));
+                }
                 self.queue = Some(FrameQueue::new(1, AGE));
                 1
             }
@@ -135,13 +194,10 @@ impl Lifecycle {
             let surface = src.capture(proof.target_rev, seq)?;
             Ok::<_, io::Error>((enc.encode(surface, proof, now, idr)?, now))
         };
-        #[cfg(all(windows, target_pointer_width = "64"))]
-        let (frame, now) = match &mut self.native {
-            Some(native) => native.frame(proof, idr)?,
+        let (frame, now) = match (self.capture_frame)(&mut self.capture, proof, idr)? {
+            Some(value) => value,
             None => fallback()?,
         };
-        #[cfg(not(all(windows, target_pointer_width = "64")))]
-        let (frame, now) = fallback()?;
         if frame.proof != proof || frame.payload.len() > caps.max_frame as usize {
             return Err(invalid());
         }

@@ -48,6 +48,25 @@ impl MediaBackend for Backend {
     }
 }
 impl CapturePipeline for Backend {
+    fn jpeg(&mut self, proof: Proof, now: u64, _: Tier) -> io::Result<Frame> {
+        let mut frame = fixture_frame(proof, now, true);
+        #[cfg(windows)]
+        {
+            let surface = nx_win::in_process::Surface {
+                width: 16,
+                height: 16,
+                sample_us: now,
+                bgra: vec![64; 16 * 16 * 4],
+            };
+            frame.payload = nx_win::in_process::JpegEncoder::new()?.encode(&surface, 16)?;
+        }
+        #[cfg(not(windows))]
+        {
+            frame.payload = vec![0xff, 0xd8, 0xff, 0xc0, 0, 8, 8, 0, 16, 0, 16, 0, 0xff, 0xd9];
+        }
+        Ok(frame)
+    }
+
     fn frame(&mut self, proof: Proof, now: u64, idr: bool, _: Tier) -> io::Result<Frame> {
         let surface = SyntheticSource.capture(proof.target_rev, proof.seq)?;
         SyntheticEncoder.encode(surface, proof, now, idr)
@@ -204,7 +223,7 @@ fn paired_websockets_share_only_fresh_frames_and_release_on_disconnect() {
         &mut mobile,
         "/v2/frames",
         &cookie,
-        &format!(r#"{{"csrf":"{csrf}","windowId":"a-14-1e"}}"#),
+        &format!(r#"{{"csrf":"{csrf}","windowId":"a-14-1e","video":"nx-proto"}}"#),
     );
     let first = frames.frame();
     assert!(first.is_keyframe);
@@ -367,7 +386,7 @@ fn lock_pause_stop_and_identity_change_retire_live_control() {
             &mut mobile,
             "/v2/frames",
             &cookie,
-            &format!(r#"{{"csrf":"{csrf}","windowId":"a-14-1e"}}"#),
+            &format!(r#"{{"csrf":"{csrf}","windowId":"a-14-1e","video":"nx-proto"}}"#),
         );
         let original = frames.frame();
         frames.ack(original.proof);
@@ -403,4 +422,318 @@ fn lock_pause_stop_and_identity_change_retire_live_control() {
             "{reason}"
         );
     }
+}
+fn phone_metadata(raw: &[u8]) -> Json {
+    let length = u32::from_be_bytes(raw[..4].try_into().unwrap()) as usize;
+    let image = &raw[4 + length..];
+    assert!(image.starts_with(&[0xff, 0xd8]));
+    assert!(image.ends_with(&[0xff, 0xd9]));
+    let meta = Json::parse_bytes(&raw[4..4 + length]).unwrap();
+    assert_eq!(meta.str_at("frameBinding"), Some("protection-v1"));
+    assert_eq!(meta.get("size"), Some(&Json::parse("[16,16]").unwrap()));
+    meta
+}
+
+#[test]
+fn phone_channels_use_jpeg_envelopes_and_bound_json_receipts() {
+    let events = Recorded::default();
+    let mut mobile = Mobile::new([4; 32]);
+    mobile.enabled = true;
+    mobile.set_media(MediaChannels::new(Backend, events.clone()));
+    let (cookie, csrf) = pair(&mut mobile);
+    let mut control = Channel::open(
+        &mut mobile,
+        "/v2/control",
+        &cookie,
+        &format!(r#"{{"csrf":"{csrf}"}}"#),
+    );
+    let list = Json::parse_bytes(&control.packet().body).unwrap();
+    assert_eq!(list.bool_at("supported"), Some(true));
+    control.send(r#"{"type":"windows"}"#);
+    assert_eq!(control.packet().body, list.to_bytes().unwrap());
+    let mut frames = Channel::open(
+        &mut mobile,
+        "/v2/frames",
+        &cookie,
+        &format!(r#"{{"csrf":"{csrf}","windowId":"a-14-1e","frameBinding":"protection-v1"}}"#),
+    );
+    let packet = frames.packet();
+    assert_eq!(packet.opcode, 2);
+    let meta = phone_metadata(&packet.body);
+    let epoch = meta.int_at("epoch").unwrap();
+    let id = meta.int_at("frameId").unwrap();
+    let binding = format!(
+        r#""windowId":"a-14-1e","epoch":{epoch},"generation":{epoch},"protection":{epoch},"frameId":{id}"#
+    );
+    control.send(&format!(r#"{{"type":"acquire",{binding}}}"#));
+    let acquired = Json::parse_bytes(&control.packet().body).unwrap();
+    assert_eq!(acquired.str_at("type"), Some("acquired"));
+    assert_eq!(acquired.str_at("inputAck"), Some("lease-v1"));
+    let lease = acquired.str_at("leaseId").unwrap();
+    frames.send(&format!(r#"{{"ack":{id}}}"#));
+    let packet = frames.packet();
+    assert_eq!(packet.opcode, 2, "frame ACKs do not emit JSON");
+    assert!(phone_metadata(&packet.body).int_at("frameId").unwrap() > id);
+    control.send(&format!(r#"{{"type":"mouse_down","button":"left","gestureId":"drag","leaseId":"{lease}","seq":1,"x":0.5,"y":0.25,{binding}}}"#));
+    let ack = Json::parse_bytes(&control.packet().body).unwrap();
+    assert_eq!(ack.str_at("type"), Some("ack"));
+    assert_eq!(ack.str_at("gestureId"), Some("drag"));
+    assert_eq!(ack.int_at("seq"), Some(1));
+    control.send(&format!(
+        r#"{{"type":"mouse_up","gestureId":"drag","leaseId":"{lease}"}}"#
+    ));
+    let ack = Json::parse_bytes(&control.packet().body).unwrap();
+    assert_eq!(ack.str_at("type"), Some("ack"));
+    assert_eq!(
+        *events.0.lock().unwrap(),
+        [
+            Event::Move { x: 32768, y: 16384 },
+            Event::Down(Held::Mouse(0)),
+            Event::Up(Held::Mouse(0))
+        ]
+    );
+}
+
+#[test]
+fn in_process_sender_waits_for_presentation_and_recovers_after_overflow() {
+    let mut media = RemoteMedia::new(InputGuard::new(Recorded::default()));
+    let first = media.attach(TARGET, 0).unwrap();
+    assert!(media.submit(fixture_frame(first, 0, true), 0));
+    assert_eq!(media.next_frame(0).unwrap().proof, first);
+    for seq in 2..=5 {
+        assert!(media.submit(fixture_frame(Proof { seq, ..first }, 1, false), 1));
+    }
+    assert!(media.next_frame(1).is_none());
+    assert!(media.presented(first));
+    assert!(media.next_frame(1).is_none());
+    assert!(media.request_idr(1));
+    let recovered = Proof { seq: 6, ..first };
+    present(&mut media, recovered, 2);
+}
+
+#[test]
+fn lifecycle_revoke_releases_held_input_and_retires_epoch() {
+    let events = Recorded::default();
+    let mut media = RemoteMedia::new(InputGuard::new(events.clone()));
+    let first = media.attach(TARGET, 0).unwrap();
+    present(&mut media, first, 0);
+    media
+        .input(command(first, 1), Event::Down(Held::Key(17)), 0, false)
+        .unwrap();
+    media.revoke();
+    media.revoke();
+    assert_eq!(
+        *events.0.lock().unwrap(),
+        [Event::Down(Held::Key(17)), Event::Up(Held::Key(17))]
+    );
+    let next = media.attach(TARGET, 1).unwrap();
+    assert!(next.session_epoch > first.session_epoch);
+    present(&mut media, next, 1);
+    assert!(media
+        .input(command(first, 2), Event::Text("stale".into()), 1, false)
+        .is_err());
+    media
+        .input(command(next, 1), Event::Text("current".into()), 1, false)
+        .unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn relay_client_delivers_encrypted_phone_media_on_the_attached_channel() {
+    use nx_desktop::relay_client::{encode, Client, Counters, Rejected, Slot, Wire};
+
+    #[derive(Default)]
+    struct Carrier {
+        incoming: Option<Json>,
+        outgoing: Vec<Json>,
+    }
+    impl Wire for Carrier {
+        fn send(&mut self, record: &Json) -> io::Result<()> {
+            self.outgoing.push(record.clone());
+            Ok(())
+        }
+        fn recv(&mut self) -> io::Result<Option<Json>> {
+            Ok(self.incoming.take())
+        }
+    }
+    #[derive(Default)]
+    struct Memory(u64);
+    impl Counters for Memory {
+        fn advance(&mut self, _: &str, seq: u64) -> Result<(), Rejected> {
+            if seq <= self.0 {
+                return Err(Rejected);
+            }
+            self.0 = seq;
+            Ok(())
+        }
+    }
+    fn op(values: Vec<Json>) -> Json {
+        Json::Array(values)
+    }
+
+    const RELAY: &str = "https://relay.example.invalid";
+    let host = encode(&[11; 16]);
+    let name = encode(&[31; 16]);
+    let slots = || Slot::new(RELAY, &host, &name, [42; 32], [53; 32]).unwrap();
+    let phone = slots();
+    let mut mobile = Mobile::new([4; 32]);
+    mobile.enabled = true;
+    mobile.set_media(MediaChannels::new(Backend, Recorded::default()));
+    let mut carrier = Carrier {
+        incoming: Some(op(vec![Json::from("ready"), Json::from(encode(&[9; 16]))])),
+        ..Carrier::default()
+    };
+    let mut client = Client::new(RELAY.into(), host.clone(), Memory::default());
+    client
+        .authenticate(&mut carrier, &encode(&[22; 32]))
+        .unwrap();
+    client.unlocked(true, &mut mobile);
+    client.bind(slots(), 120).unwrap();
+    let mut exchange = |record, mobile: &mut Mobile| {
+        carrier.incoming = Some(record);
+        client
+            .service_one(&mut carrier, mobile, &mut Backend, 100)
+            .unwrap();
+        std::mem::take(&mut carrier.outgoing)
+    };
+    let http = |seq: u8, path: &str, cookie: &str, payload: Json| {
+        let boxed = phone
+            .seal_request(
+                &format!("/{path}"),
+                seq.into(),
+                [seq; 16],
+                &op(vec![payload, Json::Null, Json::Null]),
+            )
+            .unwrap();
+        op(vec![
+            Json::from("http"),
+            Json::Int(seq.into()),
+            Json::from(name.as_str()),
+            Json::from(path),
+            Json::from(cookie),
+            Json::from(boxed),
+            Json::from("fixture"),
+        ])
+    };
+    let ticket = mobile
+        .issue(Mode::Relay, RELAY, Some(name.clone()), 100)
+        .unwrap();
+    let first = exchange(
+        http(
+            1,
+            "v2/pair",
+            "",
+            Json::object([("ticket", Json::from(ticket))]),
+        ),
+        &mut mobile,
+    );
+    let first = first.last().unwrap().as_array().unwrap();
+    let proof = phone
+        .open_response("/v2/pair", 1, [1; 16], 202, first[3].as_str().unwrap())
+        .unwrap();
+    assert!(mobile.decide(proof.str_at("id").unwrap(), true, true, 100));
+    let paired = exchange(http(2, "v2/pair", "", proof), &mut mobile);
+    let cookie = paired[0].as_array().unwrap()[4].as_str().unwrap();
+    let session = exchange(
+        http(
+            3,
+            "v2/session",
+            cookie,
+            Json::object([] as [(&str, Json); 0]),
+        ),
+        &mut mobile,
+    );
+    let session = phone
+        .open_response(
+            "/v2/session",
+            3,
+            [3; 16],
+            200,
+            session[0].as_array().unwrap()[3].as_str().unwrap(),
+        )
+        .unwrap();
+    let csrf = session.str_at("csrf").unwrap();
+    let opening = |id, path, attachment| {
+        op(vec![
+            Json::from("open"),
+            Json::Int(id),
+            Json::from(name.as_str()),
+            Json::from(path),
+            Json::from(cookie),
+            attachment,
+        ])
+    };
+    let command = |id, context: &str, seq, value| {
+        op(vec![
+            Json::from("data"),
+            Json::Int(id),
+            Json::from(phone.seal_channel_command(context, seq, &value).unwrap()),
+        ])
+    };
+    let control = exchange(opening(4, "v2/control", Json::Null), &mut mobile);
+    let context = format!(
+        "/v2/control|{}",
+        control[0].as_array().unwrap()[2].as_str().unwrap()
+    );
+    let hello = Json::object([("csrf", Json::from(csrf))]);
+    let list = exchange(command(4, &context, 0, hello), &mut mobile);
+    let boxed = list[0].as_array().unwrap()[2].as_str().unwrap();
+    assert_eq!(
+        Json::parse_bytes(&phone.open_channel_payload(&context, 0, boxed).unwrap())
+            .unwrap()
+            .bool_at("supported"),
+        Some(true)
+    );
+    let attached = exchange(
+        opening(5, "v2/frames", Json::from(encode(&[8; 32]))),
+        &mut mobile,
+    );
+    let attached = attached[0].as_array().unwrap();
+    assert_eq!(attached[0].as_str(), Some("attach-frame"));
+    let context = format!("/v2/frames|{}", attached[3].as_str().unwrap());
+    let hello = Json::object([
+        ("csrf", Json::from(csrf)),
+        ("windowId", Json::from("a-14-1e")),
+        ("video", Json::from("annexb-v1")),
+        ("codec", Json::from("avc1.42401F")),
+    ]);
+    let mut records = exchange(command(5, &context, 0, hello), &mut mobile);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while records.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        records = exchange(op(vec![Json::from("bound")]), &mut mobile);
+    }
+    let record = records[0].as_array().unwrap();
+    assert_eq!(record[0].as_str(), Some("frame-data"));
+    assert_eq!(record[1].as_i64(), Some(5));
+    let boxed = record[2].as_str().unwrap();
+    let raw = phone.open_channel_payload(&context, 0, boxed).unwrap();
+    assert!(phone.open_channel_payload(&context, 1, boxed).is_err());
+    let meta = phone_metadata(&raw);
+    let mut next = exchange(
+        command(
+            5,
+            &context,
+            1,
+            Json::object([("ack", meta.get("frameId").unwrap().clone())]),
+        ),
+        &mut mobile,
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while next.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        next = exchange(op(vec![Json::from("bound")]), &mut mobile);
+    }
+    let record = next[0].as_array().unwrap();
+    assert_eq!(record[0].as_str(), Some("frame-data"));
+    let raw = phone
+        .open_channel_payload(&context, 1, record[2].as_str().unwrap())
+        .unwrap();
+    let fallback = phone_metadata(&raw);
+    assert!(fallback.int_at("frameId").unwrap() > meta.int_at("frameId").unwrap());
+    mobile.revoke_control();
+    let closed = exchange(op(vec![Json::from("bound")]), &mut mobile);
+    assert!(closed
+        .iter()
+        .any(|record| record.as_array().unwrap() == [Json::from("close"), Json::Int(5)]));
 }

@@ -18,11 +18,13 @@ pub(super) struct Native {
 impl Lifecycle {
     pub fn native(api: Rc<Backend>, window: WindowId) -> Self {
         Self {
-            native: Some(Native {
-                api,
-                window,
-                source: None,
-            }),
+            capture: PipeCapture {
+                native: Some(Native {
+                    api,
+                    window,
+                    source: None,
+                }),
+            },
             offered: Some(Capabilities {
                 codecs: 1,
                 ..SYNTHETIC

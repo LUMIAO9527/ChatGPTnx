@@ -17,7 +17,8 @@ nx-vault = { workspace = true }
 nx-continuation = { path = "../nx-continuation" }
 
 nx-win = { path = '../nx-win' }
-nx-session = { path = '../nx-session' }
+nx-remote = { path = '../nx-remote' }
+nx-transport = { path = '../nx-transport' }
 nx-media = { path = '../nx-media' }
 nx-proto = { workspace = true }
 

@@ -69,6 +69,13 @@ impl RelayTask {
         self.outbox.try_send(record).is_ok()
     }
 
+    pub fn poll_media(&mut self) -> bool {
+        let outbox = &self.outbox;
+        self.client
+            .poll_media(|record| outbox.try_send(record).map_err(io::Error::other))
+            .is_ok()
+    }
+
     pub fn pair(
         &mut self,
         mobile: &mut crate::mobile_http::Mobile,
@@ -193,7 +200,7 @@ fn run_control(
     })
 }
 
-type FrameChannels = Mutex<BTreeMap<i64, mpsc::Sender<()>>>;
+type FrameChannels = Mutex<BTreeMap<i64, mpsc::SyncSender<Vec<u8>>>>;
 
 fn read_inbound(
     alive: &AtomicBool,
@@ -243,6 +250,29 @@ fn write_outbound(
                 continue;
             }
         }
+        if let Some([op, id, payload]) = record.as_array() {
+            if op.as_str() == Some("frame-data") {
+                let id = id.as_i64().ok_or(io::ErrorKind::InvalidData)?;
+                let raw = nx_vault::base64::decode_url(
+                    payload.as_str().ok_or(io::ErrorKind::InvalidData)?,
+                )
+                .map_err(|_| io::ErrorKind::InvalidData)?;
+                let mut channels = frame_channels.lock().unwrap();
+                if channels
+                    .get(&id)
+                    .is_some_and(|writer| writer.try_send(raw).is_err())
+                {
+                    channels.remove(&id);
+                    drop(channels);
+                    let close = Json::Array(vec![Json::from("close"), Json::Int(id)]);
+                    send(&close)?;
+                    if !enqueue_inbound(inbound, close, || alive.load(Ordering::Acquire)) {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
         close_frame_channel(frame_channels, &record)?;
         send(&record)?;
     }
@@ -287,10 +317,9 @@ fn start_frames(
     id: i64,
     token: &str,
     nonce: &str,
-) -> io::Result<std::sync::mpsc::Sender<()>> {
+) -> io::Result<mpsc::SyncSender<Vec<u8>>> {
     use crate::relay_client::encode;
-    use std::sync::mpsc::{channel, TryRecvError};
-    let (stop, cancellation) = channel();
+    let (output, outgoing) = mpsc::sync_channel::<Vec<u8>>(1);
     let attach = Json::Array(vec![Json::from("attach"), Json::from(token)]);
     let nonce = nx_vault::base64::decode_url(nonce).map_err(io::Error::other)?;
     let origin = origin.to_owned();
@@ -301,35 +330,53 @@ fn start_frames(
                 let mut wire = Wss::connect_path(&origin, "/_relay/frames")?;
                 wire.send(&attach)?;
                 wire.send_binary(&nonce)?;
-                while cancellation.try_recv() == Err(TryRecvError::Empty) {
-                    match wire.receive_binary() {
-                        Ok(Some(raw)) => {
-                            let record = Json::Array(vec![
-                                Json::from("data"),
-                                Json::Int(id),
-                                Json::from(encode(&raw)),
-                            ]);
-                            if !enqueue_inbound(&inbound, record, || {
-                                cancellation.try_recv() == Err(TryRecvError::Empty)
-                            }) {
-                                break;
+                let live = AtomicBool::new(true);
+                let socket = &wire.socket;
+                std::thread::scope(|scope| {
+                    let live = &live;
+                    let writer = scope.spawn(move || {
+                        while live.load(Ordering::Acquire) {
+                            match outgoing.recv_timeout(WRITER_STOP_POLL) {
+                                Ok(raw) if live.load(Ordering::Acquire) => {
+                                    if socket.send_binary_limit(&raw, 262_144).is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
                             }
                         }
-                        Ok(None) => break,
-                        Err(error) if error.raw_os_error() == Some(12002) => (),
-                        Err(error) => return Err(error),
+                        live.store(false, Ordering::Release);
+                        socket.shutdown();
+                    });
+                    while live.load(Ordering::Acquire) {
+                        match socket.receive_binary(&mut wire.pending) {
+                            Ok(Some(raw)) => {
+                                let record = Json::Array(vec![
+                                    Json::from("data"),
+                                    Json::Int(id),
+                                    Json::from(encode(&raw)),
+                                ]);
+                                if !enqueue_inbound(&inbound, record, || {
+                                    live.load(Ordering::Acquire)
+                                }) {
+                                    break;
+                                }
+                            }
+                            Err(error) if error.raw_os_error() == Some(12002) => {}
+                            _ => break,
+                        }
                     }
-                }
-                Ok(())
+                    live.store(false, Ordering::Release);
+                    writer
+                        .join()
+                        .map_err(|_| io::Error::other("frame writer panicked"))
+                })
             };
             let _ = run();
-            let _ = enqueue_inbound(
-                &inbound,
-                Json::Array(vec![Json::from("close"), Json::Int(id)]),
-                || cancellation.try_recv() == Err(TryRecvError::Empty),
-            );
+            let _ = inbound.try_send(Json::Array(vec![Json::from("close"), Json::Int(id)]));
         })?;
-    Ok(stop)
+    Ok(output)
 }
 
 type Raw = *mut c_void;
@@ -524,9 +571,6 @@ impl Wss {
     fn send_binary(&mut self, raw: &[u8]) -> io::Result<()> {
         self.socket.send_binary(raw)
     }
-    fn receive_binary(&mut self) -> io::Result<Option<Vec<u8>>> {
-        self.socket.receive_binary(&mut self.pending)
-    }
 }
 
 struct WebSocket(Handle);
@@ -544,7 +588,11 @@ impl WebSocket {
     }
 
     fn send_binary(&self, raw: &[u8]) -> io::Result<()> {
-        if raw.len() > LIMIT {
+        self.send_binary_limit(raw, LIMIT)
+    }
+
+    fn send_binary_limit(&self, raw: &[u8], limit: usize) -> io::Result<()> {
+        if raw.len() > limit {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         // SAFETY: the binary slice is valid for the synchronous send.

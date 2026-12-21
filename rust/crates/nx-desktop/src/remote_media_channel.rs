@@ -12,7 +12,19 @@ use nx_win::WindowEntry;
 use crate::remote_input::{Event, Held, InputController, InputGuard};
 use crate::remote_media::{RemoteMedia, WindowId};
 
+mod phone;
+pub(crate) use phone::annex_offered;
+#[cfg(windows)]
+use phone::annex_packet;
+use phone::{phone_button, phone_events, phone_packet};
+
 pub trait CapturePipeline {
+    fn jpeg(&mut self, _proof: Proof, _now: u64, _tier: Tier) -> io::Result<Frame> {
+        Err(ErrorKind::Unsupported.into())
+    }
+    fn annex(&mut self, _proof: Proof, _now: u64, _idr: bool, _tier: Tier) -> io::Result<Frame> {
+        Err(ErrorKind::Unsupported.into())
+    }
     fn frame(&mut self, proof: Proof, now: u64, idr: bool, tier: Tier) -> io::Result<Frame>;
 }
 
@@ -26,11 +38,19 @@ struct Request {
     proof: Proof,
     now: u64,
     idr: bool,
+    phone: bool,
+    annex: bool,
     tier: Tier,
 }
+struct Captured {
+    proof: Proof,
+    annex: bool,
+    result: io::Result<Frame>,
+}
+
 struct Worker {
     requests: mpsc::SyncSender<Request>,
-    frames: mpsc::Receiver<(Proof, io::Result<Frame>)>,
+    frames: mpsc::Receiver<Captured>,
 }
 
 impl Worker {
@@ -64,7 +84,21 @@ impl Worker {
                         if reopen {
                             pipeline = Some(backend.open(request.window)?);
                         }
-                        pipeline.as_mut().ok_or(ErrorKind::NotConnected)?.frame(
+                        let pipeline = pipeline.as_mut().ok_or(ErrorKind::NotConnected)?;
+                        if request.annex {
+                            return pipeline.annex(
+                                request.proof,
+                                request.now,
+                                request.idr || reopen,
+                                request.tier,
+                            );
+                        }
+                        if request.phone {
+                            return pipeline
+                                .jpeg(request.proof, request.now, request.tier)
+                                .and_then(phone_packet);
+                        }
+                        pipeline.frame(
                             request.proof,
                             request.now,
                             request.idr || reopen,
@@ -77,7 +111,14 @@ impl Worker {
                     {
                         pipeline = None;
                     }
-                    if output.send((request.proof, result)).is_err() {
+                    if output
+                        .send(Captured {
+                            proof: request.proof,
+                            annex: request.annex,
+                            result,
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -92,6 +133,15 @@ struct Active {
     sent_at: Option<u64>,
     next_at: u64,
     tier: Tier,
+    phone: bool,
+    annex: bool,
+    delivered: Option<(Proof, u64)>,
+    presented: Option<(Proof, u64)>,
+    lease: Option<String>,
+    next_lease: u64,
+    sequence: u64,
+    request: u64,
+    gesture: Option<String>,
 }
 
 #[derive(Clone)]
@@ -139,6 +189,139 @@ impl State {
                 .is_some_and(|lease| lease.load(Ordering::Acquire))
     }
 
+    fn phone_control(&mut self, message: &Json, lease: &AtomicBool) -> io::Result<Json> {
+        let denied = ErrorKind::PermissionDenied;
+        if !lease.load(Ordering::Acquire) || !self.permitted() {
+            self.stop();
+            return Err(denied.into());
+        }
+        let now = self.now();
+        let active = self.active.as_mut().ok_or(denied)?;
+        let kind = message.str_at("type").ok_or(ErrorKind::InvalidData)?;
+        let epoch = active.proof.session_epoch;
+        let window = window_id(active.window);
+        let owns_lease = active
+            .lease
+            .as_deref()
+            .is_some_and(|id| message.str_at("leaseId") == Some(id));
+        let mut receipt = Json::object([
+            ("windowId", Json::from(window.as_str())),
+            ("epoch", Json::Int(epoch as i64)),
+            ("protection", Json::Int(epoch as i64)),
+            ("generation", Json::Int(epoch as i64)),
+            ("masked", Json::Bool(false)),
+        ]);
+        if kind == "release" && owns_lease {
+            self.media.release_input();
+            active.lease = None;
+            active.gesture = None;
+            receipt.set("type", Json::from("released"));
+            receipt.set("left", Json::Bool(false));
+            receipt.set("state", Json::from("VIEWING"));
+            return Ok(receipt);
+        }
+        if kind == "mouse_up" && owns_lease {
+            let token = active.gesture.as_ref().ok_or(denied)?;
+            if message.str_at("gestureId") != Some(token) {
+                return Err(denied.into());
+            }
+            receipt.set("gestureId", Json::from(token.as_str()));
+            active.gesture = None;
+            self.media.release_input();
+        } else {
+            if message.str_at("windowId") != Some(&window)
+                || number(message, "epoch")? != epoch
+                || number(message, "generation")? != epoch
+                || number(message, "protection")? != epoch
+            {
+                return Err(denied.into());
+            }
+            let seq = number(message, "frameId")?;
+            if kind == "acquire" && active.lease.is_none() {
+                if ![active.delivered, active.presented]
+                    .into_iter()
+                    .flatten()
+                    .any(|(proof, at)| proof.seq == seq && now.saturating_sub(at) <= 1_000_000)
+                {
+                    return Err(denied.into());
+                }
+                if self
+                    .media
+                    .acquire_input(message.bool_at("automatic") == Some(true))
+                    .is_err()
+                {
+                    receipt.set("type", Json::from("focus"));
+                    return Ok(receipt);
+                }
+                active.next_lease += 1;
+                active.lease = Some(format!("{epoch}-{}", active.next_lease));
+                active.sequence = 0;
+                receipt.set("type", Json::from("acquired"));
+                receipt.set("state", Json::from("CONTROLLING"));
+                receipt.set("inputAck", Json::from("lease-v1"));
+                receipt.set("leaseId", Json::from(active.lease.as_deref().unwrap()));
+                return Ok(receipt);
+            }
+            let request = number(message, "seq")?;
+            if !owns_lease || request != active.sequence + 1 {
+                return Err(denied.into());
+            }
+            active.sequence = request;
+            let proof = Proof {
+                seq,
+                ..active.proof
+            };
+            if kind == "mouse_down" {
+                let token = message
+                    .str_at("gestureId")
+                    .filter(|value| !value.is_empty() && value.len() <= 64)
+                    .ok_or(denied)?;
+                if active.gesture.is_some() {
+                    return Err(denied.into());
+                }
+                phone_button(message.str_at("button"))?;
+                active.gesture = Some(token.into());
+                receipt.set("gestureId", Json::from(token));
+            } else if let Some(token) = &active.gesture {
+                if kind != "move" || message.str_at("gestureId") != Some(token) {
+                    return Err(denied.into());
+                }
+            }
+            let result = phone_events(message).and_then(|events| {
+                for event in events {
+                    active.request += 1;
+                    self.media.input(
+                        Input {
+                            request_id: active.request,
+                            lease_id: epoch,
+                            proof,
+                        },
+                        event,
+                        now,
+                        false,
+                    )?;
+                }
+                Ok(())
+            });
+            if result.is_err() {
+                self.media.release_input();
+                active.gesture = None;
+                if !self.media.active() {
+                    if let Some(frames) = &self.frames {
+                        frames.store(false, Ordering::Release);
+                    }
+                }
+                receipt.set("type", Json::from("rejected"));
+                receipt.set("seq", Json::Int(request as i64));
+                return Ok(receipt);
+            }
+        }
+        receipt.set("type", Json::from("ack"));
+        receipt.set("seq", Json::Int(active.sequence as i64));
+        receipt.set("leaseId", Json::from(active.lease.as_deref().unwrap()));
+        Ok(receipt)
+    }
+
     fn pump(&mut self, now: u64) -> io::Result<()> {
         if !self.permitted() {
             self.stop();
@@ -149,9 +332,13 @@ impl State {
         };
         let worker = self.worker.as_ref().ok_or(ErrorKind::NotConnected)?;
         match worker.frames.try_recv() {
-            Ok((proof, result)) => {
+            Ok(Captured {
+                proof,
+                annex,
+                result,
+            }) => {
                 self.waiting = false;
-                if active.proof == proof {
+                if active.proof == proof && (!annex || active.annex) {
                     match result {
                         Ok(frame) => {
                             if self.media.submit(frame, now) {
@@ -164,6 +351,10 @@ impl State {
                             self.health.reset(&());
                         }
                         Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                        Err(_) if annex => {
+                            active.annex = false;
+                            self.media.discard_queued();
+                        }
                         Err(error) => {
                             self.health.failed((), now);
                             self.media.recover();
@@ -180,6 +371,10 @@ impl State {
             .is_some_and(|sent| now.saturating_sub(sent) > 1_500_000)
         {
             active.sent_at = None;
+            active.delivered = None;
+            active.presented = None;
+            active.lease = None;
+            active.gesture = None;
             self.media.recover();
         }
         if !self.waiting && now >= active.next_at && self.health.available(&(), now) {
@@ -196,6 +391,8 @@ impl State {
                     proof: active.proof,
                     now,
                     idr: self.media.request_idr(now),
+                    phone: active.phone,
+                    annex: active.annex && active.presented.is_some(),
                     tier: active.tier,
                 })
                 .map_err(io::Error::other)?;
@@ -312,6 +509,10 @@ impl MediaChannels {
             {
                 return Err(ErrorKind::AlreadyExists.into());
             }
+            if let Some(frames) = state.frames.take() {
+                frames.store(false, Ordering::Release);
+            }
+            state.stop();
             state.control = Some((id.into(), lease.clone()));
         } else {
             if !state
@@ -339,7 +540,7 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-    pub(crate) fn attach(&self, id: &str) -> io::Result<Proof> {
+    pub(crate) fn attach(&self, id: &str, phone: bool, annex: bool) -> io::Result<Proof> {
         let target = self
             .hub
             .windows()?
@@ -362,13 +563,26 @@ impl Connection {
             sent_at: None,
             next_at: now,
             tier: Tier::Medium,
+            phone,
+            annex,
+            delivered: None,
+            presented: None,
+            lease: None,
+            next_lease: 0,
+            sequence: 0,
+            request: 0,
+            gesture: None,
         });
         Ok(proof)
     }
 
     pub(crate) fn command(&self, message: &Json) -> io::Result<()> {
         if !self.control && message.str_at("type") == Some("attach") {
-            self.attach(message.str_at("windowId").ok_or(ErrorKind::InvalidData)?)?;
+            self.attach(
+                message.str_at("windowId").ok_or(ErrorKind::InvalidData)?,
+                false,
+                false,
+            )?;
             return Ok(());
         }
         if !self.lease.load(Ordering::Acquire) {
@@ -405,35 +619,109 @@ impl Connection {
         Ok(())
     }
 
-    pub(crate) fn send_frame(&self, stream: &mut TcpStream) -> io::Result<()> {
+    pub(crate) fn reply(&self, message: &Json) -> io::Result<Option<Json>> {
+        let kind = message.str_at("type").unwrap_or("");
+        if self.control && matches!(kind, "ping" | "windows" | "hideWindows") {
+            return Ok(Some(response("pong")));
+        }
+        if !self.control && message.get("ack").is_some() {
+            let mut state = self.hub.lock();
+            if !self.lease.load(Ordering::Acquire) || !state.permitted() {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            let now = state.now();
+            let active = state.active.as_mut().ok_or(ErrorKind::NotConnected)?;
+            let (proof, sampled) = active.delivered.ok_or(ErrorKind::InvalidData)?;
+            if number(message, "ack")? != proof.seq || !active.phone {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            let action = message.str_at("video");
+            if !matches!(action, None | Some("idr" | "jpeg")) {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            let lag = (now.saturating_sub(active.sent_at.take().ok_or(ErrorKind::InvalidData)?)
+                / 1000) as u32;
+            if action.is_some() {
+                if action == Some("jpeg") {
+                    active.annex = false;
+                }
+                active.delivered = active.presented;
+                state.media.discard_pending();
+            } else {
+                active.presented = Some((proof, sampled));
+                if !state.media.presented(proof) {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+            }
+            let tier = state.media.quality(now, lag, lag);
+            state.active.as_mut().unwrap().tier = tier;
+            return Ok(None);
+        }
+        if self.control {
+            let mut state = self.hub.lock();
+            if self.lease.load(Ordering::Acquire) && kind == "leave" {
+                state.stop();
+                if let Some(frames) = state.frames.take() {
+                    frames.store(false, Ordering::Release);
+                }
+                return Ok(Some(Json::object([
+                    ("type", Json::from("released")),
+                    ("left", Json::Bool(true)),
+                ])));
+            }
+            if state.active.as_ref().is_some_and(|active| active.phone) {
+                return state.phone_control(message, &self.lease).map(Some);
+            }
+        }
+        self.command(message)?;
+        Ok(Some(response("ack")))
+    }
+
+    pub(crate) fn deliver(&self, send: impl FnOnce(&[u8]) -> io::Result<()>) -> io::Result<()> {
         if self.control {
             return Ok(());
         }
         let mut state = self.hub.lock();
         let now = state.now();
-        if let Err(error) = state.pump(now) {
+        if !self.lease.load(Ordering::Acquire) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let result = (|| {
+            state.pump(now)?;
+            if let Some(frame) = state.media.next_frame(now) {
+                let active = state.active.as_mut().ok_or(ErrorKind::NotConnected)?;
+                let proof = frame.proof;
+                let sampled = frame.sample_qpc_us;
+                let payload = if active.phone {
+                    frame.payload
+                } else {
+                    Message::Frame(frame)
+                        .encode()
+                        .map_err(|_| ErrorKind::InvalidData)?
+                };
+                send(&payload)?;
+                active.sent_at = Some(now);
+                active.delivered = Some((proof, sampled));
+            }
+            Ok(())
+        })();
+        if result.is_err() {
             state.stop();
-            drop(state);
+        }
+        result
+    }
+
+    pub(crate) fn send_frame(&self, stream: &mut TcpStream) -> io::Result<()> {
+        let result = self.deliver(|payload| crate::mobile_ws::send_media(stream, payload));
+        if let Err(error) = &result {
             let code = if error.kind() == ErrorKind::PermissionDenied {
                 1008u16
             } else {
-                1011u16
+                1011
             };
             let _ = crate::mobile_ws::send(stream, 8, &code.to_be_bytes(), false);
-            return Err(error);
         }
-        if let Some(frame) = state.media.next_frame(now) {
-            let payload = Message::Frame(frame)
-                .encode()
-                .map_err(|_| ErrorKind::InvalidData)?;
-            crate::mobile_ws::send_media(stream, &payload)?;
-            state
-                .active
-                .as_mut()
-                .ok_or(ErrorKind::NotConnected)?
-                .sent_at = Some(now);
-        }
-        Ok(())
+        result
     }
 }
 
@@ -468,6 +756,10 @@ pub(crate) fn window_id(window: WindowId) -> String {
         "{:x}-{:x}-{:x}",
         window.hwnd, window.pid, window.created_filetime
     )
+}
+
+fn response(kind: &str) -> Json {
+    Json::object([("type", Json::from(kind))])
 }
 
 fn number(value: &Json, name: &str) -> io::Result<u64> {
@@ -534,6 +826,7 @@ struct Native;
 struct NativePipeline {
     encoder: nx_win::in_process::MftEncoder,
     source: nx_win::in_process::WgcSource,
+    jpeg: Option<nx_win::in_process::JpegEncoder>,
 }
 
 #[cfg(windows)]
@@ -547,12 +840,55 @@ impl MediaBackend for Native {
         Ok(Box::new(NativePipeline {
             encoder: nx_win::in_process::MftEncoder::default(),
             source: nx_win::in_process::WgcSource::open(target)?,
+            jpeg: None,
         }))
     }
 }
 
 #[cfg(windows)]
 impl CapturePipeline for NativePipeline {
+    fn jpeg(&mut self, proof: Proof, _now: u64, tier: Tier) -> io::Result<Frame> {
+        use nx_win::CaptureSource;
+        let edge = match tier {
+            Tier::Low => 480,
+            Tier::Medium => 720,
+            Tier::High => 960,
+        };
+        let surface = self.source.capture(proof.target_rev, proof.seq)?;
+        if self.jpeg.is_none() {
+            self.jpeg = Some(nx_win::in_process::JpegEncoder::new()?);
+        }
+        let encoder = self.jpeg.as_ref().unwrap();
+        let payload = match encoder.encode(&surface, edge) {
+            Err(error) if error.kind() == ErrorKind::InvalidData => {
+                encoder.encode(&surface, 320)?
+            }
+            result => result?,
+        };
+        Ok(Frame {
+            proof,
+            sample_qpc_us: surface.sample_us,
+            config_rev: 1,
+            is_keyframe: true,
+            payload,
+        })
+    }
+
+    fn annex(&mut self, proof: Proof, now: u64, idr: bool, tier: Tier) -> io::Result<Frame> {
+        use nx_win::{CaptureSource, VideoEncoder};
+        let (edge, bitrate) = match tier {
+            Tier::Low => (480, 350_000),
+            Tier::Medium => (720, 750_000),
+            Tier::High => (960, 1_200_000),
+        };
+        self.encoder.quality(edge, bitrate);
+        let surface = self.source.capture(proof.target_rev, proof.seq)?;
+        let size = [surface.width as i64, surface.height as i64];
+        let frame = self.encoder.encode(surface, proof, now, idr)?;
+        let (width, height) = self.encoder.encoded_size();
+        annex_packet(frame, size, [width as i64, height as i64])
+    }
+
     fn frame(&mut self, proof: Proof, now: u64, idr: bool, tier: Tier) -> io::Result<Frame> {
         use nx_win::{CaptureSource, VideoEncoder};
         let (edge, bitrate) = match tier {
@@ -568,6 +904,10 @@ impl CapturePipeline for NativePipeline {
 
 #[cfg(windows)]
 impl InputController for Native {
+    fn acquire(&mut self, target: WindowId, automatic: bool) -> io::Result<()> {
+        nx_win::in_process::input::acquire(target, automatic)
+    }
+
     fn execute(&mut self, target: WindowId, event: &Event) -> io::Result<()> {
         use nx_win::in_process::input;
         match event {
@@ -577,6 +917,7 @@ impl InputController for Native {
             Event::Down(Held::Key(key)) => input::keyboard(Some(target), *key, true),
             Event::Up(Held::Key(key)) => input::keyboard(Some(target), *key, false),
             Event::Wheel(delta) => input::wheel(target, *delta),
+            Event::HorizontalWheel(delta) => input::horizontal_wheel(target, *delta),
             Event::Text(text) => input::text(target, text),
             Event::Click(_) | Event::Drag { .. } => Err(ErrorKind::InvalidInput.into()),
         }

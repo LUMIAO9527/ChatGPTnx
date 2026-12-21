@@ -434,3 +434,6 @@ pub mod input;
 
 mod encoder;
 pub use encoder::MftEncoder;
+
+mod jpeg;
+pub use jpeg::JpegEncoder;

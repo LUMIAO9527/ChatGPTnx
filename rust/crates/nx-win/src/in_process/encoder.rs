@@ -356,6 +356,10 @@ impl MftEncoder {
         }
         Err(io::Error::other("H.264 MFT produced no sample"))
     }
+    pub fn encoded_size(&self) -> (usize, usize) {
+        (self.configuration.0, self.configuration.1)
+    }
+
     pub fn quality(&mut self, edge: usize, bitrate: u32) {
         self.edge = edge.clamp(320, 1280);
         self.bitrate = bitrate.clamp(200_000, 4_000_000);

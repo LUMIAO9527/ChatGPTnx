@@ -17,10 +17,15 @@ pub enum Event {
     Click(u8),
     Drag { x: u16, y: u16, button: u8 },
     Wheel(i16),
+    HorizontalWheel(i16),
     Text(String),
 }
 
 pub trait InputController: Send {
+    fn acquire(&mut self, _target: WindowId, _automatic: bool) -> io::Result<()> {
+        Ok(())
+    }
+
     fn execute(&mut self, target: WindowId, event: &Event) -> io::Result<()>;
     fn release(&mut self, held: Held);
 }
@@ -36,6 +41,10 @@ impl InputGuard {
             controller: Box::new(controller),
             held: BTreeSet::new(),
         }
+    }
+
+    pub fn acquire(&mut self, target: WindowId, automatic: bool) -> io::Result<()> {
+        self.controller.acquire(target, automatic)
     }
 
     pub fn execute(&mut self, target: WindowId, event: Event) -> io::Result<()> {

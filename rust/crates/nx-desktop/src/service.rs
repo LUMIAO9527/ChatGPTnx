@@ -1529,7 +1529,7 @@ impl Service {
                 }
             }
         }
-        if link.sync_slots(mobile, now) {
+        if link.poll_media() && link.sync_slots(mobile, now) {
             self.relay_task = Some(link);
         } else {
             link.client.disconnect(mobile);
