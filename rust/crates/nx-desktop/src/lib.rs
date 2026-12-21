@@ -8,10 +8,13 @@
 
 pub mod assets;
 pub mod bridge;
+pub mod login;
 pub mod orca_read;
 pub mod ports;
+pub mod quota_net;
 pub mod service;
 pub mod sqlite_ro;
+pub mod vault_store;
 
 pub use assets::PRODUCT_VERSION;
 pub use bridge::{bridge_adapter_js, Bridge, MethodSpec, ParamSpec, ParamType, METHODS};
