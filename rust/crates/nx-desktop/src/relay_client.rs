@@ -1,0 +1,904 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use nx_vault::sha256::digest_hex;
+use nx_vault::{atomic, base64, json::Json};
+
+use crate::mobile_http::{
+    control_list, dispatch, equal, hmac, ChannelAuth, Desktop, Dispatch, Mobile, Mode, Response,
+};
+use crate::ports::{HttpPort, HttpRequest};
+use crate::vault_store::cng;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rejected;
+
+pub(crate) fn entropy<const N: usize>() -> Result<[u8; N], Rejected> {
+    let mut value = [0; N];
+    #[cfg(windows)]
+    cng::random_bytes(&mut value).map_err(|_| Rejected)?;
+    #[cfg(unix)]
+    std::io::Read::read_exact(
+        &mut std::fs::File::open("/dev/urandom").map_err(|_| Rejected)?,
+        &mut value,
+    )
+    .map_err(|_| Rejected)?;
+    #[cfg(not(any(windows, unix)))]
+    return Err(Rejected);
+    Ok(value)
+}
+
+pub fn encode(raw: &[u8]) -> String {
+    base64::encode(raw)
+        .trim_end_matches('=')
+        .replace('+', "-")
+        .replace('/', "_")
+}
+
+fn decode(text: &str) -> Result<Vec<u8>, Rejected> {
+    let bytes = base64::decode_url(text).map_err(|_| Rejected)?;
+    if encode(&bytes) != text {
+        return Err(Rejected);
+    }
+    Ok(bytes)
+}
+
+fn seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], body: &[u8]) -> Result<Vec<u8>, Rejected> {
+    let mut output = Vec::new();
+    cng::aes_gcm_seal(key, nonce, aad, body, &mut output).map_err(|_| Rejected)?;
+    Ok(output)
+}
+
+fn open(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], body: &[u8]) -> Result<Vec<u8>, Rejected> {
+    cng::aes_gcm_open(key, nonce, aad, body).map_err(|_| Rejected)
+}
+
+const MAX_SEQ: u64 = 1 << 53;
+pub fn authority(origin: &str) -> Option<(&str, u16)> {
+    let authority = origin.strip_prefix("https://")?;
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, port.parse().ok()?),
+        None => (authority, 443),
+    };
+    if port == 0
+        || host.len() > 253
+        || !host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    {
+        return None;
+    }
+    Some((host, port))
+}
+
+/// Canonicalize an explicit relay origin (`https://host[:port]`), rejecting
+/// paths, queries, userinfo and default-port spellings.
+pub fn canonical_origin(origin: &str) -> Option<String> {
+    let text = origin.trim();
+    if text.is_empty() || text.len() > 267 {
+        return None;
+    }
+    let trimmed = text.trim_end_matches('/');
+    let (host, port) = authority(trimmed)?;
+    let host = host.to_ascii_lowercase();
+    let canonical = if port == 443 {
+        format!("https://{host}")
+    } else {
+        format!("https://{host}:{port}")
+    };
+    (canonical.len() <= 267 && authority(&canonical).is_some()).then_some(canonical)
+}
+
+/// Per-origin computer registration identity. The secret never appears in
+/// snapshots; only the public registration JSON string is exposed to the UI.
+#[derive(Clone)]
+pub struct RelayIdentity {
+    pub origin: String,
+    pub host: String,
+    pub secret: [u8; 32],
+}
+
+impl RelayIdentity {
+    pub fn generate(origin: &str) -> Result<Self, Rejected> {
+        Ok(Self {
+            origin: origin.to_owned(),
+            host: encode(&entropy::<16>()?),
+            secret: entropy::<32>()?,
+        })
+    }
+
+    pub fn registration(&self) -> String {
+        let digest = encode(&nx_vault::sha256::sha256(&self.secret));
+        Json::object([(self.host.as_str(), Json::from(digest))])
+            .to_compact()
+            .unwrap_or_default()
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        Json::object([
+            ("origin", Json::from(self.origin.as_str())),
+            ("host", Json::from(self.host.as_str())),
+            ("secret", Json::from(encode(&self.secret))),
+        ])
+        .to_bytes()
+        .unwrap_or_default()
+    }
+
+    fn decode(origin: &str, raw: &[u8]) -> Option<Self> {
+        let document = Json::parse_bytes(raw).ok()?;
+        if document.str_at("origin") != Some(origin) {
+            return None;
+        }
+        let host = document.str_at("host")?;
+        if decode(host).ok()?.len() != 16 {
+            return None;
+        }
+        let secret: [u8; 32] = decode(document.str_at("secret")?).ok()?.try_into().ok()?;
+        Some(Self {
+            origin: origin.to_owned(),
+            host: host.to_owned(),
+            secret,
+        })
+    }
+}
+
+pub fn identity_path(data_dir: &Path, origin: &str) -> PathBuf {
+    data_dir.join(format!("relay-{}.dat", digest_hex(origin.as_bytes())))
+}
+
+pub fn load_identity(data_dir: &Path, origin: &str) -> Option<RelayIdentity> {
+    let path = identity_path(data_dir, origin);
+    let raw = nx_vault::credential::read_credential_bytes(&path).ok()?;
+    RelayIdentity::decode(origin, &raw)
+}
+
+pub fn save_identity(data_dir: &Path, identity: &RelayIdentity) -> Result<(), Rejected> {
+    std::fs::create_dir_all(data_dir).map_err(|_| Rejected)?;
+    let path = identity_path(data_dir, &identity.origin);
+    nx_vault::credential::write_credential_bytes(&path, &identity.encode(), None)
+        .map_err(|_| Rejected)
+}
+
+/// Probe one relay origin through the injectable HTTP boundary. This never
+/// touches the network directly so offline tests can script the outcome.
+pub fn probe_relay(
+    origin: &str,
+    registered: bool,
+    active: Option<&str>,
+    http: &dyn HttpPort,
+) -> Json {
+    let mut steps: Vec<Json> = Vec::new();
+    let mut push = |step: &str| steps.push(Json::from(step));
+    let request = HttpRequest {
+        method: "GET".into(),
+        url: format!("{origin}/healthz"),
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+    match http.send_with_timeout(&request, 4000) {
+        Ok(response) if response.status == 200 => {
+            push("公网连接正常");
+            push("证书有效");
+            push("WSS 正常");
+            match active {
+                Some(active) => push(active),
+                None if registered => push("已登记"),
+                None => push("电脑待登记"),
+            }
+            Json::object([("steps", Json::Array(steps))])
+        }
+        Ok(_) => {
+            push("公网连接正常");
+            push("证书有效");
+            Json::object([
+                ("steps", Json::Array(steps)),
+                ("error", Json::from("检查 WSS 转发与子协议")),
+            ])
+        }
+        Err(_) => Json::object([
+            ("steps", Json::Array(steps)),
+            ("error", Json::from("检查公网地址、DNS 与端口")),
+        ]),
+    }
+}
+
+/// The carrier sees authenticated control records and encrypted mobile payloads.
+pub trait Wire {
+    fn send(&mut self, record: &Json) -> std::io::Result<()>;
+    fn recv(&mut self) -> std::io::Result<Option<Json>>;
+}
+
+impl<C: Counters> Client<C> {
+    pub fn authenticate(&mut self, wire: &mut impl Wire, secret: &str) -> Result<(), Rejected> {
+        wire.send(&self.auth(secret)).map_err(|_| Rejected)?;
+        self.ready(&wire.recv().map_err(|_| Rejected)?.ok_or(Rejected)?)
+    }
+
+    pub fn service_one(
+        &mut self,
+        wire: &mut impl Wire,
+        mobile: &mut Mobile,
+        desktop: &mut impl Desktop,
+        now: u64,
+    ) -> std::io::Result<bool> {
+        let result = self.receive_one(wire, mobile, desktop, now);
+        if !matches!(result, Ok(true)) {
+            self.disconnect(mobile);
+        }
+        result
+    }
+
+    fn receive_one(
+        &mut self,
+        wire: &mut impl Wire,
+        mobile: &mut Mobile,
+        desktop: &mut impl Desktop,
+        now: u64,
+    ) -> std::io::Result<bool> {
+        let Some(record) = wire.recv()? else {
+            return Ok(false);
+        };
+        for close in self.stale_channels() {
+            wire.send(&close)?;
+        }
+        for reply in self.record(&record, mobile, desktop, now)? {
+            wire.send(&reply)?;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn stale_channels(&mut self) -> Vec<Json> {
+        let mut removed = Vec::new();
+        self.channels.retain(|id, channel| {
+            let live = channel.auth.live() && channel.deadline > Instant::now();
+            if !live {
+                removed.push(close(*id));
+            }
+            live
+        });
+        removed
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        record: &Json,
+        mobile: &mut Mobile,
+        desktop: &mut impl Desktop,
+        now: u64,
+    ) -> std::io::Result<Vec<Json>> {
+        let values = record.as_array().ok_or(std::io::ErrorKind::InvalidData)?;
+        if values.first().and_then(Json::as_str) == Some("bound") {
+            return Ok(Vec::new());
+        }
+        let id = values
+            .get(1)
+            .and_then(Json::as_i64)
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        let reply = match values.first().and_then(Json::as_str) {
+            Some("close") => {
+                self.channels.remove(&id);
+                return Ok(Vec::new());
+            }
+            Some("http") => self.http(record, mobile, desktop, now).map(Some),
+            Some("open") => self.open_channel(values, mobile, now).map(Some),
+            Some("data") => self.channel_data(values, mobile, desktop, now),
+            _ => return Err(std::io::ErrorKind::InvalidData.into()),
+        };
+        Ok(reply
+            .unwrap_or_else(|_| {
+                self.channels.remove(&id);
+                Some(close(id))
+            })
+            .into_iter()
+            .collect())
+    }
+
+    fn open_channel(
+        &mut self,
+        record: &[Json],
+        mobile: &mut Mobile,
+        now: u64,
+    ) -> Result<Json, Rejected> {
+        let [_, id, name, path, cookie, attachment] = record else {
+            return Err(Rejected);
+        };
+        let id = id
+            .as_i64()
+            .filter(|id| *id > self.last_id)
+            .ok_or(Rejected)?;
+        if !self.ready {
+            return Err(Rejected);
+        }
+        self.last_id = id;
+        if !self.unlocked {
+            return Err(Rejected);
+        }
+        let (kind, attach) = match (path.as_str(), attachment.as_str()) {
+            (Some("v2/control"), None) if attachment.is_null() => ("control", None),
+            (Some("v2/frames"), Some(token)) if decode(token)?.len() == 32 => {
+                ("frames", Some(token))
+            }
+            _ => return Err(Rejected),
+        };
+        let name = name.as_str().ok_or(Rejected)?;
+        let slot = self.slots.get(name).ok_or(Rejected)?;
+        let secret = slot.unseal(cookie.as_str().ok_or(Rejected)?)?;
+        let nonce = encode(&entropy::<16>()?);
+        let auth = mobile
+            .reserve_channel(Mode::Relay, name, &secret, kind, now)
+            .ok_or(Rejected)?;
+        self.channels.insert(
+            id,
+            RelayChannel {
+                auth,
+                slot: name.into(),
+                context: format!("/v2/{kind}|{nonce}"),
+                control: kind == "control",
+                rx: 0,
+                tx: 0,
+                deadline: Instant::now() + Duration::from_secs(4),
+            },
+        );
+        Ok(if let Some(attach) = attach {
+            Json::Array(vec![
+                Json::from("attach-frame"),
+                Json::Int(id),
+                Json::from(attach),
+                Json::from(nonce),
+            ])
+        } else {
+            data_record(id, nonce)
+        })
+    }
+
+    fn channel_data(
+        &mut self,
+        record: &[Json],
+        mobile: &mut Mobile,
+        desktop: &mut impl Desktop,
+        now: u64,
+    ) -> Result<Option<Json>, Rejected> {
+        let [_, id, boxed] = record else {
+            return Err(Rejected);
+        };
+        let id = id.as_i64().ok_or(Rejected)?;
+        let channel = self
+            .channels
+            .get_mut(&id)
+            .filter(|channel| {
+                self.unlocked
+                    && channel.auth.live()
+                    && Instant::now() < channel.deadline
+                    && channel.rx < MAX_SEQ
+                    && channel.tx < MAX_SEQ
+            })
+            .ok_or(Rejected)?;
+        let boxed = decode(
+            boxed
+                .as_str()
+                .filter(|text| text.len() <= 10944)
+                .ok_or(Rejected)?,
+        )?;
+        if boxed.len() > 8208 {
+            return Err(Rejected);
+        }
+        let slot = self.slots.get(&channel.slot).ok_or(Rejected)?;
+        let (key, aad) = slot.derive(&format!("up|{}", channel.context), channel.rx, None);
+        let message =
+            Json::parse_bytes(&open(&key, &Slot::request_nonce(channel.rx), &aad, &boxed)?)
+                .map_err(|_| Rejected)?;
+        let reply = if channel.rx == 0 {
+            if !channel.auth.verify(&message) {
+                return Err(Rejected);
+            }
+            if !channel.control {
+                channel.rx += 1;
+                channel.deadline = Instant::now() + Duration::from_secs(6);
+                return Ok(None);
+            }
+            control_list(mobile, desktop, now)
+        } else if message.str_at("type") == Some("ping") {
+            Json::object([("type", Json::from("pong"))])
+        } else {
+            Json::object([("type", Json::from("rejected"))])
+        };
+        let (key, aad) = slot.derive(&format!("down|{}", channel.context), channel.tx, None);
+        let reply = encode(&seal(
+            &key,
+            &Slot::request_nonce(channel.tx),
+            &aad,
+            &reply.to_bytes().map_err(|_| Rejected)?,
+        )?);
+        channel.rx += 1;
+        channel.tx += 1;
+        channel.deadline = Instant::now() + Duration::from_secs(6);
+        Ok(Some(data_record(id, reply)))
+    }
+}
+
+fn close(id: i64) -> Json {
+    Json::Array(vec![Json::from("close"), Json::Int(id)])
+}
+fn data_record(id: i64, payload: String) -> Json {
+    Json::Array(vec![Json::from("data"), Json::Int(id), Json::from(payload)])
+}
+
+struct RelayChannel {
+    auth: ChannelAuth,
+    slot: String,
+    context: String,
+    control: bool,
+    rx: u64,
+    tx: u64,
+    deadline: Instant,
+}
+
+/// Cleartext carrier restricted to isolated loopback tests. Production uses WSS.
+pub struct LoopbackWire {
+    stream: std::net::TcpStream,
+    frames: crate::mobile_ws::Frames,
+}
+
+impl LoopbackWire {
+    pub fn connect(addr: std::net::SocketAddr, origin: &str) -> std::io::Result<Self> {
+        use std::io::{Read, Write};
+        if !addr.ip().is_loopback() || authority(origin).is_none() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+        stream.set_read_timeout(Some(Duration::from_secs(4)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(4)))?;
+        let key = base64::encode(&entropy::<16>().map_err(|_| std::io::ErrorKind::Other)?);
+        let host = origin.strip_prefix("https://").unwrap();
+        write!(stream, "GET /_relay/host HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Protocol: nx.relay.v1\r\n\r\n")?;
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            if header.len() >= 8192 {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            let mut byte = [0];
+            stream.read_exact(&mut byte)?;
+            header.push(byte[0]);
+        }
+        let text = std::str::from_utf8(&header).map_err(std::io::Error::other)?;
+        let accept = crate::mobile_ws::accept_key(&key);
+        if !text.starts_with("HTTP/1.1 101 ")
+            || !text.split("\r\n").any(|line| {
+                line.split_once(':').is_some_and(|(name, value)| {
+                    name.eq_ignore_ascii_case("sec-websocket-accept") && value.trim() == accept
+                })
+            })
+        {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(Self {
+            stream,
+            frames: crate::mobile_ws::Frames::new(false, 65536),
+        })
+    }
+}
+impl Wire for LoopbackWire {
+    fn send(&mut self, record: &Json) -> std::io::Result<()> {
+        let raw = record.to_bytes().map_err(std::io::Error::other)?;
+        crate::mobile_ws::send(&mut self.stream, 2, &raw, true)
+    }
+    fn recv(&mut self) -> std::io::Result<Option<Json>> {
+        let end = Instant::now() + Duration::from_secs(4);
+        loop {
+            let packet = self.frames.recv(&mut self.stream, end)?;
+            match packet.opcode {
+                8 => return Ok(None),
+                9 => crate::mobile_ws::send(&mut self.stream, 10, &packet.body, true)?,
+                10 => (),
+                2 => {
+                    return Json::parse_bytes(&packet.body)
+                        .map(Some)
+                        .map_err(std::io::Error::other)
+                }
+                _ => return Err(std::io::ErrorKind::InvalidData.into()),
+            }
+        }
+    }
+}
+
+pub trait Counters {
+    fn advance(&mut self, slot: &str, seq: u64) -> Result<(), Rejected>;
+}
+
+pub struct FileCounters(pub PathBuf);
+
+impl Counters for FileCounters {
+    fn advance(&mut self, slot: &str, seq: u64) -> Result<(), Rejected> {
+        let _lock =
+            atomic::exclusive_file_lock(&self.0.with_extension("lock")).map_err(|_| Rejected)?;
+        atomic::assert_safe_path(&self.0).map_err(|_| Rejected)?;
+        let mut state = match std::fs::read(&self.0) {
+            Ok(bytes) => Json::parse_bytes(&bytes).map_err(|_| Rejected)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Json::object(std::iter::empty::<(&str, Json)>())
+            }
+            Err(_) => return Err(Rejected),
+        };
+        if state.as_object().is_none() || seq == 0 || seq >= MAX_SEQ {
+            return Err(Rejected);
+        }
+        if let Some(previous) = state.get(slot) {
+            let previous = previous
+                .as_i64()
+                .and_then(|n| u64::try_from(n).ok())
+                .ok_or(Rejected)?;
+            if seq <= previous {
+                return Err(Rejected);
+            }
+        }
+        state.set(slot, Json::Int(seq as i64));
+        atomic::atomic_replace(&self.0, &state.to_bytes().map_err(|_| Rejected)?, true)
+            .map_err(|_| Rejected)
+    }
+}
+
+pub struct Slot {
+    name: String,
+    base: String,
+    salt: [u8; 32],
+
+    challenge: Option<(String, Instant, u64, u64)>,
+    seal_key: [u8; 32],
+}
+
+fn extract(salt: &[u8; 16], key: &[u8; 32]) -> [u8; 32] {
+    // HMAC pads a short salt with zero bytes to the hash block length.
+    let mut padded = [0; 32];
+    padded[..16].copy_from_slice(salt);
+    hmac(&padded, key)
+}
+
+impl Slot {
+    pub fn new(
+        origin: &str,
+        host: &str,
+        name: &str,
+        key: [u8; 32],
+        seal_key: [u8; 32],
+    ) -> Result<Self, Rejected> {
+        let _: [u8; 16] = decode(host)?.try_into().map_err(|_| Rejected)?;
+        let salt: [u8; 16] = decode(name)?.try_into().map_err(|_| Rejected)?;
+        Ok(Self {
+            name: name.into(),
+            base: format!("{origin}/h/{host}/{name}/"),
+            salt: extract(&salt, &key),
+            challenge: None,
+            seal_key,
+        })
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    fn derive(
+        &self,
+        purpose: &str,
+        seq: u64,
+        nonce_suffix: Option<&[u8; 12]>,
+    ) -> ([u8; 32], Vec<u8>) {
+        let mut aad = format!("nx1|{}|{purpose}|{seq}", self.base);
+        if let Some(nonce) = nonce_suffix {
+            aad.push('|');
+            aad.push_str(&encode(nonce));
+        }
+        let mut info = aad.as_bytes().to_vec();
+        info.push(1);
+        (hmac(&self.salt, &info), aad.into_bytes())
+    }
+
+    fn request_nonce(seq: u64) -> [u8; 12] {
+        let mut nonce = [0; 12];
+        nonce[4..].copy_from_slice(&seq.to_be_bytes());
+        nonce
+    }
+
+    pub fn seal_request(
+        &self,
+        path: &str,
+        seq: u64,
+        request_nonce: [u8; 16],
+        data: &Json,
+    ) -> Result<String, Rejected> {
+        let purpose = format!("req|{path}|{}", encode(&request_nonce));
+        let (key, aad) = self.derive(&purpose, seq, None);
+        let raw = data.to_bytes().map_err(|_| Rejected)?;
+        let mut box_bytes = seq.to_be_bytes().to_vec();
+        box_bytes.extend(request_nonce);
+        box_bytes.extend(seal(&key, &Self::request_nonce(seq), &aad, &raw)?);
+        Ok(encode(&box_bytes))
+    }
+
+    pub fn open_response(
+        &self,
+        path: &str,
+        seq: u64,
+        request_nonce: [u8; 16],
+        code: u16,
+        text: &str,
+    ) -> Result<Json, Rejected> {
+        let bytes = decode(text)?;
+        let nonce = bytes.first_chunk::<12>().ok_or(Rejected)?;
+        let purpose = format!("res|{code}|{path}|{}", encode(&request_nonce));
+        let (key, aad) = self.derive(&purpose, seq, Some(nonce));
+        let plain = open(&key, nonce, &aad, &bytes[12..])?;
+        Json::parse_bytes(&plain).map_err(|_| Rejected)
+    }
+
+    fn request(&self, path: &str, text: &str) -> Result<(u64, String, Json), Rejected> {
+        if text.len() > 11000 {
+            return Err(Rejected);
+        }
+        let bytes = decode(text)?;
+        if !(40..=8232).contains(&bytes.len()) {
+            return Err(Rejected);
+        }
+        let seq = u64::from_be_bytes(*bytes.first_chunk::<8>().ok_or(Rejected)?);
+        if seq == 0 || seq >= MAX_SEQ {
+            return Err(Rejected);
+        }
+        let purpose = format!("{path}|{}", encode(&bytes[8..24]));
+        let (key, aad) = self.derive(&format!("req|{purpose}"), seq, None);
+        let plain = open(&key, &Self::request_nonce(seq), &aad, &bytes[24..])?;
+        let data = Json::parse_bytes(&plain).map_err(|_| Rejected)?;
+        Ok((seq, purpose, data))
+    }
+
+    fn answer(&self, code: u16, purpose: &str, seq: u64, data: &[u8]) -> Result<String, Rejected> {
+        let nonce = entropy::<12>()?;
+        let (key, aad) = self.derive(&format!("res|{code}|{purpose}"), seq, Some(&nonce));
+        let mut bytes = nonce.to_vec();
+        bytes.extend(seal(&key, &nonce, &aad, data)?);
+        Ok(encode(&bytes))
+    }
+
+    fn cookie(&self, secret: &str) -> Result<String, Rejected> {
+        let nonce = entropy::<12>()?;
+        let mut bytes = nonce.to_vec();
+        bytes.extend(seal(
+            &self.seal_key,
+            &nonce,
+            self.base.as_bytes(),
+            secret.as_bytes(),
+        )?);
+        Ok(encode(&bytes))
+    }
+
+    fn unseal(&self, text: &str) -> Result<String, Rejected> {
+        let bytes = decode(text)?;
+        let nonce = bytes.first_chunk::<12>().ok_or(Rejected)?;
+        String::from_utf8(open(
+            &self.seal_key,
+            nonce,
+            self.base.as_bytes(),
+            &bytes[12..],
+        )?)
+        .map_err(|_| Rejected)
+    }
+}
+
+pub struct Client<C> {
+    origin: String,
+    host: String,
+    slots: BTreeMap<String, Slot>,
+    counters: C,
+    generation: u64,
+    last_id: i64,
+    ready: bool,
+    unlocked: bool,
+    channels: BTreeMap<i64, RelayChannel>,
+}
+impl<C: Counters> Client<C> {
+    pub fn new(origin: String, host: String, counters: C) -> Self {
+        Self {
+            origin,
+            host,
+            slots: BTreeMap::new(),
+            counters,
+            generation: 0,
+            last_id: 0,
+            ready: false,
+            unlocked: false,
+            channels: BTreeMap::new(),
+        }
+    }
+
+    pub fn auth(&self, secret: &str) -> Json {
+        Json::Array(vec![
+            Json::from("auth"),
+            Json::from(self.host.as_str()),
+            Json::from(secret),
+        ])
+    }
+
+    pub fn ready(&mut self, record: &Json) -> Result<(), Rejected> {
+        let [op, epoch] = record.as_array().ok_or(Rejected)? else {
+            return Err(Rejected);
+        };
+        if self.ready
+            || op.as_str() != Some("ready")
+            || decode(epoch.as_str().ok_or(Rejected)?)?.len() != 16
+        {
+            return Err(Rejected);
+        }
+        self.last_id = 0;
+        self.ready = true;
+        Ok(())
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    pub fn bind(&mut self, slot: Slot, ttl: u32) -> Result<Json, Rejected> {
+        if !self.ready
+            || !(1..=28800).contains(&ttl)
+            || slot.base != format!("{}/h/{}/{}/", self.origin, self.host, slot.name)
+        {
+            return Err(Rejected);
+        }
+        let record = Json::Array(vec![
+            Json::from("bind"),
+            Json::from(slot.name.as_str()),
+            Json::Int(ttl.into()),
+        ]);
+        self.slots.insert(slot.name.clone(), slot);
+        Ok(record)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn unbind(&mut self, name: &str) -> Json {
+        self.slots.remove(name);
+        self.channels.retain(|_, channel| channel.slot != name);
+        Json::Array(vec![Json::from("unbind"), Json::from(name)])
+    }
+
+    pub fn disconnect(&mut self, mobile: &mut Mobile) {
+        self.ready = false;
+        self.revoke(mobile);
+        self.slots.clear();
+        self.channels.clear();
+    }
+
+    pub fn unlocked(&mut self, unlocked: bool, mobile: &mut Mobile) {
+        self.unlocked = unlocked;
+        if !unlocked {
+            self.revoke(mobile);
+        }
+    }
+
+    pub fn identity_changed(&mut self, mobile: &mut Mobile) {
+        self.revoke(mobile);
+    }
+
+    fn revoke(&mut self, mobile: &mut Mobile) {
+        self.generation = self.generation.wrapping_add(1);
+        for slot in self.slots.values_mut() {
+            slot.challenge = None;
+        }
+        mobile.revoke_control();
+    }
+
+    pub fn http(
+        &mut self,
+        record: &Json,
+        mobile: &mut Mobile,
+        desktop: &mut impl Desktop,
+        now: u64,
+    ) -> Result<Json, Rejected> {
+        let [op, id, name, path, cookie, boxed, ua] = record.as_array().ok_or(Rejected)? else {
+            return Err(Rejected);
+        };
+        let id = id
+            .as_i64()
+            .filter(|id| *id > self.last_id)
+            .ok_or(Rejected)?;
+        if !self.ready || op.as_str() != Some("http") {
+            return Err(Rejected);
+        }
+        self.last_id = id;
+        let slot = self
+            .slots
+            .get_mut(name.as_str().ok_or(Rejected)?)
+            .ok_or(Rejected)?;
+        let path = format!("/{}", path.as_str().ok_or(Rejected)?);
+        let post = matches!(
+            path.as_str(),
+            "/v2/pair" | "/v2/accounts/switch" | "/v2/resume/toggle"
+        );
+        if !post && !matches!(path.as_str(), "/v2/status" | "/v2/session") {
+            return Err(Rejected);
+        }
+        let (seq, purpose, request) = slot.request(&path, boxed.as_str().ok_or(Rejected)?)?;
+        let [data, csrf, challenge] = request.as_array().ok_or(Rejected)? else {
+            return Err(Rejected);
+        };
+        if data.as_object().is_none() {
+            return Err(Rejected);
+        }
+        self.counters.advance(&slot.name, seq)?;
+        let write = post && path != "/v2/pair";
+        let challenged = !write
+            || slot
+                .challenge
+                .take()
+                .is_some_and(|(expected, end, generation, epoch)| {
+                    generation == self.generation
+                        && epoch == mobile.epoch()
+                        && Instant::now() < end
+                        && challenge
+                            .as_str()
+                            .is_some_and(|actual| equal(actual.as_bytes(), expected.as_bytes()))
+                });
+        let secret = if path == "/v2/pair" {
+            None
+        } else {
+            cookie.as_str().and_then(|text| slot.unseal(text).ok())
+        };
+        let mut result = if self.unlocked && challenged {
+            dispatch(
+                mobile,
+                desktop,
+                Dispatch {
+                    mode: Mode::Relay,
+                    origin: &self.origin,
+                    path: &path,
+                    post,
+                    data,
+                    secret: secret.as_deref(),
+                    csrf: csrf.as_str(),
+                    peer: &slot.name,
+                    ua: ua.as_str().ok_or(Rejected)?,
+                },
+                now,
+            )
+        } else {
+            Response::error(if path == "/v2/session" && !self.unlocked {
+                503
+            } else {
+                403
+            })
+        };
+        if path == "/v2/session" && result.code == 200 {
+            let challenge = encode(&entropy::<16>()?);
+            let mut body = Json::parse_bytes(&result.body).map_err(|_| Rejected)?;
+            body.set("challenge", Json::from(challenge.as_str()));
+            result.body = body.to_bytes().map_err(|_| Rejected)?;
+            slot.challenge = Some((
+                challenge,
+                Instant::now() + Duration::from_secs(10),
+                self.generation,
+                mobile.epoch(),
+            ));
+        }
+        if result.body.len() > 32720 {
+            result = Response::error(413);
+        }
+        let boxed = slot.answer(result.code, &purpose, seq, &result.body)?;
+        let cookie = match result.secret {
+            Some(secret) => Json::from(slot.cookie(&secret)?),
+            None => Json::Null,
+        };
+        Ok(Json::Array(vec![
+            Json::from("result"),
+            Json::Int(id),
+            Json::Int(result.code.into()),
+            Json::from(boxed),
+            cookie,
+        ]))
+    }
+}

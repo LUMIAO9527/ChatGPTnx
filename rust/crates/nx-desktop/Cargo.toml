@@ -18,3 +18,6 @@ nx-continuation = { path = "../nx-continuation" }
 
 [build-dependencies]
 nx-vault = { workspace = true }
+
+[dev-dependencies]
+nx-relay = { path = '../nx-relay' }
