@@ -189,6 +189,44 @@ pub trait ProcessPort {
     fn chatgpt_running(&self) -> Result<bool, PortError>;
     fn running_names(&self) -> Result<Vec<String>, PortError>;
 
+    /// Windows session that owns this process; native processes outside this
+    /// session are never stopped or restarted.
+    fn current_session_id(&self) -> Result<u32, PortError> {
+        Ok(0)
+    }
+
+    /// Packaged desktop (ChatGPT.exe) processes in the current Windows session.
+    fn desktop_processes(&self) -> Result<Vec<DesktopProcess>, PortError> {
+        if self.chatgpt_running()? {
+            Ok(vec![DesktopProcess {
+                pid: 1,
+                session_id: self.current_session_id()?,
+            }])
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Stop only the packaged desktop processes in the current session.
+    fn stop_desktop(&self) -> Result<(), PortError> {
+        Err(PortError::Unavailable)
+    }
+
+    /// Start the installed desktop app (only called when it was already running).
+    fn start_desktop(&self) -> Result<(), PortError> {
+        Err(PortError::Unavailable)
+    }
+
+    /// Wait until a desktop window is present; `Ok(false)` means timed out.
+    fn wait_desktop_window(&self, _timeout_ms: u64) -> Result<bool, PortError> {
+        Err(PortError::Unavailable)
+    }
+
+    /// Focus an existing desktop task without launching another client.
+    fn open_desktop_task(&self, _thread_id: &str) -> Result<bool, PortError> {
+        Err(PortError::Unavailable)
+    }
+
     fn locate_codex(&self) -> Result<PathBuf, PortError> {
         Err(PortError::Unavailable)
     }
@@ -206,6 +244,12 @@ pub trait ProcessPort {
     ) -> Result<Option<Box<dyn ChildProcess>>, PortError> {
         Err(PortError::Unavailable)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopProcess {
+    pub pid: u32,
+    pub session_id: u32,
 }
 
 /// One native `codex.exe app-server` launch request. The environment is
@@ -282,22 +326,125 @@ impl ProcessPort for UnavailableProcess {
 pub struct FakeProcess {
     chatgpt_running: Rc<RefCell<bool>>,
     names: Rc<RefCell<Vec<String>>>,
+    current_session: Rc<RefCell<u32>>,
+    desktop: Rc<RefCell<Vec<DesktopProcess>>>,
+    stop_script: Rc<RefCell<VecDeque<Result<(), PortError>>>>,
+    start_script: Rc<RefCell<VecDeque<bool>>>,
+    wait_script: Rc<RefCell<VecDeque<bool>>>,
+    stopped_pids: Rc<RefCell<Vec<u32>>>,
+    launched_pids: Rc<RefCell<Vec<u32>>>,
+    stop_calls: Rc<RefCell<usize>>,
+    start_calls: Rc<RefCell<usize>>,
+    wait_timeouts: Rc<RefCell<Vec<u64>>>,
+    opened_tasks: Rc<RefCell<Vec<String>>>,
+    next_pid: Rc<RefCell<u32>>,
 }
 
 impl FakeProcess {
     pub fn new(chatgpt_running: bool) -> Self {
-        Self {
+        let process = Self {
             chatgpt_running: Rc::new(RefCell::new(chatgpt_running)),
             names: Rc::new(RefCell::new(Vec::new())),
+            current_session: Rc::new(RefCell::new(0)),
+            desktop: Rc::new(RefCell::new(Vec::new())),
+            stop_script: Rc::new(RefCell::new(VecDeque::new())),
+            start_script: Rc::new(RefCell::new(VecDeque::new())),
+            wait_script: Rc::new(RefCell::new(VecDeque::new())),
+            stopped_pids: Rc::new(RefCell::new(Vec::new())),
+            launched_pids: Rc::new(RefCell::new(Vec::new())),
+            stop_calls: Rc::new(RefCell::new(0)),
+            start_calls: Rc::new(RefCell::new(0)),
+            wait_timeouts: Rc::new(RefCell::new(Vec::new())),
+            opened_tasks: Rc::new(RefCell::new(Vec::new())),
+            next_pid: Rc::new(RefCell::new(100)),
+        };
+        if chatgpt_running {
+            process.desktop.borrow_mut().push(DesktopProcess {
+                pid: 1,
+                session_id: 0,
+            });
         }
+        process
     }
 
     pub fn set_chatgpt_running(&self, running: bool) {
         *self.chatgpt_running.borrow_mut() = running;
+        let session = *self.current_session.borrow();
+        let mut desktop = self.desktop.borrow_mut();
+        if running && !desktop.iter().any(|item| item.session_id == session) {
+            desktop.push(DesktopProcess {
+                pid: *self.next_pid.borrow(),
+                session_id: session,
+            });
+            *self.next_pid.borrow_mut() += 1;
+        } else if !running {
+            desktop.clear();
+        }
     }
 
     pub fn set_running_names(&self, names: Vec<String>) {
         *self.names.borrow_mut() = names;
+    }
+
+    pub fn set_current_session(&self, session_id: u32) {
+        *self.current_session.borrow_mut() = session_id;
+        *self.chatgpt_running.borrow_mut() = self
+            .desktop
+            .borrow()
+            .iter()
+            .any(|item| item.session_id == session_id);
+    }
+
+    pub fn set_desktop_processes(&self, processes: &[(u32, u32)]) {
+        *self.desktop.borrow_mut() = processes
+            .iter()
+            .map(|(pid, session_id)| DesktopProcess {
+                pid: *pid,
+                session_id: *session_id,
+            })
+            .collect();
+        let session = *self.current_session.borrow();
+        *self.chatgpt_running.borrow_mut() = self
+            .desktop
+            .borrow()
+            .iter()
+            .any(|item| item.session_id == session);
+    }
+
+    pub fn push_stop_result(&self, result: Result<(), PortError>) {
+        self.stop_script.borrow_mut().push_back(result);
+    }
+
+    pub fn push_start_result(&self, result: bool) {
+        self.start_script.borrow_mut().push_back(result);
+    }
+
+    pub fn push_wait_result(&self, result: bool) {
+        self.wait_script.borrow_mut().push_back(result);
+    }
+
+    pub fn stopped_pids(&self) -> Vec<u32> {
+        self.stopped_pids.borrow().clone()
+    }
+
+    pub fn launched_pids(&self) -> Vec<u32> {
+        self.launched_pids.borrow().clone()
+    }
+
+    pub fn stop_calls(&self) -> usize {
+        *self.stop_calls.borrow()
+    }
+
+    pub fn start_calls(&self) -> usize {
+        *self.start_calls.borrow()
+    }
+
+    pub fn wait_timeouts(&self) -> Vec<u64> {
+        self.wait_timeouts.borrow().clone()
+    }
+
+    pub fn opened_tasks(&self) -> Vec<String> {
+        self.opened_tasks.borrow().clone()
     }
 }
 
@@ -308,6 +455,72 @@ impl ProcessPort for FakeProcess {
 
     fn running_names(&self) -> Result<Vec<String>, PortError> {
         Ok(self.names.borrow().clone())
+    }
+
+    fn current_session_id(&self) -> Result<u32, PortError> {
+        Ok(*self.current_session.borrow())
+    }
+
+    fn desktop_processes(&self) -> Result<Vec<DesktopProcess>, PortError> {
+        let session = *self.current_session.borrow();
+        Ok(self
+            .desktop
+            .borrow()
+            .iter()
+            .filter(|item| item.session_id == session)
+            .cloned()
+            .collect())
+    }
+
+    fn stop_desktop(&self) -> Result<(), PortError> {
+        *self.stop_calls.borrow_mut() += 1;
+        if let Some(Err(error)) = self.stop_script.borrow_mut().pop_front() {
+            return Err(error);
+        }
+        let session = *self.current_session.borrow();
+        let mut desktop = self.desktop.borrow_mut();
+        let mut stopped = self.stopped_pids.borrow_mut();
+        let mut remaining = Vec::new();
+        for item in desktop.drain(..) {
+            if item.session_id == session {
+                stopped.push(item.pid);
+            } else {
+                remaining.push(item);
+            }
+        }
+        *desktop = remaining;
+        *self.chatgpt_running.borrow_mut() = desktop.iter().any(|item| item.session_id == session);
+        Ok(())
+    }
+
+    fn start_desktop(&self) -> Result<(), PortError> {
+        *self.start_calls.borrow_mut() += 1;
+        if let Some(false) = self.start_script.borrow_mut().pop_front() {
+            return Err(PortError::Io("desktop start failed".to_owned()));
+        }
+        let session = *self.current_session.borrow();
+        let pid = *self.next_pid.borrow();
+        *self.next_pid.borrow_mut() += 1;
+        self.desktop.borrow_mut().push(DesktopProcess {
+            pid,
+            session_id: session,
+        });
+        self.launched_pids.borrow_mut().push(pid);
+        *self.chatgpt_running.borrow_mut() = true;
+        Ok(())
+    }
+
+    fn wait_desktop_window(&self, timeout_ms: u64) -> Result<bool, PortError> {
+        self.wait_timeouts.borrow_mut().push(timeout_ms);
+        if let Some(result) = self.wait_script.borrow_mut().pop_front() {
+            return Ok(result);
+        }
+        Ok(!self.desktop_processes()?.is_empty())
+    }
+
+    fn open_desktop_task(&self, thread_id: &str) -> Result<bool, PortError> {
+        self.opened_tasks.borrow_mut().push(thread_id.to_owned());
+        Ok(true)
     }
 }
 
@@ -345,11 +558,67 @@ fn locate_codex_on_path() -> Result<PathBuf, PortError> {
 
 impl ProcessPort for NativeProcess {
     fn chatgpt_running(&self) -> Result<bool, PortError> {
-        Err(PortError::Unavailable)
+        Ok(!self.desktop_processes()?.is_empty())
     }
 
     fn running_names(&self) -> Result<Vec<String>, PortError> {
         Err(PortError::Unavailable)
+    }
+
+    fn current_session_id(&self) -> Result<u32, PortError> {
+        #[cfg(windows)]
+        {
+            win_desktop::current_session_id()
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(0)
+        }
+    }
+
+    fn desktop_processes(&self) -> Result<Vec<DesktopProcess>, PortError> {
+        #[cfg(windows)]
+        {
+            win_desktop::desktop_processes()
+        }
+        #[cfg(not(windows))]
+        {
+            Err(PortError::Unavailable)
+        }
+    }
+
+    fn stop_desktop(&self) -> Result<(), PortError> {
+        #[cfg(windows)]
+        {
+            win_desktop::stop_desktop()
+        }
+        #[cfg(not(windows))]
+        {
+            Err(PortError::Unavailable)
+        }
+    }
+
+    fn start_desktop(&self) -> Result<(), PortError> {
+        #[cfg(windows)]
+        {
+            win_desktop::start_desktop()
+        }
+        #[cfg(not(windows))]
+        {
+            Err(PortError::Unavailable)
+        }
+    }
+
+    fn wait_desktop_window(&self, timeout_ms: u64) -> Result<bool, PortError> {
+        #[cfg(windows)]
+        {
+            win_desktop::wait_desktop_window(timeout_ms)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = timeout_ms;
+            Err(PortError::Unavailable)
+        }
     }
 
     fn locate_codex(&self) -> Result<PathBuf, PortError> {
@@ -456,6 +725,233 @@ impl ProcessPort for NativeProcess {
             .spawn()
             .map_err(|_| PortError::Io("无法打开登录窗口，请重试".to_owned()))?;
         Ok(Some(Box::new(NativeChild { child: Some(child) })))
+    }
+}
+
+#[cfg(windows)]
+mod win_desktop {
+    use super::{DesktopProcess, PortError};
+    use std::ffi::c_void;
+    use std::time::{Duration, Instant};
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+    const DESKTOP_AUMID_FALLBACK: &str = "OpenAI.Codex_2p2nqsd0c76g0!App";
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct ProcessEntry32W {
+        size: u32,
+        usage: u32,
+        process_id: u32,
+        default_heap_id: usize,
+        module_id: u32,
+        threads: u32,
+        parent_process_id: u32,
+        priority_class: i32,
+        flags: u32,
+        exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> *mut c_void;
+        fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetCurrentProcessId() -> u32;
+        fn ProcessIdToSessionId(process_id: u32, session_id: *mut u32) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> *mut c_void;
+        fn TerminateProcess(handle: *mut c_void, code: u32) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(
+            callback: Option<unsafe extern "system" fn(*mut c_void, isize) -> i32>,
+            lparam: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(window: *mut c_void, process_id: *mut u32) -> u32;
+        fn IsWindowVisible(window: *mut c_void) -> i32;
+    }
+
+    struct OwnedHandle(*mut c_void);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            // SAFETY: this wrapper owns the live handle returned by Win32.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn wide_name(entry: &ProcessEntry32W) -> String {
+        let end = entry
+            .exe_file
+            .iter()
+            .position(|value| *value == 0)
+            .unwrap_or(entry.exe_file.len());
+        String::from_utf16_lossy(&entry.exe_file[..end])
+    }
+
+    pub fn current_session_id() -> Result<u32, PortError> {
+        let mut session = 0u32;
+        // SAFETY: GetCurrentProcessId has no preconditions and session is a
+        // valid writable out pointer for the call.
+        let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
+        if ok == 0 {
+            return Err(PortError::Io("无法识别当前 Windows 会话".to_owned()));
+        }
+        Ok(session)
+    }
+
+    fn process_session(pid: u32) -> Option<u32> {
+        let mut session = 0u32;
+        // SAFETY: session is a valid writable out pointer.
+        let ok = unsafe { ProcessIdToSessionId(pid, &mut session) };
+        (ok != 0).then_some(session)
+    }
+
+    pub fn desktop_processes() -> Result<Vec<DesktopProcess>, PortError> {
+        let session = current_session_id()?;
+        // SAFETY: snapshot is created with no preconditions and checked below.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+            return Err(PortError::Io("无法枚举当前会话的桌面进程".to_owned()));
+        }
+        let snapshot = OwnedHandle(snapshot);
+        // SAFETY: this POD layout matches PROCESSENTRY32W; zeroed is valid.
+        let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
+        entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        let mut result = Vec::new();
+        // SAFETY: snapshot is live and entry is valid writable storage.
+        let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
+        while more {
+            let name = wide_name(&entry);
+            if name.eq_ignore_ascii_case("ChatGPT.exe") {
+                if let Some(process_session) = process_session(entry.process_id) {
+                    if process_session == session {
+                        result.push(DesktopProcess {
+                            pid: entry.process_id,
+                            session_id: process_session,
+                        });
+                    }
+                }
+            }
+            // SAFETY: snapshot is live and entry is valid writable storage.
+            more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
+        }
+        Ok(result)
+    }
+
+    pub fn stop_desktop() -> Result<(), PortError> {
+        let processes = desktop_processes()?;
+        for process in processes {
+            // SAFETY: process_id came from a live process enumeration; access
+            // requests only terminate/synchronize and a null handle is checked.
+            let handle = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, process.pid) };
+            if handle.is_null() {
+                continue;
+            }
+            let handle = OwnedHandle(handle);
+            // SAFETY: handle is a live process handle opened for terminate.
+            let terminated = unsafe { TerminateProcess(handle.0, 1) };
+            if terminated != 0 {
+                // SAFETY: handle is live and wait is bounded to keep shutdown prompt.
+                unsafe {
+                    WaitForSingleObject(handle.0, 5_000);
+                }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(12_000);
+        loop {
+            if desktop_processes()?.is_empty() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(PortError::Timeout);
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+
+    pub fn start_desktop() -> Result<(), PortError> {
+        use std::process::{Command, Stdio};
+        let aumid = std::env::var("CHATGPTNX_DESKTOP_AUMID")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| DESKTOP_AUMID_FALLBACK.to_owned());
+        let neutral_dir = std::env::var_os("WINDIR")
+            .or_else(|| std::env::var_os("SystemRoot"))
+            .unwrap_or_else(|| std::ffi::OsString::from("C:\\Windows"));
+        Command::new("explorer.exe")
+            .arg(format!("shell:AppsFolder\\{aumid}"))
+            .current_dir(neutral_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|_| PortError::Io("无法启动桌面客户端".to_owned()))
+    }
+
+    struct WindowSearch {
+        pids: Vec<u32>,
+        found: bool,
+    }
+
+    unsafe extern "system" fn find_visible_window(window: *mut c_void, lparam: isize) -> i32 {
+        let search = lparam as *mut WindowSearch;
+        if search.is_null() {
+            return 1;
+        }
+        let mut pid = 0u32;
+        // SAFETY: window is supplied by EnumWindows and pid is valid storage.
+        unsafe {
+            GetWindowThreadProcessId(window, &mut pid);
+        }
+        // SAFETY: caller passes a pointer to a live WindowSearch for the
+        // duration of EnumWindows.
+        let search = unsafe { &mut *search };
+        // SAFETY: window is supplied by EnumWindows.
+        if search.pids.contains(&pid) && unsafe { IsWindowVisible(window) } != 0 {
+            search.found = true;
+            return 0;
+        }
+        1
+    }
+
+    fn has_visible_window(pids: &[u32]) -> bool {
+        let mut search = WindowSearch {
+            pids: pids.to_vec(),
+            found: false,
+        };
+        let ptr = (&mut search as *mut WindowSearch) as isize;
+        // SAFETY: ptr points to a live WindowSearch for the duration of
+        // EnumWindows and the callback only accesses that value.
+        unsafe {
+            EnumWindows(Some(find_visible_window), ptr);
+        }
+        search.found
+    }
+
+    pub fn wait_desktop_window(timeout_ms: u64) -> Result<bool, PortError> {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let processes = desktop_processes()?;
+            let pids: Vec<u32> = processes.iter().map(|item| item.pid).collect();
+            if !pids.is_empty() && has_visible_window(&pids) {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 }
 
@@ -670,6 +1166,23 @@ pub fn empty_agent_usage_report() -> Json {
 pub trait OrcaReadPort {
     fn resume_details(&self) -> Result<Json, PortError>;
     fn cached_agent_usage(&self) -> Result<Json, PortError>;
+
+    fn mark_resume_seen(&self, _session_id: &str) -> Result<Json, PortError> {
+        Err(PortError::Unavailable)
+    }
+
+    fn clear_resume_history(&self) -> Result<Json, PortError> {
+        Err(PortError::Unavailable)
+    }
+
+    fn retry_resume_task(
+        &self,
+        _revision: &str,
+        _thread_id: &str,
+        _confirm: bool,
+    ) -> Result<Json, PortError> {
+        Err(PortError::Unavailable)
+    }
 
     /// Optional compact resume summary derived from the same read-only state
     /// as `resume_details`. The default keeps simple fakes working while the

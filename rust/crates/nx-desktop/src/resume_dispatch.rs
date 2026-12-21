@@ -1,0 +1,1563 @@
+//! Continuation commit boundary and Orca CLI probe/dispatch.
+//!
+//! External CLI and Orca SQLite reads happen outside persistence locks. The
+//! continuation store is touched only in short transactions that re-check the
+//! row revision and claim. Unknown admission outcomes only record the original
+//! request id: a second send is never created.
+
+use crate::orca_read::{OrcaRead, OrcaReadError, SubmissionBinding};
+use crate::ports::Clock;
+use nx_continuation::model::{delegated_changes, note, stamp_json, Ownership};
+use nx_continuation::ownership::classify_ownership;
+use nx_continuation::store::{block_duplicate_claim, AppendMode, ContinuationStore};
+use nx_continuation::switch::dispatch_fence_guard_with_evidence;
+use nx_vault::json::Json;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub const CLI_TIMEOUT_MS: u64 = 8_000;
+pub const STRIPPED_CLI_ENV: [&str; 2] = ["ORCA_ENVIRONMENT", "ORCA_PAIRING_CODE"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeError {
+    pub code: String,
+    pub message: String,
+}
+
+impl ResumeError {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_owned(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ResumeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ResumeError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrcaCliCommand {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(OsString, OsString)>,
+    pub timeout_ms: u64,
+    pub use_shell: bool,
+}
+
+/// Build the literal argv/environment plan for one Orca CLI invocation.
+pub fn plan_cli_command(
+    program: &Path,
+    args: &[&str],
+    timeout_ms: u64,
+    inherited: impl IntoIterator<Item = (OsString, OsString)>,
+) -> OrcaCliCommand {
+    let mut env = Vec::new();
+    for (key, value) in inherited {
+        let name = key.to_string_lossy();
+        if STRIPPED_CLI_ENV
+            .iter()
+            .any(|stripped| stripped.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        env.push((key, value));
+    }
+    let mut full_args: Vec<String> = args.iter().map(|value| (*value).to_owned()).collect();
+    if !full_args.iter().any(|value| value == "--json") {
+        full_args.push("--json".to_owned());
+    }
+    OrcaCliCommand {
+        program: program.to_path_buf(),
+        args: full_args,
+        env,
+        timeout_ms,
+        use_shell: false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliFailureKind {
+    Timeout,
+    Unavailable,
+    Failed,
+    AmbiguousAdmission,
+}
+
+#[derive(Debug, Clone)]
+pub struct CliFailure {
+    pub kind: CliFailureKind,
+    pub message: String,
+    pub reply: Json,
+    pub timed_out: bool,
+    pub request_id: Option<String>,
+}
+
+impl CliFailure {
+    fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            kind: CliFailureKind::Unavailable,
+            message: message.into(),
+            reply: Json::Object(Vec::new()),
+            timed_out: false,
+            request_id: None,
+        }
+    }
+
+    fn from_reply(reply: Json, timed_out: bool, send: bool) -> Self {
+        let error = reply.get("error");
+        let code = error.and_then(|value| value.str_at("code"));
+        let data = error.and_then(|value| value.get("data"));
+        let reason = data.and_then(|value| value.str_at("reason"));
+        let request_id = if send {
+            extract_request_id(&reply)
+        } else {
+            None
+        };
+        let ambiguous = timed_out
+            || matches!(
+                code,
+                Some("operation_unknown" | "timeout" | "connection_lost")
+            )
+            || reason == Some("operation_unknown");
+        if send && ambiguous && request_id.is_some() {
+            return Self {
+                kind: CliFailureKind::AmbiguousAdmission,
+                message: "Orca send outcome unknown".to_owned(),
+                reply,
+                timed_out,
+                request_id,
+            };
+        }
+        Self {
+            kind: if timed_out {
+                CliFailureKind::Timeout
+            } else {
+                CliFailureKind::Failed
+            },
+            message: if timed_out {
+                "Orca CLI timed out".to_owned()
+            } else {
+                "Orca response".to_owned()
+            },
+            reply,
+            timed_out,
+            request_id,
+        }
+    }
+}
+
+fn extract_request_id(reply: &Json) -> Option<String> {
+    let value = reply
+        .get("error")?
+        .get("data")?
+        .get("orchestrationRequestId")?
+        .as_str()?;
+    let mut bytes = value.bytes();
+    let first = bytes.next()?;
+    if !first.is_ascii_alphanumeric() {
+        return None;
+    }
+    if !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-'))
+    {
+        return None;
+    }
+    if value.len() > 128 {
+        return None;
+    }
+    Some(value.to_owned())
+}
+
+pub trait OrcaCliRunner {
+    fn run(&self, args: &[&str]) -> Result<Json, CliFailure>;
+}
+
+/// Installed Orca CLI runner: literal argv, no shell, 8 second timeout and
+/// without the inherited Orca environment/pairing variables.
+pub struct NativeOrcaCli {
+    pub program: PathBuf,
+    pub timeout_ms: u64,
+}
+
+impl NativeOrcaCli {
+    pub fn new(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            timeout_ms: CLI_TIMEOUT_MS,
+        }
+    }
+
+    pub fn plan(&self, args: &[&str]) -> OrcaCliCommand {
+        plan_cli_command(&self.program, args, self.timeout_ms, std::env::vars_os())
+    }
+}
+
+impl OrcaCliRunner for NativeOrcaCli {
+    fn run(&self, args: &[&str]) -> Result<Json, CliFailure> {
+        let plan = self.plan(args);
+        let mut command = Command::new(&plan.program);
+        command
+            .args(&plan.args)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for (key, value) in &plan.env {
+            command.env(key, value);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|_| CliFailure::unavailable("Orca 账号接口暂不可用"))?;
+        let stdout = child.stdout.take();
+        let reader = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buffer = Vec::new();
+            if let Some(mut stream) = stdout {
+                let _ = stream.read_to_end(&mut buffer);
+            }
+            buffer
+        });
+        let deadline = Instant::now() + Duration::from_millis(plan.timeout_ms);
+        let mut timed_out = false;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return Err(CliFailure::unavailable("Orca 账号接口暂不可用"));
+                }
+            }
+        }
+        let output = reader.join().unwrap_or_default();
+        if timed_out {
+            let reply = Json::parse_bytes(&output).unwrap_or_else(|_| Json::Object(Vec::new()));
+            let send = args.first() == Some(&"agent") && args.get(1) == Some(&"send");
+            return Err(CliFailure::from_reply(reply, true, send));
+        }
+        let reply = Json::parse_bytes(&output)
+            .map_err(|_| CliFailure::unavailable("Orca 账号接口暂不可用"))?;
+        Ok(reply)
+    }
+}
+
+fn execute_cli(runner: &dyn OrcaCliRunner, args: &[&str]) -> Result<Json, CliFailure> {
+    let send = args.first() == Some(&"agent") && args.get(1) == Some(&"send");
+    let reply = runner.run(args)?;
+    if reply.bool_at("ok") == Some(true) {
+        return Ok(reply.get("result").cloned().unwrap_or(Json::Null));
+    }
+    if args == ["agent-context"] && reply.get("commands").is_some() {
+        return Ok(reply);
+    }
+    Err(CliFailure::from_reply(reply, false, send))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostManagedIdentity {
+    pub selector: String,
+    pub email: String,
+    pub workspace_account_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrcaCapabilities {
+    pub host_identities: Vec<HostManagedIdentity>,
+}
+
+fn command_supports(commands: &[Json], name: &str, flags: &[&str], positional: &[&str]) -> bool {
+    let Some(command) = commands
+        .iter()
+        .find(|entry| entry.str_at("command") == Some(name))
+    else {
+        return false;
+    };
+    let declared: Vec<&str> = command
+        .get("flags")
+        .and_then(Json::as_array)
+        .map(|items| items.iter().filter_map(Json::as_str).collect())
+        .unwrap_or_default();
+    if flags.iter().any(|flag| !declared.contains(flag)) {
+        return false;
+    }
+    let args = command
+        .get("positionalArgs")
+        .and_then(Json::as_array)
+        .map(|items| items.iter().filter_map(Json::as_str).collect::<Vec<_>>());
+    let Some(args) = args else {
+        return false;
+    };
+    args.len() >= positional.len()
+        && positional
+            .iter()
+            .enumerate()
+            .all(|(index, expected)| args.get(index) == Some(expected))
+}
+
+fn verify_capabilities_schema(runner: &dyn OrcaCliRunner) -> Result<(), ResumeError> {
+    let value = execute_cli(runner, &["agent-context"]).map_err(map_cli_error)?;
+    let commands = value
+        .get("commands")
+        .and_then(Json::as_array)
+        .ok_or_else(|| ResumeError::new("orca_schema_drift", "Orca capability schema drift"))?;
+    let valid = command_supports(commands, "account list", &["agent", "json"], &[])
+        && command_supports(commands, "agent list", &["json"], &[])
+        && command_supports(commands, "agent show", &["json"], &["id"])
+        && command_supports(
+            commands,
+            "agent send",
+            &["retry-request", "json"],
+            &["id", "text"],
+        );
+    if !valid {
+        return Err(ResumeError::new(
+            "orca_schema_drift",
+            "Orca CLI capabilities are missing required commands",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_host_account_list(
+    runner: &dyn OrcaCliRunner,
+) -> Result<Vec<HostManagedIdentity>, ResumeError> {
+    let value =
+        execute_cli(runner, &["account", "list", "--agent", "codex"]).map_err(map_cli_error)?;
+    if !matches!(value, Json::Object(_)) {
+        return Err(ResumeError::new(
+            "orca_schema_drift",
+            "Orca account list response is invalid",
+        ));
+    }
+    let runtime = value
+        .get("activeAccountIdsByRuntime")
+        .filter(|value| matches!(value, Json::Object(_)))
+        .ok_or_else(|| {
+            ResumeError::new(
+                "orca_schema_drift",
+                "Orca account list requires separate Windows/WSL runtimes",
+            )
+        })?;
+    let host = runtime.get("host").cloned().unwrap_or(Json::Null);
+    if !host.is_null() {
+        match host {
+            Json::Str(selector) if selector.is_empty() => {
+                return Err(ResumeError::new(
+                    "orca_dispatch_unknown",
+                    "Orca host account selection is unknown",
+                ))
+            }
+            _ => {
+                return Err(ResumeError::new(
+                    "external_managed",
+                    "外部工具正在管理账号，已暂停接力",
+                ))
+            }
+        }
+    }
+    let accounts = value
+        .get("accounts")
+        .and_then(Json::as_array)
+        .ok_or_else(|| {
+            ResumeError::new("orca_schema_drift", "Orca account list accounts missing")
+        })?;
+    let mut identities = Vec::new();
+    for entry in accounts {
+        if entry.str_at("managedHomeRuntime") != Some("host") {
+            continue;
+        }
+        let Some(selector) = entry.str_at("id").filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let Some(email) = entry.str_at("email").filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let Some(workspace) = entry
+            .str_at("workspaceAccountId")
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        identities.push(HostManagedIdentity {
+            selector: selector.to_owned(),
+            email: email.to_owned(),
+            workspace_account_id: workspace.to_owned(),
+        });
+    }
+    Ok(identities)
+}
+
+/// Probe CLI capabilities and the confirmed host-managed account identity.
+pub fn probe_capabilities(runner: &dyn OrcaCliRunner) -> Result<OrcaCapabilities, ResumeError> {
+    verify_capabilities_schema(runner)?;
+    let host_identities = verify_host_account_list(runner)?;
+    Ok(OrcaCapabilities { host_identities })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    pub pane_key: String,
+    pub state: String,
+    pub agent: String,
+}
+
+fn eligible_place(place: &Json, session_id: &str) -> bool {
+    if place.str_at("orcaSessionId") != Some(session_id)
+        || place.str_at("hostId") != Some("local")
+        || place.str_at("kind") != Some("chat")
+        || place.str_at("agent") != Some("codex")
+        || !matches!(place.str_at("state"), Some("done" | "working" | "waiting"))
+    {
+        return false;
+    }
+    for key in [
+        "botId",
+        "isBot",
+        "background",
+        "worker",
+        "subagent",
+        "subagents",
+        "dispatchId",
+        "runId",
+    ] {
+        if place.get(key).is_some_and(Json::truthy) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn verify_placement(
+    runner: &dyn OrcaCliRunner,
+    binding: &SubmissionBinding,
+) -> Result<Placement, ResumeError> {
+    let listing = execute_cli(runner, &["agent", "list"]).map_err(map_cli_error)?;
+    if !matches!(listing, Json::Object(_)) || listing.bool_at("truncated") != Some(false) {
+        return Err(ResumeError::new(
+            "orca_ambiguous_place",
+            "Orca agent list is truncated or invalid",
+        ));
+    }
+    let agents = listing
+        .get("agents")
+        .and_then(Json::as_array)
+        .ok_or_else(|| ResumeError::new("orca_schema_drift", "Orca agent list missing"))?;
+    let matches: Vec<&Json> = agents
+        .iter()
+        .filter(|place| place.str_at("orcaSessionId") == Some(binding.session_id.as_str()))
+        .collect();
+    if matches.len() != 1 || !eligible_place(matches[0], &binding.session_id) {
+        return Err(ResumeError::new(
+            "orca_ambiguous_place",
+            "Orca session placement is ambiguous",
+        ));
+    }
+    let pane_key = matches[0]
+        .str_at("paneKey")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ResumeError::new("orca_ambiguous_place", "Orca pane key missing"))?
+        .to_owned();
+    let show = execute_cli(
+        runner,
+        &[
+            "agent",
+            "show",
+            &format!("orca_session_id:{}", binding.session_id),
+        ],
+    )
+    .map_err(map_cli_error)?;
+    if show.str_at("orcaSessionId") != Some(binding.session_id.as_str())
+        || show.str_at("kind") != Some("chat")
+    {
+        return Err(ResumeError::new(
+            "orca_ambiguous_place",
+            "Orca session identity mismatch",
+        ));
+    }
+    let places = show
+        .get("places")
+        .and_then(Json::as_array)
+        .ok_or_else(|| ResumeError::new("orca_schema_drift", "Orca agent show places missing"))?;
+    if places.len() != 1
+        || !eligible_place(&places[0], &binding.session_id)
+        || places[0].str_at("paneKey") != Some(pane_key.as_str())
+    {
+        return Err(ResumeError::new(
+            "orca_ambiguous_place",
+            "Orca session place changed",
+        ));
+    }
+    if matches[0].str_at("state") != Some("done") || places[0].str_at("state") != Some("done") {
+        return Err(ResumeError::new(
+            "orca_state_pending",
+            "等待 Orca 会话转为空闲",
+        ));
+    }
+    Ok(Placement {
+        pane_key,
+        state: "done".to_owned(),
+        agent: "codex".to_owned(),
+    })
+}
+
+fn map_cli_error(failure: CliFailure) -> ResumeError {
+    match failure.kind {
+        CliFailureKind::Unavailable => ResumeError::new("orca_cli_missing", failure.message),
+        CliFailureKind::Timeout => ResumeError::new("orca_unavailable", failure.message),
+        CliFailureKind::AmbiguousAdmission => ResumeError::new("orca_unconfirmed", failure.message),
+        CliFailureKind::Failed => {
+            if failure.message == "Orca response" {
+                ResumeError::new("orca_schema_drift", failure.message)
+            } else {
+                ResumeError::new("orca_unavailable", failure.message)
+            }
+        }
+    }
+}
+
+fn map_read_error(error: OrcaReadError) -> ResumeError {
+    match error {
+        OrcaReadError::Unavailable(message) => ResumeError::new("orca_unavailable", message),
+        OrcaReadError::Busy(message) | OrcaReadError::WalUnavailable(message) => {
+            ResumeError::new("orca_unavailable", message)
+        }
+        OrcaReadError::NotFound(message) => {
+            let code = if message.contains("account_home") {
+                "orca_account_home"
+            } else {
+                "orca_no_binding"
+            };
+            ResumeError::new(code, message)
+        }
+        OrcaReadError::Ambiguous(message) => ResumeError::new("orca_ambiguous_place", message),
+        OrcaReadError::Schema(message)
+        | OrcaReadError::Json(message)
+        | OrcaReadError::InvalidProfile(message) => ResumeError::new("orca_schema_drift", message),
+        OrcaReadError::SelfManaged => ResumeError::new("external_managed", "外部工具正在管理账号"),
+        OrcaReadError::Io(message) | OrcaReadError::Sqlite(message) => {
+            ResumeError::new("orca_unavailable", message)
+        }
+    }
+}
+
+fn valid_thread_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            if *byte != b'-' {
+                return false;
+            }
+        } else if !matches!(byte, b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_message(value: &str) -> bool {
+    let length = value.chars().count();
+    value == value.trim()
+        && (1..=200).contains(&length)
+        && !value.chars().any(|character| character.is_control())
+}
+
+#[derive(Debug, Clone)]
+pub struct ResumeDispatchOptions {
+    pub enabled: bool,
+    pub blocked: bool,
+    pub replay_unknown: bool,
+}
+
+impl Default for ResumeDispatchOptions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            blocked: false,
+            replay_unknown: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DispatchStatus {
+    Done { linked_turn: String },
+    Sent { queued: bool },
+    Delegated,
+    Failed { reason: String },
+    UnknownAdmission { request_id: String },
+    AlreadyClaimed,
+    Blocked { reason: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct DispatchOutcome {
+    pub status: DispatchStatus,
+    pub request_id: Option<String>,
+    pub receipt: Option<Json>,
+    pub linked_turn: Option<String>,
+    pub reason: Option<String>,
+    pub row: Option<Json>,
+}
+
+impl DispatchOutcome {
+    fn new(status: DispatchStatus) -> Self {
+        let reason = match &status {
+            DispatchStatus::Failed { reason } | DispatchStatus::Blocked { reason } => {
+                Some(reason.clone())
+            }
+            _ => None,
+        };
+        let linked_turn = match &status {
+            DispatchStatus::Done { linked_turn } => Some(linked_turn.clone()),
+            _ => None,
+        };
+        Self {
+            status,
+            request_id: None,
+            receipt: None,
+            linked_turn,
+            reason,
+            row: None,
+        }
+    }
+}
+
+pub struct ResumeDispatcher<'a> {
+    pub reader: &'a OrcaRead,
+    pub runner: &'a dyn OrcaCliRunner,
+    pub clock: &'a dyn Clock,
+    pub store_dir: PathBuf,
+    pub codex_home: PathBuf,
+}
+
+impl<'a> ResumeDispatcher<'a> {
+    pub fn new(
+        reader: &'a OrcaRead,
+        runner: &'a dyn OrcaCliRunner,
+        clock: &'a dyn Clock,
+        store_dir: impl Into<PathBuf>,
+        codex_home: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            reader,
+            runner,
+            clock,
+            store_dir: store_dir.into(),
+            codex_home: codex_home.into(),
+        }
+    }
+
+    fn open_store(&self, now: f64) -> Result<ContinuationStore, ResumeError> {
+        ContinuationStore::open(&self.store_dir, now)
+            .map_err(|error| ResumeError::new("continuation_store", error.to_string()))
+    }
+
+    fn find_row(store: &ContinuationStore, thread_id: &str) -> Option<Json> {
+        store
+            .work_rows()
+            .into_iter()
+            .find(|item| item.str_at("thread_id") == Some(thread_id))
+    }
+
+    fn replace_work_row(store: &mut ContinuationStore, thread_id: &str, row: Json) {
+        if let Some(entries) = store.data.get_mut("work").and_then(Json::as_object_mut) {
+            if let Some((_, slot)) = entries.iter_mut().find(|(key, _)| key == thread_id) {
+                *slot = row;
+            } else {
+                entries.push((thread_id.to_owned(), row));
+            }
+        }
+    }
+
+    fn commit_row(
+        &self,
+        store: &mut ContinuationStore,
+        thread_id: &str,
+        expected_revision: &str,
+        expected_claim: Option<&str>,
+        changes: Json,
+    ) -> Result<Option<Json>, ResumeError> {
+        let now = self.clock.now_unix() as f64;
+        if store.blocked {
+            return Err(ResumeError::new(
+                "continuation_blocked",
+                "continuation storage",
+            ));
+        }
+        store
+            .transaction(now, |store| {
+                let mut live = Self::find_row(store, thread_id);
+                let Some(live_row) = live.as_mut() else {
+                    return Ok(None);
+                };
+                if live_row.str_at("revision") != Some(expected_revision) {
+                    return Ok(None);
+                }
+                if let Some(claim) = expected_claim {
+                    if live_row.str_at("claim") != Some(claim) {
+                        return Ok(None);
+                    }
+                }
+                stamp_json(live_row, &changes, now);
+                let updated = live_row.clone();
+                Self::replace_work_row(store, thread_id, updated.clone());
+                Ok(Some(updated))
+            })
+            .map_err(|error| ResumeError::new("continuation_store", error.to_string()))
+    }
+
+    fn abort_claim(
+        &self,
+        store: &mut ContinuationStore,
+        thread_id: &str,
+        revision: &str,
+        claim: &str,
+        reason: &str,
+        delegated: bool,
+    ) -> Result<Option<Json>, ResumeError> {
+        let now = self.clock.now_unix() as f64;
+        if store.blocked {
+            return Err(ResumeError::new(
+                "continuation_blocked",
+                "continuation storage",
+            ));
+        }
+        store
+            .transaction(now, |store| {
+                let mut live = Self::find_row(store, thread_id);
+                let Some(live_row) = live.as_mut() else {
+                    return Ok(None);
+                };
+                if live_row.str_at("revision") != Some(revision)
+                    || live_row.str_at("claim") != Some(claim)
+                {
+                    return Ok(None);
+                }
+                let aborted = store.append(
+                    live_row,
+                    AppendMode::Abort {
+                        reason: Some(reason.to_owned()),
+                    },
+                    now,
+                )?;
+                if !aborted {
+                    return Ok(None);
+                }
+                let mut changes = if delegated {
+                    delegated_changes()
+                } else {
+                    Json::object([
+                        ("state", Json::from("blocked")),
+                        ("reason", Json::from(reason)),
+                        ("note", Json::from(note(reason).unwrap_or("发送条件已变化"))),
+                    ])
+                };
+                changes.set("claim", Json::Null);
+                changes.set("retry_until", Json::Int(0));
+                stamp_json(live_row, &changes, now);
+                let updated = live_row.clone();
+                Self::replace_work_row(store, thread_id, updated.clone());
+                Ok(Some(updated))
+            })
+            .map_err(|error| ResumeError::new("continuation_store", error.to_string()))
+    }
+
+    fn check_credential(&self, row: &Json) -> Result<(), ResumeError> {
+        let target = row.str_at("target");
+        let Some(target) = target.filter(|value| !value.is_empty()) else {
+            return Ok(());
+        };
+        let facts = nx_vault::credential::credential_facts(&self.codex_home.join("auth.json"));
+        let Some(facts) = facts else {
+            return Err(ResumeError::new("credentials_changed", "未确认目标身份"));
+        };
+        if let Some(expected) = row.str_at("target_auth_sha") {
+            if facts.digest != expected {
+                return Err(ResumeError::new("credentials_changed", "发送条件已变化"));
+            }
+        }
+        if facts
+            .email
+            .as_deref()
+            .is_none_or(|email| !email.eq_ignore_ascii_case(target))
+        {
+            return Err(ResumeError::new("credentials_changed", "发送条件已变化"));
+        }
+        Ok(())
+    }
+
+    fn check_guard(&self, row: &Json, store: &ContinuationStore) -> Result<(), ResumeError> {
+        let facts = nx_vault::credential::credential_facts(&self.codex_home.join("auth.json"));
+        let current = facts.as_ref().and_then(|value| value.email.as_deref());
+        let switches = nx_continuation::SwitchFact::from_switches(&store.data);
+        let evidence = if row.get("require_target_owner").is_some_and(Json::truthy) {
+            self.reader
+                .owner_evidence(&self.codex_home, row)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        dispatch_fence_guard_with_evidence(
+            row,
+            facts.as_ref(),
+            current,
+            &switches,
+            evidence.as_ref(),
+        )
+        .map_err(|failure| ResumeError::new(&failure.code(), failure.to_string()))
+    }
+
+    fn preflight(
+        &self,
+        row: &Json,
+        options: &ResumeDispatchOptions,
+    ) -> Result<SubmissionBinding, ResumeError> {
+        if !options.enabled {
+            return Err(ResumeError::new("continuation_disabled", "未启用本次接续"));
+        }
+        if options.blocked {
+            return Err(ResumeError::new(
+                "recovery_needed",
+                "账号操作尚未完成或需要恢复",
+            ));
+        }
+        probe_capabilities(self.runner)?;
+        let thread_id = row.str_at("thread_id").unwrap_or("");
+        let turn_id = row.str_at("turn_id").unwrap_or("");
+        if !valid_thread_id(thread_id) || turn_id.is_empty() {
+            return Err(ResumeError::new("orca_no_binding", "任务编号不合法"));
+        }
+        let binding = self
+            .reader
+            .submission_binding(
+                thread_id,
+                turn_id,
+                row.str_at("orca_role"),
+                Some(&self.codex_home),
+            )
+            .map_err(map_read_error)?;
+        let decision = classify_ownership(Some("orca"), Some(&binding.role));
+        if decision.is_unknown() || binding.role == "unknown" {
+            return Err(ResumeError::new(
+                "orca_dispatch_unknown",
+                "未确认 Orca 派工结构",
+            ));
+        }
+        if decision.ownership == Ownership::OrcaNative {
+            return Err(ResumeError::new("owned_by_orca_native", "由 Orca 管理"));
+        }
+        if binding.asleep {
+            return Err(ResumeError::new(
+                "orca_sleeping",
+                "Orca 工作区已睡眠，等待唤醒",
+            ));
+        }
+        if let Some(explicit) = row.str_at("orca_role").filter(|value| !value.is_empty()) {
+            if explicit != binding.role {
+                return Err(ResumeError::new("source_changed", "任务来源已变化"));
+            }
+        }
+        self.check_credential(row)?;
+        verify_placement(self.runner, &binding)?;
+        Ok(binding)
+    }
+
+    fn after_claim_recheck(
+        &self,
+        row: &Json,
+        before: &SubmissionBinding,
+    ) -> Result<(), ResumeError> {
+        let _identities = verify_host_account_list(self.runner)?;
+        let thread_id = row.str_at("thread_id").unwrap_or("");
+        let turn_id = row.str_at("turn_id").unwrap_or("");
+        let after = self
+            .reader
+            .submission_binding(
+                thread_id,
+                turn_id,
+                row.str_at("orca_role"),
+                Some(&self.codex_home),
+            )
+            .map_err(map_read_error)?;
+        let decision = classify_ownership(Some("orca"), Some(&after.role));
+        if decision.is_unknown() || after.role == "unknown" {
+            return Err(ResumeError::new(
+                "orca_dispatch_unknown",
+                "未确认 Orca 派工结构",
+            ));
+        }
+        if decision.ownership == Ownership::OrcaNative {
+            return Err(ResumeError::new("owned_by_orca_native", "由 Orca 管理"));
+        }
+        if after.session_id != before.session_id
+            || after.epoch != before.epoch
+            || after.role != before.role
+            || after.fence != before.fence
+        {
+            return Err(ResumeError::new("source_changed", "任务来源已变化"));
+        }
+        self.check_credential(row)?;
+        let placement = verify_placement(self.runner, &after)?;
+        if placement.state != "done" {
+            return Err(ResumeError::new(
+                "orca_state_pending",
+                "等待 Orca 会话转为空闲",
+            ));
+        }
+        Ok(())
+    }
+
+    fn claim(
+        &self,
+        store: &mut ContinuationStore,
+        row: &Json,
+        now: f64,
+    ) -> Result<Option<(Json, String)>, ResumeError> {
+        if store.blocked {
+            return Err(ResumeError::new(
+                "continuation_blocked",
+                "continuation storage",
+            ));
+        }
+        let thread_id = row.str_at("thread_id").unwrap_or("").to_owned();
+        let revision = row.str_at("revision").unwrap_or("").to_owned();
+        store
+            .transaction(now, |store| {
+                let mut live = Self::find_row(store, &thread_id);
+                let Some(live_row) = live.as_mut() else {
+                    return Ok(None);
+                };
+                if live_row.str_at("revision") != Some(revision.as_str())
+                    || live_row.get("hidden").is_some_and(Json::truthy)
+                    || live_row.str_at("state") != Some("queued")
+                    || live_row.get("claim").is_some_and(Json::truthy)
+                {
+                    return Ok(None);
+                }
+                if store.consumed(live_row) {
+                    block_duplicate_claim(live_row, now);
+                    let updated = live_row.clone();
+                    Self::replace_work_row(store, &thread_id, updated);
+                    return Ok(None);
+                }
+                if !store.append(live_row, AppendMode::Claim, now)? {
+                    block_duplicate_claim(live_row, now);
+                    let updated = live_row.clone();
+                    Self::replace_work_row(store, &thread_id, updated);
+                    return Ok(None);
+                }
+                let claim = live_row.str_at("claim").unwrap_or("").to_owned();
+                let mut chain: Vec<Json> = live_row
+                    .get("chain")
+                    .and_then(Json::as_array)
+                    .map(<[Json]>::to_vec)
+                    .unwrap_or_default();
+                let failure_kind = live_row.str_at("failure_kind").unwrap_or("").to_owned();
+                chain.push(Json::from(failure_kind));
+                let changes = Json::object([
+                    ("state", Json::from("sending")),
+                    ("reason", Json::Null),
+                    ("channel", Json::from("orca")),
+                    ("occupied_at", Json::Float(now)),
+                    ("chain", Json::Array(chain)),
+                    ("note", Json::from("正在发送")),
+                ]);
+                stamp_json(live_row, &changes, now);
+                let updated = live_row.clone();
+                Self::replace_work_row(store, &thread_id, updated.clone());
+                Ok(Some((updated, claim)))
+            })
+            .map_err(|error| ResumeError::new("continuation_store", error.to_string()))
+    }
+
+    fn parse_send_receipt(
+        result: &Json,
+        binding: &SubmissionBinding,
+        retry_request: Option<&str>,
+    ) -> Result<Json, ResumeError> {
+        let invalid = || ResumeError::new("orca_unconfirmed", "未确认 Orca 发送回执");
+        if result.str_at("status") != Some("accepted") {
+            return Err(invalid());
+        }
+        let receipt = result.get("receipt").ok_or_else(invalid)?;
+        if receipt.str_at("kind") != Some("chat")
+            || receipt.str_at("orcaSessionId") != Some(binding.session_id.as_str())
+        {
+            return Err(invalid());
+        }
+        let chat = receipt.get("chat").ok_or_else(invalid)?;
+        if chat.str_at("sessionId") != Some(binding.session_id.as_str())
+            || chat.str_at("epoch") != Some(binding.epoch.as_str())
+        {
+            return Err(invalid());
+        }
+        let request_id = receipt
+            .str_at("requestId")
+            .filter(|value| {
+                !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+            })
+            .ok_or_else(invalid)?;
+        let operation = chat
+            .str_at("operationId")
+            .filter(|value| {
+                !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+            })
+            .ok_or_else(invalid)?;
+        if let Some(expected) = retry_request {
+            if request_id != expected {
+                return Err(invalid());
+            }
+        }
+        let delivery = receipt.str_at("delivery").ok_or_else(invalid)?;
+        if !matches!(delivery, "admitted_submitted" | "admitted_queued") {
+            return Err(invalid());
+        }
+        Ok(Json::object([
+            (
+                "binding",
+                Json::object([
+                    ("session_id", Json::from(&binding.session_id)),
+                    ("epoch", Json::from(&binding.epoch)),
+                    ("fence", Json::Int(binding.fence)),
+                ]),
+            ),
+            ("operation", Json::from(operation)),
+            ("request", Json::from(request_id)),
+            ("queued", Json::Bool(delivery == "admitted_queued")),
+        ]))
+    }
+
+    fn observe_receipt(
+        &self,
+        binding: &SubmissionBinding,
+        row: &Json,
+        receipt: &Json,
+    ) -> Result<ReceiptObservation, ResumeError> {
+        let operation = receipt.str_at("operation").unwrap_or("");
+        let queued = receipt.bool_at("queued") == Some(true);
+        let evidence = self
+            .reader
+            .receipt_evidence(
+                &binding.session_id,
+                &binding.epoch,
+                row.str_at("thread_id").unwrap_or(""),
+                operation,
+                queued,
+            )
+            .map_err(map_read_error)?;
+        if evidence.withdrawn {
+            return Ok(ReceiptObservation::Revoked("orca_cancelled".to_owned()));
+        }
+        if queued {
+            return Ok(ReceiptObservation::Sent);
+        }
+        let mask = |reason: &str| ReceiptObservation::Failed(reason.to_owned());
+        match (&evidence, evidence.turn_id.as_deref(), evidence.fence) {
+            (_, Some(turn), Some(fence)) => {
+                if !valid_thread_id(turn) || row.str_at("turn_id") == Some(turn) {
+                    return Ok(mask("orca_turn_not_latest"));
+                }
+                if let Some(runtime) = binding.runtime_fence {
+                    if fence < runtime {
+                        return Ok(mask("orca_unconfirmed"));
+                    }
+                }
+                if binding.claim_status.as_deref() == Some("released")
+                    && binding
+                        .runtime_fence
+                        .is_some_and(|runtime| fence <= runtime)
+                {
+                    return Ok(mask("orca_unconfirmed"));
+                }
+                let owner = self
+                    .reader
+                    .owner_evidence(
+                        &self.codex_home,
+                        &Json::object([
+                            (
+                                "thread_id",
+                                Json::from(row.str_at("thread_id").unwrap_or("")),
+                            ),
+                            ("turn_id", Json::from(turn)),
+                        ]),
+                    )
+                    .ok()
+                    .flatten();
+                let owner_ok = owner.is_some_and(|evidence| {
+                    evidence.dispatch_fence == Some(fence)
+                        && evidence.runtime.is_some_and(|value| value > 0)
+                        && evidence.unreconciled == Some(false)
+                        && matches!(evidence.claim_status.as_deref(), Some("live" | "released"))
+                });
+                if !owner_ok {
+                    return Ok(mask("orca_no_death_evidence"));
+                }
+                Ok(ReceiptObservation::Done(turn.to_owned()))
+            }
+            _ => {
+                if evidence.consumed {
+                    Ok(mask("orca_unconfirmed"))
+                } else {
+                    Ok(ReceiptObservation::Sent)
+                }
+            }
+        }
+    }
+
+    fn finish_sent(
+        &self,
+        store: &mut ContinuationStore,
+        row: &Json,
+        binding: &SubmissionBinding,
+        receipt: Json,
+        claimed_claim: &str,
+    ) -> Result<DispatchOutcome, ResumeError> {
+        let queued = receipt.bool_at("queued") == Some(true);
+        let sent_changes = Json::object([
+            ("state", Json::from("sent")),
+            (
+                "note",
+                Json::from(if queued {
+                    "排队中"
+                } else {
+                    "已受理，等待启动"
+                }),
+            ),
+            ("reason", Json::Null),
+            ("receipt", receipt.clone()),
+            (
+                "request_id",
+                receipt.get("request").cloned().unwrap_or(Json::Null),
+            ),
+            ("unresolved", Json::Bool(false)),
+        ]);
+        let Some(sent_row) = self.commit_row(
+            store,
+            row.str_at("thread_id").unwrap_or(""),
+            row.str_at("revision").unwrap_or(""),
+            Some(claimed_claim),
+            sent_changes,
+        )?
+        else {
+            let mut outcome = DispatchOutcome::new(DispatchStatus::Blocked {
+                reason: "stale".to_owned(),
+            });
+            outcome.request_id = receipt.str_at("request").map(str::to_owned);
+            outcome.receipt = Some(receipt);
+            return Ok(outcome);
+        };
+        match self.observe_receipt(binding, &sent_row, &receipt)? {
+            ReceiptObservation::Done(turn) => {
+                let done_changes = Json::object([
+                    ("state", Json::from("done")),
+                    ("linked", Json::from(&turn)),
+                    ("unresolved", Json::Bool(false)),
+                    ("reason", Json::Null),
+                    ("note", Json::from("已在 Orca 接续")),
+                ]);
+                let Some(done_row) = self.commit_row(
+                    store,
+                    row.str_at("thread_id").unwrap_or(""),
+                    sent_row.str_at("revision").unwrap_or(""),
+                    Some(claimed_claim),
+                    done_changes,
+                )?
+                else {
+                    return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
+                        reason: "stale".to_owned(),
+                    }));
+                };
+                let mut outcome = DispatchOutcome::new(DispatchStatus::Done { linked_turn: turn });
+                outcome.request_id = receipt.str_at("request").map(str::to_owned);
+                outcome.receipt = Some(receipt);
+                outcome.row = Some(done_row);
+                Ok(outcome)
+            }
+            ReceiptObservation::Sent => {
+                let mut outcome = DispatchOutcome::new(DispatchStatus::Sent { queued });
+                outcome.request_id = receipt.str_at("request").map(str::to_owned);
+                outcome.receipt = Some(receipt);
+                outcome.row = Some(sent_row);
+                Ok(outcome)
+            }
+            ReceiptObservation::Revoked(reason) | ReceiptObservation::Failed(reason) => {
+                let changes = Json::object([
+                    ("state", Json::from("failed")),
+                    ("reason", Json::from(reason.clone())),
+                    (
+                        "note",
+                        Json::from(note(&reason).unwrap_or("发送结果待核实")),
+                    ),
+                    ("unresolved", Json::Bool(true)),
+                    ("receipt", receipt.clone()),
+                ]);
+                let failed = self.commit_row(
+                    store,
+                    row.str_at("thread_id").unwrap_or(""),
+                    sent_row.str_at("revision").unwrap_or(""),
+                    Some(claimed_claim),
+                    changes,
+                )?;
+                let mut outcome = DispatchOutcome::new(DispatchStatus::Failed {
+                    reason: reason.clone(),
+                });
+                outcome.request_id = receipt.str_at("request").map(str::to_owned);
+                outcome.receipt = Some(receipt);
+                outcome.row = failed;
+                Ok(outcome)
+            }
+        }
+    }
+
+    pub fn dispatch(
+        &self,
+        input: &Json,
+        message: &str,
+        options: &ResumeDispatchOptions,
+    ) -> Result<DispatchOutcome, ResumeError> {
+        if !valid_message(message) {
+            return Err(ResumeError::new("invalid_message", "请检查接续消息"));
+        }
+        let now = self.clock.now_unix() as f64;
+        let thread_id = input.str_at("thread_id").unwrap_or("").to_owned();
+        if !valid_thread_id(&thread_id) {
+            return Err(ResumeError::new("orca_no_binding", "任务编号不合法"));
+        }
+        let mut store = self.open_store(now)?;
+        if store.blocked {
+            return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
+                reason: "continuation_blocked".to_owned(),
+            }));
+        }
+        let Some(row) = Self::find_row(&store, &thread_id) else {
+            return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
+                reason: "stale".to_owned(),
+            }));
+        };
+        let expected_revision = input.str_at("revision").unwrap_or("").to_owned();
+        if !expected_revision.is_empty()
+            && row.str_at("revision") != Some(expected_revision.as_str())
+        {
+            return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
+                reason: "stale".to_owned(),
+            }));
+        }
+        if row.get("hidden").is_some_and(Json::truthy) {
+            return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
+                reason: "stale".to_owned(),
+            }));
+        }
+        // Unknown admission is tracked by its original request id; never
+        // create a fresh send for a row that already recorded one.
+        if let Some(request_id) = row
+            .str_at("request_id")
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+        {
+            if !options.replay_unknown {
+                let mut outcome = DispatchOutcome::new(DispatchStatus::UnknownAdmission {
+                    request_id: request_id.clone(),
+                });
+                outcome.request_id = Some(request_id);
+                return Ok(outcome);
+            }
+            return self.dispatch_replay(&mut store, &row, message, &request_id);
+        }
+        if options.blocked {
+            return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
+                reason: "recovery_needed".to_owned(),
+            }));
+        }
+        if !options.enabled {
+            return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
+                reason: "continuation_disabled".to_owned(),
+            }));
+        }
+        if store.consumed(&row)
+            || row.get("claim").is_some_and(Json::truthy)
+            || row.str_at("state") != Some("queued")
+        {
+            return Ok(DispatchOutcome::new(DispatchStatus::AlreadyClaimed));
+        }
+        let binding = match self.preflight(&row, options) {
+            Ok(binding) => binding,
+            Err(error) => {
+                if error.code == "owned_by_orca_native" {
+                    let changes = {
+                        let mut changes = delegated_changes();
+                        changes.set("orca_role", Json::from("structworker"));
+                        changes
+                    };
+                    let _ = self.commit_row(
+                        &mut store,
+                        &thread_id,
+                        row.str_at("revision").unwrap_or(""),
+                        None,
+                        changes,
+                    )?;
+                    return Ok(DispatchOutcome::new(DispatchStatus::Delegated));
+                }
+                if matches!(
+                    error.code.as_str(),
+                    "orca_dispatch_unknown"
+                        | "orca_sleeping"
+                        | "orca_state_pending"
+                        | "source_changed"
+                        | "credentials_changed"
+                        | "external_managed"
+                        | "orca_ambiguous_place"
+                        | "orca_no_binding"
+                ) {
+                    let changes = Json::object([
+                        ("state", Json::from("blocked")),
+                        ("reason", Json::from(error.code.clone())),
+                        (
+                            "note",
+                            Json::from(note(&error.code).unwrap_or(&error.message)),
+                        ),
+                    ]);
+                    let _ = self.commit_row(
+                        &mut store,
+                        &thread_id,
+                        row.str_at("revision").unwrap_or(""),
+                        None,
+                        changes,
+                    )?;
+                    return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
+                        reason: error.code,
+                    }));
+                }
+                return Err(error);
+            }
+        };
+        let Some((claimed_row, claim)) = self.claim(&mut store, &row, now)? else {
+            return Ok(DispatchOutcome::new(DispatchStatus::AlreadyClaimed));
+        };
+        if let Err(error) = self
+            .check_guard(&claimed_row, &store)
+            .and_then(|_| self.after_claim_recheck(&claimed_row, &binding))
+        {
+            let delegated = error.code == "owned_by_orca_native";
+            let _ = self.abort_claim(
+                &mut store,
+                &thread_id,
+                claimed_row.str_at("revision").unwrap_or(""),
+                &claim,
+                &error.code,
+                delegated,
+            )?;
+            if delegated {
+                return Ok(DispatchOutcome::new(DispatchStatus::Delegated));
+            }
+            return Ok(DispatchOutcome::new(DispatchStatus::Failed {
+                reason: error.code,
+            }));
+        }
+        let args = [
+            "agent".to_owned(),
+            "send".to_owned(),
+            format!("orca_session_id:{}", binding.session_id),
+            message.to_owned(),
+        ];
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let send = execute_cli(self.runner, &arg_refs);
+        match send {
+            Ok(result) => match Self::parse_send_receipt(&result, &binding, None) {
+                Ok(receipt) => {
+                    let claim = claim.clone();
+                    self.finish_sent(&mut store, &claimed_row, &binding, receipt, &claim)
+                }
+                Err(error) => self.fail_send(&mut store, &claimed_row, &claim, &error.code, None),
+            },
+            Err(failure) => match failure.kind {
+                CliFailureKind::AmbiguousAdmission => {
+                    if let Some(request_id) = failure.request_id {
+                        return self.fail_unknown_admission(
+                            &mut store,
+                            &claimed_row,
+                            &claim,
+                            &request_id,
+                        );
+                    }
+                    self.fail_send(&mut store, &claimed_row, &claim, "orca_unconfirmed", None)
+                }
+                CliFailureKind::Unavailable => {
+                    self.fail_send(&mut store, &claimed_row, &claim, "orca_cli_missing", None)
+                }
+                CliFailureKind::Timeout => {
+                    self.fail_send(&mut store, &claimed_row, &claim, "orca_unavailable", None)
+                }
+                CliFailureKind::Failed => {
+                    self.fail_send(&mut store, &claimed_row, &claim, "orca_unconfirmed", None)
+                }
+            },
+        }
+    }
+
+    fn fail_send(
+        &self,
+        store: &mut ContinuationStore,
+        row: &Json,
+        claim: &str,
+        reason: &str,
+        request_id: Option<&str>,
+    ) -> Result<DispatchOutcome, ResumeError> {
+        let mut changes = Json::object([
+            ("state", Json::from("failed")),
+            ("reason", Json::from(reason)),
+            ("note", Json::from(note(reason).unwrap_or("发送结果待核实"))),
+            ("receipt", Json::Null),
+            ("unresolved", Json::Bool(true)),
+        ]);
+        if let Some(request_id) = request_id {
+            changes.set("request_id", Json::from(request_id));
+        }
+        let updated = self.commit_row(
+            store,
+            row.str_at("thread_id").unwrap_or(""),
+            row.str_at("revision").unwrap_or(""),
+            Some(claim),
+            changes,
+        )?;
+        let mut outcome = DispatchOutcome::new(DispatchStatus::Failed {
+            reason: reason.to_owned(),
+        });
+        outcome.request_id = request_id.map(str::to_owned);
+        outcome.row = updated;
+        Ok(outcome)
+    }
+
+    fn fail_unknown_admission(
+        &self,
+        store: &mut ContinuationStore,
+        row: &Json,
+        claim: &str,
+        request_id: &str,
+    ) -> Result<DispatchOutcome, ResumeError> {
+        let changes = Json::object([
+            ("state", Json::from("failed")),
+            ("reason", Json::from("orca_unconfirmed")),
+            ("note", Json::from("发送结果待核实")),
+            ("receipt", Json::Null),
+            ("unresolved", Json::Bool(true)),
+            ("request_id", Json::from(request_id)),
+        ]);
+        let updated = self.commit_row(
+            store,
+            row.str_at("thread_id").unwrap_or(""),
+            row.str_at("revision").unwrap_or(""),
+            Some(claim),
+            changes,
+        )?;
+        let mut outcome = DispatchOutcome::new(DispatchStatus::UnknownAdmission {
+            request_id: request_id.to_owned(),
+        });
+        outcome.request_id = Some(request_id.to_owned());
+        outcome.row = updated;
+        Ok(outcome)
+    }
+
+    fn dispatch_replay(
+        &self,
+        store: &mut ContinuationStore,
+        row: &Json,
+        message: &str,
+        request_id: &str,
+    ) -> Result<DispatchOutcome, ResumeError> {
+        let now = self.clock.now_unix() as f64;
+        let binding = match self.preflight(row, &ResumeDispatchOptions::default()) {
+            Ok(binding) => binding,
+            Err(error) => {
+                return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
+                    reason: error.code,
+                }))
+            }
+        };
+        let args = [
+            "agent".to_owned(),
+            "send".to_owned(),
+            format!("orca_session_id:{}", binding.session_id),
+            message.to_owned(),
+            "--retry-request".to_owned(),
+            request_id.to_owned(),
+        ];
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match execute_cli(self.runner, &arg_refs) {
+            Ok(result) => match Self::parse_send_receipt(&result, &binding, Some(request_id)) {
+                Ok(receipt) => {
+                    let claim = row.str_at("claim").unwrap_or("").to_owned();
+                    if claim.is_empty() {
+                        return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
+                            reason: "stale".to_owned(),
+                        }));
+                    }
+                    let _ = now;
+                    self.finish_sent(store, row, &binding, receipt, &claim)
+                }
+                Err(error) => self.fail_send(
+                    store,
+                    row,
+                    row.str_at("claim").unwrap_or(""),
+                    &error.code,
+                    Some(request_id),
+                ),
+            },
+            Err(failure) => {
+                if failure.kind == CliFailureKind::AmbiguousAdmission
+                    && failure.request_id.as_deref() == Some(request_id)
+                {
+                    let mut outcome = DispatchOutcome::new(DispatchStatus::UnknownAdmission {
+                        request_id: request_id.to_owned(),
+                    });
+                    outcome.request_id = Some(request_id.to_owned());
+                    return Ok(outcome);
+                }
+                self.fail_send(
+                    store,
+                    row,
+                    row.str_at("claim").unwrap_or(""),
+                    if failure.kind == CliFailureKind::Unavailable {
+                        "orca_cli_missing"
+                    } else {
+                        "orca_unconfirmed"
+                    },
+                    Some(request_id),
+                )
+            }
+        }
+    }
+}
+
+enum ReceiptObservation {
+    Done(String),
+    Sent,
+    Revoked(String),
+    Failed(String),
+}
