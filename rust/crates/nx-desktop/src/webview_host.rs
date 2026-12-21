@@ -18,6 +18,8 @@ use std::path::PathBuf;
 #[cfg(windows)]
 mod com;
 #[cfg(windows)]
+mod material;
+#[cfg(windows)]
 mod native;
 #[cfg(windows)]
 mod window;
@@ -1018,6 +1020,17 @@ fn private_panel_round_trip() {
             r#"(async()=>{
         if(window.lifecycle.join(',')!=='nxShown,nxHidden')return;
         const api=window.pywebview.api;
+        const notification=document.createElement('div');
+        notification.innerHTML=NXFeedback.status({tone:'progress'});
+        if(!notification.querySelector('.status-text')?.textContent.trim())return;
+        const nextFrame=()=>new Promise(resolve=>setTimeout(resolve,60));
+        for(const [theme,mode] of [['dark','solid'],['light','glass']]){
+            if(!(await api.native_appearance(theme,mode)).ok)return;
+            await nextFrame();
+            const root=document.documentElement;
+            if(!root.style.getPropertyValue('--native-panel-width'))return;
+            if(mode==='solid'&&root.dataset.material!=='solid')return;
+        }
         const data=await api.get_data(false);
         if(!Array.isArray(data.accounts)||location.origin!=='https://panel.invalid')return;
         const batch=await Promise.allSettled(Array.from({length:65},()=>api.chatgpt_status()));

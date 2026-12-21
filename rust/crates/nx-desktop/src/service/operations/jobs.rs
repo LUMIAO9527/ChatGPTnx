@@ -143,6 +143,15 @@ impl Service {
         self.extra.operation = Some(Json::object([
             ("id", id.into()),
             ("kind", if usage { "usage" } else { "refresh" }.into()),
+            (
+                "phase",
+                match (usage, quota) {
+                    (true, true) => "正在刷新用量和额度…",
+                    (true, false) => "正在刷新用量…",
+                    _ => "正在刷新账号状态…",
+                }
+                .into(),
+            ),
         ]));
         self.extra.jobs.rx = Some(rx);
         self.extra.jobs.failed = 0;

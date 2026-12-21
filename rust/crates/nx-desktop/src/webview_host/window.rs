@@ -83,6 +83,7 @@ const CLOSE: u32 = 4;
 const STOP: u32 = 8;
 const READD: u32 = 16;
 const BLUR: u32 = 32;
+const RESTYLE: u32 = 64;
 extern "system" fn procedure(h: Ptr, m: u32, w: usize, l: isize) -> isize {
     let action = match m {
         shell::WM_TRAYCALLBACK => match l as u32 & 0xffff {
@@ -93,6 +94,10 @@ extern "system" fn procedure(h: Ptr, m: u32, w: usize, l: isize) -> isize {
         shell::WM_TRAY_SHOW => OPEN,
         shell::WM_STOP => STOP,
         0x10 => CLOSE,
+        0x1a | 0x31a | 0x31e | 0x218 | 0x2e0 => {
+            ACTION.set(ACTION.get() | RESTYLE);
+            return unsafe { DefWindowProcW(h, m, w, l) };
+        }
         0x06 if w & 0xffff == 0 => BLUR,
         _ if m != 0 && m == RESTART.get() => READD,
         _ => return unsafe { DefWindowProcW(h, m, w, l) },
@@ -137,6 +142,7 @@ pub(super) struct Window {
     pub view: PanelView,
     pub pinned: bool,
     pub visible: bool,
+    pub restyle: bool,
 }
 impl Window {
     pub fn new() -> Result<Self> {
@@ -195,6 +201,7 @@ impl Window {
                 view: PanelView::Home,
                 pinned: false,
                 visible: false,
+                restyle: false,
             })
         }
     }
@@ -241,6 +248,7 @@ impl Window {
             return false;
         }
         let actions = ACTION.replace(0);
+        self.restyle |= actions & RESTYLE != 0;
         if actions & STOP != 0 {
             return false;
         }

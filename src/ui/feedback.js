@@ -6,6 +6,7 @@ window.NXFeedback = (() => {
   const tones = new Set(['neutral', 'progress', 'success', 'warning', 'error']);
   function status({text, tone='neutral', action='', attrs='', className='', symbol=''}={}) {
     tone=tones.has(tone)?tone:'neutral';
+    if(tone==='progress'&&!String(text??'').trim())text='正在处理…';
     const tag=action?'button':'div';
     const glyph=symbol||({progress:'refresh',success:'check',warning:'info',error:'info'}[tone]||'info');
     return `<${tag} class="notice status-bar ${tone} ${className}" ${action?`data-action="${esc(action)}"`:''} ${attrs} title="${esc(text)}">${icon(glyph,tone==='progress'?'spinner':'')}<span class="status-text">${esc(text)}</span></${tag}>`;

@@ -99,6 +99,7 @@ type Inbox = Rc<RefCell<VecDeque<IncomingWebMessage>>>;
 pub(super) struct Panel {
     view: Com,
     controller: Com,
+    appearance: Option<(bool, bool)>,
     env: Rc<Com>,
     window: Window,
     inbox: Inbox,
@@ -124,9 +125,10 @@ impl Panel {
             |cb| invoke!(env10.0,21,i32,Ptr=>window.hwnd,Ptr=>options.0,Ptr=>cb),
         )?;
         let view = controller.object(25)?;
-        let panel = Self {
+        let mut panel = Self {
             view,
             controller,
+            appearance: None,
             env: Rc::new(env),
             window,
             inbox: Rc::default(),
@@ -146,9 +148,19 @@ impl Panel {
         panel.controller.flag(4, 1)?;
         Ok(panel)
     }
-    fn bounds(&self) -> Result<()> {
+    fn bounds(&mut self) -> Result<()> {
         let rect = self.window.position();
-        check(invoke!(self.controller.0,6,i32,Bounds=>rect))
+        let (w, h) = (rect.2, rect.3);
+        check(invoke!(self.controller.0,6,i32,Bounds=>rect))?;
+        self.window.restyle = false;
+        if let Some((dark, glass)) = self.appearance {
+            let mode =
+                super::material::apply(self.window.hwnd, &self.controller, w, h, dark, glass);
+            self.script(&format!(
+                "window.nxNativeBackdrop?.('{mode}',{{width:{w},height:{h}}})"
+            ))?;
+        }
+        Ok(())
     }
     pub fn load(&mut self, generation: u64, doc: &HostedDocument) -> Result<()> {
         if self.loaded || doc.kind != DocumentKind::Desktop || doc.url != SYNTHETIC_URL {
@@ -261,6 +273,11 @@ impl Panel {
             self.window.hide();
             self.notify_visibility(false)?;
         }
+        if method == "native_appearance" && result.bool_at("ok") == Some(true) {
+            let (theme, material) = service.appearance();
+            self.appearance = Some((theme == "dark", material == "glass"));
+            self.bounds()?;
+        }
         let guard = service.focus_guard();
         self.window.pinned =
             guard.add_account_open || guard.credentials_expanded || guard.remote_open;
@@ -288,10 +305,12 @@ impl Panel {
             return Ok(false);
         }
         self.ready = self.delivered && self.confirmed.get();
-        if self.ready && self.window.visible && !self.visible {
+        if self.ready && self.window.visible && (!self.visible || self.window.restyle) {
             self.bounds()?;
-            self.window.reveal();
-            check(invoke!(self.controller.0,12,i32,i32=>0))?;
+            if !self.visible {
+                self.window.reveal();
+                check(invoke!(self.controller.0,12,i32,i32=>0))?;
+            }
         }
         self.notify_visibility(self.window.visible && self.ready)?;
         Ok(true)
