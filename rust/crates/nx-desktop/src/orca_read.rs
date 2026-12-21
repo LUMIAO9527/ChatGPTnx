@@ -12,14 +12,14 @@ use crate::sqlite_ro::{SqlRow, SqlValue, SqliteError, SqliteRead, SqliteReadSess
 use nx_continuation::held_notice::{
     evaluate_held_notice, CommandReceipt, HeldNotice, HeldNoticeColumns, HeldNoticeInput, QueueCard,
 };
-use nx_continuation::model::{note, Ownership, SwitchFact};
+use nx_continuation::model::{legacy_native, note, stamp_json, Ownership, SwitchFact};
 use nx_continuation::ownership::{
     classify_ownership, dispatch_ownership as classify_dispatch_rows, is_nx_orca_role,
     DispatchContextRow, DispatchOwnership, OrcaDispatchSource,
 };
 use nx_continuation::policy::Failure;
 use nx_continuation::presenter::{build_groups, build_summary, PresenterOptions};
-use nx_continuation::store::ContinuationStore;
+use nx_continuation::store::{AppendMode, ContinuationStore};
 use nx_continuation::switch::OwnerEvidence;
 use nx_vault::json::Json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -530,6 +530,32 @@ pub struct ResumeSnapshot {
     pub summary: Option<Json>,
     pub blocked: bool,
     pub self_managed: bool,
+}
+
+/// Resolved binding for one exact Orca submission in the current epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmissionBinding {
+    pub session_id: String,
+    pub epoch: String,
+    pub fence: i64,
+    pub role: String,
+    pub asleep: bool,
+    pub background: bool,
+    pub tabs: i64,
+    pub runtime_fence: Option<i64>,
+    pub claim_status: Option<String>,
+    pub unreconciled: Option<bool>,
+    pub owner_start_ms: Option<i64>,
+    pub launched_fence: Option<i64>,
+}
+
+/// Evidence that a submitted/queued Orca message produced a new turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptEvidence {
+    pub withdrawn: bool,
+    pub consumed: bool,
+    pub turn_id: Option<String>,
+    pub fence: Option<i64>,
 }
 
 struct HeldNoticeCheck<'a> {
@@ -2144,6 +2170,534 @@ impl OrcaRead {
             })
             .map_err(|error| OrcaReadError::Io(format!("continuation store: {error}")))
     }
+
+    fn normalized_home(path: &str) -> String {
+        path.replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    }
+
+    fn record_account_home_matches(
+        record: &Json,
+        codex_home: Option<&Path>,
+    ) -> Result<(), OrcaReadError> {
+        let Some(home) = codex_home else {
+            return Ok(());
+        };
+        let expected = Self::normalized_home(&home.to_string_lossy());
+        let check = |value: &Json| -> Result<(), OrcaReadError> {
+            if value.str_at("variable") != Some("CODEX_HOME") {
+                return Err(OrcaReadError::NotFound("orca_account_home".to_owned()));
+            }
+            let Some(path) = value.str_at("path") else {
+                return Err(OrcaReadError::NotFound("orca_account_home".to_owned()));
+            };
+            if Self::normalized_home(path) != expected {
+                return Err(OrcaReadError::NotFound("orca_account_home".to_owned()));
+            }
+            Ok(())
+        };
+        let account_home = record
+            .get("accountHome")
+            .ok_or_else(|| OrcaReadError::Schema("accountHome missing".to_owned()))?;
+        check(account_home)?;
+        if let Some(launched) = record
+            .get("launchedAccount")
+            .filter(|value| matches!(value, Json::Object(_)))
+        {
+            let launched_home = launched
+                .get("accountHome")
+                .ok_or_else(|| OrcaReadError::Schema("launchedAccount.accountHome".to_owned()))?;
+            check(launched_home)?;
+        }
+        Ok(())
+    }
+
+    /// Resolve one exact accepted submission, its role and process evidence.
+    pub fn submission_binding(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        _explicit_role: Option<&str>,
+        codex_home: Option<&Path>,
+    ) -> Result<SubmissionBinding, OrcaReadError> {
+        let profile = self.read_profile_state()?;
+        if profile.self_managed() {
+            return Err(OrcaReadError::SelfManaged);
+        }
+        let root = self.root()?;
+        let db = root.join("agent-session-domain.db");
+        let rows = self.with_session(&db, |session| {
+            self.require_table_in(
+                session,
+                "journal_submission_attempts",
+                &[
+                    "session_id",
+                    "epoch",
+                    "ordinal",
+                    "current",
+                    "dispatch_state",
+                    "dispatch_fence",
+                    "codex_thread_id",
+                    "codex_turn_id",
+                ],
+            )?;
+            self.require_table_in(session, "journal_chat_state", &["session_id", "epoch"])?;
+            self.require_table_in(session, "agent_session_records", &["session_id", "record_json"])?;
+            self.require_table_in(session, "agent_session_tabs", &["session_id"])?;
+            self.require_table_in(session, "agent_session_background", &["session_id"])?;
+            self.query_in(
+                session,
+                "SELECT a.session_id AS session_id, a.epoch AS epoch, \
+                 a.dispatch_fence AS dispatch_fence, r.record_json AS record_json, \
+                 (SELECT count(*) FROM agent_session_tabs WHERE session_id=a.session_id) AS tabs, \
+                 EXISTS(SELECT 1 FROM agent_session_background WHERE session_id=a.session_id) AS background \
+                 FROM journal_submission_attempts a \
+                 JOIN journal_chat_state USING(session_id, epoch) \
+                 JOIN agent_session_records r USING(session_id) \
+                 WHERE a.codex_thread_id=?1 AND a.codex_turn_id=?2 \
+                   AND a.current=1 AND a.dispatch_state='accepted' \
+                   AND a.ordinal=(SELECT MAX(b.ordinal) FROM journal_submission_attempts b \
+                     WHERE b.session_id=a.session_id AND b.epoch=a.epoch \
+                       AND b.codex_thread_id=a.codex_thread_id \
+                       AND b.codex_turn_id=a.codex_turn_id \
+                       AND b.current=1 AND b.dispatch_state='accepted') \
+                 ORDER BY a.ordinal DESC LIMIT 2",
+                &[
+                    SqlValue::Text(thread_id.to_owned()),
+                    SqlValue::Text(turn_id.to_owned()),
+                ],
+            )
+        })?;
+        if rows.is_empty() {
+            return Err(OrcaReadError::NotFound(
+                "no accepted submission attribution".to_owned(),
+            ));
+        }
+        if rows.len() != 1 {
+            return Err(OrcaReadError::Ambiguous(
+                "duplicate ownership attribution".to_owned(),
+            ));
+        }
+        let row = &rows[0];
+        let session_id = row.string_or("session_id", "");
+        let epoch = row.string_or("epoch", "");
+        let fence = row.int("dispatch_fence").unwrap_or(0);
+        let tabs = row.int("tabs").unwrap_or(0);
+        let background = row
+            .get("background")
+            .and_then(SqlValue::as_i64)
+            .unwrap_or(0)
+            != 0;
+        let raw_record = row
+            .str("record_json")
+            .ok_or_else(|| OrcaReadError::Schema("record_json missing".to_owned()))?;
+        let record =
+            Json::parse(raw_record).map_err(|error| OrcaReadError::Json(error.to_string()))?;
+        if !matches!(record, Json::Object(_))
+            || record.str_at("sessionId") != Some(session_id.as_str())
+            || record.str_at("provider") != Some("codex")
+        {
+            return Err(OrcaReadError::NotFound("orca_no_binding".to_owned()));
+        }
+        let location = record
+            .get("location")
+            .ok_or_else(|| OrcaReadError::Schema("location missing".to_owned()))?;
+        if location.str_at("executionHostId") != Some("local")
+            || location
+                .str_at("wslDistro")
+                .is_some_and(|value| !value.is_empty())
+        {
+            return Err(OrcaReadError::NotFound("orca_no_binding".to_owned()));
+        }
+        let thread_matches = record
+            .get("providerHandleChain")
+            .and_then(Json::as_array)
+            .and_then(|chain| chain.last())
+            .and_then(|entry| entry.get_path(&["handle", "threadId"]))
+            .and_then(Json::as_str)
+            == Some(thread_id);
+        if !thread_matches {
+            return Err(OrcaReadError::NotFound("orca_no_binding".to_owned()));
+        }
+        Self::record_account_home_matches(&record, codex_home)?;
+        let lease = record
+            .get("lease")
+            .filter(|value| matches!(value, Json::Object(_)))
+            .ok_or_else(|| OrcaReadError::Schema("lease missing".to_owned()))?;
+        let runtime_fence = lease.int_at("runtimeFence");
+        let claim_status = lease.str_at("claimStatus").map(str::to_owned);
+        let unreconciled = lease.bool_at("unreconciled");
+        let owner_start_ms = lease
+            .get("ownerProcess")
+            .and_then(|owner| owner.int_at("processStartTimeMs"));
+        let launched_fence = record
+            .get("launchedAccount")
+            .and_then(|launched| launched.int_at("fence"));
+        let info = self.role_for_record(&session_id, &record)?;
+        Ok(SubmissionBinding {
+            session_id,
+            epoch,
+            fence,
+            role: info.role,
+            asleep: info.asleep,
+            background,
+            tabs,
+            runtime_fence,
+            claim_status,
+            unreconciled,
+            owner_start_ms,
+            launched_fence,
+        })
+    }
+
+    /// Verify that a submitted or queued message was consumed into exactly one
+    /// new turn, or detect withdrawal/regression.
+    pub fn receipt_evidence(
+        &self,
+        session_id: &str,
+        epoch: &str,
+        thread_id: &str,
+        operation: &str,
+        queued: bool,
+    ) -> Result<ReceiptEvidence, OrcaReadError> {
+        let root = self.root()?;
+        let db = root.join("agent-session-domain.db");
+        self.with_session(&db, |session| {
+            let schema = self.probe_journal_schema_in(session)?;
+            let card_payload = if schema.cards_payload_json {
+                "payload_json"
+            } else {
+                "NULL"
+            };
+            let card_rows = self.query_in(
+                session,
+                &format!(
+                    "SELECT message_id AS message_id, state AS state, {card_payload} AS payload_json \
+                     FROM journal_queue_cards WHERE session_id=?1 AND epoch=?2 AND message_id=?3"
+                ),
+                &[
+                    SqlValue::Text(session_id.to_owned()),
+                    SqlValue::Text(epoch.to_owned()),
+                    SqlValue::Text(operation.to_owned()),
+                ],
+            )?;
+            let withdrawn = card_rows
+                .iter()
+                .any(|row| row.str("state") == Some("withdrawn"));
+            let mut consumed_ids: HashSet<String> = HashSet::new();
+            for row in &card_rows {
+                if let Some(raw) = row.str("payload_json") {
+                    if let Ok(card) = Json::parse(raw) {
+                        if let Some(consumed) = card
+                            .str_at("consumedAs")
+                            .filter(|value| !value.is_empty())
+                        {
+                            consumed_ids.insert(consumed.to_owned());
+                        }
+                    }
+                }
+            }
+            let attempt_payload = if schema.attempts_payload_json {
+                "payload_json"
+            } else {
+                "NULL"
+            };
+            let attempts = self.query_in(
+                session,
+                &format!(
+                    "SELECT message_id AS message_id, {attempt_payload} AS payload_json, \
+                     codex_turn_id AS codex_turn_id, dispatch_fence AS dispatch_fence \
+                     FROM journal_submission_attempts \
+                     WHERE session_id=?1 AND epoch=?2 AND codex_thread_id=?3 \
+                       AND current=1 AND dispatch_state='accepted'"
+                ),
+                &[
+                    SqlValue::Text(session_id.to_owned()),
+                    SqlValue::Text(epoch.to_owned()),
+                    SqlValue::Text(thread_id.to_owned()),
+                ],
+            )?;
+            let mut matched: BTreeSet<(String, i64)> = BTreeSet::new();
+            let cards_present = !card_rows.is_empty();
+            for row in &attempts {
+                let message_id = row.str("message_id").unwrap_or("");
+                let payload = row
+                    .str("payload_json")
+                    .and_then(|raw| Json::parse(raw).ok())
+                    .unwrap_or_else(|| Json::Object(Vec::new()));
+                let queued_id = payload.str_at("queuedMessageId");
+                if queued {
+                    if queued_id != Some(operation) {
+                        continue;
+                    }
+                    if cards_present && !consumed_ids.contains(message_id) {
+                        continue;
+                    }
+                    if !cards_present && message_id == operation {
+                        continue;
+                    }
+                } else if message_id != operation
+                    || !(queued_id.is_none() || queued_id == Some(operation))
+                {
+                    continue;
+                }
+                let turn = row.str("codex_turn_id").unwrap_or("").to_owned();
+                let fence = row.int("dispatch_fence").unwrap_or(0);
+                matched.insert((turn, fence));
+            }
+            if matched.len() > 1 {
+                return Err(OrcaReadError::Ambiguous(
+                    "multiple receipt survivors".to_owned(),
+                ));
+            }
+            let consumed = !consumed_ids.is_empty() || !matched.is_empty();
+            let (turn_id, fence) = match matched.into_iter().next() {
+                Some((turn, fence)) => (Some(turn), Some(fence)),
+                None => (None, None),
+            };
+            Ok(ReceiptEvidence {
+                withdrawn,
+                consumed,
+                turn_id,
+                fence,
+            })
+        })
+    }
+
+    fn resume_error(message: &str) -> Json {
+        Json::object([("ok", Json::Bool(false)), ("error", Json::from(message))])
+    }
+
+    fn retry_probe(&self, row: &Json, until: f64) -> Result<(), OrcaReadError> {
+        let profile = self.read_profile_state()?;
+        if profile.self_managed() {
+            return Err(OrcaReadError::SelfManaged);
+        }
+        let target = row.get("target").is_some_and(Json::truthy);
+        if target {
+            if row.str_at("route") == Some("orca") {
+                let role = self.resolve_orca_role_checked(
+                    row.str_at("thread_id"),
+                    row.str_at("turn_id"),
+                    row.str_at("orca_role"),
+                )?;
+                let decision = classify_ownership(Some("orca"), Some(&role));
+                if !matches!(decision.ownership, Ownership::Nx) || role == "unknown" {
+                    return Err(OrcaReadError::SelfManaged);
+                }
+            }
+        } else {
+            let settings = self.profile_settings()?;
+            if settings.bool_at("automaticAccountSwitching") == Some(true)
+                || settings.bool_at("experimentalSharedCodexServers") == Some(true)
+            {
+                return Err(OrcaReadError::SelfManaged);
+            }
+            if !row.get("retry_source").is_some_and(Json::truthy)
+                || row.str_at("route") != Some("orca")
+                || row.get("unresolved").is_some_and(Json::truthy)
+                || row.str_at("failure_kind") != Some("usage_limit")
+            {
+                return Err(OrcaReadError::Schema(
+                    "retry source is not eligible".to_owned(),
+                ));
+            }
+            let role = self.resolve_orca_role_checked(
+                row.str_at("thread_id"),
+                row.str_at("turn_id"),
+                row.str_at("orca_role"),
+            )?;
+            let decision = classify_ownership(Some("orca"), Some(&role));
+            if !matches!(decision.ownership, Ownership::Nx) || role == "unknown" {
+                return Err(OrcaReadError::SelfManaged);
+            }
+            let _ = until;
+        }
+        Ok(())
+    }
+
+    fn update_work_row(store: &mut ContinuationStore, thread_id: &str, row: Json) {
+        if let Some(entries) = store.data.get_mut("work").and_then(Json::as_object_mut) {
+            if let Some((_, slot)) = entries.iter_mut().find(|(key, _)| key == thread_id) {
+                *slot = row;
+            } else {
+                entries.push((thread_id.to_owned(), row));
+            }
+        }
+    }
+
+    pub fn mark_resume_seen(&self, session_id: &str) -> Result<Json, OrcaReadError> {
+        let Some(dir) = self.continuation_dir() else {
+            return Err(OrcaReadError::Unavailable(
+                "no continuation store directory configured".to_owned(),
+            ));
+        };
+        let now = now_unix();
+        let mut store = ContinuationStore::open(&dir, now)
+            .map_err(|error| OrcaReadError::Io(format!("continuation store: {error}")))?;
+        store
+            .transaction(now, |store| {
+                if let Some(entries) = store.data.get_mut("work").and_then(Json::as_object_mut) {
+                    for (_, row) in entries.iter_mut() {
+                        let key = row
+                            .str_at("operation_id")
+                            .filter(|value| !value.is_empty())
+                            .or_else(|| row.str_at("revision"))
+                            .unwrap_or("");
+                        if key == session_id {
+                            row.set("seen", Json::Bool(true));
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|error| OrcaReadError::Io(format!("continuation store: {error}")))?;
+        Ok(Json::object([("ok", Json::Bool(true))]))
+    }
+
+    pub fn clear_resume_history(&self) -> Result<Json, OrcaReadError> {
+        let Some(dir) = self.continuation_dir() else {
+            return Err(OrcaReadError::Unavailable(
+                "no continuation store directory configured".to_owned(),
+            ));
+        };
+        let now = now_unix();
+        let mut store = ContinuationStore::open(&dir, now)
+            .map_err(|error| OrcaReadError::Io(format!("continuation store: {error}")))?;
+        store
+            .transaction(now, |store| {
+                store.data.set("history", Json::Array(Vec::new()));
+                if let Some(entries) = store.data.get_mut("work").and_then(Json::as_object_mut) {
+                    for (_, row) in entries.iter_mut() {
+                        let state = row.str_at("state").unwrap_or("");
+                        let unresolved = row.get("unresolved").is_some_and(Json::truthy);
+                        if !matches!(state, "sending" | "sent" | "queued") && !unresolved {
+                            let changes = Json::object([("hidden", Json::Bool(true))]);
+                            stamp_json(row, &changes, now);
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|error| OrcaReadError::Io(format!("continuation store: {error}")))?;
+        Ok(Json::object([("ok", Json::Bool(true))]))
+    }
+
+    pub fn retry_resume_task(
+        &self,
+        revision: &str,
+        thread_id: &str,
+        confirm: bool,
+    ) -> Result<Json, OrcaReadError> {
+        let Some(dir) = self.continuation_dir() else {
+            return Err(OrcaReadError::Unavailable(
+                "no continuation store directory configured".to_owned(),
+            ));
+        };
+        let now = now_unix();
+        let mut store = ContinuationStore::open(&dir, now)
+            .map_err(|error| OrcaReadError::Io(format!("continuation store: {error}")))?;
+        if store.blocked {
+            return Ok(Self::resume_error("接续记录不可用，请检查数据文件"));
+        }
+        let row = store
+            .work_rows()
+            .into_iter()
+            .find(|item| item.str_at("thread_id") == Some(thread_id));
+        let Some(row) = row else {
+            return Ok(Self::resume_error("接续条件已变化，请刷新记录"));
+        };
+        if revision.is_empty()
+            || row.str_at("revision") != Some(revision)
+            || row.get("hidden").is_some_and(Json::truthy)
+        {
+            return Ok(Self::resume_error("接续条件已变化，请刷新记录"));
+        }
+        if confirm && row.get("unresolved").is_some_and(Json::truthy) {
+            let changed = store
+                .transaction(now, |store| {
+                    let mut live = store
+                        .work_rows()
+                        .into_iter()
+                        .find(|item| item.str_at("thread_id") == Some(thread_id));
+                    let Some(live_row) = live.as_mut() else {
+                        return Ok(false);
+                    };
+                    if live_row.str_at("revision") != Some(revision) {
+                        return Ok(false);
+                    }
+                    if !store.append(live_row, AppendMode::Ack, now)? {
+                        return Ok(false);
+                    }
+                    let changes = Json::object([
+                        ("state", Json::from("blocked")),
+                        ("note", Json::from("已人工核对未发送")),
+                        ("unresolved", Json::Bool(false)),
+                        ("receipt", Json::Null),
+                        ("manual", Json::Bool(true)),
+                    ]);
+                    stamp_json(live_row, &changes, now);
+                    let updated = live_row.clone();
+                    Self::update_work_row(store, thread_id, updated);
+                    Ok(true)
+                })
+                .map_err(|error| OrcaReadError::Io(format!("continuation store: {error}")))?;
+            return Ok(if changed {
+                Json::object([("ok", Json::Bool(true))])
+            } else {
+                Self::resume_error("接续条件已变化，请刷新记录")
+            });
+        }
+        if row.str_at("state") == Some("blocked") && !confirm && !legacy_native(&row) {
+            let until = now + 30.0;
+            self.retry_probe(&row, until)?;
+            let changed = store
+                .transaction(now, |store| {
+                    let mut live = store
+                        .work_rows()
+                        .into_iter()
+                        .find(|item| item.str_at("thread_id") == Some(thread_id));
+                    let Some(live_row) = live.as_mut() else {
+                        return Ok(false);
+                    };
+                    if live_row.str_at("revision") != Some(revision)
+                        || live_row.str_at("state") != Some("blocked")
+                    {
+                        return Ok(false);
+                    }
+                    if live_row.get("target").is_some_and(Json::truthy) {
+                        let changes = Json::object([
+                            ("state", Json::from("queued")),
+                            ("note", Json::from("等待接续")),
+                            ("wake_at", Json::Int(0)),
+                            ("retry_until", Json::Float(until)),
+                            ("recheck_until", Json::Float(until)),
+                        ]);
+                        stamp_json(live_row, &changes, now);
+                    } else {
+                        let changes = Json::object([
+                            ("state", Json::from("queued")),
+                            ("note", Json::from("等待可用账号")),
+                            ("wake_at", Json::Int(0)),
+                            ("retry_source", Json::Bool(false)),
+                            ("recheck_until", Json::Float(until)),
+                        ]);
+                        stamp_json(live_row, &changes, now);
+                    }
+                    let updated = live_row.clone();
+                    Self::update_work_row(store, thread_id, updated);
+                    Ok(true)
+                })
+                .map_err(|error| OrcaReadError::Io(format!("continuation store: {error}")))?;
+            return Ok(if changed {
+                Json::object([("ok", Json::Bool(true))])
+            } else {
+                Self::resume_error("接续条件已变化，请刷新记录")
+            });
+        }
+        Ok(Self::resume_error("接续条件已变化，请刷新记录"))
+    }
 }
 
 impl OrcaDispatchSource for OrcaRead {
@@ -2169,6 +2723,25 @@ impl OrcaReadPort for OrcaRead {
     fn resume_summary(&self) -> Result<Option<Json>, PortError> {
         let snapshot = self.continuation_snapshot(false)?;
         Ok(snapshot.summary)
+    }
+
+    fn mark_resume_seen(&self, session_id: &str) -> Result<Json, PortError> {
+        Ok(OrcaRead::mark_resume_seen(self, session_id)?)
+    }
+
+    fn clear_resume_history(&self) -> Result<Json, PortError> {
+        Ok(OrcaRead::clear_resume_history(self)?)
+    }
+
+    fn retry_resume_task(
+        &self,
+        revision: &str,
+        thread_id: &str,
+        confirm: bool,
+    ) -> Result<Json, PortError> {
+        Ok(OrcaRead::retry_resume_task(
+            self, revision, thread_id, confirm,
+        )?)
     }
 }
 

@@ -307,7 +307,7 @@ fn registers_exactly_the_88_spec_methods_and_matches_ui_calls() {
         let spec_entry = bridge::method_spec(name).unwrap_or_else(|| panic!("missing {name}"));
         assert_eq!(spec_entry.name, name);
     }
-    assert_eq!(IMPLEMENTED_METHODS.len(), 30);
+    assert_eq!(IMPLEMENTED_METHODS.len(), 36);
     for name in IMPLEMENTED_METHODS {
         assert!(bridge::is_known_method(name));
     }
@@ -442,7 +442,7 @@ fn argument_counts_types_and_null_defaults_are_enforced() {
                 .get("result")
                 .and_then(|result| result.get("error"))
                 .and_then(Json::as_str),
-            Some("unavailable_in_stage")
+            Some("账号库不可用")
         );
     }
     assert_eq!(
@@ -1030,7 +1030,7 @@ fn retry_resume_task_matches_ui_dataset_string_revision() {
                 .get("result")
                 .and_then(|result| result.get("error"))
                 .and_then(Json::as_str),
-            Some("unavailable_in_stage")
+            Some("orca_unavailable")
         );
     }
     assert_eq!(

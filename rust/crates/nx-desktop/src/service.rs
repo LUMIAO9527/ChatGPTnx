@@ -7,16 +7,22 @@
 //! applied. Public snapshots are built from explicit allow-lists so secret
 //! vault fields can never leak into UI state or diagnostics.
 
+use crate::account_switch::{self, SwitchFailure, SwitchOutcome, SwitchRequest};
 use crate::assets::PRODUCT_VERSION;
 use crate::bridge;
 use crate::login::{LoginEngine, LoginFlow, LoginKind};
 use crate::ports::{empty_agent_usage_report, Ports};
 use crate::quota_net::{QuotaNet, QuotaState};
+use crate::resume_dispatch::{
+    DispatchOutcome, ResumeDispatchOptions, ResumeDispatcher, ResumeError,
+};
 use crate::vault_store::{BackupSession, Store};
 use nx_vault::json::Json;
 use nx_vault::settings::default_settings;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -52,6 +58,81 @@ pub const IMPLEMENTED_METHODS: &[&str] = &[
     "consume_reset",
     "get_usage",
     "refresh_one",
+    "switch",
+    "relay",
+    "retry_resume_task",
+    "open_resume_task",
+    "mark_resume_seen",
+    "clear_resume_history",
+];
+
+/// Bridge API actions that drive remote control or mutate the live session /
+/// account state. They are rejected while the remote-input pause gate is set.
+const REMOTE_CONTROL_METHODS: &[&str] = &[
+    "refresh",
+    "refresh_one",
+    "switch",
+    "relay",
+    "remove",
+    "retry_resume_task",
+    "open_resume_task",
+    "mark_resume_seen",
+    "clear_resume_history",
+    "consume_reset",
+    "adopt_current",
+    "choose_program_folder",
+    "keep_current_location",
+    "install_location",
+    "add_start",
+    "add_cancel",
+    "add_finish",
+    "reauth_start",
+    "reauth_cancel",
+    "reauth_finish",
+    "vault_import",
+    "vault_save",
+    "vault_forget",
+    "vault_fill_apply",
+    "vault_open_exchange",
+    "authenticator_preview",
+    "authenticator_commit",
+    "authenticator_cancel",
+    "authenticator_choose",
+    "mfa_preview",
+    "mfa_choose",
+    "mfa_clipboard",
+    "mfa_commit",
+    "mfa_cancel",
+    "copy_text",
+    "check_update",
+    "download_update",
+    "cancel_update_download",
+    "install_update",
+    "backup_unlock",
+    "backup_clear",
+    "backup_import",
+    "backup_export",
+    "credential_import_choose",
+    "credential_import_save",
+    "credential_import_clear",
+    "account_export_credential",
+    "account_copy_login",
+    "account_save_login",
+    "account_import_login",
+    "account_import_credential",
+    "uninstall_app",
+    "set_account_hotkey",
+    "set_relay_pick",
+    "cancel_relay_pick",
+    "set_auto_relay_account",
+    "set_early_anchor_account",
+    "set_preferences",
+    "remote_connection",
+    "launch_chatgpt",
+    "update_account_meta",
+    "set_account_meta",
+    "restore",
+    "refresh_usage_scope",
 ];
 
 pub const MAX_TRACKED_OPERATIONS: usize = 256;
@@ -167,6 +248,62 @@ pub struct FocusGuard {
     pub revision: i64,
 }
 
+/// Shared pause flags for the switch window. Background resume dispatch and
+/// remote input paths read these gates instead of copying service booleans.
+#[derive(Clone, Default)]
+pub struct PauseHandle {
+    continuation: Rc<Cell<bool>>,
+    remote_input: Rc<Cell<bool>>,
+}
+
+impl PauseHandle {
+    pub fn continuation_paused(&self) -> bool {
+        self.continuation.get()
+    }
+
+    pub fn remote_input_paused(&self) -> bool {
+        self.remote_input.get()
+    }
+
+    fn set_continuation_paused(&self, paused: bool) {
+        self.continuation.set(paused);
+    }
+
+    fn set_remote_input_paused(&self, paused: bool) {
+        self.remote_input.set(paused);
+    }
+
+    fn begin_switch(&self) {
+        self.continuation.set(true);
+        self.remote_input.set(true);
+    }
+
+    pub fn resume_dispatch_options(
+        &self,
+        recovery_needed: bool,
+        switching: bool,
+    ) -> ResumeDispatchOptions {
+        let paused = self.continuation.get() || self.remote_input.get();
+        ResumeDispatchOptions {
+            enabled: !paused && !recovery_needed && !switching,
+            blocked: recovery_needed,
+            replay_unknown: false,
+        }
+    }
+
+    pub fn remote_input_gate(
+        &self,
+        recovery_needed: bool,
+        switching: bool,
+    ) -> Result<(), &'static str> {
+        if self.continuation.get() || self.remote_input.get() || recovery_needed || switching {
+            Err("remote_input_paused")
+        } else {
+            Ok(())
+        }
+    }
+}
+
 pub struct Service {
     ports: Ports,
     revision: u64,
@@ -188,6 +325,9 @@ pub struct Service {
     quota_state: Option<QuotaState>,
     quota_results: HashMap<String, Json>,
     usage_results: HashMap<String, Json>,
+    recovery_needed: bool,
+    pauses: PauseHandle,
+    switching: bool,
 }
 
 impl Default for Service {
@@ -226,12 +366,18 @@ impl Service {
             quota_state: None,
             quota_results: HashMap::new(),
             usage_results: HashMap::new(),
+            recovery_needed: false,
+            pauses: PauseHandle::default(),
+            switching: false,
         }
     }
 
     /// Attach an opened credential store and its shared quota state.
     pub fn with_store(mut self, store: Store) -> Self {
         self.quota_state = Some(QuotaState::new(store.clone()));
+        self.recovery_needed = account_switch::journal_requires_recovery(&store).unwrap_or(true);
+        self.pauses.set_continuation_paused(self.recovery_needed);
+        self.pauses.set_remote_input_paused(self.recovery_needed);
         self.store = Some(store);
         self
     }
@@ -272,6 +418,46 @@ impl Service {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn recovery_needed(&self) -> bool {
+        self.recovery_needed
+    }
+
+    pub fn continuation_paused(&self) -> bool {
+        self.pauses.continuation_paused()
+    }
+
+    pub fn remote_input_paused(&self) -> bool {
+        self.pauses.remote_input_paused()
+    }
+
+    pub fn pause_handle(&self) -> PauseHandle {
+        self.pauses.clone()
+    }
+
+    pub fn resume_dispatch_options(&self) -> ResumeDispatchOptions {
+        self.pauses
+            .resume_dispatch_options(self.recovery_needed, self.switching)
+    }
+
+    pub fn remote_input_gate(&self) -> Result<(), &'static str> {
+        self.pauses
+            .remote_input_gate(self.recovery_needed, self.switching)
+    }
+
+    pub fn dispatch_resume(
+        &self,
+        dispatcher: &ResumeDispatcher<'_>,
+        input: &Json,
+        message: &str,
+    ) -> Result<DispatchOutcome, ResumeError> {
+        let options = self.resume_dispatch_options();
+        dispatcher.dispatch(input, message, &options)
+    }
+
+    pub fn switching(&self) -> bool {
+        self.switching
     }
 
     pub fn view(&self) -> &str {
@@ -657,6 +843,9 @@ impl Service {
 
     /// Dispatch one allow-listed method with already-resolved positional args.
     pub fn dispatch(&mut self, method: &str, args: &[Json]) -> Result<Json, CommandError> {
+        if REMOTE_CONTROL_METHODS.contains(&method) && self.remote_input_gate().is_err() {
+            return Ok(Self::remote_input_paused_result());
+        }
         match method {
             "get_data" => {
                 let initial = match args.first() {
@@ -698,6 +887,12 @@ impl Service {
             "consume_reset" => Ok(self.consume_reset(args)),
             "get_usage" => Ok(self.get_usage(args)),
             "refresh_one" => Ok(self.refresh_one(args)),
+            "switch" => Ok(self.switch_method(args)),
+            "relay" => Ok(self.relay_method(args)),
+            "retry_resume_task" => Ok(self.retry_resume_task_method(args)),
+            "open_resume_task" => Ok(self.open_resume_task_method(args)),
+            "mark_resume_seen" => Ok(self.mark_resume_seen_method(args)),
+            "clear_resume_history" => Ok(self.clear_resume_history_method()),
             "resize_panel" => self.resize_panel(args),
             "native_appearance" => self.native_appearance(args),
             "set_panel_focus_guard" => self.set_panel_focus_guard(args),
@@ -717,6 +912,14 @@ impl Service {
         Json::object([
             ("ok", Json::Bool(false)),
             ("error", Json::from("账号库不可用")),
+        ])
+    }
+
+    fn remote_input_paused_result() -> Json {
+        Json::object([
+            ("ok", Json::Bool(false)),
+            ("error", Json::from("账号切换或恢复期间已暂停远程控制")),
+            ("code", Json::from("remote_input_paused")),
         ])
     }
 
@@ -1152,6 +1355,412 @@ impl Service {
         };
         self.bump_revision();
         result
+    }
+
+    fn switch_outcome_json(outcome: &SwitchOutcome, operation_id: &str) -> Json {
+        let mut result = Json::object([
+            ("ok", Json::Bool(true)),
+            ("accepted", Json::Bool(!outcome.already_current)),
+            ("already_current", Json::Bool(outcome.already_current)),
+            ("committed", Json::Bool(outcome.committed)),
+            ("source", Json::from(outcome.source.clone())),
+            ("operation_id", Json::from(operation_id)),
+            (
+                "origin",
+                outcome.origin.clone().map_or(Json::Null, Json::from),
+            ),
+            (
+                "target",
+                outcome.target.clone().map_or(Json::Null, Json::from),
+            ),
+            (
+                "origin_auth_sha",
+                outcome
+                    .origin_auth_sha
+                    .clone()
+                    .map_or(Json::Null, Json::from),
+            ),
+            (
+                "target_auth_sha",
+                outcome
+                    .target_auth_sha
+                    .clone()
+                    .map_or(Json::Null, Json::from),
+            ),
+            (
+                "commit_fence",
+                outcome.commit_fence.map_or(Json::Null, Json::Int),
+            ),
+            ("workspace_migrated", Json::Bool(outcome.workspace_migrated)),
+            (
+                "desktop_was_running",
+                Json::Bool(outcome.desktop_was_running),
+            ),
+            ("desktop_restarted", Json::Bool(outcome.desktop_restarted)),
+            ("recovery_needed", Json::Bool(false)),
+        ]);
+        result.set(
+            "recovery_evidence_kept",
+            Json::Bool(outcome.recovery_file.is_some()),
+        );
+        result
+    }
+
+    fn execute_switch_operation(
+        &mut self,
+        mut request: SwitchRequest,
+        operation_source: &str,
+    ) -> Json {
+        let Some(store) = self.store.clone() else {
+            return Self::login_unavailable();
+        };
+        if self.switching || self.login_flow.is_some() {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("账号操作尚未完成，请稍后重试")),
+                ("code", Json::from("account_operation_busy")),
+            ]);
+        }
+        if self.recovery_needed || account_switch::journal_requires_recovery(&store).unwrap_or(true)
+        {
+            self.recovery_needed = true;
+            self.pauses.set_continuation_paused(true);
+            self.pauses.set_remote_input_paused(true);
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                (
+                    "error",
+                    Json::from("上次账号切换未完成；已保留恢复记录，请先人工恢复"),
+                ),
+                ("code", Json::from("recovery_needed")),
+                ("recovery_needed", Json::Bool(true)),
+            ]);
+        }
+        let accepted = self.begin_operation("switch", Some(operation_source));
+        let operation_id = accepted.str_at("operation_id").unwrap_or("").to_owned();
+        let start_revision = self.revision();
+        request.operation_id = Some(operation_id.clone());
+        request.task_continuation = self
+            .settings
+            .get("task_continuation")
+            .and_then(Json::as_bool)
+            .unwrap_or(true);
+        request.continuation_dir = Some(store.data_dir().to_path_buf());
+
+        // Pause continuation and remote input for the whole switch window.
+        self.pauses.begin_switch();
+        self.switching = true;
+        let result = account_switch::switch_account(
+            &store,
+            &*self.ports.process,
+            &*self.ports.clock,
+            &request,
+        );
+        self.switching = false;
+        self.pauses.set_remote_input_paused(false);
+        let result_json = match result {
+            Ok(outcome) => {
+                self.recovery_needed = false;
+                self.pauses.set_continuation_paused(false);
+                Self::switch_outcome_json(&outcome, &operation_id)
+            }
+            Err(failure) => {
+                let recovery = failure.recovery_needed;
+                if recovery {
+                    self.recovery_needed = true;
+                    self.pauses.set_continuation_paused(true);
+                    self.pauses.set_remote_input_paused(true);
+                } else {
+                    self.pauses.set_continuation_paused(false);
+                }
+                let mut value = Self::switch_failure_json(&failure);
+                value.set("operation_id", Json::from(operation_id.clone()));
+                value
+            }
+        };
+        match self.complete_operation(&operation_id, start_revision, result_json.clone()) {
+            Ok(value) => value,
+            Err(_) => result_json,
+        }
+    }
+
+    fn switch_failure_json(failure: &SwitchFailure) -> Json {
+        let mut value = failure.to_json();
+        value.set(
+            "recovery_evidence_kept",
+            Json::Bool(
+                failure.recovery_file.is_some() || failure.workspace_recovery_file.is_some(),
+            ),
+        );
+        value
+    }
+
+    pub fn switch_method(&mut self, args: &[Json]) -> Json {
+        let Some(store) = self.store.as_ref() else {
+            return Self::login_unavailable();
+        };
+        let Some(email) = args
+            .first()
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+        else {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("账号不在清单中")),
+            ]);
+        };
+        let accounts = store.read_accounts().unwrap_or_default();
+        if !accounts
+            .iter()
+            .any(|saved| saved.eq_ignore_ascii_case(&email))
+        {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("账号不在清单中")),
+            ]);
+        }
+        let request = SwitchRequest::manual(&email);
+        self.execute_switch_operation(request, "manual")
+    }
+
+    pub fn relay_method(&mut self, args: &[Json]) -> Json {
+        let Some(store) = self.store.as_ref() else {
+            return Self::login_unavailable();
+        };
+        if self.switching || self.login_flow.is_some() {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("账号操作尚未完成，请稍后重试")),
+                ("code", Json::from("account_operation_busy")),
+            ]);
+        }
+        let explicit = match args.first() {
+            None | Some(Json::Null) => None,
+            Some(Json::Str(value)) if !value.is_empty() => Some(value.clone()),
+            Some(_) => {
+                return Json::object([
+                    ("ok", Json::Bool(false)),
+                    ("error", Json::from("下一棒已变化，请重新打开面板")),
+                ])
+            }
+        };
+        let target = explicit.or_else(|| {
+            self.settings
+                .get("relay_pick")
+                .and_then(Json::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        });
+        let Some(target) = target else {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("下一棒已变化，请重新打开面板")),
+            ]);
+        };
+        let accounts = store.read_accounts().unwrap_or_default();
+        if !accounts
+            .iter()
+            .any(|saved| saved.eq_ignore_ascii_case(&target))
+        {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("下一棒已变化，请重新打开面板")),
+            ]);
+        }
+        let request = SwitchRequest::relay(&target);
+        self.execute_switch_operation(request, "relay")
+    }
+
+    pub fn switch_automatic(
+        &mut self,
+        from: &str,
+        target: &str,
+        expected_auth_sha: &str,
+        expected_target_sha: &str,
+        quota_valid_until: i64,
+        limit_source: bool,
+    ) -> Json {
+        let request = if limit_source {
+            SwitchRequest::auto_limit(
+                from,
+                target,
+                expected_auth_sha,
+                expected_target_sha,
+                quota_valid_until,
+            )
+        } else {
+            SwitchRequest::auto(
+                from,
+                target,
+                expected_auth_sha,
+                expected_target_sha,
+                quota_valid_until,
+            )
+        };
+        self.execute_switch_operation(request, if limit_source { "auto-limit" } else { "auto" })
+    }
+
+    fn resume_unavailable() -> Json {
+        Json::object([
+            ("ok", Json::Bool(false)),
+            ("error", Json::from("orca_unavailable")),
+        ])
+    }
+
+    pub fn retry_resume_task_method(&mut self, args: &[Json]) -> Json {
+        let revision = args.first().and_then(Json::as_str).unwrap_or("");
+        let thread_id = args.get(1).and_then(Json::as_str).unwrap_or("");
+        let confirm = matches!(args.get(2), Some(Json::Bool(true)));
+        if self.switching
+            || self.login_flow.is_some()
+            || self.recovery_needed
+            || !self.resume_dispatch_options().enabled
+        {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("账号操作尚未完成，请稍后重试")),
+                ("code", Json::from("account_operation_busy")),
+            ]);
+        }
+        match self
+            .ports
+            .orca
+            .retry_resume_task(revision, thread_id, confirm)
+        {
+            Ok(value) => {
+                if value.bool_at("ok") == Some(true) {
+                    self.bump_revision();
+                }
+                value
+            }
+            Err(_) => Self::resume_unavailable(),
+        }
+    }
+
+    fn valid_resume_thread_id(value: &str) -> bool {
+        let bytes = value.as_bytes();
+        if bytes.len() != 36 {
+            return false;
+        }
+        for (index, byte) in bytes.iter().enumerate() {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                if *byte != b'-' {
+                    return false;
+                }
+            } else if !matches!(byte, b'0'..=b'9' | b'a'..=b'f') {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn open_resume_task_method(&mut self, args: &[Json]) -> Json {
+        let thread_id = args.first().and_then(Json::as_str).unwrap_or("");
+        if !Self::valid_resume_thread_id(thread_id) {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("任务编号不合法")),
+            ]);
+        }
+        if self.switching || self.login_flow.is_some() {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("正在切换或接续，请稍后打开")),
+            ]);
+        }
+        let details = match self.ports.orca.resume_details() {
+            Ok(value) => value,
+            Err(_) => return Self::resume_unavailable(),
+        };
+        let mut matched: Option<&Json> = None;
+        let mut subagent_match: Option<&Json> = None;
+        if let Some(groups) = details.as_array() {
+            for group in groups {
+                if let Some(items) = group.get("items").and_then(Json::as_array) {
+                    for item in items {
+                        if item.str_at("thread_id") == Some(thread_id) {
+                            matched = Some(item);
+                            break;
+                        }
+                        if item.bool_at("is_subagent") == Some(true)
+                            && item.str_at("parent_thread_id") == Some(thread_id)
+                            && item.str_at("route") != Some("orca")
+                        {
+                            subagent_match = Some(item);
+                        }
+                    }
+                }
+                if matched.is_some() {
+                    break;
+                }
+            }
+        }
+        let matched = match matched.or(subagent_match) {
+            Some(item) => item,
+            None => {
+                return Json::object([
+                    ("ok", Json::Bool(false)),
+                    ("error", Json::from("任务记录已过期")),
+                ])
+            }
+        };
+        if matched.str_at("route") == Some("orca") {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                (
+                    "error",
+                    Json::from("这是 Orca 会话，请在 Orca 中打开原会话"),
+                ),
+            ]);
+        }
+        let mut open_id = thread_id.to_owned();
+        if matched.bool_at("is_subagent") == Some(true) {
+            let parent = matched.str_at("parent_thread_id").unwrap_or("");
+            if !Self::valid_resume_thread_id(parent) {
+                return Json::object([
+                    ("ok", Json::Bool(false)),
+                    ("error", Json::from("无法确认所属主任务，请在桌面端查看")),
+                ]);
+            }
+            open_id = parent.to_owned();
+        }
+        match self.ports.process.open_desktop_task(&open_id) {
+            Ok(true) => Json::object([("ok", Json::Bool(true))]),
+            Ok(false) => Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("未定位到原任务，请在当前桌面端打开")),
+            ]),
+            Err(_) => Json::object([
+                ("ok", Json::Bool(false)),
+                (
+                    "error",
+                    Json::from("当前桌面窗口暂不可操作，请在桌面端打开原任务"),
+                ),
+            ]),
+        }
+    }
+
+    pub fn mark_resume_seen_method(&mut self, args: &[Json]) -> Json {
+        let session_id = args.first().and_then(Json::as_str).unwrap_or("");
+        match self.ports.orca.mark_resume_seen(session_id) {
+            Ok(value) => {
+                self.bump_revision();
+                value
+            }
+            Err(_) => Self::resume_unavailable(),
+        }
+    }
+
+    pub fn clear_resume_history_method(&mut self) -> Json {
+        match self.ports.orca.clear_resume_history() {
+            Ok(value) => {
+                self.bump_revision();
+                value
+            }
+            Err(_) => Self::resume_unavailable(),
+        }
     }
 
     fn public_accounts(&self) -> Json {

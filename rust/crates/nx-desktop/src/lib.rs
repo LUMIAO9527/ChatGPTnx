@@ -6,12 +6,14 @@
 //! WebView2/tray host is added in later batches.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod account_switch;
 pub mod assets;
 pub mod bridge;
 pub mod login;
 pub mod orca_read;
 pub mod ports;
 pub mod quota_net;
+pub mod resume_dispatch;
 pub mod service;
 pub mod sqlite_ro;
 pub mod vault_store;
