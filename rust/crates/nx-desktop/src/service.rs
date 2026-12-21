@@ -288,7 +288,15 @@ impl Service {
             ("vault", Json::Array(Vec::new())),
             ("vault_error", Json::Null),
             ("mfa_pending", Json::Null),
-            ("resume", Json::Null),
+            (
+                "resume",
+                self.ports
+                    .orca
+                    .resume_summary()
+                    .ok()
+                    .flatten()
+                    .unwrap_or(Json::Null),
+            ),
             (
                 "monitor_health",
                 Json::object([

@@ -13,6 +13,7 @@ dependencies = [
 name = "nx-desktop"
 version = "0.1.0"
 dependencies = [
+ "nx-continuation",
  "nx-vault",
 ]
 
