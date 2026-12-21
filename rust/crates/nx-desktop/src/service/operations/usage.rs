@@ -19,7 +19,7 @@ fn count(v: &Json) -> Option<u64> {
         .and_then(|s| s.parse().ok())
         .or_else(|| v.as_i64()?.try_into().ok())
 }
-pub(super) fn key(s: &Store, email: &str) -> Option<String> {
+pub(in crate::service) fn key(s: &Store, email: &str) -> Option<String> {
     let raw = if s.current_account().as_deref() == Some(email) {
         s.read_live_raw()
     } else {
@@ -286,6 +286,7 @@ impl Service {
                     args.get(3) == Some(&Json::Bool(true)),
                     self.ports.process.usage_home(),
                 );
+                logs::enrich(&mut report, s.data_dir());
             }
             let platform = args.get(1).and_then(Json::as_str).unwrap_or("all");
             let scope = args.get(2).and_then(Json::as_str);
@@ -297,7 +298,8 @@ impl Service {
                             .filter(|r| {
                                 (platform == "all" || r.str_at("platform") == Some(platform))
                                     && scope.is_none_or(|v| {
-                                        r.str_at("email") == Some(v)
+                                        r.str_at("id") == Some(v)
+                                            || r.str_at("email") == Some(v)
                                             || r.str_at("account") == Some(v)
                                     })
                             })
@@ -431,6 +433,71 @@ impl Service {
         }
         out.set("failed", failed.into());
         Ok(out)
+    }
+    pub(in crate::service) fn record_quota(&mut self, s: &Store, email: &str, mut value: Json) {
+        if let Some(identity) = key(s, email) {
+            if value.str_at("email").is_some_and(|name| name != email) {
+                return;
+            }
+            value.set("identity_key", identity.into());
+            value.set("email", email.into());
+            let saved = if value.bool_at("ok") == Some(true) {
+                value.clone()
+            } else {
+                let mut failed = Json::object([
+                    ("email", email.into()),
+                    ("ok", false.into()),
+                    ("windows", Json::Array(vec![])),
+                ]);
+                for k in [
+                    "identity_key",
+                    "error_code",
+                    "attempted_at",
+                    "paused",
+                    "retry_at",
+                ] {
+                    if let Some(v) = value.get(k) {
+                        failed.set(k, v.clone())
+                    }
+                }
+                failed
+            };
+            if update_state(s, |state| {
+                let mut cache = state
+                    .get("cache")
+                    .filter(|x| x.as_object().is_some())
+                    .cloned()
+                    .unwrap_or(Json::Object(vec![]));
+                let mut rows = cache
+                    .get("accounts")
+                    .and_then(Json::as_array)
+                    .unwrap_or_default()
+                    .to_vec();
+                rows.retain(|row| row.str_at("email") != Some(email));
+                rows.push(saved.clone());
+                cache.set("accounts", Json::Array(rows));
+                if let Some(ts) = value.get("fetched_at") {
+                    cache.set("updated", ts.clone())
+                }
+                state.set("cache", cache);
+                Ok(())
+            })
+            .is_err()
+            {
+                self.extra.error = Some(Json::object([
+                    ("id", "quota-cache".into()),
+                    ("message", "本次额度未能保存，重启后请重新刷新".into()),
+                ]));
+            }
+        }
+        self.notices.record(
+            &self.settings,
+            email,
+            s.current_account().as_deref() == Some(email),
+            &value,
+            self.ports.clock.now_unix(),
+        );
+        self.quota_results.insert(email.to_owned(), value);
     }
     pub(in crate::service) fn record_usage(&mut self, s: &Store, email: &str, mut value: Json) {
         if value.bool_at("ok") != Some(true) {

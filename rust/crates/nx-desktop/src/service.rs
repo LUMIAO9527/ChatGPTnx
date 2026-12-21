@@ -29,6 +29,7 @@ use std::sync::Arc;
 #[cfg(windows)]
 mod auto_limit;
 pub(crate) mod bot_resume;
+mod notices;
 mod operations;
 mod preferences;
 
@@ -429,6 +430,7 @@ pub struct Service {
     login_result: Option<Json>,
     login_progress: Option<Json>,
     quota_state: Option<QuotaState>,
+    notices: notices::Notices,
     quota_results: HashMap<String, Json>,
     usage_results: HashMap<String, Json>,
     recovery_needed: bool,
@@ -621,6 +623,7 @@ impl Service {
             login_result: None,
             login_progress: None,
             quota_state: None,
+            notices: Default::default(),
             quota_results: HashMap::new(),
             usage_results: HashMap::new(),
             recovery_needed: false,
@@ -898,6 +901,13 @@ impl Service {
             .as_ref()
             .and_then(Store::current_account)
             .map_or(Json::Null, Json::from);
+        let (recommended, automatic, order, updated) = self.relay_view(&accounts, current.as_str());
+        #[cfg(windows)]
+        let background = self.extra.jobs.background;
+        #[cfg(not(windows))]
+        let background = false;
+        let refreshing = !background
+            && self.extra.operation.as_ref().and_then(|o| o.str_at("kind")) == Some("refresh");
         let flow_json = self.login_flow.as_ref().map_or(Json::Null, login_flow_json);
         let flow_kind = self.login_flow.as_ref().map(LoginFlow::kind);
         let retrying = self.login_flow.as_ref().is_some_and(LoginFlow::is_retrying);
@@ -908,16 +918,20 @@ impl Service {
         };
         let mut data = Json::object([
             ("version", Json::from(PRODUCT_VERSION)),
-            ("updated", Json::Null),
+            ("updated", updated),
             ("accounts", accounts),
             ("current", current),
             (
                 "operation",
-                self.extra.operation.clone().unwrap_or(Json::Null),
+                if background {
+                    Json::Null
+                } else {
+                    self.extra.operation.clone().unwrap_or(Json::Null)
+                },
             ),
             ("switching", Json::Null),
-            ("refreshing", Json::Bool(false)),
-            ("background_refreshing", Json::Bool(false)),
+            ("refreshing", Json::Bool(refreshing)),
+            ("background_refreshing", Json::Bool(background)),
             (
                 "login",
                 if flow_kind.is_some() {
@@ -956,9 +970,9 @@ impl Service {
             ("settings", self.settings.clone()),
             ("relay_wait", self.relay_wait()),
             ("terminal_relay", Json::Object(Vec::new())),
-            ("relay_email", Json::Null),
-            ("auto_relay_email", Json::Null),
-            ("relay_order", Json::Array(Vec::new())),
+            ("relay_email", recommended),
+            ("auto_relay_email", automatic),
+            ("relay_order", order),
             ("chatgpt_running", Json::Bool(self.chatgpt_running())),
             ("pending", Json::Null),
             ("location", self.setup_data().unwrap_or(Json::Null)),
@@ -2472,6 +2486,9 @@ impl Service {
             }
         };
         if result.contains_key("id") && result.contains_key("quota_ok") {
+            if let Some(email) = result.str_at("email") {
+                self.quota_results.remove(email);
+            }
             self.login_result = Some(result.clone());
             self.login_progress = None;
             self.login_flow = None;
@@ -2558,7 +2575,11 @@ impl Service {
                         let age = self.ports.clock.now_unix() - stamp;
                         (0..600).contains(&age)
                     });
-                    if fresh {
+                    if fresh
+                        && previous.str_at("identity_key").is_some_and(|id| {
+                            operations::usage::key(&store, email).as_deref() == Some(id)
+                        })
+                    {
                         return previous.clone();
                     }
                 }
@@ -2592,7 +2613,7 @@ impl Service {
         let Some(result) = self.quota_net_result(|net| net.refresh(email, current, None)) else {
             return Self::vault_unavailable();
         };
-        self.quota_results.insert(email.to_owned(), result.clone());
+        self.record_quota(&store, email, result.clone());
         self.bump_revision();
         result
     }
@@ -2602,6 +2623,12 @@ impl Service {
             return Self::vault_unavailable();
         }
         let email = args.first().and_then(Json::as_str).unwrap_or("");
+        if !self.store.as_ref().is_some_and(|s| {
+            s.read_accounts()
+                .is_ok_and(|rows| rows.iter().any(|e| e == email))
+        }) {
+            return Json::object([("ok", false.into()), ("error", "账号不在清单中".into())]);
+        }
         let credit_id = args.get(1).and_then(Json::as_str).unwrap_or("");
         let request_id = args.get(2).and_then(Json::as_str).unwrap_or("");
         let Some(result) =
@@ -2718,6 +2745,21 @@ impl Service {
         self.pauses.set_remote_input_paused(false);
         let result_json = match result {
             Ok(outcome) => {
+                if outcome.committed {
+                    if let Some(target) = outcome
+                        .target
+                        .as_deref()
+                        .filter(|v| Some(*v) == self.settings.str_at("relay_pick"))
+                    {
+                        let _ = operations::update_state(&store, |state| {
+                            if state.str_at("relay_pick") == Some(target) {
+                                state.set("relay_pick", Json::Null)
+                            }
+                            Ok(())
+                        });
+                        self.settings.set("relay_pick", Json::Null);
+                    }
+                }
                 self.recovery_needed = false;
                 self.pauses.set_continuation_paused(false);
                 Self::switch_outcome_json(&outcome, &operation_id)
@@ -2804,13 +2846,13 @@ impl Service {
                 ])
             }
         };
-        let target = explicit.or_else(|| {
-            self.settings
-                .get("relay_pick")
-                .and_then(Json::as_str)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-        });
+        let recommended = self
+            .relay_view(&self.public_accounts(), store.current_account().as_deref())
+            .0;
+        let target = recommended
+            .as_str()
+            .filter(|v| explicit.as_deref().is_none_or(|e| e == *v))
+            .map(str::to_owned);
         let Some(target) = target else {
             return Json::object([
                 ("ok", Json::Bool(false)),
@@ -3022,6 +3064,59 @@ impl Service {
         }
     }
 
+    fn relay_view(&self, accounts: &Json, current: Option<&str>) -> (Json, Json, Json, Json) {
+        use nx_vault::quota::{automatic_targets, relay_candidates, AccountQuota};
+        let rows = accounts.as_array().unwrap_or_default();
+        let quotas: Vec<_> = rows.iter().filter_map(AccountQuota::from_json).collect();
+        let excluded: Vec<_> = self
+            .settings
+            .get("auto_relay_excluded")
+            .and_then(Json::as_array)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(Json::as_str)
+            .map(str::to_owned)
+            .collect();
+        let now = self.ports.clock.now_unix() as f64;
+        let picked = self.settings.str_at("relay_pick").filter(|e| {
+            Some(*e) != current
+                && quotas
+                    .iter()
+                    .any(|q| q.email == *e && q.relay_plan() != "free")
+        });
+        let order = relay_candidates(&quotas, current, &[], now, None);
+        let recommended = picked.or_else(|| {
+            order
+                .iter()
+                .map(|&i| &quotas[i].email)
+                .find(|e| !excluded.contains(e))
+                .map(String::as_str)
+        });
+        let automatic = current
+            .filter(|e| !excluded.iter().any(|x| x == e))
+            .and_then(|e| {
+                automatic_targets(&quotas, Some(e), &excluded, picked, false, now, None)
+                    .into_iter()
+                    .next()
+            });
+        let updated = rows
+            .iter()
+            .filter_map(|v| v.number_at("fetched_at"))
+            .filter(|&ts| ts > 0.0 && ts <= now + 60.0)
+            .max_by(f64::total_cmp);
+        (
+            recommended.map_or(Json::Null, Json::from),
+            automatic.map_or(Json::Null, Json::from),
+            Json::Array(
+                order
+                    .iter()
+                    .map(|&i| Json::from(&quotas[i].email))
+                    .collect(),
+            ),
+            updated.map_or(Json::Null, Json::Float),
+        )
+    }
+
     fn public_accounts(&self) -> Json {
         let Some(store) = self.store.as_ref() else {
             return Json::Array(Vec::new());
@@ -3064,7 +3159,11 @@ impl Service {
                         ("windows", Json::Array(Vec::new())),
                         ("plan", Json::from("unknown")),
                     ]);
-                    if let Some(source) = source {
+                    if let Some(source) = source.filter(|v| {
+                        v.str_at("identity_key").is_some_and(|id| {
+                            operations::usage::key(store, email).as_deref() == Some(id)
+                        })
+                    }) {
                         for key in [
                             "ok",
                             "err",
@@ -3118,6 +3217,9 @@ impl Service {
                         }
                     }
                     if let Some(account_meta) = meta.get(email) {
+                        if let Some(date) = account_meta.str_at("subscription_date") {
+                            row.set("manual_subscription_date", date.into());
+                        }
                         for key in ["alias", "subscription_date"] {
                             if let Some(value) = account_meta.get(key) {
                                 if value.as_str().is_some_and(|text| !text.is_empty()) {

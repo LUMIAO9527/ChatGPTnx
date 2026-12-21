@@ -207,17 +207,34 @@ impl Service {
     }
     pub(crate) fn poll_bot_resume(&mut self) -> bool {
         #[cfg(windows)]
-        if self.poll_queries() {
+        let querying = self.poll_queries();
+        #[cfg(not(windows))]
+        let querying = false;
+        if let Some(flow) = self.login_flow.as_mut() {
+            if flow.ready(self.ports.clock.monotonic_ms()) {
+                let kind = flow.kind();
+                let result = self.finish_login(kind);
+                if result.bool_at("ok") == Some(false) && self.login_flow.is_none() {
+                    self.extra.error = Some(result);
+                }
+            }
             return true;
         }
         let options = self.resume_dispatch_options();
-        if !options.enabled || options.blocked || self.login_flow.is_some() {
-            return false;
+        if options.blocked
+            || self.switching()
+            || self.continuation_paused()
+            || self.remote_input_paused()
+        {
+            return querying;
         }
         #[cfg(windows)]
-        let watching = self.poll_limit();
+        let watching = self.poll_limit() || querying;
         #[cfg(not(windows))]
         let watching = false;
+        if !options.enabled {
+            return watching;
+        }
         let (Some(task), Some(store)) = (&mut self.bot_resume, &self.store) else {
             return false;
         };

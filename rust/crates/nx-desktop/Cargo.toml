@@ -21,6 +21,7 @@ nx-remote = { path = '../nx-remote' }
 nx-transport = { path = '../nx-transport' }
 nx-media = { path = '../nx-media' }
 nx-proto = { workspace = true }
+ruzstd = "0.9.1"
 
 [build-dependencies]
 nx-vault = { workspace = true }

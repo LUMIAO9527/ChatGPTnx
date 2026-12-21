@@ -1820,6 +1820,15 @@ impl<'a> AccountSwitch<'a> {
                 return Err(failure);
             }
         };
+        if desktop_was_running
+            && !self
+                .process
+                .can_stop_desktop(self.store.codex_home(), self.clock.now_unix())
+        {
+            failure.code = "desktop_busy";
+            failure.message = "桌面端仍有任务运行或无法确认空闲，请待任务结束后再切换".to_owned();
+            return Err(failure);
+        }
         if let Some(automatic) = &request.automatic {
             if self.clock.now_unix() >= automatic.quota_valid_until {
                 failure.code = "quota_expired";
@@ -2206,6 +2215,15 @@ impl<'a> AccountSwitch<'a> {
                 }
             }
             if desktop_was_running {
+                if !self
+                    .process
+                    .can_stop_desktop(self.store.codex_home(), self.clock.now_unix())
+                {
+                    return Err(SwitchFailure::new(
+                        "desktop_busy",
+                        "桌面端出现新任务，已取消切换",
+                    ));
+                }
                 if let Err(error) = self.process.stop_desktop() {
                     recovery_needed = true;
                     failure_code = "stop_failed";
@@ -3022,6 +3040,12 @@ pub fn restore_projects(
     let mut rollback_failed = false;
     let result = (|| -> Result<(), SwitchFailure> {
         if desktop_was_running {
+            if !process.can_stop_desktop(store.codex_home(), clock.now_unix()) {
+                return Err(SwitchFailure::new(
+                    "desktop_busy",
+                    "桌面端仍有任务运行或无法确认空闲",
+                ));
+            }
             if let Err(error) = process.stop_desktop() {
                 recovery_needed = true;
                 return Err(SwitchFailure::new(

@@ -149,6 +149,9 @@ pub struct HostedDocument {
 /// Native WebView host boundary. Real Win32/WebView2 COM work lives behind
 /// this trait; tests and policy checks use a recording host.
 pub trait WebViewHost {
+    fn notify(&mut self, _message: &str) -> bool {
+        false
+    }
     fn create(&mut self, config: &WebViewConfig) -> Result<(), WebViewError>;
     fn load(&mut self, generation: u64, document: &HostedDocument) -> Result<(), WebViewError>;
     fn run_script(&mut self, script: &str) -> Result<(), WebViewError>;
@@ -519,6 +522,9 @@ impl<H: WebViewHost> WebViewRuntime<H> {
             }
             self.bridge.service_mut().poll_bot_resume();
             self.bridge.service_mut().poll_mobile();
+            self.bridge
+                .service_mut()
+                .deliver_notice(|message| self.host.notify(message));
         }
     }
 
@@ -859,6 +865,10 @@ impl WebViewHost for DynamicWebView2Host {
         #[cfg(windows)]
         self.panel.take();
         Ok(())
+    }
+    #[cfg(windows)]
+    fn notify(&mut self, message: &str) -> bool {
+        self.panel.as_mut().is_some_and(|p| p.notify(message))
     }
     #[cfg(windows)]
     fn pump(&mut self) -> Result<bool, WebViewError> {

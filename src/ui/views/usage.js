@@ -56,7 +56,7 @@ window.NXViews.usage = c => {
   const lastDay=historical&&record.usage.dailyUsageBuckets?.at(-1)?.startDate;
   const chartSource=lastDay?math.aggregate([record],{[record.email]:record.usage},period,
     new Date(lastDay+'T12:00:00').getTime()/1000):original;
-  for(const d of [...(withCodex?chartSource?.daily||[]:[]),...counters.flatMap(r=>r.daily)]){
+  for(const d of [...(withCodex?chartSource?.daily||[]:[]),...counters.flatMap(r=>r.daily||[])]){
     const previous=dailyMap.get(d.date);
     dailyMap.set(d.date,{date:d.date,tokens:sum([previous?.tokens,d.tokens]).toString(),complete:d.complete&&(!previous||previous.complete)});
   }
@@ -88,7 +88,7 @@ window.NXViews.usage = c => {
   const overviewEntry=ui.history.at(-1)?.page==='usage'&&ui.history.at(-1)?.scope==='all';
   const personalCard=!all&&withCodex&&account&&!account.archived&&!overviewEntry;
 
-  const entries=all&&platform==='all'?local?.costs:cumulative&&all?cumulative.costs:stats.flatMap(r=>r.costs);
+  const entries=all&&platform==='all'?local?.costs:cumulative&&all?cumulative.costs:stats.flatMap(r=>r.costs||[]);
   const costs=(entries||[]).filter(c=>c.amount!=null).map((c,i)=>{
     const unit=c.currency==='USD'?'$':'¥',low=c.amount_min??c.amount,high=c.amount_max??c.amount;
     const value=unit+low+(Number(low)<Number(high)?'–'+unit+high:'');

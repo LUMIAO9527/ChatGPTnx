@@ -312,6 +312,9 @@ impl Window {
             }
         }
     }
+    pub fn notify(&mut self, message: &str) -> bool {
+        self.tray.notify(message, "ChatGPTnx")
+    }
     pub fn update(&mut self) -> bool {
         if !messages() {
             return false;

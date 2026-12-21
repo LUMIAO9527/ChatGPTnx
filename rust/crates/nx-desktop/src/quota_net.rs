@@ -1197,6 +1197,10 @@ impl<H: HttpPort + ?Sized, C: Clock + ?Sized> CandidateVerifier for QuotaNet<'_,
         }
         if let Some(cache) = state.get_mut("cache") {
             let mut row = checked.clone();
+            row.set(
+                "identity_key",
+                credential_identity_key(raw, email).map_err(|e| e.0)?.into(),
+            );
             row.set("email", Json::from(email));
             cache.set("updated", Json::Int(self.clock.now_unix()));
             if !matches!(cache.get("accounts"), Some(Json::Array(_))) {
@@ -2040,7 +2044,7 @@ fn limits_payload(raw: &Json) -> Result<Json, Failure> {
         return Err(Failure::code_str("schema").with_phase("quota"));
     };
     let window = |value: Option<&Json>| -> Json {
-        let Some(value) = value else {
+        let Some(value) = value.filter(|v| !v.is_null()) else {
             return Json::Null;
         };
         if !matches!(value, Json::Object(_)) {
@@ -3623,5 +3627,19 @@ mod winhttp_impl {
             headers,
             body: response_body,
         })
+    }
+}
+
+#[test]
+fn single_window_allows_null_but_rejects_broken_secondary() {
+    for (secondary, valid) in [("null", true), ("{}", false), ("42", false)] {
+        let body=r#"{"rate_limit":{"primary_window":{"used_percent":25,"limit_window_seconds":18000,"reset_at":1900000000},"secondary_window":SECONDARY},"plan_type":"plus"}"#.replace("SECONDARY",secondary);
+        let raw = Json::parse_bytes(body.as_bytes()).unwrap();
+        assert_eq!(
+            limits_payload(&raw)
+                .and_then(|v| normalize_limits(&v, "a@example.com", 1800000000))
+                .is_ok(),
+            valid
+        );
     }
 }

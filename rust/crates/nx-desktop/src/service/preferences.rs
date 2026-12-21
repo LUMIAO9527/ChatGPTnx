@@ -143,6 +143,10 @@ impl Service {
                 if !matches!(
                     key.as_str(),
                     "appearance"
+                        | "autostart"
+                        | "poll_minutes"
+                        | "query_timeout"
+                        | "query_workers"
                         | "notify_low"
                         | "notify_reset_expiry"
                         | "notify_credential"
@@ -230,7 +234,46 @@ impl Service {
             );
         }
         state.set("settings", settings);
-        write_state(&path, &state).map_err(|_| STORE_ERROR)?;
+        let autostart = args
+            .first()
+            .and_then(|v| v.bool_at("autostart"))
+            .filter(|_| method == "set_preferences");
+        #[cfg(windows)]
+        let mut previous = self.settings.bool_at("autostart").unwrap_or(false);
+        #[cfg(windows)]
+        let exe = store.root().join("ChatGPTnx.exe");
+        #[cfg(windows)]
+        if let Some(enable) = autostart {
+            if self.updates.is_none() || std::env::current_exe().ok().as_ref() != Some(&exe) {
+                return Err("请从安装目录运行后修改开机自启");
+            }
+            if !crate::shell::set_autostart(
+                &mut crate::shell::Win32Registry,
+                &exe,
+                enable,
+                &mut previous,
+            )
+            .ok
+            {
+                return Err("无法修改开机自启");
+            }
+        }
+        #[cfg(not(windows))]
+        if autostart.is_some() {
+            return Err("当前系统不支持开机自启");
+        }
+        if write_state(&path, &state).is_err() {
+            #[cfg(windows)]
+            if autostart.is_some() {
+                let _ = crate::shell::set_autostart(
+                    &mut crate::shell::Win32Registry,
+                    &exe,
+                    self.settings.bool_at("autostart").unwrap_or(false),
+                    &mut previous,
+                );
+            }
+            return Err(STORE_ERROR);
+        }
         self.cancel_bot_poll();
         self.settings = settings_from_state(&state);
         self.settings.set(

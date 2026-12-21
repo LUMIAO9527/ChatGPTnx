@@ -10,13 +10,14 @@ mod jobs;
 mod location;
 mod logs;
 mod otp;
+mod pricing;
 mod transfer;
-mod usage;
+pub(super) mod usage;
 type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Default)]
 pub(super) struct Pending {
     #[cfg(windows)]
-    jobs: jobs::Worker,
+    pub(super) jobs: jobs::Worker,
     pub(super) operation: Option<Json>,
     pub(super) result: Option<Json>,
     logs: logs::Cache,
@@ -48,7 +49,7 @@ fn raw_state(store: &Store) -> Result<Json> {
         _ => Err("state_read_failed"),
     }
 }
-fn update_state(store: &Store, f: impl FnOnce(&mut Json) -> Result<()>) -> Result<()> {
+pub(super) fn update_state(store: &Store, f: impl FnOnce(&mut Json) -> Result<()>) -> Result<()> {
     let path = store.state_path();
     let _lock = nx_vault::exclusive_file_lock(&path.with_extension("mobile-settings.lock"))
         .map_err(|_| "busy")?;

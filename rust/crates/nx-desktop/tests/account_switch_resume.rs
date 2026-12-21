@@ -1688,7 +1688,16 @@ fn service_switch_wiring_pauses_flags_and_blocks_after_failure() {
     assert_eq!(service.operation_source(&operation_id), Some("manual"));
     // Switch back with relay (the snapshot for a@example.com now matches the
     // original source credential).
-    let relay = service.relay_method(&[Json::from("a@example.com")]);
+    let target = [Json::from("a@example.com")];
+    assert_eq!(service.relay_method(&target).bool_at("ok"), Some(false));
+    assert_eq!(
+        service
+            .dispatch("set_relay_pick", &target)
+            .unwrap()
+            .str_at("mode"),
+        Some("picked")
+    );
+    let relay = service.relay_method(&target);
     assert_eq!(relay.bool_at("ok"), Some(true));
     assert_eq!(relay.bool_at("accepted"), Some(true));
     assert_eq!(relay.str_at("source"), Some("relay"));
@@ -4563,6 +4572,47 @@ fn native_location_rejects_arbitrary_folder_and_existing_files() {
 }
 
 #[test]
+fn relay_requires_fresh_matching_identity_and_respects_exclusion() {
+    let f = build_fixture("relay-cache", true, false);
+    let email = "b@example.com";
+    let raw = f.store.read_snapshot(email).unwrap();
+    let id = nx_desktop::vault_store::credential_identity_key(&raw, email).unwrap();
+    for (key, age, excluded, expected) in [
+        (Some(id.as_str()), 0, false, true),
+        (None, 0, false, false),
+        (Some("old"), 0, false, false),
+        (Some(id.as_str()), 601, false, false),
+        (Some(id.as_str()), 0, true, false),
+    ] {
+        let mut row=Json::parse(r#"{"email":"b@example.com","ok":true,"identity_verified":true,"allowed":true,"plan":"plus","windows":[{"duration_mins":300,"used":0,"resets_at":1700010000},{"duration_mins":10080,"used":0,"resets_at":1700600000}]}"#).unwrap();
+        row.set("fetched_at", Json::Int(1700000000 - age));
+        if let Some(k) = key {
+            row.set("identity_key", k.into())
+        }
+        let settings = Json::object([(
+            "auto_relay_excluded",
+            Json::Array(if excluded { vec![email.into()] } else { vec![] }),
+        )]);
+        let state = Json::object([
+            (
+                "cache",
+                Json::object([("accounts", Json::Array(vec![row]))]),
+            ),
+            ("settings", settings),
+        ]);
+        f.store
+            .write_raw_private(&f.store.state_path(), &state.to_bytes().unwrap())
+            .unwrap();
+        let mut ports = Ports::headless();
+        ports.clock = Box::new(FakeClock::new(1700000000));
+        let service = Service::with_ports(ports).with_store(f.store.clone());
+        assert_eq!(
+            service.get_data(false).str_at("relay_email"),
+            expected.then_some(email)
+        );
+    }
+}
+#[test]
 fn native_usage_filters_stale_identity_and_deduplicates_rollouts() {
     let f = build_fixture("native-usage", true, false);
     f.store
@@ -4595,12 +4645,13 @@ fn native_usage_filters_stale_identity_and_deduplicates_rollouts() {
         .unwrap();
     let sessions = f.codex_home.join("sessions");
     fs::create_dir_all(&sessions).unwrap();
-    let line = r#"{"timestamp":"2023-11-14T15:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":45},"last_token_usage":{"input_tokens":40,"cached_input_tokens":30,"output_tokens":5,"total_tokens":45}}}}"#;
+    let line = r#"{"timestamp":"2023-11-14T22:13:20Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":145},"last_token_usage":{"input_tokens":40,"cached_input_tokens":30,"output_tokens":5,"total_tokens":45}}}}"#;
     fs::write(
         sessions.join("rollout-test.jsonl"),
         format!(
-            "{}\n{line}\n{line}\n",
-            r#"{"type":"session_meta","payload":{"user_id":"sub-source","account_id":"ws-source"}}"#
+            "{}\n{}\n{line}\n{line}\n",
+            r#"{"type":"session_meta","payload":{"user_id":"sub-source","account_id":"ws-source"}}"#,
+            r#"{"timestamp":"2023-11-13T22:13:20Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":100},"last_token_usage":{"input_tokens":100,"total_tokens":100}}}}"#
         ),
     )
     .unwrap();
