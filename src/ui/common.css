@@ -1047,8 +1047,53 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
   --detail-row-radius:calc(var(--detail-row-size) * var(--control-radius-ratio));
   margin-top:18px;
 }
-.login-browser-toggle { min-height:32px; margin-top:10px; padding:0 2px; color:var(--ink); font-size:var(--font-body); }
-.login-browser-toggle > span { line-height:var(--line-normal); }
+.login-footer {
+  position:relative; z-index:1; display:grid; grid-auto-flow:column; grid-auto-columns:minmax(0,1fr);
+}
+.login-browser-split { position:relative; display:flex; min-width:0; height:var(--control-size-large); }
+#app .login-browser-split > button { --nx-press-scale:1; }
+.login-browser-split > button:hover:not(:disabled) { box-shadow:none; }
+.login-browser-split .login-browser-start {
+  flex:1 1 auto; min-width:0; padding-inline:4px;
+  border-start-end-radius:0; border-end-end-radius:0;
+}
+.login-browser-split .login-browser-trigger {
+  flex:0 0 34px; min-width:0; padding:0;
+  border-start-start-radius:0; border-end-start-radius:0;
+}
+.login-browser-trigger::before {
+  content:''; position:absolute; inset-block:10px; inset-inline-start:0; width:1px;
+  background:color-mix(in srgb,var(--action-ink) 25%,transparent);
+  pointer-events:none;
+}
+.login-browser-split > button:focus-visible {
+  outline-color:var(--action-ink); outline-offset:-4px;
+}
+.login-browser-trigger[aria-expanded="true"]::after { opacity:var(--primary-hover-overlay); }
+.login-browser-menu {
+  position:absolute; inset-inline-end:0; bottom:calc(100% + 8px); z-index:1;
+  display:grid; gap:2px; min-width:132px; padding:4px;
+  border:1px solid var(--status-edge); border-radius:12px;
+  background:color-mix(in srgb,var(--status-surface) 94%,transparent);
+  backdrop-filter:blur(14px); box-shadow:var(--shadow-floating);
+  opacity:1; transform:translateY(0); visibility:visible;
+  transition:opacity 140ms var(--ease),transform 140ms var(--ease);
+}
+.login-browser-menu[inert] {
+  opacity:0; transform:translateY(4px); visibility:hidden; pointer-events:none;
+  transition:opacity 140ms var(--ease),transform 140ms var(--ease),visibility 0s 140ms;
+}
+.login-browser-menu button {
+  display:flex; align-items:center; justify-content:space-between; gap:12px;
+  min-height:30px; padding:0 8px; border-radius:8px;
+  font-size:var(--font-control); white-space:nowrap;
+}
+.login-browser-menu button:focus-visible { outline-offset:-2px; background:var(--control-hover-surface); }
+.login-browser-menu .icon { width:14px; height:14px; visibility:hidden; }
+.login-browser-menu [aria-checked="true"] .icon { visibility:inherit; }
+@media (prefers-reduced-motion:reduce) {
+  .login-browser-menu, .login-browser-menu[inert] { transition:none; }
+}
 .add-card { border-radius:var(--radius-card); }
 .add-import, .add-toggle { background:transparent; border:0; padding:0; cursor:pointer; }
 .add-import { display:flex; align-items:center; gap:inherit; flex:1; min-width:0; color:inherit; text-align:left; }

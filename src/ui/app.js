@@ -23,6 +23,7 @@
   let lastLoginResult = '';
   const ui = {page:null, email:null, locationTarget:null, history:[], scope:'all', usagePlatform:'all', agentUsage:null, agentUsageDays:null, agentRefreshing:false, days:30, usage:null, usageRevision:-1, submitted:null, recording:null, switchKind:'manual', quotaMetric:'quota', quotaScope:'relay', resumeDetails:[], resumePage:1, resumeClearConfirm:false, resumeClearPending:false, settingsScrollFloor:0, resumeExpanded:new Set(), resumeCollapsed:new Set(), resetExpanded:new Set(), vaultExpanded:new Set(), vaultReveal:null, vaultDraft:'', vaultEditor:null, disclosures:new Set(), collectionPages:{}, inlineLoading:{archives:'idle'}, inlineRequests:{}, messageDraft:null, metaDrafts:new Map(), fieldRevisions:new Map(),
     useExistingBrowser:false,
+    loginBrowserMenuOpen:false,
     binding:null};
   let connected = false, bridgeError = '', acting = false, nativeDialog = false, previousFocus = null, previousFocusKey = null, freshSignature = '', pollTimer = null, panelVisible = !!config.demo;
   let addAccountOpen = false, credentialsExpanded = false, remoteOpen = false, focusGuardRevision = 0;
@@ -407,9 +408,7 @@
     if(!credentialPages.has(page))ui.vaultExpanded.clear();
     const aliases={automation:null,notifications:'notifications','relay-accounts':'relay',hotkeys:'hotkeys',archives:'archives','resume-message':'message','resume-clear':'resume-history'};
     const initial=page;
-    if(initial==='add'||initial==='reauth'){
-      ui.useExistingBrowser=false;
-    }
+    resetLoginBrowser();
     if(Object.hasOwn(aliases,page))page='settings';
     if(page==='edit')page='detail';
     if(!credentialPages.has(page)||target!==ui.email)ui.vaultReveal=null;
@@ -447,6 +446,7 @@
   }
   function closeSheet(animate=true) {
     if(window.NXDataTransfer?.busy(ui.page))return;
+    resetLoginBrowser();
     clearCredentialForms();
     ui.vaultReveal=null;
     window.NXDataTransfer?.leave(ui.page,null,{api});
@@ -467,13 +467,37 @@
     const saved=ui.history.pop();if(!saved){closeSheet();return;}
     ui.scope=saved.scope;ui.usagePlatform=saved.usagePlatform||'all';show(saved.page,saved.email,false,saved);
   }
-  function openLoginButton(action, attrs=''){
-    return actionButton({content:'打开登录窗口 '+icon('arrow'),action,size:'large',
-      tone:'primary',confirmation:true,className:'',attrs});
+  const loginBrowserModes=['空白浏览器','默认浏览器'];
+  function resetLoginBrowser(){
+    ui.useExistingBrowser=false;
+    ui.loginBrowserMenuOpen=false;
   }
-  function loginExistingToggle(disabled=false){
-    const checked=ui.useExistingBrowser===true;
-    return `<div class="toggle-line login-browser-toggle"><span>使用已有浏览器</span><button type="button" class="switch" role="switch" aria-label="使用已有浏览器" aria-checked="${checked}" data-action="login-existing-browser"${disabled?' disabled':''}><i aria-hidden="true"></i></button></div>`;
+  function openLoginButton(action, attrs='', off=false){
+    const selected=Number(ui.useExistingBrowser),expanded=ui.loginBrowserMenuOpen&&!off;
+    const disabled=off?' disabled':'';
+    const main=actionButton({content:'打开登录窗口',action,size:'large',className:'login-browser-start',
+      tone:'primary',confirmation:true,label:`打开登录窗口（${loginBrowserModes[selected]}）`,attrs:attrs+disabled});
+    return `<div class="login-browser-split">
+      ${main}
+      <button type="button" class="control control--large primary login-browser-trigger" data-action="login-browser-menu"
+        aria-label="选择登录浏览器" aria-haspopup="menu" aria-expanded="${expanded}" aria-controls="login-browser-menu"${disabled}>
+        <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m4.5 6.5 3.5 3.5 3.5-3.5"/></svg>
+      </button>
+      <div class="login-browser-menu" id="login-browser-menu" role="menu" aria-label="登录浏览器"${expanded?'':' inert'}>
+        ${loginBrowserModes.map((mode,index)=>`<button type="button" role="menuitemradio" tabindex="-1"
+          aria-checked="${index===selected}" data-action="login-browser-select" data-value="${index}"><span>${mode}</span>${icon('check')}</button>`).join('')}
+      </div>
+    </div>`;
+  }
+  function showLoginBrowserMenu(index=Number(ui.useExistingBrowser)){
+    ui.loginBrowserMenuOpen=true;
+    renderSheet();
+    sheet.querySelector(`.login-browser-menu [data-value="${index}"]`)?.focus({preventScroll:true});
+  }
+  function closeLoginBrowserMenu(restore=false){
+    ui.loginBrowserMenuOpen=false;
+    renderSheet();
+    if(restore)sheet.querySelector('.login-browser-trigger')?.focus({preventScroll:true});
   }
   const detail=(label,value,hint='')=>`<div class="detail-line detail-item detail-value-row"><span>${esc(label)}</span><span class="right"><strong>${esc(value)}</strong>${hint?`<small>${esc(hint)}</small>`:''}</span></div>`;
   function resetCredits(a) {
@@ -617,6 +641,7 @@
         title='归档账号';body=`<div class="confirm-mark">${icon('archive')}</div><h3 class="confirm-title">收起 ${esc(name(a))}？</h3><p class="note">凭据归档保留，可以恢复；该账号的快捷键分配也会保留。</p>`;foot=`<button class="control control--large secondary" data-action="back">保留</button><button class="control control--large primary control--confirmation" data-action="execute-remove" ${attr} ${disabled()}>确认归档</button>`;break;
       case 'add':
       case 'reauth': {
+        footClass='login-footer';
         const flow=data.login?.kind===ui.page?data.login:null;
         const progress=data.login_progress;
         const flowStatus=flow?statusRegion(statusBar({
@@ -630,10 +655,9 @@
           // click opens the e-mail, password and the live 2FA code. The title
           // replaces the decorative mark so all three rows fit without scrolling.
           const manage=!flow&&(a.email===data.current||controlOperation?.method!=='reauth_start');
-          body=`<h3 class="confirm-title">重新登录<br>${esc(name(a))}</h3>${started?'':'<p class="note">仅更新此账号。</p>'}<div class="detail-compact flow-credential-card">${window.NXVault.row(viewContext(),a,manage)}</div>${loginExistingToggle(!!flow||started)}${flowStatus||statusRegion(started||data.operation?statusBar({text:data.operation?.phase||progress?.message||'等待登录',tone:data.operation?'progress':'neutral',className:'flow-status'}):'')}`;
-          foot=flowFooter||(started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:`<button class="control control--large secondary" data-action="${pending?'cancel-reauth':'back'}">返回</button>`+openLoginButton('start-reauth',`${attr} ${disabled()}`));break;
+          body=`<h3 class="confirm-title">重新登录<br>${esc(name(a))}</h3>${started?'':'<p class="note">仅更新此账号。</p>'}<div class="detail-compact flow-credential-card">${window.NXVault.row(viewContext(),a,manage)}</div>${flowStatus||statusRegion(started||data.operation?statusBar({text:data.operation?.phase||progress?.message||'等待登录',tone:data.operation?'progress':'neutral',className:'flow-status'}):'')}`;
+          foot=flowFooter||(started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:`<button class="control control--large secondary" data-action="${pending?'cancel-reauth':'back'}">返回</button>`+openLoginButton('start-reauth',attr,busy()));break;
         }
-        footClass='add-footer';
         title='添加账号'; cls='add-body';
         const button=(action,label,tone='secondary',off=false)=>actionButton({
           action,content:label,tone,confirmation:action==='start-add',className:tone==='secondary'?'secondary':'',size:'large',attrs:busy()||addPending||off?'disabled':''});
@@ -668,14 +692,13 @@
               <button class="confirm-account-more add-toggle control--embedded" data-action="toggle-add-fields" aria-expanded="${expanded}" aria-controls="add-fields">${expanded?'收起':locked?'查看':'填写'} ${icon('chevron')}</button>
             </div>
             <div id="add-fields" ${expanded?'':'hidden'}>${entry?window.NXVault.credentialDetails(viewContext(),entry,false):window.NXVault.addForm(draft,esc,locked)}</div></section>
-          ${loginExistingToggle(!!flow||!!data.adding)}
           ${flowStatus||(data.adding||(draft.problem&&!inlineProblem)||draft.message?statusRegion(statusBar({text:message,className:'flow-status',
             tone:draft.problem?'error':data.operation?'progress':ready||ui.email&&!data.adding?'success':'neutral',
             symbol:draft.problem?'info':ready||ui.email&&!data.adding?'check':'clock'})):'')}`;
         foot=flowFooter||(data.adding?button('cancel-add','取消并恢复')+button('finish-add','重试验证','primary',!ready)
           :button('import-credential-open','导入已有凭据')+(savingForm
             ?button('add-save','保存资料','primary')
-            :openLoginButton('start-add',busy()||addPending?'disabled':'')));
+            :openLoginButton('start-add','',busy()||!!addPending)));
         break;
       }
       case 'scenarios':
@@ -1021,6 +1044,9 @@
   app.addEventListener('focusout',event=>{
     if(ui.resumeClearConfirm&&event.target.closest('[data-action="resume-clear"]')&&!event.relatedTarget?.closest?.('[data-action="resume-clear"]'))cancelResumeClear();
   });
+  document.addEventListener('pointerdown',event=>{
+    if(ui.loginBrowserMenuOpen&&!event.target.closest('.login-browser-split'))closeLoginBrowserMenu();
+  },true);
 
   app.addEventListener('click',async e=>{
     if(ui.resumeClearConfirm&&!e.target.closest('[data-action="resume-clear"]'))cancelResumeClear();
@@ -1134,9 +1160,13 @@
       case 'retry-resume-task':await run('retry_resume_task',b.dataset.revision,val);break;
       case 'home':closeSheet();break;
       case 'detail':show('detail',target);break;
-      case 'login-existing-browser':
-        ui.useExistingBrowser=ui.useExistingBrowser!==true;
-        renderSheet();
+      case 'login-browser-menu':
+        if(ui.loginBrowserMenuOpen)closeLoginBrowserMenu(true);
+        else showLoginBrowserMenu();
+        break;
+      case 'login-browser-select':
+        ui.useExistingBrowser=val==='1';
+        closeLoginBrowserMenu(true);
         break;
       case 'toggle-reset-credits':disclose(()=>{resetConfirmation=null;if(ui.resetExpanded.has(target))ui.resetExpanded.delete(target);else {ui.resetExpanded.add(target);ui.vaultExpanded.delete(target);clearCredentialForms();ui.disclosures.delete('meta:'+target);}renderSheet();});break;
       case 'toggle-vault':disclose(()=>{if(ui.vaultExpanded.has(target)){ui.vaultExpanded.delete(target);clearCredentialForms();}else {ui.vaultExpanded.add(target);ui.disclosures.delete('meta:'+target);ui.resetExpanded.delete(target);ui.collectionPages['reset:'+target]=1;}renderSheet();});break;
@@ -1236,6 +1266,7 @@
       case 'add-paste':{
         if(addPending||!addDraft)break;
         const action=b.dataset.action, request={};
+        ui.loginBrowserMenuOpen=false;
         addPending=request;renderSheet();
         try {
           if(action==='add-paste'){
@@ -1367,6 +1398,7 @@
       case 'finish-add-view':closeSheet();break;
       case 'finish-add':await run('add_finish');break;
       case 'start-reauth':{
+        ui.loginBrowserMenuOpen=false;
         await run('reauth_start',target,ui.useExistingBrowser===true);
         break;}
       case 'cancel-reauth':if(await run('reauth_cancel')&&navigation.current(ticket))closeSheet();break;
@@ -1433,6 +1465,23 @@
   for(const event of ['mouseout','focusout'])app.addEventListener(event,e=>{if(e.target.closest('[data-float-tip]')){const tip=$('#float-tip');if(tip){if(window.NXDisclosure)window.NXDisclosure.popup(tip,'');else tip.hidden=true;}}});
   document.addEventListener('keydown',async e=>{
     if(e.key==='Tab'||e.key.startsWith('Arrow'))app.setAttribute('data-keyboard','');
+    const browserTrigger=e.target.closest?.('.login-browser-trigger');
+    if(browserTrigger&&['ArrowDown','ArrowUp'].includes(e.key)){
+      e.preventDefault();
+      showLoginBrowserMenu(Number(e.key==='ArrowUp'));
+      return;
+    }
+    if(ui.loginBrowserMenuOpen){
+      if(e.key==='Escape'){e.preventDefault();closeLoginBrowserMenu(true);return;}
+      const item=e.target.closest?.('.login-browser-menu button');
+      if(item&&['ArrowDown','ArrowUp','Home','End'].includes(e.key)){
+        e.preventDefault();
+        const index=e.key==='Home'?0:e.key==='End'?1:1-Number(item.dataset.value);
+        item.parentElement.querySelector(`[data-value="${index}"]`)?.focus({preventScroll:true});
+        return;
+      }
+      if(e.key==='Tab')closeLoginBrowserMenu(true);
+    }
     if(e.key==='Escape'&&ui.resumeClearConfirm){e.preventDefault();cancelResumeClear();return;}
     if(ui.recording){
       e.preventDefault();e.stopPropagation();
@@ -1458,7 +1507,7 @@
     }
     if(e.key==='Enter'&&!e.isComposing&&e.keyCode!==229&&e.target.matches('.inline-field input')){e.preventDefault();e.target.closest('.inline-field').querySelector('.save-check:not(:disabled)')?.click();return;}
     if(e.key==='Escape'){e.preventDefault();if(ui.page)back();else api('hide').catch(()=>{});}
-    if(e.key==='Tab'&&ui.page&&sheet.getAttribute('aria-modal')==='true'){const items=[...sheet.querySelectorAll('button:not(:disabled),input,textarea,summary,[tabindex="0"]')].filter(n=>n.offsetParent!==null);if(!items.length)return;const first=items[0],last=items.at(-1);if(e.shiftKey&&(document.activeElement===first||document.activeElement.id==='sheet-title')){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}
+    if(e.key==='Tab'&&ui.page&&sheet.getAttribute('aria-modal')==='true'){const items=[...sheet.querySelectorAll('button:not(:disabled),input,textarea,summary,[tabindex="0"]')].filter(n=>n.offsetParent!==null&&!n.closest('[inert]'));if(!items.length)return;const first=items[0],last=items.at(-1);if(e.shiftKey&&(document.activeElement===first||document.activeElement.id==='sheet-title')){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}
   });
   window.addEventListener('blur',()=>{if(!config.demo&&ui.page!=='add'&&!remoteOpen&&!credentialsExpanded&&!nativeDialog&&!data.login&&!data.adding&&!data.reauth&&!data.operation&&!document.hasFocus())api('hide','blur').catch(()=>{});});
   function refreshVerifierCountdown() {
@@ -1486,7 +1535,7 @@
   window.nxOpenUninstall=()=>{panelVisible=true;window.NXDataTransfer.handle({dataset:{action:"uninstall-open"}},{...viewContext(),show,back,render:()=>renderSheet()});poll();};
   window.nxOpenUpdate=()=>{panelVisible=true;show('update');poll();};
   window.nxShown=()=>{panelVisible=true;workflowResume=true;closeSheet(false);setSize('home');poll();};
-  window.nxHidden=()=>{clearCredentialForms();ui.vaultReveal=null;ui.vaultDraft='';window.NXDataTransfer?.hidden(ui.page,{api});if(ui.page==='remote')window.NXRemote.leave(api);window.NXMotion?.stop();panelVisible=false;syncPanelFocusGuard();resetConfirmation=null;ui.resumeClearConfirm=false;clearTimeout(pollTimer);pollTimer=null;};
+  window.nxHidden=()=>{clearCredentialForms();resetLoginBrowser();ui.vaultReveal=null;ui.vaultDraft='';window.NXDataTransfer?.hidden(ui.page,{api});if(ui.page==='remote')window.NXRemote.leave(api);window.NXMotion?.stop();panelVisible=false;syncPanelFocusGuard();resetConfirmation=null;ui.resumeClearConfirm=false;clearTimeout(pollTimer);pollTimer=null;};
   window.addEventListener('pywebviewready',poll);
   window.addEventListener('resize',()=>{window.NXMotion?.stop();if(config.demo)setSize(ui.page?'workspace':'home');});
   setInterval(()=>{

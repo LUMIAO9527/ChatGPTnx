@@ -27,7 +27,7 @@ def route_body(name):
     body = APP.split(marker)[1].split("case '")[0]
     if name == 'reauth':
         # The shared case continues into the add-only view after re-login exits.
-        body, separator, _ = body.partition("footClass='add-footer'")
+        body, separator, _ = body.partition("title='添加账号'; cls='add-body'")
         assert separator and "if(ui.page==='reauth')" in body
     return body
 
@@ -49,10 +49,11 @@ class ReloginCardTests(unittest.TestCase):
         self.assertIn('仅更新此账号。', body)
         self.assertIn('data-action="finish-${flow.kind}"', body)
 
-    def test_single_lightweight_existing_browser_switch_and_shared_login_button(self):
-        self.assertIn('function loginExistingToggle', APP)
-        self.assertIn('data-action="login-existing-browser"', APP)
-        self.assertIn('使用已有浏览器', APP)
+    def test_shared_login_split_button_replaces_browser_switch(self):
+        self.assertNotIn('login-existing-browser', APP)
+        self.assertIn('aria-haspopup="menu"', APP)
+        self.assertIn('role="menuitemradio"', APP)
+        self.assertIn("['空白浏览器','默认浏览器']", APP)
         self.assertIn('function openLoginButton', APP)
         self.assertIn("openLoginButton('start-add'", APP)
         self.assertIn("openLoginButton('start-reauth'", APP)

@@ -165,7 +165,8 @@
     return rgba.length===4?rgba:[255,255,255,1];
   };
   const primaryControl = surface => {
-    if (!surface || surface.dataset.page==='remote') return null;
+    // Keep login actions seated in their rail while the form and CTA change.
+    if (!surface || ['remote','add','reauth'].includes(surface.dataset.page)) return null;
     for (const node of surface.querySelectorAll('.primary, .relay')) {
       if(node.parentNode?.classList.contains('vault-form-footer'))continue;
       const value=capturePart(node,surface);
