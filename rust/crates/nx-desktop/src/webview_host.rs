@@ -431,6 +431,13 @@ impl<H: WebViewHost> WebViewRuntime<H> {
         self.destroyed
     }
 
+    /// Process queued mobile work on the same thread as bridge commands.
+    pub fn poll_background(&mut self) {
+        if !self.destroyed {
+            self.bridge.service_mut().poll_mobile();
+        }
+    }
+
     pub fn created_config(&self) -> Option<&WebViewConfig> {
         self.created_config.as_ref()
     }

@@ -40,6 +40,14 @@ pub use sqlite_ro::{
 };
 
 mod maintenance;
+pub mod mobile_http;
+pub mod mobile_listener;
+pub mod mobile_ws;
+pub mod relay_client;
 pub mod uninstaller;
 mod update_state;
 pub mod updater;
+
+mod mobile_adapters;
+#[cfg(windows)]
+pub mod relay_winhttp;

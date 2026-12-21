@@ -3048,14 +3048,14 @@ mod platform {
             Ok(algorithm)
         }
 
-        fn auth_info(nonce: &[u8; 12], aad: &[u8; 8], tag: &mut [u8; 16]) -> AuthModeInfo {
+        fn auth_info(nonce: &[u8; 12], aad: &[u8], tag: &mut [u8; 16]) -> AuthModeInfo {
             AuthModeInfo {
                 cb_size: std::mem::size_of::<AuthModeInfo>() as u32,
                 info_version: AUTH_MODE_INFO_VERSION,
                 nonce: nonce.as_ptr().cast_mut(),
                 nonce_length: 12,
                 auth_data: aad.as_ptr().cast_mut(),
-                auth_data_length: 8,
+                auth_data_length: u32::try_from(aad.len()).expect("bounded AES-GCM AAD"),
                 tag: tag.as_mut_ptr(),
                 tag_length: 16,
                 mac_context: null_mut(),
@@ -3069,7 +3069,7 @@ mod platform {
         pub fn aes_gcm_seal(
             key: &[u8; 32],
             nonce: &[u8; 12],
-            aad: &[u8; 8],
+            aad: &[u8],
             plaintext: &[u8],
             output: &mut Vec<u8>,
         ) -> Result<()> {
@@ -3115,7 +3115,7 @@ mod platform {
         pub fn aes_gcm_open(
             key: &[u8; 32],
             nonce: &[u8; 12],
-            aad: &[u8; 8],
+            aad: &[u8],
             sealed: &[u8],
         ) -> Result<Vec<u8>> {
             if sealed.len() < 16 {
@@ -3175,10 +3175,10 @@ pub fn secure_private_path(_path: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-use platform::cng_impl as cng;
+pub(crate) use platform::cng_impl as cng;
 
 #[cfg(not(windows))]
-mod cng {
+pub(crate) mod cng {
     use super::*;
 
     pub fn pbkdf2_sha256(
@@ -3197,7 +3197,7 @@ mod cng {
     pub fn aes_gcm_seal(
         _key: &[u8; 32],
         _nonce: &[u8; 12],
-        _aad: &[u8; 8],
+        _aad: &[u8],
         _plaintext: &[u8],
         _output: &mut Vec<u8>,
     ) -> Result<()> {
@@ -3207,7 +3207,7 @@ mod cng {
     pub fn aes_gcm_open(
         _key: &[u8; 32],
         _nonce: &[u8; 12],
-        _aad: &[u8; 8],
+        _aad: &[u8],
         _sealed: &[u8],
     ) -> Result<Vec<u8>> {
         Err(VaultError::new("Windows backup encryption is required"))

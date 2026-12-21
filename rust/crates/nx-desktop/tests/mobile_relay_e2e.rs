@@ -1,0 +1,671 @@
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+use std::time::{Duration, Instant};
+
+use nx_desktop::mobile_http::{handle, Desktop, Direct, Mobile, Mode, Request, Response};
+use nx_desktop::mobile_ws::{send, Frames, Listener};
+use nx_vault::json::Json;
+
+const ORIGIN: &str = "http://127.0.0.1:8767";
+const HOST: &str = "127.0.0.1:8767";
+
+#[derive(Default)]
+struct FixtureDesktop {
+    writes: usize,
+    resume: bool,
+    mismatch: bool,
+}
+impl Desktop for FixtureDesktop {
+    fn snapshot(&mut self) -> Json {
+        Json::parse(&format!(
+            r#"{{"current":"alpha@example.invalid","accounts":[{{"email":"alpha@example.invalid","alias":"private@example.invalid","plan":"plus","windows":[{{"duration_mins":300,"used":20,"resets_at":1000}}]}},{{"email":"beta@example.invalid"}}],"settings":{{"task_continuation":{}}}}}"#,
+            self.resume
+        )).unwrap()
+    }
+    fn switch(&mut self, email: &str) -> Json {
+        assert_eq!(email, "beta@example.invalid");
+        self.writes += 1;
+        Json::parse(r#"{"ok":true,"accepted":true}"#).unwrap()
+    }
+    fn set_resume(&mut self, enabled: bool) -> Option<bool> {
+        if !self.mismatch {
+            self.resume = enabled;
+        }
+        Some(self.resume)
+    }
+}
+fn data(response: &Response) -> Json {
+    Json::parse_bytes(&response.body).unwrap()
+}
+fn appliance() -> Mobile {
+    let mut state = Mobile::new([77; 32]);
+    state.enabled = true;
+    state
+}
+
+#[test]
+fn service_routes_management_actions_through_bridge_dispatch() {
+    let mut service = nx_desktop::service::Service::new();
+    let mut action = |name, data| {
+        service
+            .dispatch("remote_connection", &[Json::from(name), data])
+            .unwrap()
+    };
+    assert_eq!(action("status", Json::Null).bool_at("enabled"), Some(false));
+    assert_eq!(action("enter", Json::Null).bool_at("enabled"), Some(true));
+    assert_eq!(action("recheck", Json::Null).bool_at("enabled"), Some(true));
+    assert_eq!(
+        action("pair", Json::parse(r#"{"mode":"relay"}"#).unwrap()).str_at("error"),
+        Some("route_unavailable")
+    );
+    for name in ["close", "clear", "stop"] {
+        assert_eq!(action(name, Json::Null).str_at("error"), Some(""));
+    }
+    for name in ["rename", "revoke", "allow", "deny"] {
+        assert!(action(name, Json::Null)
+            .str_at("error")
+            .is_some_and(|error| !error.is_empty()));
+    }
+    let url = Json::parse(r#"{"relay_url":"https://relay.example.invalid"}"#).unwrap();
+    assert_eq!(
+        action("configure-relay", url).str_at("relay_url"),
+        Some("https://relay.example.invalid")
+    );
+    assert!(action("configure-private", Json::Null)
+        .get("private")
+        .unwrap()
+        .is_null());
+    assert_eq!(action("toggle", Json::Null).bool_at("enabled"), Some(false));
+}
+fn request(state: &mut Mobile, desktop: &mut FixtureDesktop, raw: &str, now: u64) -> Response {
+    match Request::read(&mut raw.as_bytes()) {
+        Ok(packet) => handle(
+            state,
+            desktop,
+            &packet,
+            Direct {
+                mode: Mode::Wifi,
+                origin: ORIGIN,
+                peer: "127.0.0.1",
+            },
+            now,
+        ),
+        Err(code) => Response::error(code),
+    }
+}
+fn get(path: &str, headers: &str) -> String {
+    format!("GET {path} HTTP/1.1\r\nHost: {HOST}\r\n{headers}\r\n")
+}
+fn post(path: &str, headers: &str, json: &str) -> String {
+    format!("POST {path} HTTP/1.1\r\nHost: {HOST}\r\nOrigin: {ORIGIN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}\r\n{json}", json.len())
+}
+fn cookie(response: &Response, mode: Mode) -> String {
+    let mut output = Vec::new();
+    response.write(&mut output, mode).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.contains("Cache-Control: no-store"));
+    let value = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Set-Cookie: "))
+        .unwrap();
+    assert!(value.contains("Path=/v2; HttpOnly; SameSite=Strict; Max-Age=34560000"));
+    format!("Cookie: {}\r\n", value.split(';').next().unwrap())
+}
+fn pair(state: &mut Mobile, desktop: &mut FixtureDesktop) -> (String, String) {
+    let ticket = state.issue(Mode::Wifi, ORIGIN, None, 100).unwrap();
+    let first = request(
+        state,
+        desktop,
+        &post("/v2/pair", "", &format!(r#"{{"ticket":"{ticket}"}}"#)),
+        101,
+    );
+    assert_eq!(first.code, 202);
+    let proof = data(&first);
+    assert_eq!(proof.as_object().unwrap().len(), 2);
+    let poll = post("/v2/pair", "", &proof.to_compact().unwrap());
+    let pending = request(state, desktop, &poll, 102);
+    assert_eq!(pending.code, 202);
+    assert_eq!(data(&pending).as_object().unwrap().len(), 1);
+    assert!(state.decide(proof.str_at("id").unwrap(), true, true, 103));
+    let paired = request(state, desktop, &poll, 104);
+    assert_eq!(paired.code, 200);
+    assert_eq!(paired.body, br#"{"ok":true}"#);
+    let cookie = cookie(&paired, Mode::Wifi);
+    let session = request(state, desktop, &get("/v2/session", &cookie), 105);
+    assert_eq!(session.code, 200);
+    let session = data(&session);
+    assert_eq!(session.as_object().unwrap().len(), 6);
+    assert_eq!(session.str_at("route"), Some("wifi"));
+    assert_eq!(session.bool_at("write"), Some(true));
+    (cookie, session.str_at("csrf").unwrap().to_owned())
+}
+
+#[test]
+fn http_pair_status_revision_and_write_routes() {
+    let mut state = appliance();
+    let mut desktop = FixtureDesktop::default();
+    let (cookie, csrf) = pair(&mut state, &mut desktop);
+    let route = get("/v2/status", &cookie);
+    let first = request(&mut state, &mut desktop, &route, 106);
+    assert_eq!(first.code, 200);
+    let printable = std::str::from_utf8(&first.body).unwrap();
+    assert!(!printable.contains("example.invalid"));
+    let status = data(&first);
+    assert_eq!(status.as_object().unwrap().len(), 14);
+    let revision = status.int_at("revision").unwrap();
+    assert_eq!(
+        data(&request(&mut state, &mut desktop, &route, 110)).int_at("revision"),
+        Some(revision)
+    );
+    let accounts = status.get("accounts").unwrap().as_array().unwrap();
+    let id = accounts[1].str_at("id").unwrap();
+    assert_eq!(id.len(), 16);
+    let auth = format!("{cookie}X-NX-CSRF: {csrf}\r\n");
+    let switch = |revision, request_id| {
+        post(
+            "/v2/accounts/switch",
+            &auth,
+            &format!(r#"{{"id":"{id}","revision":{revision},"requestId":"{request_id}"}}"#),
+        )
+    };
+    assert_eq!(
+        request(
+            &mut state,
+            &mut desktop,
+            &switch(revision ^ 1, "stale-rev"),
+            111
+        )
+        .code,
+        409
+    );
+    let switched = request(
+        &mut state,
+        &mut desktop,
+        &switch(revision, "first-switch"),
+        112,
+    );
+    assert_eq!(switched.code, 200);
+    assert_eq!(data(&switched).bool_at("accepted"), Some(true));
+    let toggle = post("/v2/resume/toggle", &auth, r#"{"enabled":true}"#);
+    assert_eq!(
+        request(&mut state, &mut desktop, &toggle, 113).body,
+        br#"{"ok":true,"enabled":true}"#
+    );
+    assert_eq!(
+        request(
+            &mut state,
+            &mut desktop,
+            &switch(revision, "first-switch"),
+            114
+        )
+        .body,
+        switched.body
+    );
+    assert_eq!(desktop.writes, 1);
+    desktop.mismatch = true;
+    let toggle = post("/v2/resume/toggle", &auth, r#"{"enabled":false}"#);
+    assert_eq!(request(&mut state, &mut desktop, &toggle, 115).code, 409);
+}
+
+#[test]
+fn http_rejection_matrix_and_assets() {
+    let mut state = appliance();
+    let mut desktop = FixtureDesktop::default();
+    let (cookie, _) = pair(&mut state, &mut desktop);
+    let invalid = [
+        (get("/v2/status", "").replace(HOST, "bad.invalid"), 403),
+        (get("/v2/status", "Origin: https://bad.invalid\r\n"), 403),
+        (get("/v2/status", "Cookie: a=b\r\nCookie: c=d\r\n"), 400),
+        (get("/v2/status", ""), 403),
+        (get("/v2/status", "Transfer-Encoding: chunked\r\n"), 400),
+        (get("/v2/status", "X-Forwarded-For: 127.0.0.1\r\n"), 403),
+        (get("/v2/status?", &cookie), 400),
+        (get("/v2/control", &cookie), 403),
+        (get("/missing", ""), 404),
+        (
+            post("/v2/resume/toggle", &cookie, r#"{"enabled":true}"#),
+            403,
+        ),
+        (
+            post(
+                "/v2/resume/toggle",
+                &format!("{cookie}X-NX-CSRF: wrong\r\n"),
+                r#"{"enabled":true}"#,
+            ),
+            403,
+        ),
+        (post("/v2/pair", "", &"x".repeat(8193)), 413),
+        (post("/v2/pair", "", "[]"), 400),
+        (
+            post("/v2/pair", "", "{}").replace("application/json", "text/plain"),
+            415,
+        ),
+        (get("/v2/pair", ""), 405),
+    ];
+    for (raw, code) in invalid {
+        assert_eq!(
+            request(&mut state, &mut desktop, &raw, 106).code,
+            code,
+            "{raw:.200}"
+        );
+    }
+    let ticket = state.issue(Mode::Wifi, ORIGIN, None, 106).unwrap();
+    let raw = post("/v2/pair", "", &format!(r#"{{"ticket":"{ticket}"}}"#));
+    assert_eq!(request(&mut state, &mut desktop, &raw, 226).code, 403);
+    let html = request(&mut state, &mut desktop, &get("/", ""), 226);
+    assert_eq!(html.code, 200);
+    let html = std::str::from_utf8(&html.body).unwrap();
+    for forbidden in ["pywebview", "__NXV__", "__SRI_"] {
+        assert!(!html.contains(forbidden));
+    }
+    assert_eq!(
+        request(&mut state, &mut desktop, &get("/app.js", ""), 226).code,
+        409
+    );
+    let version = nx_desktop::mobile_http::asset_version();
+    assert_eq!(
+        request(
+            &mut state,
+            &mut desktop,
+            &get(&format!("/app.js?v={version}"), ""),
+            226
+        )
+        .code,
+        200
+    );
+}
+
+#[test]
+fn loopback_channel_upgrade_requires_csrf_and_revokes_live_connections() {
+    let mut state = appliance();
+    let mut desktop = FixtureDesktop::default();
+    let (cookie, csrf) = pair(&mut state, &mut desktop);
+    let listener = Listener::bind(
+        Mode::Private,
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+        Ipv4Addr::LOCALHOST,
+        32,
+        "",
+    )
+    .unwrap();
+    for (path, valid) in [
+        ("/v2/control", true),
+        ("/v2/frames", false),
+        ("/v2/frames", true),
+    ] {
+        let mut client = TcpStream::connect(listener.addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let headers = format!("{cookie}Origin: {ORIGIN}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Extensions: permessage-deflate\r\n");
+        let raw = get(path, &headers);
+        let response = request(&mut state, &mut desktop, &raw, 110);
+        assert_eq!(response.code, 101);
+        assert_eq!(request(&mut state, &mut desktop, &raw, 110).code, 403);
+        let worker = std::thread::spawn(move || response.serve(server, Mode::Wifi));
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            client.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head = std::str::from_utf8(&head).unwrap();
+        assert!(head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+        assert!(!head.contains("Extensions"));
+        let csrf = if valid { csrf.as_str() } else { "wrong" };
+        send(
+            &mut client,
+            1,
+            format!(r#"{{"csrf":"{csrf}"}}"#).as_bytes(),
+            true,
+        )
+        .unwrap();
+        let mut frames = Frames::new(false, 8192);
+        if valid {
+            if path == "/v2/control" {
+                let frame = frames
+                    .recv(&mut client, Instant::now() + Duration::from_secs(2))
+                    .unwrap();
+                assert_eq!(
+                    Json::parse_bytes(&frame.body).unwrap().str_at("type"),
+                    Some("list")
+                );
+            }
+            send(&mut client, 1, br#"{"type":"ping"}"#, true).unwrap();
+            assert_eq!(
+                frames
+                    .recv(&mut client, Instant::now() + Duration::from_secs(2))
+                    .unwrap()
+                    .body,
+                br#"{"type":"pong"}"#
+            );
+            state.revoke_control();
+        }
+        assert_eq!(
+            frames
+                .recv(&mut client, Instant::now() + Duration::from_secs(2))
+                .unwrap()
+                .opcode,
+            8
+        );
+        worker.join().unwrap().unwrap();
+    }
+}
+#[cfg(windows)]
+mod relay {
+    use super::*;
+    use nx_desktop::relay_client::{encode, Client, FileCounters, LoopbackWire, Slot, Wire};
+    use nx_relay::{Config, Relay};
+    use std::{fs, net::SocketAddr, path::PathBuf};
+
+    const ORIGIN: &str = "https://relay.example.invalid";
+    const HOST: &str = "relay.example.invalid";
+
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct Phone<'a> {
+        addr: SocketAddr,
+        host: &'a str,
+        slot: &'a Slot,
+        cookie: String,
+    }
+    impl Phone<'_> {
+        fn exchange(&mut self, path: &str, boxed: &str) -> (u16, Vec<u8>) {
+            let addr = self.addr;
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(6)))
+                .unwrap();
+            let target = format!("/h/{}/{}{}", self.host, self.slot.name(), path);
+            let post = matches!(
+                path,
+                "/v2/pair" | "/v2/accounts/switch" | "/v2/resume/toggle"
+            );
+            let mut extra = String::new();
+            if !self.cookie.is_empty() {
+                extra = format!("Cookie: {}\r\n", self.cookie);
+            }
+            if post {
+                let body = nx_relay::crypto::base64url_decode(boxed).unwrap();
+                write!(stream, "POST {target} HTTP/1.1\r\nHost: {HOST}\r\nOrigin: {ORIGIN}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n", body.len()).unwrap();
+                stream.write_all(&body).unwrap();
+            } else {
+                write!(stream, "GET {target} HTTP/1.1\r\nHost: {HOST}\r\nOrigin: {ORIGIN}\r\nSec-Fetch-Site: same-origin\r\nX-NX-Box: {boxed}\r\n{extra}Connection: close\r\n\r\n").unwrap();
+            }
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).unwrap();
+            let split = bytes
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .unwrap();
+            let header = std::str::from_utf8(&bytes[..split]).unwrap();
+            let code = header.split_whitespace().nth(1).unwrap().parse().unwrap();
+            if let Some(cookie) = header.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("set-cookie")
+                    .then(|| value.trim().split(';').next().unwrap())
+            }) {
+                self.cookie = cookie.into();
+            }
+            let mut body = &bytes[split + 4..];
+            if header
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("transfer-encoding: chunked"))
+            {
+                let mut decoded = Vec::new();
+                loop {
+                    let end = body
+                        .windows(2)
+                        .position(|window| window == b"\r\n")
+                        .unwrap();
+                    let size =
+                        usize::from_str_radix(std::str::from_utf8(&body[..end]).unwrap(), 16)
+                            .unwrap();
+                    if size == 0 {
+                        break;
+                    }
+                    body = &body[end + 2..];
+                    decoded.extend_from_slice(&body[..size]);
+                    body = &body[size + 2..];
+                }
+                return (code, decoded);
+            }
+            (code, body.to_vec())
+        }
+    }
+
+    fn payload(data: Json, csrf: Option<&str>, challenge: Option<&str>) -> Json {
+        Json::Array(vec![
+            data,
+            csrf.map_or(Json::Null, Json::from),
+            challenge.map_or(Json::Null, Json::from),
+        ])
+    }
+
+    struct Host {
+        client: Client<FileCounters>,
+        wire: LoopbackWire,
+        state: Mobile,
+        desktop: FixtureDesktop,
+    }
+    impl Host {
+        fn exchange(&mut self, phone: &mut Phone<'_>, path: &str, boxed: &str) -> (u16, Vec<u8>) {
+            std::thread::scope(|scope| {
+                let request = scope.spawn(|| phone.exchange(path, boxed));
+                assert!(self
+                    .client
+                    .service_one(&mut self.wire, &mut self.state, &mut self.desktop, 101)
+                    .unwrap());
+                request.join().unwrap()
+            })
+        }
+
+        fn call(
+            &mut self,
+            phone: &mut Phone<'_>,
+            path: &str,
+            seq: u64,
+            request: Json,
+        ) -> (u16, Json) {
+            let nonce = [seq as u8; 16];
+            let boxed = phone.slot.seal_request(path, seq, nonce, &request).unwrap();
+            let (code, body) = self.exchange(phone, path, &boxed);
+            let decoded = phone
+                .slot
+                .open_response(path, seq, nonce, code, &encode(&body))
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "relay response {path} seq={seq} status={code} bytes={}",
+                        body.len()
+                    )
+                });
+            (code, decoded)
+        }
+    }
+
+    #[test]
+    fn encrypted_roundtrip_against_nx_relay() {
+        let dir = Temp(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "nx-mobile-relay-{}",
+            nx_relay::crypto::random_base64url(10)
+        )));
+        let public = dir.0.join("public");
+        fs::create_dir_all(&public).unwrap();
+        for asset in nx_desktop::assets::mobile_assets() {
+            fs::write(public.join(asset.name), asset.bytes).unwrap();
+        }
+        let host = encode(&[11; 16]);
+        let secret = [22; 32];
+        let allow = dir.0.join("hosts.json");
+        fs::write(
+            &allow,
+            format!(
+                r#"{{"{host}":"{}"}}"#,
+                encode(&nx_relay::crypto::sha256(&secret))
+            ),
+        )
+        .unwrap();
+        let mut relay =
+            Relay::bind(Config::new(ORIGIN, &allow, &public, "127.0.0.1", 0).unwrap()).unwrap();
+        let addr = relay.local_addr();
+        let counters = dir.0.join("counter.json");
+        let mut client = Client::new(ORIGIN.into(), host.clone(), FileCounters(counters.clone()));
+        let mut wire = LoopbackWire::connect(addr, ORIGIN).unwrap();
+        client.authenticate(&mut wire, &encode(&secret)).unwrap();
+        let names = [encode(&[31; 16]), encode(&[32; 16])];
+        let slot = |name| Slot::new(ORIGIN, &host, name, [42; 32], [53; 32]).unwrap();
+        let slots = [slot(&names[0]), slot(&names[1])];
+        let golden = slots[0]
+            .seal_request(
+                "/v2/status",
+                7,
+                [7; 16],
+                &payload(Json::parse("{}").unwrap(), None, None),
+            )
+            .unwrap();
+        // Independent Node.js HKDF/AES-GCM result for these fixture inputs.
+        assert_eq!(
+            golden,
+            "AAAAAAAAAAcHBwcHBwcHBwcHBwcHBwcH5rs3YgVA5PV2Yl4NHPQRwFrMI7PYKx_u1juvAIFO"
+        );
+        for name in &names {
+            wire.send(&client.bind(slot(name), 120).unwrap()).unwrap();
+            assert_eq!(
+                wire.recv().unwrap().unwrap().as_array().unwrap()[0].as_str(),
+                Some("bound")
+            );
+        }
+        let mut state = appliance();
+        let ticket = state
+            .issue(Mode::Relay, ORIGIN, Some(names[0].clone()), 100)
+            .unwrap();
+        client.unlocked(true, &mut state);
+        let mut carrier = Host {
+            client,
+            wire,
+            state,
+            desktop: FixtureDesktop::default(),
+        };
+        let mut phone = Phone {
+            addr,
+            host: &host,
+            slot: &slots[0],
+            cookie: String::new(),
+        };
+        let (code, proof) = carrier.call(
+            &mut phone,
+            "/v2/pair",
+            1,
+            payload(Json::object([("ticket", Json::from(ticket))]), None, None),
+        );
+        assert_eq!(code, 202);
+        assert!(carrier
+            .state
+            .decide(proof.str_at("id").unwrap(), true, true, 101));
+        assert_eq!(
+            carrier
+                .call(&mut phone, "/v2/pair", 2, payload(proof, None, None))
+                .0,
+            200
+        );
+        let (code, session) = carrier.call(
+            &mut phone,
+            "/v2/session",
+            3,
+            payload(Json::parse("{}").unwrap(), None, None),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(session.str_at("route"), Some("relay"));
+        let (code, status) = carrier.call(
+            &mut phone,
+            "/v2/status",
+            4,
+            payload(Json::parse("{}").unwrap(), None, None),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(status.bool_at("ok"), Some(true));
+        let args = || {
+            payload(
+                Json::parse(r#"{"enabled":true}"#).unwrap(),
+                session.str_at("csrf"),
+                session.str_at("challenge"),
+            )
+        };
+        assert_eq!(
+            carrier.call(&mut phone, "/v2/resume/toggle", 5, args()).0,
+            200
+        );
+        assert_eq!(
+            carrier.call(&mut phone, "/v2/resume/toggle", 6, args()).0,
+            403
+        );
+        let replay = slots[0]
+            .seal_request(
+                "/v2/status",
+                4,
+                [4; 16],
+                &payload(Json::parse("{}").unwrap(), None, None),
+            )
+            .unwrap();
+        assert_ne!(carrier.exchange(&mut phone, "/v2/status", &replay).0, 200);
+        let stale = slots[0]
+            .seal_request(
+                "/v2/status",
+                5,
+                [19; 16],
+                &payload(Json::parse("{}").unwrap(), None, None),
+            )
+            .unwrap();
+        assert_ne!(carrier.exchange(&mut phone, "/v2/status", &stale).0, 200);
+        assert_eq!(
+            Json::parse_bytes(&fs::read(&counters).unwrap())
+                .unwrap()
+                .int_at(&names[0]),
+            Some(6)
+        );
+        let mut other = Phone {
+            addr,
+            host: &host,
+            slot: &slots[1],
+            cookie: phone.cookie.clone(),
+        };
+        let changed = slots[0]
+            .seal_request(
+                "/v2/status",
+                7,
+                [7; 16],
+                &payload(Json::parse("{}").unwrap(), None, None),
+            )
+            .unwrap();
+        assert_ne!(carrier.exchange(&mut other, "/v2/status", &changed).0, 200);
+        assert_eq!(
+            carrier
+                .call(
+                    &mut other,
+                    "/v2/status",
+                    7,
+                    payload(Json::parse("{}").unwrap(), None, None)
+                )
+                .0,
+            403
+        );
+        let epoch = carrier.state.epoch();
+        relay.shutdown();
+        assert!(!matches!(
+            carrier.client.service_one(
+                &mut carrier.wire,
+                &mut carrier.state,
+                &mut carrier.desktop,
+                102
+            ),
+            Ok(true)
+        ));
+        assert_ne!(carrier.state.epoch(), epoch);
+    }
+}
