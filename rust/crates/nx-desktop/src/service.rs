@@ -64,6 +64,11 @@ pub const IMPLEMENTED_METHODS: &[&str] = &[
     "open_resume_task",
     "mark_resume_seen",
     "clear_resume_history",
+    "check_update",
+    "download_update",
+    "cancel_update_download",
+    "install_update",
+    "uninstall_app",
 ];
 
 /// Bridge API actions that drive remote control or mutate the live session /
@@ -328,6 +333,7 @@ pub struct Service {
     recovery_needed: bool,
     pauses: PauseHandle,
     switching: bool,
+    updates: Option<std::cell::RefCell<crate::update_state::Updates>>,
 }
 
 impl Default for Service {
@@ -369,6 +375,7 @@ impl Service {
             recovery_needed: false,
             pauses: PauseHandle::default(),
             switching: false,
+            updates: None,
         }
     }
 
@@ -394,6 +401,102 @@ impl Service {
         store.protect().map_err(|error| error.0)?;
         let _ = crate::vault_store::recover_transaction(&store);
         Ok(Self::with_ports(ports).with_store(store))
+    }
+
+    pub fn with_maintenance(
+        mut self,
+        executable: std::path::PathBuf,
+        source: std::sync::Arc<dyn crate::updater::ReleaseSource>,
+    ) -> Self {
+        self.updates = Some(std::cell::RefCell::new(crate::update_state::Updates::new(
+            executable, source,
+        )));
+        self
+    }
+
+    fn update_snapshot(&self) -> Json {
+        self.updates.as_ref().map_or_else(
+            || {
+                Json::object([
+                    ("status", Json::from("idle")),
+                    ("current", Json::from(PRODUCT_VERSION)),
+                    ("installable", Json::Bool(false)),
+                    ("message", Json::from("")),
+                    ("progress", Json::Int(0)),
+                ])
+            },
+            |updates| {
+                let mut updates = updates.borrow_mut();
+                updates.tick(self.ports.clock.now_unix(), !self.quitting);
+                updates.snapshot()
+            },
+        )
+    }
+
+    fn maintenance_action(&mut self, method: &str, args: &[Json]) -> Json {
+        let operations_active = self.active_operations() != 0;
+        let Some(updates) = &mut self.updates else {
+            return error_result("maintenance_unavailable");
+        };
+        if self.quitting {
+            return error_result("maintenance_in_progress");
+        }
+        let updates = updates.get_mut();
+        updates.tick(self.ports.clock.now_unix(), false);
+        let quit = || {
+            self.ports
+                .ui
+                .quit()
+                .map_err(|error| std::io::Error::other(format!("{error:?}")))
+        };
+        let applying = matches!(method, "install_update" | "uninstall_app");
+        if applying
+            && (self.switching
+                || self.login_flow.is_some()
+                || self.recovery_needed
+                || updates.busy()
+                || operations_active)
+        {
+            return error_result("operation_in_progress");
+        }
+        let keep = match args.first() {
+            Some(Json::Bool(keep)) => *keep,
+            None => true,
+            _ => return error_result("invalid_arguments"),
+        };
+        let previous_pause = (
+            self.pauses.continuation_paused(),
+            self.pauses.remote_input_paused(),
+        );
+        if applying {
+            self.pauses.set_continuation_paused(true);
+            self.pauses.set_remote_input_paused(true);
+        }
+        let result = match method {
+            "check_update" => updates.start(true),
+            "download_update" => updates.start(false),
+            "cancel_update_download" => {
+                updates.cancel();
+                Ok(())
+            }
+            "install_update" => updates.install(quit),
+            "uninstall_app" => crate::uninstaller::prepare(&updates.executable, keep, quit),
+            _ => return error_result("unknown_method"),
+        };
+        match result {
+            Ok(()) => {
+                self.quitting = applying;
+                self.bump_revision();
+                Json::object([("ok", Json::Bool(true)), ("accepted", Json::Bool(true))])
+            }
+            Err(error) => {
+                if applying {
+                    self.pauses.set_continuation_paused(previous_pause.0);
+                    self.pauses.set_remote_input_paused(previous_pause.1);
+                }
+                error_result(&error.to_string())
+            }
+        }
     }
 
     pub fn store(&self) -> Option<&Store> {
@@ -565,16 +668,7 @@ impl Service {
                 "login_result",
                 self.login_result.clone().unwrap_or(Json::Null),
             ),
-            (
-                "update",
-                Json::object([
-                    ("status", Json::from("idle")),
-                    ("current", Json::from(PRODUCT_VERSION)),
-                    ("installable", Json::Bool(false)),
-                    ("message", Json::from("")),
-                    ("progress", Json::Int(0)),
-                ]),
-            ),
+            ("update", self.update_snapshot()),
             ("last_error", Json::Null),
             ("last_result", Json::Null),
             ("recent_results", Json::Array(Vec::new())),
@@ -846,7 +940,18 @@ impl Service {
         if REMOTE_CONTROL_METHODS.contains(&method) && self.remote_input_gate().is_err() {
             return Ok(Self::remote_input_paused_result());
         }
+        if self.quitting
+            && self.pauses.continuation_paused()
+            && !matches!(method, "get_data" | "get_diagnostics")
+        {
+            return Ok(error_result("maintenance_in_progress"));
+        }
         match method {
+            "check_update"
+            | "download_update"
+            | "cancel_update_download"
+            | "install_update"
+            | "uninstall_app" => Ok(self.maintenance_action(method, args)),
             "get_data" => {
                 let initial = match args.first() {
                     None => false,

@@ -796,3 +796,12 @@ mod win32 {
         }
     }
 }
+
+impl crate::updater::Readiness for DynamicWebView2Host {
+    fn window_ready(&mut self, _timeout: std::time::Duration) -> std::io::Result<bool> {
+        Ok(false)
+    }
+    fn bridge_and_app_ready(&mut self, _timeout: std::time::Duration) -> std::io::Result<bool> {
+        Ok(false)
+    }
+}
