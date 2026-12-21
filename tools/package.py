@@ -8,7 +8,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'src'))
-from nx.version import APP_VERSION
+from desktop_version import DESKTOP_VERSION as APP_VERSION
 RELAY = tuple('tools/nx-relay/'+name for name in (
     'server.mjs','package.json','package-lock.json','README.md','install.sh',
     'nx-relay.service','Caddyfile.example','nginx.example'))

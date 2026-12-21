@@ -149,7 +149,7 @@ window.NXViews.update = c => {
   const contextMessage=hasNotes?(status==='error'?u.message:status==='ready'&&blocked?'请完成登录、切号或任务接续后更新。':u.installable===false?'内置更新仅适用于独立 EXE':status==='ready'?'已通过校验':''):'';
   return {title:'版本更新',cls:'update-body',
     body:`<section class="update-identity">${c.brandMark('update-mark')}<h3 class="update-brand">ChatGPTnx</h3><p class="update-version">当前版本 ${esc(data.version||window.NX_CONFIG.version)}</p>
-      <button class="control control--large update-github" data-action="open-github" title="github.com/LUMIAO9527/ChatGPTnx">${icon('github')}<span>GitHub 项目</span>${icon('external')}</button></section>
+      <button class="control control--large update-github" data-action="open-github" title="github.com/luirai/ChatGPTnx">${icon('github')}<span>GitHub 项目</span>${icon('external')}</button></section>
       <section class="update-state" aria-live="polite"><h3 class="update-message">${esc(stateTitle)}</h3>
       <div class="update-release" data-disclosure="update-notes"><div id="update-description" class="update-description">${versionEntry}</div>
       <div id="update-notes-body" class="update-notes-body" tabindex="0" role="region" aria-label="更新内容" ${notesOpen?'':'hidden'}>${esc(u.notes||'')}</div></div>

@@ -1,6 +1,6 @@
 # ChatGPTnx v2.4.0 全 Rust 架构
 
-工作区使用 Rust 2021 和标准库（无第三方 crate 依赖），所有 crate 均可独立于桌面程序运行测试。v2.4.0 的目标是单一原生架构替换 Python + C++ + C# + Node + PowerShell。桌面版本由 `crates/nx-desktop/Cargo.toml` 定义，旧版 Python 保留在 v2.3.2。
+工作区使用 Rust 2021 和标准库（无第三方 crate 依赖），所有 crate 均可独立于桌面程序运行测试。v2.4.0 桌面程序使用 Rust 和内嵌的 WebView2 界面。桌面版本由 `crates/nx-desktop/Cargo.toml` 定义，旧版 Python 保留在 v2.3.2。
 
 ## Crate 地图
 
@@ -20,7 +20,7 @@
 
 ## Windows 桌面构建
 
-Windows x64 MSVC 单文件构建使用 Microsoft.Web.WebView2 1.0.3856.49。将环境变量 `NX_WEBVIEW2_LIB` 指向该 NuGet 包内 `build/native/x64/WebView2LoaderStatic.lib` 的绝对路径，再执行 `cargo build --locked --offline -p nx-desktop --release`。构建脚本会校验加载器的 SHA-256。未指定静态库时，开发版从程序目录或系统目录加载 `WebView2Loader.dll`。两种模式都需要已安装的 WebView2 Runtime。
+安装 Rust x64 MSVC 工具链和 Windows 10 或 11 SDK，必要时将 `NX_RC` 指向 x64 目录的 `rc.exe`。单文件构建使用 Microsoft.Web.WebView2 1.0.3856.49。将环境变量 `NX_WEBVIEW2_LIB` 指向该 NuGet 包内 `build/native/x64/WebView2LoaderStatic.lib` 的绝对路径，再执行 `cargo build --locked --offline -p nx-desktop --release`。构建脚本会校验加载器的 SHA-256。未指定静态库时，开发版从程序目录或系统目录加载 `WebView2Loader.dll`。两种模式都需要已安装的 WebView2 Runtime。
 
 隔离窗口测试要求 `NX_PANEL_FIXTURE` 指向 D 盘任务工作区下的专用测试目录。动态模式还需在该目录放置相同版本的加载器 DLL。执行 `cargo test --locked --offline -p nx-desktop --lib private_panel_round_trip -- --ignored --test-threads=1`，测试使用独立的 InPrivate 配置和空数据服务，验证页面握手、请求应答、并发限制及外部导航拦截。
 

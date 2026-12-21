@@ -2,7 +2,7 @@
 from pathlib import Path
 import argparse
 import json
-from build import ROOT, panel, APP_VERSION, CONFIG, ui_source_digest
+from build import ROOT, panel, DESKTOP_VERSION as APP_VERSION, CONFIG, ui_source_digest
 from screen_catalog import CASES, NATIVE_SURFACES
 
 def js(value):

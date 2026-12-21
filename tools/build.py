@@ -18,6 +18,7 @@ RESOURCES = BUILD_ROOT / 'resources'
 sys.path.insert(0, str(ROOT / 'src'))
 from nx.design import PANEL_CONFIG as CONFIG
 from nx.version import APP_VERSION
+from desktop_version import DESKTOP_VERSION
 from nx.account_meta import ALIAS_LIMIT
 from screen_catalog import CASES
 
@@ -44,7 +45,7 @@ def ui_source_digest():
 
 
 def panel(*, demo=False, proposal=None):
-    cfg = {**CONFIG, 'demo': demo, 'version': APP_VERSION, 'limits': {'alias': ALIAS_LIMIT}}
+    cfg = {**CONFIG, 'demo': demo, 'version': DESKTOP_VERSION if demo else APP_VERSION, 'limits': {'alias': ALIAS_LIMIT}}
     width,height=CONFIG['sizes']['home']
     if proposal: raise ValueError('Only the maintained product layout is supported')
     css = f':root{{--panel-width:{width}px;--panel-height:{height}px;--list-page-size:{CONFIG["list_page_size"]};}}\n'+ '\n'.join((UI / name).read_text(encoding='utf-8') for name in STYLES)

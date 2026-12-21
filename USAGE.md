@@ -2,7 +2,9 @@
 
 ## 安装与更新
 
-ChatGPTnx 需要 64 位 Windows 10 或 11、已登录的 ChatGPT 桌面应用、.NET Framework 4.6.2 或更新版本，以及 WebView2 Runtime。 [下载 ChatGPTnx](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest) · [.NET Framework](https://dotnet.microsoft.com/download/dotnet-framework) · [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
+ChatGPTnx 需要 64 位 Windows 10 或 11、已登录的 ChatGPT 桌面应用和 WebView2 Runtime。 [下载 ChatGPTnx](https://github.com/luirai/ChatGPTnx/releases/latest) · [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
+
+从 2.3.2 或更早版本升级时，先从托盘退出旧版，下载新版并仅替换原目录中的 `ChatGPTnx.exe`。
 
 首次运行时选择程序文件夹。可使用推荐的 D:\ChatGPTnx、点击位置卡片选择其他文件夹，或点「继续使用当前位置」。从 Windows 托盘打开面板，右键托盘图标退出程序。
 
@@ -122,7 +124,7 @@ Wi-Fi 使用明文 HTTP。同网人员可能读取或篡改页面、输入和画
 
 ### 恢复旧版账号格式
 
-使用原 Windows 用户，从托盘退出 ChatGPTnx。解压源码包后，在源码目录打开 PowerShell，将程序目录中的快照转换为旧版可读的 JSON。 [源码包](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest)
+使用原 Windows 用户，从托盘退出 ChatGPTnx。解压源码包后，在源码目录打开 PowerShell，将程序目录中的快照转换为旧版可读的 JSON。 [源码包](https://github.com/luirai/ChatGPTnx/releases/latest)
 
 ```powershell
 $runtimeDir = Read-Host "ChatGPTnx 运行目录的完整路径"
@@ -139,4 +141,4 @@ python -B tools/credential_recovery.py --home "$runtimeDir" --decrypt-for-rollba
 
 ## 离线演示
 
-打开版本随附的离线 HTML 或运行源码目录的 `preview.cmd`，可查看页面、切换浅深色并体验界面操作。 [下载离线演示](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest)
+打开版本随附的离线 HTML 或运行源码目录的 `preview.cmd`，可查看页面、切换浅深色并体验界面操作。 [下载离线演示](https://github.com/luirai/ChatGPTnx/releases/latest)

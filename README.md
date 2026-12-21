@@ -17,9 +17,9 @@
 <p><strong>从系统托盘查看账号额度、切换账号、接续任务，也能用手机控制电脑</strong></p>
 
 <p>
-  <a href="https://github.com/LUMIAO9527/ChatGPTnx/releases/latest/download/ChatGPTnx.exe"><b>下载 ChatGPTnx.exe</b></a>
+  <a href="https://github.com/luirai/ChatGPTnx/releases/latest/download/ChatGPTnx.exe"><b>下载 ChatGPTnx.exe</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/LUMIAO9527/ChatGPTnx/releases/latest">版本说明与离线演示</a>
+  <a href="https://github.com/luirai/ChatGPTnx/releases/latest">版本说明与离线演示</a>
   &nbsp;·&nbsp;
   <a href="USAGE.md">使用说明</a>
   &nbsp;·&nbsp;
@@ -46,9 +46,9 @@
 
 https://github.com/user-attachments/assets/e1d24f80-0716-4bba-a024-7058e5c0b2e0
 
-## 2.3.2 更新
+## 2.4.0 更新
 
-精简桌面与移动端的悬停提示，接续记录不再显示「剩余 X 次」。切号接续、持续控制和移动端配对沿用 2.3.1 的流程。
+ChatGPTnx 2.4.0 将 Windows 桌面端迁移到 Rust，修复了接续通知文字缺失和磨砂窗口圆角裁切不完整的问题，并改进了切号后对 Orca 和桌面端原任务的识别。从 2.3.2 或更早版本升级时，请先从托盘退出旧版，下载最新版 ChatGPTnx.exe 覆盖原目录中的同名文件，保留账号和数据目录。
 
 ## 核心能力
 
@@ -134,7 +134,7 @@ https://github.com/user-attachments/assets/e1d24f80-0716-4bba-a024-7058e5c0b2e0
 | :--- | :--- |
 | 操作系统 | Windows 10 / 11（64 位） |
 | 桌面客户端 | 已安装并登录与 ChatGPTnx 兼容的桌面应用 |
-| 运行时 | .NET Framework 4.6.2 或更高版本，以及 WebView2 Runtime |
+| 运行时 | WebView2 Runtime |
 
 ### 使用步骤
 
@@ -151,12 +151,14 @@ https://github.com/user-attachments/assets/e1d24f80-0716-4bba-a024-7058e5c0b2e0
 - **从源码构建**：
 
 ```cmd
-setup.cmd
-build.cmd
+cd rust
+cargo build --locked --release -p nx-desktop
 ```
+
+[单文件构建说明](rust/README.md#Windows-桌面构建)
 
 <div align="center">
 
-[下载最新版](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest) · [使用说明](USAGE.md) · [自托管云中继](tools/nx-relay/README.md) · [更新记录](CHANGELOG.md) · [离线演示](ChatGPTnx-v2.3.2.html) · [MIT 许可](LICENSE)
+[下载最新版](https://github.com/luirai/ChatGPTnx/releases/latest) · [使用说明](USAGE.md) · [自托管云中继](tools/nx-relay/README.md) · [更新记录](CHANGELOG.md) · [离线演示](ChatGPTnx-v2.4.0.html) · [MIT 许可](LICENSE)
 
 </div>

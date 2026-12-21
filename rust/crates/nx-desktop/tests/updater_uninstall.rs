@@ -51,7 +51,7 @@ impl ReleaseSource for Source {
     }
 }
 fn metadata(size: usize, hash: &str) -> HttpResponse {
-    response(200, format!(r#"{{"tag_name":"v3.0.1","draft":false,"prerelease":false,"assets":[{{"state":"uploaded","name":"ChatGPTnx.exe","size":{size},"digest":"sha256:{hash}","browser_download_url":"https://github.com/LUMIAO9527/ChatGPTnx/releases/download/v3.0.1/ChatGPTnx.exe"}}]}}"#).into_bytes())
+    response(200, format!(r#"{{"tag_name":"v3.0.1","draft":false,"prerelease":false,"assets":[{{"state":"uploaded","name":"ChatGPTnx.exe","size":{size},"digest":"sha256:{hash}","browser_download_url":"https://github.com/luirai/ChatGPTnx/releases/download/v3.0.1/ChatGPTnx.exe"}}]}}"#).into_bytes())
 }
 
 #[test]

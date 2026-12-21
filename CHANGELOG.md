@@ -1,6 +1,10 @@
 # 更新记录
 
-公开版本以 [GitHub Releases](https://github.com/LUMIAO9527/ChatGPTnx/releases) 为准。日期为本地时间（UTC+8）。
+公开版本以 [GitHub Releases](https://github.com/luirai/ChatGPTnx/releases) 为准。日期为本地时间（UTC+8）。
+
+## 2.4.0（2026-12-22）
+
+ChatGPTnx 2.4.0 将 Windows 桌面端迁移到 Rust，修复了接续通知文字缺失和磨砂窗口圆角裁切不完整的问题，并改进了切号后对 Orca 和桌面端原任务的识别。从 2.3.2 或更早版本升级时，请先从托盘退出旧版，下载最新版 ChatGPTnx.exe 覆盖原目录中的同名文件，保留账号和数据目录。
 
 ## 2.3.2（2026-12-21）
 

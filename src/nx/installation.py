@@ -22,7 +22,7 @@ def register_application(executable):
         for name,value in {'DisplayName':'ChatGPTnx','DisplayVersion':APP_VERSION,'Publisher':'LUMIAO9527',
                            'InstallLocation':str(executable.parent),'DisplayIcon':str(executable),
                            'UninstallString':f'"{executable}" --uninstall',
-                           'URLInfoAbout':'https://github.com/LUMIAO9527/ChatGPTnx'}.items():
+                           'URLInfoAbout':'https://github.com/luirai/ChatGPTnx'}.items():
             winreg.SetValueEx(key,name,0,winreg.REG_SZ,value)
         for name in ('NoModify','NoRepair'):winreg.SetValueEx(key,name,0,winreg.REG_DWORD,1)
 

@@ -23,7 +23,7 @@ from .storage import atomic_bytes
 from .credentials import assert_safe_path
 from .version import APP_VERSION
 
-REPOSITORY = 'LUMIAO9527/ChatGPTnx'
+REPOSITORY = 'luirai/ChatGPTnx'
 API = f'https://api.github.com/repos/{REPOSITORY}/releases/latest'
 MAX_DOWNLOAD = 150 * 1024 * 1024
 MAX_METADATA = 1024 * 1024

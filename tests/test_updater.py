@@ -16,7 +16,7 @@ def fixture_release(content, tag='v1.4'):
     return {'tag_name':tag,'draft':False,'prerelease':False,'body':'A <script>must stay plain text</script>',
             'assets':[{'name':'ChatGPTnx.exe','state':'uploaded','size':len(content),
                 'digest':'sha256:'+hashlib.sha256(content).hexdigest(),
-                'browser_download_url':f'https://github.com/LUMIAO9527/ChatGPTnx/releases/download/{tag}/ChatGPTnx.exe'}]}
+                'browser_download_url':f'https://github.com/luirai/ChatGPTnx/releases/download/{tag}/ChatGPTnx.exe'}]}
 
 
 class UpdateTests(unittest.TestCase):

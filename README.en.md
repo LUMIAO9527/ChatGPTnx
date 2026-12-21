@@ -17,9 +17,9 @@
 <p><strong>Track quotas, switch accounts, resume tasks from the system tray, and control your PC from a phone.</strong></p>
 
 <p>
-  <a href="https://github.com/LUMIAO9527/ChatGPTnx/releases/latest/download/ChatGPTnx.exe"><b>Download ChatGPTnx.exe</b></a>
+  <a href="https://github.com/luirai/ChatGPTnx/releases/latest/download/ChatGPTnx.exe"><b>Download ChatGPTnx.exe</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/LUMIAO9527/ChatGPTnx/releases/latest">Release Notes &amp; Offline Demo</a>
+  <a href="https://github.com/luirai/ChatGPTnx/releases/latest">Release Notes &amp; Offline Demo</a>
   &nbsp;·&nbsp;
   <a href="USAGE.md">User Guide (Chinese)</a>
   &nbsp;·&nbsp;
@@ -48,9 +48,9 @@ Chinese narration and subtitles.
 
 https://github.com/user-attachments/assets/e1d24f80-0716-4bba-a024-7058e5c0b2e0
 
-## What’s new in 2.3.2
+## What’s new in 2.4.0
 
-Desktop and mobile tooltips are shorter, and continuation records omit the remaining attempt count. Account switching, continuous control, and mobile pairing follow the 2.3.1 workflows.
+The Windows app now runs on Rust. This release restores progress text and smooth frosted window corners, and improves identification of interrupted tasks in Orca and the desktop app after account changes. To upgrade from 2.3.2 or earlier, quit the app from the tray and replace only ChatGPTnx.exe in its original folder.
 
 ## Key Capabilities
 
@@ -138,7 +138,7 @@ Enable **Automatic handoff** and **Task continuation** under **Settings → Hand
 | :--- | :--- |
 | Operating System | Windows 10 / 11 (64-bit) |
 | Desktop client | A supported desktop app with at least one signed-in account |
-| Runtimes | .NET Framework 4.6.2 or later and WebView2 Runtime |
+| Runtimes | WebView2 Runtime |
 
 ### Setup
 
@@ -155,12 +155,14 @@ Enable **Automatic handoff** and **Task continuation** under **Settings → Hand
 - **Build from Source**:
 
 ```cmd
-setup.cmd
-build.cmd
+cd rust
+cargo build --locked --release -p nx-desktop
 ```
+
+[Single-file build instructions](rust/README.md)
 
 <div align="center">
 
-[Latest Release](https://github.com/LUMIAO9527/ChatGPTnx/releases/latest) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Offline Demo](ChatGPTnx-v2.3.2.html) · [MIT License](LICENSE)
+[Latest Release](https://github.com/luirai/ChatGPTnx/releases/latest) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Offline Demo](ChatGPTnx-v2.4.0.html) · [MIT License](LICENSE)
 
 </div>

@@ -286,6 +286,68 @@ fn escape_inline_json(text: &str) -> String {
     output
 }
 
+fn desktop_resources(root: &Path, out: &Path, version: &str) {
+    if env::var("TARGET").as_deref() != Ok("x86_64-pc-windows-msvc") {
+        return;
+    }
+    println!("cargo:rerun-if-env-changed=NX_RC");
+    let rc = env::var_os("NX_RC")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let sdk = PathBuf::from(env::var_os("ProgramFiles(x86)")?).join("Windows Kits/10/bin");
+            fs::read_dir(sdk)
+                .ok()?
+                .flatten()
+                .map(|e| e.path().join("x64/rc.exe"))
+                .filter(|p| p.is_file())
+                .max()
+        })
+        .unwrap_or_else(|| PathBuf::from("rc.exe"));
+    let icon = root.join("src/assets/nx.ico");
+    println!("cargo:rerun-if-changed={}", icon.display());
+    fs::copy(icon, out.join("nx.ico")).expect("desktop icon");
+    let numbers = version.replace('.', ",");
+    let script = format!(
+        r#"1 ICON "nx.ico"
+1 VERSIONINFO
+FILEVERSION {numbers},0
+PRODUCTVERSION {numbers},0
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904B0"
+  BEGIN
+   VALUE "ProductName", "ChatGPTnx"
+   VALUE "FileDescription", "ChatGPTnx"
+   VALUE "OriginalFilename", "ChatGPTnx.exe"
+   VALUE "FileVersion", "{version}"
+   VALUE "ProductVersion", "{version}"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x0409, 1200
+ END
+END
+"#
+    );
+    fs::write(out.join("desktop.rc"), script).expect("desktop resources");
+    let status = std::process::Command::new(rc)
+        .current_dir(out)
+        .args(["/nologo", "/fo", "desktop.res", "desktop.rc"])
+        .status()
+        .expect("Windows SDK rc.exe");
+    if !status.success() {
+        fail("Windows resource compilation failed");
+    }
+    println!(
+        "cargo:rustc-link-arg-bin=ChatGPTnx={}",
+        out.join("desktop.res").display()
+    );
+}
+
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(nx_static_webview)");
     println!("cargo:rerun-if-env-changed=NX_WEBVIEW2_LIB");
@@ -328,6 +390,7 @@ fn main() {
     let account_meta_source = read_text(&account_meta_py, "account metadata");
 
     let version = env::var("CARGO_PKG_VERSION").expect("desktop package version");
+    desktop_resources(&root, &out_dir, &version);
     if version.is_empty() || version == "0.1.0" {
         fail(format!("refusing product version {version:?}"));
     }

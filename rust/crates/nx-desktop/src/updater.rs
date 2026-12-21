@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-pub(crate) const REPO: &str = "LUMIAO9527/ChatGPTnx";
-const API: &str = "https://api.github.com/repos/LUMIAO9527/ChatGPTnx/releases/latest";
+pub(crate) const REPO: &str = "luirai/ChatGPTnx";
+const API: &str = "https://api.github.com/repos/luirai/ChatGPTnx/releases/latest";
 pub const METADATA_LIMIT: usize = 1024 * 1024;
 pub const BINARY_LIMIT: usize = 150 * 1024 * 1024;
 pub const EXIT_TIMEOUT: Duration = Duration::from_secs(45);

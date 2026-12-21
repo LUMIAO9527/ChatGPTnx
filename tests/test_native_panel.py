@@ -187,7 +187,7 @@ class PanelTests(unittest.TestCase):
         bridge = desktop.Bridge(SimpleNamespace(), self.host)
         with patch.object(desktop.os, 'startfile', create=True) as open_url:
             self.assertTrue(bridge.open_github()['ok'])
-        open_url.assert_called_once_with('https://github.com/LUMIAO9527/ChatGPTnx')
+        open_url.assert_called_once_with('https://github.com/luirai/ChatGPTnx')
 
     def test_shape_also_works_without_dwm_library(self):
         del self.dlls.dwmapi

@@ -35,6 +35,19 @@ struct Msg {
 }
 #[link(name = "user32")]
 extern "system" {
+    fn CreatePopupMenu() -> Ptr;
+    fn AppendMenuW(menu: Ptr, flags: u32, id: usize, label: *const u16) -> i32;
+    fn TrackPopupMenu(
+        menu: Ptr,
+        flags: u32,
+        x: i32,
+        y: i32,
+        reserved: i32,
+        owner: Ptr,
+        rect: Ptr,
+    ) -> i32;
+    fn DestroyMenu(menu: Ptr) -> i32;
+    fn PostMessageW(hwnd: Ptr, msg: u32, w: usize, l: isize) -> i32;
     fn RegisterClassW(c: *const Class) -> u16;
     fn UnregisterClassW(name: *const u16, module: Ptr) -> i32;
     fn RegisterWindowMessageW(name: *const u16) -> u32;
@@ -84,11 +97,13 @@ const STOP: u32 = 8;
 const READD: u32 = 16;
 const BLUR: u32 = 32;
 const RESTYLE: u32 = 64;
+const MENU: u32 = 128;
 extern "system" fn procedure(h: Ptr, m: u32, w: usize, l: isize) -> isize {
     let action = match m {
         shell::WM_TRAYCALLBACK => match l as u32 & 0xffff {
             shell::WM_LBUTTONUP => TOGGLE,
-            shell::WM_RBUTTONUP | shell::WM_CONTEXTMENU | shell::NIN_BALLOONUSERCLICK => OPEN,
+            shell::WM_RBUTTONUP | shell::WM_CONTEXTMENU => MENU,
+            shell::NIN_BALLOONUSERCLICK => OPEN,
             _ => 0,
         },
         shell::WM_TRAY_SHOW => OPEN,
@@ -264,11 +279,47 @@ impl Window {
             ShowWindow(self.hwnd, 0);
         }
     }
+    fn tray_menu(&self) -> u32 {
+        let Some(point) = shell::win32::cursor_pos() else {
+            return OPEN;
+        };
+        // TrackPopupMenu runs a nested message loop, outside the window procedure.
+        // Return a command instead of invoking the service reentrantly.
+        unsafe {
+            let menu = CreatePopupMenu();
+            if menu.is_null() {
+                return OPEN;
+            }
+            let ok = AppendMenuW(menu, 0, 1, wide("打开 ChatGPTnx").as_ptr()) != 0
+                && AppendMenuW(
+                    menu,
+                    if self.pinned { 1 } else { 0 },
+                    2,
+                    wide("退出 ChatGPTnx").as_ptr(),
+                ) != 0;
+            if !ok {
+                DestroyMenu(menu);
+                return OPEN;
+            }
+            SetForegroundWindow(self.hwnd);
+            let id = TrackPopupMenu(menu, 0x102, point.x, point.y, 0, self.hwnd, null_mut());
+            DestroyMenu(menu);
+            PostMessageW(self.hwnd, 0, 0, 0);
+            match id {
+                1 => OPEN,
+                2 if !self.pinned => STOP,
+                _ => 0,
+            }
+        }
+    }
     pub fn update(&mut self) -> bool {
         if !messages() {
             return false;
         }
-        let actions = ACTION.replace(0);
+        let mut actions = ACTION.replace(0);
+        if actions & MENU != 0 && actions & STOP == 0 {
+            actions |= self.tray_menu();
+        }
         self.restyle |= actions & RESTYLE != 0;
         if actions & STOP != 0 {
             return false;
