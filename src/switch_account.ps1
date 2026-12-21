@@ -11,14 +11,13 @@ param(
     [switch]$List,
     [switch]$DryRun,
     [switch]$RestoreProjects,
+    [switch]$ReportFailureCode,
     [string]$AuthFile = (Join-Path $env:USERPROFILE '.codex\auth.json'),
     [Parameter(Mandatory=$true)]
     [string]$SnapshotDir,
     [string]$AppAumid = 'OpenAI.Codex_2p2nqsd0c76g0!App'
 )
 $ErrorActionPreference = 'Stop'
-$DataDir = Join-Path $SnapshotDir 'recovery'
-$Utf8 = New-Object Text.UTF8Encoding($false)
 
 function Assert-SafePath([string]$Path) {
     $cursor = [IO.Path]::GetFullPath($Path)
@@ -548,6 +547,15 @@ function Resolve-Target([string]$Name) {
     $path
 }
 
+# Keep the exit-status contract in sync with Service._SWITCH_FAILURES.
+$failureCodes = @{
+    Load = 40; Snapshot = 41; Identity = 42; Storage = 43; Lock = 44
+    Workspace = 45; Stop = 46; Restart = 47; Rollback = 48
+}
+$stage = 'Load'
+try {
+$DataDir = Join-Path $SnapshotDir 'recovery'
+$Utf8 = New-Object Text.UTF8Encoding($false)
 if ($RestoreProjects -and ($To -or $Snapshot -or $Park -or $List)) { throw 'RestoreProjects cannot be combined with an account operation' }
 if ($AutomaticFrom -and (-not $To -or $Snapshot -or $Park -or $List -or
         $ExpectedAuth -cnotmatch '^[0-9a-f]{64}$' -or $ExpectedTarget -cnotmatch '^[0-9a-f]{64}$' -or
@@ -560,6 +568,7 @@ if ($List -or (-not $To -and -not $Snapshot -and -not $Park -and -not $RestorePr
         ForEach-Object { $_.BaseName }
     exit 0
 }
+$stage = 'Snapshot'
 $target = $null
 if ($To) { $target = Resolve-Target $To }
 if ($RestoreProjects) { $target = $AuthFile; $null = Read-Identity $target }
@@ -567,13 +576,16 @@ if ($DryRun) {
     Write-Output 'Dry run: validated arguments; no files, processes, or credentials changed.'
     exit 0
 }
+$stage = 'Workspace'
 if (-not $AutomaticFrom -and ($To -or $RestoreProjects)) { Assert-WorkspaceTransfer $target }
+$stage = 'Storage'
 Assert-SafePath $SnapshotDir
 Assert-SafePath $AuthFile
 [IO.Directory]::CreateDirectory($SnapshotDir) | Out-Null
 Protect-Path $SnapshotDir
 $lockPath = Join-Path $SnapshotDir '.credentials.lock'
 Assert-SafePath $lockPath
+$stage = 'Lock'
 $authLock = [Threading.Mutex]::new($false, ('Global\ChatGPTnx.Auth.' +
     (Byte-Hash ($Utf8.GetBytes([IO.Path]::GetFullPath($AuthFile).ToUpperInvariant())))))
 $authLocked = $false
@@ -584,6 +596,7 @@ catch [Threading.AbandonedMutexException] { $authLocked = $true }
 if (-not $authLocked) { throw 'Active credential is busy' }
 try { $storeLock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
 catch { throw 'Credential store is busy; retry after the current operation finishes' }
+$stage = 'Storage'
 if ($Snapshot) { $null = Save-Snapshot; Write-Output 'Snapshot saved.'; exit 0 }
 
 # A window is stopped and restarted only when this Windows session already runs
@@ -591,25 +604,31 @@ if ($Snapshot) { $null = Save-Snapshot; Write-Output 'Snapshot saved.'; exit 0 }
 # their back: the credential is replaced in place, and the next client launch
 # picks it up. The check is taken here, at transaction time, so it also covers a
 # desktop the user opened or closed while the switch was being prepared.
+$stage = 'Stop'
 $useDesktop = @(Session-AppProcesses).Count -gt 0
+$stage = 'Identity'
 if ($AutomaticFrom) {
     Assert-AutomaticSwitch
     Assert-AuthVersion $AuthFile $ExpectedAuth
     if ((Read-Identity $AuthFile).Email -ine $AutomaticFrom) { throw 'Active account changed before automatic relay' }
 }
 if ($To) {
+    $stage = 'Snapshot'
     Assert-SafePath $target
     $targetRaw = [IO.File]::ReadAllBytes($target)
     if ($AutomaticFrom -and (Byte-Hash $targetRaw) -cne $ExpectedTarget) {
         throw 'Target credential changed before automatic relay'
     }
     $targetBytes = Decode-CredentialBytes $targetRaw
+    $stage = 'Identity'
     $wanted = Credential-Identity $targetBytes
     if ($wanted.Email -ine $To) { throw 'Target email does not match snapshot' }
 }
+$stage = 'Workspace'
 if ($AutomaticFrom -and $useDesktop) { Assert-WorkspaceTransfer $target }
 
 # Recovery copies stay encrypted and are never automatically deleted.
+$stage = 'Storage'
 Assert-SafePath $DataDir
 [IO.Directory]::CreateDirectory($DataDir) | Out-Null
 Protect-Path $DataDir
@@ -622,13 +641,17 @@ $workspaceTransaction = $null
 $previousHash = $null
 try {
     if ($hadAuth) {
+        $stage = 'Identity'
         $null = Read-Identity $AuthFile  # refuse destructive operations if unreadable
+        $stage = 'Storage'
         if (-not $RestoreProjects) { Write-ProtectedCredential (Read-CredentialBytes $AuthFile) $backup }
     }
     if ($useDesktop) {
+        $stage = 'Stop'
         Stop-App
         $appStopped = $true
     }
+    $stage = 'Storage'
     # Refresh snapshot only after the desktop process has stopped writing.
     if (Test-Path -LiteralPath $AuthFile) {
         if ($RestoreProjects) { $null = Read-Identity $AuthFile }
@@ -658,6 +681,7 @@ try {
         $authVersion = if ($previousHash) { $previousHash } else { 'missing' }
         Atomic-WriteBytes $targetBytes $AuthFile $authVersion $verify
         $authChanged = $true
+        $stage = 'Identity'
         $actual = Read-Identity $AuthFile
         if ($actual.AccountId -ne $wanted.AccountId -or $actual.Email -ine $wanted.Email) {
             throw 'identity verification failed'
@@ -667,9 +691,11 @@ try {
     # deliberate switch, and for an automatic relay only while a desktop is open
     # (an automatic relay never touches a closed desktop's workspace).
     if ((-not $AutomaticFrom -or $useDesktop) -and -not $Park) {
+        $stage = 'Workspace'
         $workspaceTransaction = Preserve-LocalWorkspace $target (Join-Path $DataDir 'desktop-workspace-recovery.json')
     }
     if ($useDesktop) {
+        $stage = 'Restart'
         $launchAttempted = $true
         Start-App
     }
@@ -699,6 +725,7 @@ try {
             Start-App
         }
     } catch {
+        $stage = 'Rollback'
         Write-Error 'Rollback incomplete. Keep snapshots/recovery/auth-recovery-*.json private for manual recovery.' -ErrorAction Continue
     }
     throw $failure
@@ -708,4 +735,9 @@ Write-Output 'Local credential operation completed.'
     if ($storeLock) { $storeLock.Dispose() }
     if ($authLocked) { $authLock.ReleaseMutex() }
     $authLock.Dispose()
+}
+
+} catch {
+    if ($ReportFailureCode) { exit $failureCodes[$stage] }
+    throw
 }

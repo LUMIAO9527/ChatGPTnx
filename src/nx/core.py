@@ -326,24 +326,57 @@ class Service:
                 'created_at': time.time(), 'seen': False}
         self.log.info('service_started version=%s pid=%d', APP_VERSION, os.getpid())
 
+    # Exit statuses emitted by switch_account.ps1 with -ReportFailureCode.
+    _SWITCH_FAILURES = {
+        40: '账号切换脚本无法初始化',
+        41: '无法读取、解密或验证账号快照，请检查快照是否对应目标账号和当前 Windows 用户',
+        42: '账号凭据验证失败，请检查目标快照或当前账号状态',
+        43: '无法访问或保护账号凭据，请检查文件权限、占用及 Windows 用户是否正确',
+        44: '账号凭据正在使用或无法锁定，请稍后重试',
+        45: '无法迁移桌面工作区，请检查本地项目和工作区状态',
+        46: '无法关闭桌面端，请手动关闭后重试',
+        47: '无法重新启动桌面端，请检查桌面端是否可正常启动',
+        48: '账号切换失败且未能完成回滚，请先检查当前登录状态',
+    }
+
     def _powershell(self, *args):
+        try:
+            if not self.paths.ps1.is_file():
+                raise RuntimeError('缺少账号切换脚本，请检查 ChatGPTnx 安装')
+            if '-To' in args:
+                try:
+                    snapshot = self.paths.snapshot(args[args.index('-To') + 1])
+                except (IndexError, ValueError):
+                    raise RuntimeError('目标账号无效') from None
+                if not snapshot.is_file():
+                    raise RuntimeError('缺少目标账号快照，请重新登录该账号')
+        except OSError:
+            raise RuntimeError('无法访问账号切换脚本或目标快照，请检查文件权限') from None
+
         neutral_cwd = os.environ.get('WINDIR') or os.environ.get('SystemRoot')
         # Only a gated switch restores a known snapshot without opening a login UI.
         # Other flows also use -To (for rollback), so the flag alone is insufficient.
         with self.lock:
             switching = (self.operation or {}).get('kind') == 'switch' and '-To' in args
         with nullcontext() if switching else self.remote.account_change():
-            # The relaunched desktop can inherit output handles and outlive PowerShell.
-            result = subprocess.run(['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive',
-                                     '-ExecutionPolicy', 'Bypass', '-File', str(self.paths.ps1),
-                                     '-AuthFile', str(self.paths.auth),
-                                     '-SnapshotDir', str(self.paths.snapshots), *args],
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL,
-                                    timeout=120, creationflags=NO_WINDOW, cwd=neutral_cwd)
+            try:
+                # A relaunched desktop can inherit these handles and outlive the script.
+                result = subprocess.run(['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive',
+                                         '-ExecutionPolicy', 'Bypass', '-File', str(self.paths.ps1),
+                                         '-ReportFailureCode', '-AuthFile', str(self.paths.auth),
+                                         '-SnapshotDir', str(self.paths.snapshots), *args],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL,
+                                        timeout=120, creationflags=NO_WINDOW, cwd=neutral_cwd)
+            except OSError:
+                raise RuntimeError('无法启动 PowerShell 加载账号切换脚本') from None
+            except subprocess.TimeoutExpired:
+                raise RuntimeError('本地账号操作超时，请检查桌面端和文件占用') from None
         if result.returncode:
-            # Never put raw stdout/stderr or credential contents in diagnostics.
-            raise RuntimeError(f'本地账号操作失败（退出码 {result.returncode}）；请检查桌面端路径或文件占用')
+            reason = self._SWITCH_FAILURES.get(result.returncode)
+            if reason is None:
+                reason = f'本地账号操作失败（退出码 {result.returncode}）；请检查脚本是否可加载及文件占用'
+            raise RuntimeError(reason)
 
     def notify(self):
         for listener in tuple(self.listeners):
@@ -3143,6 +3176,25 @@ class Service:
             get_selection_source=selection_source,
         )
 
+    def _poll_usage_limit(self, watcher):
+        details = None
+        try:
+            self._observe_desktop_account()
+            watcher.poll(self._record_usage_limit_events)
+            details = watcher.failure
+            if details:
+                raise RuntimeError('history_unavailable')
+            if watcher.available:
+                self.resumer.relay_due()
+                self.diagnostics.monitor_ok()
+            else:
+                self.diagnostics.monitor_waiting()
+            return 1
+        except Exception as error:
+            delay = self.diagnostics.monitor_failed(error, details)
+            self.notify()
+            return delay
+
     def start_poll(self):
         self.resumer.start()
         self.updater.start_monitor(self.stop)
@@ -3179,21 +3231,9 @@ class Service:
         def watch_usage_limit():
             from .turns import UsageLimitWatcher
             watcher = UsageLimitWatcher(self.paths.home, self.resumer.store)
-            if not watcher.prime():
-                self.log.info('usage_limit_watch_unavailable')
-            delay = 1
+            delay = 0
             while not self.stop.wait(delay):
-                try:
-                    self._observe_desktop_account()
-                    watcher.poll(self._record_usage_limit_events)
-                    if not watcher.available:
-                        raise RuntimeError('history_unavailable')
-                    self.resumer.relay_due()
-                    self.diagnostics.monitor_ok()
-                    delay = 1
-                except Exception as error:
-                    delay = self.diagnostics.monitor_failed(error, watcher.failure if not watcher.available else None)
-                    self.notify()
+                delay = self._poll_usage_limit(watcher)
         threading.Thread(target=watch_usage_limit, name='nx-limit-watch', daemon=True).start()
 
         def watch_terminals():

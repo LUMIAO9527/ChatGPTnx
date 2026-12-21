@@ -59,6 +59,10 @@ class Diagnostics:
                          details['error_type'], details['location'], count, delay)
         return delay
 
+    def monitor_waiting(self):
+        with self.lock:
+            self.health = {'state': 'waiting', 'failures': 0, 'retry_at': None}
+
     def monitor_ok(self):
         with self.lock:
             recovered = self.health['state'] == 'degraded'

@@ -626,7 +626,7 @@
         if(!a){closeSheet();return;}
         title='账号详情';
         // One glyph in the top-right: the account's own import and export page.
-        headActions=tool('exchange','account-transfer-open','导入与导出',attr);const m=a.membership||{},isCurrent=a.email===data.current;
+        headActions=tool('exportTray','account-transfer-open','导入与导出',attr);const m=a.membership||{},isCurrent=a.email===data.current;
         const manualDate=recordedDate(a.manual_subscription_date);
         const expiryNote=manualDate?`${manualDate} 到期`:m.date?`${dt(m.date)} 到期`:'未录入到期时间';
         const waiting=data.relay_wait?.email===a.email,picked=data.settings.relay_pick===a.email;
