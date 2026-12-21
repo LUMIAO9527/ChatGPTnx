@@ -51,3 +51,8 @@ pub mod updater;
 mod mobile_adapters;
 #[cfg(windows)]
 pub mod relay_winhttp;
+
+pub mod remote_input;
+pub mod remote_media;
+
+pub mod remote_media_channel;

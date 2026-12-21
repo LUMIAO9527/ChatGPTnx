@@ -1,3 +1,4 @@
+use crate::remote_media_channel::{window_id, MediaChannels};
 use nx_vault::{base64, json::Json, sha256::sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
@@ -259,11 +260,14 @@ pub(crate) struct Channel {
     accept: String,
     screen_gate: bool,
     initial: Option<Json>,
+    media: Option<MediaChannels>,
 }
 
 pub(crate) struct ChannelAuth {
     lease: Arc<AtomicBool>,
     csrf: String,
+    owner: String,
+    write: bool,
 }
 
 impl ChannelAuth {
@@ -340,6 +344,7 @@ fn upgrade(
         accept: crate::mobile_ws::accept_key(ws_key),
         screen_gate: mobile.screen_gate,
         initial,
+        media: mobile.media.clone(),
     });
     response
 }
@@ -365,7 +370,42 @@ impl Channel {
         if !hello.as_ref().is_some_and(|body| self.auth.verify(body)) {
             return send(stream, 8, &1008u16.to_be_bytes(), false);
         }
-        if let Some(initial) = self.initial {
+        let control = self.initial.is_some();
+        let connection = if let Some(media) = self.media.as_ref().filter(|_| self.auth.write) {
+            Some(media.connect(&self.auth.owner, self.auth.lease.clone(), control)?)
+        } else {
+            None
+        };
+        if let Some(channel) = connection.as_ref().filter(|_| !control) {
+            let window = hello
+                .as_ref()
+                .and_then(|value| value.str_at("windowId"))
+                .ok_or(io::ErrorKind::InvalidData)?;
+            channel.attach(window)?;
+            stream.set_write_timeout(Some(Duration::from_millis(50)))?;
+        }
+        if let Some(mut initial) = self.initial {
+            if let Some(windows) = self
+                .media
+                .as_ref()
+                .filter(|_| self.auth.write)
+                .and_then(|media| media.windows().ok())
+            {
+                let windows = windows
+                    .into_iter()
+                    .take(12)
+                    .map(|entry| {
+                        let title: String = entry.title.chars().take(96).collect();
+                        Json::object([
+                            ("id", Json::from(window_id(entry.id))),
+                            ("title", Json::from(title)),
+                        ])
+                    })
+                    .collect();
+                initial.set("windows", Json::Array(windows));
+                initial.set("supported", Json::Bool(true));
+                initial.set("note", Json::from(""));
+            }
             send(
                 stream,
                 1,
@@ -386,33 +426,49 @@ impl Channel {
                 send(stream, 9, &counter.to_be_bytes(), false)?;
                 expired = Some(now + Duration::from_secs(4));
             }
-            let deadline = now + Duration::from_millis(100);
+            if let Some(channel) = &connection {
+                if !control && !self.auth.live() {
+                    break;
+                }
+                channel.send_frame(stream)?;
+            }
+            let deadline = now + Duration::from_millis(if control { 100 } else { 16 });
             match frames.recv(stream, deadline) {
-                Ok(packet) => match packet.opcode {
-                    8 => return send(stream, 8, &packet.body, false),
-                    9 => send(stream, 10, &packet.body, false)?,
-                    10 if packet.body == counter.to_be_bytes() => {
-                        expired = None;
-                        ping_at = now + Duration::from_secs(2);
+                Ok(packet) => {
+                    match packet.opcode {
+                        8 => {
+                            drop(connection);
+                            return send(stream, 8, &packet.body, false);
+                        }
+                        9 => send(stream, 10, &packet.body, false)?,
+                        10 if packet.body == counter.to_be_bytes() => {
+                            expired = None;
+                            ping_at = now + Duration::from_secs(2);
+                        }
+                        1 => {
+                            let message = Json::parse_bytes(&packet.body).ok();
+                            let reply: &[u8] =
+                                if message.as_ref().and_then(|value| value.str_at("type"))
+                                    == Some("ping")
+                                {
+                                    br#"{"type":"pong"}"#
+                                } else if message.as_ref().zip(connection.as_ref()).is_some_and(
+                                    |(message, channel)| channel.command(message).is_ok(),
+                                ) {
+                                    br#"{"type":"ack"}"#
+                                } else {
+                                    br#"{"type":"rejected"}"#
+                                };
+                            send(stream, 1, reply, false)?;
+                        }
+                        _ => (),
                     }
-                    1 => {
-                        let message = Json::parse_bytes(&packet.body).ok();
-                        let reply: &[u8] =
-                            if message.as_ref().and_then(|value| value.str_at("type"))
-                                == Some("ping")
-                            {
-                                br#"{"type":"pong"}"#
-                            } else {
-                                br#"{"type":"rejected"}"#
-                            };
-                        send(stream, 1, reply, false)?;
-                    }
-                    _ => (),
-                },
+                }
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => (),
                 Err(error) => return Err(error),
             }
         }
+        drop(connection);
         send(stream, 8, &1008u16.to_be_bytes(), false)
     }
 }
@@ -433,7 +489,13 @@ pub struct Mobile {
     current: Option<String>,
     status_digest: Option<[u8; 32]>,
     status_revision: i64,
+    media: Option<MediaChannels>,
     screen_gate: bool,
+}
+impl Drop for Mobile {
+    fn drop(&mut self) {
+        self.revoke_control();
+    }
 }
 impl Mobile {
     pub fn new(key: [u8; 32]) -> Self {
@@ -448,9 +510,16 @@ impl Mobile {
             current: None,
             status_digest: None,
             status_revision: 0,
+            media: None,
             screen_gate: false,
         }
     }
+    pub fn set_media(&mut self, media: MediaChannels) {
+        if let Some(current) = self.media.replace(media) {
+            current.revoke();
+        }
+    }
+
     pub fn pairing(&self) -> bool {
         self.ticket.is_some()
     }
@@ -505,6 +574,8 @@ impl Mobile {
         Some(ChannelAuth {
             lease,
             csrf: session.csrf.clone(),
+            owner: session.id.clone(),
+            write: session.write,
         })
     }
     pub fn cancel(&mut self) {
@@ -512,6 +583,9 @@ impl Mobile {
         self.pending.clear();
     }
     pub fn revoke_control(&mut self) {
+        if let Some(media) = &self.media {
+            media.revoke();
+        }
         self.epoch = self.epoch.wrapping_add(1);
         for session in self.sessions.values_mut() {
             session.revoke_channels();
@@ -633,6 +707,9 @@ impl Mobile {
         }
         self.sessions
             .retain(|_, row| row.end > now && now.saturating_sub(row.seen) < IDLE);
+        if let Some(media) = &self.media {
+            media.revoke_expired();
+        }
     }
     fn pair(&mut self, input: &Dispatch<'_>, now: u64) -> Response {
         let data = input.data;

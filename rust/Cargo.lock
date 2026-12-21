@@ -14,8 +14,12 @@ name = "nx-desktop"
 version = "0.1.0"
 dependencies = [
  "nx-continuation",
+ "nx-media",
+ "nx-proto",
  "nx-relay",
+ "nx-session",
  "nx-vault",
+ "nx-win",
 ]
 
 [[package]]

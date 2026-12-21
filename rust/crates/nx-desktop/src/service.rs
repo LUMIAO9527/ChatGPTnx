@@ -259,7 +259,7 @@ pub struct FocusGuard {
 #[derive(Clone, Default)]
 pub struct PauseHandle {
     continuation: Rc<Cell<bool>>,
-    remote_input: Rc<Cell<bool>>,
+    remote_input: Arc<AtomicBool>,
 }
 
 impl PauseHandle {
@@ -268,7 +268,7 @@ impl PauseHandle {
     }
 
     pub fn remote_input_paused(&self) -> bool {
-        self.remote_input.get()
+        self.remote_input.load(Ordering::Acquire)
     }
 
     fn set_continuation_paused(&self, paused: bool) {
@@ -276,12 +276,12 @@ impl PauseHandle {
     }
 
     fn set_remote_input_paused(&self, paused: bool) {
-        self.remote_input.set(paused);
+        self.remote_input.store(paused, Ordering::Release);
     }
 
     fn begin_switch(&self) {
         self.continuation.set(true);
-        self.remote_input.set(true);
+        self.set_remote_input_paused(true);
     }
 
     pub fn resume_dispatch_options(
@@ -289,7 +289,7 @@ impl PauseHandle {
         recovery_needed: bool,
         switching: bool,
     ) -> ResumeDispatchOptions {
-        let paused = self.continuation.get() || self.remote_input.get();
+        let paused = self.continuation.get() || self.remote_input.load(Ordering::Acquire);
         ResumeDispatchOptions {
             enabled: !paused && !recovery_needed && !switching,
             blocked: recovery_needed,
@@ -302,7 +302,11 @@ impl PauseHandle {
         recovery_needed: bool,
         switching: bool,
     ) -> Result<(), &'static str> {
-        if self.continuation.get() || self.remote_input.get() || recovery_needed || switching {
+        if self.continuation.get()
+            || self.remote_input.load(Ordering::Acquire)
+            || recovery_needed
+            || switching
+        {
             Err("remote_input_paused")
         } else {
             Ok(())
@@ -1210,6 +1214,10 @@ impl Service {
             let key = crate::relay_client::entropy::<32>().ok()?;
             let mut mobile = crate::mobile_http::Mobile::new(key);
             mobile.enforce_screen_gate();
+            #[cfg(windows)]
+            mobile.set_media(crate::remote_media_channel::MediaChannels::native(
+                self.pauses.remote_input.clone(),
+            ));
             mobile.enabled = self.mobile_enabled;
             self.mobile = Some(mobile);
         }

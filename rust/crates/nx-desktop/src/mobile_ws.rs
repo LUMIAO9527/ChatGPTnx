@@ -286,6 +286,30 @@ pub fn send(stream: &mut impl Write, opcode: u8, body: &[u8], mask: bool) -> io:
     stream.write_all(&frame)
 }
 
+/// Bound a media write while the session gate serializes delivery with revoke.
+pub(crate) fn send_media(stream: &mut TcpStream, payload: &[u8]) -> io::Result<()> {
+    struct Deadline<'a>(&'a mut TcpStream, Instant);
+    impl Write for Deadline<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let remaining = self.1.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.0.set_write_timeout(Some(remaining))?;
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+    send(
+        &mut Deadline(stream, Instant::now() + Duration::from_millis(50)),
+        2,
+        payload,
+        false,
+    )
+}
 fn sha1(data: &[u8]) -> [u8; 20] {
     let mut h0: u32 = 0x6745_2301;
     let mut h1: u32 = 0xefcd_ab89;

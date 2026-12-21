@@ -109,3 +109,6 @@ fn dark_probe_is_latched_and_resize_restarts_observation() {
     assert!(d.observe(12_300_000, b, 0));
     assert!(!d.observe(30_000_000, b, 0));
 }
+
+#[cfg(windows)]
+pub mod in_process;
