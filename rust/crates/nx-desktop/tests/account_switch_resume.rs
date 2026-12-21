@@ -369,6 +369,7 @@ type Mutation = (String, PathBuf, Vec<u8>);
 type MutationAt = (String, usize, PathBuf, Vec<u8>);
 type StopScriptItem = Option<Result<(), PortError>>;
 type PauseRecord = (bool, bool, bool, bool, bool, usize, bool);
+type AccountListHook = Rc<RefCell<Option<(usize, Box<dyn Fn()>)>>>;
 
 struct HookIo {
     inner: StoreSwitchIo,
@@ -2188,6 +2189,8 @@ impl ResumeFixture {
 struct FakeCli {
     calls: Rc<RefCell<Vec<Vec<String>>>>,
     send_script: Rc<RefCell<VecDeque<Result<Json, CliFailure>>>>,
+    account_list_count: Rc<RefCell<usize>>,
+    account_list_hook: AccountListHook,
     session_id: String,
     epoch: String,
 }
@@ -2197,9 +2200,15 @@ impl FakeCli {
         Self {
             calls: Rc::new(RefCell::new(Vec::new())),
             send_script: Rc::new(RefCell::new(VecDeque::new())),
+            account_list_count: Rc::new(RefCell::new(0)),
+            account_list_hook: Rc::new(RefCell::new(None)),
             session_id: session_id.to_owned(),
             epoch: epoch.to_owned(),
         }
+    }
+
+    fn on_account_list_call(&self, index: usize, hook: impl Fn() + 'static) {
+        *self.account_list_hook.borrow_mut() = Some((index, Box::new(hook)));
     }
 
     fn push_send(&self, result: Result<Json, CliFailure>) {
@@ -2286,6 +2295,21 @@ impl OrcaCliRunner for FakeCli {
             )])));
         }
         if args == ["account", "list", "--agent", "codex"] {
+            let call_index = {
+                let mut count = self.account_list_count.borrow_mut();
+                *count += 1;
+                *count
+            };
+            let should_run = matches!(
+                self.account_list_hook.borrow().as_ref(),
+                Some((index, _)) if *index == call_index
+            );
+            if should_run {
+                let hook = self.account_list_hook.borrow_mut().take();
+                if let Some((_, hook)) = hook {
+                    hook();
+                }
+            }
             return Ok(Self::success_envelope(Json::object([
                 (
                     "accounts",
@@ -3730,4 +3754,64 @@ fn native_cli_normal_exit_returns_reply_without_timeout() {
     let reply = cli.run(&["/c", &script_arg]).expect("normal CLI output");
     assert_eq!(reply.bool_at("ok"), Some(true));
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn initial_send_refuses_when_claim_token_changes_during_recheck() {
+    for (mode, replace) in [("replaced", true), ("removed", false)] {
+        let fixture = ResumeFixture::new(&format!("resume-initial-claim-{mode}"), false);
+        let reader = fixture.reader();
+        let cli = FakeCli::new(&fixture.session_id, &fixture.epoch);
+        let clock = FakeClock::new(1_700_000_000);
+        let dispatcher = ResumeDispatcher::new(
+            &reader,
+            &cli,
+            &clock,
+            &fixture.continuation_dir,
+            &fixture.codex_home,
+        );
+        let continuation_dir = fixture.continuation_dir.clone();
+        let thread_id = fixture.thread_id.clone();
+        let hook_called = Rc::new(RefCell::new(false));
+        let hook_called_callback = hook_called.clone();
+        cli.on_account_list_call(2, move || {
+            *hook_called_callback.borrow_mut() = true;
+            let now = 1_700_000_000.0;
+            let mut store =
+                ContinuationStore::open(&continuation_dir, now).expect("hook continuation store");
+            store
+                .transaction(now, |store| -> Result<(), ContinuationError> {
+                    let mut row = store
+                        .work_rows()
+                        .into_iter()
+                        .find(|row| row.str_at("thread_id") == Some(thread_id.as_str()))
+                        .expect("hook row");
+                    if replace {
+                        row.set("claim", Json::from("replaced-during-recheck"));
+                    } else {
+                        row.remove("claim");
+                    }
+                    replace_work_row(store, &thread_id, row);
+                    Ok(())
+                })
+                .expect("hook claim mutation");
+        });
+        let row = read_work_row(&fixture.continuation_dir, &fixture.thread_id);
+        let outcome = dispatcher
+            .dispatch(&row, "continue", &ResumeDispatchOptions::default())
+            .expect("initial dispatch");
+        assert!(
+            matches!(
+                outcome.status,
+                DispatchStatus::Blocked { ref reason } if reason == "stale"
+            ),
+            "{mode}: {:?}",
+            outcome.status
+        );
+        assert!(
+            cli.send_calls().is_empty(),
+            "{mode}: initial send occurred after claim mutation"
+        );
+        assert!(*hook_called.borrow(), "{mode}: recheck hook did not run");
+    }
 }
