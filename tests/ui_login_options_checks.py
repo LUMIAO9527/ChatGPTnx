@@ -53,14 +53,14 @@ def main(browser, output, screenshots):
     def record(name, check, details=None):
         results.append(dict(name=name, passed=bool(check), details=details))
 
-    def capture(page, name):
+    def capture(page, name, prefix='d'):
         if screenshots:
             page.mouse.move(0, 0)
             page.wait_for_function("""() => !document.querySelector('.sheet-head button')?.__nxMotionOwned
               && getComputedStyle(document.querySelector('.sheet-foot')).opacity === '1'
               && (document.querySelector('.login-browser-menu:not([inert])') === null ||
                 getComputedStyle(document.querySelector('.login-browser-menu')).opacity === '1')""")
-            page.screenshot(path=screenshots / f'd-{name}.png', animations='disabled')
+            page.screenshot(path=screenshots / f'{prefix}-{name}.png', animations='disabled')
 
     html = panel(demo=True)
 
@@ -106,6 +106,7 @@ def main(browser, output, screenshots):
                    page.locator('.login-browser-toggle').count() == 0
                    and trigger.locator('svg').count() == 1)
             add_geometry = layout(page, palette + '/add-success')
+            capture(page, f'add-{palette}', prefix='u')
             capture(page, f'add-success-{palette}')
             trigger.click()
             blank = menu.get_by_role('menuitemradio', name='空白浏览器')
@@ -180,19 +181,47 @@ def main(browser, output, screenshots):
                 email = f'work-{number}@example.com'
                 name = f'{palette}/reauth-{kind}'
                 page, errors = open_page(engine, palette, REAUTH + email.replace('@', '%40'))
-                record(name + '/same-geometry-as-add', layout(page, name) == add_geometry)
-                if palette == 'light':
-                    capture(page, f'reauth-{kind}-light')
+                geometry = layout(page, name)
+                record(name + '/full-width-shared-split', geometry['split'] > add_geometry['split']
+                       and geometry['trigger'] == add_geometry['trigger']
+                       and page.locator('.sheet-foot > *').count() == 1
+                       and page.locator('.sheet-foot [data-action=back]').count() == 0)
+                expect(page.locator('.login-hero h3')).to_have_text('重新登录')
+                expect(page.locator('.login-material .vault-line')).to_have_count(3)
+                expect(page.locator('.login-material .vault-remain')).to_be_visible()
+                capture(page, f'reauth-{kind}-{palette}', prefix='u')
                 page.locator(TRIGGER).click()
                 page.get_by_role('menuitemradio', name='默认浏览器').click()
                 button = page.locator('[data-action=start-reauth]')
                 expect(button).to_have_accessible_name('打开登录窗口（默认浏览器）')
+                page.locator('.sheet-head [data-action=back]').click()
+                page.evaluate('query=>NXPreview.open(new URLSearchParams(query))', REAUTH + email)
+                expect(button).to_have_accessible_name('打开登录窗口（空白浏览器）')
+                record(name + '/back-resets-unsubmitted-choice', True)
+                page.locator(TRIGGER).click()
+                page.get_by_role('menuitemradio', name='默认浏览器').click()
                 button.click()
                 page.wait_for_function("NXDemo.state().login?.kind === 'reauth'")
                 record(name + '/selected-browser-and-account-forwarded',
                        page.evaluate("""email=>NXDemo.state().login_use_existing &&
                            NXDemo.state().login.email===email""", email))
                 close_page(page, errors, name)
+
+            page, errors = open_page(engine, palette, 'open=reauth&scenario=reauth&email=remote%40example.com')
+            name = palette + '/reauth-unsaved'
+            layout(page, name)
+            record(name + '/visible-completion-rows', page.evaluate("""() => {
+                const card = document.querySelector('.login-material');
+                const rows = [...card.querySelectorAll('.vault-line')];
+                const body = document.querySelector('.sheet-body').getBoundingClientRect();
+                return card.textContent.includes('未保存登录资料') && rows.length === 3
+                    && rows.every(row => row.getBoundingClientRect().bottom <= body.bottom)
+                    && !!card.querySelector('[data-action=vault-edit]')
+                    && !!card.querySelector('[data-action=vault-import-authenticator]');
+            }"""))
+            if palette == 'light':
+                capture(page, 'reauth-unsaved-light', prefix='u')
+            close_page(page, errors, name)
 
             page, errors = open_page(engine, palette, width=300)
             paste = page.locator('[data-action=add-paste]')

@@ -317,9 +317,9 @@
       saved.collectionPages={...ui.collectionPages};
     }
     if(ui.page==='settings')saved.settingsScrollFloor=ui.settingsScrollFloor;
+    if(credentialPages.has(ui.page))saved.vaultOpen=ui.vaultExpanded.has(ui.email);
     if(ui.page==='detail'){
       saved.resetOpen=ui.resetExpanded.has(ui.email);
-      saved.vaultOpen=ui.vaultExpanded.has(ui.email);
     }
     return saved;
   }
@@ -428,6 +428,10 @@
       if(saved?.resetOpen||expand==='reset')ui.resetExpanded.add(target);
       if(saved?.vaultOpen||expand==='vault')ui.vaultExpanded.add(target);
     }
+    if(page==='reauth'){
+      ui.vaultExpanded.clear();
+      if(saved?.vaultOpen!==false)ui.vaultExpanded.add(target);
+    }
     if(page==='resume'){ui.resumeExpanded.clear();ui.resumeCollapsed.clear();}
     if(Object.hasOwn(aliases,initial)&&aliases[initial])selectSettingDisclosure(aliases[initial]);
     if(initial==='edit')ui.disclosures.add('meta:'+target);
@@ -468,6 +472,26 @@
     ui.scope=saved.scope;ui.usagePlatform=saved.usagePlatform||'all';show(saved.page,saved.email,false,saved);
   }
   const loginBrowserModes=['空白浏览器','默认浏览器'];
+  function loginHero(symbol,title,subtitle,identity=''){
+    return `<div class="login-hero"><div class="confirm-mark">${icon(symbol)}</div>
+      <div class="login-hero-copy"><h3 class="confirm-title">${esc(title)}</h3>
+        <p class="note"${identity?` title="${esc(identity)}"`:''}>${identity?`<span>${esc(identity)}</span>`:''}
+          <span>${esc(subtitle)}</span></p></div></div>`;
+  }
+  function loginMaterial({symbol,title,meta,id,expanded,toggle,collapsed='展开',attrs='',pasteDisabled=null,details}){
+    const identity=`<span class="avatar">${icon(symbol)}</span>
+      <span class="confirm-account-copy"><span class="identity-title"><strong title="${esc(title)}">${esc(title)}</strong></span>
+        <span class="confirm-account-quota"><span class="unavailable">${esc(meta)}</span></span></span>`;
+    return `<section class="login-material" aria-label="账号资料">
+      <div class="confirm-account interaction-row">
+        ${pasteDisabled!==null?`<button class="login-material-identity control--embedded" data-action="add-paste"
+          aria-label="从剪贴板导入账号资料" ${pasteDisabled?'disabled':''}>${identity}</button>`
+          :`<span class="login-material-identity">${identity}</span>`}
+        <button class="confirm-account-more login-material-toggle control--embedded" data-action="${toggle}"
+          aria-expanded="${expanded}" aria-controls="${id}" ${attrs}>${expanded?'收起':collapsed} ${icon('chevron')}</button>
+      </div>
+      <div class="login-material-fields" id="${id}" ${expanded?'':'hidden'}>${details}</div></section>`;
+  }
   function resetLoginBrowser(){
     ui.useExistingBrowser=false;
     ui.loginBrowserMenuOpen=false;
@@ -641,7 +665,7 @@
         title='归档账号';body=`<div class="confirm-mark">${icon('archive')}</div><h3 class="confirm-title">收起 ${esc(name(a))}？</h3><p class="note">凭据归档保留，可以恢复；该账号的快捷键分配也会保留。</p>`;foot=`<button class="control control--large secondary" data-action="back">保留</button><button class="control control--large primary control--confirmation" data-action="execute-remove" ${attr} ${disabled()}>确认归档</button>`;break;
       case 'add':
       case 'reauth': {
-        footClass='login-footer';
+        footClass='login-footer';cls='login-body';
         const flow=data.login?.kind===ui.page?data.login:null;
         const progress=data.login_progress;
         const flowStatus=flow?statusRegion(statusBar({
@@ -651,14 +675,19 @@
         if(ui.page==='reauth'){
           if(!a){closeSheet();return;}
           title='重新登录';const pending=data.reauth?.email===a.email,started=pending&&data.reauth.phase!=='ready';
-          // The account's own saved login material travels with the flow: one
-          // click opens the e-mail, password and the live 2FA code. The title
-          // replaces the decorative mark so all three rows fit without scrolling.
           const manage=!flow&&(a.email===data.current||controlOperation?.method!=='reauth_start');
-          body=`<h3 class="confirm-title">重新登录<br>${esc(name(a))}</h3>${started?'':'<p class="note">仅更新此账号。</p>'}<div class="detail-compact flow-credential-card">${window.NXVault.row(viewContext(),a,manage)}</div>${flowStatus||statusRegion(started||data.operation?statusBar({text:data.operation?.phase||progress?.message||'等待登录',tone:data.operation?'progress':'neutral',className:'flow-status'}):'')}`;
-          foot=flowFooter||(started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:`<button class="control control--large secondary" data-action="${pending?'cancel-reauth':'back'}">返回</button>`+openLoginButton('start-reauth',attr,busy()));break;
+          const entry=window.NXVault.find(data,a.email);
+          const expanded=ui.vaultExpanded.has(a.email);
+          const identity=a.alias||a.email;
+          body=loginHero('refresh',title,'仅更新此账号',identity)+loginMaterial({
+            symbol:'shield',title:identity,meta:entry?.has_password||entry?.has_secret?'登录资料已保存':'未保存登录资料',
+            id:'reauth-fields',expanded,toggle:'toggle-vault',attrs:attr,
+            details:expanded?window.NXVault.credentialDetails(viewContext(),a,manage):''
+          })+(flowStatus||statusRegion(started||data.operation?statusBar({text:data.operation?.phase||progress?.message||'等待登录',tone:data.operation?'progress':'neutral',className:'flow-status'}):''));
+          if(pending&&!started&&!flow)backAction='cancel-reauth';
+          foot=flowFooter||(started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:openLoginButton('start-reauth',attr,busy()));break;
         }
-        title='添加账号'; cls='add-body';
+        title='添加账号';
         const button=(action,label,tone='secondary',off=false)=>actionButton({
           action,content:label,tone,confirmation:action==='start-add',className:tone==='secondary'?'secondary':'',size:'large',attrs:busy()||addPending||off?'disabled':''});
         const draft=addDraft??={fields:{email:data.add_state?.target||ui.email||'',password:'',material:''},problem:''};
@@ -680,18 +709,13 @@
         const expanded=draft.expanded??!!entry;
         const savingForm=expanded&&!entry&&!data.adding;
         const inlineProblem=expanded&&!entry&&draft.problem&&draft.original;
-        body=`<div class="add-intro"><div class="confirm-mark">${icon('plus')}</div>
-          <div><h3 class="confirm-title">添加新账号</h3><p class="note">仅添加此账号。</p></div></div>
-          <section class="add-material" aria-label="账号资料">
-            <div class="confirm-account add-card interaction-row">
-              <button class="add-import control--embedded" data-action="add-paste" aria-label="从剪贴板导入账号资料" ${flow||data.adding||busy()||addPending?'disabled':''}>
-                <span class="avatar">${icon('copy')}</span>
-                <span class="confirm-account-copy"><span class="identity-title"><strong>${esc(email||'从剪贴板导入')}</strong></span>
-                  <span class="confirm-account-quota"><span class="unavailable">${email?esc(draft.savedNotice||'已存登录资料'):'邮箱、密码和 2FA 密钥'}</span></span></span>
-              </button>
-              <button class="confirm-account-more add-toggle control--embedded" data-action="toggle-add-fields" aria-expanded="${expanded}" aria-controls="add-fields">${expanded?'收起':locked?'查看':'填写'} ${icon('chevron')}</button>
-            </div>
-            <div id="add-fields" ${expanded?'':'hidden'}>${entry?window.NXVault.credentialDetails(viewContext(),entry,false):window.NXVault.addForm(draft,esc,locked)}</div></section>
+        body=loginHero('plus','添加新账号','仅添加此账号。')+loginMaterial({
+          symbol:'copy',title:email||'从剪贴板导入',
+          meta:email?draft.savedNotice||'已存登录资料':'邮箱、密码和 2FA 密钥',
+          id:'add-fields',expanded,toggle:'toggle-add-fields',collapsed:entry?'展开':locked?'查看':'填写',
+          pasteDisabled:!!(flow||data.adding||busy()||addPending),
+          details:entry?window.NXVault.credentialDetails(viewContext(),entry,false):window.NXVault.addForm(draft,esc,locked)
+        })+`
           ${flowStatus||(data.adding||(draft.problem&&!inlineProblem)||draft.message?statusRegion(statusBar({text:message,className:'flow-status',
             tone:draft.problem?'error':data.operation?'progress':ready||ui.email&&!data.adding?'success':'neutral',
             symbol:draft.problem?'info':ready||ui.email&&!data.adding?'check':'clock'})):'')}`;

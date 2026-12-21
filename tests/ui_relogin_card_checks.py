@@ -12,7 +12,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from browser_session import browser_session, demo_html  # noqa: E402
+from browser_session import browser_session  # noqa: E402
+from build import panel  # noqa: E402
 
 SAVED = 'open=reauth&scenario=reauth-saved&email=work-02@example.com'
 EMPTY = 'open=reauth&scenario=reauth&email=remote@example.com'
@@ -26,7 +27,7 @@ const edges=()=>{
   const foot=document.querySelector('#sheet:not([hidden]) > .sheet-foot, #sheet:not([hidden]) > .onboarding-foot, #home.is-onboarding > .onboarding-foot');
   const content=document.querySelector('#sheet:not([hidden]) > .sheet-body, #home.is-onboarding > .onboarding-main');
   if(!foot||!content)return {bar:null,cards:[]};
-  const buttons=[...foot.querySelectorAll(':scope > button:not([hidden])')].filter(b=>b.getBoundingClientRect().height>0).map(b=>b.getBoundingClientRect());
+  const buttons=[...foot.querySelectorAll(':scope > button:not([hidden]), :scope > .login-browser-split > button')].filter(b=>b.getBoundingClientRect().height>0).map(b=>b.getBoundingClientRect());
   if(!buttons.length)return {bar:null,cards:[]};
   const bar={left:round(Math.min(...buttons.map(b=>b.left))-panel.left),
     right:round(panel.right-Math.max(...buttons.map(b=>b.right))),
@@ -48,15 +49,15 @@ const edges=()=>{
 
 CASES = [
     ('relogin/card-is-the-account-password-and-2fa', SAVED, r'''async()=>{
-      const card=document.querySelector('.flow-credential-card');
+      const card=document.querySelector('.login-material');
       if(!card)return false;
-      const summary=card.querySelector('.vault-summary');
-      return summary.textContent.includes('密码与 2FA')&&summary.textContent.includes('已保存')
-        &&summary.getAttribute('aria-expanded')==='false'&&!card.querySelector('.vault-line');
+      const summary=card.querySelector('.login-material-toggle');
+      return card.querySelector('.confirm-account').textContent.includes('登录资料已保存')
+        &&summary.getAttribute('aria-expanded')==='true'&&card.querySelectorAll('.vault-line').length===3;
     }'''),
     ('relogin/card-matches-the-action-bar', SAVED, '()=>{'+ALIGN+r'''
       const {bar,cards}=edges();
-      const card=document.querySelector('.flow-credential-card');
+      const card=document.querySelector('.login-material');
       if(!bar||!card||!cards.length)return false;
       const box=card.getBoundingClientRect(),panel=document.querySelector('#app').getBoundingClientRect();
       return bar.count===2&&bar.height===40
@@ -65,27 +66,26 @@ CASES = [
         &&cards.every(item=>item.left===bar.left&&item.right===bar.right&&item.width===bar.width);
     }'''),
     ('relogin/card-opens-email-password-and-live-code', SAVED, r'''async()=>{
-      document.querySelector('.flow-credential-card .vault-summary').click();
-      await new Promise(r=>setTimeout(r,260));
-      const card=document.querySelector('.flow-credential-card');
+      const toggle=document.querySelector('.login-material-toggle');
+      toggle.click();
+      if(toggle.getAttribute('aria-expanded')!=='false'||document.querySelector('.login-material .vault-line'))return false;
+      toggle.click();
+      const card=document.querySelector('.login-material');
       const rows=[...card.querySelectorAll('.vault-line')];
       const code=card.querySelector('.vault-code'),remain=card.querySelector('.vault-remain');
-      const body=document.querySelector('.sheet-body');
       return rows.length===3
         &&rows[0].textContent.includes('work-02@example.com')
         &&rows[1].textContent.includes('密码')&&card.querySelector('.vault-value')
         &&rows[2].textContent.includes('2FA')
         &&/^[0-9]{3} [0-9]{3}$/.test(code.textContent.trim())
         &&/^[0-9]{1,2}s$/.test(remain.textContent.trim())
-        &&[1,2].every(i=>card.querySelectorAll('[data-action="vault-copy"]').length>=3);
+        &&card.querySelectorAll('[data-action="vault-copy"]').length===3;
     }'''),
     ('relogin/copy-email-password-and-code', SAVED, r'''async()=>{
       const copied=[];
       Object.defineProperty(navigator,'clipboard',{configurable:true,
         value:{writeText:async text=>{copied.push(text);}}});
-      document.querySelector('.flow-credential-card .vault-summary').click();
-      await new Promise(r=>setTimeout(r,260));
-      const card=document.querySelector('.flow-credential-card');
+      const card=document.querySelector('.login-material');
       const code=card.querySelector('.vault-code').textContent.replace(/\s/g,'');
       for(const field of ['email','password','code']){
         card.querySelector(`[data-action="vault-copy"][data-value="${field}"]`).click();
@@ -95,57 +95,44 @@ CASES = [
         &&copied[1]==='demo-password'&&copied[2]===code;
     }'''),
     ('relogin/card-reveals-the-saved-password', SAVED, r'''async()=>{
-      document.querySelector('.flow-credential-card .vault-summary').click();
-      await new Promise(r=>setTimeout(r,260));
-      const card=document.querySelector('.flow-credential-card');
+      const card=document.querySelector('.login-material');
       const before=card.querySelector('.vault-value strong').textContent;
       card.querySelector('[data-action="vault-reveal"]').click();
       await new Promise(r=>setTimeout(r,260));
-      const after=document.querySelector('.flow-credential-card .vault-value');
+      const after=document.querySelector('.login-material .vault-value');
       return before==='••••••••'&&after.textContent.trim()==='demo-password'
         &&after.closest('.vault-value-slot').classList.contains('is-revealed');
     }'''),
     ('relogin/card-stays-open-through-a-data-refresh', SAVED, r'''async()=>{
-      document.querySelector('.flow-credential-card .vault-summary').click();
-      await new Promise(r=>setTimeout(r,260));
       await NXPreview.refresh();
       await new Promise(r=>setTimeout(r,260));
-      const card=document.querySelector('.flow-credential-card');
-      return !!card&&card.querySelector('.vault-summary').getAttribute('aria-expanded')==='true'
+      const card=document.querySelector('.login-material');
+      return !!card&&card.querySelector('.login-material-toggle').getAttribute('aria-expanded')==='true'
         &&card.querySelectorAll('.vault-line').length===3
         &&NXPreview.info().page==='reauth';
     }'''),
     ('relogin/missing-material-offers-a-completion-entry', EMPTY, r'''async()=>{
-      const card=document.querySelector('.flow-credential-card');
-      if(!card||!card.querySelector('.vault-summary').textContent.includes('未保存'))return false;
-      card.querySelector('.vault-summary').click();
-      await new Promise(r=>setTimeout(r,260));
-      const open=document.querySelector('.flow-credential-card');
-      const pending=[...open.querySelectorAll('[data-action="vault-edit"],[data-action="vault-import-authenticator"]')];
+      const card=document.querySelector('.login-material');
+      if(!card||!card.querySelector('.confirm-account').textContent.includes('未保存登录资料'))return false;
+      const pending=[...card.querySelectorAll('[data-action="vault-edit"],[data-action="vault-import-authenticator"]')];
       return pending.length===2&&pending.every(b=>b.textContent.includes('待补全'))
-        &&open.textContent.includes('remote@example.com')
-        &&!open.querySelector('.vault-code');
+        &&card.textContent.includes('remote@example.com')
+        &&!card.querySelector('.vault-code');
     }'''),
     ('relogin/completion-entry-opens-the-password-editor', EMPTY, r'''async()=>{
-      document.querySelector('.flow-credential-card .vault-summary').click();
-      await new Promise(r=>setTimeout(r,260));
-      document.querySelector('.flow-credential-card [data-action="vault-edit"]').click();
+      document.querySelector('.login-material [data-action="vault-edit"]').click();
       await new Promise(r=>setTimeout(r,260));
       const input=document.querySelector('#vault-password');
       return !!input&&document.activeElement===input&&NXPreview.info().page==='reauth';
     }'''),
     ('relogin/completion-entry-opens-the-authenticator-binding', EMPTY, r'''async()=>{
-      document.querySelector('.flow-credential-card .vault-summary').click();
-      await new Promise(r=>setTimeout(r,260));
-      document.querySelector('.flow-credential-card [data-action="vault-import-authenticator"]').click();
+      document.querySelector('.login-material [data-action="vault-import-authenticator"]').click();
       await new Promise(r=>setTimeout(r,260));
       const form=document.querySelector('#account-binding-form');
       return !!form&&!!form.querySelector('[data-action="binding-read"]')&&NXPreview.info().page==='reauth';
     }'''),
     ('relogin/a-saved-password-lands-on-the-same-card', EMPTY, r'''async()=>{
-      document.querySelector('.flow-credential-card .vault-summary').click();
-      await new Promise(r=>setTimeout(r,260));
-      document.querySelector('.flow-credential-card [data-action="vault-edit"]').click();
+      document.querySelector('.login-material [data-action="vault-edit"]').click();
       await new Promise(r=>setTimeout(r,260));
       const input=document.querySelector('#vault-password');
       input.value='SyntheticPass2026';
@@ -154,9 +141,10 @@ CASES = [
       await new Promise(r=>setTimeout(r,600));
       await NXPreview.refresh();
       await new Promise(r=>setTimeout(r,260));
-      const card=document.querySelector('.flow-credential-card');
+      const card=document.querySelector('.login-material');
       return NXPreview.info().page==='reauth'&&!!card
-        &&card.querySelector('.vault-summary').textContent.includes('待补全')
+        &&card.querySelector('.confirm-account').textContent.includes('登录资料已保存')
+        &&card.querySelector('[data-action="vault-import-authenticator"]').textContent.includes('待补全')
         &&!!card.querySelector('.vault-value')
         &&!document.querySelector('#vault-password');
     }'''),
@@ -184,6 +172,7 @@ for flow, query, cards_expected in FLOWS:
 
 def main(browser, output):
     results = []
+    html = panel(demo=True)
     with browser_session(browser) as engine:
         for palette in ('light', 'dark'):
             for name, query, script in CASES:
@@ -193,7 +182,7 @@ def main(browser, output):
                 errors = []
                 page.on('pageerror', lambda e: errors.append(str(e)))
                 try:
-                    page.set_content(demo_html(query + '&appearance=' + palette))
+                    page.set_content(html.replace('location.search', json.dumps(f'?{query}&appearance={palette}')))
                     page.wait_for_function('window.NX_CASE_READY', timeout=6000)
                     passed = page.evaluate(
                         '() => Promise.race([Promise.resolve().then(() => (' + script + ')()),'

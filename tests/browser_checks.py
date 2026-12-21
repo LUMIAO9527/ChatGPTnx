@@ -438,7 +438,7 @@ const sectionRadius=getComputedStyle(document.querySelector('.section-link')).bo
   await scenario('default');
   const findAdd=action=>document.querySelector(`#sheet [data-action="${action}"]`);
   document.querySelector('#home [data-action="add"]').click();await wait(100);
-  const card=document.querySelector('#sheet .add-material');
+  const card=document.querySelector('#sheet .login-material');
   const input=document.querySelector('#add-email');
   const content=document.querySelector('#sheet .sheet-body');
   const boxBefore=card.getBoundingClientRect();
@@ -446,7 +446,7 @@ const sectionRadius=getComputedStyle(document.querySelector('.section-link')).bo
   findAdd('start-add').click();await wait(650);await NXPreview.refresh();
   const boxAfter=card.getBoundingClientRect();
   check('add/start-keeps-page-card-fields-and-scroll',NXPreview.info().page==='add'&&
-        card===document.querySelector('#sheet .add-material')&&input===document.querySelector('#add-email')&&
+        card===document.querySelector('#sheet .login-material')&&input===document.querySelector('#add-email')&&
         document.querySelector('#add-fields').hidden&&input.matches(':disabled')&&
         findAdd('add-paste').disabled&&findAdd('finish-add').disabled&&
         content.scrollTop===scrollBefore&&Math.abs(boxBefore.y-boxAfter.y)<.5);
@@ -457,12 +457,11 @@ const sectionRadius=getComputedStyle(document.querySelector('.section-link')).bo
 
   await scenario('reauth-saved');
   await NXPreview.open(new URLSearchParams('open=reauth&email=work-02@example.com'));
-  findAdd('toggle-vault').click();
-  const reauthCard=document.querySelector('#sheet .flow-credential-card');
+  const reauthCard=document.querySelector('#sheet .login-material');
   const reauthTop=reauthCard.getBoundingClientRect().top;
   findAdd('start-reauth').click();await wait(650);await NXPreview.refresh();
   check('reauth/start-keeps-open-card-and-copy-tools',NXPreview.info().page==='reauth'&&
-        reauthCard===document.querySelector('#sheet .flow-credential-card')&&
+        reauthCard===document.querySelector('#sheet .login-material')&&
         Math.abs(reauthCard.getBoundingClientRect().top-reauthTop)<.5&&
         reauthCard.querySelectorAll('[data-action="vault-copy"]:not(:disabled)').length===3&&
         !reauthCard.querySelector('[data-action="vault-edit"]')&&NXDemo.state().current===priorAccount);
