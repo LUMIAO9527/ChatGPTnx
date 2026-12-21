@@ -208,7 +208,7 @@ impl OrcaCliRunner for NativeOrcaCli {
             .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         for (key, value) in &plan.env {
             command.env(key, value);
         }
@@ -222,13 +222,24 @@ impl OrcaCliRunner for NativeOrcaCli {
             .spawn()
             .map_err(|_| CliFailure::unavailable("Orca 账号接口暂不可用"))?;
         let stdout = child.stdout.take();
-        let reader = std::thread::spawn(move || {
+        let stderr = child.stderr.take();
+        let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (err_tx, err_rx) = std::sync::mpsc::channel::<()>();
+        let _stdout_reader = std::thread::spawn(move || {
             use std::io::Read;
             let mut buffer = Vec::new();
             if let Some(mut stream) = stdout {
                 let _ = stream.read_to_end(&mut buffer);
             }
-            buffer
+            let _ = out_tx.send(buffer);
+        });
+        let _stderr_reader = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buffer = Vec::new();
+            if let Some(mut stream) = stderr {
+                let _ = stream.read_to_end(&mut buffer);
+            }
+            let _ = err_tx.send(());
         });
         let deadline = Instant::now() + Duration::from_millis(plan.timeout_ms);
         let mut timed_out = false;
@@ -239,20 +250,26 @@ impl OrcaCliRunner for NativeOrcaCli {
                     if Instant::now() >= deadline {
                         timed_out = true;
                         let _ = child.kill();
-                        let _ = child.wait();
+                        reap_child_bounded(&mut child);
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(_) => {
                     let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
+                    reap_child_bounded(&mut child);
                     return Err(CliFailure::unavailable("Orca 账号接口暂不可用"));
                 }
             }
         }
-        let output = reader.join().unwrap_or_default();
+        let output = match out_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                timed_out = true;
+                Vec::new()
+            }
+        };
+        let _ = err_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
         if timed_out {
             let reply = Json::parse_bytes(&output).unwrap_or_else(|_| Json::Object(Vec::new()));
             let send = args.first() == Some(&"agent") && args.get(1) == Some(&"send");
@@ -261,6 +278,21 @@ impl OrcaCliRunner for NativeOrcaCli {
         let reply = Json::parse_bytes(&output)
             .map_err(|_| CliFailure::unavailable("Orca 账号接口暂不可用"))?;
         Ok(reply)
+    }
+}
+
+fn reap_child_bounded(child: &mut std::process::Child) {
+    let reap_deadline = Instant::now() + Duration::from_millis(100);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                if Instant::now() >= reap_deadline {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 }
 
@@ -916,6 +948,12 @@ impl<'a> ResumeDispatcher<'a> {
         if decision.ownership == Ownership::OrcaNative {
             return Err(ResumeError::new("owned_by_orca_native", "由 Orca 管理"));
         }
+        if after.asleep {
+            return Err(ResumeError::new(
+                "orca_sleeping",
+                "Orca 工作区已睡眠，等待唤醒",
+            ));
+        }
         if after.session_id != before.session_id
             || after.epoch != before.epoch
             || after.role != before.role
@@ -1274,6 +1312,16 @@ impl<'a> ResumeDispatcher<'a> {
                 reason: "stale".to_owned(),
             }));
         }
+        if options.blocked {
+            return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
+                reason: "recovery_needed".to_owned(),
+            }));
+        }
+        if !options.enabled {
+            return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
+                reason: "continuation_disabled".to_owned(),
+            }));
+        }
         // Unknown admission is tracked by its original request id; never
         // create a fresh send for a row that already recorded one.
         if let Some(request_id) = row
@@ -1288,17 +1336,7 @@ impl<'a> ResumeDispatcher<'a> {
                 outcome.request_id = Some(request_id);
                 return Ok(outcome);
             }
-            return self.dispatch_replay(&mut store, &row, message, &request_id);
-        }
-        if options.blocked {
-            return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
-                reason: "recovery_needed".to_owned(),
-            }));
-        }
-        if !options.enabled {
-            return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
-                reason: "continuation_disabled".to_owned(),
-            }));
+            return self.dispatch_replay(&mut store, &row, message, &request_id, options);
         }
         if store.consumed(&row)
             || row.get("claim").is_some_and(Json::truthy)
@@ -1484,15 +1522,92 @@ impl<'a> ResumeDispatcher<'a> {
         Ok(outcome)
     }
 
+    fn prepare_replay_claim(
+        &self,
+        store: &mut ContinuationStore,
+        row: &Json,
+        request_id: &str,
+        now: f64,
+    ) -> Result<Option<(Json, String)>, ResumeError> {
+        if store.blocked {
+            return Err(ResumeError::new(
+                "continuation_blocked",
+                "continuation storage",
+            ));
+        }
+        let thread_id = row.str_at("thread_id").unwrap_or("").to_owned();
+        let revision = row.str_at("revision").unwrap_or("").to_owned();
+        let request_id = request_id.to_owned();
+        store
+            .transaction(now, |store| {
+                let mut live = Self::find_row(store, &thread_id);
+                let Some(live_row) = live.as_mut() else {
+                    return Ok(None);
+                };
+                if live_row.str_at("revision") != Some(revision.as_str())
+                    || live_row.str_at("request_id") != Some(request_id.as_str())
+                    || live_row.get("hidden").is_some_and(Json::truthy)
+                    || live_row.get("linked").is_some_and(Json::truthy)
+                    || matches!(live_row.str_at("state"), Some("done" | "delegated"))
+                {
+                    return Ok(None);
+                }
+                if let Some(claim) = live_row
+                    .str_at("claim")
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+                {
+                    if !store.has_claim(live_row) {
+                        return Ok(None);
+                    }
+                    return Ok(Some((live_row.clone(), claim)));
+                }
+                if store.consumed(live_row) {
+                    return Ok(None);
+                }
+                if !store.append(live_row, AppendMode::Claim, now)? {
+                    return Ok(None);
+                }
+                let Some(claim) = live_row
+                    .str_at("claim")
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+                else {
+                    return Ok(None);
+                };
+                let updated = live_row.clone();
+                Self::replace_work_row(store, &thread_id, updated.clone());
+                Ok(Some((updated, claim)))
+            })
+            .map_err(|error| ResumeError::new("continuation_store", error.to_string()))
+    }
+
     fn dispatch_replay(
         &self,
         store: &mut ContinuationStore,
         row: &Json,
         message: &str,
         request_id: &str,
+        options: &ResumeDispatchOptions,
     ) -> Result<DispatchOutcome, ResumeError> {
+        if options.blocked {
+            return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
+                reason: "recovery_needed".to_owned(),
+            }));
+        }
+        if !options.enabled {
+            return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
+                reason: "continuation_disabled".to_owned(),
+            }));
+        }
         let now = self.clock.now_unix() as f64;
-        let binding = match self.preflight(row, &ResumeDispatchOptions::default()) {
+        let Some((claimed_row, claim)) = self.prepare_replay_claim(store, row, request_id, now)?
+        else {
+            return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
+                reason: "stale".to_owned(),
+            }));
+        };
+        let binding = match self.preflight(&claimed_row, options) {
             Ok(binding) => binding,
             Err(error) => {
                 return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
@@ -1500,6 +1615,22 @@ impl<'a> ResumeDispatcher<'a> {
                 }))
             }
         };
+        if let Err(error) = self
+            .check_guard(&claimed_row, store)
+            .and_then(|_| self.after_claim_recheck(&claimed_row, &binding))
+        {
+            let _ = self.abort_claim(
+                store,
+                claimed_row.str_at("thread_id").unwrap_or(""),
+                claimed_row.str_at("revision").unwrap_or(""),
+                &claim,
+                &error.code,
+                false,
+            )?;
+            return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
+                reason: error.code,
+            }));
+        }
         let args = [
             "agent".to_owned(),
             "send".to_owned(),
@@ -1511,23 +1642,10 @@ impl<'a> ResumeDispatcher<'a> {
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         match execute_cli(self.runner, &arg_refs) {
             Ok(result) => match Self::parse_send_receipt(&result, &binding, Some(request_id)) {
-                Ok(receipt) => {
-                    let claim = row.str_at("claim").unwrap_or("").to_owned();
-                    if claim.is_empty() {
-                        return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
-                            reason: "stale".to_owned(),
-                        }));
-                    }
-                    let _ = now;
-                    self.finish_sent(store, row, &binding, receipt, &claim)
+                Ok(receipt) => self.finish_sent(store, &claimed_row, &binding, receipt, &claim),
+                Err(error) => {
+                    self.fail_send(store, &claimed_row, &claim, &error.code, Some(request_id))
                 }
-                Err(error) => self.fail_send(
-                    store,
-                    row,
-                    row.str_at("claim").unwrap_or(""),
-                    &error.code,
-                    Some(request_id),
-                ),
             },
             Err(failure) => {
                 if failure.kind == CliFailureKind::AmbiguousAdmission
@@ -1541,8 +1659,8 @@ impl<'a> ResumeDispatcher<'a> {
                 }
                 self.fail_send(
                     store,
-                    row,
-                    row.str_at("claim").unwrap_or(""),
+                    &claimed_row,
+                    &claim,
                     if failure.kind == CliFailureKind::Unavailable {
                         "orca_cli_missing"
                     } else {

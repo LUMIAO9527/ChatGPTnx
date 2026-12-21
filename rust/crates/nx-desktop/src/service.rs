@@ -13,11 +13,16 @@ use crate::bridge;
 use crate::login::{LoginEngine, LoginFlow, LoginKind};
 use crate::ports::{empty_agent_usage_report, Ports};
 use crate::quota_net::{QuotaNet, QuotaState};
+use crate::resume_dispatch::{
+    DispatchOutcome, ResumeDispatchOptions, ResumeDispatcher, ResumeError,
+};
 use crate::vault_store::{BackupSession, Store};
 use nx_vault::json::Json;
 use nx_vault::settings::default_settings;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -174,6 +179,62 @@ pub struct FocusGuard {
     pub revision: i64,
 }
 
+/// Shared pause flags for the switch window. Background resume dispatch and
+/// remote input paths read these gates instead of copying service booleans.
+#[derive(Clone, Default)]
+pub struct PauseHandle {
+    continuation: Rc<Cell<bool>>,
+    remote_input: Rc<Cell<bool>>,
+}
+
+impl PauseHandle {
+    pub fn continuation_paused(&self) -> bool {
+        self.continuation.get()
+    }
+
+    pub fn remote_input_paused(&self) -> bool {
+        self.remote_input.get()
+    }
+
+    fn set_continuation_paused(&self, paused: bool) {
+        self.continuation.set(paused);
+    }
+
+    fn set_remote_input_paused(&self, paused: bool) {
+        self.remote_input.set(paused);
+    }
+
+    fn begin_switch(&self) {
+        self.continuation.set(true);
+        self.remote_input.set(true);
+    }
+
+    pub fn resume_dispatch_options(
+        &self,
+        recovery_needed: bool,
+        switching: bool,
+    ) -> ResumeDispatchOptions {
+        let paused = self.continuation.get() || self.remote_input.get();
+        ResumeDispatchOptions {
+            enabled: !paused && !recovery_needed && !switching,
+            blocked: recovery_needed,
+            replay_unknown: false,
+        }
+    }
+
+    pub fn remote_input_gate(
+        &self,
+        recovery_needed: bool,
+        switching: bool,
+    ) -> Result<(), &'static str> {
+        if self.continuation.get() || self.remote_input.get() || recovery_needed || switching {
+            Err("remote_input_paused")
+        } else {
+            Ok(())
+        }
+    }
+}
+
 pub struct Service {
     ports: Ports,
     revision: u64,
@@ -196,8 +257,7 @@ pub struct Service {
     quota_results: HashMap<String, Json>,
     usage_results: HashMap<String, Json>,
     recovery_needed: bool,
-    continuation_paused: bool,
-    remote_input_paused: bool,
+    pauses: PauseHandle,
     switching: bool,
 }
 
@@ -238,8 +298,7 @@ impl Service {
             quota_results: HashMap::new(),
             usage_results: HashMap::new(),
             recovery_needed: false,
-            continuation_paused: false,
-            remote_input_paused: false,
+            pauses: PauseHandle::default(),
             switching: false,
         }
     }
@@ -248,7 +307,7 @@ impl Service {
     pub fn with_store(mut self, store: Store) -> Self {
         self.quota_state = Some(QuotaState::new(store.clone()));
         self.recovery_needed = account_switch::journal_requires_recovery(&store).unwrap_or(true);
-        self.continuation_paused = self.recovery_needed;
+        self.pauses.set_continuation_paused(self.recovery_needed);
         self.store = Some(store);
         self
     }
@@ -296,11 +355,35 @@ impl Service {
     }
 
     pub fn continuation_paused(&self) -> bool {
-        self.continuation_paused
+        self.pauses.continuation_paused()
     }
 
     pub fn remote_input_paused(&self) -> bool {
-        self.remote_input_paused
+        self.pauses.remote_input_paused()
+    }
+
+    pub fn pause_handle(&self) -> PauseHandle {
+        self.pauses.clone()
+    }
+
+    pub fn resume_dispatch_options(&self) -> ResumeDispatchOptions {
+        self.pauses
+            .resume_dispatch_options(self.recovery_needed, self.switching)
+    }
+
+    pub fn remote_input_gate(&self) -> Result<(), &'static str> {
+        self.pauses
+            .remote_input_gate(self.recovery_needed, self.switching)
+    }
+
+    pub fn dispatch_resume(
+        &self,
+        dispatcher: &ResumeDispatcher<'_>,
+        input: &Json,
+        message: &str,
+    ) -> Result<DispatchOutcome, ResumeError> {
+        let options = self.resume_dispatch_options();
+        dispatcher.dispatch(input, message, &options)
     }
 
     pub fn switching(&self) -> bool {
@@ -1260,7 +1343,7 @@ impl Service {
         if self.recovery_needed || account_switch::journal_requires_recovery(&store).unwrap_or(true)
         {
             self.recovery_needed = true;
-            self.continuation_paused = true;
+            self.pauses.set_continuation_paused(true);
             return Json::object([
                 ("ok", Json::Bool(false)),
                 (
@@ -1283,8 +1366,7 @@ impl Service {
         request.continuation_dir = Some(store.data_dir().to_path_buf());
 
         // Pause continuation and remote input for the whole switch window.
-        self.continuation_paused = true;
-        self.remote_input_paused = true;
+        self.pauses.begin_switch();
         self.switching = true;
         let result = account_switch::switch_account(
             &store,
@@ -1293,20 +1375,20 @@ impl Service {
             &request,
         );
         self.switching = false;
-        self.remote_input_paused = false;
+        self.pauses.set_remote_input_paused(false);
         let result_json = match result {
             Ok(outcome) => {
                 self.recovery_needed = false;
-                self.continuation_paused = false;
+                self.pauses.set_continuation_paused(false);
                 Self::switch_outcome_json(&outcome, &operation_id)
             }
             Err(failure) => {
                 let recovery = failure.recovery_needed;
                 if recovery {
                     self.recovery_needed = true;
-                    self.continuation_paused = true;
+                    self.pauses.set_continuation_paused(true);
                 } else {
-                    self.continuation_paused = false;
+                    self.pauses.set_continuation_paused(false);
                 }
                 let mut value = Self::switch_failure_json(&failure);
                 value.set("operation_id", Json::from(operation_id.clone()));
@@ -1448,7 +1530,11 @@ impl Service {
         let revision = args.first().and_then(Json::as_str).unwrap_or("");
         let thread_id = args.get(1).and_then(Json::as_str).unwrap_or("");
         let confirm = matches!(args.get(2), Some(Json::Bool(true)));
-        if self.switching || self.login_flow.is_some() || self.recovery_needed {
+        if self.switching
+            || self.login_flow.is_some()
+            || self.recovery_needed
+            || !self.resume_dispatch_options().enabled
+        {
             return Json::object([
                 ("ok", Json::Bool(false)),
                 ("error", Json::from("账号操作尚未完成，请稍后重试")),

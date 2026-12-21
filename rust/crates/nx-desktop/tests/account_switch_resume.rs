@@ -9,20 +9,20 @@ use nx_desktop::account_switch::{
 };
 use nx_desktop::orca_read::OrcaRead;
 use nx_desktop::ports::{
-    Clock, FakeClock, FakeFiles, FakeHttp, FakeOrcaRead, FakeProcess, FakeUi, PortError, Ports,
-    ProcessPort as _,
+    resolve_session_processes, Clock, DesktopProcess, FakeClock, FakeFiles, FakeHttp, FakeOrcaRead,
+    FakeProcess, FakeUi, PortError, Ports, ProcessPort,
 };
 use nx_desktop::resume_dispatch::{
     plan_cli_command, CliFailure, CliFailureKind, DispatchStatus, OrcaCliRunner,
     ResumeDispatchOptions, ResumeDispatcher, CLI_TIMEOUT_MS,
 };
-use nx_desktop::service::Service;
+use nx_desktop::service::{PauseHandle, Service};
 use nx_desktop::vault_store::Store;
 use nx_vault::base64;
 use nx_vault::json::Json;
 use nx_vault::sha256::digest_hex;
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CStr, CString, OsString};
 use std::fs::{self, FileTimes, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -189,6 +189,17 @@ fn workspace_document(target_owner: &str, source_owner: &str) -> Vec<u8> {
                 ]),
             ),
             ("atoms", Json::object([("target-atom", Json::Bool(true))])),
+            (
+                "unknown-inactive",
+                Json::object([
+                    ("marker", Json::from("keep-inactive")),
+                    ("nested", Json::object([("count", Json::Int(3))])),
+                ]),
+            ),
+            (
+                "extra-inactive",
+                Json::Array(vec![Json::from("keep-extra")]),
+            ),
         ]),
     );
     let scope = Json::object([("owner", Json::from(source_owner)), ("inactive", inactive)]);
@@ -355,12 +366,18 @@ impl Fixture {
 }
 
 type Mutation = (String, PathBuf, Vec<u8>);
+type MutationAt = (String, usize, PathBuf, Vec<u8>);
+type StopScriptItem = Option<Result<(), PortError>>;
+type PauseRecord = (bool, bool, bool, bool, bool, usize, bool);
 
 struct HookIo {
     inner: StoreSwitchIo,
     fail: Rc<RefCell<Vec<(String, bool)>>>,
     reparse_path: Rc<RefCell<Option<PathBuf>>>,
     mutation: Rc<RefCell<Option<Mutation>>>,
+    action_counts: Rc<RefCell<HashMap<String, usize>>>,
+    mutation_at: Rc<RefCell<Option<MutationAt>>>,
+    fail_journal_stage: Rc<RefCell<Option<String>>>,
 }
 
 impl HookIo {
@@ -370,6 +387,9 @@ impl HookIo {
             fail: Rc::new(RefCell::new(Vec::new())),
             reparse_path: Rc::new(RefCell::new(None)),
             mutation: Rc::new(RefCell::new(None)),
+            action_counts: Rc::new(RefCell::new(HashMap::new())),
+            mutation_at: Rc::new(RefCell::new(None)),
+            fail_journal_stage: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -389,11 +409,31 @@ impl HookIo {
         *self.mutation.borrow_mut() = Some((action.to_owned(), path, bytes));
     }
 
+    fn mutate_once_on(&self, action: &str, occurrence: usize, path: PathBuf, bytes: Vec<u8>) {
+        *self.mutation_at.borrow_mut() = Some((action.to_owned(), occurrence, path, bytes));
+    }
+
+    fn fail_journal_stage(&self, stage: &str) {
+        *self.fail_journal_stage.borrow_mut() = Some(stage.to_owned());
+    }
+
     fn run<T>(
         &self,
         action: &str,
         operation: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
+        let action_count = {
+            let mut counts = self.action_counts.borrow_mut();
+            let entry = counts.entry(action.to_owned()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        let mutation_at = self.mutation_at.borrow().clone();
+        if let Some((target, occurrence, path, bytes)) = mutation_at {
+            if target == action && occurrence == action_count {
+                fs::write(path, bytes).map_err(|error| error.to_string())?;
+            }
+        }
         let mutation = self.mutation.borrow().clone();
         if let Some((target, path, bytes)) = mutation {
             if target == action {
@@ -496,7 +536,15 @@ impl SwitchIo for HookIo {
     }
 
     fn write_journal(&self, store: &Store, document: &Json) -> Result<(), String> {
-        self.run("journal", || self.inner.write_journal(store, document))
+        self.run("journal", || {
+            if self.fail_journal_stage.borrow().as_deref() == document.str_at("stage") {
+                return Err(format!(
+                    "injected journal stage failure: {}",
+                    document.str_at("stage").unwrap_or("")
+                ));
+            }
+            self.inner.write_journal(store, document)
+        })
     }
 
     fn read_journal(&self, store: &Store) -> Result<Option<Json>, String> {
@@ -521,10 +569,11 @@ impl SwitchIo for HookIo {
         path: &Path,
         new_bytes: &[u8],
         expected: &[u8],
+        before_publish: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), String> {
         self.run("workspace_replace", || {
             self.inner
-                .replace_workspace(store, path, new_bytes, expected)
+                .replace_workspace(store, path, new_bytes, expected, before_publish)
         })
     }
 
@@ -558,6 +607,149 @@ impl SwitchIo for HookIo {
         self.run("park", || {
             self.inner.park_remove_live(store, expected_current)
         })
+    }
+}
+
+#[derive(Clone)]
+struct ScriptedProcess {
+    inner: FakeProcess,
+    desktop_script: Rc<RefCell<VecDeque<Option<Vec<DesktopProcess>>>>>,
+    stop_script: Rc<RefCell<VecDeque<StopScriptItem>>>,
+}
+
+impl ScriptedProcess {
+    fn new(chatgpt_running: bool) -> Self {
+        Self {
+            inner: FakeProcess::new(chatgpt_running),
+            desktop_script: Rc::new(RefCell::new(VecDeque::new())),
+            stop_script: Rc::new(RefCell::new(VecDeque::new())),
+        }
+    }
+
+    fn push_desktop(&self, processes: Option<Vec<(u32, u32)>>) {
+        self.desktop_script
+            .borrow_mut()
+            .push_back(processes.map(|list| {
+                list.into_iter()
+                    .map(|(pid, session_id)| DesktopProcess { pid, session_id })
+                    .collect()
+            }));
+    }
+
+    fn push_stop(&self, result: StopScriptItem) {
+        self.stop_script.borrow_mut().push_back(result);
+    }
+
+    fn inner(&self) -> &FakeProcess {
+        &self.inner
+    }
+}
+
+impl ProcessPort for ScriptedProcess {
+    fn chatgpt_running(&self) -> Result<bool, PortError> {
+        self.inner.chatgpt_running()
+    }
+
+    fn running_names(&self) -> Result<Vec<String>, PortError> {
+        self.inner.running_names()
+    }
+
+    fn current_session_id(&self) -> Result<u32, PortError> {
+        self.inner.current_session_id()
+    }
+
+    fn desktop_processes(&self) -> Result<Vec<DesktopProcess>, PortError> {
+        let scripted = self.desktop_script.borrow_mut().pop_front();
+        if let Some(Some(processes)) = scripted {
+            return Ok(processes);
+        }
+        self.inner.desktop_processes()
+    }
+
+    fn stop_desktop(&self) -> Result<(), PortError> {
+        let scripted = self.stop_script.borrow_mut().pop_front();
+        if let Some(Some(result)) = scripted {
+            return result;
+        }
+        self.inner.stop_desktop()
+    }
+
+    fn start_desktop(&self) -> Result<(), PortError> {
+        self.inner.start_desktop()
+    }
+
+    fn wait_desktop_window(&self, timeout_ms: u64) -> Result<bool, PortError> {
+        self.inner.wait_desktop_window(timeout_ms)
+    }
+
+    fn open_desktop_task(&self, thread_id: &str) -> Result<bool, PortError> {
+        self.inner.open_desktop_task(thread_id)
+    }
+}
+
+type GateCallback = Box<dyn Fn(PauseHandle)>;
+
+#[derive(Clone)]
+struct GateProbeProcess {
+    inner: FakeProcess,
+    pause_holder: Rc<RefCell<Option<PauseHandle>>>,
+    on_stop: Rc<RefCell<Option<GateCallback>>>,
+}
+
+impl GateProbeProcess {
+    fn new(chatgpt_running: bool) -> Self {
+        Self {
+            inner: FakeProcess::new(chatgpt_running),
+            pause_holder: Rc::new(RefCell::new(None)),
+            on_stop: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    fn pause_holder(&self) -> Rc<RefCell<Option<PauseHandle>>> {
+        self.pause_holder.clone()
+    }
+
+    fn on_stop(&self) -> Rc<RefCell<Option<GateCallback>>> {
+        self.on_stop.clone()
+    }
+}
+
+impl ProcessPort for GateProbeProcess {
+    fn chatgpt_running(&self) -> Result<bool, PortError> {
+        self.inner.chatgpt_running()
+    }
+
+    fn running_names(&self) -> Result<Vec<String>, PortError> {
+        self.inner.running_names()
+    }
+
+    fn current_session_id(&self) -> Result<u32, PortError> {
+        self.inner.current_session_id()
+    }
+
+    fn desktop_processes(&self) -> Result<Vec<DesktopProcess>, PortError> {
+        self.inner.desktop_processes()
+    }
+
+    fn stop_desktop(&self) -> Result<(), PortError> {
+        let pause = self.pause_holder.borrow().clone();
+        let callback = self.on_stop.borrow_mut().take();
+        if let (Some(pause), Some(callback)) = (pause, callback) {
+            callback(pause);
+        }
+        self.inner.stop_desktop()
+    }
+
+    fn start_desktop(&self) -> Result<(), PortError> {
+        self.inner.start_desktop()
+    }
+
+    fn wait_desktop_window(&self, timeout_ms: u64) -> Result<bool, PortError> {
+        self.inner.wait_desktop_window(timeout_ms)
+    }
+
+    fn open_desktop_task(&self, thread_id: &str) -> Result<bool, PortError> {
+        self.inner.open_desktop_task(thread_id)
     }
 }
 
@@ -2629,5 +2821,722 @@ fn service_resume_controls_respect_seen_history_confirmation_and_open_only() {
     assert_ne!(
         read_work_row(&fixture.continuation_dir, queued_thread).bool_at("hidden"),
         Some(true)
+    );
+}
+
+#[test]
+fn journal_committed_failure_rolls_back_and_emits_no_switch_fact() {
+    let fixture = build_fixture("journal-committed-failure", true, false);
+    let process = FakeProcess::new(true);
+    let clock = FakeClock::new(1_700_000_000);
+    let io = HookIo::new();
+    io.fail_journal_stage("committed");
+    let error = AccountSwitch::new(&fixture.store, &process, &clock, &io)
+        .execute(&SwitchRequest::manual("b@example.com"))
+        .expect_err("committed journal write must fail the switch");
+    assert_eq!(error.code, "journal_failed");
+    assert!(error.rollback_complete);
+    assert!(!error.recovery_needed);
+    assert_eq!(error.rollback_order, vec!["workspace", "live", "desktop"]);
+    fixture.assert_original_intact();
+    assert_eq!(
+        fs::read(fixture.workspace_path()).unwrap(),
+        fixture.workspace_raw.clone().unwrap()
+    );
+    assert_eq!(
+        process.desktop_processes().unwrap().len(),
+        1,
+        "desktop state not restored after journal failure"
+    );
+    assert!(
+        continuation_switches(&fixture.store).is_empty(),
+        "phantom SwitchFact was emitted"
+    );
+    let journal = read_journal(&fixture.store).expect("journal");
+    assert_eq!(journal.str_at("stage"), Some("rolled_back"));
+    assert_eq!(journal.bool_at("recovery_needed"), Some(false));
+}
+
+#[test]
+fn mutation_during_stop_is_rejected_for_manual_relay_and_park() {
+    let mutated = make_auth(
+        "a@example.com",
+        "ws-source",
+        "sub-source",
+        "user-source",
+        "token-mutated-during-stop",
+    );
+    let cases = [
+        ("manual", SwitchRequest::manual("b@example.com")),
+        ("relay", SwitchRequest::relay("b@example.com")),
+        ("park", SwitchRequest::park()),
+    ];
+    for (name, request) in cases {
+        let fixture = build_fixture(&format!("mutation-during-stop-{name}"), true, false);
+        let process = FakeProcess::new(true);
+        let clock = FakeClock::new(1_700_000_000);
+        let io = HookIo::new();
+        io.mutate_once_on(
+            "journal",
+            3,
+            fixture.store.auth_path().to_path_buf(),
+            mutated.clone(),
+        );
+        let error = AccountSwitch::new(&fixture.store, &process, &clock, &io)
+            .execute(&request)
+            .expect_err(name);
+        assert_eq!(error.code, "concurrent_mutation", "{name}");
+        assert!(error.recovery_needed, "{name}");
+        assert_eq!(
+            fs::read(fixture.store.auth_path()).unwrap(),
+            mutated,
+            "{name}: external live mutation was overwritten"
+        );
+        assert!(
+            !fixture
+                .store
+                .snapshot_path("a@example.com")
+                .unwrap()
+                .exists(),
+            "{name}: live snapshot overwritten after stop-time mutation"
+        );
+        assert_eq!(
+            Store::decrypt_credential(
+                &fs::read(fixture.store.snapshot_path("b@example.com").unwrap()).unwrap()
+            )
+            .unwrap(),
+            fixture.target_raw,
+            "{name}: target snapshot changed"
+        );
+        assert!(continuation_switches(&fixture.store).is_empty(), "{name}");
+        let journal = read_journal(&fixture.store).expect("journal");
+        assert_eq!(journal.str_at("stage"), Some("recovery_needed"), "{name}");
+        assert_eq!(journal.bool_at("recovery_needed"), Some(true), "{name}");
+    }
+}
+
+#[test]
+fn respawned_writer_before_publish_aborts_and_rolls_back() {
+    let fixture = build_fixture("respawn-before-publish", true, false);
+    let process = ScriptedProcess::new(true);
+    process.push_desktop(None);
+    process.push_desktop(Some(vec![(77, 0)]));
+    process.push_desktop(Some(vec![(77, 0)]));
+    let clock = FakeClock::new(1_700_000_000);
+    let io = HookIo::new();
+    let error = AccountSwitch::new(&fixture.store, &process, &clock, &io)
+        .execute(&SwitchRequest::manual("b@example.com"))
+        .expect_err("respawned desktop writer must abort publish");
+    assert_eq!(error.code, "concurrent_mutation");
+    assert!(error.recovery_needed);
+    assert!(error.rollback_complete);
+    fixture.assert_original_intact();
+    assert_eq!(
+        fs::read(fixture.workspace_path()).unwrap(),
+        fixture.workspace_raw.clone().unwrap()
+    );
+    assert_eq!(
+        process.inner().desktop_processes().unwrap().len(),
+        1,
+        "desktop not restarted after abort"
+    );
+    assert!(continuation_switches(&fixture.store).is_empty());
+    let journal = read_journal(&fixture.store).expect("journal");
+    assert_eq!(journal.str_at("stage"), Some("recovery_needed"));
+    assert_eq!(journal.bool_at("recovery_needed"), Some(true));
+}
+
+#[test]
+fn rollback_stop_failure_refuses_file_writes_keeps_evidence_and_blocks() {
+    let fixture = build_fixture("rollback-stop-failure", true, false);
+    let process = ScriptedProcess::new(true);
+    process.inner().push_start_result(false);
+    process.push_desktop(None);
+    process.push_desktop(None);
+    process.push_desktop(None);
+    process.push_desktop(Some(vec![(88, 0)]));
+    process.push_stop(None);
+    process.push_stop(Some(Err(PortError::Io("rollback stop failed".to_owned()))));
+    let clock = FakeClock::new(1_700_000_000);
+    let io = HookIo::new();
+    let error = AccountSwitch::new(&fixture.store, &process, &clock, &io)
+        .execute(&SwitchRequest::manual("b@example.com"))
+        .expect_err("rollback cannot confirm writers stopped");
+    assert_eq!(error.code, "rollback_failed");
+    assert!(error.recovery_needed);
+    assert!(!error.rollback_complete);
+    assert_eq!(error.rollback_order, Vec::<&str>::new());
+    assert_eq!(
+        fs::read(fixture.store.auth_path()).unwrap(),
+        fixture.target_raw,
+        "live file was overwritten during refused rollback"
+    );
+    let workspace_now = fs::read(fixture.workspace_path()).unwrap();
+    assert_ne!(
+        workspace_now,
+        fixture.workspace_raw.clone().unwrap(),
+        "workspace was overwritten during refused rollback"
+    );
+    assert!(error.recovery_file.is_some());
+    assert!(!recovery_files(&fixture.store).is_empty());
+    assert!(error.workspace_recovery_file.is_some());
+    assert!(error
+        .workspace_recovery_file
+        .as_ref()
+        .is_some_and(|path| path.is_file()));
+    assert!(continuation_switches(&fixture.store).is_empty());
+    let journal = read_journal(&fixture.store).expect("journal");
+    assert_eq!(journal.str_at("stage"), Some("recovery_needed"));
+    assert_eq!(journal.bool_at("recovery_needed"), Some(true));
+    let service = Service::with_ports(Ports {
+        clock: Box::new(clock.clone()),
+        files: Box::new(FakeFiles::new()),
+        process: Box::new(process),
+        http: Box::new(FakeHttp::new()),
+        orca: Box::new(FakeOrcaRead::new()),
+        ui: Box::new(FakeUi::new()),
+    })
+    .with_store(fixture.store.clone());
+    assert!(service.recovery_needed());
+    assert!(service.continuation_paused());
+}
+
+#[test]
+fn inactive_target_unknown_fields_are_preserved_during_migration() {
+    let target_owner = "b".repeat(64);
+    let source_owner = "a".repeat(64);
+    let raw = workspace_document(&target_owner, &source_owner);
+    let migrated = migrate_workspace_document(&raw, &target_owner)
+        .expect("migration")
+        .expect("workspace changed");
+    let parsed = Json::parse_bytes(&migrated).expect("migrated json");
+    let target = parsed
+        .get_path(&[
+            "electron-account-renderer-state-v1",
+            "inactive",
+            target_owner.as_str(),
+        ])
+        .expect("inactive target");
+    assert_eq!(
+        target
+            .get_path(&["unknown-inactive", "marker"])
+            .and_then(Json::as_str),
+        Some("keep-inactive")
+    );
+    assert_eq!(
+        target
+            .get_path(&["unknown-inactive", "nested", "count"])
+            .and_then(Json::as_i64),
+        Some(3)
+    );
+    assert_eq!(
+        target
+            .get_path(&["extra-inactive"])
+            .and_then(Json::as_array)
+            .and_then(|items| items.first())
+            .and_then(Json::as_str),
+        Some("keep-extra")
+    );
+    assert_eq!(
+        target
+            .get_path(&["globals", "existing-target-field"])
+            .and_then(Json::as_str),
+        Some("keep-me")
+    );
+    assert_eq!(
+        target
+            .get_path(&["atoms", "target-atom"])
+            .and_then(Json::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        target
+            .get_path(&["globals", "local-projects", "p1", "rootPaths"])
+            .and_then(Json::as_array)
+            .map(<[Json]>::len),
+        Some(1)
+    );
+}
+
+#[test]
+fn initially_missing_live_auth_commits_and_failure_restores_missing() {
+    let fixture = build_fixture("missing-live-success", true, false);
+    fs::remove_file(fixture.store.auth_path()).expect("remove live baseline");
+    let process = FakeProcess::new(false);
+    let clock = FakeClock::new(1_700_000_000);
+    let io = HookIo::new();
+    let outcome = AccountSwitch::new(&fixture.store, &process, &clock, &io)
+        .execute(&SwitchRequest::manual("b@example.com"))
+        .expect("switch from missing live baseline");
+    assert!(outcome.committed);
+    assert_eq!(
+        fs::read(fixture.store.auth_path()).unwrap(),
+        fixture.target_raw
+    );
+    assert_eq!(continuation_switches(&fixture.store).len(), 1);
+    assert!(outcome.fact.is_some());
+    assert_eq!(outcome.origin.as_deref(), Some("missing"));
+
+    let fixture = build_fixture("missing-live-rollback", false, false);
+    fs::remove_file(fixture.store.auth_path()).expect("remove live baseline");
+    let process = FakeProcess::new(false);
+    let io = HookIo::new();
+    io.fail_before("readback");
+    let error = AccountSwitch::new(&fixture.store, &process, &clock, &io)
+        .execute(&SwitchRequest::manual("b@example.com"))
+        .expect_err("readback failure after publishing target");
+    assert_eq!(error.code, "readback_failed");
+    assert!(error.rollback_complete);
+    assert_eq!(error.rollback_order, vec!["live"]);
+    assert!(
+        !fixture.store.auth_path().exists(),
+        "missing baseline was not restored as missing"
+    );
+    assert_eq!(
+        Store::decrypt_credential(
+            &fs::read(fixture.store.snapshot_path("b@example.com").unwrap()).unwrap()
+        )
+        .unwrap(),
+        fixture.target_raw
+    );
+    assert!(continuation_switches(&fixture.store).is_empty());
+    let journal = read_journal(&fixture.store).expect("journal");
+    assert_eq!(journal.str_at("stage"), Some("rolled_back"));
+    assert_eq!(journal.bool_at("recovery_needed"), Some(false));
+}
+
+#[test]
+fn resume_retry_requires_enabled_unblocked_and_claim_before_send() {
+    let fixture = ResumeFixture::new("resume-retry-gates", false);
+    let reader = fixture.reader();
+    let cli = FakeCli::new(&fixture.session_id, &fixture.epoch);
+    let clock = FakeClock::new(1_700_000_000);
+    let dispatcher = ResumeDispatcher::new(
+        &reader,
+        &cli,
+        &clock,
+        &fixture.continuation_dir,
+        &fixture.codex_home,
+    );
+    let error_reply = Json::object([
+        ("ok", Json::Bool(false)),
+        (
+            "error",
+            Json::object([
+                ("code", Json::from("operation_unknown")),
+                (
+                    "data",
+                    Json::object([("orchestrationRequestId", Json::from("req-orig-123"))]),
+                ),
+            ]),
+        ),
+    ]);
+    cli.push_send(Ok(error_reply));
+    let row = read_work_row(&fixture.continuation_dir, &fixture.thread_id);
+    let first = dispatcher
+        .dispatch(&row, "continue", &ResumeDispatchOptions::default())
+        .expect("unknown admission");
+    assert!(matches!(
+        first.status,
+        DispatchStatus::UnknownAdmission { .. }
+    ));
+    assert_eq!(cli.send_calls().len(), 1);
+    let stored = read_work_row(&fixture.continuation_dir, &fixture.thread_id);
+    assert_eq!(stored.str_at("request_id"), Some("req-orig-123"));
+    assert!(stored.get("claim").is_some_and(Json::truthy));
+
+    let blocked = ResumeDispatchOptions {
+        enabled: true,
+        blocked: true,
+        replay_unknown: true,
+    };
+    let outcome = dispatcher
+        .dispatch(&stored, "continue", &blocked)
+        .expect("blocked retry");
+    assert!(matches!(
+        outcome.status,
+        DispatchStatus::Blocked { ref reason } if reason == "recovery_needed"
+    ));
+    assert_eq!(cli.send_calls().len(), 1);
+
+    let disabled = ResumeDispatchOptions {
+        enabled: false,
+        blocked: false,
+        replay_unknown: true,
+    };
+    let outcome = dispatcher
+        .dispatch(&stored, "continue", &disabled)
+        .expect("disabled retry");
+    assert!(matches!(
+        outcome.status,
+        DispatchStatus::Blocked { ref reason } if reason == "continuation_disabled"
+    ));
+    assert_eq!(cli.send_calls().len(), 1);
+
+    // A retry row without a claim must be refused before any send.
+    let mut unclaimed = stored.clone();
+    unclaimed.remove("claim");
+    write_work_row(&fixture.continuation_dir, unclaimed.clone());
+    let enabled = ResumeDispatchOptions {
+        enabled: true,
+        blocked: false,
+        replay_unknown: true,
+    };
+    let outcome = dispatcher
+        .dispatch(&unclaimed, "continue", &enabled)
+        .expect("unclaimed retry");
+    assert!(matches!(outcome.status, DispatchStatus::Blocked { .. }));
+    assert_eq!(
+        cli.send_calls().len(),
+        1,
+        "retry sent without a verified claim"
+    );
+
+    // The original claimed row may retry once the same request id is returned.
+    write_work_row(&fixture.continuation_dir, stored.clone());
+    cli.push_send(Ok(cli.receipt_reply(
+        "op-retry",
+        "req-orig-123",
+        "admitted_submitted",
+    )));
+    let outcome = dispatcher
+        .dispatch(&stored, "continue", &enabled)
+        .expect("claimed retry");
+    assert_eq!(outcome.status, DispatchStatus::Sent { queued: false });
+    let sends = cli.send_calls();
+    assert_eq!(sends.len(), 2);
+    assert!(sends[1].iter().any(|arg| arg == "--retry-request"));
+    assert!(sends[1].iter().any(|arg| arg == "req-orig-123"));
+    let stored = read_work_row(&fixture.continuation_dir, &fixture.thread_id);
+    assert_eq!(stored.str_at("request_id"), Some("req-orig-123"));
+    assert_eq!(stored.str_at("state"), Some("sent"));
+}
+
+#[test]
+fn service_pause_gates_block_resume_dispatch_and_remote_input_during_switch() {
+    let fixture = build_fixture("service-pause-gates", false, false);
+    let resume = ResumeFixture::new("service-pause-resume", false);
+    let cli = FakeCli::new(&resume.session_id, &resume.epoch);
+    let cli_for_callback = cli.clone();
+    let orca_root = resume.orca_root.clone();
+    let codex_home = resume.codex_home.clone();
+    let continuation_dir = resume.continuation_dir.clone();
+    let thread_id = resume.thread_id.clone();
+    let clock = FakeClock::new(1_700_000_000);
+    let callback_clock = clock.clone();
+    let recorded: Rc<RefCell<Option<PauseRecord>>> = Rc::new(RefCell::new(None));
+    let recorded_for_callback = recorded.clone();
+    let process = GateProbeProcess::new(true);
+    let pause_holder = process.pause_holder();
+    *process.on_stop().borrow_mut() = Some(Box::new(move |handle: PauseHandle| {
+        let reader = OrcaRead::with_paths(&orca_root, &continuation_dir);
+        let dispatcher = ResumeDispatcher::new(
+            &reader,
+            &cli_for_callback,
+            &callback_clock,
+            &continuation_dir,
+            &codex_home,
+        );
+        let row = read_work_row(&continuation_dir, &thread_id);
+        let options = handle.resume_dispatch_options(false, false);
+        let outcome = dispatcher
+            .dispatch(&row, "continue", &options)
+            .expect("gated dispatch");
+        let remote_blocked = handle.remote_input_gate(false, false).is_err();
+        let outcome_blocked = matches!(outcome.status, DispatchStatus::Blocked { .. });
+        *recorded_for_callback.borrow_mut() = Some((
+            handle.continuation_paused(),
+            handle.remote_input_paused(),
+            options.enabled,
+            options.blocked,
+            outcome_blocked,
+            cli_for_callback.send_calls().len(),
+            remote_blocked,
+        ));
+    }));
+    let mut service = Service::with_ports(Ports {
+        clock: Box::new(clock.clone()),
+        files: Box::new(FakeFiles::new()),
+        process: Box::new(process),
+        http: Box::new(FakeHttp::new()),
+        orca: Box::new(FakeOrcaRead::new()),
+        ui: Box::new(FakeUi::new()),
+    })
+    .with_store(fixture.store.clone());
+    *pause_holder.borrow_mut() = Some(service.pause_handle());
+    assert!(service.remote_input_gate().is_ok());
+    assert!(service.resume_dispatch_options().enabled);
+    let result = service.switch_method(&[Json::from("b@example.com")]);
+    assert_eq!(result.bool_at("ok"), Some(true));
+    let (
+        continuation_paused,
+        remote_input_paused,
+        options_enabled,
+        options_blocked,
+        outcome_blocked,
+        sends,
+        remote_blocked,
+    ) = (*recorded.borrow()).expect("stop callback did not run during switch");
+    assert!(continuation_paused);
+    assert!(remote_input_paused);
+    assert!(!options_enabled);
+    assert!(!options_blocked);
+    assert!(outcome_blocked);
+    assert_eq!(sends, 0, "resume dispatch sent while switch paused it");
+    assert!(
+        remote_blocked,
+        "remote input gate allowed input during switch"
+    );
+    assert!(!service.continuation_paused());
+    assert!(!service.remote_input_paused());
+    assert!(service.remote_input_gate().is_ok());
+    assert!(service.resume_dispatch_options().enabled);
+    assert_eq!(continuation_switches(&fixture.store).len(), 1);
+    assert!(cli.send_calls().is_empty());
+
+    // Recovery-needed state blocks both service gates as well.
+    let recovery_fixture = build_fixture("service-pause-recovery", false, false);
+    let crash = Json::object([
+        ("version", Json::Int(1)),
+        ("stage", Json::from("live_replaced")),
+        ("recovery_needed", Json::Bool(false)),
+        ("hashes", Json::Object(Vec::new())),
+        ("history", Json::Array(Vec::new())),
+    ]);
+    fs::write(
+        journal_path(&recovery_fixture.store),
+        crash.to_bytes().expect("crash journal bytes"),
+    )
+    .expect("write crash journal");
+    let service = Service::with_ports(Ports {
+        clock: Box::new(clock.clone()),
+        files: Box::new(FakeFiles::new()),
+        process: Box::new(FakeProcess::new(false)),
+        http: Box::new(FakeHttp::new()),
+        orca: Box::new(FakeOrcaRead::new()),
+        ui: Box::new(FakeUi::new()),
+    })
+    .with_store(recovery_fixture.store.clone());
+    assert!(service.recovery_needed());
+    assert!(service.continuation_paused());
+    let reader = resume.reader();
+    let recovery_cli = FakeCli::new(&resume.session_id, &resume.epoch);
+    let dispatcher = ResumeDispatcher::new(
+        &reader,
+        &recovery_cli,
+        &clock,
+        &resume.continuation_dir,
+        &resume.codex_home,
+    );
+    let row = read_work_row(&resume.continuation_dir, &resume.thread_id);
+    let outcome = service
+        .dispatch_resume(&dispatcher, &row, "continue")
+        .expect("recovery gated dispatch");
+    assert!(matches!(
+        outcome.status,
+        DispatchStatus::Blocked { ref reason } if reason == "recovery_needed"
+    ));
+    assert!(recovery_cli.send_calls().is_empty());
+    assert!(service.remote_input_gate().is_err());
+    assert!(!service.resume_dispatch_options().enabled);
+}
+
+#[test]
+fn rollback_workspace_backup_sha_mismatch_aborts_restore_and_marks_recovery() {
+    let fixture = build_fixture("rollback-backup-sha", true, false);
+    let backup_path = fixture.store.recovery_dir().join(WORKSPACE_RECOVERY_FILE);
+    let tampered =
+        Store::encrypt_credential(b"{\"tampered-workspace-backup\":true}").expect("encrypt");
+    let io = HookIo::new();
+    io.mutate_once_on(
+        "workspace_replace",
+        1,
+        backup_path.clone(),
+        tampered.clone(),
+    );
+    let process = FakeProcess::new(true);
+    process.push_start_result(false);
+    let clock = FakeClock::new(1_700_000_000);
+    let error = AccountSwitch::new(&fixture.store, &process, &clock, &io)
+        .execute(&SwitchRequest::manual("b@example.com"))
+        .expect_err("desktop restart failure after corrupted workspace backup");
+    assert_eq!(error.rollback_order, vec!["workspace", "live"]);
+    assert!(error.recovery_needed);
+    assert!(!error.rollback_complete);
+    assert_eq!(error.code, "rollback_failed");
+    let workspace_now = fs::read(fixture.workspace_path()).unwrap();
+    assert_ne!(
+        workspace_now,
+        fixture.workspace_raw.clone().unwrap(),
+        "workspace restored from a hash-mismatched backup"
+    );
+    assert_eq!(
+        fs::read(fixture.store.auth_path()).unwrap(),
+        fixture.source_raw,
+        "live credential should still roll back from its verified backup"
+    );
+    assert_eq!(
+        fs::read(&backup_path).unwrap(),
+        tampered,
+        "recovery evidence was not preserved"
+    );
+    assert!(backup_path.is_file());
+    assert!(continuation_switches(&fixture.store).is_empty());
+    let journal = read_journal(&fixture.store).expect("journal");
+    assert_eq!(journal.str_at("stage"), Some("recovery_needed"));
+    assert_eq!(journal.bool_at("recovery_needed"), Some(true));
+}
+
+#[test]
+fn restore_projects_records_stage_and_hash_only_journal() {
+    let fixture = build_fixture("restore-journal", true, false);
+    let process = FakeProcess::new(true);
+    let clock = FakeClock::new(1_700_000_000);
+    let io = HookIo::new();
+    let outcome =
+        restore_projects(&fixture.store, &process, &clock, &io).expect("restore projects");
+    assert!(outcome.committed);
+    let journal = read_journal(&fixture.store).expect("journal");
+    assert_eq!(journal.int_at("version"), Some(1));
+    assert_eq!(journal.str_at("stage"), Some("committed"));
+    assert_eq!(journal.bool_at("recovery_needed"), Some(false));
+    let hashes = journal
+        .get("hashes")
+        .and_then(Json::as_object)
+        .expect("hashes");
+    assert!(!hashes.is_empty());
+    for (key, value) in hashes {
+        let text = value.as_str().expect("hash string");
+        assert!(
+            text == "missing"
+                || (text.len() == 64
+                    && text
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))),
+            "journal hash {key} is not a digest: {text}"
+        );
+    }
+    let history = journal
+        .get("history")
+        .and_then(Json::as_array)
+        .expect("history");
+    let stages: Vec<&str> = history
+        .iter()
+        .map(|item| item.str_at("stage").expect("stage"))
+        .collect();
+    for expected in [
+        "prepared",
+        "writers_stopped",
+        "workspace_backed_up",
+        "workspace_replaced",
+        "desktop_restart",
+        "committed",
+    ] {
+        assert!(
+            stages.contains(&expected),
+            "restore journal missing stage {expected}: {stages:?}"
+        );
+    }
+    assert_eq!(stages.last().copied(), Some("committed"));
+    for item in history {
+        let keys: Vec<&str> = item
+            .as_object()
+            .expect("history object")
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect();
+        assert!(keys.iter().all(|key| matches!(*key, "stage" | "hash")));
+        let hash = item.str_at("hash").expect("history hash");
+        assert_eq!(hash.len(), 64);
+        assert!(hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+    }
+    let allowed_stages = [
+        "preparing",
+        "prepared",
+        "backup_written",
+        "writers_stopped",
+        "snapshot_saved",
+        "recovery_refreshed",
+        "parked",
+        "live_replaced",
+        "live_verified",
+        "workspace_backed_up",
+        "workspace_replaced",
+        "desktop_restart",
+        "committed",
+        "rolled_back",
+        "recovery_needed",
+        "recovery_cleared",
+    ];
+    let mut strings = Vec::new();
+    collect_journal_strings(&journal, &mut strings);
+    let serialized = journal.to_compact().expect("journal compact");
+    for secret in [
+        "a@example.com",
+        "b@example.com",
+        "token-source",
+        "token-target",
+        "refresh-source",
+        "refresh-target",
+        "sub-source",
+        "sub-target",
+        "user-source",
+        "user-target",
+        "ws-source",
+        "ws-target",
+    ] {
+        assert!(
+            !serialized.contains(secret),
+            "restore journal leaked secret marker {secret}"
+        );
+        assert!(
+            !strings.iter().any(|item| item.contains(secret)),
+            "restore journal leaked string {secret}"
+        );
+    }
+    for text in &strings {
+        if !allowed_stages.contains(&text.as_str()) {
+            assert!(
+                text == "missing"
+                    || (text.len() == 64
+                        && text
+                            .bytes()
+                            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))),
+                "unexpected restore journal string: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn windows_session_query_failure_fails_closed() {
+    let mut queried = Vec::new();
+    let error = resolve_session_processes(&[("ChatGPT.exe".to_owned(), 4242)], 0, |pid| {
+        queried.push(pid);
+        Err(PortError::Io("session query failed".to_owned()))
+    })
+    .expect_err("session query failure must fail closed");
+    assert!(matches!(error, PortError::Io(_)));
+    assert_eq!(queried, vec![4242]);
+
+    let mut called = false;
+    let ignored = resolve_session_processes(&[("notepad.exe".to_owned(), 7)], 1, |_| {
+        called = true;
+        Ok(0)
+    })
+    .expect("non-desktop process ignored");
+    assert!(ignored.is_empty());
+    assert!(!called);
+
+    let selected = resolve_session_processes(&[("ChatGPT.exe".to_owned(), 9)], 2, |_| Ok(2))
+        .expect("matching session selected");
+    assert_eq!(
+        selected,
+        vec![DesktopProcess {
+            pid: 9,
+            session_id: 2
+        }]
     );
 }

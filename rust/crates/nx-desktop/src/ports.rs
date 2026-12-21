@@ -809,11 +809,37 @@ mod win_desktop {
         Ok(session)
     }
 
-    fn process_session(pid: u32) -> Option<u32> {
+    fn process_session(pid: u32) -> Result<u32, PortError> {
         let mut session = 0u32;
         // SAFETY: session is a valid writable out pointer.
         let ok = unsafe { ProcessIdToSessionId(pid, &mut session) };
-        (ok != 0).then_some(session)
+        if ok == 0 {
+            return Err(PortError::Io("无法识别桌面进程的 Windows 会话".to_owned()));
+        }
+        Ok(session)
+    }
+
+    /// Resolve the Windows session of each desktop process, failing closed when
+    /// any queried session cannot be determined.
+    pub fn resolve_session_processes(
+        entries: &[(String, u32)],
+        session: u32,
+        mut lookup: impl FnMut(u32) -> Result<u32, PortError>,
+    ) -> Result<Vec<DesktopProcess>, PortError> {
+        let mut result = Vec::new();
+        for (name, pid) in entries {
+            if !name.eq_ignore_ascii_case("ChatGPT.exe") {
+                continue;
+            }
+            let process_session = lookup(*pid)?;
+            if process_session == session {
+                result.push(DesktopProcess {
+                    pid: *pid,
+                    session_id: process_session,
+                });
+            }
+        }
+        Ok(result)
     }
 
     pub fn desktop_processes() -> Result<Vec<DesktopProcess>, PortError> {
@@ -827,25 +853,18 @@ mod win_desktop {
         // SAFETY: this POD layout matches PROCESSENTRY32W; zeroed is valid.
         let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
         entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
-        let mut result = Vec::new();
+        let mut entries = Vec::new();
         // SAFETY: snapshot is live and entry is valid writable storage.
         let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
         while more {
             let name = wide_name(&entry);
             if name.eq_ignore_ascii_case("ChatGPT.exe") {
-                if let Some(process_session) = process_session(entry.process_id) {
-                    if process_session == session {
-                        result.push(DesktopProcess {
-                            pid: entry.process_id,
-                            session_id: process_session,
-                        });
-                    }
-                }
+                entries.push((name, entry.process_id));
             }
             // SAFETY: snapshot is live and entry is valid writable storage.
             more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
         }
-        Ok(result)
+        resolve_session_processes(&entries, session, process_session)
     }
 
     pub fn stop_desktop() -> Result<(), PortError> {
@@ -954,6 +973,9 @@ mod win_desktop {
         }
     }
 }
+
+#[cfg(windows)]
+pub use win_desktop::resolve_session_processes;
 
 fn locate_isolated_browser() -> Option<PathBuf> {
     for relative in [
