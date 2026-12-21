@@ -240,14 +240,6 @@ mod service_regressions {
 
     #[test]
     fn background_timer_services_listener_when_webview_is_unavailable() {
-        let dir = TestDir::new("poll-background");
-        let store = Store::new(dir.path().join("root"), dir.path().join("codex")).unwrap();
-        store.ensure_layout().unwrap();
-        {
-            let mut setup = Service::new().with_store(store.clone());
-            let result = remote(&mut setup, "enter", Json::Null);
-            assert_eq!(result.bool_at("enabled"), Some(true));
-        }
         let listener = Listener::bind(
             Mode::Private,
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
@@ -264,7 +256,10 @@ mod service_regressions {
                     DynamicWebView2Host::with_loader_name("nx-missing-webview2-test.dll");
                 let error = host.create(&WebViewConfig::default()).unwrap_err();
                 assert_eq!(error.code, "webview2_unavailable");
-                let mut service = Service::new().with_store(store);
+                // A store-backed service also restores the host's Wi-Fi listener.
+                let mut service = Service::new();
+                let result = remote(&mut service, "enter", Json::Null);
+                assert_eq!(result.bool_at("enabled"), Some(true));
                 service.attach_mobile_listener(listener).unwrap();
                 service.run_background_until(|| {
                     stopped.try_recv() != Err(std::sync::mpsc::TryRecvError::Empty)
