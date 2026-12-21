@@ -607,12 +607,10 @@ impl Mobile {
         self.ticket = None;
         self.pending.clear();
     }
-    pub(crate) fn shutdown(&mut self, deadline: Instant) -> io::Result<()> {
-        self.enabled = false;
-        self.cancel();
-        let media = self.media.take();
-        self.revoke_control();
-        media.map_or(Ok(()), |media| media.shutdown(deadline))
+    pub(crate) fn shutdown_input(&self, deadline: Instant) -> io::Result<()> {
+        self.media
+            .as_ref()
+            .map_or(Ok(()), |media| media.shutdown_input(deadline))
     }
 
     pub fn revoke_control(&mut self) {

@@ -180,7 +180,11 @@ struct Active {
 }
 
 #[derive(Clone)]
-pub struct MediaChannels(Arc<Mutex<State>>, Arc<AtomicBool>);
+pub struct MediaChannels {
+    state: Arc<Mutex<State>>,
+    closing: Arc<AtomicBool>,
+    input: Arc<Mutex<InputGuard>>,
+}
 
 struct State {
     media: RemoteMedia,
@@ -514,9 +518,10 @@ impl MediaChannels {
         native_clock: bool,
     ) -> Self {
         let closing = Arc::new(AtomicBool::new(false));
-        Self(
-            Arc::new(Mutex::new(State {
-                media: RemoteMedia::new(input),
+        let input = Arc::new(Mutex::new(input));
+        Self {
+            state: Arc::new(Mutex::new(State {
+                media: RemoteMedia::with_input(input.clone()),
                 backend: Arc::new(backend),
                 worker: None,
                 waiting: false,
@@ -530,8 +535,9 @@ impl MediaChannels {
                 desktop_available: Box::new(desktop_available),
                 native_clock,
             })),
+            input,
             closing,
-        )
+        }
     }
 
     #[cfg(windows)]
@@ -546,7 +552,7 @@ impl MediaChannels {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(|poisoned| {
+        self.state.lock().unwrap_or_else(|poisoned| {
             let mut state = poisoned.into_inner();
             state.stop();
             state
@@ -560,14 +566,16 @@ impl MediaChannels {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_hold(&self, held: Held) {
+    pub(crate) fn test_hold(&self, held: &[Held]) -> (Connection, Connection, DeliveryPermit) {
+        let control = self
+            .connect("fixture", Arc::new(ChannelLease::new()), true)
+            .unwrap();
+        let frames = self
+            .connect("fixture", Arc::new(ChannelLease::new()), false)
+            .unwrap();
+        let id = window_id(self.windows().unwrap()[0].id);
+        let proof = frames.attach(&id, true, None).unwrap();
         let mut state = self.lock();
-        let target = WindowId {
-            hwnd: 1,
-            pid: 2,
-            created_filetime: 3,
-        };
-        let proof = state.media.attach(target, 0).unwrap();
         let frame = Frame {
             proof,
             sample_qpc_us: 0,
@@ -578,35 +586,49 @@ impl MediaChannels {
         assert!(state.media.submit(frame, 0));
         state.media.next_frame(0).unwrap();
         assert!(state.media.presented(proof));
-        state
-            .media
-            .input(
-                Input {
-                    request_id: 1,
-                    lease_id: proof.session_epoch,
-                    proof,
-                },
-                Event::Down(held),
-                0,
-                false,
-            )
-            .unwrap();
+        for (seq, held) in held.iter().copied().enumerate() {
+            state
+                .media
+                .input(
+                    Input {
+                        request_id: seq as u64 + 1,
+                        lease_id: proof.session_epoch,
+                        proof,
+                    },
+                    Event::Down(held),
+                    0,
+                    false,
+                )
+                .unwrap();
+        }
+        let now = state.now();
+        let active = state.active.as_mut().unwrap();
+        active.delivered = Some((proof, now));
+        active.sent_at = Some(now);
+        let permit = DeliveryPermit {
+            hub: self.clone(),
+            frames: frames.lease.clone(),
+            proof,
+        };
+        (control, frames, permit)
     }
 
     #[cfg(test)]
     pub(crate) fn admission_stopped(&self) -> bool {
-        self.1.load(Ordering::Acquire)
+        self.closing.load(Ordering::Acquire)
     }
 
     pub(crate) fn stop_admission(&self) {
-        self.1.store(true, Ordering::Release);
+        self.closing.store(true, Ordering::Release);
     }
 
-    pub(crate) fn shutdown(&self, deadline: Instant) -> io::Result<()> {
-        let mut state = self.lock();
-        state.revoke_channels();
-        state.active = None;
-        state.media.shutdown(deadline)
+    pub(crate) fn shutdown_input(&self, deadline: Instant) -> io::Result<()> {
+        // Capture and carrier writes never own this mutex. Only an already
+        // authorized input or cleanup can delay taking its ownership.
+        self.input
+            .lock()
+            .map_err(|_| ErrorKind::PermissionDenied)?
+            .shutdown(deadline)
     }
 
     pub(crate) fn revoke_expired(&self) {
@@ -930,6 +952,7 @@ impl Connection {
     }
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct DeliveryPermit {
     hub: MediaChannels,
     frames: Arc<ChannelLease>,
@@ -959,6 +982,9 @@ impl DeliveryPermit {
         // Hold topology, epoch and both channel authorizations through the write.
         control.while_live(|| {
             self.frames.while_live(|| {
+                if state.paused() {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
                 let (_, sampled) = state
                     .active
                     .as_ref()
@@ -1297,7 +1323,7 @@ mod tests {
                 })
             });
             writing.recv().unwrap();
-            let topology_locked = hub.0.try_lock().is_err();
+            let topology_locked = hub.state.try_lock().is_err();
             let control_locked = control.lease.0.try_lock().is_err();
             let frames_locked = frames.lease.0.try_lock().is_err();
             finish.send(()).unwrap();

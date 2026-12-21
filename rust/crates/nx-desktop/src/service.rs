@@ -332,7 +332,7 @@ fn report_shutdown_failure(reason: &str) {
         unsafe extern "system" {
             fn OutputDebugStringW(message: *const u16);
         }
-        let message: Vec<_> = format!("ChatGPTnx: remote input shutdown incomplete ({reason}) ")
+        let message: Vec<_> = format!("ChatGPTnx: remote input shutdown incomplete ({reason})\0")
             .encode_utf16()
             .collect();
         // SAFETY: the NUL-terminated diagnostic buffer lives through the call.
@@ -1138,8 +1138,13 @@ impl Service {
     }
 
     fn quit(&mut self) -> Result<Json, CommandError> {
-        if self.shutdown_result.is_none() && self.ports.ui.quit().is_err() {
-            return Ok(error_result("ui_unavailable"));
+        if self.shutdown_result.is_none() {
+            let paused = self.pauses.remote_input_paused();
+            self.pauses.set_remote_input_paused(true);
+            if self.ports.ui.quit().is_err() {
+                self.pauses.set_remote_input_paused(paused);
+                return Ok(error_result("ui_unavailable"));
+            }
         }
         let clean = self.shutdown();
         self.bump_revision();
@@ -1182,11 +1187,14 @@ impl Service {
         let started = std::thread::Builder::new()
             .name("nx-remote-shutdown".into())
             .spawn(move || {
-                let (mut mobile, relay) = worker_resources.lock().unwrap().take().unwrap();
+                let (mobile, relay) = worker_resources.lock().unwrap().take().unwrap();
                 let cleanup = mobile
-                    .as_mut()
-                    .map_or(Ok(()), |mobile| mobile.shutdown(deadline));
+                    .as_ref()
+                    .map_or(Ok(()), |mobile| mobile.shutdown_input(deadline));
                 let _ = done.send(cleanup);
+                // Media teardown may wait for a transport write. Admission was
+                // closed before releasing input, so queued writes cannot start.
+                drop(mobile);
                 drop(relay);
             });
         let clean = if started.is_err() {
@@ -1223,7 +1231,9 @@ impl Service {
 
     /// Dispatch one allow-listed method with already-resolved positional args.
     pub fn dispatch(&mut self, method: &str, args: &[Json]) -> Result<Json, CommandError> {
-        self.poll_mobile();
+        if method != "quit" {
+            self.poll_mobile();
+        }
         if REMOTE_CONTROL_METHODS.contains(&method) && self.remote_input_gate().is_err() {
             return Ok(Self::remote_input_paused_result());
         }
@@ -3653,7 +3663,14 @@ mod shutdown_tests {
     struct NoCapture;
     impl MediaBackend for NoCapture {
         fn windows(&self) -> io::Result<Vec<nx_win::WindowEntry>> {
-            Ok(Vec::new())
+            Ok(vec![nx_win::WindowEntry {
+                id: nx_win::WindowId {
+                    hwnd: 1,
+                    pid: 2,
+                    created_filetime: 3,
+                },
+                title: "exit fixture".into(),
+            }])
         }
         fn open(&self, _: nx_win::WindowId) -> io::Result<Box<dyn CapturePipeline>> {
             Err(io::ErrorKind::Unsupported.into())
@@ -3665,12 +3682,13 @@ mod shutdown_tests {
         fail: usize,
         entered: Option<mpsc::Sender<()>>,
         resume: Option<mpsc::Receiver<()>>,
+        released: Option<mpsc::Sender<Held>>,
     }
     impl InputController for Release {
         fn execute(&mut self, _: nx_win::WindowId, _: &Event) -> io::Result<()> {
             Ok(())
         }
-        fn release(&mut self, _: Held) -> io::Result<()> {
+        fn release(&mut self, held: Held) -> io::Result<()> {
             let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
             if let Some(entered) = self.entered.take() {
                 entered.send(()).unwrap();
@@ -3683,34 +3701,50 @@ mod shutdown_tests {
             if attempt < self.fail {
                 Err(io::ErrorKind::PermissionDenied.into())
             } else {
+                if let Some(released) = &self.released {
+                    released.send(held).unwrap();
+                }
                 Ok(())
             }
         }
     }
 
-    fn service(controller: Release, held: Option<Held>) -> (Service, MediaChannels) {
-        let media = MediaChannels::new(NoCapture, controller);
-        if let Some(held) = held {
-            media.test_hold(held);
-        }
+    type TestChannels = (
+        crate::remote_media_channel::Connection,
+        crate::remote_media_channel::Connection,
+        crate::remote_media_channel::DeliveryPermit,
+    );
+
+    fn service(
+        controller: Release,
+        held: &[Held],
+    ) -> (Service, MediaChannels, Option<TestChannels>) {
+        let mut service = Service::new();
+        let media = MediaChannels::with_gates(
+            NoCapture,
+            controller,
+            service.pauses.remote_input.clone(),
+            || true,
+        );
+        let channels = (!held.is_empty()).then(|| media.test_hold(held));
         let mut mobile = crate::mobile_http::Mobile::new([1; 32]);
         mobile.set_media(media.clone());
-        let mut service = Service::new();
         service.mobile = Some(mobile);
-        (service, media)
+        (service, media, channels)
     }
 
     #[test]
     fn normal_exit_retries_transient_release_and_is_idempotent() {
         let attempts = Arc::new(AtomicUsize::new(0));
-        let (mut service, media) = service(
+        let (mut service, media, _channels) = service(
             Release {
                 attempts: attempts.clone(),
                 fail: 2,
                 entered: None,
                 resume: None,
+                released: None,
             },
-            Some(Held::Key(17)),
+            &[Held::Key(17)],
         );
         assert!(service.quit().unwrap().bool_at("ok").unwrap());
         assert!(media.admission_stopped());
@@ -3721,14 +3755,15 @@ mod shutdown_tests {
     #[test]
     fn normal_exit_reports_incomplete_cleanup_at_deadline() {
         let attempts = Arc::new(AtomicUsize::new(0));
-        let (mut service, media) = service(
+        let (mut service, media, _channels) = service(
             Release {
                 attempts: attempts.clone(),
                 fail: usize::MAX,
                 entered: None,
                 resume: None,
+                released: None,
             },
-            Some(Held::Mouse(0)),
+            &[Held::Mouse(0)],
         );
         let started = Instant::now();
         assert!(!service.shutdown_with_budget(Duration::from_millis(100)));
@@ -3743,14 +3778,15 @@ mod shutdown_tests {
         let attempts = Arc::new(AtomicUsize::new(0));
         let (entered, releasing) = mpsc::channel();
         let (resume, wait) = mpsc::channel();
-        let (mut service, media) = service(
+        let (mut service, media, _channels) = service(
             Release {
                 attempts: attempts.clone(),
                 fail: 0,
                 entered: Some(entered),
                 resume: Some(wait),
+                released: None,
             },
-            Some(Held::Mouse(1)),
+            &[Held::Mouse(1)],
         );
         std::thread::scope(|scope| {
             scope.spawn(|| media.revoke());
@@ -3771,17 +3807,141 @@ mod shutdown_tests {
     #[test]
     fn normal_exit_without_held_inputs_uses_no_release_calls() {
         let attempts = Arc::new(AtomicUsize::new(0));
-        let (mut service, _) = service(
+        let (mut service, _, _channels) = service(
             Release {
                 attempts: attempts.clone(),
                 fail: usize::MAX,
                 entered: None,
                 resume: None,
+                released: None,
             },
-            None,
+            &[],
         );
         assert!(service.shutdown());
         assert!(service.shutdown());
         assert_eq!(attempts.load(Ordering::SeqCst), 0);
+    }
+    #[test]
+    fn normal_exit_releases_key_and_button_while_final_writer_is_blocked() {
+        let (released, release_events) = mpsc::channel();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (mut service, media, channels) = service(
+            Release {
+                attempts: attempts.clone(),
+                fail: 0,
+                entered: None,
+                resume: None,
+                released: Some(released),
+            },
+            &[Held::Key(17), Held::Mouse(0)],
+        );
+        let (_control, _frames, permit) = channels.unwrap();
+        let queued = permit.clone();
+        let (entered, writing) = mpsc::sync_channel(0);
+        let (finish, wait) = mpsc::sync_channel(0);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(move || {
+                permit.write(|| {
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                    Ok(())
+                })
+            });
+            writing.recv_timeout(Duration::from_secs(1)).unwrap();
+            let cleaned = service.shutdown();
+            let releases: Vec<_> = release_events.try_iter().collect();
+            let paused = media.admission_stopped();
+            finish.send(()).unwrap();
+            writer.join().unwrap().unwrap();
+            assert!(cleaned && paused);
+            assert_eq!(releases, [Held::Key(17), Held::Mouse(0)]);
+            assert!(queued
+                .write(|| panic!("queued media wrote after quit"))
+                .is_err());
+            assert!(service.shutdown());
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    #[test]
+    fn normal_exit_reports_timeout_when_native_release_itself_is_stalled() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (entered, releasing) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let (mut service, _, _channels) = service(
+            Release {
+                attempts: attempts.clone(),
+                fail: 0,
+                entered: Some(entered),
+                resume: Some(wait),
+                released: None,
+            },
+            &[Held::Key(17)],
+        );
+        assert!(!service.shutdown_with_budget(Duration::from_millis(100)));
+        releasing.recv_timeout(Duration::from_secs(1)).unwrap();
+        let again = service.quit().unwrap();
+        assert_eq!(
+            again.str_at("error"),
+            Some("remote_input_cleanup_incomplete")
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        resume.send(()).unwrap();
+    }
+
+    struct ReenterOnQuit {
+        pauses: PauseHandle,
+        saw_paused: Arc<AtomicUsize>,
+        fail: bool,
+    }
+
+    impl crate::ports::UiPort for ReenterOnQuit {
+        fn resize_panel(&self, _: &str) -> Result<(), crate::ports::PortError> {
+            Ok(())
+        }
+        fn native_appearance(&self, _: &str, _: &str) -> Result<(), crate::ports::PortError> {
+            Ok(())
+        }
+        fn set_panel_focus_guard(
+            &self,
+            _: bool,
+            _: bool,
+            _: i64,
+            _: bool,
+        ) -> Result<(), crate::ports::PortError> {
+            Ok(())
+        }
+        fn hide(&self, _: &str) -> Result<(), crate::ports::PortError> {
+            Ok(())
+        }
+        fn quit(&self) -> Result<(), crate::ports::PortError> {
+            self.saw_paused.store(
+                usize::from(self.pauses.remote_input_paused()),
+                Ordering::SeqCst,
+            );
+            if self.fail {
+                return Err(crate::ports::PortError::Unavailable);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn normal_exit_closes_admission_before_ui_callback_and_restores_after_veto() {
+        for fail in [true, false] {
+            let mut service = Service::new();
+            let observed = Arc::new(AtomicUsize::new(0));
+            service.ports.ui = Box::new(ReenterOnQuit {
+                pauses: service.pause_handle(),
+                saw_paused: observed.clone(),
+                fail,
+            });
+            assert_eq!(
+                service.dispatch("quit", &[]).unwrap().bool_at("ok"),
+                Some(!fail)
+            );
+            assert_eq!(observed.load(Ordering::SeqCst), 1);
+            assert_eq!(service.remote_input_paused(), !fail);
+        }
     }
 }

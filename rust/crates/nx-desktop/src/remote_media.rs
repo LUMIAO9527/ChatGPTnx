@@ -1,4 +1,5 @@
 use std::io;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use nx_media::{Keyframes, Quality, Tier};
 use nx_proto::{Frame, Input, Message, Proof, Stage};
@@ -15,7 +16,7 @@ pub struct RemoteMedia {
     epoch: u64,
     session: Lifecycle<()>,
     target: Option<WindowId>,
-    input: InputGuard,
+    input: Arc<Mutex<InputGuard>>,
     frames: FrameSender,
     keyframes: Keyframes,
     quality: Quality,
@@ -25,6 +26,10 @@ pub struct RemoteMedia {
 
 impl RemoteMedia {
     pub fn new(input: InputGuard) -> Self {
+        Self::with_input(Arc::new(Mutex::new(input)))
+    }
+
+    pub(crate) fn with_input(input: Arc<Mutex<InputGuard>>) -> Self {
         Self {
             epoch: 0,
             session: Lifecycle::in_process(),
@@ -38,9 +43,15 @@ impl RemoteMedia {
         }
     }
 
+    fn input_guard(&self) -> io::Result<MutexGuard<'_, InputGuard>> {
+        self.input
+            .lock()
+            .map_err(|_| io::ErrorKind::PermissionDenied.into())
+    }
+
     pub fn attach(&mut self, target: WindowId, now: u64) -> io::Result<Proof> {
         self.revoke();
-        self.input.retry_cleanup()?;
+        self.input_guard()?.retry_cleanup()?;
         let epoch = self
             .epoch
             .checked_add(1)
@@ -64,7 +75,7 @@ impl RemoteMedia {
     }
 
     pub fn switch_target(&mut self, target: WindowId, now: u64) -> io::Result<Proof> {
-        let result = self.input.release_all();
+        let result = self.release_input();
         self.reset_media();
         self.target = None;
         result?;
@@ -85,7 +96,7 @@ impl RemoteMedia {
     }
 
     pub fn revoke(&mut self) {
-        let _ = self.input.release_all();
+        let _ = self.release_input();
         self.retire();
     }
 
@@ -95,11 +106,6 @@ impl RemoteMedia {
         }
         self.target = None;
         self.reset_media();
-    }
-
-    pub(crate) fn shutdown(&mut self, deadline: std::time::Instant) -> io::Result<()> {
-        self.retire();
-        self.input.shutdown(deadline)
     }
 
     fn reset_media(&mut self) {
@@ -164,7 +170,7 @@ impl RemoteMedia {
     }
 
     pub fn acquire_input(&mut self, automatic: bool) -> io::Result<()> {
-        self.input.acquire(
+        self.input_guard()?.acquire(
             self.target.ok_or(io::ErrorKind::PermissionDenied)?,
             automatic,
         )
@@ -175,11 +181,11 @@ impl RemoteMedia {
     }
 
     pub fn release_input(&mut self) -> io::Result<()> {
-        self.input.release_all()
+        self.input_guard()?.release_all()
     }
 
     pub fn retry_cleanup(&mut self) -> io::Result<()> {
-        self.input.retry_cleanup()
+        self.input_guard()?.retry_cleanup()
     }
 
     pub fn discard_queued(&mut self) {
@@ -193,7 +199,7 @@ impl RemoteMedia {
     }
 
     pub fn recover(&mut self) {
-        let _ = self.input.release_all();
+        let _ = self.release_input();
         self.frames = Sender::frames(MAX_AGE_US);
         self.keyframes.request();
         self.presented = None;
@@ -217,7 +223,9 @@ impl RemoteMedia {
         ) {
             return Err(denied.into());
         }
-        let result = self.input.execute(self.target.ok_or(denied)?, event);
+        let result = self
+            .input_guard()?
+            .execute(self.target.ok_or(denied)?, event);
         if result.is_err() {
             self.revoke();
         }
