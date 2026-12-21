@@ -12,13 +12,25 @@ def normalized_path(path):
     return Path(name.removeprefix('\\\\?\\'))
 
 
-def latest_database(home, pattern):
+def latest_database(home, pattern, *, strict=False):
     candidates = []
-    for path in Path(home).glob(pattern):
+    home = Path(home)
+    if strict:
+        try:
+            entries = list(home.iterdir())
+        except FileNotFoundError:
+            entries = []
+        paths = (path for path in entries if path.match(pattern))
+    else:
+        paths = home.glob(pattern)
+    for path in paths:
         try:
             candidates.append((path.stat().st_mtime_ns, path.name, path))
-        except OSError:
+        except FileNotFoundError:
             continue  # A desktop schema migration may remove files mid-scan.
+        except OSError:
+            if strict:
+                raise
     return max(candidates)[2] if candidates else None
 
 @contextmanager

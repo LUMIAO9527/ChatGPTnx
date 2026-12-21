@@ -311,6 +311,8 @@ h3 { font-size: var(--font-page-title); font-weight: 620; }
     transition:--fade-start 150ms var(--ease), --fade-end 150ms var(--ease);
   }
 }
+.sheet-head [data-action="account-transfer-open"] { --control-icon-size:16px; }
+.sheet-head [data-action="account-transfer-open"] .icon { stroke-width:1.8; }
 .sheet-head h2 { margin-right: auto; }
 .sheet-head h2:focus { outline: none; }
 /* WebView2 may restore focus to the first control when a panel is shown. */

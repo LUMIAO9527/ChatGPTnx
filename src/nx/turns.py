@@ -270,6 +270,7 @@ class UsageLimitWatcher:
         self.store = store
         self.path = self.failure = None
         self.available = False
+        self.discovered = False
         self.audit = 0
 
     def _save(self, path, boundary, seen):
@@ -284,10 +285,13 @@ class UsageLimitWatcher:
 
     def poll(self, consume=None, baseline=False):
         self.available, self.failure = False, None
-        path = latest_database(self.codex_home, 'thread_history_*.sqlite')
-        if not path:
-            return []
         try:
+            path = latest_database(self.codex_home, 'thread_history_*.sqlite', strict=True)
+            if path is None:
+                if self.discovered:
+                    raise FileNotFoundError('history_database_missing')
+                return []
+            self.discovered = True
             inode = path.stat().st_ino
             initial = baseline or (path, inode) != (self.path, getattr(self, 'inode', None))
             saved = self.store.data.get('cursor', {}) if self.store else {}

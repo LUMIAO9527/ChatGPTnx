@@ -4,6 +4,7 @@ import base64
 import ctypes
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1108,10 +1109,43 @@ function Start-App { Add-Content -LiteralPath (Join-Path $SnapshotDir 'started.t
     def test_usage_cache_no_requery(self):
         self.service.get_usage('a@example.com');self.wait();count=len(self.query.calls);self.service.get_usage('a@example.com');self.assertEqual(len(self.query.calls),count)
     def test_powershell_exit_code_enforced(self):
-        with patch('nx.core.subprocess.run',return_value=subprocess.CompletedProcess([],1,b'secret',b'secret')):
-            with self.assertRaises(RuntimeError) as e:self.service._powershell('-To','b@example.com')
-            self.assertNotIn('secret',str(e.exception))
+        self.paths.ps1.touch()
+        private = b'synthetic-token fixture@example.invalid C:/private/fixture'
+        with patch('nx.core.subprocess.run', return_value=subprocess.CompletedProcess([], 1, private, private)):
+            with self.assertRaisesRegex(RuntimeError, '退出码 1') as error:
+                self.service._powershell('-To', 'b@example.com')
+            for value in private.decode().split():
+                self.assertNotIn(value, str(error.exception))
+
+    def test_powershell_allowlisted_exit_codes(self):
+        self.paths.ps1.touch()
+        phrases = {40: '脚本', 41: '快照', 42: '验证失败', 43: '文件权限',
+                   44: '无法锁定', 45: '工作区', 46: '无法关闭',
+                   47: '无法重新启动', 48: '未能完成回滚'}
+        noise = b'synthetic-token fixture@example.invalid C:/private/fixture'
+        script = (Path(__file__).resolve().parents[1] / 'src/switch_account.ps1').read_text(encoding='utf-8')
+        contract = script.split('$failureCodes = @{', 1)[1].split('}', 1)[0]
+        self.assertEqual(set(phrases), {int(code) for code in re.findall(r'= (\d+)', contract)})
+        self.assertEqual(set(phrases), set(Service._SWITCH_FAILURES))
+        for code, phrase in phrases.items():
+            with self.subTest(code=code), patch('nx.core.subprocess.run',
+                    return_value=subprocess.CompletedProcess([], code, noise, noise)):
+                with self.assertRaisesRegex(RuntimeError, phrase) as error:
+                    self.service._powershell('-To', 'b@example.com')
+                for value in noise.decode().split():
+                    self.assertNotIn(value, str(error.exception))
+
+    def test_powershell_preflight_blocks_missing_script_and_snapshot(self):
+        with patch('nx.core.subprocess.run') as run:
+            with self.assertRaisesRegex(RuntimeError, '缺少账号切换脚本'):
+                self.service._powershell('-To', 'b@example.com')
+            self.paths.ps1.touch()
+            with self.assertRaisesRegex(RuntimeError, '缺少目标账号快照'):
+                self.service._powershell('-To', 'absent@example.invalid')
+            run.assert_not_called()
+
     def test_powershell_does_not_capture_output_from_relaunched_desktop(self):
+        self.paths.ps1.touch()
         with patch('nx.core.subprocess.run',return_value=subprocess.CompletedProcess([],0)) as run:
             self.service._powershell('-To','b@example.com')
         self.assertEqual(run.call_args.kwargs['stdout'],subprocess.DEVNULL)
@@ -1119,6 +1153,7 @@ function Start-App { Add-Content -LiteralPath (Join-Path $SnapshotDir 'started.t
     def test_powershell_receives_live_snapshot_directory(self):
         resources=self.paths.root/'embedded';resources.mkdir()
         self.service.paths.resources=resources;self.service.paths.ps1=resources/'switch_account.ps1'
+        self.service.paths.ps1.touch()
         with patch('nx.core.subprocess.run',return_value=subprocess.CompletedProcess([],0,b'',b'')) as run:
             self.service._powershell('-To','b@example.com')
         command=run.call_args.args[0]

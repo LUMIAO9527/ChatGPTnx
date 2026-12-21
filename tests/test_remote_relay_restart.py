@@ -260,8 +260,14 @@ a.mainloop()
         from nx.core import Service
         from nx.remote_bridge import MobileBridge
         import threading
+        from nx.storage import Paths
+        switch_paths = Paths(root / 'switch-fixture', root / 'fixture-home')
+        switch_paths.ps1 = resources / 'switch_account.ps1'
+        switch_paths.ps1.touch()
+        switch_paths.snapshots.mkdir()
+        switch_paths.snapshot('second@example.invalid').touch()
         service = SimpleNamespace(remote=restarted, lock=threading.Lock(), operation={'kind':'switch'},
-                                  paths=SimpleNamespace(ps1='fixture',auth='fixture',snapshots='fixture'),
+                                  paths=switch_paths,
                                   accounts=SimpleNamespace(all=lambda:['second@example.invalid']))
         mobile = MobileBridge(service)
         other = dict(id=mobile.opaque('second@example.invalid'),name='Fixture B',windows=[],current=False)

@@ -2,13 +2,16 @@
 from pathlib import Path
 from contextlib import closing, contextmanager
 import json
+import logging
 import sqlite3
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+from nx.core import Service
+from nx.diagnostics import Diagnostics
 from nx.turns import UsageLimitWatcher
 
 
@@ -32,6 +35,45 @@ def error(code):
 
 
 class LimitWatcherTests(unittest.TestCase):
+    def setUp(self):
+        self.service = Mock()
+        self.service.diagnostics = Diagnostics(logging.getLogger(__name__), clock=lambda: 100)
+
+    def test_fresh_install_waits_quietly_then_recovers_at_normal_cadence(self):
+        with tempfile.TemporaryDirectory() as raw:
+            home = Path(raw) / '.codex'
+            watcher = UsageLimitWatcher(home)
+            for _ in range(3):
+                self.assertEqual(Service._poll_usage_limit(self.service, watcher), 1)
+                self.assertEqual(self.service.diagnostics.snapshot(),
+                                 {'monitor': {'state': 'waiting', 'failures': 0, 'retry_at': None},
+                                  'events': []})
+            self.service.notify.assert_not_called()
+            self.service.resumer.relay_due.assert_not_called()
+            home.mkdir()
+            with database(home / 'thread_history_1.sqlite'):
+                pass
+            self.assertEqual(Service._poll_usage_limit(self.service, watcher), 1)
+            self.assertEqual(self.service.diagnostics.snapshot()['monitor']['state'], 'ok')
+            self.service.notify.assert_not_called()
+            self.service.resumer.relay_due.assert_called_once_with()
+
+    def test_discovered_database_io_error_degrades_and_recovers(self):
+        with tempfile.TemporaryDirectory() as raw:
+            home = Path(raw)
+            with database(home / 'thread_history_1.sqlite'):
+                pass
+            watcher = UsageLimitWatcher(home)
+            self.assertEqual(Service._poll_usage_limit(self.service, watcher), 1)
+            with patch('nx.turns.read_only', side_effect=PermissionError('private fixture')):
+                self.assertEqual(Service._poll_usage_limit(self.service, watcher), 5)
+            health = self.service.diagnostics.snapshot()['monitor']
+            self.assertEqual((health['state'], health['retry_at'], health['error_type']),
+                             ('degraded', 105, 'PermissionError'))
+            self.service.notify.assert_called_once_with()
+            self.assertEqual(Service._poll_usage_limit(self.service, watcher), 1)
+            self.assertEqual(self.service.diagnostics.snapshot()['monitor']['state'], 'ok')
+
     def test_missing_schema_exposes_only_safe_failure_location(self):
         with tempfile.TemporaryDirectory() as raw:
             home = Path(raw)
