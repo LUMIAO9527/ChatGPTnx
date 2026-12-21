@@ -103,6 +103,25 @@ def configure_cloud(page):
 
 
 CASES = [
+    ('remote/restore-protected-relay', 'open=remote', r"""async () => {
+      const real=NXDemo.call, wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+      let restored=false;
+      NXDemo.call=async(method,action,payload)=>{
+        if(method!=='remote_connection')return real(method,action,payload);
+        if(action==='configure-relay' && payload?.profile==='default'){
+          restored=true;
+          payload={relay_url:'https://relay.example.com'};
+        }
+        return {...await real(method,action,payload),default_relay:true,using_default:restored};
+      };
+      const box=()=>document.querySelector('.remote-qr-card').getBoundingClientRect();
+      const initial=box();
+      document.querySelector('[data-value="relay"]').click();await wait(220);
+      const restore=box();
+      document.querySelector('[data-action="remote-restore"]').click();await wait(500);
+      return restored && !!document.querySelector('.remote-qr-image')
+        && [restore,box()].every(b=>['x','y','width','height'].every(k=>Math.abs(b[k]-initial[k])<.5));
+    }"""),
     ('remote/stable-skeleton', 'open=remote', r'''async () => {
       const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)), $=s=>document.querySelector(s);
       await wait(450);
@@ -226,7 +245,7 @@ CASES = [
     ('remote/relay-configuration-stable-every-frame','open=remote', r"""async () => {
       // Finish the page entrance before measuring every frame of route switches.
       const body=document.querySelector('.remote-body');
-      await Promise.allSettled(body.getAnimations({subtree:true})
+      await Promise.allSettled(body.closest(".sheet").getAnimations({subtree:true})
         .filter(a=>Number.isFinite(a.effect?.getComputedTiming().endTime)).map(a=>a.finished));
       const heights=new Set(), wait=(ms=180)=>new Promise(resolve=>setTimeout(resolve,ms));
       let done=false;

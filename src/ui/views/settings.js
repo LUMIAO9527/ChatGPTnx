@@ -169,7 +169,7 @@ window.NXConnection=(()=>{
     try{
       const [s,list]=await Promise.all(['status','interfaces'].map(a=>api('remote_connection',a)));
       Object.assign(d,{loaded:true,routes:s.routes||{},savedManual:!!s.private,rows:list.interfaces||[],url:s.relay_url||'',saved:s.relay_url,
-        registration:s.registration,custom:!!s.relay_url,manual:!!s.private,id:'',port:8767,host:'',cidr:'',...s.private});
+        registration:s.registration,hasDefault:!!s.default_relay,custom:!!s.relay_url&&!s.using_default,manual:!!s.private,id:'',port:8767,host:'',cidr:'',...s.private});
     }catch{d.result='无法读取连接设置'}
     if(d===draft)render();
   }
@@ -203,7 +203,7 @@ window.NXConnection=(()=>{
     const choices=d.rows.map(r=>`<option value="${esc(r.id)}" ${d.id===r.id?'selected':''}>${esc(r.name+' · '+r.ip+'/'+r.network.split('/')[1])}</option>`).join('');
     const ready=d.routes.tailscale==='ready',wifi=d.routes.wifi==='ready';
     const content=cloud?`<article>
-      ${toggle('自建中继','启用后填写 HTTPS 中继地址',d.custom,'custom','default')}
+      ${toggle('自建中继',d.hasDefault?'关闭后保存可使用已登记的中继':'启用后填写 HTTPS 中继地址',d.custom,'custom','default')}
       ${d.custom?`<label>中继地址${field('url','中继地址','https://relay.example.com')}</label>`:''}</article>
       <article class="connection-row"><span>电脑登记信息</span>
         <button class="control secondary" aria-label="复制电脑登记信息" data-action="connection-action" data-value="copy">${icon('copy')}复制</button>
@@ -241,7 +241,7 @@ window.NXConnection=(()=>{
     d.result='';d.ok=false;
     if(v==='dismiss')return d.render();
     if(v==='copy'){
-      if(d.custom&&d.registration&&d.url===d.saved)return copy(node,d.registration);
+      if(d.registration&&d.url===d.saved)return copy(node,d.registration);
       d.result='请先保存自建中继地址';
     }else if(['cloud','private'].includes(v))d.tab=v;
     else if(['custom','default'].includes(v))d.custom=v==='custom';
@@ -250,14 +250,14 @@ window.NXConnection=(()=>{
     else{
       const reset=v==='reset',test=v==='test',manual=!cloud&&!reset&&d.manual;
       const relay_url=!reset&&d.custom?d.url.trim():'';
-      if(cloud&&!d.custom&&(test||!d.saved))d.result='请先开启自建中继并填写地址';
+      if(cloud&&!d.hasDefault&&!d.custom&&(test||!d.saved))d.result='请先开启自建中继并填写地址';
       else if(cloud&&!reset&&d.custom&&!relay_url)d.result='请输入 HTTPS 来源';
       else if(manual&&!d.rows.some(r=>r.id===d.id))d.result='请选择私网网卡';
       else{
         d.saving=!test;
         d.result=test?'正在测试…':'正在保存…';d.render();
         try{
-          const payload=cloud?{relay_url}:manual?{id:d.id,host:d.host,port:d.port,cidr:d.cidr}:{};
+          const payload=cloud?{relay_url,profile:!reset&&!relay_url&&d.hasDefault?"default":"custom"}:manual?{id:d.id,host:d.host,port:d.port,cidr:d.cidr}:{};
           const s=await api('remote_connection',(test?'test-':'configure-')+(cloud?'relay':'private'),payload);
           if(rev!==d.revision)return;
           d.ok=!s.error;
@@ -267,11 +267,12 @@ window.NXConnection=(()=>{
             d.result=cloud?'中继连通正常 · '+(s.steps?.at(-1)||'证书有效'):manual?'网卡、端口与网段正常':s.steps?.at(-1)||'私网配置正常';
           }
           if(!test&&!s.error){
-            if(cloud)Object.assign(d,{custom:!!s.relay_url,url:s.relay_url,saved:s.relay_url,registration:s.registration});
+            if(cloud)Object.assign(d,{custom:!!s.relay_url&&!s.using_default,url:s.relay_url,saved:s.relay_url,registration:s.registration});
             else {
               d.manual=d.savedManual=manual;
               if(!manual)Object.assign(d,{id:'',port:8767,host:'',cidr:'',result:'已恢复自动发现'});
             }
+            if(cloud&&s.using_default)d.result='已使用本机登记的默认中继';
             if(cloud&&!s.relay_url)d.result='已清除中继地址';
           }
         }catch{if(rev===d.revision)d.result='连接设置暂不可用'}

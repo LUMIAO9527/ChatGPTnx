@@ -214,8 +214,10 @@ window.NXRemote = (() => {
     }
     const relay = mode==='relay';
     const settings = '<button type="button" class="remote-qr-overlay-btn" data-action="connection" data-value="'+mode+'">打开连接设置</button>';
+    if (relay && !state.relay_url && state.default_relay)
+      return panel('globe','已找到电脑登记','<p>可沿用原有的云中继</p><button type="button" class="remote-qr-overlay-btn" data-action="remote-restore">恢复中继连接</button>');
     if (relay && !state.relay_url)
-      return panel('globe','配置中继地址','<p>目前仅支持自建云中继</p>'+settings);
+      return panel('globe','配置中继地址','<p>请设置已登记的中继地址</p>'+settings);
     const pair = currentPair();
     const reason = state.routes?.[mode];
     if (pair || state.issuing || (relay && reason==='relay_connecting') || (locked && reason==='ready'))
@@ -408,6 +410,7 @@ window.NXRemote = (() => {
       if (canPair()||mode==='relay') return perform(ctx,'pair',{mode});
       return;
     }
+    if (action==='restore') return perform(ctx,'configure-relay',{profile:'default'});
     if (action==='check' || action==='enable-tailscale') {
       waitingForRoute=true;
       return perform(ctx,'recheck');
@@ -466,7 +469,7 @@ window.NXRemote = (() => {
         mode=next.preferred_mode || (next.relay_url?'relay':methods.find(([id])=>next.routes?.[id]==='ready')?.[0]||'relay');
         waitingForRoute=mode!=='relay';
       }
-      reconnectRelay=mode==='relay' && !next.relayDeviceLimit && !!next.relay_url && !next.issuing && next.pair?.mode!=='relay' && (action==='enter' || (action==='deny'&&!next.pair));
+      reconnectRelay=mode==='relay' && next.routes?.relay!=='relay_connecting' && !next.relayDeviceLimit && !!next.relay_url && !next.issuing && next.pair?.mode!=='relay' && (action==='enter' || action==='configure-relay' || (action==='deny'&&!next.pair));
       if(reconnectRelay && !message)next.routes={...next.routes,relay:'relay_connecting'};
       if(mode==='relay')waitingForRoute=false;
       setState(next, ctx);

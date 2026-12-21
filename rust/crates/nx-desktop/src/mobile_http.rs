@@ -541,6 +541,13 @@ impl Mobile {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn awaiting_relay(&self, slot: &str, now: u64) -> bool {
+        self.ticket.as_ref().is_some_and(|t| {
+            t.mode == Mode::Relay && t.slot.as_deref() == Some(slot) && t.end > now
+        })
+    }
+
     pub fn pairing(&self) -> bool {
         self.ticket.is_some()
     }

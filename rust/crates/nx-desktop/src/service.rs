@@ -403,6 +403,8 @@ pub struct Service {
     mobile_pair: Option<Json>,
     mobile_private: Option<Json>,
     mobile_relay: String,
+    default_relay: String,
+    preferred_route: String,
     mobile_enabled: bool,
     mobile_started: bool,
     mobile_identity: Option<String>,
@@ -597,6 +599,8 @@ impl Service {
             mobile_pair: None,
             mobile_private: None,
             mobile_relay: String::new(),
+            default_relay: String::new(),
+            preferred_route: String::new(),
             mobile_enabled: false,
             mobile_started: false,
             mobile_identity: None,
@@ -1477,8 +1481,15 @@ impl Service {
             return;
         };
         let path = store.data_dir().join("mobile.json");
-        let Ok(raw) = std::fs::read(path) else {
-            return;
+        (self.default_relay, self.preferred_route) =
+            crate::relay_client::legacy_relay(store.data_dir()).unwrap_or_default();
+        let raw = match std::fs::read(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.mobile_relay = self.default_relay.clone();
+                return;
+            }
+            Err(_) => return,
         };
         if raw.len() > 8192 {
             return;
@@ -1489,7 +1500,16 @@ impl Service {
         if let Some(enabled) = document.bool_at("enabled") {
             self.mobile_enabled = enabled;
         }
-        if let Some(url) = document.str_at("relay_url") {
+        if let Some(mode) = document.str_at("preferred_mode") {
+            self.preferred_route = mode.into();
+        }
+        if document.str_at("relay_profile") == Some("disabled") {
+            self.mobile_relay.clear();
+        } else if document.str_at("relay_profile") == Some("default")
+            || document.get("relay_url").is_none() && document.get("relay_profile").is_none()
+        {
+            self.mobile_relay = self.default_relay.clone();
+        } else if let Some(url) = document.str_at("relay_url") {
             self.mobile_relay = crate::relay_client::canonical_origin(url).unwrap_or_default();
         }
         if let Some(private) = document.get("private") {
@@ -1508,6 +1528,17 @@ impl Service {
         let path = store.data_dir().join("mobile.json");
         let bytes = Json::object([
             ("enabled", Json::Bool(self.mobile_enabled)),
+            ("preferred_mode", Json::from(self.preferred_route.as_str())),
+            (
+                "relay_profile",
+                Json::from(if self.mobile_relay.is_empty() {
+                    "disabled"
+                } else if self.mobile_relay == self.default_relay {
+                    "default"
+                } else {
+                    "custom"
+                }),
+            ),
             ("relay_url", Json::from(self.mobile_relay.as_str())),
             ("private", self.mobile_private.clone().unwrap_or(Json::Null)),
         ])
@@ -1761,11 +1792,9 @@ impl Service {
             }
             if op == Some("bound") {
                 let name = values.get(1).and_then(Json::as_str);
-                if link
-                    .pair_ack
-                    .as_ref()
-                    .is_some_and(|(slot, _)| Some(slot.as_str()) == name)
-                {
+                if link.pair_ack.as_ref().is_some_and(|(slot, _)| {
+                    Some(slot.as_str()) == name && mobile.awaiting_relay(slot, now)
+                }) {
                     self.mobile_pair = link.pair_ack.take().map(|(_, card)| card);
                 }
             }
@@ -1867,31 +1896,29 @@ impl Service {
         }
         if action == "test-relay" {
             let raw = text("relay_url");
-            let trimmed = raw.trim();
+            let trimmed = if raw.trim().is_empty() && text("profile") == "default" {
+                self.default_relay.as_str()
+            } else {
+                raw.trim()
+            };
             if trimmed.is_empty() {
                 return Json::object([("error", Json::from("请先配置自建中继地址"))]);
             }
             let Some(origin) = crate::relay_client::canonical_origin(trimmed) else {
                 return Json::object([("error", Json::from("请检查 HTTPS 来源及电脑凭据"))]);
             };
-            let registered = self.relay_identity_for(&origin, false).is_some();
+            let identity = self.relay_identity_for(&origin, false);
             #[cfg(windows)]
             let active = self
                 .relay_task
                 .as_ref()
-                .filter(|link| link.origin == origin)
-                .map(|link| {
-                    if link.client.is_ready() {
-                        "已登记"
-                    } else {
-                        "请检查当前登记状态"
-                    }
-                });
+                .filter(|link| link.origin == origin && link.alive())
+                .map(|link| link.client.is_ready());
             #[cfg(not(windows))]
-            let active: Option<&str> = None;
+            let active = None;
             return crate::relay_client::probe_relay(
                 &origin,
-                registered,
+                identity.as_ref(),
                 active,
                 &*self.ports.http,
             );
@@ -1911,8 +1938,21 @@ impl Service {
         let mut persist_state = false;
         let mut attach_relay = false;
         let mut restore_routes = false;
+        if matches!(action, "pair" | "clear")
+            && matches!(text("mode"), "relay" | "wifi" | "tailscale")
+            && data.and_then(|d| d.bool_at("automatic")) != Some(true)
+        {
+            self.preferred_route = text("mode").into();
+            persist_state = true;
+        }
         {
             let mobile = self.mobile.as_mut().unwrap();
+            #[cfg(windows)]
+            if matches!(action, "pair" | "close" | "clear" | "toggle") {
+                if let Some(task) = self.relay_task.as_mut() {
+                    task.pair_ack = None;
+                }
+            }
             match action {
                 "status" => (),
                 "recheck" => {
@@ -1954,11 +1994,18 @@ impl Service {
                     self.mobile_pair = None;
                     #[cfg(windows)]
                     if text("mode") == "relay" {
-                        let issuing = mobile.available()
-                            && self
+                        let waiting = mobile.enabled
+                            && !self.mobile_relay.is_empty()
+                            && !self
                                 .relay_task
-                                .as_mut()
-                                .is_some_and(|link| link.pair(mobile, now).is_ok());
+                                .as_ref()
+                                .is_some_and(|task| task.alive() && task.client.is_ready());
+                        let issuing = waiting
+                            || mobile.available()
+                                && self
+                                    .relay_task
+                                    .as_mut()
+                                    .is_some_and(|link| link.pair(mobile, now).is_ok());
                         if !issuing {
                             error = "route_unavailable";
                         }
@@ -1971,19 +2018,20 @@ impl Service {
                         if let Some(secret) =
                             mobile.issue(listener.mode, &listener.origin, None, now)
                         {
+                            let url = format!("{}/#pair={secret}", listener.origin);
+                            let Some(qr) = crate::relay_client::pairing_qr(&url) else {
+                                mobile.cancel();
+                                return error_result("qr_unavailable");
+                            };
                             self.mobile_pair = Some(Json::object([
                                 ("mode", Json::from(listener.mode.name())),
-                                (
-                                    "url",
-                                    Json::from(format!("{}/#pair={secret}", listener.origin)),
-                                ),
-                                ("qr", Json::from("")),
+                                ("url", Json::from(url)),
+                                ("qr", Json::from(qr)),
                                 ("expiresAt", Json::Int(now.saturating_add(120) as i64)),
                             ]));
                         }
                     }
-                    if self.mobile_pair.is_none() && (text("mode") != "relay" || !mobile.pairing())
-                    {
+                    if self.mobile_pair.is_none() && (text("mode") != "relay" || !cfg!(windows)) {
                         error = "route_unavailable";
                     }
                 }
@@ -2003,7 +2051,11 @@ impl Service {
                     }
                 }
                 "configure-relay" => {
-                    let url = text("relay_url").trim().trim_end_matches('/');
+                    let url = if text("profile") == "default" {
+                        self.default_relay.as_str()
+                    } else {
+                        text("relay_url").trim().trim_end_matches('/')
+                    };
                     if url.is_empty() {
                         self.mobile_relay.clear();
                         self.relay_identity = None;
@@ -2104,7 +2156,9 @@ impl Service {
                 self.relay_task.as_ref().map_or((false, false), |link| {
                     (
                         link.client.is_ready(),
-                        link.pair_ack.is_some() && mobile.pairing(),
+                        link.pair_ack
+                            .as_ref()
+                            .is_some_and(|(slot, _)| mobile.awaiting_relay(slot, now)),
                     )
                 });
             #[cfg(not(windows))]
@@ -2117,10 +2171,22 @@ impl Service {
                 relay_issuing,
             )
         };
-        let preferred_mode = self
-            .mobile_listeners
-            .first()
-            .map_or("wifi", |listener| listener.mode.name());
+        #[cfg(windows)]
+        let connecting = self.relay_task.as_ref().is_some_and(|task| task.alive());
+        #[cfg(not(windows))]
+        let connecting = false;
+        let preferred_mode = if matches!(
+            self.preferred_route.as_str(),
+            "relay" | "wifi" | "tailscale"
+        ) {
+            self.preferred_route.as_str()
+        } else if !self.mobile_relay.is_empty() {
+            "relay"
+        } else {
+            self.mobile_listeners
+                .first()
+                .map_or("wifi", |listener| listener.mode.name())
+        };
         let ready = |mode: Mode| {
             self.mobile_listeners
                 .iter()
@@ -2155,12 +2221,27 @@ impl Service {
                     ),
                     (
                         "relay",
-                        Json::from(if relay_ready { "ready" } else { "unavailable" }),
+                        Json::from(if relay_ready {
+                            "ready"
+                        } else if connecting {
+                            "relay_connecting"
+                        } else if self.mobile_relay.is_empty() {
+                            "relay_empty"
+                        } else {
+                            "relay_offline"
+                        }),
                     ),
                 ]),
             ),
             ("private", self.mobile_private.clone().unwrap_or(Json::Null)),
             ("relay_url", Json::from(self.mobile_relay.as_str())),
+            ("default_relay", Json::Bool(!self.default_relay.is_empty())),
+            (
+                "using_default",
+                Json::Bool(
+                    !self.mobile_relay.is_empty() && self.mobile_relay == self.default_relay,
+                ),
+            ),
             ("registration", Json::from(registration)),
             ("issuing", Json::Bool(relay_issuing)),
             ("pair", pair),

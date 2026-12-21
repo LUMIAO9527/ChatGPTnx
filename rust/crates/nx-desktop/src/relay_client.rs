@@ -9,7 +9,7 @@ use nx_vault::{atomic, base64, json::Json};
 use crate::mobile_http::{
     control_list, dispatch, equal, hmac, ChannelAuth, Desktop, Dispatch, Mobile, Mode, Response,
 };
-use crate::ports::{HttpPort, HttpRequest};
+use crate::ports::HttpPort;
 use crate::vault_store::cng;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,59 +154,140 @@ pub fn identity_path(data_dir: &Path, origin: &str) -> PathBuf {
     data_dir.join(format!("relay-{}.dat", digest_hex(origin.as_bytes())))
 }
 
+pub(crate) fn pairing_qr(url: &str) -> Option<String> {
+    use qrcodegen::{QrCode, QrCodeEcc};
+    use std::fmt::Write;
+    let code = QrCode::encode_text(url, QrCodeEcc::Medium).ok()?;
+    let n = code.size();
+    let side = n + 8;
+    let mut svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {side} {side}" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="white"/><path d=""#
+    );
+    for y in 0..n {
+        let mut x = 0;
+        while x < n {
+            if !code.get_module(x, y) {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < n && code.get_module(x, y) {
+                x += 1;
+            }
+            let width = x - start;
+            write!(svg, "M{} {}h{width}v1h-{width}z", start + 4, y + 4).ok()?;
+        }
+    }
+    svg.push_str(r#""/></svg>"#);
+    Some(format!(
+        "data:image/svg+xml;base64,{}",
+        base64::encode(svg.as_bytes())
+    ))
+}
+
+#[test]
+fn pairing_image_has_no_literal_ticket() {
+    let url = format!(
+        "https://relay.example.invalid/h/{0}/{0}/#pair={1}&k={1}",
+        "a".repeat(22),
+        "b".repeat(43)
+    );
+    let image = pairing_qr(&url).unwrap();
+    assert!(image.starts_with("data:image/svg+xml;base64,"));
+    assert!(!image.contains(&url));
+    if let Some(path) = std::env::var_os("NX_SYNTHETIC_QR") {
+        std::fs::write(path, format!("{url}\n{image}")).unwrap();
+    }
+}
+
+fn bounded_read(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(atomic::assert_safe_path(path).ok()?)
+        .ok()?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+pub(crate) fn legacy_relay(data_dir: &Path) -> Option<(String, String)> {
+    let raw = bounded_read(&data_dir.join("remote/v2/devices.json"), 1024 * 1024)?;
+    let config = Json::parse_bytes(&raw).ok()?;
+    if config.bool_at("enabled") != Some(true) {
+        return None;
+    }
+    let origin = canonical_origin(config.str_at("relay_url")?)?;
+    load_identity(data_dir, &origin)?;
+    Some((
+        origin,
+        config
+            .str_at("preferred_mode")
+            .unwrap_or_default()
+            .to_owned(),
+    ))
+}
+
 pub fn load_identity(data_dir: &Path, origin: &str) -> Option<RelayIdentity> {
-    let path = identity_path(data_dir, origin);
-    let raw = nx_vault::credential::read_credential_bytes(&path).ok()?;
-    RelayIdentity::decode(origin, &raw)
+    let legacy = data_dir.join("remote/v2");
+    for path in [
+        identity_path(data_dir, origin),
+        identity_path(&legacy, origin),
+        legacy.join("relay.dat"),
+    ] {
+        if !path.try_exists().ok()? {
+            continue;
+        }
+        let raw = bounded_read(&path, 65536)?;
+        if Json::parse_bytes(&raw)
+            .ok()?
+            .int_at(nx_vault::credential::FORMAT_KEY)
+            != Some(1)
+        {
+            return None;
+        }
+        let decoded = nx_vault::credential::decode_credential_bytes(&raw).ok()?;
+        return RelayIdentity::decode(origin, &decoded);
+    }
+    None
 }
 
 pub fn save_identity(data_dir: &Path, identity: &RelayIdentity) -> Result<(), Rejected> {
     std::fs::create_dir_all(data_dir).map_err(|_| Rejected)?;
     let path = identity_path(data_dir, &identity.origin);
+    if path.try_exists().map_err(|_| Rejected)? {
+        return Err(Rejected);
+    }
     nx_vault::credential::write_credential_bytes(&path, &identity.encode(), None)
         .map_err(|_| Rejected)
 }
 
-/// Probe one relay origin through the injectable HTTP boundary. This never
-/// touches the network directly so offline tests can script the outcome.
 pub fn probe_relay(
     origin: &str,
-    registered: bool,
-    active: Option<&str>,
+    identity: Option<&RelayIdentity>,
+    active: Option<bool>,
     http: &dyn HttpPort,
 ) -> Json {
-    let mut steps: Vec<Json> = Vec::new();
-    let mut push = |step: &str| steps.push(Json::from(step));
-    let request = HttpRequest {
-        method: "GET".into(),
-        url: format!("{origin}/healthz"),
-        headers: Vec::new(),
-        body: Vec::new(),
+    let result = match active {
+        Some(true) => Ok(()),
+        Some(false) => Err("正在连接中继，请稍后重试"),
+        None => http.probe_relay(origin, identity),
     };
-    match http.send_with_timeout(&request, 4000) {
-        Ok(response) if response.status == 200 => {
-            push("公网连接正常");
-            push("证书有效");
-            push("WSS 正常");
-            match active {
-                Some(active) => push(active),
-                None if registered => push("已登记"),
-                None => push("电脑待登记"),
-            }
-            Json::object([("steps", Json::Array(steps))])
-        }
-        Ok(_) => {
-            push("公网连接正常");
-            push("证书有效");
-            Json::object([
-                ("steps", Json::Array(steps)),
-                ("error", Json::from("检查 WSS 转发与子协议")),
-            ])
-        }
-        Err(_) => Json::object([
-            ("steps", Json::Array(steps)),
-            ("error", Json::from("检查公网地址、DNS 与端口")),
-        ]),
+    match result {
+        Ok(()) => Json::object([(
+            "steps",
+            Json::Array(vec![
+                Json::from("公网连接正常"),
+                Json::from("证书有效"),
+                Json::from("WSS 正常"),
+                Json::from(if identity.is_some() || active == Some(true) {
+                    "已登记"
+                } else {
+                    "电脑待登记"
+                }),
+            ]),
+        )]),
+        Err(error) => Json::object([("steps", Json::Array(vec![])), ("error", Json::from(error))]),
     }
 }
 

@@ -2854,6 +2854,14 @@ pub struct WinHttpPort;
 
 #[cfg(windows)]
 impl HttpPort for WinHttpPort {
+    #[cfg(windows)]
+    fn probe_relay(
+        &self,
+        origin: &str,
+        identity: Option<&crate::relay_client::RelayIdentity>,
+    ) -> Result<(), &'static str> {
+        crate::relay_winhttp::probe(origin, identity)
+    }
     fn send_bounded(
         &self,
         request: &HttpRequest,

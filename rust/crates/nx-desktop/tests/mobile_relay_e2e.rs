@@ -108,9 +108,9 @@ mod service_regressions {
         assert!(http.requests().is_empty());
 
         http.push_response(HttpResponse {
-            status: 200,
+            status: 101,
             headers: Vec::new(),
-            body: b"ok".to_vec(),
+            body: b"ready".to_vec(),
         });
         let result = remote(
             &mut service,
@@ -127,10 +127,10 @@ mod service_regressions {
         let requests = http.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, "GET");
-        assert_eq!(requests[0].url, "https://relay.example.invalid/healthz");
+        assert_eq!(requests[0].url, "wss://relay.example.invalid/_relay/host");
 
         http.push_response(HttpResponse {
-            status: 503,
+            status: 200,
             headers: Vec::new(),
             body: Vec::new(),
         });
@@ -156,9 +156,9 @@ mod service_regressions {
             .str_at("registration")
             .is_some_and(|value| !value.is_empty()));
         http.push_response(HttpResponse {
-            status: 200,
+            status: 101,
             headers: Vec::new(),
-            body: b"ok".to_vec(),
+            body: b"ready".to_vec(),
         });
         let registered = remote(
             &mut service,
@@ -170,6 +170,69 @@ mod service_regressions {
             .iter()
             .filter_map(Json::as_str)
             .any(|step| step == "已登记"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registered_legacy_relay_survives_upgrade_but_not_explicit_clear() {
+        use nx_desktop::relay_client::{
+            identity_path, load_identity, save_identity, RelayIdentity,
+        };
+        let dir = TestDir::new("upgrade");
+        let store = Store::new(dir.path().join("root"), dir.path().join("codex")).unwrap();
+        let root = store.data_dir();
+        let old = root.join("remote/v2");
+        let origin = "https://relay.example.invalid";
+        let id = RelayIdentity::generate(origin).unwrap();
+        save_identity(&old, &id).unwrap();
+        fs::rename(identity_path(&old, origin), old.join("relay.dat")).unwrap();
+        fs::write(
+            old.join("devices.json"),
+            br#"{"enabled":true,"relay_url":"https://relay.example.invalid"}"#,
+        )
+        .unwrap();
+        fs::write(root.join("mobile.json"), br#"{"enabled":false}"#).unwrap();
+        assert!(load_identity(root, "https://wrong.example.invalid").is_none());
+        let mut service = Service::new().with_store(store.clone());
+        let status = remote(&mut service, "status", Json::Null);
+        assert_eq!(status.bool_at("enabled"), Some(false));
+        assert_eq!(status.bool_at("using_default"), Some(true));
+        assert!(status.str_at("registration") == Some(id.registration().as_str()));
+        assert!(!identity_path(root, origin).exists());
+        remote(
+            &mut service,
+            "configure-relay",
+            Json::parse(r#"{"relay_url":""}"#).unwrap(),
+        );
+        fs::write(
+            root.join("mobile.json"),
+            br#"{"enabled":false,"relay_url":""}"#,
+        )
+        .unwrap();
+        let mut next = Service::new().with_store(store.clone());
+        assert_eq!(
+            remote(&mut next, "status", Json::Null).str_at("relay_url"),
+            Some("")
+        );
+        let reset = remote(
+            &mut next,
+            "configure-relay",
+            Json::parse(r#"{"profile":"default"}"#).unwrap(),
+        );
+        assert_eq!(reset.str_at("relay_url"), Some(origin));
+        remote(
+            &mut next,
+            "clear",
+            Json::parse(r#"{"mode":"wifi"}"#).unwrap(),
+        );
+        let mut restarted = Service::new().with_store(store.clone());
+        assert_eq!(
+            remote(&mut restarted, "status", Json::Null).str_at("preferred_mode"),
+            Some("wifi")
+        );
+        fs::write(identity_path(root, origin), b"damaged").unwrap();
+        assert!(load_identity(root, origin).is_none());
+        assert!(save_identity(root, &id).is_err());
     }
 
     #[test]
