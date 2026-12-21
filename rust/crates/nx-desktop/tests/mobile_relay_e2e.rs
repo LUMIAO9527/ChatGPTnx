@@ -43,9 +43,7 @@ mod service_regressions {
     use nx_desktop::relay_client::{encode, Client, Counters, Rejected, Slot, Wire};
     use nx_desktop::service::Service;
     use nx_desktop::vault_store::Store;
-    use nx_desktop::webview_host::{
-        HostedDocument, WebViewConfig, WebViewError, WebViewHost, WebViewRuntime,
-    };
+    use nx_desktop::webview_host::{DynamicWebView2Host, WebViewConfig, WebViewHost};
     use std::collections::VecDeque;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -240,24 +238,8 @@ mod service_regressions {
         }
     }
 
-    struct TestHost;
-    impl WebViewHost for TestHost {
-        fn create(&mut self, _: &WebViewConfig) -> Result<(), WebViewError> {
-            Ok(())
-        }
-        fn load(&mut self, _: u64, _: &HostedDocument) -> Result<(), WebViewError> {
-            Ok(())
-        }
-        fn run_script(&mut self, _: &str) -> Result<(), WebViewError> {
-            Ok(())
-        }
-        fn destroy(&mut self) -> Result<(), WebViewError> {
-            Ok(())
-        }
-    }
-
     #[test]
-    fn poll_background_services_listener_requests_without_bridge_dispatch() {
+    fn background_timer_services_listener_when_webview_is_unavailable() {
         let dir = TestDir::new("poll-background");
         let store = Store::new(dir.path().join("root"), dir.path().join("codex")).unwrap();
         store.ensure_layout().unwrap();
@@ -275,50 +257,38 @@ mod service_regressions {
         )
         .unwrap();
         let addr = listener.addr().unwrap();
-        let mut service = Service::new().with_store(store);
-        service.attach_mobile_listener(listener).unwrap();
-        let mut runtime = WebViewRuntime::new(TestHost, service);
-        let mut client = TcpStream::connect(addr).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_millis(100)))
+        std::thread::scope(|scope| {
+            let (stop, stopped) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                let mut host =
+                    DynamicWebView2Host::with_loader_name("nx-missing-webview2-test.dll");
+                let error = host.create(&WebViewConfig::default()).unwrap_err();
+                assert_eq!(error.code, "webview2_unavailable");
+                let mut service = Service::new().with_store(store);
+                service.attach_mobile_listener(listener).unwrap();
+                service.run_background_until(|| {
+                    stopped.try_recv() != Err(std::sync::mpsc::TryRecvError::Empty)
+                });
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            write!(
+                client,
+                "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            )
             .unwrap();
-        write!(
-            client,
-            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
-            addr.port()
-        )
-        .unwrap();
-        client.flush().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut response = Vec::new();
-        loop {
-            runtime.poll_background();
-            let mut buffer = [0u8; 4096];
-            match client.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    response.extend_from_slice(&buffer[..count]);
-                    if response.windows(4).any(|window| window == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                    ) => {}
-                Err(error) => panic!("listener read failed: {error}"),
-            }
+            let mut reader = std::io::BufReader::new(client);
+            let mut status = String::new();
+            std::io::BufRead::read_line(&mut reader, &mut status).unwrap();
             assert!(
-                Instant::now() < deadline,
-                "poll_background did not service the listener request"
+                status.starts_with("HTTP/1.1 200 ") || status.starts_with("HTTP/1.1 403 "),
+                "unexpected listener response: {status}"
             );
-        }
-        let text = String::from_utf8_lossy(&response);
-        assert!(
-            text.starts_with("HTTP/1.1 200 ") || text.starts_with("HTTP/1.1 403 "),
-            "unexpected listener response: {text}"
-        );
+            stop.send(()).unwrap();
+        });
     }
 
     struct MemoryCounters;

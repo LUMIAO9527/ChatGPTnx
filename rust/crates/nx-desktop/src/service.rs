@@ -1340,6 +1340,15 @@ impl Service {
         }
     }
 
+    /// Run configured mobile routes on the service's owning thread when
+    /// there is no window loop to drive them.
+    pub fn run_background_until(&mut self, mut stop: impl FnMut() -> bool) {
+        while self.mobile_enabled && !self.quitting && !stop() {
+            self.poll_mobile();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     /// Drain the bounded listener queue and relay link on the service's
     /// owning thread. Safe to call from a background poll before any bridge
     /// dispatch has initialized the mobile state.

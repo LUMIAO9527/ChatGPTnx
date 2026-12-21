@@ -3,8 +3,8 @@
 //! The real WebView2/tray window loop is gated on the pinned WebView2 SDK,
 //! which is not present on this machine. This stage wires CLI/env lifecycle,
 //! location-marker handling, the single-instance mutex, `--once`, and reports
-//! an explicit `webview2_unavailable` error for interactive modes instead of
-//! pretending a host exists.
+//! an explicit `webview2_unavailable` error. Configured mobile routes can
+//! continue in the background when the desktop window cannot be created.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use nx_desktop::assets::PRODUCT_VERSION;
@@ -302,6 +302,17 @@ fn run(args: &[String]) -> i32 {
                     Json::Bool(mode.starts_remote_control()),
                 ),
             ]));
+            if error.code == "webview2_unavailable"
+                && matches!(mode, lifecycle::StartupMode::Desktop { .. })
+            {
+                match Service::open(&root, codex_home(), Ports::headless()) {
+                    Ok(mut service) => {
+                        let uninstall = root.join("_data").join(lifecycle::UNINSTALL_REQUEST);
+                        service.run_background_until(|| uninstall.exists());
+                    }
+                    Err(error) => eprintln!("{error}"),
+                }
+            }
             port.release(handle);
             1
         }

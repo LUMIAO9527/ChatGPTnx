@@ -1,13 +1,17 @@
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::io;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex};
+use std::time::Duration;
 
 use nx_vault::json::Json;
 
 use crate::relay_client::{authority, Wire};
 
 const QUEUE_CAPACITY: usize = 16;
-const RECEIVE_POLL_MS: i32 = 50;
+const WRITER_STOP_POLL: Duration = Duration::from_millis(50);
 const BACKPRESSURE_SLEEP_MS: u64 = 10;
 
 pub(crate) struct RelayTask {
@@ -145,28 +149,65 @@ fn run_worker(
     inbound: std::sync::mpsc::SyncSender<Json>,
     outbound: std::sync::mpsc::Receiver<Json>,
 ) -> io::Result<()> {
-    use std::sync::atomic::Ordering;
     let mut wire = Wss::connect(origin)?;
     wire.send(auth)?;
-    let mut frame_channels = std::collections::BTreeMap::new();
+    let socket = &wire.socket;
+    let pending = &mut wire.pending;
+    run_control(
+        origin,
+        alive,
+        &inbound,
+        outbound,
+        |record| socket.send_binary(&record.to_bytes().map_err(io::Error::other)?),
+        || receive_record(socket, pending),
+        || socket.shutdown(),
+    )
+}
+
+fn run_control(
+    origin: &str,
+    alive: &AtomicBool,
+    inbound: &mpsc::SyncSender<Json>,
+    outbound: mpsc::Receiver<Json>,
+    send: impl FnMut(&Json) -> io::Result<()> + Send,
+    mut recv: impl FnMut() -> io::Result<Option<Json>>,
+    shutdown: impl FnOnce() + Send,
+) -> io::Result<()> {
+    let frame_channels = Mutex::new(BTreeMap::new());
+    std::thread::scope(|scope| {
+        let frames = &frame_channels;
+        let writer = std::thread::Builder::new()
+            .name("nx-relay-writer".into())
+            .spawn_scoped(scope, move || {
+                let result = write_outbound(origin, alive, &outbound, inbound, frames, send);
+                alive.store(false, Ordering::Release);
+                shutdown();
+                result
+            })?;
+        let result = read_inbound(alive, inbound, frames, &mut recv);
+        alive.store(false, Ordering::Release);
+        let write_result = writer
+            .join()
+            .map_err(|_| io::Error::other("relay writer panicked"))?;
+        result.and(write_result)
+    })
+}
+
+type FrameChannels = Mutex<BTreeMap<i64, mpsc::Sender<()>>>;
+
+fn read_inbound(
+    alive: &AtomicBool,
+    inbound: &mpsc::SyncSender<Json>,
+    frame_channels: &FrameChannels,
+    mut recv: impl FnMut() -> io::Result<Option<Json>>,
+) -> io::Result<()> {
     while alive.load(Ordering::Acquire) {
-        drain_outbound(origin, &mut wire, &outbound, &inbound, &mut frame_channels)?;
-        match wire.recv() {
+        match recv() {
             Ok(Some(record)) => {
-                if let Some([op, id]) = record.as_array() {
-                    if op.as_str() == Some("close") {
-                        frame_channels.remove(&id.as_i64().ok_or(io::ErrorKind::InvalidData)?);
-                    }
+                close_frame_channel(frame_channels, &record)?;
+                if !enqueue_inbound(inbound, record, || alive.load(Ordering::Acquire)) {
+                    break;
                 }
-                deliver_inbound(
-                    &inbound,
-                    record,
-                    alive,
-                    origin,
-                    &mut wire,
-                    &outbound,
-                    &mut frame_channels,
-                )?;
             }
             Ok(None) => break,
             Err(error) if error.raw_os_error() == Some(12002) => (),
@@ -176,66 +217,46 @@ fn run_worker(
     Ok(())
 }
 
-fn drain_outbound(
+fn write_outbound(
     origin: &str,
-    wire: &mut Wss,
-    outbound: &std::sync::mpsc::Receiver<Json>,
-    inbound: &std::sync::mpsc::SyncSender<Json>,
-    frame_channels: &mut std::collections::BTreeMap<i64, std::sync::mpsc::Sender<()>>,
+    alive: &AtomicBool,
+    outbound: &mpsc::Receiver<Json>,
+    inbound: &mpsc::SyncSender<Json>,
+    frame_channels: &FrameChannels,
+    mut send: impl FnMut(&Json) -> io::Result<()>,
 ) -> io::Result<()> {
-    while let Ok(record) = outbound.try_recv() {
+    while alive.load(Ordering::Acquire) {
+        let record = match outbound.recv_timeout(WRITER_STOP_POLL) {
+            Ok(record) if alive.load(Ordering::Acquire) => record,
+            Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+        };
         if let Some([op, id, token, nonce]) = record.as_array() {
             if op.as_str() == Some("attach-frame") {
                 let id = id.as_i64().ok_or(io::ErrorKind::InvalidData)?;
                 let token = token.as_str().ok_or(io::ErrorKind::InvalidData)?;
                 let nonce = nonce.as_str().ok_or(io::ErrorKind::InvalidData)?;
-                frame_channels.insert(id, start_frames(origin, inbound.clone(), id, token, nonce)?);
+                frame_channels
+                    .lock()
+                    .unwrap()
+                    .insert(id, start_frames(origin, inbound.clone(), id, token, nonce)?);
                 continue;
             }
         }
-        if let Some([op, id]) = record.as_array() {
-            if op.as_str() == Some("close") {
-                frame_channels.remove(&id.as_i64().ok_or(io::ErrorKind::InvalidData)?);
-            }
-        }
-        wire.send(&record)?;
+        close_frame_channel(frame_channels, &record)?;
+        send(&record)?;
     }
     Ok(())
 }
 
-/// Apply bounded backpressure instead of tearing down a healthy link when the
-/// service-side inbound queue is momentarily full. Control replies keep
-/// flowing through the outbound queue while the inbound queue drains.
-fn deliver_inbound(
-    inbound: &std::sync::mpsc::SyncSender<Json>,
-    mut record: Json,
-    alive: &std::sync::atomic::AtomicBool,
-    origin: &str,
-    wire: &mut Wss,
-    outbound: &std::sync::mpsc::Receiver<Json>,
-    frame_channels: &mut std::collections::BTreeMap<i64, std::sync::mpsc::Sender<()>>,
-) -> io::Result<()> {
-    use std::sync::atomic::Ordering;
-    use std::sync::mpsc::TrySendError;
-    loop {
-        if !alive.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        match inbound.try_send(record) {
-            Ok(()) => return Ok(()),
-            Err(TrySendError::Disconnected(_)) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "mobile inbound queue is closed",
-                ))
-            }
-            Err(TrySendError::Full(returned)) => {
-                record = returned;
-                drain_outbound(origin, wire, outbound, inbound, frame_channels)?;
-                std::thread::sleep(std::time::Duration::from_millis(BACKPRESSURE_SLEEP_MS));
-            }
+fn close_frame_channel(frame_channels: &FrameChannels, record: &Json) -> io::Result<()> {
+    if let Some([op, id]) = record.as_array() {
+        if op.as_str() == Some("close") {
+            let id = id.as_i64().ok_or(io::ErrorKind::InvalidData)?;
+            frame_channels.lock().unwrap().remove(&id);
         }
     }
+    Ok(())
 }
 
 fn enqueue_inbound(
@@ -363,6 +384,12 @@ unsafe extern "system" {
     ) -> i32;
     fn WinHttpWebSocketCompleteUpgrade(request: Raw, context: usize) -> Raw;
     fn WinHttpWebSocketSend(websocket: Raw, kind: u32, buffer: *const c_void, length: u32) -> u32;
+    fn WinHttpWebSocketShutdown(
+        websocket: Raw,
+        status: u16,
+        reason: *const c_void,
+        length: u32,
+    ) -> u32;
     fn WinHttpWebSocketReceive(
         websocket: Raw,
         buffer: Raw,
@@ -403,7 +430,7 @@ fn check(success: i32) -> io::Result<()> {
 }
 
 pub struct Wss {
-    socket: Handle,
+    socket: WebSocket,
     _connection: Handle,
     _session: Handle,
     pending: Vec<u8>,
@@ -485,16 +512,7 @@ impl Wss {
             if value[..length as usize / 2] != "nx.relay.v1".encode_utf16().collect::<Vec<_>>() {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            let socket = Handle::new(WinHttpWebSocketCompleteUpgrade(request.0, 0))?;
-            // Keep the receive call short so the worker can drain queued
-            // outbound control traffic promptly between polls.
-            check(WinHttpSetTimeouts(
-                session.0,
-                4000,
-                4000,
-                4000,
-                RECEIVE_POLL_MS,
-            ))?;
+            let socket = WebSocket(Handle::new(WinHttpWebSocketCompleteUpgrade(request.0, 0))?);
             Ok(Self {
                 socket,
                 _connection: connection,
@@ -504,13 +522,35 @@ impl Wss {
         }
     }
     fn send_binary(&mut self, raw: &[u8]) -> io::Result<()> {
+        self.socket.send_binary(raw)
+    }
+    fn receive_binary(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.socket.receive_binary(&mut self.pending)
+    }
+}
+
+struct WebSocket(Handle);
+
+// SAFETY: WinHTTP allows one send-side and one receive-side call concurrently
+// on an upgraded socket. The scoped writer owns all send-side calls during
+// the receive loop and joins before the handle and its parents are dropped.
+unsafe impl Sync for WebSocket {}
+
+impl WebSocket {
+    fn shutdown(&self) {
+        // SAFETY: only the writer runs shutdown, after its final send. This
+        // sends a close frame while the reader may still be receiving.
+        unsafe { WinHttpWebSocketShutdown(self.0 .0, 1000, null(), 0) };
+    }
+
+    fn send_binary(&self, raw: &[u8]) -> io::Result<()> {
         if raw.len() > LIMIT {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         // SAFETY: the binary slice is valid for the synchronous send.
         let result = unsafe {
             WinHttpWebSocketSend(
-                self.socket.0,
+                self.0 .0,
                 BINARY_MESSAGE,
                 raw.as_ptr().cast(),
                 raw.len() as u32,
@@ -522,14 +562,14 @@ impl Wss {
             Err(io::Error::from_raw_os_error(result as i32))
         }
     }
-    fn receive_binary(&mut self) -> io::Result<Option<Vec<u8>>> {
+    fn receive_binary(&self, pending: &mut Vec<u8>) -> io::Result<Option<Vec<u8>>> {
         loop {
             let mut raw = [0u8; 8192];
             let (mut read, mut kind) = (0, 0);
             // SAFETY: output buffers are writable for the provided capacity.
             let result = unsafe {
                 WinHttpWebSocketReceive(
-                    self.socket.0,
+                    self.0 .0,
                     raw.as_mut_ptr().cast(),
                     raw.len() as u32,
                     &mut read,
@@ -543,16 +583,23 @@ impl Wss {
                 return Ok(None);
             }
             if !matches!(kind, BINARY_MESSAGE | BINARY_FRAGMENT)
-                || self.pending.len() + read as usize > LIMIT
+                || pending.len() + read as usize > LIMIT
             {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            self.pending.extend_from_slice(&raw[..read as usize]);
+            pending.extend_from_slice(&raw[..read as usize]);
             if kind == BINARY_MESSAGE {
-                return Ok(Some(std::mem::take(&mut self.pending)));
+                return Ok(Some(std::mem::take(pending)));
             }
         }
     }
+}
+
+fn receive_record(socket: &WebSocket, pending: &mut Vec<u8>) -> io::Result<Option<Json>> {
+    socket
+        .receive_binary(pending)?
+        .map(|raw| Json::parse_bytes(&raw).map_err(io::Error::other))
+        .transpose()
 }
 
 impl Wire for Wss {
@@ -561,8 +608,48 @@ impl Wire for Wss {
     }
 
     fn recv(&mut self) -> io::Result<Option<Json>> {
-        self.receive_binary()?
-            .map(|raw| Json::parse_bytes(&raw).map_err(io::Error::other))
-            .transpose()
+        receive_record(&self.socket, &mut self.pending)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_receive_does_not_delay_outbox_drain() {
+        let (outbox, outbound) = mpsc::sync_channel(1);
+        let (inbound, _inbox) = mpsc::sync_channel(1);
+        let (receiving, receive_started) = mpsc::channel();
+        let (release_receive, release) = mpsc::channel();
+        let (sent, sent_frames) = mpsc::channel();
+        let (shutdown, writer_stopped) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            run_control(
+                "https://relay.example.invalid",
+                &AtomicBool::new(true),
+                &inbound,
+                outbound,
+                |record| {
+                    sent.send(record.clone()).unwrap();
+                    Ok(())
+                },
+                || {
+                    receiving.send(()).unwrap();
+                    let _ = release.recv_timeout(Duration::from_secs(4));
+                    Ok(None)
+                },
+                || shutdown.send(()).unwrap(),
+            )
+        });
+        let immediate = Duration::from_secs(1);
+        receive_started.recv_timeout(immediate).unwrap();
+        let frame = Json::Array(vec![Json::from("bind"), Json::from("test"), Json::Int(120)]);
+        outbox.send(frame.clone()).unwrap();
+        let delivered = sent_frames.recv_timeout(immediate);
+        release_receive.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        writer_stopped.try_recv().unwrap();
+        assert_eq!(delivered.expect("outbox stalled during receive"), frame);
     }
 }
