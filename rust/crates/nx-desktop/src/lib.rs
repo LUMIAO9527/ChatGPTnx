@@ -1,4 +1,4 @@
-//! Native desktop shell for ChatGPTnx v3.0 (milestone C-2b-2a).
+//! Native desktop shell for ChatGPTnx.
 //!
 //! This crate contains the testable service core, replaceable ports, the
 //! explicit 88-method desktop bridge contract, build-time embedded UI assets,

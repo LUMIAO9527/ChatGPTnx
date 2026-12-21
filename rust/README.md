@@ -1,6 +1,6 @@
-# ChatGPTnx v3.0 全 Rust 架构
+# ChatGPTnx v2.4.0 全 Rust 架构
 
-工作区使用 Rust 2021 和标准库（无第三方 crate 依赖），所有 crate 均可独立于桌面程序运行测试。v3.0 的目标是单一原生架构替换 Python + C++ + C# + Node + PowerShell；`main` 上的 v2.3.2 在完整对等验证前保持不变。
+工作区使用 Rust 2021 和标准库（无第三方 crate 依赖），所有 crate 均可独立于桌面程序运行测试。v2.4.0 的目标是单一原生架构替换 Python + C++ + C# + Node + PowerShell。桌面版本由 `crates/nx-desktop/Cargo.toml` 定义，旧版 Python 保留在 v2.3.2。
 
 ## Crate 地图
 
@@ -15,8 +15,8 @@
 | `crates/nx-vault` | C-1 | 原生账号保险库：Windows 当前用户 DPAPI (`CryptProtectData` / `CryptUnprotectData` 直接 FFI)、私有 DACL、原子替换、无 PowerShell。兼容读写 `auth.json`、加密快照、`accounts.txt`、`state.json` 设置与 `vault.json`；提供凭据 SHA-256 摘要、单次打开凭据事实与 `commit_fence`（mtime ms）、纯额度归一化与接力选择策略（5h/周窗口、耗尽判定、下一最优账号排序、抗抖动冷却）。 |
 | `crates/nx-continuation` | C-1 | 纯 Rust 接续域：单一归属分类器（仅 `structworker` / 活跃 `dispatch_contexts` assignee 保留原生，未知派工 fail-closed 为 `orca_dispatch_unknown`）、`send_once.jsonl` 只追加认领账本与崩溃恢复、`continuation.json` 兼容层、`#133` 安全不变量（切换前待定状态、快速切换路径与 owner 证明解耦、`_held_notice()` 单卡片规则、切换后重评估、严格旧进程证明与同字节回滚拒绝）、错误分类与有界指数退避、只读展示层。 |
 | `crates/nx-relay` | C-2a | 单进程原生云中继可执行文件，替代 Node `tools/nx-relay/server.mjs`；零第三方 crate，提供 `/healthz`、固定 11 个手机页面资源校验与注入、主机/手机 WebSocket 与 `v2/*` 密文转发、TURN 临时凭据、10 设备槽位上限与限流。 |
-| `crates/nx-desktop` | 计划 | 单可执行文件桌面壳：WebView2、托盘、HTTP 控制面与原生后端装配（C-2）。 |
-| Python / C++ / C# / Node / PowerShell | 迁移中 | v3.0 切换前保持 `main` 不变；C-2 起逐步由上述 Rust crate 接管。 |
+| `crates/nx-desktop` | 开发中 | 已接入账号、更新、手机中继、远控媒体与输入。WebView2 窗口和托盘消息循环仍待接通。 |
+| Python / C++ / C# / Node / PowerShell | 迁移中 | 保留旧版作为行为对照，新增功能在 Rust 实现。 |
 
 ## nx-vault 要点
 

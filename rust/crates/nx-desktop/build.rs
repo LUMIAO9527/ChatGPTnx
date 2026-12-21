@@ -294,26 +294,18 @@ fn main() {
     let build_py = root.join("tools/build.py");
     let remote_assets_py = root.join("src/nx/remote_assets.py");
     let design_py = root.join("src/nx/design.py");
-    let version_py = root.join("src/nx/version.py");
     let account_meta_py = root.join("src/nx/account_meta.py");
 
-    for path in [
-        &build_py,
-        &remote_assets_py,
-        &design_py,
-        &version_py,
-        &account_meta_py,
-    ] {
+    for path in [&build_py, &remote_assets_py, &design_py, &account_meta_py] {
         println!("cargo:rerun-if-changed={}", path.display());
     }
 
     let build_source = read_text(&build_py, "build script");
     let remote_source = read_text(&remote_assets_py, "mobile asset manifest");
     let design_source = read_text(&design_py, "panel design");
-    let version_source = read_text(&version_py, "product version");
     let account_meta_source = read_text(&account_meta_py, "account metadata");
 
-    let version = parse_string_constant(&version_source, "APP_VERSION", &version_py);
+    let version = env::var("CARGO_PKG_VERSION").expect("desktop package version");
     if version.is_empty() || version == "0.1.0" {
         fail(format!("refusing product version {version:?}"));
     }

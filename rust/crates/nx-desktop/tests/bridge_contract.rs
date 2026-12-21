@@ -1607,11 +1607,8 @@ fn read_only_state_methods_and_unimplemented_unavailable_contract() {
 #[test]
 fn embedded_desktop_html_and_mobile_digest_table_are_complete() {
     let root = repo_root();
-    let version_source = fs::read_to_string(root.join("src/nx/version.py")).expect("version.py");
-    let source_version = parse_string_constant(&version_source, "APP_VERSION");
-    assert_eq!(PRODUCT_VERSION, source_version);
+    assert_eq!(PRODUCT_VERSION, env!("CARGO_PKG_VERSION"));
     assert_ne!(PRODUCT_VERSION, "0.1.0");
-    assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.0");
 
     let build_source = fs::read_to_string(root.join("tools/build.py")).expect("tools/build.py");
     let styles = parse_python_tuple(&build_source, "STYLES");
