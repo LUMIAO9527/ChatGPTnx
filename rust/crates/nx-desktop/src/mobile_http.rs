@@ -405,7 +405,7 @@ impl Channel {
                 .and_then(|value| value.str_at("windowId"))
                 .ok_or(io::ErrorKind::InvalidData)?;
             let phone = hello.as_ref().and_then(|value| value.str_at("video")) != Some("nx-proto");
-            channel.attach(window, phone, false)?;
+            channel.attach(window, phone, None)?;
             stream.set_write_timeout(Some(Duration::from_millis(50)))?;
         }
         let mut initial = self.initial;

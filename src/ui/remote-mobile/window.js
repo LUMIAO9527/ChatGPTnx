@@ -8,18 +8,35 @@ import {relay} from './relay.js?v=__NXV__';
 const protocol='annexb-v1',frameBinding='protection-v1';
 const config={codec:'avc1.42401F',codedWidth:1056,codedHeight:704,
   hardwareAcceleration:'prefer-hardware',optimizeForLatency:true};
+const baselineProtocol='annexb-v2',baselineCodec='avc1.42C00D';
+async function supported(videoConfig){
+  try{
+    if((await VideoDecoder.isConfigSupported(videoConfig)).supported)return true;
+    videoConfig.hardwareAcceleration='no-preference';
+    return (await VideoDecoder.isConfigSupported(videoConfig)).supported;
+  }catch{return false}
+}
 async function capability(){
   if(!relay||!isSecureContext||!window.VideoDecoder||!window.EncodedVideoChunk)return;
-  try{
-    if(!(await VideoDecoder.isConfigSupported(config)).supported)config.hardwareAcceleration='no-preference';
-    if((await VideoDecoder.isConfigSupported(config)).supported)return {video:protocol,codec:config.codec};
-  }catch{}
+  const baseline={...config,codec:baselineCodec,codedWidth:352,codedHeight:256};
+  const [v1,v2]=await Promise.all([supported(config),supported(baseline)]);
+  if(v1||v2)return {...(v1?{video:protocol,codec:config.codec}:{}),...(v2?{annexV2:baselineCodec}:{})};
+}
+
+function baselineConfig(meta,offer){
+  if(offer?.annexV2!==baselineCodec||meta.codec!==baselineCodec||meta.version!==2||
+    !Array.isArray(meta.encoded)||meta.encoded.length!==2||
+    !Number.isSafeInteger(meta.configRev)||meta.configRev<1)return;
+  const [w,h]=meta.encoded;
+  if(![w,h].every(n=>Number.isInteger(n)&&n>=16&&n<=352&&n%2===0)||
+    Math.ceil(w/16)*Math.ceil(h/16)>396)return;
+  return {...config,codec:baselineCodec,codedWidth:w,codedHeight:h,hardwareAcceleration:'no-preference'};
 }
 
 // ACK in decode order after painting. Cancel both decoder and queued animation
 // callbacks when an authority boundary changes, even on a stalled background tab.
-export function annexPlayer(ack,valid,draw){
-  let decoder,last,epoch,protection,disabled=false,timer;
+export function annexPlayer(ack,valid,draw,offer){
+  let decoder,last,epoch,protection,format,revision,width,height,disabled=false,timer;
   const pending=new Map();
   function reset(action){
     clearTimeout(timer);
@@ -36,11 +53,14 @@ export function annexPlayer(ack,valid,draw){
     clearTimeout(timer);
     if(pending.size)timer=setTimeout(()=>reset('jpeg'),750);
   }
-  function init(meta){
+  function init(meta,videoConfig){
     const current=new VideoDecoder({
       error(){if(decoder===current)reset(last==null?undefined:'jpeg')},
       output(image){
         if(decoder!==current){image.close();return}
+        if(format===baselineProtocol&&(image.displayWidth!==width||image.displayHeight!==height)){
+          image.close();reset('jpeg');return;
+        }
         const id=Math.round(image.timestamp/55556),row=pending.get(id);
         if(!row||row.image){image.close();reset('jpeg');return}
         row.image=image;
@@ -55,24 +75,32 @@ export function annexPlayer(ack,valid,draw){
       }
     });
     decoder=current;epoch=meta.epoch;protection=meta.protection;
-    current.configure(config);
+    format=meta.video;
+    revision=meta.configRev;
+    width=videoConfig.codedWidth;height=videoConfig.codedHeight;
+    current.configure(videoConfig);
   }
   function prepare(meta){
     // Configure an empty decoder during the capture fence. It has no pixel
     // history and still needs a key frame from this exact epoch and boundary.
     if(disabled||decoder||!epoch||epoch!==meta.epoch)return;
-    try{init(meta)}catch{reset()}
+    if(format===protocol)try{init({...meta,video:protocol},config)}catch{reset()}
   }
   function push(meta,bytes){
     const id=meta.frameId;
     if(disabled){ack(id,'jpeg');return}
     if(!valid(meta)){reset('idr');ack(id,'idr');return}
-    if(decoder&&(epoch!==meta.epoch||protection!==meta.protection||(last!=null&&id!==last+1)))reset('idr');
+    const videoConfig=meta.video===baselineProtocol?baselineConfig(meta,offer):
+      meta.video===protocol&&meta.codec===config.codec&&offer?.video===protocol?config:null;
+    if(!videoConfig){reset('jpeg');ack(id,'jpeg');return}
+    if(decoder&&(epoch!==meta.epoch||protection!==meta.protection||format!==meta.video||
+      revision!==meta.configRev||width!==videoConfig.codedWidth||height!==videoConfig.codedHeight||
+      (last!=null&&id!==last+1)))reset('idr');
     if((!decoder||last==null)&&!meta.key){ack(id,'idr');return}
     pending.set(id,{meta});last=id;
     try{
-      if(meta.video!==protocol||meta.codec!==config.codec||pending.size>3)throw Error();
-      if(!decoder)init(meta);
+      if(pending.size>3)throw Error();
+      if(!decoder)init(meta,videoConfig);
       if(pending.size===1)watchdog();
       decoder.decode(new EncodedVideoChunk({type:meta.key?'key':'delta',
         timestamp:id*55556,duration:55556,data:bytes}));
@@ -446,7 +474,7 @@ export function windows(socket,command,note,requestWindows){
       present({...meta,size:meta.size||meta.encoded},false);
       clearTimeout(watch);watch=setTimeout(lost,10000);
     }
-    const decoder=annex=annexPlayer(ackFrame,valid,paint);
+    const decoder=annex=annexPlayer(ackFrame,valid,paint,selectedOffer);
     ws.onmessage=async e=>{
       if(ws!==frames)return;
       try{

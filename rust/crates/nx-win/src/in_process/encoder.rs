@@ -8,6 +8,7 @@ const SIZE: Guid = guid(0x1652c33dd6b24012b83472030849a37d);
 const RATE: Guid = guid(0xc459a2e83d2c4e44b132fee5156c7bb0);
 const INTERLACE: Guid = guid(0xe2724bb8e6764806b4b2a8d6efb44ccd);
 const BITRATE: Guid = guid(0x20332624fb0d4d9ebd0dcbf6786c102e);
+const LEVEL: Guid = guid(0x96f6657411c540158666bff516436da7);
 const PROFILE: Guid = guid(0xad76a80b2d5c4e0bb37564e520137036);
 const FORCE_IDR: Guid = guid(0x398c1b988353475a9ef28f265d260345);
 const LOW_LATENCY: Guid = guid(0x9c27891aed7a40e188e8b22727a024ee);
@@ -69,7 +70,13 @@ fn codec_value(codec: &Com, name: Guid, kind: u16, value: usize) -> io::Result<(
     )
 }
 
-fn media_type(width: usize, height: usize, bitrate: u32, output: bool) -> io::Result<Com> {
+fn media_type(
+    width: usize,
+    height: usize,
+    bitrate: u32,
+    output: bool,
+    level: Option<u32>,
+) -> io::Result<Com> {
     let mut media = null_mut();
     let fourcc = if output { *b"H264" } else { *b"NV12" };
     let subtype = Guid(
@@ -118,6 +125,14 @@ fn media_type(width: usize, height: usize, bitrate: u32, output: bool) -> io::Re
                 "set baseline profile",
             )?;
         }
+        if output {
+            if let Some(level) = level {
+                check(
+                    com!(media.raw(), 21, (*const Guid, u32) -> Hr, &LEVEL, level),
+                    "set H.264 level",
+                )?;
+            }
+        }
         Ok(media)
     }
 }
@@ -146,7 +161,7 @@ struct Transform {
 }
 
 impl Transform {
-    fn open(width: usize, height: usize, bitrate: u32) -> io::Result<Self> {
+    fn open(width: usize, height: usize, bitrate: u32, level: Option<u32>) -> io::Result<Self> {
         let foundation = Foundation::open()?;
         let mut transform = null_mut();
         let class = guid(0x6ca50344051a4ded9779a43305165e35);
@@ -159,8 +174,8 @@ impl Transform {
         let mft = Com::take(transform)?;
         let codec = mft.query(guid(0x901db4c731ce41a285dc8fa0bf41b8da))?;
         codec_value(&codec, LOW_LATENCY, 11, 0xffff)?;
-        let output = media_type(width, height, bitrate, true)?;
-        let input = media_type(width, height, bitrate, false)?;
+        let output = media_type(width, height, bitrate, true, level)?;
+        let input = media_type(width, height, bitrate, false, None)?;
         let mut info = StreamInfo::default();
         // SAFETY: IMFTransform slots below match the SDK vtable. Media types and
         // stream info remain valid for each call.
@@ -330,6 +345,7 @@ pub struct MftEncoder {
     revision: u32,
     bitrate: u32,
     edge: usize,
+    level: Option<u32>,
 }
 impl Default for MftEncoder {
     fn default() -> Self {
@@ -339,12 +355,13 @@ impl Default for MftEncoder {
             revision: 0,
             bitrate: 1_200_000,
             edge: 960,
+            level: None,
         }
     }
 }
 impl MftEncoder {
     pub(super) fn probe() -> io::Result<()> {
-        let mut transform = Transform::open(320, 240, 400_000)?;
+        let mut transform = Transform::open(320, 240, 400_000, None)?;
         let pixels = vec![128; 320 * 240 * 3 / 2];
         for index in 1..=8 {
             match transform.encode(&pixels, index * 55_556) {
@@ -358,6 +375,13 @@ impl MftEncoder {
     }
     pub fn encoded_size(&self) -> (usize, usize) {
         (self.configuration.0, self.configuration.1)
+    }
+
+    pub fn h264_level(&mut self, level: Option<u32>) {
+        if self.level != level {
+            self.level = level;
+            self.transform = None;
+        }
     }
 
     pub fn quality(&mut self, edge: usize, bitrate: u32) {
@@ -394,7 +418,7 @@ impl VideoEncoder<Surface> for MftEncoder {
                 .as_ref()
                 .is_some_and(|transform| codec_value(&transform.codec, FORCE_IDR, 19, 1).is_err());
         if changed || restart {
-            self.transform = Some(Transform::open(width, height, self.bitrate)?);
+            self.transform = Some(Transform::open(width, height, self.bitrate, self.level)?);
             self.revision = self
                 .revision
                 .checked_add(1)

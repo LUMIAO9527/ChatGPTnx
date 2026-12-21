@@ -16,6 +16,7 @@ mod phone;
 pub(crate) use phone::annex_offered;
 #[cfg(windows)]
 use phone::annex_packet;
+pub use phone::AnnexMode;
 use phone::{phone_button, phone_events, phone_packet};
 
 pub(crate) struct ChannelLease(Mutex<bool>);
@@ -46,7 +47,14 @@ pub trait CapturePipeline {
     fn jpeg(&mut self, _proof: Proof, _now: u64, _tier: Tier) -> io::Result<Frame> {
         Err(ErrorKind::Unsupported.into())
     }
-    fn annex(&mut self, _proof: Proof, _now: u64, _idr: bool, _tier: Tier) -> io::Result<Frame> {
+    fn annex(
+        &mut self,
+        _proof: Proof,
+        _now: u64,
+        _idr: bool,
+        _tier: Tier,
+        _mode: AnnexMode,
+    ) -> io::Result<Frame> {
         Err(ErrorKind::Unsupported.into())
     }
     fn frame(&mut self, proof: Proof, now: u64, idr: bool, tier: Tier) -> io::Result<Frame>;
@@ -63,12 +71,12 @@ struct Request {
     now: u64,
     idr: bool,
     phone: bool,
-    annex: bool,
+    annex: Option<AnnexMode>,
     tier: Tier,
 }
 struct Captured {
     proof: Proof,
-    annex: bool,
+    annex: Option<AnnexMode>,
     result: io::Result<Frame>,
 }
 
@@ -110,12 +118,13 @@ impl Worker {
                             pipeline = Some(backend.open(request.window)?);
                         }
                         let pipeline = pipeline.as_mut().ok_or(ErrorKind::NotConnected)?;
-                        if request.annex {
+                        if let Some(mode) = request.annex {
                             return pipeline.annex(
                                 request.proof,
                                 request.now,
                                 request.idr || reopen,
                                 request.tier,
+                                mode,
                             );
                         }
                         if request.phone {
@@ -160,7 +169,7 @@ struct Active {
     next_at: u64,
     tier: Tier,
     phone: bool,
-    annex: bool,
+    annex: Option<AnnexMode>,
     delivered: Option<(Proof, u64)>,
     presented: Option<(Proof, u64)>,
     lease: Option<String>,
@@ -415,7 +424,7 @@ impl State {
                 result,
             }) => {
                 self.waiting = false;
-                if active.proof == proof && (!annex || active.annex) {
+                if active.proof == proof && (annex.is_none() || annex == active.annex) {
                     match result {
                         Ok(frame) => {
                             if self.media.submit(frame, now) {
@@ -428,8 +437,8 @@ impl State {
                             self.health.reset(&());
                         }
                         Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                        Err(_) if annex => {
-                            active.annex = false;
+                        Err(_) if annex.is_some() => {
+                            active.annex = None;
                             self.media.discard_queued();
                         }
                         Err(error) => {
@@ -458,7 +467,7 @@ impl State {
                     now,
                     idr: self.media.request_idr(now),
                     phone: active.phone,
-                    annex: active.annex && active.presented.is_some(),
+                    annex: active.annex.filter(|_| active.presented.is_some()),
                     tier: active.tier,
                 })
                 .map_err(io::Error::other)?;
@@ -669,7 +678,12 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-    pub(crate) fn attach(&self, id: &str, phone: bool, annex: bool) -> io::Result<Proof> {
+    pub(crate) fn attach(
+        &self,
+        id: &str,
+        phone: bool,
+        annex: Option<AnnexMode>,
+    ) -> io::Result<Proof> {
         let target = self
             .hub
             .windows()?
@@ -782,7 +796,7 @@ impl Connection {
             let proof = self.attach(
                 message.str_at("windowId").ok_or(ErrorKind::InvalidData)?,
                 false,
-                false,
+                None,
             )?;
             return Ok(Some(Json::object([
                 ("type", Json::from("ack")),
@@ -810,7 +824,7 @@ impl Connection {
                 / 1000) as u32;
             if action.is_some() {
                 if action == Some("jpeg") {
-                    active.annex = false;
+                    active.annex = None;
                 }
                 active.delivered = active.presented;
                 state.media.discard_pending();
@@ -1117,19 +1131,32 @@ impl CapturePipeline for NativePipeline {
         })
     }
 
-    fn annex(&mut self, proof: Proof, now: u64, idr: bool, tier: Tier) -> io::Result<Frame> {
+    fn annex(
+        &mut self,
+        proof: Proof,
+        now: u64,
+        idr: bool,
+        tier: Tier,
+        mode: AnnexMode,
+    ) -> io::Result<Frame> {
         use nx_win::{CaptureSource, VideoEncoder};
         let (edge, bitrate) = match tier {
             Tier::Low => (480, 350_000),
             Tier::Medium => (720, 750_000),
             Tier::High => (960, 1_200_000),
         };
-        self.encoder.quality(edge, bitrate);
+        if mode == AnnexMode::Baseline {
+            self.encoder.quality(352, bitrate.min(750_000));
+            self.encoder.h264_level(Some(13));
+        } else {
+            self.encoder.quality(edge, bitrate);
+            self.encoder.h264_level(None);
+        }
         let surface = self.source.capture(proof.target_rev, proof.seq)?;
         let size = [surface.width as i64, surface.height as i64];
         let frame = self.encoder.encode(surface, proof, now, idr)?;
         let (width, height) = self.encoder.encoded_size();
-        annex_packet(frame, size, [width as i64, height as i64])
+        annex_packet(frame, size, [width as i64, height as i64], mode)
     }
 
     fn frame(&mut self, proof: Proof, now: u64, idr: bool, tier: Tier) -> io::Result<Frame> {
@@ -1219,7 +1246,7 @@ mod tests {
         let frames = hub
             .connect("fixture", Arc::new(ChannelLease::new()), false)
             .unwrap();
-        let proof = frames.attach(&window_id(WINDOW), true, false).unwrap();
+        let proof = frames.attach(&window_id(WINDOW), true, None).unwrap();
         let mut state = hub.lock();
         let now = state.now();
         let active = state.active.as_mut().unwrap();

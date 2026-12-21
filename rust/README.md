@@ -54,7 +54,7 @@ cargo test --workspace
 ## nx-relay 要点（C-2a）
 
 - 仅使用标准库实现单进程 HTTP/1.1 与 RFC 6455 WebSocket 服务端，无第三方依赖；监听地址与端口由 `NX_BIND`（默认 `127.0.0.1`）和 `NX_PORT`（默认 `18767`）指定，`NX_ORIGIN` 必须是不带路径、查询或默认端口的 `https://` 来源。`NX_HOSTS`（默认 `hosts.json`）与 `NX_PUBLIC`（默认 `public`）指定主机登记表和 11 个手机静态资源目录。
-- 与 `tools/nx-relay/server.mjs` 对齐：`GET /healthz` 返回 `ok`；静态资源按审阅源码 SHA-256 校验（`b47c43b234a4b3d7cf3d06881b6fdcbd6194ae63fbe12661ce4990b714f03a8f`，统一 LF 后校验），缺失或截断时健康检查返回 503，首页返回手动恢复错误页，脚本与样式返回空 503；完成后注入内容版本 `?v=` 与 SRI，响应使用 `no-store`、CSP、`X-NX: 2` 等固定头。版本查询仅允许静态资源，API 不接受查询串。
+- 与 `tools/nx-relay/server.mjs` 对齐：`GET /healthz` 返回 `ok`；静态资源按审阅源码 SHA-256 校验（`ae0511109e837f3f2940caaf9c09f1d93a8824a25b89677aba4e720d9cbee293`，统一 LF 后校验），缺失或截断时健康检查返回 503，首页返回手动恢复错误页，脚本与样式返回空 503；完成后注入内容版本 `?v=` 与 SRI，响应使用 `no-store`、CSP、`X-NX: 2` 等固定头。版本查询仅允许静态资源，API 不接受查询串。
 - 槽位路由 `/h/<主机ID>/<槽位>/` 与 `v2/pair`、`v2/session`、`v2/status`、`v2/accounts/switch`、`v2/resume/toggle` 仅转发密文（`X-NX-Box` 或 POST 原始体，base64url 解码长度至少 40；POST 上限 12288 字节，结果正文上限 32768 字节），不持有任何业务密钥、不记录载荷或密钥。每次请求经主机 WebSocket `http` 记录转交主机处理，结果以 `result` 回传，`v2/pair` 200 可附带 `__Host-nx_<id>` 的 `Set-Cookie`（`Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=34560000`）。
 - 主机通道 `/_relay/host` 与 `/_relay/frames` 使用 `nx.relay.v1` 子协议、无 `Origin`/`Cookie`、共享登记表 SHA-256 摘要校验与 16 路并发认证上限；主机最多登记 10 个槽位、最多 16 台在线电脑、32 路控制、4 路画面、128 个在途 HTTP，单台电脑最多 4 路控制和 1 路画面；超出 10 个槽位的 `bind` 与非法主机消息按原协议关闭主机连接并清理全部关联流。手机轨道通过 `v2/control` 与 `v2/frames` 建立，帧正文经 `/_relay/frames` 一次性令牌附线透传，控制与 HTTP 下行各限 32 KiB、画面单帧 256 KiB，服务端仅校验长度与顺序。
 - 保留固定限流桶（全局限 300、单 IP 60、登录 5/分钟、配对 4/秒突发 8、主机 12/秒突发 24、TURN 12/分钟突发 6、控制 60/秒突发 120），超限返回 429；路径拒绝 `?`、`#`、`%`、`..`、`//` 与未登记资源；请求头总长上限 8192 字节，单个连接最多 256 路，WebSocket 每 2 秒心跳并在 5.5 秒无 pong 时终止，所有流与定时器在断开或解绑时回收。

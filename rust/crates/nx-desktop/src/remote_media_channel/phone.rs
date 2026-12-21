@@ -9,6 +9,27 @@ const ANNEX_PROTOCOL: &str = "annexb-v1";
 const ANNEX_CODEC: &str = "avc1.42401F";
 const MAX_PHONE_PAYLOAD: usize = 262_144 - 16;
 
+#[cfg(windows)]
+mod baseline;
+
+const BASELINE_PROTOCOL: &str = "annexb-v2";
+const BASELINE_CODEC: &str = "avc1.42C00D";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnnexMode {
+    V1,
+    Baseline,
+}
+
+impl AnnexMode {
+    fn format(self) -> (&'static str, &'static str, [u8; 3]) {
+        match self {
+            Self::V1 => (ANNEX_PROTOCOL, ANNEX_CODEC, [0x42, 0x40, 0x1f]),
+            Self::Baseline => (BASELINE_PROTOCOL, BASELINE_CODEC, [0x42, 0xc0, 0x0d]),
+        }
+    }
+}
+
 fn jpeg_size(data: &[u8]) -> Option<(u16, u16)> {
     let mut data = data.strip_prefix(&[0xff, 0xd8])?;
     while let [0xff, marker, high, low, ..] = data {
@@ -24,10 +45,19 @@ fn jpeg_size(data: &[u8]) -> Option<(u16, u16)> {
     None
 }
 
-pub(crate) fn annex_offered(hello: &Json) -> bool {
-    hello.str_at("video") == Some(ANNEX_PROTOCOL)
+pub(crate) fn annex_offered(hello: &Json) -> Option<AnnexMode> {
+    if std::env::var("NX_WSS_H264").as_deref() == Ok("0") {
+        return None;
+    }
+    if hello.str_at("annexV2") == Some(BASELINE_CODEC) {
+        Some(AnnexMode::Baseline)
+    } else if hello.str_at("video") == Some(ANNEX_PROTOCOL)
         && hello.str_at("codec") == Some(ANNEX_CODEC)
-        && std::env::var("NX_WSS_H264").as_deref() != Ok("0")
+    {
+        Some(AnnexMode::V1)
+    } else {
+        None
+    }
 }
 
 pub(super) fn phone_packet(frame: Frame) -> io::Result<Frame> {
@@ -38,7 +68,7 @@ pub(super) fn phone_packet(frame: Frame) -> io::Result<Frame> {
 fn encode_phone_packet(
     mut frame: Frame,
     size: [i64; 2],
-    encoded: Option<[i64; 2]>,
+    encoded: Option<([i64; 2], AnnexMode)>,
 ) -> io::Result<Frame> {
     let [width, height] = size;
     let epoch = Json::Int(frame.proof.session_epoch as i64);
@@ -55,10 +85,14 @@ fn encode_phone_packet(
         ("overlay", Json::Bool(false)),
         ("timestamp", Json::Int(frame.sample_qpc_us as i64)),
     ]);
-    if let Some(encoded) = encoded {
+    if let Some((encoded, mode)) = encoded {
+        let (protocol, codec, _) = mode.format();
         meta.set("version", Json::Int(2));
-        meta.set("video", Json::from(ANNEX_PROTOCOL));
-        meta.set("codec", Json::from(ANNEX_CODEC));
+        meta.set("video", Json::from(protocol));
+        meta.set("codec", Json::from(codec));
+        if mode == AnnexMode::Baseline {
+            meta.set("configRev", Json::Int(frame.config_rev.into()));
+        }
         meta.set("key", Json::Bool(frame.is_keyframe));
         meta.set("encoded", array(&encoded));
         meta.set("contentRect", array(&[0, 0, encoded[0], encoded[1]]));
@@ -81,7 +115,12 @@ pub(super) fn annex_packet(
     mut frame: Frame,
     size: [i64; 2],
     encoded: [i64; 2],
+    mode: AnnexMode,
 ) -> io::Result<Frame> {
+    if frame.payload.len() >= MAX_PHONE_PAYLOAD || frame.payload.is_empty() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let (_, _, profile) = mode.format();
     let starts: Vec<_> = frame
         .payload
         .windows(3)
@@ -108,10 +147,13 @@ pub(super) fn annex_packet(
         || (key
             && (!units
                 .iter()
-                .any(|(kind, unit)| *kind == 7 && unit.get(1..4) == Some(&[0x42, 0x40, 0x1f]))
+                .any(|(kind, unit)| *kind == 7 && unit.get(1..4) == Some(&profile))
                 || !units.iter().any(|(kind, _)| *kind == 8)))
     {
         return Err(ErrorKind::Unsupported.into());
+    }
+    if mode == AnnexMode::Baseline {
+        baseline::validate(&units, encoded, key)?;
     }
     if let Some(index) = aud.filter(|index| *index > 0) {
         let unit = units.remove(index);
@@ -123,7 +165,7 @@ pub(super) fn annex_packet(
         }
         frame.payload = payload;
     }
-    encode_phone_packet(frame, size, Some(encoded))
+    encode_phone_packet(frame, size, Some((encoded, mode)))
 }
 
 pub(super) fn phone_button(value: Option<&str>) -> io::Result<u8> {
@@ -230,4 +272,73 @@ pub(super) fn phone_events(value: &Json) -> io::Result<Vec<Event>> {
         _ => return Err(invalid.into()),
     }
     Ok(events)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use nx_proto::Proof;
+
+    // Parameter sets and slice header from the Level 1.3 MFT fixture.
+    const KEY: &[u8] = &[
+        0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x0d, 0x95, 0xa0, 0x50, 0x7e, 0x84, 0, 0, 3, 0, 4, 0, 0, 3,
+        0, 0x90, 0x36, 0x82, 0x21, 0x1a, 0x80, 0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80, 0, 0, 0, 1,
+        0x65, 0x88, 0x80, 0x4f,
+    ];
+    fn frame(payload: &[u8]) -> Frame {
+        Frame {
+            proof: Proof {
+                session_epoch: 41,
+                target_rev: 1,
+                seq: 1,
+            },
+            sample_qpc_us: 0,
+            config_rev: 2,
+            is_keyframe: true,
+            payload: payload.to_vec(),
+        }
+    }
+
+    #[test]
+    fn negotiated_baseline_keeps_v1_exact_and_validates_parameter_sets() {
+        let size = [320, 240];
+        assert!(annex_packet(frame(KEY), size, size, AnnexMode::V1).is_err());
+        let packet = annex_packet(frame(KEY), size, size, AnnexMode::Baseline)
+            .unwrap()
+            .payload;
+        let len = u32::from_be_bytes(packet[..4].try_into().unwrap()) as usize;
+        let meta = Json::parse_bytes(&packet[4..4 + len]).unwrap();
+        assert_eq!(meta.str_at("video"), Some("annexb-v2"));
+        assert_eq!(meta.str_at("codec"), Some("avc1.42C00D"));
+        assert_eq!(meta.int_at("configRev"), Some(2));
+        assert_eq!(&packet[4 + len..], KEY);
+
+        let mut wrong_pps = KEY.to_vec();
+        wrong_pps[33] = 0x4e;
+        for bad in [frame(&KEY[..28]), frame(&wrong_pps), frame(&KEY[..36])] {
+            assert!(annex_packet(bad, size, size, AnnexMode::Baseline).is_err());
+        }
+        assert!(annex_packet(frame(KEY), size, [352, 256], AnnexMode::Baseline).is_err());
+    }
+
+    #[test]
+    fn mode_requires_explicit_browser_capability_and_preserves_old_offer() {
+        if std::env::var("NX_WSS_H264").as_deref() == Ok("0") {
+            return;
+        }
+        let parse = |text| Json::parse(text).unwrap();
+        assert_eq!(
+            annex_offered(&parse(r#"{"video":"annexb-v1","codec":"avc1.42401F"}"#)),
+            Some(AnnexMode::V1)
+        );
+        assert_eq!(
+            annex_offered(&parse(r#"{"annexV2":"avc1.42C00D"}"#)),
+            Some(AnnexMode::Baseline)
+        );
+        assert_eq!(
+            annex_offered(&parse(r#"{"video":"annexb-v2","codec":"avc1.42C00D"}"#)),
+            None
+        );
+        assert_eq!(annex_offered(&parse(r#"{"annexV2":"avc1.42C01F"}"#)), None);
+    }
 }
