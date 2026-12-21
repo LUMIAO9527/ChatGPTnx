@@ -36,7 +36,7 @@ def connection_checks(engine,palette,material='glass'):
     page.wait_for_selector('.connection-page')
     assert page.locator('.connection-page .segmented').count()==1
     assert page.locator('.sheet-foot[data-action-rail] button').count()==2
-    capture('03-cloud-official' if palette=='light' and material=='glass' else '')
+    capture('03-cloud-unconfigured' if palette=='light' and material=='glass' else '')
     check_layout()
     choose('custom')
     field = page.locator('[data-connection=url]')
@@ -62,7 +62,7 @@ def connection_checks(engine,palette,material='glass'):
     assert field.input_value()=='https://relay.example.com'
     choose('save')
     choose('reset')
-    page.get_by_text('已恢复默认',exact=False).wait_for()
+    page.get_by_text('已清除中继地址',exact=False).wait_for()
     assert not page.locator('.connection-page [data-value=reset]').count()
     choose('custom')
     field.fill('http://invalid')
@@ -224,12 +224,17 @@ CASES = [
         && !!document.querySelector('.remote-actions-row [data-action="remote-pair"]');
     }'''),
     ('remote/relay-configuration-stable-every-frame','open=remote', r"""async () => {
-      const heights=new Set(), wait=()=>new Promise(resolve=>setTimeout(resolve,180));
+      // Finish the page entrance before measuring every frame of route switches.
+      const body=document.querySelector('.remote-body');
+      await Promise.allSettled(body.getAnimations({subtree:true})
+        .filter(a=>Number.isFinite(a.effect?.getComputedTiming().endTime)).map(a=>a.finished));
+      const heights=new Set(), wait=(ms=180)=>new Promise(resolve=>setTimeout(resolve,ms));
       let done=false;
       function sample(){
-        const dimensions=['.remote-body','.remote-routes'].flatMap(sel=>{
+        const dimensions=['.remote-body','.remote-routes','.remote-qr-card','.remote-bar','.remote-devices'].flatMap(sel=>{
           const e=document.querySelector(sel);
-          return [e.offsetHeight,Math.round(e.getBoundingClientRect().height*devicePixelRatio)];
+          const {x,y,width,height}=e.getBoundingClientRect();
+          return [x,y,width,height].map(v=>Math.round(v*devicePixelRatio));
         });
         heights.add(dimensions.join('/'));
         if(!done)requestAnimationFrame(sample);

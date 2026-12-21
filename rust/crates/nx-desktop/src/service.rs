@@ -1855,7 +1855,7 @@ impl Service {
             let raw = text("relay_url");
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                return Json::object([("error", Json::from("官方中继待开通"))]);
+                return Json::object([("error", Json::from("请先配置自建中继地址"))]);
             }
             let Some(origin) = crate::relay_client::canonical_origin(trimmed) else {
                 return Json::object([("error", Json::from("请检查 HTTPS 来源及电脑凭据"))]);

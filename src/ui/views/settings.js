@@ -203,7 +203,7 @@ window.NXConnection=(()=>{
     const choices=d.rows.map(r=>`<option value="${esc(r.id)}" ${d.id===r.id?'selected':''}>${esc(r.name+' · '+r.ip+'/'+r.network.split('/')[1])}</option>`).join('');
     const ready=d.routes.tailscale==='ready',wifi=d.routes.wifi==='ready';
     const content=cloud?`<article>
-      ${toggle('自建中继','关闭时使用官方默认通道',d.custom,'custom','default')}
+      ${toggle('自建中继','启用后填写 HTTPS 中继地址',d.custom,'custom','default')}
       ${d.custom?`<label>中继地址${field('url','中继地址','https://relay.example.com')}</label>`:''}</article>
       <article class="connection-row"><span>电脑登记信息</span>
         <button class="control secondary" aria-label="复制电脑登记信息" data-action="connection-action" data-value="copy">${icon('copy')}复制</button>
@@ -215,7 +215,7 @@ window.NXConnection=(()=>{
       <article class="connection-row"><span class="${wifi?'connection-ready':''}">局域网 Wi-Fi 直连</span><small>${wifi?'同网段自动优先':'暂不可用'}</small></article>`;
     return {title,body:`<section class="connection-page" ${d.saving?'inert':''}>
       ${tabs}${content}
-      ${(cloud?d.saved:d.savedManual)?button('reset','恢复默认'):''}
+      ${(cloud?d.saved:d.savedManual)?button('reset',cloud?'清除中继地址':'恢复默认'):''}
       <div class="connection-note" data-ok="${!!d.ok}"><output aria-live="polite">${esc(d.result)}</output><button class="control connection-close" aria-label="关闭提示" data-action="connection-action" data-value="dismiss">${icon('close')}</button></div>
     </section>`,foot:button('test','测试连接')+button('save','保存','primary')};
   }
@@ -250,7 +250,8 @@ window.NXConnection=(()=>{
     else{
       const reset=v==='reset',test=v==='test',manual=!cloud&&!reset&&d.manual;
       const relay_url=!reset&&d.custom?d.url.trim():'';
-      if(cloud&&!reset&&d.custom&&!relay_url)d.result='请输入 HTTPS 来源';
+      if(cloud&&!d.custom&&(test||!d.saved))d.result='请先开启自建中继并填写地址';
+      else if(cloud&&!reset&&d.custom&&!relay_url)d.result='请输入 HTTPS 来源';
       else if(manual&&!d.rows.some(r=>r.id===d.id))d.result='请选择私网网卡';
       else{
         d.saving=!test;
@@ -271,7 +272,7 @@ window.NXConnection=(()=>{
               d.manual=d.savedManual=manual;
               if(!manual)Object.assign(d,{id:'',port:8767,host:'',cidr:'',result:'已恢复自动发现'});
             }
-            if(cloud&&!s.relay_url)d.result='已恢复默认 · 官方中继待开通';
+            if(cloud&&!s.relay_url)d.result='已清除中继地址';
           }
         }catch{if(rev===d.revision)d.result='连接设置暂不可用'}
         finally{if(!test)d.saving=false}

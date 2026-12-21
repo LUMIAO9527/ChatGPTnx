@@ -161,11 +161,14 @@ window.NXRemote = (() => {
   }
 
   function panel(symbol,title,content,actions='') {
-    return `<div class="remote-stage"><div class="remote-glass-panel">
-      <span class="remote-state-icon" data-tone="${symbol==='warning'?'warn':''}">${icon(symbol)}</span>
-      <h3>${esc(title)}</h3>${content}
-      ${actions?'<div class="remote-actions-row">'+actions+'</div>':''}
-    </div></div>`;
+    return `<div class="remote-stage"><div class="remote-qr-wrap">
+      <div class="remote-qr-card remote-glass-panel" role="status">
+        <span class="remote-state-icon" data-tone="${symbol==='warning'?'warn':''}">${icon(symbol)}</span>
+        <h3>${esc(title)}</h3>${content}
+      </div>
+      <div class="remote-qr-meta" aria-hidden="true"></div>
+    </div></div>
+    <div class="remote-bar remote-actions-row">${actions}</div>`;
   }
 
   function confirmation(locked) {
@@ -210,9 +213,9 @@ window.NXRemote = (() => {
       return panel('desktop',title,esc(hint));
     }
     const relay = mode==='relay';
-    const settings = '<button class="connection-link" data-action="connection" data-value="'+mode+'">打开连接设置</button>';
+    const settings = '<button type="button" class="remote-qr-overlay-btn" data-action="connection" data-value="'+mode+'">打开连接设置</button>';
     if (relay && !state.relay_url)
-      return panel('globe','配置中继地址','<p>官方中继待开通，可使用自建中继。</p>',settings);
+      return panel('globe','配置中继地址','<p>目前仅支持自建云中继</p>'+settings);
     const pair = currentPair();
     const reason = state.routes?.[mode];
     if (pair || state.issuing || (relay && reason==='relay_connecting') || (locked && reason==='ready'))
@@ -231,7 +234,7 @@ window.NXRemote = (() => {
   function scan(pair,locked,limit=0,ready=false) {
     const qr = limit ? null : pair?.qr || pendingImage;
     const left = remainingSeconds();
-    const expired = !!pair && (pair.paired || left<=0);
+    const expired = Boolean(pair && (pair.paired || left<=0));
     const failed = !!pair && !qr;
     const warn = !!pair && !expired && left<=30;
     const address = state.enabled ? siteAddress(pair?.url) : pausedAddress;
@@ -258,14 +261,14 @@ window.NXRemote = (() => {
         <div class="remote-qr-slot">${qr?`<img class="remote-qr-image" alt="配对二维码" src="${esc(qr)}">`:''}</div>
         <div class="remote-qr-overlay" role="status" data-active="${!!overlay}" aria-hidden="${!overlay}">${overlay}</div>
       </div>
-      ${limit?'':`<div class="remote-qr-meta">
+      ${limit?'<div class="remote-qr-meta" aria-hidden="true"></div>':`<div class="remote-qr-meta">
         <span class="remote-qr-hint" data-tone="${mode==='wifi'?'warn':''}">${hint}</span>
         <span class="remote-qr-timer" data-warn="${warn}">
           <span data-remote-seconds aria-label="配对码有效时间"${!pair||failed?' hidden':''}>${secondsText(left)}</span>
           <button type="button" class="remote-refresh-btn" data-action="remote-pair" aria-label="刷新二维码" ${pair?locked:'disabled'}>${icon('refresh')}</button>
         </span>
       </div>`}</div></div>
-      ${limit?'':`<div class="remote-bar">
+      ${limit?'<div class="remote-bar remote-actions-row"></div>':`<div class="remote-bar">
         <button type="button" class="remote-address" data-action="remote-copy" data-key="${expired?'expired':address||'empty'}"
           aria-label="${address?'复制网址 '+esc(address):'复制网址'}"${address?` title="${esc(address)}"`:''} ${address&&state.enabled&&!expired&&!failed?locked:'disabled'}${address?'':' data-empty'}>
           <span class="remote-address-text">${esc(address)}</span>
