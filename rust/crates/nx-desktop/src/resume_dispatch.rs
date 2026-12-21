@@ -87,6 +87,7 @@ pub fn plan_cli_command(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliFailureKind {
+    NotSubmitted,
     Timeout,
     Unavailable,
     Failed,
@@ -686,6 +687,13 @@ pub fn verify_placement(
             "Orca session place changed",
         ));
     }
+    if [&show, matches[0], &places[0]].iter().any(|item| {
+        item.get("usageLimitContinue").is_some_and(|p| {
+            p.truthy() && !matches!(p.str_at("state"), Some("cancelled" | "off" | "failed"))
+        })
+    }) {
+        return Err(ResumeError::new("orca_native_pending", "Orca 已安排接续"));
+    }
     if matches[0].str_at("state") != Some("done") || places[0].str_at("state") != Some("done") {
         return Err(ResumeError::new(
             "orca_state_pending",
@@ -701,6 +709,7 @@ pub fn verify_placement(
 
 fn map_cli_error(failure: CliFailure) -> ResumeError {
     match failure.kind {
+        CliFailureKind::NotSubmitted => ResumeError::new("orca_account_pending", failure.message),
         CliFailureKind::Unavailable => ResumeError::new("orca_cli_missing", failure.message),
         CliFailureKind::Timeout => ResumeError::new("orca_unavailable", failure.message),
         CliFailureKind::AmbiguousAdmission => ResumeError::new("orca_unconfirmed", failure.message),
@@ -885,11 +894,16 @@ impl<'a> ResumeDispatcher<'a> {
         {
             return Ok(0);
         }
+        let replaceable = |old: &Json, turn: &str| {
+            old.str_at("turn_id").is_some_and(|v| v != turn)
+                && matches!(old.str_at("state"), Some("done" | "retired"))
+                && !old.get("unresolved").is_some_and(Json::truthy)
+        };
         let mut added = 0;
         for (id, thread, turn) in self.reader.bot_heads().map_err(map_read_error)? {
             if !valid_thread_id(&thread)
                 || !valid_thread_id(&turn)
-                || Self::find_row(&store, &thread).is_some()
+                || Self::find_row(&store, &thread).is_some_and(|old| !replaceable(&old, &turn))
             {
                 continue;
             }
@@ -904,7 +918,6 @@ impl<'a> ResumeDispatcher<'a> {
                 || !b.system_route
                 || b.role != "local_bot_home"
                 || b.asleep
-                || b.native_continue_pending
             {
                 continue;
             }
@@ -940,27 +953,46 @@ impl<'a> ResumeDispatcher<'a> {
             let Ok(Some(owner)) = self.reader.owner_evidence(&self.codex_home, &row) else {
                 continue;
             };
-            if !nx_continuation::switch::prove_old_process(
-                Some(&owner),
-                fact,
-                &switches,
-                Some(fact.commit_fence),
-            ) || owner.dispatch_fence != Some(b.fence)
-                || owner.owner_start_ms != b.owner_start_ms
-            {
-                continue;
+            if Self::retired_origin(&b, &switches) {
+                row.set("retired_orca_fence", Json::Int(b.fence));
+                row.set("retired_orca_session", Json::from(&b.session_id));
+                row.set("retired_orca_epoch", Json::from(&b.epoch));
+            } else {
+                if !nx_continuation::switch::prove_old_process(
+                    Some(&owner),
+                    fact,
+                    &switches,
+                    Some(fact.commit_fence),
+                ) || owner.dispatch_fence != Some(b.fence)
+                    || owner.owner_start_ms != b.owner_start_ms
+                {
+                    continue;
+                }
+                row.set(
+                    "prior_orca_owner",
+                    Self::owner_snapshot(
+                        &row,
+                        &b,
+                        owner.owner_start_ms.unwrap(),
+                        fact.commit_fence,
+                    ),
+                );
             }
-            row.set(
-                "prior_orca_owner",
-                Self::owner_snapshot(&row, &b, owner.owner_start_ms.unwrap(), fact.commit_fence),
-            );
             let inserted = store
                 .transaction(now, |s| {
-                    if Self::find_row(s, &thread).is_some()
-                        || s.consumed(&row)
+                    if s.consumed(&row)
                         || nx_continuation::SwitchFact::from_switches(&s.data).last() != Some(fact)
                     {
                         return Ok(false);
+                    }
+                    if let Some(old) = Self::find_row(s, &thread) {
+                        if !replaceable(&old, &turn) {
+                            return Ok(false);
+                        }
+                        let Some(Json::Array(history)) = s.data.get_mut("history") else {
+                            return Ok(false);
+                        };
+                        history.push(old);
                     }
                     Self::replace_work_row(s, &thread, row);
                     Ok(true)
@@ -1139,6 +1171,18 @@ impl<'a> ResumeDispatcher<'a> {
                         ("note", Json::from(note(reason).unwrap_or("发送条件已变化"))),
                     ])
                 };
+                if matches!(
+                    reason,
+                    "orca_runtime_pending" | "orca_account_pending" | "orca_native_pending"
+                ) && !live_row.get("request_id").is_some_and(Json::truthy)
+                {
+                    changes.set("state", Json::from("queued"));
+                    changes.set("note", Json::from("等待 Orca 完成账号和进程切换"));
+                    changes.set("wake_at", Json::Float(now + 15.0));
+                    if let Some(Json::Array(chain)) = live_row.get_mut("chain") {
+                        chain.pop();
+                    }
+                }
                 changes.set("claim", Json::Null);
                 changes.set("retry_until", Json::Int(0));
                 stamp_json(live_row, &changes, now);
@@ -1157,6 +1201,28 @@ impl<'a> ResumeDispatcher<'a> {
             || row.str_at("failure_kind") == Some("usage_limit"))
     }
 
+    // Accepted work under the same lease proves that it was already in use
+    // before the switch. Require matching exit evidence on every read.
+    fn retired_origin(b: &SubmissionBinding, switches: &[nx_continuation::SwitchFact]) -> bool {
+        let Some(last) = switches.last() else {
+            return false;
+        };
+        let lower = switches
+            .iter()
+            .rev()
+            .nth(1)
+            .map_or(1_000_000_000_000, |x| x.commit_fence);
+        b.system_route
+            && b.unreconciled == Some(false)
+            && b.fence > 0
+            && b.claim_status.as_deref() == Some("released")
+            && b.retired_owner == Some(b.fence)
+            && b.runtime_fence.is_some_and(|n| n > b.fence)
+            && b.launched_fence == Some(b.fence)
+            && b.first_submission_ms
+                .is_some_and(|ms| lower < ms && ms < last.commit_fence)
+    }
+
     fn check_runtime(row: &Json, binding: &SubmissionBinding) -> Result<(), ResumeError> {
         if !Self::switched_bot(row, binding) {
             return Ok(());
@@ -1167,9 +1233,6 @@ impl<'a> ResumeDispatcher<'a> {
             .ok_or_else(|| ResumeError::new("credentials_changed", "未确认切换时间"))?;
         if !binding.latest_submission || !binding.system_route || binding.fence <= 0 {
             return Err(ResumeError::new("source_changed", "会话或账号归属已变化"));
-        }
-        if binding.native_continue_pending {
-            return Err(ResumeError::new("orca_native_pending", "Orca 已安排接续"));
         }
         // The host can report a new system account while an old app-server
         // remains alive. Only an observed exit or a newer launch can cross it.
@@ -1197,16 +1260,38 @@ impl<'a> ResumeDispatcher<'a> {
 
     fn check_idle_bot(&self, row: &Json, binding: &SubmissionBinding) -> Result<(), ResumeError> {
         if Self::switched_bot(row, binding) {
-            if let Some(turn) = row.str_at("orca_turn_item") {
-                if binding.cancelled_turn.as_deref() == Some(turn)
+            if row.str_at("failure_kind") == Some("usage_limit") {
+                let cut = self
+                    .reader
+                    .usage_limit_cut(
+                        &binding.session_id,
+                        &binding.epoch,
+                        row.str_at("thread_id").unwrap_or(""),
+                        row.str_at("turn_id").unwrap_or(""),
+                        Some(binding.fence),
+                    )
+                    .map_err(|e| ResumeError::new(e.reason_code(), "无法确认原始限额轮次"))?;
+                if binding.cancelled_turn.as_deref() == Some(&cut.turn_item_id)
+                    || row
+                        .str_at("orca_turn_item")
+                        .is_some_and(|id| id != cut.turn_item_id)
                     || row
                         .int_at("orca_reset_ms")
-                        .is_none_or(|reset| reset <= self.clock.now_unix() * 1000)
+                        .is_some_and(|ms| ms != cut.resets_at_ms)
+                    || cut.resets_at_ms <= self.clock.now_unix() * 1000
                 {
                     return Err(ResumeError::new(
                         "source_changed",
                         "原限额已解除或接续已取消",
                     ));
+                }
+                if binding.native_continue_pending
+                    && binding
+                        .native_turn
+                        .as_deref()
+                        .is_none_or(|id| id == cut.turn_item_id)
+                {
+                    return Err(ResumeError::new("orca_native_pending", "Orca 已安排接续"));
                 }
             }
             self.reader
@@ -1271,6 +1356,19 @@ impl<'a> ResumeDispatcher<'a> {
         let facts = nx_vault::credential::credential_facts(&self.codex_home.join("auth.json"));
         let current = facts.as_ref().and_then(|value| value.email.as_deref());
         let switches = nx_continuation::SwitchFact::from_switches(&store.data);
+        let mut verified;
+        let row = if Self::switched_bot(row, binding)
+            && row.int_at("retired_orca_fence") == Some(binding.fence)
+            && row.str_at("retired_orca_session") == Some(&binding.session_id)
+            && row.str_at("retired_orca_epoch") == Some(&binding.epoch)
+            && Self::retired_origin(binding, &switches)
+        {
+            verified = row.clone();
+            verified.set("require_target_owner", Json::Bool(false));
+            &verified
+        } else {
+            row
+        };
         let evidence = if row.get("require_target_owner").is_some_and(Json::truthy) {
             // Old-process attribution and permission to launch are different
             // observations. Retain the former only for this exact submission.
@@ -1994,6 +2092,19 @@ impl<'a> ResumeDispatcher<'a> {
                 Err(error) => self.fail_send(&mut store, &claimed_row, &claim, &error.code, None),
             },
             Err(failure) => match failure.kind {
+                CliFailureKind::NotSubmitted => {
+                    self.abort_claim(
+                        &mut store,
+                        &thread_id,
+                        claimed_row.str_at("revision").unwrap_or(""),
+                        &claim,
+                        "orca_account_pending",
+                        false,
+                    )?;
+                    Ok(DispatchOutcome::new(DispatchStatus::Blocked {
+                        reason: "orca_account_pending".into(),
+                    }))
+                }
                 CliFailureKind::AmbiguousAdmission => {
                     if let Some(request_id) = failure.request_id {
                         return self.fail_unknown_admission(

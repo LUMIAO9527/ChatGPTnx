@@ -22,6 +22,7 @@ pub(super) struct BotPoll {
     cancelled: Arc<AtomicBool>,
     running: Option<JoinHandle<bool>>,
     pending: bool,
+    until: Instant,
 }
 impl Drop for BotPoll {
     fn drop(&mut self) {
@@ -39,7 +40,7 @@ struct GuardedCli {
 impl GuardedCli {
     fn stopped() -> CliFailure {
         CliFailure {
-            kind: CliFailureKind::Unavailable,
+            kind: CliFailureKind::NotSubmitted,
             message: "接续条件已变化".into(),
             reply: Json::Null,
             timed_out: false,
@@ -134,26 +135,27 @@ fn review(store: Store, cli: PathBuf, cancelled: Arc<AtomicBool>) -> bool {
         store.codex_home(),
     );
     let options = ResumeDispatchOptions::default();
-    if !cancelled.load(Ordering::Acquire) {
-        let _ = dispatcher.discover_switched_bots(&options);
+    if !cancelled.load(Ordering::Acquire) && dispatcher.discover_switched_bots(&options).is_err() {
+        return true;
     }
     if cancelled.load(Ordering::Acquire) {
         return false;
     }
     dispatcher
         .poll_switched_bots(message, &options)
-        .is_ok_and(|results| {
-            results.iter().any(|o| {
-                matches!(
-                    o.reason.as_deref(),
-                    Some(
-                        "orca_account_pending"
-                            | "orca_native_pending"
-                            | "orca_runtime_pending"
-                            | "orca_waiting"
+        .map_or(true, |results| {
+            results.is_empty()
+                || results.iter().any(|o| {
+                    matches!(
+                        o.reason.as_deref(),
+                        Some(
+                            "orca_account_pending"
+                                | "orca_native_pending"
+                                | "orca_runtime_pending"
+                                | "orca_waiting"
+                        )
                     )
-                )
-            })
+                })
         })
 }
 
@@ -167,6 +169,7 @@ impl Service {
             cancelled: Arc::new(AtomicBool::new(false)),
             running: None,
             pending: true,
+            until: Instant::now() + Duration::from_secs(180),
         });
     }
     pub(super) fn cancel_bot_poll(&mut self) {
@@ -174,6 +177,7 @@ impl Service {
             task.cancelled.store(true, Ordering::Release);
             task.due = Instant::now();
             task.pending = true;
+            task.until = Instant::now() + Duration::from_secs(180);
         }
     }
     pub(crate) fn poll_bot_resume(&mut self) -> bool {
@@ -193,6 +197,9 @@ impl Service {
             }
         }
         let now = Instant::now();
+        if now >= task.until {
+            return false;
+        }
         if !task.pending || now < task.due {
             return task.pending;
         }
@@ -205,6 +212,6 @@ impl Service {
             .name("nx-bot-review".into())
             .spawn(move || review(store, cli, cancelled))
             .ok();
-        task.running.is_some()
+        true
     }
 }

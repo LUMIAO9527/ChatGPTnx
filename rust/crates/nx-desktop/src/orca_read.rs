@@ -550,6 +550,8 @@ pub struct SubmissionBinding {
     pub system_route: bool,
     pub retired_owner: Option<i64>,
     pub latest_submission: bool,
+    pub first_submission_ms: Option<i64>,
+    pub native_turn: Option<String>,
     pub native_continue_pending: bool,
     pub cancelled_turn: Option<String>,
 }
@@ -2294,6 +2296,9 @@ impl OrcaRead {
                 session,
                 "SELECT a.session_id AS session_id, a.epoch AS epoch, \
                  a.dispatch_fence AS dispatch_fence, r.record_json AS record_json, \
+                 (SELECT MIN(old.submitted_at) FROM journal_submission_attempts old \
+                  WHERE old.session_id=a.session_id AND old.epoch=a.epoch AND old.dispatch_fence=a.dispatch_fence \
+                  AND old.codex_thread_id=a.codex_thread_id AND old.dispatch_state='accepted' AND old.current=1) AS first_submission_ms, \
                  NOT EXISTS(SELECT 1 FROM journal_submission_attempts newer \
                     WHERE newer.session_id=a.session_id AND newer.epoch=a.epoch \
                     AND newer.current=1 AND newer.ordinal>a.ordinal) AS latest_submission, \
@@ -2407,6 +2412,11 @@ impl OrcaRead {
                 })
                 .and_then(|e| e.int_at("ownerFence")),
             latest_submission: row.int("latest_submission") == Some(1),
+            first_submission_ms: row.int("first_submission_ms"),
+            native_turn: record
+                .get("usageLimitContinue")
+                .and_then(|v| v.str_at("turnItemId"))
+                .map(str::to_owned),
             cancelled_turn: record
                 .get("usageLimitContinueCancel")
                 .and_then(|v| v.str_at("turnItemId"))

@@ -4018,6 +4018,10 @@ fn bot_switch_verifies_workspace_again_after_claim_and_honors_native_schedule() 
         }
     );
     assert!(cli.send_calls().is_empty());
+    *cli.system_workspace.borrow_mut() = "ws-target".into();
+    clock.advance(16);
+    assert!(matches!(run(), DispatchStatus::Sent { .. }));
+    assert_eq!(cli.send_calls().len(), 1);
 }
 
 #[test]
@@ -4180,4 +4184,39 @@ fn switch_discovers_live_limited_home_before_release_without_existing_row() {
         .poll_switched_bots("继续", &opts)
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn retired_bot_can_replace_completed_turn_but_never_resume_cancelled_turn() {
+    for cancelled in [false, true] {
+        let f = ResumeFixture::new("bot-retired", false);
+        f.switched_bot(false);
+        f.retire_bot(10);
+        if cancelled {
+            f.db.exec("UPDATE agent_session_records SET record_json=json_set(record_json,'$.usageLimitContinueCancel',json_object('turnItemId','turn1'));");
+        } else {
+            let mut store = ContinuationStore::open(&f.continuation_dir, 1_700_000_000.0).unwrap();
+            store
+                .transaction(1_700_000_000.0, |s| -> Result<(), ContinuationError> {
+                    let mut old = s.work_rows().pop().unwrap();
+                    old.set("turn_id", Json::from("old-turn"));
+                    old.set("state", Json::from("done"));
+                    replace_work_row(s, &f.thread_id, old);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let reader = f.reader();
+        let cli = FakeCli::new(&f.session_id, &f.epoch);
+        let clock = FakeClock::new(1_700_000_000);
+        let dispatcher =
+            ResumeDispatcher::new(&reader, &cli, &clock, &f.continuation_dir, &f.codex_home);
+        let opts = ResumeDispatchOptions::default();
+        assert_eq!(
+            dispatcher.discover_switched_bots(&opts).unwrap(),
+            usize::from(!cancelled)
+        );
+        dispatcher.poll_switched_bots("继续", &opts).unwrap();
+        assert_eq!(cli.send_calls().len(), usize::from(!cancelled));
+    }
 }
