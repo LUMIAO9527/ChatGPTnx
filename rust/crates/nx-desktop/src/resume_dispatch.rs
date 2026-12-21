@@ -748,7 +748,7 @@ fn map_read_error(error: OrcaReadError) -> ResumeError {
     }
 }
 
-fn valid_thread_id(value: &str) -> bool {
+pub(crate) fn valid_thread_id(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() != 36 {
         return false;

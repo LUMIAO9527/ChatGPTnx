@@ -45,12 +45,10 @@ fn desktop_service(root: &Path) -> Result<Service, String> {
     }
     ports.orca = Box::new(nx_desktop::OrcaRead::system().with_store_dir(root.join("_data")));
     let mut service = Service::open(root, codex_home(), ports)?;
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let cli = PathBuf::from(local).join("Programs/orca/resources/bin/orca.exe");
-        if cli.is_absolute() && cli.is_file() {
-            service.enable_bot_poll(cli);
-        }
-    }
+    let cli = std::env::var_os("LOCALAPPDATA")
+        .map(|local| PathBuf::from(local).join("Programs/orca/resources/bin/orca.exe"))
+        .unwrap_or_default();
+    service.enable_bot_poll(cli);
     Ok(service)
 }
 

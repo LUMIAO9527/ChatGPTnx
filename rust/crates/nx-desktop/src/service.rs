@@ -26,10 +26,14 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-mod bot_resume;
+#[cfg(windows)]
+mod auto_limit;
+pub(crate) mod bot_resume;
 mod preferences;
 
 pub const IMPLEMENTED_METHODS: &[&str] = &[
+    "set_account_meta",
+    "update_account_meta",
     "read_account_clipboard",
     "copy_text",
     "launch_chatgpt",
@@ -351,6 +355,8 @@ fn report_shutdown_failure(reason: &str) {
 
 pub struct Service {
     bot_resume: Option<bot_resume::BotPoll>,
+    #[cfg(windows)]
+    auto_limit: Option<auto_limit::Watcher>,
     mobile: Option<crate::mobile_http::Mobile>,
     mobile_listeners: Vec<crate::mobile_listener::ListenerTask>,
     wifi_adapter: Option<String>,
@@ -541,6 +547,8 @@ impl Service {
         Self {
             ports,
             bot_resume: None,
+            #[cfg(windows)]
+            auto_limit: None,
             mobile: None,
             mobile_listeners: Vec::new(),
             wifi_adapter: None,
@@ -1274,6 +1282,7 @@ impl Service {
                 };
                 Ok(self.get_data(initial))
             }
+            "set_account_meta" | "update_account_meta" => Ok(self.change_meta(method, args)),
             "set_preferences" | "set_auto_relay_account" | "set_early_anchor_account" => {
                 Ok(self.change_preferences(method, args))
             }

@@ -84,7 +84,7 @@ impl OrcaCliRunner for GuardedCli {
     }
 }
 
-fn read_settings(store: &Store) -> Option<Json> {
+pub(crate) fn read_settings(store: &Store) -> Option<Json> {
     let path = store.state_path();
     nx_vault::atomic::assert_safe_path(&path).ok()?;
     let doc = Json::parse_bytes(&std::fs::read(&path).ok()?).ok()?;
@@ -121,6 +121,11 @@ fn review(store: Store, cli: PathBuf, cancelled: Arc<AtomicBool>, deadline: &mut
         return false;
     };
     let reader = OrcaRead::system().with_store_dir(store.data_dir());
+    let desktop = crate::desktop_resume::poll(&store, &reader, &settings, &cancelled);
+    if !cli.is_absolute() || !cli.is_file() {
+        *deadline = desktop;
+        return desktop > 0;
+    }
     let runner = GuardedCli {
         inner: NativeOrcaCli::new(cli),
         store: store.clone(),
@@ -139,7 +144,9 @@ fn review(store: Store, cli: PathBuf, cancelled: Arc<AtomicBool>, deadline: &mut
     if !cancelled.load(Ordering::Acquire) && dispatcher.discover_switched_bots(&options).is_err() {
         // A busy journal can prevent discovery before the first row exists.
         // Bound this fallback to the account change, never to the last retry.
-        *deadline = (*deadline).max(runner.commit.div_euclid(1000).saturating_add(5 * 3600));
+        *deadline = (*deadline)
+            .max(desktop)
+            .max(runner.commit.div_euclid(1000).saturating_add(5 * 3600));
         return true;
     }
     if cancelled.load(Ordering::Acquire) {
@@ -162,7 +169,7 @@ fn review(store: Store, cli: PathBuf, cancelled: Arc<AtomicBool>, deadline: &mut
                 })
         });
     if let Ok(until) = dispatcher.pending_bot_deadline() {
-        *deadline = until.unwrap_or_default();
+        *deadline = desktop.max(until.unwrap_or_default());
     }
     retry || *deadline > 0
 }
@@ -171,6 +178,10 @@ impl Service {
     /// Enabled by the installed desktop only. Headless checks and synthetic
     /// test services never discover a user's Orca installation.
     pub fn enable_bot_poll(&mut self, cli: PathBuf) {
+        #[cfg(windows)]
+        {
+            self.auto_limit = Some(super::auto_limit::Watcher::new());
+        }
         self.bot_resume = Some(BotPoll {
             cli,
             due: Instant::now(),
@@ -182,6 +193,10 @@ impl Service {
         });
     }
     pub(super) fn cancel_bot_poll(&mut self) {
+        #[cfg(windows)]
+        if let Some(w) = &mut self.auto_limit {
+            w.cancel()
+        }
         if let Some(task) = &mut self.bot_resume {
             task.cancelled.store(true, Ordering::Release);
             task.due = Instant::now();
@@ -191,9 +206,14 @@ impl Service {
         }
     }
     pub(crate) fn poll_bot_resume(&mut self) -> bool {
-        if !self.resume_dispatch_options().enabled || self.login_flow.is_some() {
+        let options = self.resume_dispatch_options();
+        if !options.enabled || options.blocked || self.login_flow.is_some() {
             return false;
         }
+        #[cfg(windows)]
+        let watching = self.poll_limit();
+        #[cfg(not(windows))]
+        let watching = false;
         let (Some(task), Some(store)) = (&mut self.bot_resume, &self.store) else {
             return false;
         };
@@ -209,10 +229,10 @@ impl Service {
         }
         let now = Instant::now();
         if now >= task.until && task.watch_until <= SystemClock.now_unix() {
-            return false;
+            return watching;
         }
         if !task.pending || now < task.due {
-            return task.pending;
+            return watching || task.pending;
         }
         task.due = now + Duration::from_secs(15);
         task.cancelled = Arc::new(AtomicBool::new(false));

@@ -186,6 +186,9 @@ impl Files for FakeFiles {
 /// these injected hooks to exercise a fake `app-server` without any live
 /// process; `NativeProcess` provides the real Windows implementation.
 pub trait ProcessPort {
+    fn desktop_turn_owner(&self, _pid: u32, _started: i64, _thread: &str, _turn: &str) -> bool {
+        false
+    }
     fn read_clipboard(&self) -> Result<String, PortError> {
         Err(PortError::Unavailable)
     }
@@ -584,6 +587,10 @@ fn locate_codex_on_path() -> Result<PathBuf, PortError> {
 mod clipboard;
 
 impl ProcessPort for NativeProcess {
+    fn desktop_turn_owner(&self, pid: u32, started: i64, thread: &str, turn: &str) -> bool {
+        crate::desktop_resume::desktop_runtime(pid, started)
+            && crate::desktop_resume::no_orca(&crate::OrcaRead::system(), thread, turn)
+    }
     #[cfg(windows)]
     fn read_clipboard(&self) -> Result<String, PortError> {
         clipboard::read()
@@ -769,7 +776,7 @@ impl ProcessPort for NativeProcess {
 }
 
 #[cfg(windows)]
-mod win_desktop {
+pub(crate) mod win_desktop {
     use super::{DesktopProcess, PortError};
     use std::ffi::c_void;
     use std::time::{Duration, Instant};
@@ -882,6 +889,26 @@ mod win_desktop {
         Ok(result)
     }
 
+    pub(crate) fn parent_pid(pid: u32) -> Option<u32> {
+        // SAFETY: The snapshot is owned and entry size is initialized before enumeration.
+        unsafe {
+            let raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+                return None;
+            }
+            let snapshot = OwnedHandle(raw);
+            let mut item: ProcessEntry32W = std::mem::zeroed();
+            item.size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            let mut more = Process32FirstW(snapshot.0, &mut item);
+            while more != 0 {
+                if item.process_id == pid {
+                    return Some(item.parent_process_id);
+                }
+                more = Process32NextW(snapshot.0, &mut item);
+            }
+            None
+        }
+    }
     pub fn desktop_processes() -> Result<Vec<DesktopProcess>, PortError> {
         let session = current_session_id()?;
         // SAFETY: snapshot is created with no preconditions and checked below.

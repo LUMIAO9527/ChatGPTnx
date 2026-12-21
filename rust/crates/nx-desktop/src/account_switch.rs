@@ -2138,6 +2138,50 @@ impl<'a> AccountSwitch<'a> {
             }
 
             // 2. Stop desktop writers only when the desktop was already running.
+            // Prove the current runtime before stopping it. Thread creation
+            // metadata survives transfers between Orca and the desktop.
+            let desktop_turns = if desktop_was_running
+                && request.task_continuation
+                && request.kind != SwitchKind::Park
+            {
+                crate::desktop_resume::capture(
+                    self.store,
+                    self.process,
+                    self.clock.now_unix(),
+                    &baseline_sha,
+                )
+            } else {
+                Vec::new()
+            };
+            #[cfg(windows)]
+            if request.kind == SwitchKind::AutoLimit {
+                if let Some(trigger) = request
+                    .events
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|r| r.str_at("desktop_proof") == Some("submission_process_v1"))
+                {
+                    let now = self.clock.now_unix();
+                    let ledger = ContinuationStore::open(self.store.data_dir(), now as f64)
+                        .map_err(|_| {
+                            SwitchFailure::new("continuation_store_failed", "无法确认接续记录")
+                        })?;
+                    if ledger.blocked
+                        || ledger.consumed(trigger)
+                        || !desktop_turns.iter().any(|r| {
+                            r.str_at("thread_id") == trigger.str_at("thread_id")
+                                && r.str_at("turn_id") == trigger.str_at("turn_id")
+                        })
+                        || !crate::desktop_resume::idle(self.store.codex_home(), now)
+                    {
+                        return Err(SwitchFailure::new(
+                            "trigger_changed",
+                            "原轮次已变化或仍有任务运行",
+                        ));
+                    }
+                }
+            }
             if desktop_was_running {
                 if let Err(error) = self.process.stop_desktop() {
                     recovery_needed = true;
@@ -2586,7 +2630,18 @@ impl<'a> AccountSwitch<'a> {
                             now,
                             consumed: &|row| store.consumed(row),
                         };
-                        apply_commit(&mut data, &input).map(|result| result.fact)
+                        apply_commit(&mut data, &input).map(|result| {
+                            if desktop_restarted {
+                                crate::desktop_resume::bind(
+                                    &mut data,
+                                    &desktop_turns,
+                                    &result.fact,
+                                    now,
+                                    store,
+                                );
+                            }
+                            result.fact
+                        })
                     };
                     store.data = data;
                     result

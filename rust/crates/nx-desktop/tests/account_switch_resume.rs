@@ -647,6 +647,9 @@ impl ScriptedProcess {
 }
 
 impl ProcessPort for ScriptedProcess {
+    fn desktop_turn_owner(&self, pid: u32, started: i64, _thread: &str, _turn: &str) -> bool {
+        pid == 26044 && started == 1_735_689_900
+    }
     fn chatgpt_running(&self) -> Result<bool, PortError> {
         self.inner.chatgpt_running()
     }
@@ -1758,6 +1761,83 @@ fn load_symbol<T: Copy>(module: *mut c_void, name: &str) -> T {
     unsafe { std::mem::transmute_copy::<unsafe extern "system" fn() -> isize, T>(&procedure) }
 }
 
+#[test]
+fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process_proof() {
+    const ID: &str = "aaaaaaaa-1111-2222-3333-444444444444";
+    const TURN: &str = "bbbbbbbb-1111-2222-3333-444444444444";
+    for case in [
+        "desktop",
+        "other_process",
+        "newer_turn",
+        "subagent",
+        "ambiguous",
+        "disabled",
+    ] {
+        let fixture = build_fixture("cross-client", true, false);
+        let home = fixture.store.codex_home();
+        let state = TestDb::open(&home.join("state_5.sqlite"));
+        state.exec(&format!("CREATE TABLE threads(id,originator,archived,attached_thread_parent_id,agent_role,agent_nickname,thread_source,source);
+         INSERT INTO threads VALUES('{ID}','orca_desktop',0,NULL,NULL,NULL,'user','vscode');"));
+        let history = TestDb::open(&home.join("thread_history_1.sqlite"));
+        history.exec(&format!(r#"CREATE TABLE thread_turns(thread_id,turn_id,started_at,completed_at,error_json,status,rollout_ordinal,root_turn_id);
+         INSERT INTO thread_turns VALUES('{ID}','{TURN}',1735689900,1735689970,'{{"codexErrorInfo":"usageLimitExceeded"}}','failed',1,'{TURN}');"#));
+        let logs = TestDb::open(&home.join("logs_2.sqlite"));
+        logs.exec(&format!(r#"CREATE TABLE logs(thread_id,ts,target,feedback_log_body,process_uuid);
+         INSERT INTO logs VALUES('{ID}',1735689920,'codex_core::session::turn','submission.id="{TURN}"','pid:26044:{ID}');"#));
+        match case{
+         "subagent"=>state.exec("UPDATE threads SET agent_role='worker'"),
+         "other_process"=>logs.exec("UPDATE logs SET process_uuid=replace(process_uuid,'26044','26045')"),
+         "ambiguous"=>logs.exec("INSERT INTO logs SELECT thread_id,ts,target,feedback_log_body,replace(process_uuid,'26044','26045') FROM logs"),
+         "newer_turn"=>history.exec(&format!("INSERT INTO thread_turns VALUES('{ID}','{ID}',1735689980,NULL,NULL,'inProgress',2,'{ID}')")),
+         _=>()
+      }
+        let mut request = SwitchRequest::manual("b@example.com");
+        request.task_continuation = case != "disabled";
+        let process = ScriptedProcess::new(true);
+        let clock = FakeClock::new(1_735_690_000);
+        let result = AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
+            .execute(&request)
+            .unwrap();
+        let store =
+            ContinuationStore::open(fixture.store.data_dir(), clock.now_unix() as f64).unwrap();
+        let row = store.data.get_path(&["work", ID]);
+        if case == "desktop" {
+            let row = row.expect("desktop turn was skipped");
+            assert_eq!(row.str_at("turn_id"), Some(TURN));
+            assert_eq!(row.str_at("route"), Some("desktop"));
+            assert_eq!(row.str_at("state"), Some("queued"));
+            assert_eq!(row.str_at("desktop_switch"), result.operation_id.as_deref());
+            assert!(!store.consumed(row));
+        } else {
+            assert!(row.is_none(), "{case}");
+        }
+    }
+}
+
+#[test]
+fn automatic_desktop_trigger_must_still_exist_before_stopping_writers() {
+    let fixture = build_fixture("auto-stale-trigger", true, false);
+    let process = FakeProcess::new(true);
+    let clock = FakeClock::new(1_735_690_000);
+    let mut request = SwitchRequest::auto_limit(
+        "a@example.com",
+        "b@example.com",
+        &fixture.source_sha,
+        &fixture.target_file_sha,
+        clock.now_unix() + 60,
+    );
+    request.events = Some(vec![Json::object([
+        ("desktop_proof", Json::from("submission_process_v1")),
+        ("thread_id", Json::from("gone")),
+        ("turn_id", Json::from("gone")),
+    ])]);
+    let err = AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
+        .execute(&request)
+        .unwrap_err();
+    assert_eq!(err.code, "trigger_changed");
+    assert_eq!(process.stop_calls(), 0);
+    fixture.assert_original_intact();
+}
 struct TestDb {
     module: *mut c_void,
     db: *mut c_void,
@@ -4056,6 +4136,39 @@ fn desktop_preferences_preserve_unknown_fields_and_gate_continuation() {
         assert_eq!(result.bool_at("ok"), Some(true));
         let doc = Json::parse_bytes(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(doc.int_at("other"), Some(17));
+        let email = Json::from("a@example.com");
+        let saved = service
+            .dispatch(
+                "set_account_meta",
+                &[
+                    email.clone(),
+                    Json::from("  工作  "),
+                    Json::from("2028-02-29"),
+                ],
+            )
+            .unwrap();
+        assert_eq!(saved.bool_at("ok"), Some(true));
+        for date in ["2027-02-29", "2028-13-01", "2028-04-31", "0000-01-01", ""] {
+            let result = service
+                .dispatch(
+                    "update_account_meta",
+                    &[
+                        email.clone(),
+                        Json::object([("subscription_date", Json::from(date))]),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(result.bool_at("ok"), Some(date.is_empty()));
+            let current = Json::parse_bytes(&fs::read(&path).unwrap()).unwrap();
+            let meta = current
+                .get_path(&["account_meta", "a@example.com"])
+                .unwrap();
+            assert_eq!(meta.str_at("alias"), Some("工作"));
+            assert_eq!(
+                meta.str_at("subscription_date"),
+                (!date.is_empty()).then_some("2028-02-29")
+            );
+        }
         assert_eq!(doc.str_at("relay_pick"), Some("b@example.com"));
         let prefs = doc.get("settings").unwrap();
         assert_eq!(prefs.int_at("future"), Some(9));

@@ -1,0 +1,806 @@
+//! Cross-client handoff for a failed, user-owned desktop turn.
+//! Originator describes creation, never the owner of a later submission.
+use crate::{
+    ports::ProcessPort,
+    resume_dispatch::valid_thread_id,
+    sqlite_ro::{SqlValue, SqliteRead, Winsqlite3},
+    vault_store::Store,
+    OrcaRead,
+};
+use nx_continuation::{
+    model::stamp_json,
+    store::{AppendMode, ContinuationStore},
+    switch::ready_account,
+    SwitchFact,
+};
+use nx_vault::{credential::credential_facts, json::Json};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::desktop_runtime;
+#[cfg(not(windows))]
+pub(crate) fn desktop_runtime(_: u32, _: i64) -> bool {
+    false
+}
+
+const WINDOW: i64 = 300;
+
+fn database(home: &Path, prefix: &str) -> Option<PathBuf> {
+    let mut versions = Vec::new();
+    for item in std::fs::read_dir(home).ok()? {
+        let item = item.ok()?;
+        let name = item.file_name();
+        let Some(v) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix(prefix))
+            .and_then(|s| s.strip_suffix(".sqlite"))
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        versions.push((v, item.path()));
+    }
+    let (_, path) = versions.into_iter().max()?;
+    nx_vault::atomic::assert_safe_path(&path).ok()?;
+    Some(path)
+}
+
+fn text(s: &str) -> SqlValue {
+    SqlValue::Text(s.to_owned())
+}
+
+#[cfg(windows)]
+pub(crate) fn idle(home: &Path, now: i64) -> bool {
+    let Some(path) = database(home, "thread_history_") else {
+        return false;
+    };
+    let db = Winsqlite3::system();
+    let Some(since) = windows::desktop_since() else {
+        return false;
+    };
+    let Ok(active)=db.query(&path,"SELECT thread_id,turn_id,started_at FROM thread_turns t WHERE (started_at>=?1 OR started_at IS NULL) AND completed_at IS NULL AND NOT EXISTS
+ (SELECT 1 FROM thread_turns n WHERE n.thread_id=t.thread_id AND n.rollout_ordinal>t.rollout_ordinal)",&[SqlValue::Integer(since)]) else{return false};
+    let Some(logs) = database(home, "logs_") else {
+        return false;
+    };
+    active.iter().all(|r|{
+        let (Some(id),Some(turn),Some(start))=(r.str("thread_id"),r.str("turn_id"),r.int("started_at")) else{return false};
+        if !valid_thread_id(id)||!valid_thread_id(turn)||start>=now-2{return false}
+        let Ok(rows)=db.query(&logs,"SELECT DISTINCT process_uuid FROM logs WHERE thread_id=?1 AND ts>=?2 AND target='codex_core::session::turn'
+        AND instr(feedback_log_body,?3)>0 LIMIT 2",&[text(id),SqlValue::Integer(start),text(&format!("submission.id=\"{turn}\""))])else{return false};
+        let values=rows.iter().map(|r|r.string_or("process_uuid","")).collect::<Vec<_>>();
+        owner(&values,start,windows::independent_cli)
+    })
+}
+fn user_thread(home: &Path, id: &str) -> bool {
+    let Some(path) = database(home, "state_") else {
+        return false;
+    };
+    valid_thread_id(id)&&Winsqlite3::system().query(&path,
+ "SELECT id FROM threads WHERE id=?1 AND archived=0 AND attached_thread_parent_id IS NULL
+ AND agent_role IS NULL AND agent_nickname IS NULL AND thread_source='user' AND source IN ('vscode','cli','appServer')",
+ &[text(id)]).is_ok_and(|r|r.len()==1)
+}
+
+pub(crate) fn no_orca(reader: &OrcaRead, id: &str, turn: &str) -> bool {
+    let Ok(root) = reader.root() else {
+        return false;
+    };
+    let db = root.join("agent-session-domain.db");
+    match db.try_exists() {
+        Ok(false) => true,
+        Ok(true) => Winsqlite3::system()
+            .query(
+                &db,
+                "SELECT 1 FROM journal_submission_attempts
+      WHERE codex_thread_id=?1 AND codex_turn_id=?2 LIMIT 1",
+                &[text(id), text(turn)],
+            )
+            .is_ok_and(|r| r.is_empty()),
+        Err(_) => false,
+    }
+}
+
+fn owner(values: &[String], started: i64, verify: impl FnOnce(u32, i64) -> bool) -> bool {
+    let [uuid] = values else { return false };
+    let Some((pid, token)) = uuid.strip_prefix("pid:").and_then(|s| s.split_once(':')) else {
+        return false;
+    };
+    valid_thread_id(token)
+        && pid
+            .parse::<u32>()
+            .is_ok_and(|p| p != 0 && verify(p, started))
+}
+
+fn latest(home: &Path, id: &str) -> Option<(String, String, i64, i64, bool)> {
+    let path = database(home, "thread_history_")?;
+    let rows=Winsqlite3::system().query(&path,
+ "SELECT turn_id,status,started_at,completed_at,error_json,root_turn_id FROM thread_turns
+ WHERE thread_id=?1 ORDER BY rollout_ordinal DESC LIMIT 1",&[text(id)]).ok()?;
+    let r = rows.first()?;
+    let turn = r.str("turn_id")?;
+    if !valid_thread_id(turn) || r.str("root_turn_id").is_some_and(|v| v != turn) {
+        return None;
+    }
+    let quota = r
+        .str("error_json")
+        .and_then(|s| Json::parse(s).ok())
+        .is_some_and(|e| e.str_at("codexErrorInfo") == Some("usageLimitExceeded"));
+    Some((
+        turn.into(),
+        r.str("status")?.into(),
+        r.int("started_at")?,
+        r.int("completed_at").unwrap_or_default(),
+        quota,
+    ))
+}
+
+pub(crate) fn capture(
+    store: &Store,
+    process: &dyn ProcessPort,
+    now: i64,
+    origin: &str,
+) -> Vec<Json> {
+    let Some(auth) = credential_facts(store.auth_path()).filter(|a| a.digest == origin) else {
+        return vec![];
+    };
+    let home = store.codex_home();
+    let (Some(history), Some(logs)) = (database(home, "thread_history_"), database(home, "logs_"))
+    else {
+        return vec![];
+    };
+    let db = Winsqlite3::system();
+    let Ok(rows) = db.query(
+        &history,
+        "SELECT DISTINCT thread_id FROM thread_turns
+ WHERE status='failed' AND completed_at BETWEEN ?1 AND ?2",
+        &[SqlValue::Integer(now - WINDOW), SqlValue::Integer(now)],
+    ) else {
+        return vec![];
+    };
+    rows.iter()
+        .filter_map(|r| {
+            let id = r.str("thread_id")?;
+            let (turn, status, start, end, quota) = latest(home, id)?;
+            if !quota
+                || status != "failed"
+                || start < auth.mtime_ms() / 1000
+                || start > end
+                || !(now - WINDOW..=now).contains(&end)
+                || !user_thread(home, id)
+            {
+                return None;
+            }
+            let ids = db
+                .query(
+                    &logs,
+                    r#"SELECT DISTINCT process_uuid FROM logs WHERE thread_id=?1
+      AND ts BETWEEN ?2 AND ?3 AND target='codex_core::session::turn'
+      AND instr(feedback_log_body,?4)>0 LIMIT 2"#,
+                    &[
+                        text(id),
+                        SqlValue::Integer(start),
+                        SqlValue::Integer(end),
+                        text(&format!("submission.id=\"{turn}\"")),
+                    ],
+                )
+                .ok()?;
+            let values = ids
+                .iter()
+                .map(|r| r.string_or("process_uuid", ""))
+                .collect::<Vec<_>>();
+            if !owner(&values, start, |pid, s| {
+                process.desktop_turn_owner(pid, s, id, &turn)
+            }) {
+                return None;
+            }
+            Some(Json::object([
+                ("thread_id", Json::from(id)),
+                ("turn_id", Json::from(turn)),
+                ("started_at", Json::Int(start)),
+                ("completed_at", Json::Int(end)),
+                ("detected_at", Json::Int(now)),
+                ("failure_kind", Json::from("usage_limit")),
+                ("route", Json::from("desktop")),
+                ("channel", Json::from("desktop")),
+                ("desktop_proof", Json::from("submission_process_v1")),
+                ("origin_auth_sha", Json::from(origin)),
+            ]))
+        })
+        .collect()
+}
+
+fn replaceable(old: &Json, row: &Json) -> bool {
+    if ["hidden", "paused", "unresolved"]
+        .iter()
+        .any(|k| old.get(k).is_some_and(Json::truthy))
+    {
+        return false;
+    }
+    if old.str_at("turn_id") == row.str_at("turn_id") {
+        old.str_at("state") == Some("blocked")
+            && old.str_at("reason") == Some("orca_no_binding")
+            && !["claim", "request_id", "receipt"]
+                .iter()
+                .any(|k| old.get(k).is_some_and(Json::truthy))
+    } else {
+        matches!(old.str_at("state"), Some("done" | "retired"))
+    }
+}
+
+pub(crate) fn bind(
+    data: &mut Json,
+    rows: &[Json],
+    fact: &SwitchFact,
+    now: f64,
+    ledger: &ContinuationStore,
+) {
+    if !fact.enabled || fact.origin == fact.target || fact.operation_id.is_empty() {
+        return;
+    }
+    let Some(work) = data.get_mut("work") else {
+        return;
+    };
+    for row in rows {
+        let Some(id) = row.str_at("thread_id") else {
+            continue;
+        };
+        if row.str_at("origin_auth_sha") != Some(&fact.origin_auth_sha)
+            || ledger.consumed(row)
+            || work.get(id).is_some_and(|old| !replaceable(old, row))
+        {
+            continue;
+        }
+        let mut row = row.clone();
+        row.set("desktop_switch", Json::from(&fact.operation_id));
+        ready_account(&mut row, fact, now);
+        work.set(id, row);
+    }
+}
+
+trait Bridge {
+    fn request(&mut self, method: &str, params: Json) -> Option<Json>;
+}
+
+fn compatible(doc: &Json) -> bool {
+    let Some(tools) = doc.get("tools").and_then(Json::as_array) else {
+        return false;
+    };
+    ["read_thread", "send_message_to_thread"]
+        .iter()
+        .all(|&name| {
+            tools.iter().any(|t| {
+                t.str_at("namespace") == Some("codex_app")
+                    && t.str_at("name") == Some(name)
+                    && t.get_path(&["inputSchema", "properties"]).is_some_and(|p| {
+                        p.contains_key("threadId")
+                            && (name == "read_thread" || p.contains_key("prompt"))
+                    })
+            })
+        })
+}
+
+fn call(pipe: &mut dyn Bridge, source: &str, tool: &str, args: Json) -> Option<Json> {
+    let call_id = format!("nx-{}", nx_vault::random_hex(16));
+    let reply = pipe.request(
+        "tools/call",
+        Json::object([
+            ("arguments", args),
+            ("callerSource", Json::from("codex")),
+            ("hostId", Json::from("local")),
+            ("callId", Json::from(&call_id)),
+            ("namespace", Json::from("codex_app")),
+            ("threadId", Json::from(source)),
+            ("turnId", Json::from(call_id)),
+            ("tool", Json::from(tool)),
+        ]),
+    )?;
+    if reply.bool_at("success") != Some(true) {
+        return None;
+    }
+    let [item] = reply.get("contentItems")?.as_array()? else {
+        return None;
+    };
+    if item.str_at("type") != Some("inputText") {
+        return None;
+    }
+    Json::parse(item.str_at("text")?).ok()
+}
+
+fn verify(pipe: &mut dyn Bridge, source: &str, id: &str, turn: &str) -> bool {
+    let Some(doc) = call(
+        pipe,
+        source,
+        "read_thread",
+        Json::object([
+            ("threadId", Json::from(id)),
+            ("hostId", Json::from("local")),
+            ("turnLimit", Json::Int(1)),
+            ("includeOutputs", Json::Bool(false)),
+            ("maxOutputCharsPerItem", Json::Int(0)),
+        ]),
+    ) else {
+        return false;
+    };
+    let Some(thread) = doc.get("thread") else {
+        return false;
+    };
+    let Some([last]) = doc.get("turns").and_then(Json::as_array) else {
+        return false;
+    };
+    thread.str_at("id") == Some(id)
+        && thread.str_at("kind") == Some("codex")
+        && matches!(
+            thread.get("status").and_then(|s| s.str_at("type")),
+            Some("idle" | "notLoaded")
+        )
+        && last.str_at("id") == Some(turn)
+        && last.str_at("status") == Some("failed")
+}
+
+fn send(
+    pipe: &mut dyn Bridge,
+    source: &str,
+    id: &str,
+    turn: &str,
+    message: &str,
+) -> Option<String> {
+    let doc = call(
+        pipe,
+        source,
+        "send_message_to_thread",
+        Json::object([
+            ("threadId", Json::from(id)),
+            ("hostId", Json::from("local")),
+            ("prompt", Json::from(message)),
+        ]),
+    )?;
+    let next = doc.str_at("turnId")?;
+    (doc.str_at("threadId") == Some(id) && valid_thread_id(next) && turn != next)
+        .then(|| next.to_owned())
+}
+
+fn caller(
+    home: &Path,
+    settings: &Json,
+    target: &str,
+    ledger: &ContinuationStore,
+) -> Option<String> {
+    let configured = settings.str_at("resume_source_thread_id")?;
+    let allowed = |id: &str| {
+        id != target
+            && user_thread(home, id)
+            && ledger
+                .data
+                .get_path(&["work", id])
+                .is_none_or(|w| matches!(w.str_at("state"), Some("done" | "retired")))
+    };
+    let state = database(home, "state_")?;
+    let db = Winsqlite3::system();
+    if !configured.is_empty() {
+        if !valid_thread_id(configured) || configured == target {
+            return None;
+        }
+        if !db
+            .query(
+                &state,
+                "SELECT id FROM threads WHERE id=?1",
+                &[text(configured)],
+            )
+            .ok()?
+            .is_empty()
+        {
+            return allowed(configured).then(|| configured.to_owned());
+        }
+    }
+    // An old configured caller can disappear after the desktop replaces
+    // its history. Current clients use thread_source even with has_user_event=0.
+    let rows = db
+        .query(
+            &state,
+            "SELECT b.id FROM threads a JOIN threads b ON b.id<>a.id WHERE a.id=?1 AND b.archived=0 AND b.thread_source='user'
+      AND b.source='vscode' AND b.attached_thread_parent_id IS NULL AND b.agent_nickname IS NULL
+      AND b.agent_role IS NULL AND (b.agent_path IS NULL OR b.agent_path='/root')
+      ORDER BY CASE WHEN a.project_id=b.project_id THEN 0 WHEN a.cwd=b.cwd AND a.project_id IS NULL AND b.project_id IS NULL THEN 1 ELSE 2 END,
+      b.updated_at DESC,b.id LIMIT 64",
+            &[text(target)],
+        )
+        .ok()?;
+    rows.iter()
+        .filter_map(|r| r.str("id"))
+        .find(|id| allowed(id))
+        .map(str::to_owned)
+}
+
+fn matches_switch(row: &Json, f: &SwitchFact) -> bool {
+    f.enabled
+        && !f.balance
+        && f.origin != f.target
+        && !f.operation_id.is_empty()
+        && row.str_at("route") == Some("desktop")
+        && row.str_at("desktop_proof") == Some("submission_process_v1")
+        && row.str_at("failure_kind") == Some("usage_limit")
+        && row.str_at("desktop_switch") == Some(&f.operation_id)
+        && row.str_at("operation_id") == Some(&f.operation_id)
+        && row.int_at("commit_fence") == Some(f.commit_fence)
+        && row.str_at("target_auth_sha") == Some(&f.target_auth_sha)
+        && row.str_at("origin_auth_sha") == Some(&f.origin_auth_sha)
+        && row.str_at("target") == Some(&f.target)
+        && row.str_at("expected_account_key") == Some(&f.expected_account_key)
+        && row.str_at("revision").is_some_and(|s| !s.is_empty())
+        && !["hidden", "paused", "unresolved"]
+            .iter()
+            .any(|k| row.get(k).is_some_and(Json::truthy))
+}
+
+fn claim(ledger: &mut ContinuationStore, row: &Json, f: &SwitchFact, now: i64) -> Option<Json> {
+    let id = row.str_at("thread_id")?;
+    ledger
+        .transaction(now as f64, |s| {
+            if SwitchFact::from_switches(&s.data).last() != Some(f)
+                || s.data.get_path(&["work", id]) != Some(row)
+                || !matches_switch(row, f)
+                || row.str_at("state") != Some("queued")
+                || ["claim", "request_id", "receipt"]
+                    .iter()
+                    .any(|k| row.get(k).is_some_and(Json::truthy))
+                || s.consumed(row)
+            {
+                return Ok(None);
+            }
+            let mut next = row.clone();
+            if !s.append(&mut next, AppendMode::Claim, now as f64)? {
+                return Ok(None);
+            }
+            stamp_json(
+                &mut next,
+                &Json::object([
+                    ("state", Json::from("sent")),
+                    ("pending_receipt", Json::Bool(true)),
+                    ("occupied_at", Json::Int(now)),
+                    ("note", Json::from("正在核对桌面接续结果")),
+                ]),
+                now as f64,
+            );
+            if let Some(work) = s.data.get_mut("work") {
+                work.set(id, next.clone());
+                return Ok(Some(next));
+            }
+            Ok(None)
+        })
+        .ok()
+        .flatten()
+}
+
+fn update(ledger: &mut ContinuationStore, row: &Json, changes: Json, now: i64) {
+    let Some(id) = row.str_at("thread_id") else {
+        return;
+    };
+    let _ = ledger.transaction(now as f64, |s| {
+        if s.data.get_path(&["work", id]) == Some(row) {
+            let mut next = row.clone();
+            stamp_json(&mut next, &changes, now as f64);
+            if let Some(work) = s.data.get_mut("work") {
+                work.set(id, next)
+            }
+        }
+        Ok(())
+    });
+}
+
+fn guard(store: &Store, f: &SwitchFact, settings: &Json, cancelled: &AtomicBool) -> bool {
+    !cancelled.load(Ordering::Acquire)
+        && crate::service::bot_resume::read_settings(store).as_ref() == Some(settings)
+        && settings.bool_at("task_continuation") == Some(true)
+        && !crate::account_switch::journal_requires_recovery(store).unwrap_or(true)
+        && credential_facts(store.auth_path()).is_some_and(|a| {
+            a.digest == f.target_auth_sha
+                && a.mtime_ms() == f.commit_fence
+                && a.email.as_deref() == Some(&f.target)
+                && a.account_key.as_deref() == Some(&f.expected_account_key)
+        })
+}
+
+struct Review<'a> {
+    store: &'a Store,
+    reader: &'a OrcaRead,
+    settings: &'a Json,
+    cancelled: &'a AtomicBool,
+    fact: &'a SwitchFact,
+}
+impl Review<'_> {
+    fn dispatch(
+        &self,
+        ledger: &mut ContinuationStore,
+        row: &Json,
+        pipe: &mut dyn Bridge,
+        now: i64,
+    ) -> Option<()> {
+        let Self {
+            store,
+            reader,
+            settings,
+            cancelled,
+            fact,
+        } = *self;
+        let id = row.str_at("thread_id")?;
+        let turn = row.str_at("turn_id")?;
+        let home = store.codex_home();
+        let source = caller(home, settings, id, ledger)?;
+        let message = settings.str_at("resume_message")?;
+        if !verify(pipe, &source, id, turn) {
+            return None;
+        }
+        let _account = nx_vault::exclusive_store_lock(store.snapshots_dir()).ok()?;
+        let _settings = nx_vault::exclusive_file_lock(
+            &store.state_path().with_extension("mobile-settings.lock"),
+        )
+        .ok()?;
+        let (current, state, start, end, quota) = latest(home, id)?;
+        if current != turn
+            || state != "failed"
+            || !quota
+            || row.int_at("started_at") != Some(start)
+            || row.int_at("completed_at") != Some(end)
+            || !user_thread(home, id)
+            || !user_thread(home, &source)
+            || !no_orca(reader, id, turn)
+            || !guard(store, fact, settings, cancelled)
+        {
+            return None;
+        }
+        let claimed = claim(ledger, row, fact, now)?;
+        let ack = if !cancelled.load(Ordering::Acquire) {
+            send(pipe, &source, id, turn, message)
+        } else {
+            None
+        };
+        let changes = match ack {
+            Some(next) => Json::object([
+                ("state", Json::from("sent")),
+                ("receipt", Json::object([("turn", Json::from(next))])),
+                ("pending_receipt", Json::Bool(false)),
+                ("note", Json::from("桌面端已受理，等待原线程启动")),
+            ]),
+            None => uncertain(),
+        };
+        update(ledger, &claimed, changes, now);
+        Some(())
+    }
+}
+
+fn uncertain() -> Json {
+    Json::object([
+        ("state", Json::from("blocked")),
+        ("reason", Json::from("action_outcome_unknown")),
+        ("pending_receipt", Json::Bool(false)),
+        ("unresolved", Json::Bool(true)),
+        ("note", Json::from("请核对原线程，接续结果未确认")),
+    ])
+}
+
+#[cfg(windows)]
+pub(crate) fn poll(
+    store: &Store,
+    reader: &OrcaRead,
+    settings: &Json,
+    cancelled: &AtomicBool,
+) -> i64 {
+    use crate::ports::{Clock, SystemClock};
+    let now = SystemClock.now_unix();
+    let Ok(mut ledger) = ContinuationStore::open(store.data_dir(), now as f64) else {
+        return 0;
+    };
+    let facts = SwitchFact::from_switches(&ledger.data);
+    let Some(fact) = facts.last() else {
+        return 0;
+    };
+    let mut deadline = 0;
+    let ctx = Review {
+        store,
+        reader,
+        settings,
+        cancelled,
+        fact,
+    };
+    for row in ledger.work_rows() {
+        if row.str_at("desktop_proof") != Some("submission_process_v1")
+            || cancelled.load(Ordering::Acquire)
+        {
+            continue;
+        }
+        let (Some(id), Some(turn)) = (row.str_at("thread_id"), row.str_at("turn_id")) else {
+            continue;
+        };
+        if !valid_thread_id(id) || !valid_thread_id(turn) {
+            continue;
+        }
+        let state = row.str_at("state");
+        if !matches!(state, Some("queued" | "sent" | "sending")) {
+            continue;
+        }
+        if state == Some("queued") && !matches_switch(&row, fact) {
+            if row.str_at("desktop_switch") != Some(&fact.operation_id) && !ledger.consumed(&row) {
+                update(
+                    &mut ledger,
+                    &row,
+                    Json::object([
+                        ("state", Json::from("retired")),
+                        ("note", Json::from("账号再次变化，未发送")),
+                    ]),
+                    now,
+                );
+            }
+            continue;
+        }
+        let Some(bound) = facts.iter().rev().find(|f| matches_switch(&row, f)) else {
+            continue;
+        };
+        let until = (bound.commit_fence / 1000).saturating_add(WINDOW);
+        let current = latest(store.codex_home(), id);
+        if state == Some("sent") && ledger.consumed(&row) {
+            if let Some(next) = row.get("receipt").and_then(|r| r.str_at("turn")) {
+                if valid_thread_id(next)&&next!=turn&&database(store.codex_home(),"thread_history_").is_some_and(|path|
+                  Winsqlite3::system().query(&path,"SELECT 1 FROM thread_turns WHERE thread_id=?1 AND turn_id=?2 AND started_at>=?3 LIMIT 2",
+                     &[text(id),text(next),SqlValue::Integer(bound.commit_fence/1000)]).is_ok_and(|r|r.len()==1)) {
+                    update(
+                        &mut ledger,
+                        &row,
+                        Json::object([
+                            ("state", Json::from("done")),
+                            ("linked", Json::from(next)),
+                            ("note", Json::from("已在桌面端接续")),
+                        ]),
+                        now,
+                    );
+                    continue;
+                }
+            }
+        }
+        if state == Some("queued")
+            && (now >= until
+                || current.as_ref().is_some_and(|(t, status, _, _, quota)| {
+                    t != turn || status != "failed" || !*quota
+                }))
+        {
+            update(
+                &mut ledger,
+                &row,
+                Json::object([
+                    ("state", Json::from("retired")),
+                    ("note", Json::from("原轮次已变化或等待超时，未发送")),
+                ]),
+                now,
+            );
+            continue;
+        }
+        if now >= until {
+            update(&mut ledger, &row, uncertain(), now);
+            continue;
+        }
+        deadline = deadline.max(until);
+        if state == Some("queued") && current.is_some() && guard(store, fact, settings, cancelled) {
+            if let Some(mut pipe) = windows::Pipe::connect(fact.commit_fence) {
+                ctx.dispatch(&mut ledger, &row, &mut pipe, now);
+            }
+        }
+    }
+    deadline
+}
+#[cfg(not(windows))]
+pub(crate) fn poll(_: &Store, _: &OrcaRead, _: &Json, _: &AtomicBool) -> i64 {
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Reply(Option<Json>);
+    impl Bridge for Reply {
+        fn request(&mut self, _: &str, _: Json) -> Option<Json> {
+            let value = self.0.take()?;
+            Some(Json::object([
+                ("success", Json::Bool(true)),
+                (
+                    "contentItems",
+                    Json::Array(vec![Json::object([
+                        ("type", Json::from("inputText")),
+                        ("text", Json::from(value.to_compact().unwrap())),
+                    ])]),
+                ),
+            ]))
+        }
+    }
+    #[test]
+    fn desktop_read_requires_exact_idle_failed_turn() {
+        let doc=Json::parse(r#"{"thread":{"id":"target","kind":"codex","status":{"type":"idle"}},"turns":[{"id":"failed","status":"failed"}]}"#).unwrap();
+        assert!(verify(
+            &mut Reply(Some(doc.clone())),
+            "source",
+            "target",
+            "failed"
+        ));
+        assert!(!verify(
+            &mut Reply(Some(doc.clone())),
+            "source",
+            "target",
+            "older"
+        ));
+        assert!(!verify(
+            &mut Reply(Some(doc.clone())),
+            "source",
+            "other",
+            "failed"
+        ));
+        let mut active = doc;
+        active
+            .get_mut("thread")
+            .unwrap()
+            .set("status", Json::object([("type", Json::from("active"))]));
+        assert!(!verify(
+            &mut Reply(Some(active)),
+            "source",
+            "target",
+            "failed"
+        ));
+    }
+    #[test]
+    fn lost_or_wrong_ack_is_not_success() {
+        let new = "cccccccc-1111-2222-3333-444444444444";
+        for (target, turn, ok) in [
+            ("other", new, false),
+            ("target", "old", false),
+            ("target", new, true),
+        ] {
+            let mut reply = Reply(Some(Json::object([
+                ("threadId", Json::from(target)),
+                ("turnId", Json::from(turn)),
+            ])));
+            assert_eq!(
+                send(&mut reply, "source", "target", "old", "continue").is_some(),
+                ok
+            );
+        }
+        assert!(send(&mut Reply(None), "source", "target", "old", "continue").is_none());
+        assert_eq!(uncertain().bool_at("unresolved"), Some(true));
+    }
+    #[test]
+    fn only_one_verified_process_can_own_the_turn() {
+        let id = "pid:26044:083e292d-8cde-48b7-a6f0-9dfee24b851c".to_string();
+        let proof = |pid, start| pid == 26044 && start == 100;
+        assert!(owner(std::slice::from_ref(&id), 100, proof));
+        assert!(!owner(&[], 100, proof));
+        assert!(!owner(&[id.clone(), id.clone()], 100, proof));
+        assert!(!owner(&[id], 99, proof));
+        assert!(!owner(&["pid:26044:bad".into()], 100, proof));
+    }
+    #[test]
+    fn rescue_only_unclaimed_missing_binding() {
+        let mut old = Json::object([
+            ("state", Json::from("blocked")),
+            ("reason", Json::from("orca_no_binding")),
+            ("turn_id", Json::from("t")),
+        ]);
+        let row = old.clone();
+        assert!(replaceable(&old, &row));
+        for key in [
+            "hidden",
+            "paused",
+            "unresolved",
+            "claim",
+            "receipt",
+            "request_id",
+        ] {
+            old.set(key, Json::Bool(true));
+            assert!(!replaceable(&old, &row));
+            old.remove(key);
+        }
+        old.set("reason", Json::from("orca_dispatch_unknown"));
+        assert!(!replaceable(&old, &row));
+    }
+}

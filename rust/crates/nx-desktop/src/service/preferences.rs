@@ -3,7 +3,103 @@ use nx_vault::json::Json;
 use nx_vault::settings::{settings_from_state, valid_setting, write_state};
 const STORE_ERROR: &str = "无法保存设置，请检查数据目录";
 
+fn valid_date(s: &str) -> bool {
+    if s.len() != 10
+        || !s.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 4 | 7) {
+                b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        })
+    {
+        return false;
+    }
+    let year = s[..4].parse::<u32>().unwrap_or_default();
+    let month = &s[5..7];
+    let day = s[8..].parse::<u32>().unwrap_or_default();
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let last = match month {
+        "02" => 28 + u32::from(leap),
+        "04" | "06" | "09" | "11" => 30,
+        "01" | "03" | "05" | "07" | "08" | "10" | "12" => 31,
+        _ => 0,
+    };
+    year > 0 && (1..=last).contains(&day)
+}
+
 impl Service {
+    pub(super) fn change_meta(&mut self, method: &str, args: &[Json]) -> Json {
+        match self.save_meta(method, args) {
+            Ok(meta) => {
+                self.bump_revision();
+                Json::object([("ok", Json::Bool(true)), ("meta", meta)])
+            }
+            Err(error) => Json::object([("ok", Json::Bool(false)), ("error", Json::from(error))]),
+        }
+    }
+    fn save_meta(&self, method: &str, args: &[Json]) -> Result<Json, &'static str> {
+        let store = self.store.as_ref().ok_or(STORE_ERROR)?;
+        let email = args.first().and_then(Json::as_str).ok_or("账号不存在")?;
+        let patch = if method == "set_account_meta" {
+            Json::object([
+                ("alias", args.get(1).cloned().unwrap_or(Json::from(""))),
+                (
+                    "subscription_date",
+                    args.get(2).cloned().unwrap_or(Json::Null),
+                ),
+            ])
+        } else {
+            args.get(1).cloned().ok_or("请指定要修改的字段")?
+        };
+        let entries = patch
+            .as_object()
+            .filter(|v| !v.is_empty())
+            .ok_or("账号信息字段不合法")?;
+        let path = store.state_path();
+        let _account =
+            nx_vault::exclusive_store_lock(store.snapshots_dir()).map_err(|_| STORE_ERROR)?;
+        if !store
+            .read_accounts()
+            .map_err(|_| STORE_ERROR)?
+            .iter()
+            .any(|s| s == email)
+        {
+            return Err("账号不存在");
+        }
+        let _lock = nx_vault::exclusive_file_lock(&path.with_extension("mobile-settings.lock"))
+            .map_err(|_| STORE_ERROR)?;
+        nx_vault::atomic::assert_safe_path(&path).map_err(|_| STORE_ERROR)?;
+        let mut state = match std::fs::read(&path) {
+            Ok(raw) => Json::parse_bytes(&raw).map_err(|_| STORE_ERROR)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Json::Object(vec![]),
+            Err(_) => return Err(STORE_ERROR),
+        };
+        let mut all = state
+            .get("account_meta")
+            .cloned()
+            .unwrap_or(Json::Object(vec![]));
+        let mut meta = all.get(email).cloned().unwrap_or(Json::Object(vec![]));
+        if state.as_object().is_none() || all.as_object().is_none() || meta.as_object().is_none() {
+            return Err(STORE_ERROR);
+        }
+        for (k, v) in entries {
+            let value=match (k.as_str(),v){
+            ("alias",Json::Str(s)) if s.trim().chars().count()<=24 && !s.chars().any(|c|c.is_control()||matches!(c,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'))=>Json::from(s.trim()),
+            ("alias",_)=>return Err("昵称最多 24 个可显示字符"),
+            ("subscription_date",Json::Null)=>Json::Null,
+            ("subscription_date",Json::Str(s)) if s.is_empty()=>Json::Null,
+            ("subscription_date",Json::Str(s)) if valid_date(s)=>v.clone(),
+            ("subscription_date",_)=>return Err("请输入有效的到期日期"),
+            _=>return Err("账号信息字段不合法"),
+          };
+            meta.set(k, value);
+        }
+        all.set(email, meta.clone());
+        state.set("account_meta", all);
+        write_state(&path, &state).map_err(|_| STORE_ERROR)?;
+        Ok(meta)
+    }
     pub(super) fn change_preferences(&mut self, method: &str, args: &[Json]) -> Json {
         match self.save_preferences(method, args) {
             Ok(()) => Json::object([("ok", Json::Bool(true))]),
