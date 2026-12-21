@@ -26,6 +26,8 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
+<p>If version 2.3.2 or earlier rejects the release URL, quit from the system tray and replace only ChatGPTnx.exe in the original folder. Keep all other files.</p>
+
 <p>
   <img src="docs/images/badges/platform.svg" alt="Supported operating systems" height="20">
   &nbsp;

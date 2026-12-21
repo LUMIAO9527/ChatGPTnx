@@ -26,6 +26,8 @@
   <a href="CHANGELOG.md">更新记录</a>
 </p>
 
+<p>从 2.3.2 或更早版本升级时，如出现“发布程序不属于指定仓库和版本”，请先从托盘退出，下载并覆盖原目录中的 ChatGPTnx.exe，保留其余文件。</p>
+
 <p>
   <img src="docs/images/badges/platform.svg" alt="支持的操作系统" height="20">
   &nbsp;
