@@ -9,9 +9,11 @@ use crate::orca_read::{OrcaRead, OrcaReadError, SubmissionBinding};
 use crate::ports::Clock;
 use nx_continuation::model::{delegated_changes, note, stamp_json, Ownership};
 use nx_continuation::ownership::classify_ownership;
-use nx_continuation::store::{block_duplicate_claim, AppendMode, ContinuationStore};
+use nx_continuation::policy::ContinuationError;
+use nx_continuation::store::{block_duplicate_claim, AppendMode, ClaimKey, ContinuationStore};
 use nx_continuation::switch::dispatch_fence_guard_with_evidence;
 use nx_vault::json::Json;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -175,6 +177,116 @@ fn extract_request_id(reply: &Json) -> Option<String> {
     Some(value.to_owned())
 }
 
+type ActiveClaims = (
+    HashMap<ClaimKey, String>,
+    HashMap<(String, String), ClaimKey>,
+);
+
+fn ledger_active_claims(ledger_path: &Path) -> Result<ActiveClaims, String> {
+    let raw = std::fs::read(ledger_path).map_err(|error| error.to_string())?;
+    let end = raw
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |index| index + 1);
+    let mut claims: HashMap<ClaimKey, String> = HashMap::new();
+    let mut aliases: HashMap<(String, String), ClaimKey> = HashMap::new();
+    for line in raw[..end].split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let event = Json::parse_bytes(line).map_err(|_| "invalid ledger record".to_owned())?;
+        if !matches!(event, Json::Object(_)) {
+            return Err("invalid ledger record".to_owned());
+        }
+        let thread = event
+            .str_at("thread_id")
+            .ok_or_else(|| "ledger thread_id missing".to_owned())?
+            .to_owned();
+        let turn = event
+            .str_at("failed_turn_id")
+            .ok_or_else(|| "ledger failed_turn_id missing".to_owned())?
+            .to_owned();
+        let claim = event
+            .str_at("claim")
+            .ok_or_else(|| "ledger claim missing".to_owned())?
+            .to_owned();
+        let cause = event
+            .str_at("cause")
+            .ok_or_else(|| "ledger cause missing".to_owned())?
+            .to_owned();
+        let cut_key = match event.get("cut_key") {
+            None | Some(Json::Null) => None,
+            Some(Json::Array(items)) if items.is_empty() => None,
+            Some(Json::Array(items)) => {
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    let text = item
+                        .as_str()
+                        .ok_or_else(|| "ledger cut_key must hold strings".to_owned())?;
+                    values.push(text.to_owned());
+                }
+                Some(ClaimKey(values))
+            }
+            Some(_) => {
+                return Err("ledger cut_key must be an array or null".to_owned());
+            }
+        };
+        let key = cut_key.unwrap_or_else(|| ClaimKey::pair(&thread, &turn));
+        let alias = (thread, turn);
+        if matches!(cause.as_str(), "manual_ack" | "pre_send_abort") {
+            if claims.get(&key) != Some(&claim) {
+                return Err("ledger claim mismatch".to_owned());
+            }
+            claims.remove(&key);
+            if aliases.get(&alias) == Some(&key) {
+                aliases.remove(&alias);
+            }
+        } else {
+            claims.insert(key.clone(), claim);
+            aliases.insert(alias, key);
+        }
+    }
+    Ok((claims, aliases))
+}
+
+/// Resolve the exact active claim token stored in the append-only ledger for
+/// one row. Missing rows, missing tokens, malformed ledgers and token
+/// mismatches all return `None` so callers fail closed.
+fn exact_ledger_claim(ledger_path: &Path, row: &Json) -> Result<Option<String>, String> {
+    let (claims, aliases) = ledger_active_claims(ledger_path)?;
+    let mut key = None;
+    if let Ok(candidate) = ClaimKey::from_row(row) {
+        if claims.contains_key(&candidate) {
+            key = Some(candidate);
+        }
+    }
+    if key.is_none() {
+        if let (Some(thread), Some(turn)) = (row.str_at("thread_id"), row.str_at("turn_id")) {
+            let pair = ClaimKey::pair(thread, turn);
+            if claims.contains_key(&pair) {
+                key = Some(pair);
+            } else if let Some(alias) = aliases.get(&(thread.to_owned(), turn.to_owned())) {
+                if claims.contains_key(alias) {
+                    key = Some(alias.clone());
+                }
+            }
+        }
+    }
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    let Some(stored) = claims.get(&key) else {
+        return Ok(None);
+    };
+    let Some(current) = row.str_at("claim").filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if stored.is_empty() || stored != current {
+        return Ok(None);
+    }
+    Ok(Some(stored.clone()))
+}
+
 pub trait OrcaCliRunner {
     fn run(&self, args: &[&str]) -> Result<Json, CliFailure>;
 }
@@ -202,74 +314,7 @@ impl NativeOrcaCli {
 impl OrcaCliRunner for NativeOrcaCli {
     fn run(&self, args: &[&str]) -> Result<Json, CliFailure> {
         let plan = self.plan(args);
-        let mut command = Command::new(&plan.program);
-        command
-            .args(&plan.args)
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        for (key, value) in &plan.env {
-            command.env(key, value);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = command
-            .spawn()
-            .map_err(|_| CliFailure::unavailable("Orca 账号接口暂不可用"))?;
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        let (err_tx, err_rx) = std::sync::mpsc::channel::<()>();
-        let _stdout_reader = std::thread::spawn(move || {
-            use std::io::Read;
-            let mut buffer = Vec::new();
-            if let Some(mut stream) = stdout {
-                let _ = stream.read_to_end(&mut buffer);
-            }
-            let _ = out_tx.send(buffer);
-        });
-        let _stderr_reader = std::thread::spawn(move || {
-            use std::io::Read;
-            let mut buffer = Vec::new();
-            if let Some(mut stream) = stderr {
-                let _ = stream.read_to_end(&mut buffer);
-            }
-            let _ = err_tx.send(());
-        });
-        let deadline = Instant::now() + Duration::from_millis(plan.timeout_ms);
-        let mut timed_out = false;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        timed_out = true;
-                        let _ = child.kill();
-                        reap_child_bounded(&mut child);
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => {
-                    let _ = child.kill();
-                    reap_child_bounded(&mut child);
-                    return Err(CliFailure::unavailable("Orca 账号接口暂不可用"));
-                }
-            }
-        }
-        let output = match out_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                timed_out = true;
-                Vec::new()
-            }
-        };
-        let _ = err_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        let (output, timed_out) = run_planned_command(&plan)?;
         if timed_out {
             let reply = Json::parse_bytes(&output).unwrap_or_else(|_| Json::Object(Vec::new()));
             let send = args.first() == Some(&"agent") && args.get(1) == Some(&"send");
@@ -279,6 +324,79 @@ impl OrcaCliRunner for NativeOrcaCli {
             .map_err(|_| CliFailure::unavailable("Orca 账号接口暂不可用"))?;
         Ok(reply)
     }
+}
+
+fn base_cli_command(plan: &OrcaCliCommand) -> Command {
+    let mut command = Command::new(&plan.program);
+    command
+        .args(&plan.args)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in &plan.env {
+        command.env(key, value);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+#[cfg(windows)]
+fn run_planned_command(plan: &OrcaCliCommand) -> Result<(Vec<u8>, bool), CliFailure> {
+    win_cli::run(plan)
+}
+
+#[cfg(not(windows))]
+fn run_planned_command(plan: &OrcaCliCommand) -> Result<(Vec<u8>, bool), CliFailure> {
+    let mut command = base_cli_command(plan);
+    command.stderr(Stdio::null());
+    let mut child = command
+        .spawn()
+        .map_err(|_| CliFailure::unavailable("Orca 账号接口暂不可用"))?;
+    let stdout = child.stdout.take();
+    let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let _stdout_reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buffer = Vec::new();
+        if let Some(mut stream) = stdout {
+            let _ = stream.read_to_end(&mut buffer);
+        }
+        let _ = out_tx.send(buffer);
+    });
+    let deadline = Instant::now() + Duration::from_millis(plan.timeout_ms);
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    reap_child_bounded(&mut child);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                reap_child_bounded(&mut child);
+                return Err(CliFailure::unavailable("Orca 账号接口暂不可用"));
+            }
+        }
+    }
+    let output = match out_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            timed_out = true;
+            Vec::new()
+        }
+    };
+    Ok((output, timed_out))
 }
 
 fn reap_child_bounded(child: &mut std::process::Child) {
@@ -1560,6 +1678,11 @@ impl<'a> ResumeDispatcher<'a> {
                     if !store.has_claim(live_row) {
                         return Ok(None);
                     }
+                    let verified = exact_ledger_claim(&store.ledger_path, live_row)
+                        .map_err(ContinuationError::store)?;
+                    if verified.as_deref() != Some(claim.as_str()) {
+                        return Ok(None);
+                    }
                     return Ok(Some((live_row.clone(), claim)));
                 }
                 if store.consumed(live_row) {
@@ -1575,9 +1698,49 @@ impl<'a> ResumeDispatcher<'a> {
                 else {
                     return Ok(None);
                 };
+                let verified = exact_ledger_claim(&store.ledger_path, live_row)
+                    .map_err(ContinuationError::store)?;
+                if verified.as_deref() != Some(claim.as_str()) {
+                    return Err(ContinuationError::store("ledger claim verification failed"));
+                }
                 let updated = live_row.clone();
                 Self::replace_work_row(store, &thread_id, updated.clone());
                 Ok(Some((updated, claim)))
+            })
+            .map_err(|error| ResumeError::new("continuation_store", error.to_string()))
+    }
+
+    fn claim_still_exact(
+        &self,
+        store: &mut ContinuationStore,
+        row: &Json,
+        claim: &str,
+        now: f64,
+    ) -> Result<bool, ResumeError> {
+        if store.blocked {
+            return Err(ResumeError::new(
+                "continuation_blocked",
+                "continuation storage",
+            ));
+        }
+        let thread_id = row.str_at("thread_id").unwrap_or("").to_owned();
+        let revision = row.str_at("revision").unwrap_or("").to_owned();
+        let claim = claim.to_owned();
+        store
+            .transaction(now, |store| {
+                let Some(live) = Self::find_row(store, &thread_id) else {
+                    return Ok(false);
+                };
+                if live.str_at("revision") != Some(revision.as_str())
+                    || live.get("hidden").is_some_and(Json::truthy)
+                    || live.get("linked").is_some_and(Json::truthy)
+                    || live.str_at("claim") != Some(claim.as_str())
+                {
+                    return Ok(false);
+                }
+                let verified = exact_ledger_claim(&store.ledger_path, &live)
+                    .map_err(ContinuationError::store)?;
+                Ok(verified.as_deref() == Some(claim.as_str()))
             })
             .map_err(|error| ResumeError::new("continuation_store", error.to_string()))
     }
@@ -1631,6 +1794,11 @@ impl<'a> ResumeDispatcher<'a> {
                 reason: error.code,
             }));
         }
+        if !self.claim_still_exact(store, &claimed_row, &claim, now)? {
+            return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
+                reason: "stale".to_owned(),
+            }));
+        }
         let args = [
             "agent".to_owned(),
             "send".to_owned(),
@@ -1678,4 +1846,344 @@ enum ReceiptObservation {
     Sent,
     Revoked(String),
     Failed(String),
+}
+
+#[cfg(windows)]
+mod win_cli {
+    use super::{base_cli_command, reap_child_bounded, CliFailure, OrcaCliCommand};
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::time::{Duration, Instant};
+
+    type Handle = *mut c_void;
+
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const MAX_CLI_CAPTURE_BYTES: usize = 1024 * 1024;
+    const DRAIN_CHUNKS_PER_TICK: usize = 16;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        size: u32,
+        usage: u32,
+        process_id: u32,
+        default_heap_id: usize,
+        module_id: u32,
+        threads: u32,
+        parent_process_id: u32,
+        priority_class: i32,
+        flags: u32,
+        exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            job: Handle,
+            info_class: i32,
+            info: *mut c_void,
+            length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> Handle;
+        fn TerminateProcess(process: Handle, exit_code: u32) -> i32;
+        fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
+        fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
+        fn PeekNamedPipe(
+            pipe: Handle,
+            buffer: *mut c_void,
+            size: u32,
+            bytes_read: *mut u32,
+            total_available: *mut u32,
+            bytes_left: *mut u32,
+        ) -> i32;
+        fn ReadFile(
+            file: Handle,
+            buffer: *mut c_void,
+            bytes_to_read: u32,
+            bytes_read: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+    }
+
+    struct WinJob(Handle);
+
+    impl WinJob {
+        fn create() -> Option<Self> {
+            // SAFETY: unnamed job creation has no preconditions.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+            if handle.is_null() {
+                return None;
+            }
+            let job = Self(handle);
+            // SAFETY: the zeroed POD structure matches the Win32 layout and
+            // the handle is a live job object.
+            let mut info: JobObjectExtendedLimitInformation = unsafe { std::mem::zeroed() };
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: info is valid for the declared size and job is live.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job.0,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&mut info as *mut JobObjectExtendedLimitInformation).cast(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok == 0 {
+                return None;
+            }
+            Some(job)
+        }
+
+        fn assign(&self, process_id: u32) {
+            // SAFETY: OpenProcess returns an owned handle checked before use.
+            unsafe {
+                let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, process_id);
+                if !process.is_null() {
+                    let _ = AssignProcessToJobObject(self.0, process);
+                    let _ = CloseHandle(process);
+                }
+            }
+        }
+
+        fn terminate(&self) {
+            // SAFETY: self.0 is a live job handle until Drop.
+            unsafe {
+                let _ = TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+
+    impl Drop for WinJob {
+        fn drop(&mut self) {
+            // Closing the last handle with KILL_ON_JOB_CLOSE also terminates
+            // any descendant still associated with the job.
+            // SAFETY: self.0 is owned by this wrapper and closed once.
+            unsafe {
+                let _ = TerminateJobObject(self.0, 1);
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    /// Drain available bytes without blocking. Returns true once the pipe is
+    /// closed (EOF) and false when more data may still arrive.
+    fn drain_pipe(handle: Handle, buffer: &mut Vec<u8>) -> bool {
+        for _ in 0..DRAIN_CHUNKS_PER_TICK {
+            let mut available = 0u32;
+            // SAFETY: handle is a live pipe handle owned by ChildStdout/Err.
+            let ok = unsafe {
+                PeekNamedPipe(
+                    handle,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut available,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return true;
+            }
+            if available == 0 {
+                return false;
+            }
+            let mut chunk = [0u8; 4096];
+            let to_read = available.min(chunk.len() as u32);
+            let mut read = 0u32;
+            // SAFETY: chunk is valid writable storage and read is a local out.
+            let ok = unsafe {
+                ReadFile(
+                    handle,
+                    chunk.as_mut_ptr().cast(),
+                    to_read,
+                    &mut read,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || read == 0 {
+                return true;
+            }
+            if buffer.len() < MAX_CLI_CAPTURE_BYTES {
+                let keep = (MAX_CLI_CAPTURE_BYTES - buffer.len()).min(read as usize);
+                buffer.extend_from_slice(&chunk[..keep]);
+            }
+        }
+        false
+    }
+
+    fn terminate_process_tree(root_pid: u32) {
+        // SAFETY: snapshot creation has no preconditions; handle is checked.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+            return;
+        }
+        let mut entries: Vec<(u32, u32)> = Vec::new();
+        // SAFETY: PROCESSENTRY32W is a POD layout and zeroed is valid.
+        let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
+        entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        // SAFETY: snapshot is live and entry is valid writable storage.
+        let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+        while more {
+            entries.push((entry.process_id, entry.parent_process_id));
+            // SAFETY: snapshot is live and entry is valid writable storage.
+            more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+        }
+        // SAFETY: snapshot is owned by this function and closed once.
+        unsafe {
+            let _ = CloseHandle(snapshot);
+        }
+        let mut targets = vec![root_pid];
+        let mut index = 0;
+        while index < targets.len() {
+            let parent = targets[index];
+            for (process_id, parent_id) in &entries {
+                if *parent_id == parent && *process_id != 0 && !targets.contains(process_id) {
+                    targets.push(*process_id);
+                }
+            }
+            index += 1;
+        }
+        for process_id in targets {
+            // SAFETY: process handles are checked before terminate/wait/close.
+            unsafe {
+                let process = OpenProcess(PROCESS_TERMINATE, 0, process_id);
+                if !process.is_null() {
+                    let _ = TerminateProcess(process, 1);
+                    let _ = WaitForSingleObject(process, 100);
+                    let _ = CloseHandle(process);
+                }
+            }
+        }
+    }
+
+    pub fn run(plan: &OrcaCliCommand) -> Result<(Vec<u8>, bool), CliFailure> {
+        let job = WinJob::create();
+        let mut child = base_cli_command(plan)
+            .spawn()
+            .map_err(|_| CliFailure::unavailable("Orca 账号接口暂不可用"))?;
+        let root_pid = child.id();
+        if let Some(job) = &job {
+            job.assign(root_pid);
+        }
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let stdout_handle = stdout
+            .as_ref()
+            .map(|stream| stream.as_raw_handle() as Handle);
+        let stderr_handle = stderr
+            .as_ref()
+            .map(|stream| stream.as_raw_handle() as Handle);
+        let mut output = Vec::new();
+        let mut error_output = Vec::new();
+        let mut stdout_eof = stdout_handle.is_none();
+        let mut stderr_eof = stderr_handle.is_none();
+        let mut child_exited = false;
+        let deadline = Instant::now() + Duration::from_millis(plan.timeout_ms);
+        let mut timed_out = false;
+        loop {
+            if !stdout_eof {
+                if let Some(handle) = stdout_handle {
+                    stdout_eof = drain_pipe(handle, &mut output);
+                }
+            }
+            if !stderr_eof {
+                if let Some(handle) = stderr_handle {
+                    stderr_eof = drain_pipe(handle, &mut error_output);
+                }
+            }
+            if !child_exited {
+                match child.try_wait() {
+                    Ok(Some(_)) => child_exited = true,
+                    Ok(None) => {}
+                    Err(_) => {
+                        if let Some(job) = &job {
+                            job.terminate();
+                        }
+                        terminate_process_tree(root_pid);
+                        let _ = child.kill();
+                        reap_child_bounded(&mut child);
+                        return Err(CliFailure::unavailable("Orca 账号接口暂不可用"));
+                    }
+                }
+            }
+            if child_exited && stdout_eof && stderr_eof {
+                break;
+            }
+            if Instant::now() >= deadline {
+                timed_out = true;
+                if let Some(job) = &job {
+                    job.terminate();
+                }
+                terminate_process_tree(root_pid);
+                let _ = child.kill();
+                reap_child_bounded(&mut child);
+                let cleanup_deadline = Instant::now() + Duration::from_millis(100);
+                loop {
+                    if !stdout_eof {
+                        if let Some(handle) = stdout_handle {
+                            stdout_eof = drain_pipe(handle, &mut output);
+                        }
+                    }
+                    if !stderr_eof {
+                        if let Some(handle) = stderr_handle {
+                            stderr_eof = drain_pipe(handle, &mut error_output);
+                        }
+                    }
+                    if (stdout_eof && stderr_eof) || Instant::now() >= cleanup_deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(stdout);
+        drop(stderr);
+        drop(job);
+        Ok((output, timed_out))
+    }
 }

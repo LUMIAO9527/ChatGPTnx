@@ -13,7 +13,7 @@ use nx_desktop::ports::{
     FakeProcess, FakeUi, PortError, Ports, ProcessPort,
 };
 use nx_desktop::resume_dispatch::{
-    plan_cli_command, CliFailure, CliFailureKind, DispatchStatus, OrcaCliRunner,
+    plan_cli_command, CliFailure, CliFailureKind, DispatchStatus, NativeOrcaCli, OrcaCliRunner,
     ResumeDispatchOptions, ResumeDispatcher, CLI_TIMEOUT_MS,
 };
 use nx_desktop::service::{PauseHandle, Service};
@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -3539,4 +3539,195 @@ fn windows_session_query_failure_fails_closed() {
             session_id: 2
         }]
     );
+}
+
+#[test]
+fn resume_retry_rejects_claim_token_mismatch_before_send() {
+    let fixture = ResumeFixture::new("resume-claim-token-mismatch", false);
+    let reader = fixture.reader();
+    let cli = FakeCli::new(&fixture.session_id, &fixture.epoch);
+    let clock = FakeClock::new(1_700_000_000);
+    let dispatcher = ResumeDispatcher::new(
+        &reader,
+        &cli,
+        &clock,
+        &fixture.continuation_dir,
+        &fixture.codex_home,
+    );
+    let now = 1_700_000_000.0;
+    let mut store = ContinuationStore::open(&fixture.continuation_dir, now).expect("store");
+    store
+        .transaction(now, |store| -> Result<(), ContinuationError> {
+            let mut row = store
+                .work_rows()
+                .into_iter()
+                .find(|row| row.str_at("thread_id") == Some(fixture.thread_id.as_str()))
+                .expect("row");
+            if !store.append(&mut row, AppendMode::Claim, now)? {
+                return Err(ContinuationError::store("claim refused"));
+            }
+            replace_work_row(store, &fixture.thread_id, row);
+            Ok(())
+        })
+        .expect("seed active ledger claim");
+    let claimed = read_work_row(&fixture.continuation_dir, &fixture.thread_id);
+    assert!(claimed.get("claim").is_some_and(Json::truthy));
+    let mut stale = claimed.clone();
+    stale.set("request_id", Json::from("req-orig-123"));
+    stale.set("state", Json::from("failed"));
+    stale.set("claim", Json::from("stale-token-different"));
+    write_work_row(&fixture.continuation_dir, stale.clone());
+    let live = read_work_row(&fixture.continuation_dir, &fixture.thread_id);
+    assert_eq!(live.str_at("claim"), Some("stale-token-different"));
+    let identity_only =
+        ContinuationStore::open(&fixture.continuation_dir, now).expect("identity store");
+    assert!(
+        identity_only.has_claim(&live),
+        "fixture must still satisfy identity-only has_claim"
+    );
+    let options = ResumeDispatchOptions {
+        enabled: true,
+        blocked: false,
+        replay_unknown: true,
+    };
+    let outcome = dispatcher
+        .dispatch(&stale, "continue", &options)
+        .expect("rejected replay");
+    assert!(matches!(
+        outcome.status,
+        DispatchStatus::Blocked { ref reason } if reason == "stale"
+    ));
+    assert!(
+        cli.send_calls().is_empty(),
+        "claim token mismatch reached Orca send"
+    );
+}
+
+#[test]
+fn service_dispatch_remote_control_actions_block_while_paused() {
+    let fixture = build_fixture("service-remote-pause", false, false);
+    let crash = Json::object([
+        ("version", Json::Int(1)),
+        ("stage", Json::from("live_replaced")),
+        ("recovery_needed", Json::Bool(false)),
+        ("hashes", Json::Object(Vec::new())),
+        ("history", Json::Array(Vec::new())),
+    ]);
+    fs::write(
+        journal_path(&fixture.store),
+        crash.to_bytes().expect("crash journal bytes"),
+    )
+    .expect("write crash journal");
+    let service_clock = FakeClock::new(1_700_000_000);
+    let mut service = Service::with_ports(Ports {
+        clock: Box::new(service_clock),
+        files: Box::new(FakeFiles::new()),
+        process: Box::new(FakeProcess::new(false)),
+        http: Box::new(FakeHttp::new()),
+        orca: Box::new(FakeOrcaRead::new()),
+        ui: Box::new(FakeUi::new()),
+    })
+    .with_store(fixture.store.clone());
+    assert!(service.recovery_needed());
+    assert!(service.remote_input_paused());
+    assert!(service.continuation_paused());
+    for (method, args) in [
+        ("switch", vec![Json::from("b@example.com")]),
+        ("relay", vec![Json::from("b@example.com")]),
+        (
+            "retry_resume_task",
+            vec![
+                Json::from("rev-1"),
+                Json::from("01234567-89ab-cdef-0123-456789abcdef"),
+                Json::Bool(true),
+            ],
+        ),
+        ("remote_connection", Vec::new()),
+    ] {
+        let result = service.dispatch(method, &args).expect("paused dispatch");
+        assert_eq!(result.bool_at("ok"), Some(false), "{method}");
+        assert_eq!(
+            result.str_at("code"),
+            Some("remote_input_paused"),
+            "{method}"
+        );
+        assert!(result
+            .str_at("error")
+            .is_some_and(|message| message.contains("暂停")));
+    }
+    assert!(continuation_switches(&fixture.store).is_empty());
+    let read = service
+        .dispatch("get_data", &[Json::Bool(false)])
+        .expect("read dispatch");
+    assert!(matches!(read, Json::Object(_)));
+}
+
+#[test]
+fn native_cli_timeout_cleans_up_pipe_holding_descendant() {
+    let dir = TestDir::new("cli-timeout-tree");
+    let script = dir.path().join("spawn-tree.cmd");
+    let start_marker = dir.path().join("start_marker.txt");
+    let after_marker = dir.path().join("after_marker.txt");
+    let body = concat!(
+        "@echo off\r\n",
+        "cd /d \"%~dp0\"\r\n",
+        "start \"\" /b cmd.exe /c \"echo started>start_marker.txt & ping -n 3 127.0.0.1 >nul & echo alive>after_marker.txt\"\r\n",
+        "ping -n 30 127.0.0.1 >nul\r\n"
+    );
+    fs::write(&script, body).expect("write helper script");
+    let comspec = std::env::var_os("ComSpec")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+    let cli = NativeOrcaCli {
+        program: comspec,
+        timeout_ms: 1000,
+    };
+    let script_text = script.to_string_lossy().into_owned();
+    let script_arg = script_text
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&script_text)
+        .to_owned();
+    let started = Instant::now();
+    let failure = cli
+        .run(&["/c", &script_arg])
+        .expect_err("spawned helper must time out");
+    let elapsed = started.elapsed();
+    assert_eq!(failure.kind, CliFailureKind::Timeout, "{failure:?}");
+    assert!(failure.timed_out);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "timeout did not return promptly: {elapsed:?}"
+    );
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(
+        start_marker.is_file(),
+        "descendant never started, test did not exercise cleanup"
+    );
+    assert!(
+        !after_marker.is_file(),
+        "pipe-holding descendant survived CLI timeout cleanup"
+    );
+}
+
+#[test]
+fn native_cli_normal_exit_returns_reply_without_timeout() {
+    let dir = TestDir::new("cli-normal");
+    let script = dir.path().join("normal.cmd");
+    fs::write(&script, "@echo off\r\necho {\"ok\":true}\r\n").expect("write script");
+    let comspec = std::env::var_os("ComSpec")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+    let cli = NativeOrcaCli {
+        program: comspec,
+        timeout_ms: 3000,
+    };
+    let script_text = script.to_string_lossy().into_owned();
+    let script_arg = script_text
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&script_text)
+        .to_owned();
+    let started = Instant::now();
+    let reply = cli.run(&["/c", &script_arg]).expect("normal CLI output");
+    assert_eq!(reply.bool_at("ok"), Some(true));
+    assert!(started.elapsed() < Duration::from_secs(2));
 }

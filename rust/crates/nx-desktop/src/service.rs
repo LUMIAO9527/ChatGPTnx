@@ -66,6 +66,75 @@ pub const IMPLEMENTED_METHODS: &[&str] = &[
     "clear_resume_history",
 ];
 
+/// Bridge API actions that drive remote control or mutate the live session /
+/// account state. They are rejected while the remote-input pause gate is set.
+const REMOTE_CONTROL_METHODS: &[&str] = &[
+    "refresh",
+    "refresh_one",
+    "switch",
+    "relay",
+    "remove",
+    "retry_resume_task",
+    "open_resume_task",
+    "mark_resume_seen",
+    "clear_resume_history",
+    "consume_reset",
+    "adopt_current",
+    "choose_program_folder",
+    "keep_current_location",
+    "install_location",
+    "add_start",
+    "add_cancel",
+    "add_finish",
+    "reauth_start",
+    "reauth_cancel",
+    "reauth_finish",
+    "vault_import",
+    "vault_save",
+    "vault_forget",
+    "vault_fill_apply",
+    "vault_open_exchange",
+    "authenticator_preview",
+    "authenticator_commit",
+    "authenticator_cancel",
+    "authenticator_choose",
+    "mfa_preview",
+    "mfa_choose",
+    "mfa_clipboard",
+    "mfa_commit",
+    "mfa_cancel",
+    "copy_text",
+    "check_update",
+    "download_update",
+    "cancel_update_download",
+    "install_update",
+    "backup_unlock",
+    "backup_clear",
+    "backup_import",
+    "backup_export",
+    "credential_import_choose",
+    "credential_import_save",
+    "credential_import_clear",
+    "account_export_credential",
+    "account_copy_login",
+    "account_save_login",
+    "account_import_login",
+    "account_import_credential",
+    "uninstall_app",
+    "set_account_hotkey",
+    "set_relay_pick",
+    "cancel_relay_pick",
+    "set_auto_relay_account",
+    "set_early_anchor_account",
+    "set_preferences",
+    "remote_connection",
+    "launch_chatgpt",
+    "update_account_meta",
+    "set_account_meta",
+    "restore",
+    "refresh_usage_scope",
+];
+
 pub const MAX_TRACKED_OPERATIONS: usize = 256;
 pub const OPERATION_TTL_MS: u64 = 15 * 60 * 1000;
 
@@ -308,6 +377,7 @@ impl Service {
         self.quota_state = Some(QuotaState::new(store.clone()));
         self.recovery_needed = account_switch::journal_requires_recovery(&store).unwrap_or(true);
         self.pauses.set_continuation_paused(self.recovery_needed);
+        self.pauses.set_remote_input_paused(self.recovery_needed);
         self.store = Some(store);
         self
     }
@@ -773,6 +843,9 @@ impl Service {
 
     /// Dispatch one allow-listed method with already-resolved positional args.
     pub fn dispatch(&mut self, method: &str, args: &[Json]) -> Result<Json, CommandError> {
+        if REMOTE_CONTROL_METHODS.contains(&method) && self.remote_input_gate().is_err() {
+            return Ok(Self::remote_input_paused_result());
+        }
         match method {
             "get_data" => {
                 let initial = match args.first() {
@@ -839,6 +912,14 @@ impl Service {
         Json::object([
             ("ok", Json::Bool(false)),
             ("error", Json::from("账号库不可用")),
+        ])
+    }
+
+    fn remote_input_paused_result() -> Json {
+        Json::object([
+            ("ok", Json::Bool(false)),
+            ("error", Json::from("账号切换或恢复期间已暂停远程控制")),
+            ("code", Json::from("remote_input_paused")),
         ])
     }
 
@@ -1344,6 +1425,7 @@ impl Service {
         {
             self.recovery_needed = true;
             self.pauses.set_continuation_paused(true);
+            self.pauses.set_remote_input_paused(true);
             return Json::object([
                 ("ok", Json::Bool(false)),
                 (
@@ -1387,6 +1469,7 @@ impl Service {
                 if recovery {
                     self.recovery_needed = true;
                     self.pauses.set_continuation_paused(true);
+                    self.pauses.set_remote_input_paused(true);
                 } else {
                     self.pauses.set_continuation_paused(false);
                 }
