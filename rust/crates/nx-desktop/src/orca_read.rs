@@ -548,9 +548,12 @@ pub struct SubmissionBinding {
     pub owner_start_ms: Option<i64>,
     pub launched_fence: Option<i64>,
     pub system_route: bool,
+    pub provider_change_pending: bool,
     pub retired_owner: Option<i64>,
     pub latest_submission: bool,
     pub first_submission_ms: Option<i64>,
+    pub submitted_ms: Option<i64>,
+    pub ordinal: i64,
     pub native_turn: Option<String>,
     pub native_continue_pending: bool,
     pub cancelled_turn: Option<String>,
@@ -559,6 +562,7 @@ pub struct SubmissionBinding {
 /// Evidence that a submitted/queued Orca message produced a new turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceiptEvidence {
+    pub other_provider: bool,
     pub withdrawn: bool,
     pub consumed: bool,
     pub turn_id: Option<String>,
@@ -2296,6 +2300,7 @@ impl OrcaRead {
                 session,
                 "SELECT a.session_id AS session_id, a.epoch AS epoch, \
                  a.dispatch_fence AS dispatch_fence, r.record_json AS record_json, \
+                 a.submitted_at AS submitted_ms, a.ordinal AS attempt_ordinal, \
                  (SELECT MIN(old.submitted_at) FROM journal_submission_attempts old \
                   WHERE old.session_id=a.session_id AND old.epoch=a.epoch AND old.dispatch_fence=a.dispatch_fence \
                   AND old.codex_thread_id=a.codex_thread_id AND old.dispatch_state='accepted' AND old.current=1) AS first_submission_ms, \
@@ -2400,6 +2405,9 @@ impl OrcaRead {
             unreconciled,
             owner_start_ms,
             launched_fence,
+            provider_change_pending: record
+                .get("stagedTargetSelection")
+                .is_some_and(|v| !v.is_null() && v.str_at("agent") != Some("codex")),
             system_route: record
                 .get("launchedAccount")
                 .and_then(|a| a.str_at("route"))
@@ -2413,6 +2421,8 @@ impl OrcaRead {
                 .and_then(|e| e.int_at("ownerFence")),
             latest_submission: row.int("latest_submission") == Some(1),
             first_submission_ms: row.int("first_submission_ms"),
+            submitted_ms: row.int("submitted_ms"),
+            ordinal: row.int("attempt_ordinal").unwrap_or(-1),
             native_turn: record
                 .get("usageLimitContinue")
                 .and_then(|v| v.str_at("turnItemId"))
@@ -2484,9 +2494,9 @@ impl OrcaRead {
                 session,
                 &format!(
                     "SELECT message_id AS message_id, {attempt_payload} AS payload_json, \
-                     codex_turn_id AS codex_turn_id, dispatch_fence AS dispatch_fence \
+                     codex_thread_id AS thread_id, codex_turn_id AS codex_turn_id, dispatch_fence AS dispatch_fence \
                      FROM journal_submission_attempts \
-                     WHERE session_id=?1 AND epoch=?2 AND codex_thread_id=?3 \
+                     WHERE session_id=?1 AND epoch=?2 AND (codex_thread_id=?3 OR codex_thread_id IS NULL) \
                        AND current=1 AND dispatch_state='accepted'"
                 ),
                 &[
@@ -2496,6 +2506,7 @@ impl OrcaRead {
                 ],
             )?;
             let mut matched: BTreeSet<(String, i64)> = BTreeSet::new();
+            let mut other_provider=false;
             let cards_present = !card_rows.is_empty();
             for row in &attempts {
                 let message_id = row.str("message_id").unwrap_or("");
@@ -2519,11 +2530,15 @@ impl OrcaRead {
                 {
                     continue;
                 }
+                if payload.get_path(&["targetSelection","agent"]).and_then(Json::as_str).is_some_and(|v|!v.is_empty()&&v!="codex"){
+                 other_provider=true;continue
+                }
+                if row.str("thread_id")!=Some(thread_id){continue}
                 let turn = row.str("codex_turn_id").unwrap_or("").to_owned();
                 let fence = row.int("dispatch_fence").unwrap_or(0);
                 matched.insert((turn, fence));
             }
-            if matched.len() > 1 {
+            if matched.len() > 1 || other_provider&&!matched.is_empty() {
                 return Err(OrcaReadError::Ambiguous(
                     "multiple receipt survivors".to_owned(),
                 ));
@@ -2534,6 +2549,7 @@ impl OrcaRead {
                 None => (None, None),
             };
             Ok(ReceiptEvidence {
+                other_provider,
                 withdrawn,
                 consumed,
                 turn_id,

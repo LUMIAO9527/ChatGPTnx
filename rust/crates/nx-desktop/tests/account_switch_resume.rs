@@ -4736,3 +4736,277 @@ fn native_archive_replays_interrupted_move() {
     assert!(!removed.exists() && !path.exists());
     assert_eq!(f.store.read_accounts().unwrap().len(), 2);
 }
+
+#[test]
+fn pending_provider_switch_blocks_automatic_bot_send() {
+    let f = ResumeFixture::new("provider-stage", false);
+    f.switched_bot(false);
+    f.retire_bot(10);
+    f.db.exec("UPDATE agent_session_records SET record_json=json_set(record_json,'$.stagedTargetSelection',json_object('agent','antigravity'));");
+    let reader = f.reader();
+    let cli = FakeCli::new(&f.session_id, &f.epoch);
+    let clock = FakeClock::new(1700000000);
+    let d = ResumeDispatcher::new(&reader, &cli, &clock, &f.continuation_dir, &f.codex_home);
+    let opts = ResumeDispatchOptions::default();
+    let result = d.poll_switched_bots("continue", &opts).unwrap();
+    assert_eq!(result[0].reason.as_deref(), Some("orca_provider_changed"));
+    assert!(cli.send_calls().is_empty());
+}
+#[test]
+fn foreign_provider_receipt_retires_only_exact_operation() {
+    let f = ResumeFixture::new("provider-receipt", false);
+    f.switched_bot(false);
+    f.retire_bot(10);
+    let reader = f.reader();
+    let cli = FakeCli::new(&f.session_id, &f.epoch);
+    let clock = FakeClock::new(1700000000);
+    let d = ResumeDispatcher::new(&reader, &cli, &clock, &f.continuation_dir, &f.codex_home);
+    let poll = || {
+        d.poll_switched_bots("continue", &ResumeDispatchOptions::default())
+            .unwrap()
+    };
+    assert!(matches!(poll()[0].status, DispatchStatus::Sent { .. }));
+    insert_attempt(
+        &f.db,
+        &f.session_id,
+        &f.epoch,
+        &f.thread_id,
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "other-op",
+        12,
+    );
+    f.db.exec("UPDATE journal_submission_attempts SET codex_thread_id=NULL,codex_turn_id=NULL,payload_json=json_object('targetSelection',json_object('agent','antigravity')) WHERE message_id='other-op'");
+    assert!(matches!(poll()[0].status, DispatchStatus::Sent { .. }));
+    f.db.exec("UPDATE journal_submission_attempts SET message_id='op-default' WHERE message_id='other-op'");
+    assert_eq!(poll()[0].reason.as_deref(), Some("orca_provider_changed"));
+    assert!(poll().is_empty());
+    assert_eq!(cli.send_calls().len(), 1);
+}
+#[test]
+fn retired_bot_recovers_across_contiguous_switches_only_with_exact_legacy_receipt() {
+    for scenario in [
+        "ok",
+        "gap",
+        "missing",
+        "cancelled",
+        "paused",
+        "no_original",
+        "wrong_order",
+        "malformed",
+        "equal",
+    ] {
+        let f = ResumeFixture::new("bot-legacy-chain", false);
+        let commit = f.switched_bot(false);
+        f.retire_bot(10);
+        f.db.exec("UPDATE journal_submission_attempts SET ordinal=3 WHERE message_id='orig'");
+        insert_attempt(
+            &f.db,
+            &f.session_id,
+            &f.epoch,
+            &f.thread_id,
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "previous-op",
+            10,
+        );
+        if scenario != "no_original" {
+            insert_attempt(
+                &f.db,
+                &f.session_id,
+                &f.epoch,
+                &f.thread_id,
+                "12345678-1234-1234-1234-123456789012",
+                "old-origin",
+                10,
+            );
+            f.db.exec(
+                "UPDATE journal_submission_attempts SET ordinal=1 WHERE message_id='old-origin'",
+            );
+            if scenario == "wrong_order" {
+                f.db.exec("UPDATE journal_submission_attempts SET ordinal=0 WHERE message_id='previous-op'");
+            }
+        }
+        let mut store = ContinuationStore::open(&f.continuation_dir, 1700000000.).unwrap();
+        store
+            .transaction(1700000000., |s| -> Result<(), ContinuationError> {
+                let mut old = s.work_rows().pop().unwrap();
+                old.set("turn_id", "12345678-1234-1234-1234-123456789012".into());
+                old.set("state", "failed".into());
+                old.set("channel", "orca".into());
+                old.set("unresolved", true.into());
+                old.set("paused", (scenario == "paused").into());
+                old.set(
+                    "receipt",
+                    Json::object([
+                        ("request", "original-request".into()),
+                        (
+                            "operation",
+                            if scenario == "missing" {
+                                "absent"
+                            } else {
+                                "previous-op"
+                            }
+                            .into(),
+                        ),
+                        ("queued", false.into()),
+                        (
+                            "binding",
+                            Json::object([
+                                ("session", Json::from(&f.session_id)),
+                                ("epoch", Json::from(&f.epoch)),
+                                ("role", "local_bot_home".into()),
+                                ("runtime", 10.into()),
+                            ]),
+                        ),
+                    ]),
+                );
+                assert!(s.append(&mut old, AppendMode::Claim, 1700000000.)?);
+                replace_work_row(s, &f.thread_id, old);
+                let mut chain = nx_continuation::SwitchFact::from_switches(&s.data);
+                let mut prior = chain[0].clone();
+                prior.target = chain[0].origin.clone();
+                prior.origin = "c@example.com".into();
+                prior.operation_id = "prior".into();
+                prior.commit_fence = if scenario == "equal" {
+                    1700000000000
+                } else {
+                    commit - 2000
+                };
+                prior.switch_at = prior.commit_fence as f64 / 1000.;
+                prior.enabled = scenario != "cancelled";
+                prior.target_auth_sha = if scenario == "gap" {
+                    "c".repeat(64)
+                } else {
+                    chain[0].origin_auth_sha.clone()
+                };
+                prior.origin_auth_sha = "d".repeat(64);
+                chain.insert(0, prior);
+                s.data.set(
+                    "switches",
+                    Json::Array({
+                        let mut list: Vec<_> = chain.iter().map(|f| f.to_json()).collect();
+                        if scenario == "malformed" {
+                            list.insert(1, Json::Null)
+                        }
+                        list
+                    }),
+                );
+                Ok(())
+            })
+            .unwrap();
+        let reader = f.reader();
+        let cli = FakeCli::new(&f.session_id, &f.epoch);
+        let clock = FakeClock::new(1700000000);
+        let d = ResumeDispatcher::new(&reader, &cli, &clock, &f.continuation_dir, &f.codex_home);
+        let opts = ResumeDispatchOptions::default();
+        let expected = usize::from(scenario == "ok");
+        assert_eq!(
+            d.discover_switched_bots(&opts).unwrap(),
+            expected,
+            "{scenario}"
+        );
+        d.poll_switched_bots("continue", &opts).unwrap();
+        d.poll_switched_bots("continue", &opts).unwrap();
+        assert_eq!(cli.send_calls().len(), expected, "{scenario}");
+    }
+}
+
+#[test]
+fn provider_change_during_last_placement_check_aborts_claim() {
+    struct Flip<'a>(&'a FakeCli, &'a TestDb, std::cell::Cell<usize>);
+    impl OrcaCliRunner for Flip<'_> {
+        fn run(&self, args: &[&str]) -> Result<Json, CliFailure> {
+            let result = self.0.run(args);
+            if args.starts_with(&["agent", "show"]) {
+                self.2.set(self.2.get() + 1);
+                if self.2.get() == 2 {
+                    self.1.exec("UPDATE agent_session_records SET record_json=json_set(record_json,'$.stagedTargetSelection',json_object('agent','antigravity'));");
+                }
+            }
+            result
+        }
+    }
+    let f = ResumeFixture::new("provider-last", false);
+    f.switched_bot(false);
+    f.retire_bot(10);
+    let reader = f.reader();
+    let cli = FakeCli::new(&f.session_id, &f.epoch);
+    let clock = FakeClock::new(1700000000);
+    let flip = Flip(&cli, &f.db, std::cell::Cell::new(0));
+    let d = ResumeDispatcher::new(&reader, &flip, &clock, &f.continuation_dir, &f.codex_home);
+    let outcomes = d
+        .poll_switched_bots("continue", &ResumeDispatchOptions::default())
+        .unwrap();
+    assert_eq!(outcomes[0].reason.as_deref(), Some("orca_provider_changed"));
+    assert!(cli.send_calls().is_empty());
+}
+
+#[test]
+fn ordinary_bot_send_can_release_verified_old_process_without_duplicate() {
+    check_lazy_handoff(false);
+}
+#[test]
+fn lazy_handoff_cannot_credit_a_later_switch() {
+    check_lazy_handoff(true);
+}
+fn check_lazy_handoff(superseded: bool) {
+    let f = ResumeFixture::new("bot-lazy-handoff", false);
+    let commit = f.switched_bot(true);
+    let mut store = ContinuationStore::open(&f.continuation_dir, 1700000000.).unwrap();
+    store
+        .transaction(1700000000., |s| -> Result<(), ContinuationError> {
+            s.data.set("work", Json::Object(vec![]));
+            Ok(())
+        })
+        .unwrap();
+    let reader = f.reader();
+    let cli = FakeCli::new(&f.session_id, &f.epoch);
+    let clock = FakeClock::new(1700000000);
+    let d = ResumeDispatcher::new(&reader, &cli, &clock, &f.continuation_dir, &f.codex_home);
+    let opts = ResumeDispatchOptions::default();
+    assert_eq!(d.discover_switched_bots(&opts).unwrap(), 1);
+    let poll = || d.poll_switched_bots("continue", &opts).unwrap();
+    assert!(matches!(poll()[0].status, DispatchStatus::Sent { .. }));
+    assert_eq!(cli.send_calls().len(), 1);
+    insert_attempt(
+        &f.db,
+        &f.session_id,
+        &f.epoch,
+        &f.thread_id,
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "op-default",
+        12,
+    );
+    f.db.exec(&format!("UPDATE journal_submission_attempts SET submitted_at={} WHERE message_id='op-default';UPDATE agent_session_records SET record_json=json_set(record_json,'$.lease.runtimeFence',12,'$.launchedAccount.fence',12)",commit+2));
+    assert!(!poll()
+        .iter()
+        .any(|o| matches!(o.status, DispatchStatus::Done { .. })));
+    f.db.exec(&format!("UPDATE agent_session_records SET record_json=json_set(record_json,'$.lease.ownerProcess.processStartTimeMs',{})",commit+1));
+    if superseded {
+        store
+            .transaction(1700000000., |s| -> Result<(), ContinuationError> {
+                let mut facts = nx_continuation::SwitchFact::from_switches(&s.data);
+                let mut next = facts[0].clone();
+                next.operation_id = "switch-2".into();
+                next.commit_fence += 1;
+                next.target = "c@example.com".into();
+                facts.push(next);
+                s.data.set(
+                    "switches",
+                    Json::Array(facts.iter().map(|f| f.to_json()).collect()),
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(poll()[0].status, DispatchStatus::Blocked { .. }));
+        let row = read_work_row(&f.continuation_dir, &f.thread_id);
+        assert_eq!(row.str_at("state"), Some("retired"));
+        assert_eq!(
+            row.str_at("linked"),
+            Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        );
+    } else {
+        assert!(matches!(poll()[0].status, DispatchStatus::Done { .. }));
+    }
+    assert!(poll().is_empty());
+    assert_eq!(cli.send_calls().len(), 1);
+}

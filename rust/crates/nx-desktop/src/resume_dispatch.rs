@@ -858,6 +858,85 @@ impl<'a> ResumeDispatcher<'a> {
         }
     }
 
+    // 2.3 stored the session and runtime under different keys and could
+    // time out after admission. Never retry that operation. Only archive it
+    // when its exact receipt led to a distinct, earlier accepted turn.
+    fn prior_admission(
+        &self,
+        store: &ContinuationStore,
+        old: &Json,
+        head: &SubmissionBinding,
+    ) -> Option<String> {
+        if old.str_at("state") != Some("failed")
+            || old.bool_at("unresolved") != Some(true)
+            || old.str_at("orca_role") != Some("local_bot_home")
+            || old.str_at("route") != Some("orca")
+            || old.str_at("channel") != Some("orca")
+            || old.get("request_id").is_some_and(Json::truthy)
+            || exact_ledger_claim(&store.ledger_path, old)
+                .ok()
+                .flatten()?
+                .is_empty()
+        {
+            return None;
+        }
+        let receipt = old.get("receipt")?;
+        let saved = receipt.get("binding")?;
+        let thread = old.str_at("thread_id")?;
+        let op = receipt.str_at("operation")?;
+        if saved.str_at("session")? != head.session_id
+            || saved.str_at("epoch")? != head.epoch
+            || saved.str_at("role")? != "local_bot_home"
+            || op.is_empty()
+            || receipt.str_at("request")?.is_empty()
+        {
+            return None;
+        }
+        let proof = self
+            .reader
+            .receipt_evidence(
+                &head.session_id,
+                &head.epoch,
+                thread,
+                op,
+                receipt.bool_at("queued")?,
+            )
+            .ok()?;
+        let turn = proof.turn_id?;
+        if proof.other_provider
+            || proof.withdrawn
+            || !valid_thread_id(&turn)
+            || old.str_at("turn_id")? == turn
+        {
+            return None;
+        }
+        let linked = self
+            .reader
+            .submission_binding(thread, &turn, None, Some(&self.codex_home))
+            .ok()?;
+        let original = self
+            .reader
+            .submission_binding(thread, old.str_at("turn_id")?, None, Some(&self.codex_home))
+            .ok()?;
+        if original.session_id != head.session_id
+            || original.epoch != head.epoch
+            || original.ordinal < 0
+            || original.ordinal >= linked.ordinal
+            || !original.system_route
+            || original.fence > linked.fence
+            || linked.session_id != head.session_id
+            || linked.epoch != head.epoch
+            || linked.ordinal < 0
+            || linked.ordinal >= head.ordinal
+            || !linked.system_route
+            || linked.fence != proof.fence?
+            || linked.fence < saved.int_at("runtime")?
+        {
+            return None;
+        }
+        Some(turn)
+    }
+
     /// A switch can finish before the ordinary history scan sees a bot's
     /// usage-limit status. Recover the exact cut while its old owner is live.
     pub fn discover_switched_bots(
@@ -901,10 +980,7 @@ impl<'a> ResumeDispatcher<'a> {
         };
         let mut added = 0;
         for (id, thread, turn) in self.reader.bot_heads().map_err(map_read_error)? {
-            if !valid_thread_id(&thread)
-                || !valid_thread_id(&turn)
-                || Self::find_row(&store, &thread).is_some_and(|old| !replaceable(&old, &turn))
-            {
+            if !valid_thread_id(&thread) || !valid_thread_id(&turn) {
                 continue;
             }
             let Ok(b) =
@@ -915,6 +991,7 @@ impl<'a> ResumeDispatcher<'a> {
             };
             if b.session_id != id
                 || !b.latest_submission
+                || b.provider_change_pending
                 || !b.system_route
                 || b.role != "local_bot_home"
                 || b.asleep
@@ -932,6 +1009,23 @@ impl<'a> ResumeDispatcher<'a> {
                 || b.cancelled_turn.as_deref() == Some(&cut.turn_item_id)
             {
                 continue;
+            }
+            let previous = Self::find_row(&store, &thread);
+            let mut linked = None;
+            if let Some(old) = &previous {
+                if old.str_at("turn_id") == Some(&turn)
+                    || ["hidden", "paused"]
+                        .iter()
+                        .any(|k| old.get(k).is_some_and(Json::truthy))
+                {
+                    continue;
+                }
+                if !replaceable(old, &turn) {
+                    linked = self.prior_admission(&store, old, &b);
+                    if linked.is_none() {
+                        continue;
+                    }
+                }
             }
             let mut row = Json::object([
                 ("thread_id", Json::from(&thread)),
@@ -953,7 +1047,7 @@ impl<'a> ResumeDispatcher<'a> {
             let Ok(Some(owner)) = self.reader.owner_evidence(&self.codex_home, &row) else {
                 continue;
             };
-            if Self::retired_origin(&b, &switches) {
+            if Self::retired_origin(&b, &switches, &store.data) {
                 row.set("retired_orca_fence", Json::Int(b.fence));
                 row.set("retired_orca_session", Json::from(&b.session_id));
                 row.set("retired_orca_epoch", Json::from(&b.epoch));
@@ -985,9 +1079,23 @@ impl<'a> ResumeDispatcher<'a> {
                     {
                         return Ok(false);
                     }
-                    if let Some(old) = Self::find_row(s, &thread) {
-                        if !replaceable(&old, &turn) {
-                            return Ok(false);
+                    if Self::find_row(s, &thread) != previous {
+                        return Ok(false);
+                    }
+                    if let Some(mut old) = previous {
+                        if let Some(link) = linked {
+                            if exact_ledger_claim(&s.ledger_path, &old)
+                                .ok()
+                                .flatten()
+                                .is_none()
+                            {
+                                return Ok(false);
+                            }
+                            old.set("state", "retired".into());
+                            old.set("linked", link.into());
+                            old.set("unresolved", false.into());
+                            old.set("reason", "orca_prior_admission".into());
+                            old.set("note", "原请求已受理，后续已有新轮次".into());
                         }
                         let Some(Json::Array(history)) = s.data.get_mut("history") else {
                             return Ok(false);
@@ -1009,6 +1117,7 @@ impl<'a> ResumeDispatcher<'a> {
         &self,
         store: &mut ContinuationStore,
         row: &Json,
+        fact: &nx_continuation::SwitchFact,
     ) -> Result<Option<DispatchOutcome>, ResumeError> {
         let Some(receipt) = row.get("receipt") else {
             return Ok(None);
@@ -1041,7 +1150,19 @@ impl<'a> ResumeDispatcher<'a> {
             .reader
             .receipt_evidence(session, epoch, thread, op, queued)
             .map_err(map_read_error)?;
-        let (status, changes) = if evidence.withdrawn {
+        let (status, changes) = if evidence.other_provider {
+            (
+                DispatchStatus::Blocked {
+                    reason: "orca_provider_changed".into(),
+                },
+                Json::object([
+                    ("state", "retired".into()),
+                    ("reason", "orca_provider_changed".into()),
+                    ("note", "Orca 已交给其他模型，不再重复发送".into()),
+                    ("unresolved", false.into()),
+                ]),
+            )
+        } else if evidence.withdrawn {
             (
                 DispatchStatus::Failed {
                     reason: "orca_cancelled".into(),
@@ -1058,6 +1179,31 @@ impl<'a> ResumeDispatcher<'a> {
                 || fence <= original
             {
                 return Ok(None);
+            }
+            if row.int_at("commit_fence") != Some(fact.commit_fence)
+                || row.str_at("target_auth_sha") != Some(fact.target_auth_sha.as_str())
+                || row.str_at("target") != Some(fact.target.as_str())
+                || row.str_at("operation_id") != Some(fact.operation_id.as_str())
+            {
+                let mut outcome = DispatchOutcome::new(DispatchStatus::Blocked {
+                    reason: "orca_switch_changed".into(),
+                });
+                outcome.row = self.commit_row(
+                    store,
+                    thread,
+                    rev,
+                    Some(claim),
+                    Json::object([
+                        ("state", Json::from("retired")),
+                        ("linked", Json::from(turn)),
+                        ("reason", Json::from("orca_switch_changed")),
+                        (
+                            "note",
+                            Json::from("Orca 已受理，账号已再次切换，请核对原轮次"),
+                        ),
+                    ]),
+                )?;
+                return Ok(Some(outcome));
             }
             let b = self
                 .reader
@@ -1101,6 +1247,19 @@ impl<'a> ResumeDispatcher<'a> {
                     ]),
                 )?;
                 return Ok(Some(outcome));
+            }
+            if row.bool_at("verify_new_owner") == Some(true) {
+                let Some(commit) = row.int_at("commit_fence") else {
+                    return Ok(None);
+                };
+                if b.claim_status.as_deref() != Some("live")
+                    || b.runtime_fence != Some(fence)
+                    || b.launched_fence != Some(fence)
+                    || b.owner_start_ms.is_none_or(|ms| ms <= commit)
+                    || b.submitted_ms.is_none_or(|ms| ms <= commit)
+                {
+                    return Ok(None);
+                }
             }
             (
                 DispatchStatus::Done {
@@ -1153,7 +1312,7 @@ impl<'a> ResumeDispatcher<'a> {
                     Some("local_bot_home" | "bot_thread")
                 )
             {
-                if let Some(outcome) = self.reconcile_bot_receipt(&mut store, &row)? {
+                if let Some(outcome) = self.reconcile_bot_receipt(&mut store, &row, &fact)? {
                     results.push(outcome)
                 }
                 continue;
@@ -1362,15 +1521,53 @@ impl<'a> ResumeDispatcher<'a> {
 
     // Accepted work under the same lease proves that it was already in use
     // before the switch. Require matching exit evidence on every read.
-    fn retired_origin(b: &SubmissionBinding, switches: &[nx_continuation::SwitchFact]) -> bool {
+    fn retired_origin(
+        b: &SubmissionBinding,
+        switches: &[nx_continuation::SwitchFact],
+        data: &Json,
+    ) -> bool {
+        if data
+            .get("switches")
+            .and_then(Json::as_array)
+            .is_none_or(|raw| raw.len() != switches.len())
+            || switches
+                .windows(2)
+                .any(|w| w[0].commit_fence >= w[1].commit_fence)
+        {
+            return false;
+        }
         let Some(last) = switches.last() else {
             return false;
         };
-        let lower = switches
-            .iter()
-            .rev()
-            .nth(1)
-            .map_or(1_000_000_000_000, |x| x.commit_fence);
+        let (Some(first), Some(submitted)) = (b.first_submission_ms, b.submitted_ms) else {
+            return false;
+        };
+        if first <= 1_000_000_000_000
+            || submitted < first
+            || submitted >= last.commit_fence
+            || switches
+                .iter()
+                .any(|f| f.commit_fence == first || f.commit_fence == submitted)
+        {
+            return false;
+        }
+        let Some(pos) = switches.iter().position(|f| f.commit_fence > first) else {
+            return false;
+        };
+        let chain = &switches[pos..];
+        if chain[0].origin == last.target
+            || chain
+                .iter()
+                .any(|f| !f.enabled || f.operation_id.is_empty())
+            || chain.windows(2).any(|w| {
+                w[0].commit_fence >= w[1].commit_fence
+                    || w[0].target != w[1].origin
+                    || w[0].target_auth_sha.is_empty()
+                    || w[0].target_auth_sha != w[1].origin_auth_sha
+            })
+        {
+            return false;
+        }
         b.system_route
             && b.unreconciled == Some(false)
             && b.fence > 0
@@ -1378,11 +1575,45 @@ impl<'a> ResumeDispatcher<'a> {
             && b.retired_owner == Some(b.fence)
             && b.runtime_fence.is_some_and(|n| n > b.fence)
             && b.launched_fence == Some(b.fence)
-            && b.first_submission_ms
-                .is_some_and(|ms| lower < ms && ms < last.commit_fence)
+    }
+
+    // Orca can keep an idle app-server until the next normal admission.
+    // Only the exact journal-proven limit cut may request that handoff.
+    // Successful delivery still requires a new process after the commit.
+    fn handoff_on_send(row: &Json, b: &SubmissionBinding) -> bool {
+        let (Some(saved), Some(start), Some(commit), Some(submitted)) = (
+            row.get("prior_orca_owner"),
+            b.owner_start_ms,
+            row.int_at("commit_fence"),
+            b.submitted_ms,
+        ) else {
+            return false;
+        };
+        b.role == "local_bot_home"
+            && b.latest_submission
+            && b.system_route
+            && !b.provider_change_pending
+            && b.claim_status.as_deref() == Some("live")
+            && b.unreconciled == Some(false)
+            && b.runtime_fence == Some(b.fence)
+            && b.launched_fence == Some(b.fence)
+            && b.fence > 0
+            && start <= submitted
+            && submitted < commit
+            && row.bool_at("require_target_owner") == Some(true)
+            && row.str_at("failure_kind") == Some("usage_limit")
+            && row.str_at("orca_turn_item").is_some_and(|v| !v.is_empty())
+            && row.int_at("orca_reset_ms").is_some_and(|ms| ms > commit)
+            && saved == &Self::owner_snapshot(row, b, start, commit)
     }
 
     fn check_runtime(row: &Json, binding: &SubmissionBinding) -> Result<(), ResumeError> {
+        if binding.provider_change_pending {
+            return Err(ResumeError::new(
+                "orca_provider_changed",
+                "Orca 下一条消息已选择其他模型",
+            ));
+        }
         if !Self::switched_bot(row, binding) {
             return Ok(());
         }
@@ -1393,8 +1624,9 @@ impl<'a> ResumeDispatcher<'a> {
         if !binding.latest_submission || !binding.system_route || binding.fence <= 0 {
             return Err(ResumeError::new("source_changed", "会话或账号归属已变化"));
         }
-        // The host can report a new system account while an old app-server
-        // remains alive. Only an observed exit or a newer launch can cross it.
+        if Self::handoff_on_send(row, binding) {
+            return Ok(());
+        }
         let fresh = match (binding.claim_status.as_deref(), binding.runtime_fence) {
             (Some("released"), Some(n)) => {
                 n > binding.fence
@@ -1520,7 +1752,7 @@ impl<'a> ResumeDispatcher<'a> {
             && row.int_at("retired_orca_fence") == Some(binding.fence)
             && row.str_at("retired_orca_session") == Some(&binding.session_id)
             && row.str_at("retired_orca_epoch") == Some(&binding.epoch)
-            && Self::retired_origin(binding, &switches)
+            && Self::retired_origin(binding, &switches, &store.data)
         {
             verified = row.clone();
             verified.set("require_target_owner", Json::Bool(false));
@@ -1716,6 +1948,22 @@ impl<'a> ResumeDispatcher<'a> {
         before: &SubmissionBinding,
     ) -> Result<(), ResumeError> {
         self.check_host(row, before)?;
+        let placement = verify_placement(self.runner, before)?;
+        if placement.state != "done" {
+            return Err(ResumeError::new(
+                "orca_state_pending",
+                "等待 Orca 会话转为空闲",
+            ));
+        }
+        self.check_idle_bot(row, before)?;
+        self.final_binding_check(row, before)
+    }
+
+    fn final_binding_check(
+        &self,
+        row: &Json,
+        before: &SubmissionBinding,
+    ) -> Result<(), ResumeError> {
         let thread_id = row.str_at("thread_id").unwrap_or("");
         let turn_id = row.str_at("turn_id").unwrap_or("");
         let after = self
@@ -1752,14 +2000,7 @@ impl<'a> ResumeDispatcher<'a> {
         }
         Self::check_runtime(row, &after)?;
         self.check_credential(row)?;
-        let placement = verify_placement(self.runner, &after)?;
         self.check_idle_bot(row, &after)?;
-        if placement.state != "done" {
-            return Err(ResumeError::new(
-                "orca_state_pending",
-                "等待 Orca 会话转为空闲",
-            ));
-        }
         Ok(())
     }
 
@@ -1768,6 +2009,7 @@ impl<'a> ResumeDispatcher<'a> {
         store: &mut ContinuationStore,
         row: &Json,
         now: f64,
+        verify_new_owner: bool,
     ) -> Result<Option<(Json, String)>, ResumeError> {
         if store.blocked {
             return Err(ResumeError::new(
@@ -1812,6 +2054,7 @@ impl<'a> ResumeDispatcher<'a> {
                 chain.push(Json::from(failure_kind));
                 let changes = Json::object([
                     ("state", Json::from("sending")),
+                    ("verify_new_owner", verify_new_owner.into()),
                     ("reason", Json::Null),
                     ("channel", Json::from("orca")),
                     ("occupied_at", Json::Float(now)),
@@ -1901,6 +2144,9 @@ impl<'a> ResumeDispatcher<'a> {
                 queued,
             )
             .map_err(map_read_error)?;
+        if evidence.other_provider {
+            return Ok(ReceiptObservation::Sent);
+        }
         if evidence.withdrawn {
             return Ok(ReceiptObservation::Revoked("orca_cancelled".to_owned()));
         }
@@ -1969,8 +2215,11 @@ impl<'a> ResumeDispatcher<'a> {
         claimed_claim: &str,
     ) -> Result<DispatchOutcome, ResumeError> {
         let queued = receipt.bool_at("queued") == Some(true);
+        let needs_handoff =
+            row.bool_at("verify_new_owner") == Some(true) || Self::handoff_on_send(row, binding);
         let sent_changes = Json::object([
             ("state", Json::from("sent")),
+            ("verify_new_owner", needs_handoff.into()),
             (
                 "note",
                 Json::from(if queued {
@@ -2002,6 +2251,15 @@ impl<'a> ResumeDispatcher<'a> {
             outcome.receipt = Some(receipt);
             return Ok(outcome);
         };
+        // Use the delayed receipt path for host-driven handoffs. An
+        // immediate CLI acceptance says nothing about the new owner.
+        if needs_handoff {
+            let mut result = DispatchOutcome::new(DispatchStatus::Sent { queued });
+            result.request_id = receipt.str_at("request").map(str::to_owned);
+            result.receipt = Some(receipt);
+            result.row = Some(sent_row);
+            return Ok(result);
+        }
         match self.observe_receipt(binding, &sent_row, &receipt)? {
             ReceiptObservation::Done(turn) => {
                 let done_changes = Json::object([
@@ -2172,6 +2430,7 @@ impl<'a> ResumeDispatcher<'a> {
                 if matches!(
                     error.code.as_str(),
                     "orca_dispatch_unknown"
+                        | "orca_provider_changed"
                         | "orca_new_input"
                         | "user_stop"
                         | "orca_limit_unverified"
@@ -2206,7 +2465,9 @@ impl<'a> ResumeDispatcher<'a> {
                 return Err(error);
             }
         };
-        let Some((claimed_row, claim)) = self.claim(&mut store, &row, now)? else {
+        let Some((claimed_row, claim)) =
+            self.claim(&mut store, &row, now, Self::handoff_on_send(&row, &binding))?
+        else {
             return Ok(DispatchOutcome::new(DispatchStatus::AlreadyClaimed));
         };
         if let Err(error) = self
@@ -2233,6 +2494,21 @@ impl<'a> ResumeDispatcher<'a> {
             return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
                 reason: "stale".to_owned(),
             }));
+        }
+        if Self::switched_bot(&claimed_row, &binding) {
+            if let Err(error) = self.final_binding_check(&claimed_row, &binding) {
+                self.abort_claim(
+                    &mut store,
+                    &thread_id,
+                    claimed_row.str_at("revision").unwrap_or(""),
+                    &claim,
+                    &error.code,
+                    false,
+                )?;
+                return Ok(DispatchOutcome::new(DispatchStatus::Failed {
+                    reason: error.code,
+                }));
+            }
         }
         let args = [
             "agent".to_owned(),
