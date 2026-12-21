@@ -15,6 +15,12 @@ use crate::service::Service;
 use nx_vault::json::Json;
 use std::fmt;
 use std::path::PathBuf;
+#[cfg(windows)]
+mod com;
+#[cfg(windows)]
+mod native;
+#[cfg(windows)]
+mod window;
 
 pub const SYNTHETIC_ORIGIN: &str = "https://panel.invalid";
 pub const SYNTHETIC_URL: &str = "https://panel.invalid/";
@@ -141,6 +147,21 @@ pub trait WebViewHost {
     fn load(&mut self, generation: u64, document: &HostedDocument) -> Result<(), WebViewError>;
     fn run_script(&mut self, script: &str) -> Result<(), WebViewError>;
     fn destroy(&mut self) -> Result<(), WebViewError>;
+
+    fn take_message(&mut self) -> Option<IncomingWebMessage> {
+        None
+    }
+    fn reply(
+        &mut self,
+        _reply: &WebMessageReply,
+        _service: &Service,
+        _method: &str,
+    ) -> Result<(), WebViewError> {
+        Ok(())
+    }
+    fn needs_handshake(&self) -> bool {
+        false
+    }
 
     /// Advance the native window message loop once. Returning `false` means
     /// the loop has exited. Hosts without a loop keep the default.
@@ -390,6 +411,21 @@ pub struct WebViewRuntime<H: WebViewHost> {
 }
 
 impl<H: WebViewHost> WebViewRuntime<H> {
+    fn deliver(&mut self) -> Result<(), WebViewError> {
+        for _ in 0..32 {
+            let Some(request) = self.host.take_message() else {
+                break;
+            };
+            let payload = Json::parse_bytes(&request.payload).ok();
+            let method = payload
+                .as_ref()
+                .and_then(|v| v.str_at("method"))
+                .unwrap_or_default();
+            let reply = self.dispatch_web_message(&request);
+            self.host.reply(&reply, self.bridge.service(), method)?;
+        }
+        Ok(())
+    }
     pub fn start_for_cli(
         &mut self,
         config: &WebViewConfig,
@@ -398,17 +434,32 @@ impl<H: WebViewHost> WebViewRuntime<H> {
         let outcome = (|| {
             self.create(config)?;
             self.navigate_desktop(None)?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while self.host.needs_handshake() {
+                if std::time::Instant::now() >= deadline || !self.host.pump()? {
+                    return Err(WebViewError::new(
+                        "bridge_timeout",
+                        "Desktop panel handshake failed",
+                    ));
+                }
+                self.deliver()?;
+            }
             if let Some(acknowledge) = acknowledge {
                 acknowledge(self.host_mut())
                     .map_err(|error| WebViewError::new("update_ack_failed", error.to_string()))?;
             }
             self.poll_background();
             while self.host.pump()? {
+                self.deliver()?;
+                if self.bridge.service().is_quitting() {
+                    break;
+                }
                 self.poll_background();
             }
             Ok(())
         })();
         let clean = self.bridge.service_mut().shutdown();
+        self.destroy();
         outcome.map(|()| i32::from(!clean))
     }
 
@@ -648,9 +699,8 @@ pub struct WebView2Probe {
     pub runtime_present: bool,
 }
 
-/// Dynamic loader abstraction for WebView2. It never downloads or links an SDK;
-/// it only probes an explicitly named loader DLL with the application/system
-/// search paths and reports what is present.
+/// Prefer a pinned static loader when linked. Explicit DLL probes are
+/// restricted to the application/system search paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DynamicWebView2Loader {
     library_name: String,
@@ -676,18 +726,27 @@ impl DynamicWebView2Loader {
     }
 
     pub fn probe(&self) -> WebView2Probe {
+        #[cfg(nx_static_webview)]
+        if self.library_name == WEBVIEW2_LOADER_DLL {
+            return WebView2Probe {
+                loader_present: true,
+                entrypoint_present: true,
+                runtime_present: webview2_runtime_directory_present(),
+            };
+        }
         let mut probe = probe_dynamic_loader(&self.library_name);
         probe.runtime_present = webview2_runtime_directory_present();
         probe
     }
 }
 
-/// Dynamic WebView2 host stub. Without the pinned SDK headers/static loader
-/// the COM environment cannot be created, so `create` always returns the
-/// explicit `webview2_unavailable` error with the probe detail.
+/// Desktop host with an app-local WebView2 SDK loader.
 pub struct DynamicWebView2Host {
     loader: DynamicWebView2Loader,
     probe: WebView2Probe,
+    #[cfg(windows)]
+    panel: Option<native::Panel>,
+    profile: Option<PathBuf>,
 }
 
 impl Default for DynamicWebView2Host {
@@ -700,13 +759,30 @@ impl DynamicWebView2Host {
     pub fn new() -> Self {
         let loader = DynamicWebView2Loader::default();
         let probe = loader.probe();
-        Self { loader, probe }
+        Self {
+            loader,
+            probe,
+            profile: None,
+            #[cfg(windows)]
+            panel: None,
+        }
     }
 
     pub fn with_loader_name(library_name: impl Into<String>) -> Self {
         let loader = DynamicWebView2Loader::new(library_name);
         let probe = loader.probe();
-        Self { loader, probe }
+        Self {
+            loader,
+            probe,
+            profile: None,
+            #[cfg(windows)]
+            panel: None,
+        }
+    }
+
+    pub fn with_profile(mut self, path: PathBuf) -> Self {
+        self.profile = Some(path);
+        self
     }
 
     pub fn probe(&self) -> WebView2Probe {
@@ -729,27 +805,69 @@ impl WebViewHost for DynamicWebView2Host {
                 self.loader.library_name()
             )));
         }
-        Err(WebViewError::webview2_unavailable(format!(
-            "{} exports {WEBVIEW2_ENVIRONMENT_ENTRY}, but the pinned WebView2 COM host \
-             binding is not linked into this build",
-            self.loader.library_name()
-        )))
+        #[cfg(windows)]
+        {
+            let dir = self.profile.as_deref().ok_or_else(|| {
+                WebViewError::webview2_unavailable("Missing private panel directory")
+            })?;
+            self.panel = Some(native::Panel::new(self.loader_name(), dir, config)?);
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        Err(WebViewError::webview2_unavailable("Windows only"))
     }
 
     fn load(&mut self, _generation: u64, _document: &HostedDocument) -> Result<(), WebViewError> {
+        #[cfg(windows)]
+        if let Some(panel) = &mut self.panel {
+            return panel.load(_generation, _document);
+        }
         Err(WebViewError::webview2_unavailable(
             "WebView2 host is unavailable",
         ))
     }
 
     fn run_script(&mut self, _script: &str) -> Result<(), WebViewError> {
+        #[cfg(windows)]
+        if let Some(panel) = &mut self.panel {
+            return panel.script(_script);
+        }
         Err(WebViewError::webview2_unavailable(
             "WebView2 host is unavailable",
         ))
     }
 
     fn destroy(&mut self) -> Result<(), WebViewError> {
+        #[cfg(windows)]
+        self.panel.take();
         Ok(())
+    }
+    #[cfg(windows)]
+    fn pump(&mut self) -> Result<bool, WebViewError> {
+        match &mut self.panel {
+            Some(p) => p.pump(),
+            None => Ok(false),
+        }
+    }
+    #[cfg(windows)]
+    fn take_message(&mut self) -> Option<IncomingWebMessage> {
+        self.panel.as_mut()?.take()
+    }
+    #[cfg(windows)]
+    fn reply(
+        &mut self,
+        reply: &WebMessageReply,
+        service: &Service,
+        method: &str,
+    ) -> Result<(), WebViewError> {
+        self.panel
+            .as_mut()
+            .ok_or_else(|| com::error("Panel closed"))?
+            .reply(reply, service, method)
+    }
+    #[cfg(windows)]
+    fn needs_handshake(&self) -> bool {
+        self.panel.as_ref().is_some_and(|p| !p.ready)
     }
 }
 
@@ -787,13 +905,20 @@ mod win32 {
     use super::{WebView2Probe, WEBVIEW2_ENVIRONMENT_ENTRY};
     use std::ffi::c_void;
 
-    type FarProc = Option<unsafe extern "system" fn() -> isize>;
+    pub(super) type FarProc = Option<unsafe extern "system" fn() -> isize>;
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
-        fn GetProcAddress(module: *mut c_void, name: *const std::os::raw::c_char) -> FarProc;
-        fn FreeLibrary(module: *mut c_void) -> i32;
+        pub(super) fn LoadLibraryExW(
+            name: *const u16,
+            file: *mut c_void,
+            flags: u32,
+        ) -> *mut c_void;
+        pub(super) fn GetProcAddress(
+            module: *mut c_void,
+            name: *const std::os::raw::c_char,
+        ) -> FarProc;
+        pub(super) fn FreeLibrary(module: *mut c_void) -> i32;
     }
 
     pub fn probe_loader(library_name: &str) -> WebView2Probe {
@@ -836,9 +961,87 @@ mod win32 {
 
 impl crate::updater::Readiness for DynamicWebView2Host {
     fn window_ready(&mut self, _timeout: std::time::Duration) -> std::io::Result<bool> {
+        #[cfg(windows)]
+        return Ok(self.panel.as_ref().is_some_and(|p| p.ready));
+        #[cfg(not(windows))]
         Ok(false)
     }
     fn bridge_and_app_ready(&mut self, _timeout: std::time::Duration) -> std::io::Result<bool> {
-        Ok(false)
+        self.window_ready(_timeout)
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "Requires an isolated D: profile and a staged Microsoft WebView2 loader"]
+fn private_panel_round_trip() {
+    use std::time::{Duration, Instant};
+    let folder = PathBuf::from(std::env::var_os("NX_PANEL_FIXTURE").expect("fixture directory"));
+    assert!(folder.is_absolute() && folder.to_string_lossy().starts_with("D:\\"));
+    #[cfg(nx_static_webview)]
+    let host = DynamicWebView2Host::new();
+    #[cfg(not(nx_static_webview))]
+    let host =
+        DynamicWebView2Host::with_loader_name(folder.join("WebView2Loader.dll").to_str().unwrap());
+    let host = host.with_profile(folder.join("profile"));
+    let mut runtime = WebViewRuntime::new(host, Service::new());
+    runtime.create(&WebViewConfig::default()).unwrap();
+    runtime.navigate_desktop(None).unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while runtime.host.needs_handshake() {
+        assert!(
+            Instant::now() < end,
+            "embedded app never requested get_data"
+        );
+        assert!(runtime.host.pump().unwrap());
+        runtime.deliver().unwrap();
+    }
+    runtime.host.run_script("window.lifecycle=[];for(const key of ['nxShown','nxHidden']){const old=window[key];window[key]=()=>{window.lifecycle.push(key);old()}}").unwrap();
+    let panel = runtime.host.panel.as_mut().unwrap();
+    panel.notify_visibility(true).unwrap();
+    panel.notify_visibility(false).unwrap();
+    runtime
+        .host
+        .run_script(
+            r#"(async()=>{
+        if(window.lifecycle.join(',')!=='nxShown,nxHidden')return;
+        const api=window.pywebview.api;
+        const data=await api.get_data(false);
+        if(!Array.isArray(data.accounts)||location.origin!=='https://panel.invalid')return;
+        const batch=await Promise.allSettled(Array.from({length:65},()=>api.chatgpt_status()));
+        if(!batch.some(r=>r.status==='rejected'&&r.reason.message==='bridge_busy'))return;
+        if(!batch.some(r=>r.status==='fulfilled'))return;
+        await api.hide('round_trip');
+    })()"#,
+        )
+        .unwrap();
+    while runtime.bridge.service().hidden_reason() != Some("round_trip") {
+        assert!(
+            Instant::now() < end,
+            "JavaScript did not receive the Rust reply"
+        );
+        assert!(runtime.host.pump().unwrap());
+        runtime.deliver().unwrap();
+    }
+    assert!(runtime
+        .host
+        .run_script("location.href='https://outside.invalid/'")
+        .is_ok());
+    for _ in 0..12 {
+        assert!(runtime.host.pump().unwrap());
+        runtime.deliver().unwrap();
+    }
+    runtime
+        .host
+        .run_script("window.pywebview.api.hide('navigation_blocked')")
+        .unwrap();
+    while runtime.bridge.service().hidden_reason() != Some("navigation_blocked") {
+        assert!(
+            Instant::now() < end,
+            "external navigation replaced the trusted panel"
+        );
+        assert!(runtime.host.pump().unwrap());
+        runtime.deliver().unwrap();
+    }
+    assert!(runtime.destroy().host_destroyed);
 }

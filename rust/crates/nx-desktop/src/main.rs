@@ -1,10 +1,5 @@
-//! Native `ChatGPTnx` binary entry point for milestone C-2b-2a.
-//!
-//! The real WebView2/tray window loop is gated on the pinned WebView2 SDK,
-//! which is not present on this machine. This stage wires CLI/env lifecycle,
-//! location-marker handling, the single-instance mutex, `--once`, and reports
-//! an explicit `webview2_unavailable` error. Configured mobile routes can
-//! continue in the background when the desktop window cannot be created.
+//! Native ChatGPTnx desktop entry point. The panel and tray share one
+//! Windows message loop. Headless checks never create the panel.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use nx_desktop::assets::PRODUCT_VERSION;
@@ -301,8 +296,12 @@ fn run(args: &[String]) -> i32 {
                     std::sync::Arc::new(nx_desktop::updater::SystemReleaseSource),
                 );
             }
-            let mut runtime = WebViewRuntime::new(DynamicWebView2Host::new(), service);
-            let config = WebViewConfig::default();
+            let host = DynamicWebView2Host::new().with_profile(root.join("_wip").join("webview2"));
+            let mut runtime = WebViewRuntime::new(host, service);
+            let config = WebViewConfig {
+                hidden: !matches!(mode, lifecycle::StartupMode::Desktop { show: true }),
+                ..WebViewConfig::default()
+            };
             let error = match runtime.start_for_cli(
                 &config,
                 ack.map(|launch| move |host: &mut DynamicWebView2Host| launch.acknowledge(host)),

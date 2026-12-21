@@ -1356,7 +1356,7 @@ pub fn set_process_dpi_awareness() -> bool {
 
 #[cfg(windows)]
 #[allow(non_snake_case)]
-mod win32 {
+pub(crate) mod win32 {
     use super::{
         tool_window_ex_style, tray_icon_flags, HotkeySpec, Rect, RegistryError, TrayCommand,
         TrayIconData, GWL_EXSTYLE, TRAY_WINDOW_CLASS, WM_TRAY_SHOW,

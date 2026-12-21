@@ -1023,6 +1023,9 @@ pub fn bridge_adapter_js() -> String {
   const methods = [{names}];
   const maxRequestBytes = {max_request_bytes};
   const pending = new Map();
+  window.addEventListener('nx-panel-rendered', () => {{
+    window.chrome?.webview?.postMessage('nx-panel-ready');
+  }}, {{once:true}});
   let sequence = 0;
   const utf8ByteLength = value => {{
     let bytes = 0;
@@ -1060,6 +1063,10 @@ pub fn bridge_adapter_js() -> String {
       }}
       if (utf8ByteLength(payload) > maxRequestBytes) {{
         reject(new Error('request_too_large'));
+        return;
+      }}
+      if (pending.size >= 64) {{
+        reject(new Error('bridge_busy'));
         return;
       }}
       pending.set(id, {{resolve, reject}});

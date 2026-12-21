@@ -15,8 +15,14 @@
 | `crates/nx-vault` | C-1 | 原生账号保险库：Windows 当前用户 DPAPI (`CryptProtectData` / `CryptUnprotectData` 直接 FFI)、私有 DACL、原子替换、无 PowerShell。兼容读写 `auth.json`、加密快照、`accounts.txt`、`state.json` 设置与 `vault.json`；提供凭据 SHA-256 摘要、单次打开凭据事实与 `commit_fence`（mtime ms）、纯额度归一化与接力选择策略（5h/周窗口、耗尽判定、下一最优账号排序、抗抖动冷却）。 |
 | `crates/nx-continuation` | C-1 | 纯 Rust 接续域：单一归属分类器（仅 `structworker` / 活跃 `dispatch_contexts` assignee 保留原生，未知派工 fail-closed 为 `orca_dispatch_unknown`）、`send_once.jsonl` 只追加认领账本与崩溃恢复、`continuation.json` 兼容层、`#133` 安全不变量（切换前待定状态、快速切换路径与 owner 证明解耦、`_held_notice()` 单卡片规则、切换后重评估、严格旧进程证明与同字节回滚拒绝）、错误分类与有界指数退避、只读展示层。 |
 | `crates/nx-relay` | C-2a | 单进程原生云中继可执行文件，替代 Node `tools/nx-relay/server.mjs`；零第三方 crate，提供 `/healthz`、固定 11 个手机页面资源校验与注入、主机/手机 WebSocket 与 `v2/*` 密文转发、TURN 临时凭据、10 设备槽位上限与限流。 |
-| `crates/nx-desktop` | 开发中 | 已接入账号、更新、手机中继、远控媒体与输入。WebView2 窗口和托盘消息循环仍待接通。 |
+| `crates/nx-desktop` | 开发中 | 已接入账号切换、跨端接续、更新、手机中继、远控媒体与输入。Windows 窗口和托盘共用消息循环，WebView2 通过内嵌页面调用 Rust。首次安装向导和部分桌面功能仍在迁移。 |
 | Python / C++ / C# / Node / PowerShell | 迁移中 | 保留旧版作为行为对照，新增功能在 Rust 实现。 |
+
+## Windows 桌面构建
+
+Windows x64 MSVC 单文件构建使用 Microsoft.Web.WebView2 1.0.3856.49。将环境变量 `NX_WEBVIEW2_LIB` 指向该 NuGet 包内 `build/native/x64/WebView2LoaderStatic.lib` 的绝对路径，再执行 `cargo build --locked --offline -p nx-desktop --release`。构建脚本会校验加载器的 SHA-256。未指定静态库时，开发版从程序目录或系统目录加载 `WebView2Loader.dll`。两种模式都需要已安装的 WebView2 Runtime。
+
+隔离窗口测试要求 `NX_PANEL_FIXTURE` 指向 D 盘任务工作区下的专用测试目录。动态模式还需在该目录放置相同版本的加载器 DLL。执行 `cargo test --locked --offline -p nx-desktop --lib private_panel_round_trip -- --ignored --test-threads=1`，测试使用独立的 InPrivate 配置和空数据服务，验证页面握手、请求应答、并发限制及外部导航拦截。
 
 ## nx-vault 要点
 

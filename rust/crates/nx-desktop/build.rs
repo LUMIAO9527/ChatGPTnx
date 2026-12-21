@@ -287,6 +287,28 @@ fn escape_inline_json(text: &str) -> String {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(nx_static_webview)");
+    println!("cargo:rerun-if-env-changed=NX_WEBVIEW2_LIB");
+    if let Some(source) = env::var_os("NX_WEBVIEW2_LIB") {
+        let lib = PathBuf::from(source);
+        if env::var("TARGET").as_deref() != Ok("x86_64-pc-windows-msvc") || !lib.is_absolute() {
+            fail("NX_WEBVIEW2_LIB requires an absolute path and an x64 Windows MSVC target");
+        }
+        println!("cargo:rerun-if-changed={}", lib.display());
+        let bytes = read_bytes(&lib, "Microsoft.Web.WebView2 1.0.3856.49 x64 loader");
+        if nx_vault::sha256::digest_hex(&bytes)
+            != "2a3c39e0fda442afd8c5f240a3028a5be9ba506dcf4bab96dd81f5c0d325fd19"
+        {
+            fail("Unexpected WebView2 static loader digest");
+        }
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+        fs::write(out.join("WebView2LoaderStatic.lib"), bytes).unwrap();
+        println!("cargo:rustc-link-search=native={}", out.display());
+        println!("cargo:rustc-link-lib=static=WebView2LoaderStatic");
+        println!("cargo:rustc-link-lib=version");
+        println!("cargo:rustc-link-lib=oleaut32");
+        println!("cargo:rustc-cfg=nx_static_webview");
+    }
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let root = manifest_dir.join("../../..");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));

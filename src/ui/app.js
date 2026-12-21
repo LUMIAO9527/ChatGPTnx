@@ -839,6 +839,7 @@
     } finally {if(controlOperation===operation)controlOperation=null;acting=false;render();}
   }
   const action=(method,...args)=>actionFrom(null,method,...args);
+  let panelRendered=false;
   async function performPoll() {
     try{
       const settingsTicket=preferences.readTicket();
@@ -884,6 +885,7 @@
         }
       }
       if(prev!==JSON.stringify(data)||extraChanged||recovered)render();
+      if(!panelRendered && app.childElementCount){panelRendered=true;window.dispatchEvent(new Event('nx-panel-rendered'));}
       if(navigation.current(ticket)&&data.adding&&(revealAdd||data.add_login_status==='ready'&&previousAddStatus!=='ready')&&ui.page!=='add')show('add');
       if(revealAdd&&data.login&&ui.page!==data.login.kind)show(data.login.kind,data.login.email);
       if(revealAdd&&data.reauth&&ui.page!=='reauth')show('reauth',data.reauth.email);
