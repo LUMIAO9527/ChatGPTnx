@@ -277,6 +277,73 @@ impl CliOptions {
     }
 }
 
+/// First lifecycle decision for a startup after CLI/env resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupRoute {
+    /// The location marker points at another installed executable; follow it
+    /// before taking the single-instance lock for the original folder.
+    Redirect { executable: PathBuf },
+    /// First-run setup is required and this launch is not the setup command.
+    SetupRequired { broken: bool, mode: StartupMode },
+    /// Normal startup with the resolved mode.
+    Launch { mode: StartupMode },
+}
+
+/// Route a parsed launch through the resolved location decision. This is the
+/// single entry point used by `main` so an empty argument list follows the
+/// same lifecycle as any other desktop launch.
+pub fn startup_route(
+    options: &CliOptions,
+    location: &LocationResolution,
+    show: bool,
+) -> StartupRoute {
+    if let LocationDecision::Redirect { executable } = &location.decision {
+        return StartupRoute::Redirect {
+            executable: executable.clone(),
+        };
+    }
+    if location.setup_required() && !options.location_setup {
+        return StartupRoute::SetupRequired {
+            broken: location.broken,
+            mode: StartupMode::LocationSetup,
+        };
+    }
+    StartupRoute::Launch {
+        mode: options.mode(show),
+    }
+}
+
+/// Arguments for launching a resolved redirect target. The original `--home`
+/// is replaced with the redirect executable's folder so the target never
+/// resolves back through the marker that pointed at it. This also prevents a
+/// false self-reference when `--once` is forwarded.
+pub fn redirect_launch_args(args: &[String], executable: &Path) -> Result<Vec<String>, CliError> {
+    let root = executable
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut rewritten = Vec::with_capacity(args.len() + 2);
+    let mut index = 0usize;
+    while index < args.len() {
+        let raw = args[index].as_str();
+        let is_home = raw == "--home" || raw.starts_with("--home=");
+        if is_home {
+            if raw == "--home" && index + 1 < args.len() {
+                index += 1;
+            }
+            index += 1;
+            continue;
+        }
+        rewritten.push(raw.to_owned());
+        index += 1;
+    }
+    rewritten.push("--home".to_owned());
+    rewritten.push(root.to_string_lossy().into_owned());
+    parse_cli(&rewritten)?;
+    Ok(rewritten)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Environment {
     pub chatgptnx_home: Option<PathBuf>,

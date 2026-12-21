@@ -7,9 +7,9 @@
 //! pretending a host exists.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use nx_desktop::assets::{self, PRODUCT_VERSION};
+use nx_desktop::assets::PRODUCT_VERSION;
 use nx_desktop::bridge::{self, Bridge, BridgeCheck};
-use nx_desktop::lifecycle::{self, Environment, OnceStatus, SingleInstancePort};
+use nx_desktop::lifecycle::{self, Environment, OnceStatus, SingleInstancePort, StartupRoute};
 use nx_desktop::ports::Ports;
 use nx_desktop::service::Service;
 use nx_desktop::shell::Win32TraySignal;
@@ -81,33 +81,30 @@ fn bridge_check() -> i32 {
     }
 }
 
-fn stage_status() -> std::io::Result<()> {
-    let manifest = assets::mobile_manifest();
-    let mobile_count = manifest
-        .get("files")
-        .and_then(Json::as_array)
-        .map_or(0, |files| files.len());
-    print_json(&Json::object([
-        ("stage", Json::from("C-2b-2a")),
-        ("status", Json::from("host-unavailable")),
-        ("version", Json::from(PRODUCT_VERSION)),
-        ("bridge_methods", Json::Int(bridge::METHODS.len() as i64)),
-        (
-            "desktop_html_bytes",
-            Json::Int(assets::desktop_html().len() as i64),
-        ),
-        ("mobile_assets", Json::Int(mobile_count as i64)),
-        ("live_io", Json::Bool(false)),
-    ]))
+fn launch_redirect(target: &Path, args: &[String]) -> i32 {
+    let rewritten = match lifecycle::redirect_launch_args(args, target) {
+        Ok(rewritten) => rewritten,
+        Err(error) => {
+            eprintln!("ChatGPTnx 无法准备定位目标启动参数：{error}");
+            return 1;
+        }
+    };
+    let effective_home = target.parent().unwrap_or_else(|| Path::new("."));
+    match Command::new(target)
+        .args(&rewritten)
+        .env("CHATGPTNX_SHOW", "1")
+        .env("CHATGPTNX_HOME", effective_home)
+        .status()
+    {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(error) => {
+            eprintln!("ChatGPTnx 无法启动定位目标：{error}");
+            1
+        }
+    }
 }
 
 fn run(args: &[String]) -> i32 {
-    if args.is_empty() {
-        return match stage_status() {
-            Ok(()) => 0,
-            Err(_) => 1,
-        };
-    }
     let options = match lifecycle::parse_cli(args) {
         Ok(options) => options,
         Err(error) => {
@@ -150,17 +147,7 @@ fn run(args: &[String]) -> i32 {
             || once_status(&root),
         );
         if let Some(target) = outcome.redirect {
-            return match Command::new(&target)
-                .args(args)
-                .env("CHATGPTNX_SHOW", "1")
-                .status()
-            {
-                Ok(status) => status.code().unwrap_or(1),
-                Err(error) => {
-                    eprintln!("ChatGPTnx 无法启动定位目标：{error}");
-                    1
-                }
-            };
+            return launch_redirect(&target, args);
         }
         if !outcome.stdout.is_empty() {
             print!("{}", outcome.stdout);
@@ -174,7 +161,11 @@ fn run(args: &[String]) -> i32 {
     let identity = lifecycle::SystemFileIdentity;
     let location =
         lifecycle::resolve_startup_location(&options, &root, current_exe.as_deref(), &identity);
-    let mode = options.mode(env.chatgptnx_show);
+    let route = lifecycle::startup_route(&options, &location, env.chatgptnx_show);
+    let mode = match &route {
+        StartupRoute::Redirect { executable } => return launch_redirect(executable, args),
+        StartupRoute::SetupRequired { mode, .. } | StartupRoute::Launch { mode } => mode.clone(),
+    };
     let mut port = lifecycle::Win32SingleInstance::new();
     let mut clock = lifecycle::SystemRetryClock::default();
     match lifecycle::acquire_single_instance(&mut port, &mut clock, &options) {
@@ -195,8 +186,30 @@ fn run(args: &[String]) -> i32 {
             }
         }
         Ok(lifecycle::AcquireOutcome::Acquired { handle, .. }) => {
-            if location.setup_required() && !options.location_setup {
-                eprintln!("请先完成首次设置：重新打开 ChatGPTnx 并选择程序文件夹。");
+            if let StartupRoute::SetupRequired {
+                broken,
+                mode: setup_mode,
+            } = &route
+            {
+                let message = if *broken {
+                    "ChatGPTnx 的位置设置不完整，请重新打开程序完成设置。"
+                } else {
+                    "请先完成首次设置：重新打开 ChatGPTnx 并选择程序文件夹。"
+                };
+                let _ = print_json(&Json::object([
+                    ("ok", Json::Bool(false)),
+                    ("error", Json::from("setup_required")),
+                    ("detail", Json::from(message)),
+                    ("mode", Json::from(setup_mode.name())),
+                    ("root", Json::from(root.to_string_lossy().to_string())),
+                    ("setup_required", Json::Bool(true)),
+                    ("broken", Json::Bool(*broken)),
+                    (
+                        "starts_remote_control",
+                        Json::Bool(setup_mode.starts_remote_control()),
+                    ),
+                ]));
+                eprintln!("{message}");
                 port.release(handle);
                 return 1;
             }

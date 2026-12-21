@@ -211,6 +211,7 @@ struct RecordingTray {
     modify_results: VecDeque<bool>,
     version_result: bool,
     delete_result: bool,
+    icon: Option<usize>,
 }
 
 impl RecordingTray {
@@ -221,6 +222,14 @@ impl RecordingTray {
             modify_results: VecDeque::new(),
             version_result: true,
             delete_result: true,
+            icon: Some(0x1001),
+        }
+    }
+
+    fn with_icon(icon: Option<usize>) -> Self {
+        Self {
+            icon,
+            ..Self::new()
         }
     }
 }
@@ -234,6 +243,10 @@ impl TrayPort for RecordingTray {
             TrayCommand::SetVersion => self.version_result,
             TrayCommand::Delete => self.delete_result,
         }
+    }
+
+    fn icon_handle(&mut self) -> Option<usize> {
+        self.icon
     }
 }
 
@@ -930,6 +943,10 @@ fn tray_registration_taskbar_readd_menu_and_callbacks() {
         tray.port().events[0].1.flags,
         NIF_MESSAGE | NIF_ICON | NIF_TIP
     );
+    assert_eq!(tray.port().events[0].1.h_icon, Some(0x1001));
+    assert!(tray.port().events.iter().all(|(_, data)| {
+        data.flags & NIF_ICON == 0 || data.h_icon.is_some_and(|handle| handle != 0)
+    }));
     assert_eq!(
         tray.port().events[0].1.callback_message,
         shell::WM_TRAYCALLBACK
@@ -1689,4 +1706,211 @@ fn dynamic_webview_loader_reports_explicit_webview2_unavailable() {
         default_host.loader_name(),
         webview_host::WEBVIEW2_LOADER_DLL
     );
+}
+
+#[test]
+fn no_args_launch_routes_through_lifecycle_setup_and_host_path() {
+    let temp = TempDir::new("no-args-routing");
+    let root = temp.path().join("home");
+    fs::create_dir_all(&root).unwrap();
+    let env = environment(&root, Some(&root), false);
+    let options = parse(&[]).expect("empty args parse as a normal desktop launch");
+    assert!(!options.help);
+    assert!(!options.version);
+    assert!(!options.bridge_check);
+    assert!(!options.once);
+    assert_eq!(lifecycle::resolve_root(&options, &env), root);
+    let identity = FakeIdentity::default();
+
+    let location = lifecycle::resolve_startup_location(&options, &root, None, &identity);
+    assert!(location.setup_required());
+    match lifecycle::startup_route(&options, &location, env.chatgptnx_show) {
+        lifecycle::StartupRoute::SetupRequired { broken, mode } => {
+            assert!(!broken);
+            assert_eq!(mode, lifecycle::StartupMode::LocationSetup);
+            assert!(!mode.starts_remote_control());
+        }
+        other => panic!("no-args must route to setup, got {other:?}"),
+    }
+
+    fs::create_dir_all(root.join("_data")).unwrap();
+    let location = lifecycle::resolve_startup_location(&options, &root, None, &identity);
+    assert!(!location.setup_required());
+    match lifecycle::startup_route(&options, &location, true) {
+        lifecycle::StartupRoute::Launch { mode } => {
+            assert_eq!(mode, lifecycle::StartupMode::Desktop { show: true });
+            assert!(mode.starts_remote_control());
+        }
+        other => panic!("initialized no-args must launch desktop, got {other:?}"),
+    }
+}
+
+#[test]
+fn redirect_is_honored_and_once_home_avoids_false_self_reference() {
+    let temp = TempDir::new("redirect-honored");
+    let source = temp.path().join("source");
+    let destination = temp.path().join("destination");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&destination).unwrap();
+    let destination_exe = destination.join("ChatGPTnx.exe");
+    fs::write(&destination_exe, b"installed").unwrap();
+    write_moved_to(&source, &destination);
+    let identity = FakeIdentity::default();
+
+    // Normal startup resolves the redirect before any single-instance lock.
+    let desktop_options = parse(&["--home", source.to_str().unwrap()]).expect("desktop parse");
+    let location = lifecycle::resolve_startup_location(&desktop_options, &source, None, &identity);
+    assert_eq!(
+        location.decision,
+        LocationDecision::Redirect {
+            executable: destination_exe.clone()
+        }
+    );
+    match lifecycle::startup_route(&desktop_options, &location, false) {
+        lifecycle::StartupRoute::Redirect { executable } => {
+            assert_eq!(executable, destination_exe);
+        }
+        other => panic!("valid redirect must be honored, got {other:?}"),
+    }
+
+    // --once returns the redirect target instead of locking the source folder.
+    let raw_args = vec![
+        "--once".to_owned(),
+        "--home".to_owned(),
+        source.to_string_lossy().into_owned(),
+        "--launcher-pid".to_owned(),
+        "42".to_owned(),
+    ];
+    let options = lifecycle::parse_cli(&raw_args).expect("once parse");
+    let env = environment(&source, Some(&source), false);
+    let mut lock = FakeLock::new([]);
+    let mut clock = FakeClock::default();
+    let outcome = lifecycle::run_once(
+        &options,
+        &env,
+        None,
+        &identity,
+        &mut lock,
+        &mut clock,
+        || OnceStatus {
+            account_count: 0,
+            current_account_detected: false,
+        },
+    );
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.redirect.as_deref(), Some(destination_exe.as_path()));
+    assert_eq!(lock.attempts, 0);
+
+    // The redirected process receives the effective home, not the old one.
+    let rewritten =
+        lifecycle::redirect_launch_args(&raw_args, &destination_exe).expect("rewritten args");
+    let parsed = lifecycle::parse_cli(&rewritten).expect("rewritten parse");
+    assert!(parsed.once);
+    assert_eq!(parsed.home.as_deref(), Some(destination.as_path()));
+    assert_eq!(parsed.launcher_pid, Some(42));
+    let source_text = source.to_string_lossy().into_owned();
+    assert!(!rewritten.iter().any(|arg| arg == &source_text));
+
+    fs::create_dir_all(destination.join("_data")).unwrap();
+    let stale_env = environment(&source, Some(&source), false);
+    let target_root = lifecycle::resolve_root(&parsed, &stale_env);
+    assert_eq!(target_root, destination);
+    let target_location = lifecycle::resolve_startup_location(
+        &parsed,
+        &target_root,
+        Some(&destination_exe),
+        &identity,
+    );
+    assert!(!target_location.setup_required());
+    assert_ne!(target_location.issue, Some(LocationIssue::SelfRedirect));
+    assert!(matches!(
+        target_location.decision,
+        LocationDecision::Run { .. }
+    ));
+    let mut target_lock = FakeLock::new([LockAttempt::Acquired(9)]);
+    let mut target_clock = FakeClock::default();
+    let target_outcome = lifecycle::run_once(
+        &parsed,
+        &stale_env,
+        Some(&destination_exe),
+        &identity,
+        &mut target_lock,
+        &mut target_clock,
+        || OnceStatus {
+            account_count: 1,
+            current_account_detected: true,
+        },
+    );
+    assert_eq!(target_outcome.exit_code, 0);
+    assert!(!target_outcome.setup_required);
+    assert!(target_outcome.redirect.is_none());
+    assert_eq!(target_outcome.stdout.lines().count(), 1);
+
+    // Inline --home spelling is rewritten the same way.
+    let inline = vec![
+        format!("--home={}", source.to_string_lossy()),
+        "--once".to_owned(),
+    ];
+    let rewritten =
+        lifecycle::redirect_launch_args(&inline, &destination_exe).expect("inline rewritten args");
+    let parsed = lifecycle::parse_cli(&rewritten).expect("inline parse");
+    assert_eq!(parsed.home.as_deref(), Some(destination.as_path()));
+}
+
+#[test]
+fn tray_icon_flag_is_never_set_with_a_null_handle() {
+    assert_eq!(
+        shell::tray_icon_flags(NIF_MESSAGE | NIF_ICON | NIF_TIP, None),
+        NIF_MESSAGE | NIF_TIP
+    );
+    assert_eq!(
+        shell::tray_icon_flags(NIF_MESSAGE | NIF_ICON | NIF_TIP, Some(0)),
+        NIF_MESSAGE | NIF_TIP
+    );
+    assert_eq!(
+        shell::tray_icon_flags(NIF_MESSAGE | NIF_ICON | NIF_TIP, Some(0x2002)),
+        NIF_MESSAGE | NIF_ICON | NIF_TIP
+    );
+
+    for missing_icon in [None, Some(0)] {
+        let mut tray = TrayController::new(
+            RecordingTray::with_icon(missing_icon),
+            1234,
+            TRAY_ICON_ID,
+            "ChatGPTnx",
+        );
+        assert!(tray.register());
+        assert!(tray.port().events.iter().all(|(_, data)| {
+            (data.flags & NIF_ICON == 0 && data.h_icon.is_none())
+                || data.h_icon.is_some_and(|handle| handle != 0)
+        }));
+        let add = &tray.port().events[0].1;
+        assert_eq!(add.flags & NIF_ICON, 0);
+        assert_eq!(add.h_icon, None);
+    }
+
+    #[cfg(windows)]
+    {
+        let mut port = shell::Win32TrayPort;
+        let handle = TrayPort::icon_handle(&mut port);
+        assert!(handle.is_some_and(|value| value != 0));
+    }
+}
+
+#[test]
+fn tray_observation_timestamp_is_nonzero_and_monotonic() {
+    let first = shell::observation_now_ms();
+    let second = shell::observation_now_ms();
+    assert!(first > 0);
+    assert!(second >= first);
+
+    let rect = Rect::new(10, 20, 30, 40);
+    let observation = shell::tray_observation(1234, rect, Point { x: 15, y: 25 }, 5678, first);
+    assert_eq!(observation.now_ms, first);
+    assert!(observation.now_ms > 0);
+    assert!(observation.cursor_over_tray);
+    assert!(!observation.foreground_is_ours);
+    let foreground = shell::tray_observation(1234, rect, Point { x: 0, y: 0 }, 1234, second);
+    assert!(foreground.foreground_is_ours);
+    assert!(!foreground.cursor_over_tray);
 }

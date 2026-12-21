@@ -6,6 +6,7 @@
 //! without a live Explorer, registry hive or foreground window. The Windows
 //! implementations live at the bottom behind the same small traits.
 
+use crate::ports::{Clock, SystemClock};
 use crate::service::FocusGuard;
 use std::fmt;
 use std::path::Path;
@@ -448,6 +449,8 @@ pub struct TrayIconData {
     pub id: u32,
     pub flags: u32,
     pub callback_message: u32,
+    /// Non-null icon handle, or `None` when `NIF_ICON` must not be set.
+    pub h_icon: Option<usize>,
     pub tip: String,
     pub info_title: Option<String>,
     pub info: Option<String>,
@@ -456,6 +459,20 @@ pub struct TrayIconData {
 
 pub trait TrayPort {
     fn notify_icon(&mut self, command: TrayCommand, data: &TrayIconData) -> bool;
+
+    /// Valid non-null icon handle for `NIF_ICON`; `None` clears the flag.
+    fn icon_handle(&mut self) -> Option<usize> {
+        None
+    }
+}
+
+/// Keep `NIF_ICON` only when a non-null icon handle is available.
+pub fn tray_icon_flags(requested: u32, h_icon: Option<usize>) -> u32 {
+    if h_icon.is_some_and(|handle| handle != 0) {
+        requested
+    } else {
+        requested & !NIF_ICON
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -523,12 +540,15 @@ impl<P: TrayPort> TrayController<P> {
         &self.tip
     }
 
-    fn base_data(&self, flags: u32) -> TrayIconData {
+    fn base_data(&self, flags: u32, h_icon: Option<usize>) -> TrayIconData {
+        let h_icon = h_icon.filter(|handle| *handle != 0);
+        let flags = tray_icon_flags(flags, h_icon);
         TrayIconData {
             hwnd: self.hwnd,
             id: self.id,
             flags,
             callback_message: WM_TRAYCALLBACK,
+            h_icon,
             tip: self.tip.clone(),
             info_title: None,
             info: None,
@@ -539,7 +559,13 @@ impl<P: TrayPort> TrayController<P> {
     /// Register or re-register the icon and set its version. `TaskbarCreated`
     /// calls this again after Explorer restarts.
     pub fn register(&mut self) -> bool {
-        let data = self.base_data(NIF_MESSAGE | NIF_ICON | NIF_TIP);
+        let h_icon = self.port.icon_handle().filter(|handle| *handle != 0);
+        let flags = if h_icon.is_some() {
+            NIF_MESSAGE | NIF_ICON | NIF_TIP
+        } else {
+            NIF_MESSAGE | NIF_TIP
+        };
+        let data = self.base_data(flags, h_icon);
         let mut added = self.port.notify_icon(TrayCommand::Add, &data);
         if !added {
             // TaskbarCreated can arrive while the icon still exists; restore
@@ -547,7 +573,7 @@ impl<P: TrayPort> TrayController<P> {
             added = self.port.notify_icon(TrayCommand::Modify, &data);
         }
         if added {
-            let mut version = self.base_data(0);
+            let mut version = self.base_data(0, None);
             version.version = TRAY_VERSION;
             self.version_set = self.port.notify_icon(TrayCommand::SetVersion, &version);
             self.registered = true;
@@ -574,7 +600,7 @@ impl<P: TrayPort> TrayController<P> {
         if !self.registered {
             return false;
         }
-        let data = self.base_data(NIF_TIP | NIF_SHOWTIP);
+        let data = self.base_data(NIF_TIP | NIF_SHOWTIP, None);
         self.port.notify_icon(TrayCommand::Modify, &data)
     }
 
@@ -582,7 +608,7 @@ impl<P: TrayPort> TrayController<P> {
         if !self.registered {
             return false;
         }
-        let mut data = self.base_data(NIF_INFO | NIF_SHOWTIP);
+        let mut data = self.base_data(NIF_INFO | NIF_SHOWTIP, None);
         data.info_title = Some(truncate_chars(title, 63));
         data.info = Some(truncate_chars(message, 255));
         let accepted = self.port.notify_icon(TrayCommand::Modify, &data);
@@ -594,7 +620,7 @@ impl<P: TrayPort> TrayController<P> {
     }
 
     pub fn destroy(&mut self) -> bool {
-        let data = self.base_data(0);
+        let data = self.base_data(0, None);
         let accepted = self.port.notify_icon(TrayCommand::Delete, &data);
         self.registered = false;
         self.version_set = false;
@@ -1195,6 +1221,10 @@ impl TrayPort for Win32TrayPort {
     fn notify_icon(&mut self, command: TrayCommand, data: &TrayIconData) -> bool {
         win32::notify_icon(command, data)
     }
+
+    fn icon_handle(&mut self) -> Option<usize> {
+        win32::application_icon()
+    }
 }
 
 #[cfg(windows)]
@@ -1247,6 +1277,28 @@ pub fn taskbar_created_message() -> Option<u32> {
     }
 }
 
+/// Monotonic millisecond timestamp for focus-guard observations. The offset
+/// keeps 0 reserved for an unset observation.
+pub fn observation_now_ms() -> u64 {
+    SystemClock.monotonic_ms().saturating_add(1)
+}
+
+/// Build a focus-guard observation from one captured tray/foreground snapshot.
+pub fn tray_observation(
+    hwnd: isize,
+    rect: Rect,
+    cursor: Point,
+    foreground: isize,
+    now_ms: u64,
+) -> GuardObservation {
+    GuardObservation {
+        now_ms,
+        cursor_over_tray: rect.contains(cursor),
+        foreground_is_ours: foreground == hwnd && hwnd != 0,
+        ..GuardObservation::default()
+    }
+}
+
 /// Read the tray icon rectangle, monitor and work area, DPI and cursor state in
 /// one observation. Returns `None` when the live tray icon cannot be located.
 #[cfg(windows)]
@@ -1254,12 +1306,13 @@ pub fn observe_tray(hwnd: isize, icon_id: u32) -> Option<GuardObservation> {
     let rect = win32::tray_icon_rect(hwnd, icon_id)?;
     let cursor = win32::cursor_pos()?;
     let foreground = win32::foreground_window();
-    Some(GuardObservation {
-        now_ms: 0,
-        cursor_over_tray: rect.contains(cursor),
-        foreground_is_ours: foreground == hwnd as *mut std::ffi::c_void && hwnd != 0,
-        ..GuardObservation::default()
-    })
+    Some(tray_observation(
+        hwnd,
+        rect,
+        cursor,
+        foreground as isize,
+        observation_now_ms(),
+    ))
 }
 
 /// Live monitor/work-area lookup for a tray icon rectangle.
@@ -1298,8 +1351,8 @@ pub fn set_process_dpi_awareness() -> bool {
 #[allow(non_snake_case)]
 mod win32 {
     use super::{
-        tool_window_ex_style, HotkeySpec, Rect, RegistryError, TrayCommand, TrayIconData,
-        GWL_EXSTYLE, TRAY_WINDOW_CLASS, WM_TRAY_SHOW,
+        tool_window_ex_style, tray_icon_flags, HotkeySpec, Rect, RegistryError, TrayCommand,
+        TrayIconData, GWL_EXSTYLE, TRAY_WINDOW_CLASS, WM_TRAY_SHOW,
     };
     use std::ffi::c_void;
     use std::mem::size_of;
@@ -1380,6 +1433,7 @@ mod win32 {
         fn GetDpiForSystem() -> u32;
         fn RegisterHotKey(hwnd: *mut c_void, id: i32, modifiers: u32, key: u32) -> i32;
         fn UnregisterHotKey(hwnd: *mut c_void, id: i32) -> i32;
+        fn LoadIconW(instance: *mut c_void, name: *const u16) -> *mut c_void;
     }
 
     #[link(name = "shell32")]
@@ -1439,6 +1493,7 @@ mod win32 {
     const KEY_SET_VALUE: u32 = 0x0002;
     const REG_SZ: u32 = 1;
     const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const IDI_APPLICATION: usize = 32512;
 
     pub(super) fn wide_null(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -1461,7 +1516,9 @@ mod win32 {
         raw.cb_size = u32::try_from(size_of::<NotifyIconDataW>()).unwrap_or(0);
         raw.hwnd = data.hwnd as *mut c_void;
         raw.u_id = data.id;
-        raw.u_flags = data.flags;
+        let h_icon = data.h_icon.filter(|handle| *handle != 0);
+        raw.u_flags = tray_icon_flags(data.flags, h_icon);
+        raw.h_icon = h_icon.unwrap_or(0) as *mut c_void;
         raw.u_callback_message = data.callback_message;
         write_wide(&mut raw.sz_tip, &data.tip);
         if let Some(title) = &data.info_title {
@@ -1474,6 +1531,14 @@ mod win32 {
         // SAFETY: `raw` is initialized and matches NOTIFYICONDATAW for 64-bit
         // and 32-bit Windows; Shell_NotifyIconW only reads it synchronously.
         unsafe { Shell_NotifyIconW(command.as_u32(), &raw) != 0 }
+    }
+
+    /// Shared application icon; the returned handle is borrowed from user32.
+    pub fn application_icon() -> Option<usize> {
+        // SAFETY: a null module with IDI_APPLICATION (MAKEINTRESOURCEW(32512))
+        // requests the shared system application icon.
+        let handle = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION as *const u16) };
+        (!handle.is_null()).then_some(handle as usize)
     }
 
     pub fn tray_icon_rect(hwnd: isize, id: u32) -> Option<Rect> {
