@@ -36,6 +36,24 @@ fn codex_home() -> PathBuf {
         })
 }
 
+fn desktop_service(root: &Path) -> Result<Service, String> {
+    let mut ports = Ports::headless();
+    ports.process = Box::new(nx_desktop::ports::NativeProcess);
+    #[cfg(windows)]
+    {
+        ports.http = Box::new(nx_desktop::quota_net::WinHttpPort);
+    }
+    ports.orca = Box::new(nx_desktop::OrcaRead::system().with_store_dir(root.join("_data")));
+    let mut service = Service::open(root, codex_home(), ports)?;
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let cli = PathBuf::from(local).join("Programs/orca/resources/bin/orca.exe");
+        if cli.is_absolute() && cli.is_file() {
+            service.enable_bot_poll(cli);
+        }
+    }
+    Ok(service)
+}
+
 fn once_status(root: &Path) -> OnceStatus {
     let data = match Service::open(root, codex_home(), Ports::headless()) {
         Ok(service) => service.get_data(false),
@@ -265,7 +283,14 @@ fn run(args: &[String]) -> i32 {
                 }
                 _ => None,
             };
-            let mut service = Service::new();
+            let mut service = match desktop_service(&root) {
+                Ok(service) => service,
+                Err(error) => {
+                    eprintln!("{error}");
+                    port.release(handle);
+                    return 1;
+                }
+            };
             if let Some(exe) = current_exe.filter(|exe| {
                 exe.parent() == Some(root.as_path())
                     && exe
@@ -305,7 +330,7 @@ fn run(args: &[String]) -> i32 {
             if error.code == "webview2_unavailable"
                 && matches!(mode, lifecycle::StartupMode::Desktop { .. })
             {
-                match Service::open(&root, codex_home(), Ports::headless()) {
+                match desktop_service(&root) {
                     Ok(mut service) => {
                         let uninstall = root.join("_data").join(lifecycle::UNINSTALL_REQUEST);
                         service.run_background_until(|| uninstall.exists());

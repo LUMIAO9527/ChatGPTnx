@@ -307,7 +307,7 @@ fn registers_exactly_the_88_spec_methods_and_matches_ui_calls() {
         let spec_entry = bridge::method_spec(name).unwrap_or_else(|| panic!("missing {name}"));
         assert_eq!(spec_entry.name, name);
     }
-    assert_eq!(IMPLEMENTED_METHODS.len(), 42);
+    assert_eq!(IMPLEMENTED_METHODS.len(), 49);
     for name in IMPLEMENTED_METHODS {
         assert!(bridge::is_known_method(name));
     }

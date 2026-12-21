@@ -193,6 +193,14 @@ fn successful_update_ack_returns_exit_zero() {
     }
 
     let config = WebViewConfig::default();
+    let mut normal = WebViewRuntime::new(ReadyHost::default(), Service::new());
+    assert_eq!(
+        normal
+            .start_for_cli(&config, None::<fn(&mut ReadyHost) -> std::io::Result<()>>)
+            .unwrap(),
+        0
+    );
+    assert!(normal.host().0);
     let mut runtime = WebViewRuntime::new(ReadyHost::default(), Service::new());
     let exit = runtime
         .start_for_cli(

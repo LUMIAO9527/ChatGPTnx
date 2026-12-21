@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-const REPO: &str = "LUMIAO9527/ChatGPTnx";
+pub(crate) const REPO: &str = "LUMIAO9527/ChatGPTnx";
 const API: &str = "https://api.github.com/repos/LUMIAO9527/ChatGPTnx/releases/latest";
 pub const METADATA_LIMIT: usize = 1024 * 1024;
 pub const BINARY_LIMIT: usize = 150 * 1024 * 1024;

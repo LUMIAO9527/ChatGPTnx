@@ -495,6 +495,7 @@ fn verify_capabilities_schema(runner: &dyn OrcaCliRunner) -> Result<(), ResumeEr
 
 fn verify_host_account_list(
     runner: &dyn OrcaCliRunner,
+    expected: Option<&nx_vault::credential::CredentialFacts>,
 ) -> Result<Vec<HostManagedIdentity>, ResumeError> {
     let value =
         execute_cli(runner, &["account", "list", "--agent", "codex"]).map_err(map_cli_error)?;
@@ -513,7 +514,10 @@ fn verify_host_account_list(
                 "Orca account list requires separate Windows/WSL runtimes",
             )
         })?;
-    let host = runtime.get("host").cloned().unwrap_or(Json::Null);
+    let host = runtime
+        .get("host")
+        .cloned()
+        .ok_or_else(|| ResumeError::new("orca_schema_drift", "缺少 Windows 账号选择"))?;
     if !host.is_null() {
         match host {
             Json::Str(selector) if selector.is_empty() => {
@@ -528,6 +532,26 @@ fn verify_host_account_list(
                     "外部工具正在管理账号，已暂停接力",
                 ))
             }
+        }
+    }
+    if let Some(facts) = expected {
+        let system = value
+            .get("systemDefault")
+            .ok_or_else(|| ResumeError::new("orca_schema_drift", "缺少系统账号状态"))?;
+        if system.bool_at("hasAuth") != Some(true)
+            || !system
+                .str_at("email")
+                .zip(facts.email.as_deref())
+                .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b))
+            || !system
+                .str_at("providerAccountId")
+                .zip(facts.workspace.as_deref())
+                .is_some_and(|(a, b)| !a.is_empty() && a == b)
+        {
+            return Err(ResumeError::new(
+                "orca_account_pending",
+                "等待 Orca 识别切换后的系统账号",
+            ));
         }
     }
     let accounts = value
@@ -565,7 +589,7 @@ fn verify_host_account_list(
 /// Probe CLI capabilities and the confirmed host-managed account identity.
 pub fn probe_capabilities(runner: &dyn OrcaCliRunner) -> Result<OrcaCapabilities, ResumeError> {
     verify_capabilities_schema(runner)?;
-    let host_identities = verify_host_account_list(runner)?;
+    let host_identities = verify_host_account_list(runner, None)?;
     Ok(OrcaCapabilities { host_identities })
 }
 
@@ -825,6 +849,191 @@ impl<'a> ResumeDispatcher<'a> {
         }
     }
 
+    /// A switch can finish before the ordinary history scan sees a bot's
+    /// usage-limit status. Recover the exact cut while its old owner is live.
+    pub fn discover_switched_bots(
+        &self,
+        options: &ResumeDispatchOptions,
+    ) -> Result<usize, ResumeError> {
+        if !options.enabled
+            || options.blocked
+            || !self.store_dir.join("continuation.json").is_file()
+        {
+            return Ok(0);
+        }
+        let now = self.clock.now_unix() as f64;
+        let mut store = self.open_store(now)?;
+        if store.blocked {
+            return Ok(0);
+        }
+        let switches = nx_continuation::SwitchFact::from_switches(&store.data);
+        let Some(fact) = switches
+            .last()
+            .filter(|f| f.enabled && f.target != f.origin && !f.operation_id.is_empty())
+        else {
+            return Ok(0);
+        };
+        let Some(facts) =
+            nx_vault::credential::credential_facts(&self.codex_home.join("auth.json"))
+        else {
+            return Ok(0);
+        };
+        if facts.mtime_ms() != fact.commit_fence
+            || facts.digest != fact.target_auth_sha
+            || facts.email.as_deref() != Some(&fact.target)
+            || facts.account_key.as_deref() != Some(&fact.expected_account_key)
+        {
+            return Ok(0);
+        }
+        let mut added = 0;
+        for (id, thread, turn) in self.reader.bot_heads().map_err(map_read_error)? {
+            if !valid_thread_id(&thread)
+                || !valid_thread_id(&turn)
+                || Self::find_row(&store, &thread).is_some()
+            {
+                continue;
+            }
+            let Ok(b) =
+                self.reader
+                    .submission_binding(&thread, &turn, None, Some(&self.codex_home))
+            else {
+                continue;
+            };
+            if b.session_id != id
+                || !b.latest_submission
+                || !b.system_route
+                || b.role != "local_bot_home"
+                || b.asleep
+                || b.native_continue_pending
+            {
+                continue;
+            }
+            let Ok(cut) = self
+                .reader
+                .usage_limit_cut(&id, &b.epoch, &thread, &turn, Some(b.fence))
+            else {
+                continue;
+            };
+            if cut.resets_at_ms <= fact.commit_fence
+                || cut.resets_at_ms <= self.clock.now_unix() * 1000
+                || b.cancelled_turn.as_deref() == Some(&cut.turn_item_id)
+            {
+                continue;
+            }
+            let mut row = Json::object([
+                ("thread_id", Json::from(&thread)),
+                ("turn_id", Json::from(&turn)),
+                ("route", Json::from("orca")),
+                ("orca_role", Json::from(&b.role)),
+                ("failure_kind", Json::from("usage_limit")),
+                ("require_target_owner", Json::Bool(true)),
+                ("orca_reset_ms", Json::Int(cut.resets_at_ms)),
+                ("orca_turn_item", Json::from(cut.turn_item_id)),
+            ]);
+            nx_continuation::switch::ready_account(&mut row, fact, now);
+            if row.str_at("state") != Some("queued")
+                || store.consumed(&row)
+                || self.check_idle_bot(&row, &b).is_err()
+            {
+                continue;
+            }
+            let Ok(Some(owner)) = self.reader.owner_evidence(&self.codex_home, &row) else {
+                continue;
+            };
+            if !nx_continuation::switch::prove_old_process(
+                Some(&owner),
+                fact,
+                &switches,
+                Some(fact.commit_fence),
+            ) || owner.dispatch_fence != Some(b.fence)
+                || owner.owner_start_ms != b.owner_start_ms
+            {
+                continue;
+            }
+            row.set(
+                "prior_orca_owner",
+                Self::owner_snapshot(&row, &b, owner.owner_start_ms.unwrap(), fact.commit_fence),
+            );
+            let inserted = store
+                .transaction(now, |s| {
+                    if Self::find_row(s, &thread).is_some()
+                        || s.consumed(&row)
+                        || nx_continuation::SwitchFact::from_switches(&s.data).last() != Some(fact)
+                    {
+                        return Ok(false);
+                    }
+                    Self::replace_work_row(s, &thread, row);
+                    Ok(true)
+                })
+                .map_err(|error| ResumeError::new("continuation_store", error.to_string()))?;
+            added += usize::from(inserted);
+        }
+        Ok(added)
+    }
+
+    /// Only switch-bound, unclaimed bot rows are eligible. The original
+    /// admission id is never retried by the automatic poller.
+    pub fn poll_switched_bots(
+        &self,
+        message: &str,
+        options: &ResumeDispatchOptions,
+    ) -> Result<Vec<DispatchOutcome>, ResumeError> {
+        if !options.enabled
+            || options.blocked
+            || !self.store_dir.join("continuation.json").is_file()
+        {
+            return Ok(vec![]);
+        }
+        let now = self.clock.now_unix() as f64;
+        let store = self.open_store(now)?;
+        if store.blocked {
+            return Ok(vec![]);
+        }
+        let Some(fact) = nx_continuation::SwitchFact::from_switches(&store.data)
+            .pop()
+            .filter(|f| f.enabled)
+        else {
+            return Ok(vec![]);
+        };
+        let mut results = Vec::new();
+        for row in store.work_rows() {
+            if row.str_at("route") != Some("orca")
+                || !matches!(
+                    row.str_at("orca_role"),
+                    Some("local_bot_home" | "bot_thread")
+                )
+                || row.str_at("state") != Some("queued")
+                || row.str_at("failure_kind") != Some("usage_limit")
+                || row.int_at("commit_fence") != Some(fact.commit_fence)
+                || row.str_at("target_auth_sha") != Some(fact.target_auth_sha.as_str())
+                || row.str_at("target") != Some(fact.target.as_str())
+                || row.str_at("operation_id") != Some(fact.operation_id.as_str())
+                || row.str_at("revision").is_none_or(str::is_empty)
+                || ["hidden", "paused", "claim", "request_id", "unresolved"]
+                    .iter()
+                    .any(|k| row.get(k).is_some_and(Json::truthy))
+                || store.consumed(&row)
+            {
+                continue;
+            }
+            if row.number_at("wake_at").is_some_and(|wake| wake > now) {
+                results.push(DispatchOutcome::new(DispatchStatus::Blocked {
+                    reason: "orca_waiting".into(),
+                }));
+                continue;
+            }
+            results.push(self.dispatch(
+                &row,
+                message,
+                &ResumeDispatchOptions {
+                    replay_unknown: false,
+                    ..options.clone()
+                },
+            )?);
+        }
+        Ok(results)
+    }
+
     fn open_store(&self, now: f64) -> Result<ContinuationStore, ResumeError> {
         ContinuationStore::open(&self.store_dir, now)
             .map_err(|error| ResumeError::new("continuation_store", error.to_string()))
@@ -940,6 +1149,95 @@ impl<'a> ResumeDispatcher<'a> {
             .map_err(|error| ResumeError::new("continuation_store", error.to_string()))
     }
 
+    fn switched_bot(row: &Json, binding: &SubmissionBinding) -> bool {
+        matches!(
+            binding.role.as_str(),
+            "local_bot_home" | "bot_thread" | "external_bot_thread"
+        ) && (row.get("commit_fence").is_some()
+            || row.str_at("failure_kind") == Some("usage_limit"))
+    }
+
+    fn check_runtime(row: &Json, binding: &SubmissionBinding) -> Result<(), ResumeError> {
+        if !Self::switched_bot(row, binding) {
+            return Ok(());
+        }
+        let commit = row
+            .int_at("commit_fence")
+            .filter(|v| *v > 0)
+            .ok_or_else(|| ResumeError::new("credentials_changed", "未确认切换时间"))?;
+        if !binding.latest_submission || !binding.system_route || binding.fence <= 0 {
+            return Err(ResumeError::new("source_changed", "会话或账号归属已变化"));
+        }
+        if binding.native_continue_pending {
+            return Err(ResumeError::new("orca_native_pending", "Orca 已安排接续"));
+        }
+        // The host can report a new system account while an old app-server
+        // remains alive. Only an observed exit or a newer launch can cross it.
+        let fresh = match (binding.claim_status.as_deref(), binding.runtime_fence) {
+            (Some("released"), Some(n)) => {
+                n > binding.fence
+                    && binding.retired_owner == Some(binding.fence)
+                    && binding.launched_fence == Some(binding.fence)
+            }
+            (Some("live"), Some(n)) => {
+                n > binding.fence
+                    && binding.launched_fence == Some(n)
+                    && binding.owner_start_ms.is_some_and(|start| start > commit)
+            }
+            _ => false,
+        };
+        if !fresh || binding.unreconciled != Some(false) {
+            return Err(ResumeError::new(
+                "orca_runtime_pending",
+                "等待 Orca 释放切号前的会话进程",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_idle_bot(&self, row: &Json, binding: &SubmissionBinding) -> Result<(), ResumeError> {
+        if Self::switched_bot(row, binding) {
+            if let Some(turn) = row.str_at("orca_turn_item") {
+                if binding.cancelled_turn.as_deref() == Some(turn)
+                    || row
+                        .int_at("orca_reset_ms")
+                        .is_none_or(|reset| reset <= self.clock.now_unix() * 1000)
+                {
+                    return Err(ResumeError::new(
+                        "source_changed",
+                        "原限额已解除或接续已取消",
+                    ));
+                }
+            }
+            self.reader
+                .idle_journal(
+                    &binding.session_id,
+                    &binding.epoch,
+                    row,
+                    binding.fence,
+                    false,
+                )
+                .map_err(|error| {
+                    ResumeError::new(error.reason_code(), "Orca 会话有新输入或尚未空闲")
+                })?;
+        }
+        Ok(())
+    }
+
+    fn check_host(&self, row: &Json, binding: &SubmissionBinding) -> Result<(), ResumeError> {
+        Self::check_runtime(row, binding)?;
+        let facts = if Self::switched_bot(row, binding) {
+            Some(
+                nx_vault::credential::credential_facts(&self.codex_home.join("auth.json"))
+                    .ok_or_else(|| ResumeError::new("credentials_changed", "未确认目标凭据"))?,
+            )
+        } else {
+            None
+        };
+        verify_host_account_list(self.runner, facts.as_ref())?;
+        Ok(())
+    }
+
     fn check_credential(&self, row: &Json) -> Result<(), ResumeError> {
         let target = row.str_at("target");
         let Some(target) = target.filter(|value| !value.is_empty()) else {
@@ -964,15 +1262,43 @@ impl<'a> ResumeDispatcher<'a> {
         Ok(())
     }
 
-    fn check_guard(&self, row: &Json, store: &ContinuationStore) -> Result<(), ResumeError> {
+    fn check_guard(
+        &self,
+        row: &Json,
+        store: &ContinuationStore,
+        binding: &SubmissionBinding,
+    ) -> Result<(), ResumeError> {
         let facts = nx_vault::credential::credential_facts(&self.codex_home.join("auth.json"));
         let current = facts.as_ref().and_then(|value| value.email.as_deref());
         let switches = nx_continuation::SwitchFact::from_switches(&store.data);
         let evidence = if row.get("require_target_owner").is_some_and(Json::truthy) {
-            self.reader
-                .owner_evidence(&self.codex_home, row)
-                .ok()
-                .flatten()
+            // Old-process attribution and permission to launch are different
+            // observations. Retain the former only for this exact submission.
+            let saved = row.get("prior_orca_owner").filter(|p| {
+                Self::switched_bot(row, binding)
+                    && p.str_at("session") == Some(binding.session_id.as_str())
+                    && p.str_at("epoch") == Some(binding.epoch.as_str())
+                    && p.str_at("turn") == row.str_at("turn_id")
+                    && p.int_at("fence") == Some(binding.fence)
+                    && p.int_at("commit") == row.int_at("commit_fence")
+            });
+            if let Some(p) = saved {
+                Some(nx_continuation::switch::OwnerEvidence {
+                    dispatch_fence: p.int_at("fence"),
+                    runtime: p.int_at("runtime"),
+                    claim_status: p.str_at("claim").map(str::to_owned),
+                    unreconciled: p.bool_at("unreconciled"),
+                    owner_start_ms: p.int_at("start"),
+                    launched_fence: p.int_at("launch"),
+                    launched_route: p.str_at("route").map(str::to_owned),
+                    auth_mtime_ms: p.int_at("commit"),
+                })
+            } else {
+                self.reader
+                    .owner_evidence(&self.codex_home, row)
+                    .ok()
+                    .flatten()
+            }
         } else {
             None
         };
@@ -984,6 +1310,87 @@ impl<'a> ResumeDispatcher<'a> {
             evidence.as_ref(),
         )
         .map_err(|failure| ResumeError::new(&failure.code(), failure.to_string()))
+    }
+
+    fn owner_snapshot(row: &Json, binding: &SubmissionBinding, start: i64, commit: i64) -> Json {
+        Json::object([
+            ("session", Json::from(&binding.session_id)),
+            ("epoch", Json::from(&binding.epoch)),
+            ("turn", Json::from(row.str_at("turn_id").unwrap_or(""))),
+            ("fence", Json::Int(binding.fence)),
+            ("runtime", Json::Int(binding.fence)),
+            ("claim", Json::from("live")),
+            ("unreconciled", Json::Bool(false)),
+            ("start", Json::Int(start)),
+            ("launch", Json::Int(binding.fence)),
+            ("route", Json::from("system")),
+            ("commit", Json::Int(commit)),
+        ])
+    }
+
+    fn wait_for_host(
+        &self,
+        store: &mut ContinuationStore,
+        row: &Json,
+        error: &ResumeError,
+        now: f64,
+    ) -> Result<DispatchOutcome, ResumeError> {
+        if row.str_at("reason") == Some(error.code.as_str())
+            && (row.bool_at("require_target_owner") != Some(true)
+                || row.get("prior_orca_owner").is_some())
+        {
+            return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
+                reason: error.code.clone(),
+            }));
+        }
+        let mut changes = Json::object([
+            ("reason", Json::from(&error.code)),
+            ("note", Json::from(&error.message)),
+            ("wake_at", Json::Float(now + 15.0)),
+        ]);
+        if error.code == "orca_runtime_pending"
+            && row.bool_at("require_target_owner") == Some(true)
+            && row.get("prior_orca_owner").is_none()
+        {
+            let binding = self
+                .reader
+                .submission_binding(
+                    row.str_at("thread_id").unwrap_or(""),
+                    row.str_at("turn_id").unwrap_or(""),
+                    None,
+                    Some(&self.codex_home),
+                )
+                .map_err(map_read_error)?;
+            if binding.system_route
+                && binding.latest_submission
+                && binding.claim_status.as_deref() == Some("live")
+                && binding.runtime_fence == Some(binding.fence)
+                && binding.launched_fence == Some(binding.fence)
+                && binding.unreconciled == Some(false)
+                && Self::switched_bot(row, &binding)
+            {
+                if let (Some(start), Some(commit)) =
+                    (binding.owner_start_ms, row.int_at("commit_fence"))
+                {
+                    self.check_guard(row, store, &binding)?;
+                    changes.set(
+                        "prior_orca_owner",
+                        Self::owner_snapshot(row, &binding, start, commit),
+                    );
+                }
+            }
+        }
+        let mut outcome = DispatchOutcome::new(DispatchStatus::Blocked {
+            reason: error.code.clone(),
+        });
+        outcome.row = self.commit_row(
+            store,
+            row.str_at("thread_id").unwrap_or(""),
+            row.str_at("revision").unwrap_or(""),
+            None,
+            changes,
+        )?;
+        Ok(outcome)
     }
 
     fn preflight(
@@ -1000,7 +1407,7 @@ impl<'a> ResumeDispatcher<'a> {
                 "账号操作尚未完成或需要恢复",
             ));
         }
-        probe_capabilities(self.runner)?;
+
         let thread_id = row.str_at("thread_id").unwrap_or("");
         let turn_id = row.str_at("turn_id").unwrap_or("");
         if !valid_thread_id(thread_id) || turn_id.is_empty() {
@@ -1036,8 +1443,13 @@ impl<'a> ResumeDispatcher<'a> {
                 return Err(ResumeError::new("source_changed", "任务来源已变化"));
             }
         }
+        self.check_idle_bot(row, &binding)?;
+        Self::check_runtime(row, &binding)?;
+        verify_capabilities_schema(self.runner)?;
+        self.check_host(row, &binding)?;
         self.check_credential(row)?;
         verify_placement(self.runner, &binding)?;
+        self.check_idle_bot(row, &binding)?;
         Ok(binding)
     }
 
@@ -1046,7 +1458,7 @@ impl<'a> ResumeDispatcher<'a> {
         row: &Json,
         before: &SubmissionBinding,
     ) -> Result<(), ResumeError> {
-        let _identities = verify_host_account_list(self.runner)?;
+        self.check_host(row, before)?;
         let thread_id = row.str_at("thread_id").unwrap_or("");
         let turn_id = row.str_at("turn_id").unwrap_or("");
         let after = self
@@ -1081,8 +1493,10 @@ impl<'a> ResumeDispatcher<'a> {
         {
             return Err(ResumeError::new("source_changed", "任务来源已变化"));
         }
+        Self::check_runtime(row, &after)?;
         self.check_credential(row)?;
         let placement = verify_placement(self.runner, &after)?;
+        self.check_idle_bot(row, &after)?;
         if placement.state != "done" {
             return Err(ResumeError::new(
                 "orca_state_pending",
@@ -1464,9 +1878,25 @@ impl<'a> ResumeDispatcher<'a> {
         {
             return Ok(DispatchOutcome::new(DispatchStatus::AlreadyClaimed));
         }
+        if row.number_at("wake_at").is_some_and(|wake| wake > now)
+            && matches!(
+                row.str_at("reason"),
+                Some("orca_runtime_pending" | "orca_account_pending" | "orca_native_pending")
+            )
+        {
+            return Ok(DispatchOutcome::new(DispatchStatus::Blocked {
+                reason: row.str_at("reason").unwrap().to_owned(),
+            }));
+        }
         let binding = match self.preflight(&row, options) {
             Ok(binding) => binding,
             Err(error) => {
+                if matches!(
+                    error.code.as_str(),
+                    "orca_runtime_pending" | "orca_account_pending" | "orca_native_pending"
+                ) {
+                    return self.wait_for_host(&mut store, &row, &error, now);
+                }
                 if error.code == "owned_by_orca_native" {
                     let changes = {
                         let mut changes = delegated_changes();
@@ -1485,6 +1915,10 @@ impl<'a> ResumeDispatcher<'a> {
                 if matches!(
                     error.code.as_str(),
                     "orca_dispatch_unknown"
+                        | "orca_new_input"
+                        | "user_stop"
+                        | "orca_limit_unverified"
+                        | "orca_submission_unverified"
                         | "orca_sleeping"
                         | "orca_state_pending"
                         | "source_changed"
@@ -1519,7 +1953,7 @@ impl<'a> ResumeDispatcher<'a> {
             return Ok(DispatchOutcome::new(DispatchStatus::AlreadyClaimed));
         };
         if let Err(error) = self
-            .check_guard(&claimed_row, &store)
+            .check_guard(&claimed_row, &store, &binding)
             .and_then(|_| self.after_claim_recheck(&claimed_row, &binding))
         {
             let delegated = error.code == "owned_by_orca_native";
@@ -1786,7 +2220,7 @@ impl<'a> ResumeDispatcher<'a> {
             }
         };
         if let Err(error) = self
-            .check_guard(&claimed_row, store)
+            .check_guard(&claimed_row, store, &binding)
             .and_then(|_| self.after_claim_recheck(&claimed_row, &binding))
         {
             let _ = self.abort_claim(

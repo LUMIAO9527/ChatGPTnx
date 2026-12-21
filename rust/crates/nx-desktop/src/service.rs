@@ -26,8 +26,17 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-/// Actions implemented for real in C-2b-1a.
+mod bot_resume;
+mod preferences;
+
 pub const IMPLEMENTED_METHODS: &[&str] = &[
+    "read_account_clipboard",
+    "copy_text",
+    "launch_chatgpt",
+    "open_github",
+    "set_preferences",
+    "set_auto_relay_account",
+    "set_early_anchor_account",
     "get_data",
     "get_diagnostics",
     "get_resume_details",
@@ -341,6 +350,7 @@ fn report_shutdown_failure(reason: &str) {
 }
 
 pub struct Service {
+    bot_resume: Option<bot_resume::BotPoll>,
     mobile: Option<crate::mobile_http::Mobile>,
     mobile_listeners: Vec<crate::mobile_listener::ListenerTask>,
     wifi_adapter: Option<String>,
@@ -510,16 +520,11 @@ impl crate::mobile_http::Desktop for Service {
         if self.remote_input_gate().is_err() || self.quitting {
             return None;
         }
-        let path = self.store.as_ref()?.state_path();
-        let _lock =
-            nx_vault::exclusive_file_lock(&path.with_extension("mobile-settings.lock")).ok()?;
-        let mut state = nx_vault::settings::read_state(&path).ok()?;
-        let mut settings = nx_vault::settings::settings_from_state(&state);
-        settings.set("task_continuation", Json::Bool(enabled));
-        nx_vault::settings::settings_to_state(&mut state, &settings);
-        nx_vault::settings::write_state(&path, &state).ok()?;
-        self.settings =
-            nx_vault::settings::settings_from_state(&nx_vault::settings::read_state(&path).ok()?);
+        self.save_preferences(
+            "set_preferences",
+            &[Json::object([("task_continuation", Json::Bool(enabled))])],
+        )
+        .ok()?;
         self.settings.bool_at("task_continuation")
     }
 }
@@ -535,6 +540,7 @@ impl Service {
         settings.set("relay_pick", Json::Null);
         Self {
             ports,
+            bot_resume: None,
             mobile: None,
             mobile_listeners: Vec::new(),
             wifi_adapter: None,
@@ -751,8 +757,12 @@ impl Service {
     }
 
     pub fn resume_dispatch_options(&self) -> ResumeDispatchOptions {
-        self.pauses
-            .resume_dispatch_options(self.recovery_needed, self.switching)
+        let mut options = self
+            .pauses
+            .resume_dispatch_options(self.recovery_needed, self.switching);
+        options.enabled &=
+            self.settings.bool_at("task_continuation") == Some(true) && !self.quitting;
+        options
     }
 
     pub fn remote_input_gate(&self) -> Result<(), &'static str> {
@@ -1165,6 +1175,7 @@ impl Service {
         }
         let deadline = std::time::Instant::now() + budget;
         self.quitting = true;
+        self.bot_resume.take();
         self.pauses.set_remote_input_paused(true);
         if let Some(media) = self.mobile.as_ref().and_then(|mobile| mobile.media()) {
             media.stop_admission();
@@ -1263,9 +1274,37 @@ impl Service {
                 };
                 Ok(self.get_data(initial))
             }
+            "set_preferences" | "set_auto_relay_account" | "set_early_anchor_account" => {
+                Ok(self.change_preferences(method, args))
+            }
             "get_diagnostics" => Ok(self.get_diagnostics()),
             "get_resume_details" => Ok(self.get_resume_details()),
             "chatgpt_status" => Ok(self.chatgpt_status()),
+            "read_account_clipboard" => Ok(Json::from(
+                self.ports
+                    .process
+                    .read_clipboard()
+                    .ok()
+                    .filter(|text| text.chars().count() <= 8192 && !text.contains('\0'))
+                    .unwrap_or_default(),
+            )),
+            "copy_text" => Ok(match args.first().and_then(Json::as_str) {
+                Some(text) if !text.is_empty() && !text.contains('\0') => {
+                    match self.ports.process.copy_text(text) {
+                        Ok(()) => Json::object([("ok", Json::Bool(true))]),
+                        Err(_) => error_result("剪贴板暂时无法使用，请重试"),
+                    }
+                }
+                _ => error_result("没有可复制的内容"),
+            }),
+            "launch_chatgpt" => Ok(match self.ports.process.start_desktop() {
+                Ok(()) => Json::object([("ok", Json::Bool(true))]),
+                Err(_) => error_result("无法打开 ChatGPT 桌面端"),
+            }),
+            "open_github" => Ok(match self.ports.process.open_repository() {
+                Ok(()) => Json::object([("ok", Json::Bool(true))]),
+                Err(_) => error_result("未能打开浏览器，请稍后重试"),
+            }),
             "vault_secret" => Ok(self.vault_secret(args.first())),
             "vault_import" => Ok(self.vault_import(args.first())),
             "vault_save" => Ok(self.vault_save(args.first())),
@@ -1470,10 +1509,13 @@ impl Service {
         }
     }
 
-    /// Run configured mobile routes on the service's owning thread when
-    /// there is no window loop to drive them.
+    /// Keep configured mobile routes and pending bot handoffs alive without
+    /// a window. Exit as soon as neither has work.
     pub fn run_background_until(&mut self, mut stop: impl FnMut() -> bool) {
-        while self.mobile_enabled && !self.quitting && !stop() {
+        while !self.quitting && !stop() {
+            if !self.poll_bot_resume() && !self.mobile_enabled {
+                break;
+            }
             self.poll_mobile();
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
@@ -2590,6 +2632,7 @@ impl Service {
 
         // Pause continuation and remote input for the whole switch window.
         self.revoke_for_identity_change();
+        self.cancel_bot_poll();
         self.pauses.begin_switch();
         self.switching = true;
         let result = account_switch::switch_account(
@@ -2773,6 +2816,7 @@ impl Service {
         {
             Ok(value) => {
                 if value.bool_at("ok") == Some(true) {
+                    self.cancel_bot_poll();
                     self.bump_revision();
                 }
                 value

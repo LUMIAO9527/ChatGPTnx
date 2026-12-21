@@ -186,6 +186,12 @@ impl Files for FakeFiles {
 /// these injected hooks to exercise a fake `app-server` without any live
 /// process; `NativeProcess` provides the real Windows implementation.
 pub trait ProcessPort {
+    fn read_clipboard(&self) -> Result<String, PortError> {
+        Err(PortError::Unavailable)
+    }
+    fn copy_text(&self, _text: &str) -> Result<(), PortError> {
+        Err(PortError::Unavailable)
+    }
     fn chatgpt_running(&self) -> Result<bool, PortError>;
     fn running_names(&self) -> Result<Vec<String>, PortError>;
 
@@ -212,7 +218,12 @@ pub trait ProcessPort {
         Err(PortError::Unavailable)
     }
 
-    /// Start the installed desktop app (only called when it was already running).
+    /// Open only the configured project repository.
+    fn open_repository(&self) -> Result<(), PortError> {
+        Err(PortError::Unavailable)
+    }
+
+    /// Activate the installed desktop app through the Windows shell.
     fn start_desktop(&self) -> Result<(), PortError> {
         Err(PortError::Unavailable)
     }
@@ -324,6 +335,7 @@ impl ProcessPort for UnavailableProcess {
 /// Synthetic process state for tests.
 #[derive(Clone)]
 pub struct FakeProcess {
+    clipboard: Rc<RefCell<String>>,
     chatgpt_running: Rc<RefCell<bool>>,
     names: Rc<RefCell<Vec<String>>>,
     current_session: Rc<RefCell<u32>>,
@@ -343,6 +355,7 @@ pub struct FakeProcess {
 impl FakeProcess {
     pub fn new(chatgpt_running: bool) -> Self {
         let process = Self {
+            clipboard: Rc::default(),
             chatgpt_running: Rc::new(RefCell::new(chatgpt_running)),
             names: Rc::new(RefCell::new(Vec::new())),
             current_session: Rc::new(RefCell::new(0)),
@@ -449,6 +462,17 @@ impl FakeProcess {
 }
 
 impl ProcessPort for FakeProcess {
+    fn read_clipboard(&self) -> Result<String, PortError> {
+        Ok(self.clipboard.borrow().clone())
+    }
+    fn copy_text(&self, text: &str) -> Result<(), PortError> {
+        *self.clipboard.borrow_mut() = text.to_owned();
+        Ok(())
+    }
+    fn open_repository(&self) -> Result<(), PortError> {
+        Ok(())
+    }
+
     fn chatgpt_running(&self) -> Result<bool, PortError> {
         Ok(*self.chatgpt_running.borrow())
     }
@@ -556,7 +580,23 @@ fn locate_codex_on_path() -> Result<PathBuf, PortError> {
     Err(PortError::Invalid(message.to_owned()))
 }
 
+#[cfg(windows)]
+mod clipboard;
+
 impl ProcessPort for NativeProcess {
+    #[cfg(windows)]
+    fn read_clipboard(&self) -> Result<String, PortError> {
+        clipboard::read()
+    }
+    #[cfg(windows)]
+    fn copy_text(&self, text: &str) -> Result<(), PortError> {
+        clipboard::write(text)
+    }
+    #[cfg(windows)]
+    fn open_repository(&self) -> Result<(), PortError> {
+        open_default_browser_url(&format!("https://github.com/{}", crate::updater::REPO))
+    }
+
     fn chatgpt_running(&self) -> Result<bool, PortError> {
         Ok(!self.desktop_processes()?.is_empty())
     }

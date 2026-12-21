@@ -547,6 +547,11 @@ pub struct SubmissionBinding {
     pub unreconciled: Option<bool>,
     pub owner_start_ms: Option<i64>,
     pub launched_fence: Option<i64>,
+    pub system_route: bool,
+    pub retired_owner: Option<i64>,
+    pub latest_submission: bool,
+    pub native_continue_pending: bool,
+    pub cancelled_turn: Option<String>,
 }
 
 /// Evidence that a submitted/queued Orca message produced a new turn.
@@ -960,6 +965,41 @@ impl OrcaRead {
         self.probe_schema_in(session, JOURNAL_REQUIRED, false)
     }
 
+    /// Inspect only the current accepted turn of local bot homes. Never scan
+    /// historical prompts or treat managed child dispatches as home chats.
+    pub(crate) fn bot_heads(&self) -> Result<Vec<(String, String, String)>, OrcaReadError> {
+        let profile = self.read_profile_state()?;
+        if profile.self_managed() {
+            return Err(OrcaReadError::SelfManaged);
+        }
+        let db = self.root()?.join("agent-session-domain.db");
+        const HEAD: &str = "SELECT a.codex_thread_id AS thread, a.codex_turn_id AS turn, \
+            a.dispatch_state AS state FROM journal_submission_attempts a \
+            JOIN journal_chat_state USING(session_id,epoch) \
+            WHERE a.session_id=?1 AND a.current=1 ORDER BY a.ordinal DESC LIMIT 1";
+        self.with_session(&db, |session| {
+            let mut heads = Vec::new();
+            for bot in profile.bots.as_array().unwrap_or(&[]) {
+                if bot.str_at("hostId") != Some("local") || bot.bool_at("paused") == Some(true) {
+                    continue;
+                }
+                let Some(id) = bot.str_at("chatSessionId") else {
+                    continue;
+                };
+                let rows = self.query_in(session, HEAD, &[SqlValue::Text(id.to_owned())])?;
+                if let Some(row) = rows
+                    .first()
+                    .filter(|row| row.str("state") == Some("accepted"))
+                {
+                    if let (Some(thread), Some(turn)) = (row.str("thread"), row.str("turn")) {
+                        heads.push((id.to_owned(), thread.to_owned(), turn.to_owned()));
+                    }
+                }
+            }
+            Ok(heads)
+        })
+    }
+
     pub fn submission_session(
         &self,
         thread_id: &str,
@@ -1140,7 +1180,11 @@ impl OrcaRead {
         let workspace_id = record
             .get_path(&["location", "workspaceId"])
             .and_then(Json::as_str);
-        let asleep = profile.workspace_asleep(workspace_id);
+        let asleep = profile.workspace_asleep(workspace_id)
+            || profile.bots.as_array().unwrap_or(&[]).iter().any(|bot| {
+                bot.str_at("chatSessionId") == Some(session_id)
+                    && bot.bool_at("paused") == Some(true)
+            });
         if ownership == DispatchOwnership::Managed {
             return Ok(OrcaRoleInfo {
                 role: "structworker".to_owned(),
@@ -2250,6 +2294,9 @@ impl OrcaRead {
                 session,
                 "SELECT a.session_id AS session_id, a.epoch AS epoch, \
                  a.dispatch_fence AS dispatch_fence, r.record_json AS record_json, \
+                 NOT EXISTS(SELECT 1 FROM journal_submission_attempts newer \
+                    WHERE newer.session_id=a.session_id AND newer.epoch=a.epoch \
+                    AND newer.current=1 AND newer.ordinal>a.ordinal) AS latest_submission, \
                  (SELECT count(*) FROM agent_session_tabs WHERE session_id=a.session_id) AS tabs, \
                  EXISTS(SELECT 1 FROM agent_session_background WHERE session_id=a.session_id) AS background \
                  FROM journal_submission_attempts a \
@@ -2348,6 +2395,26 @@ impl OrcaRead {
             unreconciled,
             owner_start_ms,
             launched_fence,
+            system_route: record
+                .get("launchedAccount")
+                .and_then(|a| a.str_at("route"))
+                == Some("system"),
+            retired_owner: lease
+                .get("deathEvidence")
+                .filter(|e| {
+                    matches!(e.str_at("kind"), Some("exit-observed" | "pid-absent"))
+                        && lease.get("ownerProcess").is_some_and(Json::is_null)
+                })
+                .and_then(|e| e.int_at("ownerFence")),
+            latest_submission: row.int("latest_submission") == Some(1),
+            cancelled_turn: record
+                .get("usageLimitContinueCancel")
+                .and_then(|v| v.str_at("turnItemId"))
+                .map(str::to_owned),
+            native_continue_pending: record.get("usageLimitContinue").is_some_and(|plan| {
+                !plan.is_null()
+                    && !matches!(plan.str_at("state"), Some("cancelled" | "failed" | "off"))
+            }),
         })
     }
 

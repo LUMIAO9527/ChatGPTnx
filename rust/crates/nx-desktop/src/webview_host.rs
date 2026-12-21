@@ -398,10 +398,10 @@ impl<H: WebViewHost> WebViewRuntime<H> {
         let outcome = (|| {
             self.create(config)?;
             self.navigate_desktop(None)?;
-            let acknowledge = acknowledge
-                .ok_or_else(|| WebViewError::new("host_unavailable", "window loop not started"))?;
-            acknowledge(self.host_mut())
-                .map_err(|error| WebViewError::new("update_ack_failed", error.to_string()))?;
+            if let Some(acknowledge) = acknowledge {
+                acknowledge(self.host_mut())
+                    .map_err(|error| WebViewError::new("update_ack_failed", error.to_string()))?;
+            }
             self.poll_background();
             while self.host.pump()? {
                 self.poll_background();
@@ -448,6 +448,7 @@ impl<H: WebViewHost> WebViewRuntime<H> {
     /// Process queued mobile work on the same thread as bridge commands.
     pub fn poll_background(&mut self) {
         if !self.destroyed {
+            self.bridge.service_mut().poll_bot_resume();
             self.bridge.service_mut().poll_mobile();
         }
     }

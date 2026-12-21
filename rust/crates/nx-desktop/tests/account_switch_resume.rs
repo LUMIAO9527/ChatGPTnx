@@ -2114,8 +2114,57 @@ fn read_work_row(dir: &Path, thread_id: &str) -> Json {
         .expect("row")
 }
 
+#[test]
+fn shell_actions_use_only_injected_process() {
+    let process = FakeProcess::new(false);
+    let mut service = Service::with_ports(Ports {
+        process: Box::new(process.clone()),
+        ..Ports::headless()
+    });
+    for method in ["open_github", "launch_chatgpt"] {
+        assert_eq!(
+            service.dispatch(method, &[]).unwrap().bool_at("ok"),
+            Some(true)
+        );
+    }
+    assert_eq!(process.start_calls(), 1);
+    process.push_start_result(false);
+    assert_eq!(
+        service
+            .dispatch("launch_chatgpt", &[])
+            .unwrap()
+            .bool_at("ok"),
+        Some(false)
+    );
+    let valid = "中文🟢".repeat(2000);
+    assert_eq!(
+        service
+            .dispatch("copy_text", &[Json::from(&valid)])
+            .unwrap()
+            .bool_at("ok"),
+        Some(true)
+    );
+    for bad in ["", "abc\0def"] {
+        assert_eq!(
+            service
+                .dispatch("copy_text", &[Json::from(bad)])
+                .unwrap()
+                .bool_at("ok"),
+            Some(false)
+        );
+    }
+    assert_eq!(
+        service.dispatch("read_account_clipboard", &[]).unwrap(),
+        Json::from(valid)
+    );
+    process.copy_text(&"x".repeat(8193)).unwrap();
+    assert_eq!(
+        service.dispatch("read_account_clipboard", &[]).unwrap(),
+        Json::from("")
+    );
+}
+
 struct ResumeFixture {
-    _dir: TestDir,
     orca_root: PathBuf,
     codex_home: PathBuf,
     continuation_dir: PathBuf,
@@ -2124,6 +2173,9 @@ struct ResumeFixture {
     thread_id: String,
     target_auth_sha: String,
     db: TestDb,
+    // Fields drop in declaration order. Close SQLite before removing its
+    // directory, otherwise Windows leaves the entire synthetic profile behind.
+    _dir: TestDir,
 }
 
 impl ResumeFixture {
@@ -2190,6 +2242,7 @@ struct FakeCli {
     calls: Rc<RefCell<Vec<Vec<String>>>>,
     send_script: Rc<RefCell<VecDeque<Result<Json, CliFailure>>>>,
     account_list_count: Rc<RefCell<usize>>,
+    system_workspace: Rc<RefCell<String>>,
     account_list_hook: AccountListHook,
     session_id: String,
     epoch: String,
@@ -2201,6 +2254,7 @@ impl FakeCli {
             calls: Rc::new(RefCell::new(Vec::new())),
             send_script: Rc::new(RefCell::new(VecDeque::new())),
             account_list_count: Rc::new(RefCell::new(0)),
+            system_workspace: Rc::new(RefCell::new("ws-target".to_owned())),
             account_list_hook: Rc::new(RefCell::new(None)),
             session_id: session_id.to_owned(),
             epoch: epoch.to_owned(),
@@ -2319,6 +2373,17 @@ impl OrcaCliRunner for FakeCli {
                         ("workspaceAccountId", Json::from("ws-target")),
                         ("managedHomeRuntime", Json::from("host")),
                     ])]),
+                ),
+                (
+                    "systemDefault",
+                    Json::object([
+                        ("hasAuth", Json::Bool(true)),
+                        ("email", Json::from("b@example.com")),
+                        (
+                            "providerAccountId",
+                            Json::from(self.system_workspace.borrow().clone()),
+                        ),
+                    ]),
                 ),
                 (
                     "activeAccountIdsByRuntime",
@@ -3814,4 +3879,305 @@ fn initial_send_refuses_when_claim_token_changes_during_recheck() {
         );
         assert!(*hook_called.borrow(), "{mode}: recheck hook did not run");
     }
+}
+
+impl ResumeFixture {
+    fn switched_bot(&self, require_owner: bool) -> i64 {
+        self.db.exec(r#"INSERT INTO journal_items(session_id,epoch,item_id,kind,ordinal,provider_turn_id,owner_fence,root,hidden,lifecycle_state,message_role,live_work,unverified_end,payload_json,sequence,signed_out)
+        VALUES ('orca-session-1','epoch-1','user1','message',1,NULL,10,0,0,NULL,'user',0,0,'{}',1,0),
+        ('orca-session-1','epoch-1','turn1','turn',2,'fedcba98-7654-3210-fedc-ba9876543210',10,1,0,'completed',NULL,0,0,'{}',2,0),
+        ('orca-session-1','epoch-1','status1','status',3,NULL,10,1,0,NULL,NULL,0,0,'{"turnScope":{"turnItemId":"turn1"},"body":{"failure":{"kind":"usageLimitReached","usageLimit":{"resetsAt":1800000000000}}}}',3,0);"#);
+        let profile = TestDb::open(&self.orca_root.join("profiles/alpha/profile-state.db"));
+        profile.exec(r#"UPDATE profile_state_documents SET payload='[{"id":"bot1","chatSessionId":"orca-session-1","hostId":"local"}]' WHERE domain='bots';"#);
+        let facts =
+            nx_vault::credential::credential_facts(&self.codex_home.join("auth.json")).unwrap();
+        let commit = facts.mtime_ms();
+        let mut row = read_work_row(&self.continuation_dir, &self.thread_id);
+        row.set("orca_role", Json::from("local_bot_home"));
+        row.set("operation_id", Json::from("switch-1"));
+        row.set("failure_kind", Json::from("usage_limit"));
+        row.set("commit_fence", Json::Int(commit));
+        row.set("require_target_owner", Json::Bool(require_owner));
+        let fact = nx_continuation::SwitchFact {
+            operation_id: "switch-1".into(),
+            origin: "a@example.com".into(),
+            target: "b@example.com".into(),
+            source: "manual".into(),
+            origin_auth_sha: "a".repeat(64),
+            target_auth_sha: self.target_auth_sha.clone(),
+            switch_at: commit as f64 / 1000.0,
+            commit_fence: commit,
+            expected_account_key: facts.account_key.unwrap(),
+            balance: false,
+            models: vec![],
+            enabled: true,
+            switch_started_at: None,
+        };
+        let mut store = ContinuationStore::open(&self.continuation_dir, 1_700_000_000.0).unwrap();
+        store
+            .transaction(1_700_000_000.0, |s| -> Result<(), ContinuationError> {
+                s.data.set("switches", Json::Array(vec![fact.to_json()]));
+                replace_work_row(s, &self.thread_id, row);
+                Ok(())
+            })
+            .unwrap();
+        commit
+    }
+
+    fn retire_bot(&self, owner: i64) {
+        self.db.exec(&format!(
+            "UPDATE agent_session_records SET record_json=json_set(record_json,
+        '$.lease.ownerProcess',NULL,'$.lease.claimStatus','released','$.lease.runtimeFence',11,
+        '$.lease.deathEvidence',json_object('kind','exit-observed','ownerFence',{owner}));"
+        ));
+    }
+}
+
+#[test]
+fn bot_switch_waits_for_exact_owner_retirement_then_resumes_once() {
+    for require in [false, true] {
+        let f = ResumeFixture::new("bot-handoff", false);
+        f.switched_bot(require);
+        let reader = f.reader();
+        let cli = FakeCli::new(&f.session_id, &f.epoch);
+        let clock = FakeClock::new(1_700_000_000);
+        let dispatcher =
+            ResumeDispatcher::new(&reader, &cli, &clock, &f.continuation_dir, &f.codex_home);
+        let run = || {
+            dispatcher
+                .dispatch(
+                    &read_work_row(&f.continuation_dir, &f.thread_id),
+                    "continue",
+                    &ResumeDispatchOptions::default(),
+                )
+                .unwrap()
+                .status
+        };
+        let waiting = DispatchStatus::Blocked {
+            reason: "orca_runtime_pending".into(),
+        };
+        assert_eq!(run(), waiting);
+        assert!(cli.calls.borrow().is_empty());
+        assert_eq!(run(), waiting);
+        f.retire_bot(9);
+        clock.advance(16);
+        assert_eq!(run(), waiting);
+        f.retire_bot(10);
+        assert!(cli.send_calls().is_empty());
+        clock.advance(16);
+        assert!(matches!(run(), DispatchStatus::Sent { .. }));
+        let _ = run();
+        assert_eq!(cli.send_calls().len(), 1);
+    }
+}
+
+#[test]
+fn bot_switch_verifies_workspace_again_after_claim_and_honors_native_schedule() {
+    let f = ResumeFixture::new("bot-workspace", false);
+    f.switched_bot(false);
+    f.retire_bot(10);
+    let reader = f.reader();
+    let cli = FakeCli::new(&f.session_id, &f.epoch);
+    let clock = FakeClock::new(1_700_000_000);
+    let dispatcher =
+        ResumeDispatcher::new(&reader, &cli, &clock, &f.continuation_dir, &f.codex_home);
+    let run = || {
+        dispatcher
+            .dispatch(
+                &read_work_row(&f.continuation_dir, &f.thread_id),
+                "continue",
+                &ResumeDispatchOptions::default(),
+            )
+            .unwrap()
+            .status
+    };
+    f.db.exec("UPDATE agent_session_records SET record_json=json_set(record_json,'$.usageLimitContinue',json_object('state','scheduled'));");
+    assert_eq!(
+        run(),
+        DispatchStatus::Blocked {
+            reason: "orca_native_pending".into()
+        }
+    );
+    f.db.exec("UPDATE agent_session_records SET record_json=json_remove(record_json,'$.usageLimitContinue');");
+    clock.advance(16);
+    *cli.system_workspace.borrow_mut() = "other".into();
+    assert_eq!(
+        run(),
+        DispatchStatus::Blocked {
+            reason: "orca_account_pending".into()
+        }
+    );
+    clock.advance(16);
+    *cli.system_workspace.borrow_mut() = "ws-target".into();
+    let workspace = cli.system_workspace.clone();
+    cli.on_account_list_call(3, move || *workspace.borrow_mut() = "changed".into());
+    assert_eq!(
+        run(),
+        DispatchStatus::Failed {
+            reason: "orca_account_pending".into()
+        }
+    );
+    assert!(cli.send_calls().is_empty());
+}
+
+#[test]
+fn desktop_preferences_preserve_unknown_fields_and_gate_continuation() {
+    let f = build_fixture("desktop-prefs", false, false);
+    let path = f.store.state_path();
+    fs::write(
+        &path,
+        br#"{"other":17,"settings":{"future":9},"relay_pick":"b@example.com"}"#,
+    )
+    .unwrap();
+    let mut service = Service::new().with_store(f.store.clone());
+    let settings = Json::object([
+        ("task_continuation", Json::Bool(false)),
+        ("resume_message", Json::from("接着做")),
+    ]);
+    assert_eq!(
+        service
+            .dispatch("set_preferences", &[settings])
+            .unwrap()
+            .bool_at("ok"),
+        Some(true)
+    );
+    assert!(!service.resume_dispatch_options().enabled);
+    for enabled in [false, false, true] {
+        let result = service
+            .dispatch(
+                "set_auto_relay_account",
+                &[Json::from("a@example.com"), Json::Bool(enabled)],
+            )
+            .unwrap();
+        assert_eq!(result.bool_at("ok"), Some(true));
+        let doc = Json::parse_bytes(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(doc.int_at("other"), Some(17));
+        assert_eq!(doc.str_at("relay_pick"), Some("b@example.com"));
+        let prefs = doc.get("settings").unwrap();
+        assert_eq!(prefs.int_at("future"), Some(9));
+        assert_eq!(prefs.str_at("resume_message"), Some("接着做"));
+        assert_eq!(
+            prefs
+                .get("auto_relay_excluded")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            usize::from(!enabled)
+        );
+    }
+    let before = fs::read(&path).unwrap();
+    let invalid = Json::object([
+        ("task_continuation", Json::Bool(true)),
+        ("resume_message", Json::from("")),
+    ]);
+    assert_eq!(
+        service
+            .dispatch("set_preferences", &[invalid])
+            .unwrap()
+            .bool_at("ok"),
+        Some(false)
+    );
+    assert!(!service.resume_dispatch_options().enabled);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(
+        service
+            .dispatch(
+                "set_early_anchor_account",
+                &[Json::from("b@example.com"), Json::Bool(true)]
+            )
+            .unwrap()
+            .bool_at("ok"),
+        Some(true)
+    );
+    assert_eq!(
+        service
+            .dispatch(
+                "set_early_anchor_account",
+                &[Json::from("absent@example.com"), Json::Bool(true)]
+            )
+            .unwrap()
+            .bool_at("ok"),
+        Some(false)
+    );
+    fs::write(&path, b"{invalid").unwrap();
+    assert_eq!(
+        service
+            .dispatch(
+                "set_preferences",
+                &[Json::object([("appearance", Json::from("light"))])]
+            )
+            .unwrap()
+            .bool_at("ok"),
+        Some(false)
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"{invalid");
+}
+
+#[test]
+fn switched_bot_poll_honors_pause_and_rechecks_new_input() {
+    for new_input in [true, false] {
+        let f = ResumeFixture::new("bot-poll", false);
+        let commit = f.switched_bot(false);
+        let reader = f.reader();
+        let cli = FakeCli::new(&f.session_id, &f.epoch);
+        let clock = FakeClock::new(1_700_000_000);
+        let dispatcher =
+            ResumeDispatcher::new(&reader, &cli, &clock, &f.continuation_dir, &f.codex_home);
+        let poll = || {
+            dispatcher
+                .poll_switched_bots("继续", &ResumeDispatchOptions::default())
+                .unwrap()
+        };
+        assert!(dispatcher
+            .poll_switched_bots(
+                "继续",
+                &ResumeDispatchOptions {
+                    enabled: false,
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .is_empty());
+        assert_eq!(poll().len(), 1);
+        assert_eq!(poll()[0].reason.as_deref(), Some("orca_waiting"));
+        f.db.exec(&format!("UPDATE agent_session_records SET record_json=json_set(record_json,'$.lease.ownerProcess.processStartTimeMs',{},'$.lease.runtimeFence',12,'$.launchedAccount.fence',12);",commit+1));
+        if new_input {
+            f.db.exec("INSERT INTO journal_items(session_id,epoch,item_id,kind,ordinal,message_role,payload_json) VALUES ('orca-session-1','epoch-1','user2','message',4,'user','{}');");
+        }
+        clock.advance(16);
+        assert_eq!(poll().len(), 1);
+        assert_eq!(cli.send_calls().len(), usize::from(!new_input));
+        assert!(poll().is_empty());
+    }
+}
+
+#[test]
+fn switch_discovers_live_limited_home_before_release_without_existing_row() {
+    let f = ResumeFixture::new("bot-discover", false);
+    f.switched_bot(true);
+    let mut store = ContinuationStore::open(&f.continuation_dir, 1_700_000_000.0).unwrap();
+    store
+        .transaction(1_700_000_000.0, |s| -> Result<(), ContinuationError> {
+            s.data.set("work", Json::Object(vec![]));
+            Ok(())
+        })
+        .unwrap();
+    let reader = f.reader();
+    let cli = FakeCli::new(&f.session_id, &f.epoch);
+    let clock = FakeClock::new(1_700_000_000);
+    let dispatcher =
+        ResumeDispatcher::new(&reader, &cli, &clock, &f.continuation_dir, &f.codex_home);
+    let opts = ResumeDispatchOptions::default();
+    assert_eq!(dispatcher.discover_switched_bots(&opts).unwrap(), 1);
+    assert_eq!(dispatcher.discover_switched_bots(&opts).unwrap(), 0);
+    assert!(cli.send_calls().is_empty());
+    f.retire_bot(10);
+    let sent = dispatcher.poll_switched_bots("继续", &opts).unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(cli.send_calls().len(), 1);
+    assert!(dispatcher
+        .poll_switched_bots("继续", &opts)
+        .unwrap()
+        .is_empty());
 }
