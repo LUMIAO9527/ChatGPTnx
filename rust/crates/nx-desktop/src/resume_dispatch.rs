@@ -314,11 +314,15 @@ impl NativeOrcaCli {
 impl OrcaCliRunner for NativeOrcaCli {
     fn run(&self, args: &[&str]) -> Result<Json, CliFailure> {
         let plan = self.plan(args);
-        let (output, timed_out) = run_planned_command(&plan)?;
+        let (output, timed_out, cleanup_note) = run_planned_command(&plan)?;
         if timed_out {
             let reply = Json::parse_bytes(&output).unwrap_or_else(|_| Json::Object(Vec::new()));
             let send = args.first() == Some(&"agent") && args.get(1) == Some(&"send");
-            return Err(CliFailure::from_reply(reply, true, send));
+            let mut failure = CliFailure::from_reply(reply, true, send);
+            if let Some(note) = cleanup_note {
+                failure.message = format!("{}: {note}", failure.message);
+            }
+            return Err(failure);
         }
         let reply = Json::parse_bytes(&output)
             .map_err(|_| CliFailure::unavailable("Orca 账号接口暂不可用"))?;
@@ -341,12 +345,16 @@ fn base_cli_command(plan: &OrcaCliCommand) -> Command {
 }
 
 #[cfg(windows)]
-fn run_planned_command(plan: &OrcaCliCommand) -> Result<(Vec<u8>, bool), CliFailure> {
+fn run_planned_command(
+    plan: &OrcaCliCommand,
+) -> Result<(Vec<u8>, bool, Option<&'static str>), CliFailure> {
     win_cli::run(plan)
 }
 
 #[cfg(not(windows))]
-fn run_planned_command(plan: &OrcaCliCommand) -> Result<(Vec<u8>, bool), CliFailure> {
+fn run_planned_command(
+    plan: &OrcaCliCommand,
+) -> Result<(Vec<u8>, bool, Option<&'static str>), CliFailure> {
     let mut command = base_cli_command(plan);
     command.stderr(Stdio::null());
     let mut child = command
@@ -390,7 +398,7 @@ fn run_planned_command(plan: &OrcaCliCommand) -> Result<(Vec<u8>, bool), CliFail
             Vec::new()
         }
     };
-    Ok((output, timed_out))
+    Ok((output, timed_out, None))
 }
 
 fn reap_child_bounded(child: &mut std::process::Child) {
@@ -2032,6 +2040,11 @@ mod win_cli {
         false
     }
 
+    /// `std::process::Command` exposes the spawned child's process handle via
+    /// `AsRawHandle` but not its primary thread handle, so `ResumeThread` is
+    /// unavailable. The child is spawned with `CREATE_SUSPENDED`, assigned to
+    /// the Job Object, then resumed through ntdll's `NtResumeProcess` using
+    /// that same owned process handle (never reopened by PID).
     fn resume_process(process: Handle) -> bool {
         let module_name: Vec<u16> = "ntdll.dll"
             .encode_utf16()
@@ -2075,18 +2088,50 @@ mod win_cli {
         false
     }
 
+    struct TreeCleanup {
+        job_terminated: bool,
+        child_waited: bool,
+    }
+
+    impl TreeCleanup {
+        fn clean(&self) -> bool {
+            self.job_terminated && self.child_waited
+        }
+
+        fn describe(&self) -> &'static str {
+            match (self.job_terminated, self.child_waited) {
+                (true, true) => "TerminateJobObject succeeded; child wait succeeded",
+                (true, false) => "TerminateJobObject succeeded; child wait failed",
+                (false, true) => {
+                    "TerminateJobObject failed; descendant termination not confirmed"
+                }
+                (false, false) => {
+                    "TerminateJobObject failed and child wait failed; descendant termination not confirmed"
+                }
+            }
+        }
+    }
+
     fn stop_owned_tree(
         job: &WinJob,
         child: &mut std::process::Child,
         child_handle: Handle,
-    ) -> bool {
+    ) -> TreeCleanup {
         let job_terminated = job.terminate();
-        // Only the direct owned child handle is killed; descendants belong to
-        // the kernel Job Object and were terminated above.
+        if job_terminated {
+            // TerminateJobObject returned success: the kernel Job Object has
+            // terminated all assigned processes, including descendants.
+        } else {
+            // TerminateJobObject failed: descendant termination is NOT
+            // confirmed; only the direct owned Child handle is killed below.
+        }
         let _ = child.kill();
         let waited = wait_owned_child(child_handle);
         reap_child_bounded(child);
-        job_terminated && waited
+        TreeCleanup {
+            job_terminated,
+            child_waited: waited,
+        }
     }
 
     fn abort_suspended_child(job: &WinJob, child: &mut std::process::Child, child_handle: Handle) {
@@ -2096,12 +2141,16 @@ mod win_cli {
         reap_child_bounded(child);
     }
 
-    pub fn run(plan: &OrcaCliCommand) -> Result<(Vec<u8>, bool), CliFailure> {
+    pub fn run(plan: &OrcaCliCommand) -> Result<(Vec<u8>, bool, Option<&'static str>), CliFailure> {
         let Some(job) = WinJob::create() else {
             // Never spawn a child without kernel-owned job containment.
             return Err(CliFailure::unavailable("Orca 账号接口暂不可用"));
         };
         let mut command = base_cli_command(plan);
+        // Spawn suspended so the Job Object is assigned before the child runs
+        // any code. std::process::Command does not expose the primary thread
+        // handle, so resume_process uses NtResumeProcess on the owned process
+        // handle instead of ResumeThread.
         command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
         let mut child = command
             .spawn()
@@ -2130,6 +2179,7 @@ mod win_cli {
         let mut child_exited = false;
         let deadline = Instant::now() + Duration::from_millis(plan.timeout_ms);
         let mut timed_out = false;
+        let mut cleanup_note: Option<&'static str> = None;
         loop {
             if !stdout_eof {
                 if let Some(handle) = stdout_handle {
@@ -2146,8 +2196,13 @@ mod win_cli {
                     Ok(Some(_)) => child_exited = true,
                     Ok(None) => {}
                     Err(_) => {
-                        if !stop_owned_tree(&job, &mut child, child_handle) {
+                        let cleanup = stop_owned_tree(&job, &mut child, child_handle);
+                        if !cleanup.clean() {
                             let _ = job.terminate();
+                            return Err(CliFailure::unavailable(format!(
+                                "Orca 账号接口暂不可用: {}",
+                                cleanup.describe()
+                            )));
                         }
                         return Err(CliFailure::unavailable("Orca 账号接口暂不可用"));
                     }
@@ -2158,8 +2213,10 @@ mod win_cli {
             }
             if Instant::now() >= deadline {
                 timed_out = true;
-                if !stop_owned_tree(&job, &mut child, child_handle) {
+                let cleanup = stop_owned_tree(&job, &mut child, child_handle);
+                if !cleanup.clean() {
                     let _ = job.terminate();
+                    cleanup_note = Some(cleanup.describe());
                 }
                 let cleanup_deadline = Instant::now() + Duration::from_millis(100);
                 loop {
@@ -2185,6 +2242,6 @@ mod win_cli {
         drop(stdout);
         drop(stderr);
         drop(job);
-        Ok((output, timed_out))
+        Ok((output, timed_out, cleanup_note))
     }
 }
