@@ -2838,8 +2838,10 @@ impl HttpPort for WinHttpPort {
 
 #[cfg(windows)]
 #[doc(hidden)]
-pub fn winhttp_probe_request_receive_timeout(timeout_ms: u64) -> Result<u32, PortError> {
-    winhttp_impl::probe_request_receive_timeout(timeout_ms)
+pub fn winhttp_probe_request_phase_timeouts(
+    timeout_ms: u64,
+) -> Result<(usize, Vec<usize>, u32), PortError> {
+    winhttp_impl::probe_request_phase_timeouts(timeout_ms)
 }
 
 #[cfg(windows)]
@@ -2971,10 +2973,169 @@ mod winhttp_impl {
         }
     }
 
-    fn apply_remaining_timeouts(handle: *mut c_void, deadline: Instant) -> Result<(), PortError> {
+    trait WinHttpApi {
+        fn open(&self, agent: *const u16, access_type: u32) -> *mut c_void;
+        fn connect(&self, session: *mut c_void, server: *const u16, port: u16) -> *mut c_void;
+        fn open_request(
+            &self,
+            connect: *mut c_void,
+            verb: *const u16,
+            object: *const u16,
+            flags: u32,
+        ) -> *mut c_void;
+        fn set_option(
+            &self,
+            handle: *mut c_void,
+            option: u32,
+            buffer: *mut c_void,
+            length: u32,
+        ) -> i32;
+        fn set_timeouts(
+            &self,
+            handle: *mut c_void,
+            resolve: i32,
+            connect: i32,
+            send: i32,
+            receive: i32,
+        ) -> i32;
+        #[allow(clippy::too_many_arguments)]
+        fn send_request(
+            &self,
+            request: *mut c_void,
+            headers: *const u16,
+            headers_length: u32,
+            optional: *mut c_void,
+            optional_length: u32,
+            total_length: u32,
+            context: usize,
+        ) -> i32;
+        fn receive_response(&self, request: *mut c_void, reserved: *mut c_void) -> i32;
+        fn query_headers(
+            &self,
+            request: *mut c_void,
+            info_level: u32,
+            name: *const u16,
+            buffer: *mut c_void,
+            length: *mut u32,
+            index: *mut u32,
+        ) -> i32;
+        fn read_data(
+            &self,
+            request: *mut c_void,
+            buffer: *mut c_void,
+            bytes_to_read: u32,
+            bytes_read: *mut u32,
+        ) -> i32;
+    }
+
+    struct RealWinHttp;
+
+    impl WinHttpApi for RealWinHttp {
+        fn open(&self, agent: *const u16, access_type: u32) -> *mut c_void {
+            // SAFETY: agent is NUL-terminated; optional proxy arguments are null.
+            unsafe { WinHttpOpen(agent, access_type, null(), null(), 0) }
+        }
+
+        fn connect(&self, session: *mut c_void, server: *const u16, port: u16) -> *mut c_void {
+            // SAFETY: session is live and server is NUL-terminated.
+            unsafe { WinHttpConnect(session, server, port, 0) }
+        }
+
+        fn open_request(
+            &self,
+            connect: *mut c_void,
+            verb: *const u16,
+            object: *const u16,
+            flags: u32,
+        ) -> *mut c_void {
+            // SAFETY: connect handle is live and verb/object are NUL-terminated.
+            unsafe { WinHttpOpenRequest(connect, verb, object, null(), null(), null(), flags) }
+        }
+
+        fn set_option(
+            &self,
+            handle: *mut c_void,
+            option: u32,
+            buffer: *mut c_void,
+            length: u32,
+        ) -> i32 {
+            // SAFETY: handle is live and buffer is valid for length bytes.
+            unsafe { WinHttpSetOption(handle, option, buffer, length) }
+        }
+
+        fn set_timeouts(
+            &self,
+            handle: *mut c_void,
+            resolve: i32,
+            connect: i32,
+            send: i32,
+            receive: i32,
+        ) -> i32 {
+            // SAFETY: handle is live and timeout values are plain integers.
+            unsafe { WinHttpSetTimeouts(handle, resolve, connect, send, receive) }
+        }
+
+        fn send_request(
+            &self,
+            request: *mut c_void,
+            headers: *const u16,
+            headers_length: u32,
+            optional: *mut c_void,
+            optional_length: u32,
+            total_length: u32,
+            context: usize,
+        ) -> i32 {
+            // SAFETY: all handles and buffers are live for the call.
+            unsafe {
+                WinHttpSendRequest(
+                    request,
+                    headers,
+                    headers_length,
+                    optional,
+                    optional_length,
+                    total_length,
+                    context,
+                )
+            }
+        }
+
+        fn receive_response(&self, request: *mut c_void, reserved: *mut c_void) -> i32 {
+            // SAFETY: request handle is live and reserved is caller-provided.
+            unsafe { WinHttpReceiveResponse(request, reserved) }
+        }
+
+        fn query_headers(
+            &self,
+            request: *mut c_void,
+            info_level: u32,
+            name: *const u16,
+            buffer: *mut c_void,
+            length: *mut u32,
+            index: *mut u32,
+        ) -> i32 {
+            // SAFETY: request handle is live and buffer/length are valid for the query.
+            unsafe { WinHttpQueryHeaders(request, info_level, name, buffer, length, index) }
+        }
+
+        fn read_data(
+            &self,
+            request: *mut c_void,
+            buffer: *mut c_void,
+            bytes_to_read: u32,
+            bytes_read: *mut u32,
+        ) -> i32 {
+            // SAFETY: request handle is live and buffer is writable for bytes_to_read.
+            unsafe { WinHttpReadData(request, buffer, bytes_to_read, bytes_read) }
+        }
+    }
+
+    fn apply_remaining_timeouts<A: WinHttpApi + ?Sized>(
+        api: &A,
+        handle: *mut c_void,
+        deadline: Instant,
+    ) -> Result<(), PortError> {
         let remaining = remaining_timeout_ms(deadline)?;
-        // SAFETY: handle is live and all timeout values are plain integers.
-        let ok = unsafe { WinHttpSetTimeouts(handle, remaining, remaining, remaining, remaining) };
+        let ok = api.set_timeouts(handle, remaining, remaining, remaining, remaining);
         if ok == 0 {
             return Err(failure("winhttp timeout setup failed", deadline));
         }
@@ -2994,72 +3155,216 @@ mod winhttp_impl {
         Ok(value)
     }
 
-    pub fn probe_request_receive_timeout(timeout_ms: u64) -> Result<u32, PortError> {
-        if timeout_ms == 0 {
-            return Err(PortError::Timeout);
+    struct ProbeWinHttp {
+        real: RealWinHttp,
+        request_handle: std::sync::Mutex<Option<usize>>,
+        phase_targets: std::sync::Mutex<Vec<usize>>,
+        receive_timeout: std::sync::Mutex<u32>,
+        body_sent: std::sync::Mutex<bool>,
+    }
+
+    impl ProbeWinHttp {
+        fn new() -> Self {
+            Self {
+                real: RealWinHttp,
+                request_handle: std::sync::Mutex::new(None),
+                phase_targets: std::sync::Mutex::new(Vec::new()),
+                receive_timeout: std::sync::Mutex::new(45_000),
+                body_sent: std::sync::Mutex::new(false),
+            }
         }
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        let agent = wide("ChatGPTnx/timeout-probe");
-        // SAFETY: agent is NUL-terminated; optional proxy arguments are null.
-        let session_raw = unsafe {
-            WinHttpOpen(
-                agent.as_ptr(),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                null(),
-                null(),
-                0,
-            )
+    }
+
+    impl WinHttpApi for ProbeWinHttp {
+        fn open(&self, agent: *const u16, access_type: u32) -> *mut c_void {
+            self.real.open(agent, access_type)
+        }
+
+        fn connect(&self, session: *mut c_void, server: *const u16, port: u16) -> *mut c_void {
+            self.real.connect(session, server, port)
+        }
+
+        fn open_request(
+            &self,
+            connect: *mut c_void,
+            verb: *const u16,
+            object: *const u16,
+            flags: u32,
+        ) -> *mut c_void {
+            let handle = self.real.open_request(connect, verb, object, flags);
+            if !handle.is_null() {
+                *self.request_handle.lock().unwrap() = Some(handle as usize);
+            }
+            handle
+        }
+
+        fn set_option(
+            &self,
+            handle: *mut c_void,
+            option: u32,
+            buffer: *mut c_void,
+            length: u32,
+        ) -> i32 {
+            self.real.set_option(handle, option, buffer, length)
+        }
+
+        fn set_timeouts(
+            &self,
+            handle: *mut c_void,
+            resolve: i32,
+            connect: i32,
+            send: i32,
+            receive: i32,
+        ) -> i32 {
+            let result = self
+                .real
+                .set_timeouts(handle, resolve, connect, send, receive);
+            if self.request_handle.lock().unwrap().is_some() {
+                self.phase_targets.lock().unwrap().push(handle as usize);
+                if let Ok(value) = query_u32_option(handle, WINHTTP_OPTION_RECEIVE_TIMEOUT) {
+                    *self.receive_timeout.lock().unwrap() = value;
+                }
+            }
+            result
+        }
+
+        fn send_request(
+            &self,
+            _request: *mut c_void,
+            _headers: *const u16,
+            _headers_length: u32,
+            _optional: *mut c_void,
+            _optional_length: u32,
+            _total_length: u32,
+            _context: usize,
+        ) -> i32 {
+            1
+        }
+
+        fn receive_response(&self, _request: *mut c_void, _reserved: *mut c_void) -> i32 {
+            1
+        }
+
+        fn query_headers(
+            &self,
+            _request: *mut c_void,
+            info_level: u32,
+            _name: *const u16,
+            buffer: *mut c_void,
+            length: *mut u32,
+            _index: *mut u32,
+        ) -> i32 {
+            if length.is_null() {
+                return 0;
+            }
+            if info_level == WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER {
+                if buffer.is_null() {
+                    return 0;
+                }
+                // SAFETY: buffer is caller-provided storage for the status u32.
+                unsafe {
+                    *buffer.cast::<u32>() = 200;
+                    *length = 4;
+                }
+                return 1;
+            }
+            if info_level == WINHTTP_QUERY_RAW_HEADERS_CRLF {
+                let text: Vec<u16> = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"
+                    .encode_utf16()
+                    .collect();
+                let needed = u32::try_from(text.len() * 2).unwrap_or(u32::MAX);
+                if buffer.is_null() {
+                    // SAFETY: length is non-null (checked above).
+                    unsafe {
+                        *length = needed;
+                    }
+                    return 1;
+                }
+                // SAFETY: length is non-null and buffer is writable for *length bytes.
+                let capacity = unsafe { *length as usize / 2 };
+                if capacity < text.len() {
+                    // SAFETY: length is non-null.
+                    unsafe {
+                        *length = needed;
+                    }
+                    return 0;
+                }
+                // SAFETY: buffer has capacity for text.len() u16 values.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(text.as_ptr(), buffer.cast::<u16>(), text.len());
+                    *length = needed;
+                }
+                return 1;
+            }
+            0
+        }
+
+        fn read_data(
+            &self,
+            _request: *mut c_void,
+            buffer: *mut c_void,
+            bytes_to_read: u32,
+            bytes_read: *mut u32,
+        ) -> i32 {
+            if bytes_read.is_null() {
+                return 0;
+            }
+            let mut sent = self.body_sent.lock().unwrap();
+            if *sent {
+                // SAFETY: bytes_read is non-null.
+                unsafe {
+                    *bytes_read = 0;
+                }
+                return 1;
+            }
+            if buffer.is_null() {
+                return 0;
+            }
+            let body = b"ok";
+            let take = body.len().min(bytes_to_read as usize);
+            // SAFETY: buffer is writable for bytes_to_read bytes and bytes_read is non-null.
+            unsafe {
+                std::ptr::copy_nonoverlapping(body.as_ptr(), buffer.cast::<u8>(), take);
+                *bytes_read = u32::try_from(take).unwrap_or(0);
+            }
+            *sent = true;
+            1
+        }
+    }
+
+    pub fn probe_request_phase_timeouts(
+        timeout_ms: u64,
+    ) -> Result<(usize, Vec<usize>, u32), PortError> {
+        let request = HttpRequest {
+            method: "GET".to_owned(),
+            url: "https://chatgpt.com/backend-api/wham/usage".to_owned(),
+            headers: Vec::new(),
+            body: Vec::new(),
         };
-        if session_raw.is_null() {
-            return Err(PortError::Io("winhttp open failed".to_owned()));
+        let probe = ProbeWinHttp::new();
+        let response = send_with(&request, timeout_ms, &probe)?;
+        if response.status != 200 {
+            return Err(PortError::Io("winhttp probe failed".to_owned()));
         }
-        let session = Handle(session_raw);
-        // Put a different timeout on the session handle so a regression that
-        // applies phase timeouts to the session instead of the request handle
-        // is observable.
-        // SAFETY: session handle is live and timeout values are plain integers.
-        let ok = unsafe {
-            WinHttpSetTimeouts(
-                session.0,
-                DEFAULT_TIMEOUT_MS as i32,
-                DEFAULT_TIMEOUT_MS as i32,
-                DEFAULT_TIMEOUT_MS as i32,
-                DEFAULT_TIMEOUT_MS as i32,
-            )
-        };
-        if ok == 0 {
-            return Err(failure("winhttp timeout setup failed", deadline));
-        }
-        let server = wide("chatgpt.com");
-        // SAFETY: session is live and server is NUL-terminated.
-        let connect_raw = unsafe { WinHttpConnect(session.0, server.as_ptr(), 443, 0) };
-        if connect_raw.is_null() {
-            return Err(failure("winhttp connect failed", deadline));
-        }
-        let connect = Handle(connect_raw);
-        let verb = wide("GET");
-        let object = wide("/backend-api/wham/usage");
-        // SAFETY: connect handle is live and strings are NUL-terminated.
-        let request_raw = unsafe {
-            WinHttpOpenRequest(
-                connect.0,
-                verb.as_ptr(),
-                object.as_ptr(),
-                null(),
-                null(),
-                null(),
-                WINHTTP_FLAG_SECURE,
-            )
-        };
-        if request_raw.is_null() {
-            return Err(failure("winhttp request failed", deadline));
-        }
-        let request_handle = Handle(request_raw);
-        apply_remaining_timeouts(request_handle.0, deadline)?;
-        query_u32_option(request_handle.0, WINHTTP_OPTION_RECEIVE_TIMEOUT)
+        let request_handle = probe
+            .request_handle
+            .lock()
+            .unwrap()
+            .ok_or_else(|| PortError::Io("winhttp probe missing request".to_owned()))?;
+        let targets = probe.phase_targets.lock().unwrap().clone();
+        let receive = *probe.receive_timeout.lock().unwrap();
+        Ok((request_handle, targets, receive))
     }
 
     pub fn send(request: &HttpRequest, timeout_ms: u64) -> Result<HttpResponse, PortError> {
+        send_with(request, timeout_ms, &RealWinHttp)
+    }
+
+    fn send_with<A: WinHttpApi + ?Sized>(
+        request: &HttpRequest,
+        timeout_ms: u64,
+        api: &A,
+    ) -> Result<HttpResponse, PortError> {
         if !matches!(request.method.as_str(), "GET" | "POST") {
             return Err(invalid_request());
         }
@@ -3081,70 +3386,48 @@ mod winhttp_impl {
         }
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let agent = wide(&format!("ChatGPTnx/{}", crate::assets::PRODUCT_VERSION));
-        // SAFETY: agent is NUL-terminated; optional proxy arguments are null.
-        let session_raw = unsafe {
-            WinHttpOpen(
-                agent.as_ptr(),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                null(),
-                null(),
-                0,
-            )
-        };
+        let session_raw = api.open(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY);
         if session_raw.is_null() {
             return Err(PortError::Io("winhttp open failed".to_owned()));
         }
         let session = Handle(session_raw);
-        apply_remaining_timeouts(session.0, deadline)?;
+        apply_remaining_timeouts(api, session.0, deadline)?;
         let server = wide("chatgpt.com");
-        apply_remaining_timeouts(session.0, deadline)?;
-        // SAFETY: session is live and server is NUL-terminated.
-        let connect_raw = unsafe { WinHttpConnect(session.0, server.as_ptr(), 443, 0) };
+        apply_remaining_timeouts(api, session.0, deadline)?;
+        let connect_raw = api.connect(session.0, server.as_ptr(), 443);
         if connect_raw.is_null() {
             return Err(failure("winhttp connect failed", deadline));
         }
         let connect = Handle(connect_raw);
         let verb = wide(&request.method);
         let object = wide(rest);
-        // SAFETY: connect handle is live and verb/object are NUL-terminated.
-        let request_raw = unsafe {
-            WinHttpOpenRequest(
-                connect.0,
-                verb.as_ptr(),
-                object.as_ptr(),
-                null(),
-                null(),
-                null(),
-                WINHTTP_FLAG_SECURE,
-            )
-        };
+        let request_raw = api.open_request(
+            connect.0,
+            verb.as_ptr(),
+            object.as_ptr(),
+            WINHTTP_FLAG_SECURE,
+        );
         if request_raw.is_null() {
             return Err(failure("winhttp request failed", deadline));
         }
         let request_handle = Handle(request_raw);
         let redirect_policy: u32 = 0;
-        // SAFETY: request handle is live and option points to a u32 policy.
-        let policy_ok = unsafe {
-            WinHttpSetOption(
-                request_handle.0,
-                WINHTTP_OPTION_REDIRECT_POLICY,
-                (&redirect_policy as *const u32).cast_mut().cast(),
-                4,
-            )
-        };
+        let policy_ok = api.set_option(
+            request_handle.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&redirect_policy as *const u32).cast_mut().cast(),
+            4,
+        );
         if policy_ok == 0 {
             return Err(failure("winhttp redirect policy failed", deadline));
         }
         let disabled: u32 = WINHTTP_DISABLE_REDIRECTS;
-        // SAFETY: request handle is live and option points to a u32 feature mask.
-        let disable_ok = unsafe {
-            WinHttpSetOption(
-                request_handle.0,
-                WINHTTP_OPTION_DISABLE_FEATURE,
-                (&disabled as *const u32).cast_mut().cast(),
-                4,
-            )
-        };
+        let disable_ok = api.set_option(
+            request_handle.0,
+            WINHTTP_OPTION_DISABLE_FEATURE,
+            (&disabled as *const u32).cast_mut().cast(),
+            4,
+        );
         if disable_ok == 0 {
             return Err(failure("winhttp disable redirects failed", deadline));
         }
@@ -3180,73 +3463,58 @@ mod winhttp_impl {
         } else {
             body.as_mut_ptr().cast()
         };
-        apply_remaining_timeouts(request_handle.0, deadline)?;
-        // SAFETY: all handles are live; header/body buffers remain valid for
-        // the duration of the call and lengths match those buffers.
-        let sent = unsafe {
-            WinHttpSendRequest(
-                request_handle.0,
-                headers_ptr,
-                headers_length,
-                body_ptr,
-                body_length,
-                body_length,
-                0,
-            )
-        };
+        apply_remaining_timeouts(api, request_handle.0, deadline)?;
+        let sent = api.send_request(
+            request_handle.0,
+            headers_ptr,
+            headers_length,
+            body_ptr,
+            body_length,
+            body_length,
+            0,
+        );
         if sent == 0 {
             return Err(failure("winhttp send failed", deadline));
         }
-        apply_remaining_timeouts(request_handle.0, deadline)?;
-        // SAFETY: request handle is live and reserved is null.
-        let received = unsafe { WinHttpReceiveResponse(request_handle.0, null_mut()) };
+        apply_remaining_timeouts(api, request_handle.0, deadline)?;
+        let received = api.receive_response(request_handle.0, null_mut());
         if received == 0 {
             return Err(failure("winhttp receive failed", deadline));
         }
         let mut status = 0u32;
         let mut status_length = 4u32;
-        // SAFETY: request handle is live; status out storage is a u32 and the
-        // query level asks WinHTTP to write a number.
-        let status_ok = unsafe {
-            WinHttpQueryHeaders(
-                request_handle.0,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                null(),
-                (&mut status as *mut u32).cast(),
-                &mut status_length,
-                null_mut(),
-            )
-        };
+        let status_ok = api.query_headers(
+            request_handle.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&mut status as *mut u32).cast(),
+            &mut status_length,
+            null_mut(),
+        );
         if status_ok == 0 {
             return Err(PortError::Io("winhttp status failed".to_owned()));
         }
         let mut header_bytes = 0u32;
-        // SAFETY: null probe with zero length is the documented sizing call.
-        unsafe {
-            WinHttpQueryHeaders(
-                request_handle.0,
-                WINHTTP_QUERY_RAW_HEADERS_CRLF,
-                null(),
-                null_mut(),
-                &mut header_bytes,
-                null_mut(),
-            );
-        }
+        api.query_headers(
+            request_handle.0,
+            WINHTTP_QUERY_RAW_HEADERS_CRLF,
+            null(),
+            null_mut(),
+            &mut header_bytes,
+            null_mut(),
+        );
         let mut headers = Vec::new();
         if header_bytes > 0 {
             let mut buffer = vec![0u16; (header_bytes as usize).div_ceil(2) + 1];
             let mut length = u32::try_from(buffer.len() * 2).unwrap_or(u32::MAX);
-            // SAFETY: request handle is live and buffer is writable for length bytes.
-            let ok = unsafe {
-                WinHttpQueryHeaders(
-                    request_handle.0,
-                    WINHTTP_QUERY_RAW_HEADERS_CRLF,
-                    null(),
-                    buffer.as_mut_ptr().cast(),
-                    &mut length,
-                    null_mut(),
-                )
-            };
+            let ok = api.query_headers(
+                request_handle.0,
+                WINHTTP_QUERY_RAW_HEADERS_CRLF,
+                null(),
+                buffer.as_mut_ptr().cast(),
+                &mut length,
+                null_mut(),
+            );
             if ok != 0 {
                 let decoded = String::from_utf16_lossy(&buffer);
                 for line in decoded.split("\r\n") {
@@ -3264,16 +3532,13 @@ mod winhttp_impl {
         let mut chunk = [0u8; 16 * 1024];
         loop {
             let mut read = 0u32;
-            apply_remaining_timeouts(request_handle.0, deadline)?;
-            // SAFETY: request handle is live and chunk is writable for its size.
-            let ok = unsafe {
-                WinHttpReadData(
-                    request_handle.0,
-                    chunk.as_mut_ptr().cast(),
-                    u32::try_from(chunk.len()).unwrap_or(u32::MAX),
-                    &mut read,
-                )
-            };
+            apply_remaining_timeouts(api, request_handle.0, deadline)?;
+            let ok = api.read_data(
+                request_handle.0,
+                chunk.as_mut_ptr().cast(),
+                u32::try_from(chunk.len()).unwrap_or(u32::MAX),
+                &mut read,
+            );
             if ok == 0 {
                 return Err(failure("winhttp read failed", deadline));
             }
