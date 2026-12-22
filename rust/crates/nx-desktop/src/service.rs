@@ -1290,6 +1290,10 @@ impl Service {
         self.close_hotkeys();
         #[cfg(windows)]
         self.stop_queries();
+        #[cfg(windows)]
+        let listeners_clean = self.auto_limit.take().is_none_or(|mut watcher| watcher.shutdown());
+        #[cfg(not(windows))]
+        let listeners_clean = true;
         self.bot_resume.take();
         self.pauses.set_remote_input_paused(true);
         if let Some(media) = self.mobile.as_ref().and_then(|mobile| mobile.media()) {
@@ -1306,8 +1310,8 @@ impl Service {
         #[cfg(not(windows))]
         let relay: Option<()> = None;
         if mobile.is_none() && relay.is_none() {
-            self.shutdown_result = Some(true);
-            return true;
+            self.shutdown_result = Some(listeners_clean);
+            return listeners_clean;
         }
         // Keep resources off the exiting thread even if a carrier, an input
         // call or a previous cleanup attempt is still holding its lock.
@@ -1355,6 +1359,7 @@ impl Service {
                 }
             }
         };
+        let clean = listeners_clean && clean;
         self.shutdown_result = Some(clean);
         clean
     }
