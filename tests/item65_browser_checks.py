@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 import sys
 
+from playwright.sync_api import expect
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 from browser_session import browser_session, demo_html
@@ -59,7 +61,8 @@ def check(browser, quota):
           await held;
           const managed=r.rows.filter(row=>row.platform==='antigravity');
           if(quota)managed.find(row=>row.active).quota=quota;
-          managed.find(row=>!row.active).quota=window.hasHistory?managed.find(row=>row.active).quota:null;
+          managed.find(row=>!row.active).quota=window.hasHistory?
+            {...managed.find(row=>row.active).quota,source:'orca',stale:true}:null;
           if(window.official)Object.assign(r.rows.find(row=>row.platform==='dsh'),
             {route:'official',balances:[{currency:'CNY',amount:'12.00'},{currency:'USD',amount:'2.00'}]});
         }
@@ -92,15 +95,18 @@ def check(browser, quota):
     snap('light-detail-antigravity-quota')
     back = '.sheet-head [data-action=back]'
     click(back)
-    click('.usage-account:last-child')
-    assert page.locator('.usage-source-note').inner_text() == '实时查询仅限当前登录账号'
+    rows.last.click()
+    page.mouse.move(1, 1)
+    expect(page.locator('.usage-source-note')).to_contain_text('实时查询仅限当前登录账号')
+    expect(page.locator('.usage-source-note')).not_to_contain_text('上次查询')
     assert page.locator('.usage-total').get_attribute('data-count-value') == ''
     assert page.locator('[data-action=usage-refresh]').get_attribute('aria-label') == '刷新用量与已保存额度'
     assert not page.locator('.agent-quota-window').count()
     page.evaluate('window.hasHistory=true')
     click('[data-action=usage-refresh]')
-    assert '上次查询' in page.locator('.usage-source-note').inner_text()
-    assert page.locator('.agent-quota-window').count() == 4
+    expect(page.locator('.usage-source-note')).to_contain_text('上次查询')
+    expect(page.locator('.usage-source-note')).to_contain_text('Orca')
+    expect(page.locator('.agent-quota-window')).to_have_count(4)
     click(back)
     click('[data-action=usage-platform][data-value=dsh]')
     click('.usage-account')

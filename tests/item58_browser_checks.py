@@ -3,6 +3,7 @@ import argparse
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
+import re
 
 from PIL import Image, ImageChops
 from playwright.sync_api import expect, sync_playwright
@@ -11,11 +12,28 @@ ROOT = Path(__file__).resolve().parents[1]
 PLATFORMS = ('codex', 'antigravity', 'dsh', 'zcode', 'claude', 'opencode', 'copilot', 'gemini')
 
 
-def capture(panel, output=None):
-    png = panel.screenshot(path=output, animations='disabled', scale='css')
+def capture(panel, output=None, style=None):
+    png = panel.screenshot(path=output, animations='disabled', scale='css', style=style)
     image = Image.open(BytesIO(png)).convert('RGB')
     assert image.size == (312, 458), image.size
     return image
+
+
+def quota_contrast(number):
+    foreground = tuple(map(int, re.findall(r'\d+', number.evaluate('node => getComputedStyle(node).color'))))
+    pixels = number.screenshot(
+        animations='disabled', style='.agent-quota-window.low b { color: transparent !important; }',
+    )
+
+    def luminance(rgb):
+        channels = [channel / 255 for channel in rgb]
+        linear = [x / 12.92 if x <= .04045 else ((x + .055) / 1.055) ** 2.4 for x in channels]
+        return sum(weight * x for weight, x in zip((.2126, .7152, .0722), linear))
+
+    text = luminance(foreground)
+    background = Image.open(BytesIO(pixels)).convert('RGB')
+    luminances = [luminance(rgb) for _, rgb in background.getcolors(background.width * background.height)]
+    return min((max(text, value) + .05) / (min(text, value) + .05) for value in luminances)
 
 
 def expect_detail_layout(frame):
@@ -100,7 +118,16 @@ def run(browser, baseline, output):
             page.locator('#focus-panel').click()
             expect(frame.locator('html')).to_have_attribute('data-appearance', theme)
             expect(frame.locator('#home .current-card')).to_be_visible()
-            assert ImageChops.difference(previous_home, capture(panel)).getbbox() is None, theme
+            # Compare home layout with the baseline quota color. The new quota
+            # color is verified separately against the rendered detail surface.
+            current_home = capture(panel, style=':root[data-appearance="dark"] .low { --quota-low: var(--danger) !important; }')
+            diff = ImageChops.difference(previous_home, current_home)
+            # Chrome can round antialiased glyph edges differently after navigation.
+            difference = diff.point(lambda channel: 255 if channel > 4 else 0).getbbox()
+            if difference:
+                previous_home.save(output / f'{theme}-baseline-home.png')
+                current_home.save(output / f'{theme}-current-home.png')
+            assert difference is None, (theme, difference)
             frame.locator('#home [data-action="usage-all"]').click()
             tabs = frame.locator('.usage-platforms [data-action=usage-platform]')
             expect(tabs).to_have_count(9)
@@ -159,8 +186,11 @@ def run(browser, baseline, output):
                 rows.first.click()
                 expect(frame.locator('#sheet-title')).to_have_text('账号详情')
                 expect_quiet_icons(frame.locator('.usage-platform-mark'))
-                expect(frame.locator('.usage-breakdown .metric')).to_have_count(3)
-                expect(frame.locator('.usage-models h3')).to_have_text('模型分布')
+                expect(frame.locator('.usage-breakdown .metric')).to_have_count(0 if platform == 'antigravity' else 3)
+                if platform == 'antigravity':
+                    expect(frame.locator('.usage-models')).to_have_count(0)
+                else:
+                    expect(frame.locator('.usage-models h3')).to_have_text('模型分布')
                 expect(frame.locator('.agent-quota')).to_have_count(1 if platform in ('antigravity', 'codex', 'zcode') else 0)
                 if platform == 'antigravity':
                     expect(frame.locator('.agent-quota-window')).to_have_count(4)
@@ -172,6 +202,9 @@ def run(browser, baseline, output):
                             color(row, 'b') !== color(normal, 'b') &&
                             getComputedStyle(row.querySelector('.track span')).backgroundColor === color(row, 'b');
                     }""")
+                    ratio = quota_contrast(frame.locator('.agent-quota-window.low b'))
+                    assert ratio >= 4.5, (theme, ratio)
+                    print(f'{theme}: low quota contrast {ratio:.2f}:1')
                 expect_detail_layout(frame)
                 if platform == 'antigravity' or theme == 'dark' and platform in ('dsh', 'claude'):
                     page.mouse.move(400, 480)
@@ -182,13 +215,17 @@ def run(browser, baseline, output):
             assert len(series) == len(PLATFORMS)
             frame.locator('[data-action="usage-platform"][data-value="antigravity"]').click()
             rows.first.click()
-            detail_header = expect_detail_layout(frame)
+            expect_detail_layout(frame)
             frame.locator('html').evaluate("""() => {
                 const original = NXDemo.call;
                 NXDemo.call = async (method, ...args) => {
                     const result = await original(method, ...args);
                     if (method === 'read_agent_usage') {
-                        const antigravity = result.device_usage;
+                        const antigravity = result.rows.find(r => r.platform === 'antigravity' && r.active);
+                        Object.assign(antigravity, {
+                            tokens: '10000', input: '3800', cached: '5500', output: '700',
+                            costs: [{currency: 'USD', amount: '0.01', unpriced_models: []}]
+                        });
                         const dsh = result.rows.find(r => r.platform === 'dsh');
                         dsh.costs = [];
                         dsh.daily = [];
@@ -204,11 +241,15 @@ def run(browser, baseline, output):
                     return result;
                 };
             }""")
+            detail_header = None
             for period in ('7', '180', 'all', '30'):
                 frame.locator(f'[data-action="usage-period"][data-value="{period}"]').click()
                 expect(frame.locator('.usage-model')).to_have_count(5)
                 expect(frame.locator('.usage-unpriced')).to_have_text('含未定价')
-                assert expect_detail_layout(frame) == detail_header
+                header = expect_detail_layout(frame)
+                if detail_header is None:
+                    detail_header = header
+                assert header == detail_header, (period, header, detail_header)
             frame.locator('.usage-model').last.scroll_into_view_if_needed()
             assert frame.locator('.usage-account-report').evaluate("""body => body.scrollTop > 0 &&
                 body.querySelector('.usage-model:last-child').getBoundingClientRect().bottom <= body.getBoundingClientRect().bottom""")
@@ -225,7 +266,7 @@ def run(browser, baseline, output):
             frame.locator('[data-action="usage-platform"][data-value="all"]').click()
             assert overview_geometry(frame) == geometry
             assert not errors, errors
-            print(f'{theme}: unchanged home pixels, fixed overview geometry, and scrollable account reports')
+            print(f'{theme}: home appearance, overview geometry, and account scrolling verified')
             context.close()
         chrome.close()
 

@@ -639,12 +639,19 @@ pub(crate) fn enrich(report: &mut Json, data: &std::path::Path) {
         };
         let mut accounts = vec![];
         let mut ids = HashSet::new();
+        let usage_ids = src.get("usage_ids").cloned();
         if agent == "antigravity" {
             for entry in src
                 .get("accounts")
                 .and_then(Json::as_array)
                 .unwrap_or_default()
             {
+                if src.bool_at("orca_managed").is_none()
+                    && src.int_at("version") != Some(2)
+                    && entry.str_at("source") != Some("agy")
+                {
+                    continue;
+                }
                 let Some(id) = entry.str_at("id").filter(|v| {
                     v.strip_prefix("antigravity:").is_some_and(|hash| {
                         hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit())
@@ -671,6 +678,7 @@ pub(crate) fn enrich(report: &mut Json, data: &std::path::Path) {
                         .unwrap_or_default()
                         .as_secs() as i64;
                     let stale = entry.bool_at("failed") == Some(true)
+                        || q.bool_at("stale") == Some(true)
                         || !active
                         || q.int_at("updated_at")
                             .is_none_or(|t| !(0..=300).contains(&(now - t)));
@@ -782,7 +790,15 @@ pub(crate) fn enrich(report: &mut Json, data: &std::path::Path) {
         }
         // Quota-only rows can arrive while logs are still being scanned.
         for row in &mut accounts {
-            if let Some(i) = rows.iter().position(|r| r.str_at("id") == row.str_at("id")) {
+            if let Some(i) = rows.iter().position(|r| {
+                let id = r.str_at("id");
+                id == row.str_at("id")
+                    || (agent == "antigravity"
+                        && id.is_some_and(|key| {
+                            usage_ids.as_ref().and_then(|aliases| aliases.str_at(key))
+                                == row.str_at("id")
+                        }))
+            }) {
                 let usage = rows.remove(i);
                 for k in [
                     "tokens",
