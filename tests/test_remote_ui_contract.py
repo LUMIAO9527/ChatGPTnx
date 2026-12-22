@@ -58,7 +58,8 @@ class RemoteDesktopPageContracts(unittest.TestCase):
     def test_optical_card(self):
         css = (ROOT / 'src/ui/remote.css').read_text(encoding='utf-8')
         card = css.split('.remote-qr-card {', 1)[1].split('}', 1)[0]
-        for marker in ('176px', 'padding: 12px', 'var(--remote-qr-shadow)', 'var(--remote-qr-bg)'):
+        self.assertIn('--remote-qr-size: 176px', css)
+        for marker in ('var(--remote-qr-size)', 'padding: 12px', 'var(--remote-qr-shadow)', 'var(--remote-qr-bg)'):
             self.assertIn(marker, card)
         self.assertNotIn('border:', card)
         self.assertNotIn('158px', css)

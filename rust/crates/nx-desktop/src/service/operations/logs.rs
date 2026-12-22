@@ -55,6 +55,7 @@ impl Cache {
                     ("claude", home.join(".claude/projects")),
                     ("dsh", home.join(".dsh/sessions")),
                     ("antigravity", home.join(".gemini/antigravity/brain")),
+                    ("antigravity", home.join(".gemini/antigravity-cli/brain")),
                 ]);
             }
             let path = s.data_dir().join("agent-usage.json");

@@ -1,5 +1,7 @@
 .sheet[data-page="remote"] {
   --sheet-header-height: 44px;
+  --remote-qr-size: 176px;
+  --remote-control-radius: calc(var(--height-control) * .375);
   --remote-warn: #a2661a;
   --remote-qr-bg: #ffffff;
   --remote-qr-shadow: 0 10px 26px rgb(18 32 54 / .09), 0 2px 6px rgb(18 32 54 / .05), inset 0 0 0 1px rgb(255 255 255 / .92);
@@ -90,7 +92,7 @@
 
 .sheet[data-page="remote"] .remote-routes.segmented {
   --segment-size:26px; --control-clearance:4px;
-  height:36px; flex:none; border-radius:14.5px;
+  height:var(--height-control); flex:none; border-radius:var(--remote-control-radius);
   background:var(--remote-seg-track); border:1px solid var(--line);
 }
 .sheet[data-page="remote"] .remote-routes.segmented::before { transition:transform 230ms var(--ease); background:var(--remote-seg-thumb); border-radius:10.5px; }
@@ -122,7 +124,7 @@
 }
 .remote-qr-card {
   position: relative; overflow: clip;
-  width: 176px; height: 176px;
+  width:var(--remote-qr-size); height:var(--remote-qr-size);
   padding: 12px;
   border-radius: 18px;
   background: var(--remote-qr-bg);
@@ -194,7 +196,7 @@
 .remote-qr-timer[data-warn="true"] .remote-time-left { color:var(--remote-warn); }
 .remote-pair-tools .icon {width:16px;height:16px;flex:none}
 button.remote-refresh-btn {
-  --interaction-shadow:none; padding:0; border:0; border-radius:16.5px;
+  --interaction-shadow:none; padding:0; border:0; border-radius:var(--remote-control-radius);
   width:100%;height:100%;background:transparent;box-shadow:none;
   color:var(--ink);font-size:13px;font-weight:400;
   display:grid;place-items:center;
@@ -252,17 +254,17 @@ button.remote-refresh-btn {
 /* 4.6 配对操作 */
 .remote-bar {
   display: flex; align-items: center; gap: 6px;
-  height:44px; min-height:44px; flex-shrink:0;
+  height:var(--height-control); min-height:var(--height-control); flex-shrink:0;
 }
 .remote-pair-tools {
   height:100%;
-  display:grid; grid-template-columns:minmax(0,1fr) 88px; gap:0;
-  width:min(100%,196px); margin-inline:auto;
-  border-radius:16.5px; background:var(--surface);
+  display:grid; grid-template-columns:minmax(0,1fr) 80px; gap:0;
+  width:min(100%,var(--remote-qr-size)); margin-inline:auto;
+  border-radius:var(--remote-control-radius); background:var(--surface);
   box-shadow:inset 0 0 0 1px var(--glass-card-edge);
 }
 .remote-address {
-  height:100%; min-width:0; padding:0; border-radius:16.5px;
+  height:100%; min-width:0; padding:0; border-radius:var(--remote-control-radius);
   display:grid; place-items:center;
   background:transparent; color:var(--ink); font-size:13px; font-weight:400;
 }
@@ -277,7 +279,7 @@ button.remote-refresh-btn {
 .remote-devices h3 span { color: var(--muted); font-size: var(--font-small); font-weight: 400; }
 .remote-stop-save { margin: 0 4px 8px; color: var(--remote-warn); font-size: var(--font-body); line-height: 1.5; }
 .remote-device-list {
-  list-style: none; margin: 0; padding: 4px;
+  list-style: none; margin: 0; padding: 2px;
   border-radius: var(--radius-card);
   background: var(--surface); border: 1px solid var(--line);
   box-shadow: inset 0 0 0 1px var(--glass-card-edge), var(--glass-card-shadow);
@@ -286,7 +288,7 @@ button.remote-refresh-btn {
 
 .remote-device, .remote-device-copy { display:flex; align-items:center; min-width:0; gap:8px; }
 .remote-device { flex:none; }
-.remote-actions-row .control { flex:1; --control-size:44px; }
+.remote-actions-row .control { flex:1; --control-size:var(--height-control); }
 .remote-actions-row .control:not(.primary) { background:var(--surface-2); border:1px solid var(--line); }
 .remote-pin-source .segment-dot { margin-right:5px; vertical-align:middle; }
 .remote-pin-source { display:block; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -296,7 +298,7 @@ button.remote-refresh-btn {
   .sheet[data-page="remote"] *, .remote-routes::before { transition:none !important; animation:none !important; }
 }
 .remote-device {
-  justify-content:space-between; min-height:40px; padding:3px 5px;
+  justify-content:space-between; min-height:var(--height-control); padding:2px 7px;
   border-radius:var(--radius-control); transition:background 230ms var(--ease);
 }
 .remote-device:not(.remote-empty):is(:focus-within,:hover) { background:var(--surface-2); }
@@ -324,7 +326,8 @@ button.remote-refresh-btn {
 .remote-device-actions .tool { --control-size:var(--height-small); }
 .remote-device-actions .control { --control-size:var(--height-small); }
 .remote-device .field { width:100%; min-width:0; min-height:0; height:var(--height-small); padding-block:2px; }
-.remote-device.remote-empty { justify-content:flex-start; color:var(--muted); font-size:var(--font-body); }
+.remote-device-list:has(> .remote-empty) { padding:0; border-radius:var(--remote-control-radius); }
+.remote-device.remote-empty { min-height:calc(var(--height-control) - 2px); padding:0 10px; justify-content:flex-start; color:var(--muted); font-size:var(--font-body); }
 
 
 .sheet[data-page="connection"] .sheet-head { height:48px; padding:0 14px; }

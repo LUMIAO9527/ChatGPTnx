@@ -604,7 +604,8 @@ CASES = [
       const button=document.querySelector('.remote-refresh-btn');
       const rect=button.getBoundingClientRect();
       if(!button.contains(document.querySelector('[data-remote-seconds]'))||
-         !button.querySelector('.icon')||rect.width>90||rect.height<44||tools.width>198||
+         !button.querySelector('.icon')||rect.width!==80||rect.height!==36||
+         tools.width!==card.offsetWidth||tools.height!==document.querySelector('.remote-routes').offsetHeight||
          Math.abs(tools.x+tools.width/2-card.getBoundingClientRect().x-card.offsetWidth/2)>1)return false;
       const duration=document.querySelector('.remote-qr-timer');
       const seconds=document.querySelector('[data-remote-seconds]');
@@ -737,7 +738,8 @@ CASES = [
         return result;
       };
       await wait(1250);
-      if(document.querySelector('.remote-empty')?.innerText!=='暂无已配对设备')return false;
+      if(document.querySelector('.remote-empty')?.innerText!=='暂无已配对设备'||
+         document.querySelector('.remote-device-list').offsetHeight!==36)return false;
       count=16;
       await wait(1250);
       const body=document.querySelector('.remote-body');
@@ -762,7 +764,7 @@ CASES = [
       const small = row.querySelectorAll('.remote-identity small');
       const height = row.getBoundingClientRect().height;
       NXDemo.call = real;
-      return small.length === 0 && height <= 46;
+      return small.length === 0 && height === 36;
     }'''),
     ('remote/motion-is-quiet-when-reduced', 'open=remote', r'''async () => {
       const expand = document.querySelector('.remote-routes');
@@ -792,7 +794,7 @@ def panel_fits(metrics, width, height):
     return (metrics['overflow'] <= 0
             and all(abs(row['width']-(width-28)) < .5 and abs(row['left']-14) < .5
                     and row['bottom'] <= height for row in metrics['rows'])
-            and metrics['rows'][0]['height'] == 36 and metrics['rows'][-1]['height'] == 44
+            and metrics['rows'][0]['height'] == 36 and metrics['rows'][-1]['height'] == 36
             and abs(metrics['rows'][-1]['top'] - metrics['card']['bottom'] - 10) < .5
             and metrics['card']['width'] == metrics['card']['height'] == 176
             and metrics['slot']['width'] == metrics['slot']['height'] == 152)
