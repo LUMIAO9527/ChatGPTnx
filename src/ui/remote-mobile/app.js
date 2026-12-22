@@ -1,7 +1,7 @@
 import {surface} from './surface.js?v=__NXV__';
 import {render} from './control.js?v=__NXV__';
 import {windows} from './window.js?v=__NXV__';
-import {relay,request,channel} from './relay.js?v=__NXV__';
+import {relay,request,channel,directLabel,directRequest} from './relay.js?v=__NXV__';
 const scan = new URLSearchParams(location.hash.slice(1));
 let ticket=scan.get('pair');
 if(relay && !ticket && !scan.has('k')){
@@ -52,6 +52,10 @@ async function api(path,data){
 async function fetchApi(path,data){
   if(relay){
     const epoch=generation;
+    if(session&&online&&['status','resume/toggle'].includes(path)){
+      const local=directRequest(path,data,session.csrf);
+      if(local)return local;
+    }
     const challenge=data&&path!=='pair'?(await request('session')).challenge:null;
     if(challenge&&(epoch!==generation||!online))throw Error('已断开连接');
     return request(path,data,session?.csrf,challenge);
@@ -69,7 +73,7 @@ function status(s){
   last=s;
   render(s,online&&session.write&&!writing,post,refreshStatus);
 }
-function route(){return {relay:'云中继',tailscale:'Tailscale',wifi:'Wi-Fi'}[session?.route]}
+function route(){return directLabel()||{relay:'云中继',tailscale:'私网',wifi:'局域网'}[session?.route]}
 async function refreshStatus(){
   if(!online)return;
   const epoch=generation;
@@ -277,8 +281,9 @@ function connect(){
   const opened=Date.now();
   let sent=0,requested=false;
   ping=setInterval(()=>{
-    if(s!==ws)return;
+    if(s!==ws||document.hidden)return;
     const elapsed=Date.now()-opened;
+    if(online&&Date.now()-received>=3500&&s.recoverDirect?.()){received=Date.now();return}
     if(Date.now()-received>=5000||(!online&&elapsed>=8000))return disconnect(s,true);
     if(!online&&!requested&&elapsed>=3000&&s.readyState===1){
       requested=true;
@@ -313,12 +318,22 @@ $('#retry').onclick=()=>{
   if(sessionWanted)recover();
   else start().catch(e=>note(e,true));
 };
-function hide(){
+function hide(event){
+  if(event?.type!=='pagehide'&&ws&&directLabel()){
+    win.leave(true);
+    listRequests?.reset();
+    return;
+  }
   if(ws)disconnect(ws,false);
   else {++generation;clearTimeout(retry)}
 }
 function resume(){
-  if(!document.hidden&&sessionWanted&&!ws)recover();
+  if(document.hidden||!sessionWanted)return;
+  if(!ws)recover();
+  else if(directLabel()){
+    received=Date.now();
+    requestWindows();
+  }
 }
 addEventListener('pagehide',hide);
 addEventListener('pageshow',e=>{if(e.persisted)resume()});

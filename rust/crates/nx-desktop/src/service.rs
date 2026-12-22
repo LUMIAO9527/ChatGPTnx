@@ -400,6 +400,7 @@ pub struct Service {
     mobile: Option<crate::mobile_http::Mobile>,
     mobile_listeners: Vec<crate::mobile_listener::ListenerTask>,
     wifi_adapter: Option<String>,
+    private_video_ip: Option<std::net::Ipv4Addr>,
     mobile_pair: Option<Json>,
     mobile_private: Option<Json>,
     mobile_relay: String,
@@ -413,6 +414,8 @@ pub struct Service {
     mobile_save_retry: Option<std::time::Instant>,
     mobile_identity: Option<String>,
     relay_identity: Option<crate::relay_client::RelayIdentity>,
+    #[cfg(windows)]
+    direct_session: Option<crate::relay_client::direct::Session>,
     #[cfg(windows)]
     relay_task: Option<crate::relay_winhttp::RelayTask>,
     #[cfg(windows)]
@@ -600,6 +603,7 @@ impl Service {
             mobile: None,
             mobile_listeners: Vec::new(),
             wifi_adapter: None,
+            private_video_ip: None,
             mobile_pair: None,
             mobile_private: None,
             mobile_relay: String::new(),
@@ -613,6 +617,8 @@ impl Service {
             mobile_save_retry: None,
             mobile_identity: None,
             relay_identity: None,
+            #[cfg(windows)]
+            direct_session: None,
             #[cfg(windows)]
             relay_task: None,
             #[cfg(windows)]
@@ -1292,7 +1298,11 @@ impl Service {
         let mut mobile = self.mobile.take();
         self.mobile_listeners.clear();
         #[cfg(windows)]
-        let relay = self.relay_task.take();
+        let relay = {
+            let task = self.relay_task.take();
+            let direct = self.direct_session.take();
+            (task.is_some() || direct.is_some()).then_some((task, direct))
+        };
         #[cfg(not(windows))]
         let relay: Option<()> = None;
         if mobile.is_none() && relay.is_none() {
@@ -1616,6 +1626,30 @@ impl Service {
         }
         if self.store.is_some() {
             self.recheck_wifi();
+            // Tailscale installs /32 addresses. Use the CGNAT range for
+            // authenticated WebRTC only, never to broaden the HTTP listener.
+            let adapters = crate::mobile_adapters::adapters();
+            self.private_video_ip = adapters
+                .iter()
+                .find(|a| {
+                    a.name.eq_ignore_ascii_case("Tailscale")
+                        && a.prefix == 32
+                        && u32::from(a.ip) & crate::mobile_adapters::mask(10) == 0x64400000
+                })
+                .map(|a| a.ip);
+            if let Some(id) = self
+                .mobile_private
+                .as_ref()
+                .and_then(|config| config.str_at("id"))
+            {
+                if !adapters.iter().any(|a| a.id == id) {
+                    self.mobile_listeners.retain(|l| l.mode != Mode::Private);
+                    if let Some(mobile) = self.mobile.as_mut() {
+                        mobile.cancel_mode(Mode::Private);
+                        mobile.revoke_route(Mode::Private);
+                    }
+                }
+            }
             if !self
                 .mobile_listeners
                 .iter()
@@ -1801,6 +1835,17 @@ impl Service {
     }
 
     #[cfg(windows)]
+    fn prepare_relay(&mut self, origin: &str, host: &str) {
+        if !self
+            .direct_session
+            .as_ref()
+            .is_some_and(|d| d.matches_reconnect(origin, host))
+        {
+            self.revoke_mobile_control();
+        }
+    }
+
+    #[cfg(windows)]
     pub fn attach_relay(
         &mut self,
         origin: String,
@@ -1819,7 +1864,7 @@ impl Service {
         if self.ensure_mobile().is_none() {
             return Err(std::io::Error::other("mobile state unavailable"));
         }
-        self.revoke_mobile_control();
+        self.prepare_relay(&origin, &host);
         let task =
             crate::relay_winhttp::RelayTask::start(origin.clone(), host, credential, counters)?;
         self.relay_task = Some(task);
@@ -1837,11 +1882,32 @@ impl Service {
         identity_changed: bool,
     ) {
         let retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        let mut routes = [None, None];
+        if self.auto_path {
+            for listener in &self.mobile_listeners {
+                if let Some(network) = listener.network {
+                    routes[usize::from(listener.mode == crate::mobile_http::Mode::Private)] =
+                        Some(network);
+                }
+            }
+        }
+        if self.auto_path && self.mobile_private.is_none() {
+            routes[1] = self
+                .private_video_ip
+                .map(|ip| (ip, 0x64400000, crate::mobile_adapters::mask(10)));
+        }
+        if let Some(mut session) = self.direct_session.take() {
+            if unlocked && !identity_changed && session.poll(mobile, self, now, routes).is_ok() {
+                self.direct_session = Some(session)
+            }
+        }
         let Some(mut link) = self.relay_task.take() else {
             return;
         };
         if !link.alive() {
-            link.client.disconnect(mobile);
+            if self.direct_session.is_none() {
+                link.client.disconnect(mobile);
+            }
             mobile.cancel_mode(crate::mobile_http::Mode::Relay);
             if self.mobile_pair.as_ref().and_then(|row| row.str_at("mode")) == Some("relay") {
                 self.mobile_pair = None;
@@ -1859,18 +1925,11 @@ impl Service {
             .into_iter()
             .any(|record| !link.send(record))
         {
-            link.client.disconnect(mobile);
+            if self.direct_session.is_none() {
+                link.client.disconnect(mobile);
+            }
             self.relay_retry_at = retry_at;
             return;
-        }
-        let mut routes = [None, None];
-        if self.auto_path {
-            for listener in &self.mobile_listeners {
-                if let Some(network) = listener.network {
-                    routes[usize::from(listener.mode == crate::mobile_http::Mode::Private)] =
-                        Some(network);
-                }
-            }
         }
         link.client.set_routes(routes);
         for _ in 0..8 {
@@ -1879,7 +1938,9 @@ impl Service {
             let op = values.first().and_then(Json::as_str);
             if op == Some("ready") {
                 if link.client.ready(&record).is_err() || !link.restore_devices(mobile, now) {
-                    link.client.disconnect(mobile);
+                    if self.direct_session.is_none() {
+                        link.client.disconnect(mobile);
+                    }
                     self.relay_retry_at = retry_at;
                     return;
                 }
@@ -1896,22 +1957,31 @@ impl Service {
             match link.client.record(&record, mobile, self, now) {
                 Ok(replies) => {
                     if replies.into_iter().any(|reply| !link.send(reply)) {
-                        link.client.disconnect(mobile);
+                        if self.direct_session.is_none() {
+                            link.client.disconnect(mobile);
+                        }
                         self.relay_retry_at = retry_at;
                         return;
                     }
                 }
                 Err(_) => {
-                    link.client.disconnect(mobile);
+                    if self.direct_session.is_none() {
+                        link.client.disconnect(mobile);
+                    }
                     self.relay_retry_at = retry_at;
                     return;
                 }
             }
         }
+        if self.direct_session.is_none() {
+            self.direct_session = link.client.promote();
+        }
         if link.poll_media() && link.sync_slots(mobile, now) {
             self.relay_task = Some(link);
         } else {
-            link.client.disconnect(mobile);
+            if self.direct_session.is_none() {
+                link.client.disconnect(mobile);
+            }
             self.relay_retry_at = retry_at;
         }
     }
@@ -1948,7 +2018,7 @@ impl Service {
         if replacing {
             if let Some(mobile) = self.mobile.as_mut() {
                 mobile.cancel_mode(Mode::Wifi);
-                mobile.revoke_control();
+                mobile.revoke_route(Mode::Wifi);
             }
         }
         let Some(adapter) = adapter else { return };
@@ -2350,6 +2420,14 @@ impl Service {
             ),
             ("preferred_mode", Json::from(preferred_mode)),
             ("auto_path", Json::Bool(self.auto_path)),
+            (
+                "private_direct",
+                Json::Bool(
+                    self.auto_path
+                        && self.mobile_private.is_none()
+                        && self.private_video_ip.is_some(),
+                ),
+            ),
             (
                 "routes",
                 Json::object([

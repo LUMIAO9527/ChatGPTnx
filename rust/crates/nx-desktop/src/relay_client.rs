@@ -1,4 +1,4 @@
-mod direct;
+pub(crate) mod direct;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -356,28 +356,6 @@ impl<C: Counters> Client<C> {
         ) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut closed = Vec::new();
-        if let Some((owner, peer)) = &mut self.direct {
-            if !self
-                .channels
-                .get(owner)
-                .is_some_and(|c| c.auth.live() && c.deadline > Instant::now())
-                || !peer.poll()
-            {
-                self.direct = None;
-            }
-        }
-        let direct_slot = self
-            .direct
-            .as_ref()
-            .and_then(|(owner, _)| self.channels.get(owner))
-            .filter(|c| {
-                self.channels
-                    .values()
-                    .filter(|other| other.control && other.slot == c.slot)
-                    .count()
-                    == 1
-            })
-            .map(|c| c.slot.clone());
         for (&id, channel) in &mut self.channels {
             if channel.control || channel.rx == 0 {
                 continue;
@@ -411,35 +389,7 @@ impl<C: Counters> Client<C> {
                     .is_err()
             {
                 closed.push(id);
-            } else if let Some((mut record, permit)) = queued {
-                // Keep ordering and revocation on the existing carrier. Only
-                // the already encrypted frame goes over the negotiated path.
-                if direct_slot.as_ref() == Some(&channel.slot) {
-                    if let Some((_, peer)) = &mut self.direct {
-                        if let Some(parts) = record.as_array_mut() {
-                            if let Some(payload) = parts[2].as_str() {
-                                // Withhold the ciphertext prefix and authentication tag
-                                // until the normal final-write permit succeeds.
-                                if payload.len() > 160
-                                    && peer.send(
-                                        &channel.context,
-                                        channel.tx,
-                                        &payload[24..payload.len() - 24],
-                                    )
-                                {
-                                    parts[2] = Json::from(encode(
-                                        format!(
-                                            "NXV1{}{}",
-                                            &payload[..24],
-                                            &payload[payload.len() - 24..]
-                                        )
-                                        .as_bytes(),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
+            } else if let Some((record, permit)) = queued {
                 if send(record, Some(permit)).is_ok() {
                     channel.tx += 1;
                 } else {
@@ -488,6 +438,8 @@ impl<C: Counters> Client<C> {
             }
             Some("http") => self.http(record, mobile, desktop, now).map(Some),
             Some("open") => self.open_channel(values, mobile, now).map(Some),
+            // The last relay heartbeat can race the acknowledgement on DTLS.
+            Some("data") if self.transferred == Some(id) => return Ok(Vec::new()),
             Some("data") => self.channel_data(values, mobile, desktop, now),
             _ => return Err(std::io::ErrorKind::InvalidData.into()),
         };
@@ -639,7 +591,7 @@ impl<C: Counters> Client<C> {
                 _ => return Err(Rejected),
             };
             let answer = self.routes[lane]
-                .filter(|_| channel.connection.is_some())
+                .filter(|_| channel.connection.is_some() && message.int_at("version") == Some(2))
                 .and_then(|route| direct::Peer::answer(route, message.str_at("sdp")?));
             let mut sdp = String::new();
             if self.direct.as_ref().is_none_or(|(owner, _)| *owner == id) {
@@ -686,7 +638,7 @@ impl<C: Counters> Client<C> {
         };
         if channel.control && matches!(reply.str_at("type"), Some("pong" | "list")) {
             reply.set(
-                "directVideo",
+                "directControl",
                 Json::Bool(channel.connection.is_some() && self.routes.iter().any(Option::is_some)),
             );
         }
@@ -1037,6 +989,7 @@ pub struct Client<C> {
     counters: C,
     generation: u64,
     last_id: i64,
+    transferred: Option<i64>,
     ready: bool,
     unlocked: bool,
     channels: BTreeMap<i64, RelayChannel>,
@@ -1052,6 +1005,7 @@ impl<C: Counters> Client<C> {
             counters,
             generation: 0,
             last_id: 0,
+            transferred: None,
             ready: false,
             unlocked: false,
             channels: BTreeMap::new(),
@@ -1079,6 +1033,7 @@ impl<C: Counters> Client<C> {
             return Err(Rejected);
         }
         self.last_id = 0;
+        self.transferred = None;
         self.ready = true;
         Ok(())
     }

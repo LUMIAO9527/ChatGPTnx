@@ -1,4 +1,4 @@
-//! An optional, receive-only video path for a paired relay viewer.
+//! Transfer the existing pairing to a DTLS channel authenticated by the encrypted SDP exchange.
 //! No STUN server or remote candidates: only answer same-network ICE checks.
 use std::{
     net::{Ipv4Addr, SocketAddr, UdpSocket},
@@ -19,6 +19,7 @@ pub(super) struct Peer {
     network: Network,
     channel: Option<ChannelId>,
     until: Instant,
+    inbox: std::collections::VecDeque<Json>,
 }
 impl Peer {
     pub fn answer(network: Network, sdp: &str) -> Option<(Self, String)> {
@@ -42,6 +43,7 @@ impl Peer {
                 socket,
                 network,
                 channel: None,
+                inbox: Default::default(),
                 until: now + Duration::from_secs(8),
             },
             answer,
@@ -51,6 +53,9 @@ impl Peer {
         matches!(peer,SocketAddr::V4(p) if u32::from(*p.ip()) & self.network.2 == self.network.1)
     }
     pub fn poll(&mut self) -> bool {
+        if Instant::now() >= self.until {
+            return false;
+        }
         let mut buf = [0; 2048];
         let Ok(destination) = self.socket.local_addr() else {
             return false;
@@ -63,13 +68,27 @@ impl Peer {
                     }
                     let _ = self.socket.send_to(&t.contents, t.destination);
                 }
-                Ok(Output::Event(Event::ChannelOpen(id, label))) if label == "nx-video" => {
+                Ok(Output::Event(Event::ChannelOpen(id, label))) if label == "nx-control-v2" => {
+                    if self.channel.is_some() {
+                        return false;
+                    }
                     self.channel = Some(id);
                 }
                 Ok(Output::Event(Event::ChannelClose(_))) | Err(_) => return false,
                 Ok(Output::Event(Event::ChannelData(data))) => {
-                    if Some(data.id) == self.channel && data.data == b"alive" {
-                        self.until = Instant::now() + Duration::from_secs(3);
+                    if Some(data.id) != self.channel
+                        || data.data.len() > 8192
+                        || self.inbox.len() >= 64
+                    {
+                        return false;
+                    }
+                    let Ok(message) = Json::parse_bytes(&data.data) else {
+                        return false;
+                    };
+                    if message.str_at("op") == Some("beat") {
+                        self.until = Instant::now() + Duration::from_secs(4);
+                    } else {
+                        self.inbox.push_back(message)
                     }
                 }
                 Ok(Output::Timeout(t)) => {
@@ -107,42 +126,268 @@ impl Peer {
         }
         true
     }
-    pub fn send(&mut self, context: &str, tx: u64, payload: &str) -> bool {
-        let Some(mut ch) = self.channel.and_then(|id| self.rtc.channel(id)) else {
-            return false;
-        };
-        if payload.len() > 384000 || ch.buffered_amount() > 128000 {
-            return false;
+    fn write(&mut self, bytes: &[u8]) -> Result<(), ()> {
+        let mut ch = self.rtc.channel(self.channel.ok_or(())?).ok_or(())?;
+        if ch.buffered_amount() > 1024 * 1024 || !matches!(ch.write(true, bytes), Ok(true)) {
+            return Err(());
         }
-        let chunks = payload.as_bytes().chunks(14000);
-        let count = chunks.len();
-        for (i, part) in chunks.enumerate() {
-            let mut buf = format!("{context} {tx} {i} {count} ").into_bytes();
-            buf.extend_from_slice(part);
-            if !matches!(ch.write(true, &buf), Ok(true)) {
-                return false;
-            }
+        Ok(())
+    }
+    fn reply(&mut self, value: Json) -> Result<(), ()> {
+        self.write(&value.to_bytes().map_err(|_| ())?)
+    }
+    fn frame(&mut self, id: u32, data: &[u8]) -> std::io::Result<()> {
+        if data.is_empty() || data.len() > 524288 {
+            return Err(std::io::ErrorKind::InvalidData.into());
         }
-        true
+        let parts = data.chunks(14000);
+        let n = parts.len();
+        for (i, part) in parts.enumerate() {
+            let mut packet = vec![0, i as u8, n as u8];
+            packet.extend_from_slice(&id.to_be_bytes());
+            packet.extend_from_slice(part);
+            self.write(&packet)
+                .map_err(|_| std::io::ErrorKind::WouldBlock)?;
+        }
+        Ok(())
     }
 }
+use super::{control_list, Desktop, Json, Mobile, RelayChannel};
+use crate::remote_media_channel::Connection;
 
-#[test]
-#[ignore = "requires a live browser offer on stdin"]
-fn browser_direct_probe() {
-    use std::io::BufRead;
-    let line = std::io::stdin().lock().lines().next().unwrap().unwrap();
-    let ip: Ipv4Addr = std::env::var("NX_TEST_IP").unwrap().parse().unwrap();
-    let (mut peer, answer) =
-        Peer::answer((ip, u32::from(ip), u32::MAX), &line.replace('|', "\r\n")).unwrap();
-    println!("\nANSWER {}", answer.replace("\r\n", "|"));
-    let end = Instant::now() + Duration::from_secs(9);
-    let mut sent = false;
-    while Instant::now() < end && peer.poll() {
-        if !sent {
-            sent = peer.send("probe", 7, &"a".repeat(70000));
+pub(crate) struct Session {
+    peer: Peer,
+    standby: Option<Peer>,
+    retiring: Option<Instant>,
+    control: RelayChannel,
+    origin: String,
+    host: String,
+    frames: Option<(u32, Connection)>,
+    last: u32,
+}
+impl<C: super::Counters> super::Client<C> {
+    pub(crate) fn promote(&mut self) -> Option<Session> {
+        let (owner, peer) = self.direct.as_mut()?;
+        if !peer.poll()
+            || !self.channels.get(owner).is_some_and(|c| {
+                c.control && c.auth.live() && c.connection.is_some() && Instant::now() < c.deadline
+            })
+        {
+            self.direct = None;
+            return None;
         }
-        std::thread::sleep(Duration::from_millis(2));
+        let request = peer.inbox.pop_front()?;
+        let (id, mut peer) = self.direct.take()?;
+        let control = self.channels.get(&id)?;
+        if request.str_at("op") != Some("take") || !control.auth.verify(&request) {
+            return None;
+        }
+        // No replay of outstanding input. An existing frame socket is retired
+        // and reopened on the ordered data channel with a new frame proof.
+        let slot = control.slot.clone();
+        let control = self.channels.remove(&id)?;
+        self.channels.retain(|_, c| c.control || c.slot != slot);
+        peer.write(br#"{"op":"ready"}"#).ok()?;
+        self.transferred = Some(id);
+        Some(Session {
+            origin: self.origin.clone(),
+            host: self.host.clone(),
+            peer,
+            standby: None,
+            retiring: None,
+            control,
+            frames: None,
+            last: 0,
+        })
     }
-    assert!(sent);
+}
+impl Session {
+    pub(crate) fn matches_reconnect(&self, origin: &str, host: &str) -> bool {
+        self.origin == origin && self.host == host && self.control.auth.live()
+    }
+
+    pub(crate) fn poll(
+        &mut self,
+        mobile: &mut Mobile,
+        desktop: &mut impl Desktop,
+        now: u64,
+        routes: Routes,
+    ) -> Result<(), ()> {
+        if !self.control.auth.live() {
+            return Err(());
+        }
+        if let Some(mut backup) = self.standby.take() {
+            if routes.contains(&Some(backup.network)) && backup.poll() {
+                if let Some(take) = backup.inbox.pop_front() {
+                    if take.str_at("op") == Some("take") && self.control.auth.verify(&take) {
+                        // Never replay gestures or queued input across a route change.
+                        self.frames = None;
+                        backup.inbox.clear();
+                        backup.write(br#"{"op":"switched"}"#)?;
+                        self.peer = backup;
+                        self.retiring = None;
+                    }
+                } else {
+                    self.standby = Some(backup)
+                }
+            }
+        }
+        if self.retiring.is_some()
+            || !routes.contains(&Some(self.peer.network))
+            || !self.peer.poll()
+        {
+            self.frames = None;
+            let backup = self
+                .standby
+                .as_mut()
+                .filter(|b| b.channel.is_some())
+                .ok_or(())?;
+            if let Some(start) = self.retiring {
+                if start.elapsed() > Duration::from_secs(2) {
+                    return Err(());
+                }
+            } else {
+                backup.write(br#"{"op":"switch"}"#)?;
+                self.retiring = Some(Instant::now());
+            }
+            return Ok(());
+        }
+        while let Some(msg) = self.peer.inbox.pop_front() {
+            if !self.control.auth.live() {
+                return Err(());
+            }
+            let id = msg
+                .int_at("id")
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or_default();
+            let body = msg.get("body");
+            match msg.str_at("op") {
+                Some("standby") if id > 0 => {
+                    let lane = match msg.str_at("lane") {
+                        Some("private") => 1,
+                        Some("wifi") => 0,
+                        _ => return Err(()),
+                    };
+                    let mut sdp = String::new();
+                    self.standby = routes[lane]
+                        .filter(|n| *n != self.peer.network)
+                        .and_then(|n| Peer::answer(n, msg.str_at("sdp")?))
+                        .map(|(peer, answer)| {
+                            sdp = answer;
+                            peer
+                        });
+                    self.peer.reply(Json::object([
+                        ("op", Json::from("standby")),
+                        ("id", Json::Int(id as i64)),
+                        ("sdp", Json::from(sdp)),
+                    ]))?;
+                }
+                Some("request") if id > 0 => {
+                    let res = crate::mobile_http::direct_request(
+                        mobile,
+                        desktop,
+                        &self.control.auth,
+                        &self.control.slot,
+                        &msg,
+                        now,
+                    );
+                    self.peer.reply(Json::object([
+                        ("op", Json::from("result")),
+                        ("id", Json::Int(id as i64)),
+                        ("code", Json::Int(res.code.into())),
+                        ("body", Json::parse_bytes(&res.body).unwrap_or(Json::Null)),
+                    ]))?;
+                }
+                Some("bye") => return Err(()),
+                Some("control") => {
+                    let data = body.ok_or(())?;
+                    let reply = if data.str_at("type") == Some("windows") {
+                        let mut list = control_list(mobile, desktop, now);
+                        crate::mobile_http::add_windows(&mut list, mobile.media().as_ref());
+                        Some(list)
+                    } else {
+                        self.control
+                            .connection
+                            .as_ref()
+                            .ok_or(())?
+                            .reply(data)
+                            .unwrap_or_else(|_| {
+                                Some(Json::object([("type", Json::from("rejected"))]))
+                            })
+                    };
+                    if let Some(value) = reply {
+                        self.peer.reply(value)?
+                    }
+                }
+                Some("open") if id > self.last => {
+                    self.last = id;
+                    self.frames = None;
+                    let data = body.ok_or(())?;
+                    let auth = mobile
+                        .direct_frames(&self.control.auth, &self.control.slot, now)
+                        .ok_or(())?;
+                    if !auth.verify(data) {
+                        return Err(());
+                    }
+                    let frames = auth
+                        .connect(mobile.media().as_ref(), false)
+                        .map_err(|_| ())?
+                        .ok_or(())?;
+                    if frames
+                        .attach(
+                            data.str_at("windowId").ok_or(())?,
+                            true,
+                            crate::remote_media_channel::annex_offered(data),
+                        )
+                        .is_err()
+                    {
+                        self.closed(id)?;
+                        continue;
+                    }
+                    if data.str_at("paintOrder") == Some("control-v1") {
+                        frames.ordered_frames().map_err(|_| ())?
+                    }
+                    self.frames = Some((id, frames));
+                }
+                Some("close") if id == self.last => {
+                    self.frames = None;
+                }
+                Some("frames") if id == self.last => {
+                    if let Some((_, frames)) = &self.frames {
+                        if frames.reply(body.ok_or(())?).is_err() {
+                            self.closed(id)?;
+                        }
+                    }
+                }
+                Some("frames" | "close") if id < self.last => (),
+                _ => return Err(()),
+            }
+        }
+        if let Some((id, frames)) = &self.frames {
+            let id = *id;
+            let mut queued = None;
+            if frames
+                .deliver(|data, permit| {
+                    queued = Some((data.to_vec(), permit));
+                    Ok(())
+                })
+                .is_err()
+            {
+                return self.closed(id);
+            }
+            if let Some((data, permit)) = queued {
+                permit
+                    .write(|| self.peer.frame(id, &data))
+                    .map_err(|_| ())?;
+            }
+        }
+        Ok(())
+    }
+    fn closed(&mut self, id: u32) -> Result<(), ()> {
+        self.frames = None;
+        self.peer.reply(Json::object([
+            ("op", Json::from("closed")),
+            ("id", Json::Int(id as i64)),
+        ]))
+    }
 }

@@ -623,6 +623,46 @@ impl Mobile {
             write: session.write,
         })
     }
+    // The encrypted relay handshake authenticated the SDP fingerprint. Only
+    // its still-live control lease may acquire a sibling frame lease.
+    pub(crate) fn direct_frames(
+        &mut self,
+        control: &ChannelAuth,
+        slot: &str,
+        now: u64,
+    ) -> Option<ChannelAuth> {
+        if !self.available() || !control.live() || !control.write {
+            return None;
+        }
+        self.expire(now);
+        let session = self.sessions.values_mut().find(|s| {
+            s.mode == Mode::Relay
+                && s.scope == slot
+                && s.write
+                && s.id == control.owner
+                && s.channels
+                    .get("control")
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|c| Arc::ptr_eq(&c, &control.lease) && c.live())
+        })?;
+        if session
+            .channels
+            .get("frames")
+            .and_then(Weak::upgrade)
+            .is_some_and(|f| f.live())
+        {
+            return None;
+        }
+        let lease = Arc::new(ChannelLease::new());
+        session.channels.insert("frames", Arc::downgrade(&lease));
+        session.seen = now;
+        Some(ChannelAuth {
+            lease,
+            owner: session.id.clone(),
+            csrf: session.csrf.clone(),
+            write: true,
+        })
+    }
     pub fn cancel(&mut self) {
         self.ticket = None;
         self.pending.clear();
@@ -633,6 +673,14 @@ impl Mobile {
             .map_or(Ok(()), |media| media.shutdown_input(deadline))
     }
 
+    pub(crate) fn revoke_route(&mut self, mode: Mode) {
+        for session in self.sessions.values_mut().filter(|s| s.mode == mode) {
+            session.revoke_channels();
+        }
+        if let Some(media) = &self.media {
+            media.revoke_expired()
+        }
+    }
     pub fn revoke_control(&mut self) {
         if let Some(media) = &self.media {
             media.revoke();
@@ -1209,6 +1257,64 @@ pub(crate) fn dispatch_with_slot(
     let Some(key) = input.secret.map(|secret| sha256(secret.as_bytes())) else {
         return Response::error(403);
     };
+    dispatch_authenticated(mobile, desktop, input, now, key, available)
+}
+
+// Direct calls cannot introduce a cookie, choose another slot or create a
+// pairing. Resolve the live channel lease back to the original session.
+pub(crate) fn direct_request(
+    mobile: &mut Mobile,
+    desktop: &mut impl Desktop,
+    auth: &ChannelAuth,
+    slot: &str,
+    msg: &Json,
+    now: u64,
+) -> Response {
+    mobile.expire(now);
+    if !mobile.available() || !auth.live() || !auth.write || !auth.verify(msg) {
+        return Response::error(403);
+    }
+    let Some(key) = mobile.sessions.iter().find_map(|(key, s)| {
+        (s.mode == Mode::Relay
+            && s.write
+            && s.scope == slot
+            && s.id == auth.owner
+            && s.channels
+                .get("control")
+                .and_then(Weak::upgrade)
+                .is_some_and(|lease| Arc::ptr_eq(&lease, &auth.lease) && lease.live()))
+        .then_some(*key)
+    }) else {
+        return Response::error(403);
+    };
+    let path = match msg.str_at("path") {
+        Some("status") => "/v2/status",
+        Some("resume/toggle") => "/v2/resume/toggle",
+        _ => return Response::error(404),
+    };
+    let input = Dispatch {
+        mode: Mode::Relay,
+        origin: "",
+        peer: slot,
+        path,
+        post: path != "/v2/status",
+        secret: None,
+        csrf: msg.str_at("csrf"),
+        ua: "",
+        data: msg.get("body").unwrap_or(&Json::Null),
+    };
+    dispatch_authenticated(mobile, desktop, input, now, key, true)
+}
+
+fn dispatch_authenticated(
+    mobile: &mut Mobile,
+    desktop: &mut impl Desktop,
+    input: Dispatch<'_>,
+    now: u64,
+    key: [u8; 32],
+    available: bool,
+) -> Response {
+    let post = input.post;
     let Some(session) = mobile
         .sessions
         .get_mut(&key)
@@ -1254,7 +1360,7 @@ pub(crate) fn dispatch_with_slot(
                             "multiClick",
                         ]
                         .into_iter()
-                        .map(|name| (name, Json::Bool(false))),
+                        .map(|name| (name, Json::Bool(session.write && mobile.media.is_some()))),
                     ),
                 ),
             ]),
@@ -1512,4 +1618,71 @@ pub fn handle(
         },
         now,
     )
+}
+
+#[test]
+fn direct_calls_require_the_original_live_write_lease() {
+    struct Stub;
+    impl Desktop for Stub {
+        fn snapshot(&mut self) -> Json {
+            Json::Null
+        }
+        fn switch(&mut self, _: &str) -> Json {
+            panic!("unexpected switch")
+        }
+        fn set_resume(&mut self, _: bool) -> Option<bool> {
+            panic!("unexpected mutation")
+        }
+    }
+    let mut mobile = Mobile::new([1; 32]);
+    mobile.enabled = true;
+    mobile.sessions.insert(
+        sha256(b"test"),
+        Session {
+            relay: None,
+            saved_seen: 100,
+            id: "phone".into(),
+            name: "fixture".into(),
+            mode: Mode::Relay,
+            csrf: "fixture".into(),
+            write: true,
+            scope: "slot".into(),
+            end: 200,
+            seen: 100,
+            results: VecDeque::new(),
+            channels: BTreeMap::new(),
+        },
+    );
+    let control = mobile
+        .reserve_channel(Mode::Relay, "slot", "test", "control", 100)
+        .unwrap();
+    let request = |m: &mut Mobile, slot: &str, csrf: &str, path: &str| {
+        direct_request(
+            m,
+            &mut Stub,
+            &control,
+            slot,
+            &Json::object([("csrf", Json::from(csrf)), ("path", Json::from(path))]),
+            100,
+        )
+        .code
+    };
+    assert_eq!(request(&mut mobile, "slot", "fixture", "status"), 200);
+    assert_eq!(request(&mut mobile, "other", "fixture", "status"), 403);
+    assert_eq!(request(&mut mobile, "slot", "bad", "resume/toggle"), 403);
+    assert_eq!(request(&mut mobile, "slot", "fixture", "pair"), 404);
+    assert!(mobile.direct_frames(&control, "other", 100).is_none());
+    let frame = mobile.direct_frames(&control, "slot", 100).unwrap();
+    assert!(mobile.direct_frames(&control, "slot", 100).is_none());
+    mobile.revoke_route(Mode::Wifi);
+    assert!(control.live() && frame.live());
+    mobile.revoke_control();
+    assert!(!frame.live());
+    assert_eq!(request(&mut mobile, "slot", "fixture", "status"), 403);
+    assert!(mobile.direct_frames(&control, "slot", 100).is_none());
+    mobile.sessions.get_mut(&sha256(b"test")).unwrap().write = false;
+    let read = mobile
+        .reserve_channel(Mode::Relay, "slot", "test", "control", 100)
+        .unwrap();
+    assert!(mobile.direct_frames(&read, "slot", 100).is_none());
 }
