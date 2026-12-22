@@ -10,6 +10,7 @@ pub mod account_switch;
 pub mod assets;
 pub mod bridge;
 mod desktop_resume;
+mod switch_timing;
 pub mod lifecycle;
 pub mod login;
 pub mod orca_read;

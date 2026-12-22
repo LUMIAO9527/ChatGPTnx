@@ -484,7 +484,13 @@ impl Service {
         }
         #[cfg(windows)]
         if self.bot_resume.is_some() {
-            return self.start_queries(s, m, accounts, args.first() == Some(&Json::Bool(true)));
+            return self.start_queries(
+                s,
+                m,
+                accounts,
+                args.first() == Some(&Json::Bool(true)),
+                email.is_empty(),
+            );
         }
         let mut failed = 0usize;
         let count = accounts.len() * if m == "refresh_usage_scope" { 2 } else { 1 };

@@ -180,7 +180,7 @@ impl Service {
     pub fn enable_bot_poll(&mut self, cli: PathBuf) {
         #[cfg(windows)]
         {
-            self.auto_limit = Some(super::auto_limit::Watcher::new());
+            self.auto_limit = self.store.as_ref().map(super::auto_limit::Watcher::new);
         }
         self.bot_resume = Some(BotPoll {
             cli,
@@ -206,11 +206,12 @@ impl Service {
         }
     }
     pub(crate) fn poll_bot_resume(&mut self) -> bool {
-        #[cfg(windows)]
-        let querying = self.poll_queries();
-        #[cfg(not(windows))]
-        let querying = false;
-        if let Some(flow) = self.login_flow.as_mut() {
+        if self.login_flow.is_some() {
+            #[cfg(windows)]
+            self.poll_queries();
+            let Some(flow) = self.login_flow.as_mut() else {
+                return true;
+            };
             if flow.ready(self.ports.clock.monotonic_ms()) {
                 let kind = flow.kind();
                 let result = self.finish_login(kind);
@@ -226,10 +227,16 @@ impl Service {
             || self.continuation_paused()
             || self.remote_input_paused()
         {
-            return querying;
+            #[cfg(windows)]
+            return self.poll_queries();
+            #[cfg(not(windows))]
+            return false;
         }
         #[cfg(windows)]
-        let watching = self.poll_limit() || querying;
+        let watching = {
+            let watching = self.poll_limit();
+            self.poll_queries() || watching
+        };
         #[cfg(not(windows))]
         let watching = false;
         if !options.enabled {

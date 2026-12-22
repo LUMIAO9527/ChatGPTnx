@@ -253,6 +253,25 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         self.query(email, current, QueryMode::Usage, cancel)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn candidate_policy_allows(&self, email: &str, path: &Path) -> bool {
+        let Ok((bytes, _)) = self.state.store.read_credential_file_with_fingerprint(path) else {
+            return false;
+        };
+        let Ok(credential) = credential_fingerprint(&bytes) else {
+            return false;
+        };
+        policy_status(
+            self.state,
+            self.clock.now_unix() as f64,
+            email,
+            &credential,
+            false,
+            "account",
+        )
+        .is_ok_and(|status| status.ready)
+    }
+
     pub fn query(
         &self,
         email: &str,
@@ -3710,5 +3729,57 @@ fn single_window_allows_null_but_rejects_broken_secondary() {
                 .is_ok(),
             valid
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod preflight_tests {
+    use super::*;
+    use crate::ports::{FakeClock, FakeHttp};
+
+    #[test]
+    fn hot_candidate_obeys_latest_429_and_network_backoff() {
+        let root = std::env::temp_dir().join(format!("nx-hot-policy-{}", nx_vault::random_hex(8)));
+        let store = Store::new(root.join("store"), root.join("codex")).unwrap();
+        store.ensure_layout().unwrap();
+        let email = "fixture@example.invalid";
+        let claims = format!(r#"{{"email":"{email}"}}"#);
+        let claims = nx_vault::base64::encode_url_nopad(claims.as_bytes());
+        let raw = format!(
+            r#"{{"tokens":{{"account_id":"fixture","access_token":"fixture","id_token":"e30.{claims}.fixture"}}}}"#
+        );
+        store.write_snapshot(email, raw.as_bytes()).unwrap();
+        let path = store.snapshot_path(email).unwrap();
+        let state = QuotaState::new(store.clone());
+        let clock = FakeClock::new(1_700_000_000);
+        let http = FakeHttp::new();
+        let net = QuotaNet::new(&http, &clock, &state);
+        assert!(net.candidate_policy_allows(email, &path));
+
+        let mut data = PolicyData::default();
+        let credential = credential_fingerprint(raw.as_bytes()).unwrap();
+        data.accounts.insert(
+            account_key(email, "account"),
+            PolicyEntry {
+                credential,
+                error_code: Some(429.into()),
+                retry_at: clock.now_unix() as f64 + 30.0,
+                updated_at: clock.now_unix() as f64,
+                ..PolicyEntry::default()
+            },
+        );
+        write_policy(&store, &data).unwrap();
+        assert!(!net.candidate_policy_allows(email, &path));
+        clock.advance(30);
+        assert!(net.candidate_policy_allows(email, &path));
+
+        data.network
+            .recent
+            .insert(account_key(email, "account"), clock.now_unix() as f64);
+        data.network.retry_at = clock.now_unix() as f64 + 30.0;
+        write_policy(&store, &data).unwrap();
+        assert!(!net.candidate_policy_allows(email, &path));
+        assert!(http.requests().is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
 }

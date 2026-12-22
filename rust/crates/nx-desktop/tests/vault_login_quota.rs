@@ -29,8 +29,7 @@ struct TestDir(PathBuf);
 impl TestDir {
     fn new(name: &str) -> Self {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
             .join(format!(
                 "nx-desktop-c2b1c-{name}-{}-{id}",
                 std::process::id()
