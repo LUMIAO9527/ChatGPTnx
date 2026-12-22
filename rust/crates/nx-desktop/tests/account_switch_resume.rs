@@ -4598,6 +4598,44 @@ fn native_account_operations() {
     assert_eq!(f.store.read_accounts().unwrap().len(), 2);
 }
 #[test]
+fn native_account_export_writes_portable_credentials_only() {
+    let f = build_fixture("native-export", true, false);
+    let mut snapshot = Json::parse_bytes(&f.source_raw).unwrap();
+    snapshot.set("OPENAI_API_KEY", "fixture-only".into());
+    snapshot.set("local_metadata", "not portable".into());
+    f.store
+        .write_snapshot("a@example.com", &snapshot.to_bytes().unwrap())
+        .unwrap();
+    let destination = TestDir::new("native-export-destination");
+    let path = destination.path().join("export.json");
+    let mut ports = Ports::headless();
+    ports.process = Box::new(FileChoice(path.clone()));
+    let mut service = Service::with_ports(ports).with_store(f.store.clone());
+    let result = rpc(
+        &mut service,
+        "account_export_credential",
+        &[Json::object([("email", "a@example.com".into())])],
+    );
+    assert_eq!(result.bool_at("ok"), Some(true));
+    assert_eq!(result.str_at("filename"), Some("export.json"));
+    let export = Json::parse_bytes(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(export.str_at("auth_mode"), Some("chatgpt"));
+    assert_eq!(export.get("OPENAI_API_KEY"), Some(&Json::Null));
+    assert!(export.get("local_metadata").is_none());
+    for key in ["access_token", "refresh_token", "id_token", "account_id"] {
+        assert_eq!(
+            export.get_path(&["tokens", key]),
+            snapshot.get_path(&["tokens", key])
+        );
+    }
+    assert_eq!(export.get("last_refresh"), snapshot.get("last_refresh"));
+    assert_eq!(
+        Json::parse_bytes(&f.store.read_snapshot("a@example.com").unwrap()).unwrap(),
+        snapshot
+    );
+}
+
+#[test]
 fn native_import_review_and_commit() {
     let f = build_fixture("native-import", true, false);
     f.store
@@ -4625,6 +4663,28 @@ fn native_import_review_and_commit() {
     );
     assert_eq!(f.store.read_accounts().unwrap().len(), 3);
 }
+#[test]
+fn native_import_accepts_same_user_protected_snapshot() {
+    let f = build_fixture("native-import-protected", true, false);
+    let path = f.store.root().join("protected.json");
+    let payload = make_auth("c@example.com", "ws-c", "sub-c", "user-c", "sample");
+    fs::write(&path, Store::encrypt_credential(&payload).unwrap()).unwrap();
+    let mut ports = Ports::headless();
+    ports.process = Box::new(FileChoice(path));
+    let mut service = Service::with_ports(ports).with_store(f.store.clone());
+    let review = rpc(&mut service, "credential_import_choose", &[]);
+    assert_eq!(review.get("accounts").unwrap().as_array().unwrap().len(), 1);
+    assert!(!review.to_compact().unwrap().contains("refresh-sample"));
+    let save = rpc(&mut service, "credential_import_save", &[]);
+    assert_eq!(save.int_at("added"), Some(1));
+    assert!(f.store.read_accounts().unwrap().contains(&"c@example.com".into()));
+    let snapshot = f.store.read_snapshot("c@example.com").unwrap();
+    assert_eq!(
+        Json::parse_bytes(&snapshot).unwrap().str_at("last_refresh"),
+        Some("2026-01-01T00:00:00Z")
+    );
+}
+
 #[test]
 fn native_otp_preview_and_confirmation() {
     let f = build_fixture("native-otp", true, false);

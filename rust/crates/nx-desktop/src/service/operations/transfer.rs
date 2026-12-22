@@ -27,9 +27,20 @@ fn parse(doc: &Json) -> Result<(String, Vec<u8>)> {
         })
         .ok_or("缺少工作区标识")?;
     fields.set("account_id", workspace.into());
-    let raw = Json::object([("auth_mode", "chatgpt".into()), ("tokens", fields)])
-        .to_bytes()
-        .map_err(|_| "凭据无效")?;
+    let raw = Json::object([
+        ("auth_mode", "chatgpt".into()),
+        ("OPENAI_API_KEY", Json::Null),
+        ("tokens", fields),
+        (
+            "last_refresh",
+            doc.str_at("last_refresh")
+                .filter(|value| !value.is_empty())
+                .unwrap_or("1970-01-01T00:00:00Z")
+                .into(),
+        ),
+    ])
+    .to_bytes()
+    .map_err(|_| "凭据无效")?;
     let (email, _) = strict_login_identity(&raw).map_err(|_| "凭据身份无效")?;
     if doc.get("email").is_some()
         && !doc
@@ -85,9 +96,14 @@ fn documents(paths: Vec<PathBuf>) -> Result<Vec<Json>> {
         if total > 16 * 1024 * 1024 {
             return Err("文件过大");
         }
-        let b = fs::read(path).map_err(|_| "read_failed")?;
-        let doc = Json::parse_bytes(b.strip_prefix(&[239, 187, 191]).unwrap_or(&b))
-            .map_err(|_| "JSON 格式无效")?;
+        let bytes = fs::read(path).map_err(|_| "read_failed")?;
+        let raw = bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes);
+        let mut doc = Json::parse_bytes(raw).map_err(|_| "JSON 格式无效")?;
+        if doc.get(nx_vault::credential::FORMAT_KEY).is_some() {
+            let decoded = nx_vault::credential::decode_credential_bytes(raw)
+                .map_err(|_| "无法读取受保护的登录凭据")?;
+            doc = Json::parse_bytes(&decoded).map_err(|_| "JSON 格式无效")?;
+        }
         match doc {
             Json::Array(items) => rows.extend(items),
             other => rows.push(other),
@@ -98,7 +114,7 @@ fn documents(paths: Vec<PathBuf>) -> Result<Vec<Json>> {
     }
     Ok(rows)
 }
-fn save(s: &Store, path: &Path, bytes: &[u8]) -> Result<()> {
+fn save(s: &Store, path: &Path, bytes: &[u8]) -> Result<Json> {
     nx_vault::atomic::assert_safe_path(path).map_err(|_| "unsafe_path")?;
     let parent = path
         .parent()
@@ -115,7 +131,12 @@ fn save(s: &Store, path: &Path, bytes: &[u8]) -> Result<()> {
             return Err("请选择程序和账号目录外的位置");
         }
     }
-    s.write_raw_private(path, bytes).map_err(|_| "save_failed")
+    let filename = path.file_name().ok_or("invalid_filename")?;
+    s.write_raw_private(path, bytes).map_err(|_| "save_failed")?;
+    Ok(Json::object([
+        ("ok", true.into()),
+        ("filename", filename.to_string_lossy().as_ref().into()),
+    ]))
 }
 impl Service {
     pub(super) fn transfer(&mut self, s: &Store, m: &str, p: &Json, email: &str) -> Result<Json> {
@@ -265,14 +286,16 @@ impl Service {
                     .map_err(|_| "save_failed")?;
             }
             "account_export_credential" => {
+                let raw = s.read_snapshot(email).map_err(|_| "invalid_login")?;
+                let document = Json::parse_bytes(&raw).map_err(|_| "invalid_login")?;
+                let (account, portable) = parse(&document)?;
+                if !account.eq_ignore_ascii_case(email) {
+                    return Err("identity_changed");
+                }
                 let Some(path) = choose("credential", &format!("{email}.json"))?.pop() else {
                     return Ok(cancelled());
                 };
-                let raw = s.read_snapshot(email).map_err(|_| "invalid_login")?;
-                if strict_login_identity(&raw).map_err(|_| "invalid_login")?.0 != email {
-                    return Err("identity_changed");
-                }
-                save(s, &path, &raw)?;
+                return save(s, &path, &portable);
             }
             "account_save_login" | "account_copy_login" | "vault_open_exchange" => {
                 let vault = s.vault_open().map_err(|_| "vault_unavailable")?;
@@ -299,7 +322,7 @@ impl Service {
                     let Some(path) = choose("login", &format!("{email}.txt"))?.pop() else {
                         return Ok(cancelled());
                     };
-                    save(s, &path, line.as_bytes())?
+                    return save(s, &path, line.as_bytes());
                 }
             }
             _ => return Err("unknown_method"),
