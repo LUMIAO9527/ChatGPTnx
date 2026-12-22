@@ -13,6 +13,7 @@ pub struct ListenerTask {
     requests: mpsc::Receiver<Incoming>,
     pub origin: String,
     pub mode: Mode,
+    pub(crate) network: Option<(std::net::Ipv4Addr, u32, u32)>,
 }
 
 pub(crate) struct Incoming {
@@ -30,6 +31,7 @@ impl ListenerTask {
         let running = stop.clone();
         let origin = listener.origin.clone();
         let mode = listener.mode;
+        let network = listener.direct_network();
         thread::Builder::new()
             .name("nx-mobile-listener".into())
             .spawn(move || {
@@ -62,6 +64,7 @@ impl ListenerTask {
         Ok(Self {
             stop,
             requests,
+            network,
             origin,
             mode,
         })

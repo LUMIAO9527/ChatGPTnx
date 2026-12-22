@@ -221,8 +221,27 @@ fn latest(home: &Path, id: &str) -> Option<(String, String, i64, i64, bool)> {
  WHERE thread_id=?1 ORDER BY rollout_ordinal DESC LIMIT 1",&[text(id)]).ok()?;
     let r = rows.first()?;
     let turn = r.str("turn_id")?;
-    if !valid_thread_id(turn) || r.str("root_turn_id").is_some_and(|v| v != turn) {
+    if !valid_thread_id(turn) {
         return None;
+    }
+    if let Some(root) = r.str("root_turn_id").filter(|v| *v != turn) {
+        // A user may explicitly continue from the side chat into its parent.
+        // Prove both ends of that link instead of accepting arbitrary worker turns.
+        if !valid_thread_id(root) {
+            return None;
+        }
+        let roots=Winsqlite3::system().query(&path,
+            "SELECT thread_id FROM thread_turns WHERE turn_id=?1 AND (root_turn_id IS NULL OR root_turn_id=turn_id) LIMIT 2",
+            &[text(root)]).ok()?;
+        let [origin] = roots.as_slice() else {
+            return None;
+        };
+        let origin = origin.str("thread_id")?;
+        if attached_parent(home, origin).as_deref() != Some(id)
+            && attached_parent(home, id).as_deref() != Some(origin)
+        {
+            return None;
+        }
     }
     let quota = r
         .str("error_json")
