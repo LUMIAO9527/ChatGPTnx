@@ -8,8 +8,11 @@ a relay public directory and verifies the delivery copy matches the source.
 """
 from pathlib import Path
 import argparse
+import os
 import re
+import stat
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
@@ -37,6 +40,17 @@ def source_paths():
     return {name: (UI if name == 'tokens.css' else REMOTE).joinpath(name) for name in FILES}
 
 
+def stage_pin(path, data, mode, temporary):
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.', suffix='.tmp')
+    staged = Path(name)
+    temporary.add(staged)
+    os.close(fd)
+    staged.write_bytes(data)
+    if os.name != 'nt':
+        staged.chmod(mode)
+    return staged
+
+
 def write_pins(digest):
     changes = []
     for path, prefix, suffix in PINS:
@@ -46,10 +60,35 @@ def write_pins(digest):
         if count != 1:
             raise RuntimeError(f'expected exactly one reviewed pin in {path}')
         if updated != data:
-            changes.append((path, updated))
-    for path, updated in changes:
-        path.write_bytes(updated)
-    return [path.relative_to(ROOT).as_posix() for path, _ in changes]
+            changes.append((path, data, updated))
+
+    temporary = set()
+    replaced = []
+    try:
+        staged = []
+        for path, original, updated in changes:
+            mode = stat.S_IMODE(path.stat().st_mode)
+            replacement = stage_pin(path, updated, mode, temporary)
+            backup = stage_pin(path, original, mode, temporary)
+            staged.append((path, replacement, backup))
+        for path, replacement, backup in staged:
+            os.replace(replacement, path)
+            replaced.append((path, backup))
+    except OSError as error:
+        recovery = []
+        for path, backup in reversed(replaced):
+            try:
+                os.replace(backup, path)
+            except OSError:
+                temporary.discard(backup)
+                recovery.append(f'{path} from {backup}')
+        if recovery:
+            raise RuntimeError('could not restore ' + ', '.join(recovery)) from error
+        raise
+    finally:
+        for path in temporary:
+            path.unlink(missing_ok=True)
+    return [path.relative_to(ROOT).as_posix() for path, _, _ in changes]
 
 
 def verify_pins(digest):
