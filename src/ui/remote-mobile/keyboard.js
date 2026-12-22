@@ -173,6 +173,7 @@ export function keyboard(send,can,note,refreshKeys){
   }
   function input(kind,value,shortcut=false){
     if(uncertain||!(shortcut?available():enabled()))return false;
+    if(shortcut&&(composing||field.value)){note('请先输入或清空文字');return false}
     if(kind==='text'&&(!value||/(?![ \u200d])[\p{C}\p{Z}]/u.test(value)||Array.from(value).length>256)){
       note('仅支持单行文字，每次最多 256 字');return false;
     }
@@ -263,7 +264,41 @@ export function keyboard(send,can,note,refreshKeys){
     revision++;clearTimeout(repeat);press=null;
     cancelVoice();
   }
+  const field=$('systemText'),commit=$('commitText');
+  let composing=false;
+  function resetField(){
+    field.blur();
+    composing=false;field.value='';commit.disabled=true;
+  }
+  function syncField(){
+    commit.disabled=composing||!field.value||!enabled();
+  }
+  field.addEventListener('compositionstart',()=>{composing=true;syncField()});
+  field.addEventListener('compositionend',()=>{composing=false;syncField()});
+  field.oninput=syncField;
+  // Only explicit confirmation sends a complete phrase. IME Enter
+  // selects a candidate locally and never presses Enter on the PC.
+  commit.onpointerdown=e=>e.preventDefault();
+  commit.onclick=()=>{
+    if(composing||!enabled()||!sheet.classList.contains('native'))return;
+    if(input('text',field.value)){field.value='';syncField()}
+  };
+  function nativeMode(on){
+    resetField();
+    sheet.classList.toggle('native',on);
+    if(on&&!sheet.inert&&enabled())field.focus({preventScroll:true});
+  }
+  function chooseMode(native){
+    try{sessionStorage.setItem('nx-keyboard',native?'system':'fallback')}catch{}
+    raw='';candidates();nativeMode(native);
+  }
+  let useSystem=true;
+  try{useSystem=sessionStorage.getItem('nx-keyboard')!=='fallback'}catch{}
+  nativeMode(useSystem);
+  $('fallbackKeys').onclick=()=>chooseMode(false);
+  $('systemKeys').onclick=()=>chooseMode(true);
   function interrupt(){
+    resetField();
     stopLocal();
     const interrupted=flight||pending.length;
     if(interrupted){
@@ -300,10 +335,13 @@ export function keyboard(send,can,note,refreshKeys){
   function toggle(open){
     stopLocal();
     sheet.inert=!open;
+    if(!open)resetField();
+    else if(sheet.classList.contains('native')&&enabled())field.focus({preventScroll:true});
     $('keyboard').setAttribute('aria-expanded',String(open));
     $('keyboard').classList.toggle('active',open);
   }
   document.addEventListener('pointerdown',e=>{
+    if(e.target===field)return;
     if(press&&press.id!==e.pointerId){
       blocked=true;interrupt();e.preventDefault();e.stopPropagation();return;
     }
@@ -348,7 +386,7 @@ export function keyboard(send,can,note,refreshKeys){
       clearTimeout(repeat);press=null;
     },true);
   }
-  sheet.oncontextmenu=e=>e.preventDefault();
+  sheet.oncontextmenu=e=>{if(e.target!==field)e.preventDefault()};
   sheet.addEventListener('click',e=>{
     if(!enabled()||blocked&&e.detail){e.stopImmediatePropagation();return}
     revision++;

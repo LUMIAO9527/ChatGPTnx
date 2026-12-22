@@ -236,10 +236,16 @@ impl RemoteMedia {
         ) {
             return Err(denied.into());
         }
+        let pointer = matches!(event, Event::Move { .. });
         let result = self
             .input_guard()?
             .execute(self.target.ok_or(denied)?, event);
-        if result.is_err() {
+        // A refused pointer position must abort this command (including
+        // any following click), without retiring the capture session.
+        if result
+            .as_ref()
+            .is_err_and(|err| !pointer || err.kind() != io::ErrorKind::WouldBlock)
+        {
             self.revoke();
         }
         result

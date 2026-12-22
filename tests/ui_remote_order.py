@@ -82,6 +82,7 @@ def run(browser,name,follow=False):
                 constructor(...a){super(...a);if(a[0].endsWith('/control'))window.ctl=this}
               };
             }""")
+            p.add_init_script("sessionStorage.setItem('nx-keyboard','fallback')")
             p.goto(remote.url)
             p.click('#choices [data-target=fixture]')
             p.wait_for_selector('#keyboard:enabled')

@@ -96,18 +96,18 @@ impl Worker {
                 let mut generation = None;
                 let mut starved_since = None;
                 loop {
-                    let request = match incoming.recv_timeout(std::time::Duration::from_millis(250))
-                    {
-                        Ok(request) => request,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            pipeline = None;
-                            match incoming.recv() {
-                                Ok(request) => request,
-                                Err(_) => break,
+                    let request =
+                        match incoming.recv_timeout(std::time::Duration::from_millis(1500)) {
+                            Ok(request) => request,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                pipeline = None;
+                                match incoming.recv() {
+                                    Ok(request) => request,
+                                    Err(_) => break,
+                                }
                             }
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    };
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        };
                     let target = (request.proof.session_epoch, request.proof.target_rev);
                     if generation != Some(target) {
                         pipeline = None;
@@ -151,7 +151,7 @@ impl Worker {
                             && request
                                 .now
                                 .saturating_sub(*starved_since.get_or_insert(request.now))
-                                >= 1_500_000
+                                >= 650_000
                         {
                             pipeline = None;
                             starved_since = None;
@@ -338,7 +338,11 @@ impl State {
                 .flatten()
                 .any(|(proof, at)| proof.seq == seq && now.saturating_sub(at) <= 1_000_000)
                 {
-                    return Err(denied.into());
+                    // A slow first paint is not a transport error. Keep the
+                    // scoped viewer alive, without granting any input.
+                    receipt.set("type", Json::from("focus"));
+                    receipt.set("error", Json::from("stale_frame"));
+                    return Ok(receipt);
                 }
                 if self
                     .media
@@ -399,7 +403,17 @@ impl State {
                 Ok(())
             });
             if result.is_err() {
-                let _ = self.media.release_input();
+                let released = self.media.release_input();
+                if kind == "move"
+                    && active.gesture.is_none()
+                    && released.is_ok()
+                    && self.media.active()
+                {
+                    // No button was held. Drop this sample, never replay it;
+                    // the next absolute coordinate can still be verified.
+                    receipt.set("error", Json::from("move_skipped"));
+                    receipt.set("leaseId", Json::from(active.lease.as_deref().unwrap()));
+                }
                 active.gesture = None;
                 receipt.set("type", Json::from("rejected"));
                 receipt.set("seq", Json::Int(request as i64));
@@ -460,7 +474,12 @@ impl State {
                             }
                             self.health.reset(&());
                         }
-                        Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                            // A new pool rarely has a frame on the opening poll.
+                            if active.phone && active.delivered.is_none() {
+                                active.next_at = now;
+                            }
+                        }
                         // The worker has dropped the old frame pool. Reopen
                         // this exact window and start a new reference chain.
                         Err(error) if active.phone && error.kind() == ErrorKind::Interrupted => {
@@ -1453,6 +1472,29 @@ mod tests {
                 .kind(),
             ErrorKind::TimedOut
         );
+    }
+
+    #[test]
+    fn stale_phone_claim_keeps_viewer_without_a_lease() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, frames, permit) = channels(&hub);
+        permit.write(|| Ok(())).unwrap();
+        let mut state = hub.lock();
+        let epoch = state.active.as_ref().unwrap().proof.session_epoch as i64;
+        let msg = Json::object([
+            ("type", Json::from("acquire")),
+            ("windowId", Json::from(window_id(WINDOW).as_str())),
+            ("epoch", Json::Int(epoch)),
+            ("generation", Json::Int(epoch)),
+            ("protection", Json::Int(epoch)),
+            ("frameId", Json::Int(1)),
+        ]);
+        let now = state.now() + 1_100_000;
+        let reply = state.phone_control(&msg, now).unwrap();
+        assert_eq!(reply.str_at("error"), Some("stale_frame"));
+        assert!(state.active.as_ref().unwrap().lease.is_none());
+        assert!(control.lease.live() && frames.lease.live());
+        drop(state);
     }
 
     #[test]

@@ -132,6 +132,13 @@ pub fn acquire(window: WindowId, automatic: bool) -> io::Result<()> {
     if !automatic && foreground(window).is_err() {
         // SAFETY: the caller requested activation of this verified HWND.
         unsafe { SetForegroundWindow(window.hwnd) };
+        // Foreground changes across input queues can finish asynchronously.
+        for _ in 0..8 {
+            if foreground(window).is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
     foreground(window)
 }
@@ -176,7 +183,9 @@ pub fn move_pointer(window: WindowId, x: u16, y: u16) -> io::Result<()> {
         y: coordinate(rect.top, rect.bottom, y),
     };
     if !hit(window, point) {
-        return Err(io::ErrorKind::PermissionDenied.into());
+        // A rounded corner or an overlapping window is not an input target.
+        foreground(window)?;
+        return Err(io::ErrorKind::WouldBlock.into());
     }
     // SAFETY: the virtual-screen metrics accept numeric indices and return scalars.
     let (left, top, width, height) = unsafe {

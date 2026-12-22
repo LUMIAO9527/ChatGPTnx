@@ -67,6 +67,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         <header class="c-top">
           <button id="end" class="nav-back" aria-label="返回"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5.5 8.5 12 15 18.5"/></svg></button>
           <button class="c-target" aria-controls="overlaySheet"><span class="dot"></span><span id="cTargetName"></span></button>
+          <button id="retryFocus" hidden>尝试控制</button>
           <button class="c-stop-btn" id="control">停止</button>
         </header>
         <div class="c-main" id="work">
@@ -110,7 +111,13 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
           </form>
         </div>
         <div class="kbd-sheet" id="kbdSheet" inert>
+          <div id="systemBar">
+            <input id="systemText" type="text" inputmode="text" lang="zh-CN" autocomplete="off" autocorrect="on" spellcheck="true" enterkeyhint="done" aria-label="系统键盘输入" placeholder="输入文字">
+            <button id="commitText" disabled>输入</button>
+            <button id="fallbackKeys">备用</button>
+          </div>
           <div id="candidateBar">
+            <button id="systemKeys">系统</button>
             <div id="suggestions"></div>
             <button class="dock-btn" id="voice" aria-label="语音" aria-pressed="false">
                 <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4m-4 0h8"/></svg>

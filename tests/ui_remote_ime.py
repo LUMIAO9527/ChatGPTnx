@@ -27,6 +27,7 @@ def run(browser, out):
         page.on('pageerror',lambda e: print(e))
         page.add_init_script("""window.focusedEditors=0;
           addEventListener('focusin',e=>{if(e.target.matches('input,textarea,[contenteditable]'))focusedEditors++})""")
+        page.add_init_script("sessionStorage.setItem('nx-keyboard','fallback')")
         page.goto(remote.url)
         page.wait_for_selector('#choices [data-target=fixture]')
         snap('home')
@@ -235,6 +236,7 @@ def sizes(browser,out):
         with fixture(True) as remote:
             page=browser.new_page(viewport=dict(width=320,height=568),color_scheme=theme,is_mobile=True,has_touch=True)
             page.set_default_timeout(5000)
+            page.add_init_script("sessionStorage.setItem('nx-keyboard','fallback')")
             page.goto(remote.url)
             page.click('#choices [data-target=fixture]')
             page.wait_for_selector('#keyboard:enabled')
