@@ -169,7 +169,7 @@ window.NXConnection=(()=>{
     const d=draft={render,tab:lane==='tailscale'?'private':lane==='relay'?'cloud':'',revision:0,result:''};
     try{
       const [s,list]=await Promise.all(['status','interfaces'].map(a=>api('remote_connection',a)));
-      Object.assign(d,{loaded:true,autoPath:s.auto_path!==false,routes:s.routes||{},savedManual:!!s.private,rows:list.interfaces||[],url:s.relay_url||'',saved:s.relay_url,
+      Object.assign(d,{loaded:true,autoPath:s.auto_path!==false,privateDirect:!!s.private_direct,routes:s.routes||{},savedManual:!!s.private,rows:list.interfaces||[],url:s.relay_url||'',saved:s.relay_url,
         registration:s.registration,hasDefault:!!s.default_relay,custom:!!s.relay_url&&!s.using_default,manual:!!s.private,id:'',port:8767,host:'',cidr:'',...s.private});
     }catch{d.result='无法读取连接设置'}
     if(d===draft)render();
@@ -204,13 +204,13 @@ window.NXConnection=(()=>{
     if(!d.tab){
       const row=(id,name,summary)=>`<button class="remote-config-link" data-action="connection-action" data-value="${id}">${name}<small>${summary}</small>${icon('chevron')}</button>`;
       return {title,body:`<section class="connection-page connection-overview">
-        <h3>画面传输</h3><article><div class="connection-row"><div><strong>自动切换线路</strong><small>局域网优先，其次私网，最后云中继</small></div>
+        <h3>远程控制</h3><article><div class="connection-row"><div><strong>自动切换线路</strong><small>局域网优先，其次私网，最后云中继</small></div>
         <button class="switch" role="switch" aria-label="自动切换线路" aria-checked="${d.autoPath}" data-action="connection-action" data-value="auto-path" ${d.saving?'disabled':''}><i></i></button></div></article>
         ${d.result?'<small role="status">'+esc(d.result)+'</small>':''}
-        <small class="connection-explain">云中继配对后生效，控制仍需中继在线。</small>
+        <small class="connection-explain">云中继配对后，直连时中继断开也能操控。</small>
         <h3>配对线路</h3><article>
         ${row('cloud','云中继',d.routes.relay==='ready'?'已连接':d.saved?'检查连接':'未配置')}
-        ${row('private','私网',d.savedManual?'自定义地址':d.routes.tailscale==='ready'?'已连接':'未配置')}
+        ${row('private','私网',d.savedManual?'自定义地址':d.autoPath&&d.privateDirect?'自动直连':d.routes.tailscale==='ready'?'已连接':'未配置')}
         <div class="connection-row"><strong>局域网</strong><small>${d.routes.wifi==='ready'?'可直连':'未就绪'}</small></div>
         </article>
       </section>`};
