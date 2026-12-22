@@ -180,7 +180,7 @@ impl Service {
     pub fn enable_bot_poll(&mut self, cli: PathBuf) {
         #[cfg(windows)]
         {
-            self.auto_limit = Some(super::auto_limit::Watcher::new());
+            self.auto_limit = self.store.as_ref().map(super::auto_limit::Watcher::new);
         }
         self.bot_resume = Some(BotPoll {
             cli,
@@ -206,16 +206,19 @@ impl Service {
         }
     }
     pub(crate) fn poll_bot_resume(&mut self) -> bool {
-        #[cfg(windows)]
-        if self.poll_queries() {
-            return true;
-        }
         let options = self.resume_dispatch_options();
         if !options.enabled || options.blocked || self.login_flow.is_some() {
+            #[cfg(windows)]
+            return self.poll_queries();
+            #[cfg(not(windows))]
             return false;
         }
         #[cfg(windows)]
         let watching = self.poll_limit();
+        #[cfg(windows)]
+        if self.poll_queries() {
+            return true;
+        }
         #[cfg(not(windows))]
         let watching = false;
         let (Some(task), Some(store)) = (&mut self.bot_resume, &self.store) else {

@@ -1599,3 +1599,167 @@ fn concurrent_managed_dispatch_and_acts_share_one_snapshot() {
     assert_eq!(fresh.ownership, DispatchOwnership::Managed);
     writer_slot.borrow_mut().take();
 }
+
+#[path = "../src/service/auto_limit/db_watch.rs"]
+mod db_watch;
+
+#[test]
+fn switch_watch_observes_sqlite_commits_and_wal_recreation() {
+    use db_watch::{Change, Database, Schedule, Signal, Wake, RETRY};
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    for (name, kind) in [
+        ("thread_history_1.sqlite", Database::Desktop),
+        ("agent-session-domain.db", Database::Orca),
+    ] {
+        let temp = TempDir::new("switch-watch");
+        let path = temp.path().join(name);
+        let signal = Signal::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let watcher = db_watch::start(
+            temp.path().to_path_buf(),
+            kind,
+            signal.clone(),
+            stop.clone(),
+        )
+        .expect("watcher thread");
+        let mut schedule = Schedule {
+            due: Instant::now() + Duration::from_secs(20),
+            cooldown: Instant::now(),
+            retry: None,
+        };
+
+        let writer = TestDb::open(&path);
+        writer.exec("PRAGMA journal_mode=WAL; CREATE TABLE fixture(seq INTEGER);");
+        let count = || {
+            ReadOnlyConnection::open(&path)
+                .and_then(|db| db.query("SELECT count(*) AS n FROM fixture", &[]))
+                .ok()
+                .and_then(|rows| rows[0].int("n"))
+        };
+        // Wait for subscription by writing until a notification is acknowledged.
+        let started = Instant::now();
+        while signal.lock().unwrap().is_none() {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "{name} subscription"
+            );
+            writer.exec("INSERT INTO fixture VALUES (0);");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut expected = count().unwrap();
+        let mut samples = Vec::new();
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(35));
+            signal.lock().unwrap().take();
+            let committed = Instant::now();
+            writer.exec("INSERT INTO fixture VALUES (1); INSERT INTO fixture VALUES (2);");
+            expected += 2;
+            loop {
+                if let Some(Wake::Event(change)) = schedule.next(Instant::now(), &signal) {
+                    assert!(change.utc <= SystemTime::now());
+                    assert_eq!(count(), Some(expected));
+                    samples.push(committed.elapsed().as_millis());
+                    break;
+                }
+                assert!(committed.elapsed() < Duration::from_secs(3), "{name} WAL");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        drop(writer);
+        let mut wal = path.as_os_str().to_os_string();
+        wal.push("-wal");
+        assert!(!PathBuf::from(&wal).exists(), "{name} WAL removed");
+        std::thread::sleep(Duration::from_millis(35));
+        signal.lock().unwrap().take();
+        let writer = TestDb::open(&path);
+        let committed = Instant::now();
+        writer.exec("INSERT INTO fixture VALUES (3);");
+        assert!(PathBuf::from(&wal).exists(), "{name} WAL recreated");
+        loop {
+            if let Some(Wake::Event(_)) = schedule.next(Instant::now(), &signal) {
+                assert_eq!(count(), Some(expected + 1));
+                samples.push(committed.elapsed().as_millis());
+                break;
+            }
+            assert!(
+                committed.elapsed() < Duration::from_secs(3),
+                "{name} recreated WAL"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        stop.store(true, Ordering::Release);
+        watcher.join().unwrap();
+        signal.lock().unwrap().take();
+        drop(writer);
+        let writer = TestDb::open(&path);
+        writer.exec("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE; INSERT INTO fixture VALUES (4);");
+        let busy = ReadOnlyConnection::open(&path)
+            .and_then(|db| db.query("SELECT count(*) FROM fixture", &[]));
+        assert!(matches!(busy, Err(SqliteError::Busy(_))));
+        writer.exec("COMMIT;");
+        let now = Instant::now();
+        schedule.retry = Some((
+            now + RETRY,
+            Change {
+                at: now,
+                utc: SystemTime::now(),
+            },
+        ));
+        assert!(schedule.next(now + RETRY / 2, &signal).is_none());
+        assert!(matches!(
+            schedule.next(now + RETRY, &signal),
+            Some(Wake::Retry(change)) if change.at == now
+        ));
+        assert_eq!(count(), Some(expected + 2));
+
+        // Advance to the real scheduled deadline to exercise a dropped notification.
+        assert!(schedule
+            .next(schedule.due - Duration::from_millis(1), &signal)
+            .is_none());
+        assert!(matches!(
+            schedule.next(schedule.due, &signal),
+            Some(Wake::Poll)
+        ));
+        assert_eq!(count(), Some(expected + 2));
+        eprintln!("{name} commit_to_observation_ms={samples:?} fallback_interval_ms=20000");
+    }
+}
+
+#[test]
+fn switch_watch_measures_poll_only_after_lost_notification() {
+    use db_watch::{Schedule, Signal, Wake};
+    let temp = TempDir::new("switch-poll");
+    let path = temp.path().join("thread_history_1.sqlite");
+    let writer = TestDb::open(&path);
+    writer.exec("PRAGMA journal_mode=WAL; CREATE TABLE fixture(seq INTEGER);");
+    let signal = Signal::default();
+    let committed = Instant::now();
+    let mut schedule = Schedule {
+        due: committed,
+        cooldown: committed,
+        retry: None,
+    };
+    assert!(matches!(
+        schedule.next(committed, &signal),
+        Some(Wake::Poll)
+    ));
+    writer.exec("INSERT INTO fixture VALUES (42);");
+    loop {
+        if matches!(schedule.next(Instant::now(), &signal), Some(Wake::Poll)) {
+            let row = ReadOnlyConnection::open(&path)
+                .unwrap()
+                .query("SELECT seq FROM fixture", &[])
+                .unwrap();
+            assert_eq!(row[0].int("seq"), Some(42));
+            eprintln!(
+                "poll_only_commit_to_observation_ms={}",
+                committed.elapsed().as_millis()
+            );
+            break;
+        }
+        assert!(committed.elapsed() < Duration::from_secs(25));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

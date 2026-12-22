@@ -247,12 +247,10 @@ mod tests {
     impl TempDir {
         fn new(name: &str) -> Self {
             let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/tmp")
-                .join(format!(
-                    "nx-vault-atomic-{name}-{}-{counter}",
-                    std::process::id()
-                ));
+            let path = std::env::temp_dir().join(format!(
+                "nx-vault-atomic-{name}-{}-{counter}",
+                std::process::id()
+            ));
             fs::create_dir_all(&path).unwrap();
             Self(path)
         }

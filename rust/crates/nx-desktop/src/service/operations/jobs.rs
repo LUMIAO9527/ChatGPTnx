@@ -25,6 +25,7 @@ struct Recovery {
 pub(super) struct Worker {
     rx: Option<mpsc::Receiver<Reply>>,
     cancel: CancelFlag,
+    full_refresh: bool,
     failed: usize,
     completed: usize,
     recovery: Option<std::thread::JoinHandle<Option<Recovery>>>,
@@ -68,6 +69,10 @@ fn verify(s: Store, request: Json, cancel: CancelFlag) -> Option<Recovery> {
     })
 }
 impl Service {
+    pub(in crate::service) fn full_refresh_running(&self) -> bool {
+        self.extra.jobs.full_refresh && self.extra.jobs.rx.is_some()
+    }
+
     pub(in crate::service) fn stop_queries(&mut self) {
         self.extra.jobs.cancel.cancel();
         self.extra.jobs.rx = None;
@@ -98,6 +103,12 @@ impl Service {
         if accounts.is_empty() {
             return Ok(out);
         }
+        let full_refresh = accounts.len() > 1;
+        let priority = self
+            .auto_limit
+            .as_ref()
+            .filter(|_| full_refresh)
+            .map(|w| w.priority());
         let id = token()?;
         out.set("operation_id", Json::from(&id));
         let usage = matches!(m, "refresh_usage_scope" | "get_usage_all");
@@ -112,6 +123,15 @@ impl Service {
                 let net = QuotaNet::new(&WinHttpPort, &SystemClock, &state);
                 for name in accounts {
                     for is_usage in [true, false] {
+                        while priority
+                            .as_ref()
+                            .is_some_and(|active| active.load(std::sync::atomic::Ordering::Acquire))
+                        {
+                            if cancel.is_cancelled() {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
                         if cancel.is_cancelled() {
                             return;
                         }
@@ -154,6 +174,7 @@ impl Service {
             ),
         ]));
         self.extra.jobs.rx = Some(rx);
+        self.extra.jobs.full_refresh = full_refresh;
         self.extra.jobs.failed = 0;
         self.extra.jobs.completed = 0;
         Ok(out)
