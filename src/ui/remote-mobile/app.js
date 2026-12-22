@@ -250,13 +250,25 @@ function connect(){
       overflow=false;
       const allowed=session.write===true&&m.supported===true;
       if(!allowed)m.windows=[];
-      else m.windows=m.windows.filter(w=>w.control!==false);
+      else {
+        // Earlier Rust desktops sent title only. Preserve the opaque target id.
+        const rows=m.windows;
+        m.windows=rows.filter(w=>w&&typeof w.id==='string'&&w.id.trim()&&w.control!==false)
+          .map(w=>{
+            const label=[w.label,w.title].find(s=>typeof s==='string'&&s.trim());
+            return {...w,label:label?.trim()||'未命名窗口'};
+          });
+        if(rows.length&&!m.windows.length)m.note='error';
+      }
       if(session.write===false)m.note='readonly';
       else if(session.write!==true)m.note='error';
       else if(m.supported===false)m.note='console_only';
       checking=false;
+      $('#permission').hidden=true;
+      win.message(m);
       $('#permission').hidden=!allowed||!m.windows.length;
       $('#permission').textContent=allowed&&m.windows.length?'可控制':'';
+      return;
     }
     win.message(m);
   };

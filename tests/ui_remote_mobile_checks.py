@@ -74,6 +74,28 @@ def pairing_card(browser,theme):
             page.close()
 
 
+def native_titles(browser):
+    with fixture(True) as remote:
+        remote.native_titles=True
+        page=browser.new_page(viewport=dict(width=390,height=844),has_touch=True)
+        errors=[]
+        page.on('pageerror',lambda e:errors.append(str(e)))
+        try:
+            page.goto(remote.url)
+            page.wait_for_selector('#permission:visible',timeout=7000)
+            assert not errors,errors
+            assert page.is_hidden('#stateCard')
+            assert page.locator('#resumeCard .cta-continue').get_attribute('data-target')=='1a-2b-3c'
+            assert '文档 · 测试' in page.inner_text('#resumeCard')
+            assert '终端' in page.inner_text('#switchList')
+            page.click('#resumeCard .cta-continue')
+            page.wait_for_selector('#plane canvas',timeout=5000)
+            assert '文档 · 测试' in page.inner_text('#cTargetName')
+            assert not errors,errors
+        finally:
+            page.close()
+
+
 def resume_after_approval(browser):
     with fixture(True) as remote:
         page=browser.new_page(viewport=dict(width=390,height=844))
@@ -338,6 +360,7 @@ if __name__=='__main__':
     out=Path(os.environ.get('NX_SCREENSHOTS',ROOT/'_wip/screenshots'))
     out.mkdir(parents=True,exist_ok=True)
     with browser_session(Path(sys.argv[1])) as browser:
+        native_titles(browser)
         resume_after_approval(browser)
         for theme in ('light','dark'):
             pairing_card(browser,theme)
