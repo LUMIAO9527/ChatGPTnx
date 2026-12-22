@@ -2344,6 +2344,48 @@ fn quota_in_flight_queries_coalesce_and_record_cooldown_before_waking() {
 }
 
 #[test]
+fn prolite_week_only_refresh_and_preflight_agree() {
+    let dir = TestDir::new("prolite-week");
+    let email = "quota@example.com";
+    let (_store, state, clock) = quota_setup(&dir, email, true);
+    let http = ScriptedHttp::default();
+    let now = 1_700_000_000;
+    let mut body = usage_body(email, "acct-1", now, 35.0, 450_000);
+    body.set("plan_type", "prolite".into());
+    let rate = body.get_mut("rate_limit").unwrap();
+    rate.get_mut("primary_window")
+        .unwrap()
+        .set("limit_window_seconds", Json::Int(604_800));
+    rate.set("secondary_window", Json::Null);
+    http.push_json(200, &body);
+    http.push(response(500, b"{}".to_vec()));
+    http.push_json(200, &body);
+    let net = QuotaNet::new(&http, &clock, &state);
+    let result = net.refresh(email, true, None);
+    assert_eq!(
+        result.bool_at("ok"),
+        Some(true),
+        "refresh error {:?}",
+        result.get("error_code")
+    );
+    let preflight = net.query(
+        email,
+        true,
+        nx_desktop::quota_net::QueryMode::Preflight,
+        None,
+    );
+    for row in [result, preflight] {
+        assert_eq!(row.bool_at("identity_verified"), Some(true));
+        let quota = nx_vault::quota::AccountQuota::from_json(&row).unwrap();
+        assert_eq!(quota.plan, "prolite");
+        assert_eq!(quota.windows.len(), 1);
+        assert_eq!(quota.windows[0].duration_mins, Some(10080.0));
+        assert_eq!(quota.windows[0].used, 35.0);
+        assert!(quota.paid_target(now as f64));
+    }
+}
+
+#[test]
 fn quota_detail_endpoint_failure_preserves_primary_quota_and_own_cooldown() {
     let dir = TestDir::new("quota-detail-fail");
     let email = "quota@example.com";

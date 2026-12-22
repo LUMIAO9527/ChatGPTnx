@@ -2308,10 +2308,12 @@ impl OrcaRead {
             let Ok(record) = Json::parse(raw) else {
                 continue;
             };
-            let title = record
-                .get("title")
-                .or_else(|| record.get("name"))
-                .cloned()
+            let title = ["conversationName", "title", "name"]
+                .into_iter()
+                .filter_map(|key| record.str_at(key))
+                .map(str::trim)
+                .find(|name| !name.is_empty())
+                .map(|name| Json::from(name.chars().take(240).collect::<String>()))
                 .unwrap_or(Json::Null);
             let kind = record
                 .get("kind")
@@ -3200,4 +3202,56 @@ pub fn ownership_for_role(route: Option<&str>, role: Option<&str>) -> Ownership 
 /// Return a short note for a reason code, matching the continuation policy.
 pub fn reason_note(code: &str) -> &'static str {
     note(code).unwrap_or("")
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "read-only display coverage against local continuation history"]
+fn inspect_resume_names() {
+    let dir = PathBuf::from(std::env::var("NX_INSPECT_ROOT").unwrap()).join("_data");
+    let home = PathBuf::from(std::env::var("USERPROFILE").unwrap()).join(".codex");
+    let doc = Json::parse_bytes(&std::fs::read(dir.join("continuation.json")).unwrap()).unwrap();
+    let metadata = OrcaRead::system().read_record_metadata();
+    let items = doc
+        .get("work")
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(_, v)| v)
+        .chain(doc.get("history").unwrap().as_array().unwrap())
+        .map(|r| {
+            let id = r.str_at("thread_id").unwrap();
+            let title = metadata
+                .get(id)
+                .and_then(|v| v.str_at("title"))
+                .unwrap_or("");
+            Json::object([
+                ("thread_id", Json::from(id)),
+                ("route", Json::from(r.str_at("route").unwrap_or(""))),
+                ("title", Json::from(title)),
+            ])
+        })
+        .collect();
+    let mut groups = Json::Array(vec![Json::object([("items", Json::Array(items))])]);
+    crate::desktop_resume::fill_names(&home, &mut groups);
+    let items = groups.as_array().unwrap()[0]
+        .get("items")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    for route in ["desktop", "orca", ""] {
+        let group = items
+            .iter()
+            .filter(|i| i.str_at("route") == Some(route))
+            .collect::<Vec<_>>();
+        println!(
+            "route={route} named={} total={}",
+            group
+                .iter()
+                .filter(|i| i.str_at("title").is_some_and(|s| !s.is_empty()))
+                .count(),
+            group.len()
+        );
+    }
 }

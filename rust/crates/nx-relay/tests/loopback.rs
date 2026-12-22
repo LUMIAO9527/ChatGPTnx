@@ -1376,7 +1376,9 @@ fn slow_request_headers_and_body_time_out() {
     let started = std::time::Instant::now();
     let mut response = Vec::new();
     let mut buffer = [0u8; 4096];
-    loop {
+    // The 408 has no body. A Windows peer may reset the connection on close
+    // while the test client still has request bytes in flight.
+    while !response.ends_with(b"\r\n\r\n") {
         match stream.read(&mut buffer) {
             Ok(0) => break,
             Ok(count) => response.extend_from_slice(&buffer[..count]),
@@ -1415,7 +1417,7 @@ fn slow_request_headers_and_body_time_out() {
     });
     let started = std::time::Instant::now();
     let mut response = Vec::new();
-    loop {
+    while !response.ends_with(b"\r\n\r\n") {
         match stream.read(&mut buffer) {
             Ok(0) => break,
             Ok(count) => response.extend_from_slice(&buffer[..count]),

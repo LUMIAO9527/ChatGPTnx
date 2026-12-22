@@ -56,11 +56,22 @@ def run(browser,case):
         finally:h.doCleanups()
         return
     with fixture(True) as host:
+        if case=='timeout':
+            from unittest.mock import patch as mock_patch
+            import build_mobile_harness as harness
+            original=harness.packet
+            def packet(image,meta,width):
+                return original(image,dict(meta,frameBinding='protection-v1',generation=1),width)
+            binding=mock_patch.object(harness,'packet',packet)
+            binding.start()
         control=host.control
         def simulated(ws):
             emit=ws.send
             def reply(raw):
                 m=json.loads(raw)
+                if case=='timeout' and m['type'] in ('acquired','released'):return
+                if case=='lost' and m['type']=='acquired':
+                    m.update(windowId='fixture',epoch='demo',generation=1,protection=0,state='CONTROLLING')
                 if m['type']=='acquired' and case in ('current','legacy','pending'):
                     if case=='pending':return
                     m={'type':'focus'}
@@ -96,6 +107,17 @@ def run(browser,case):
         try:
             p.goto(host.url)
             p.tap('#choices [data-target=fixture]')
+            if case=='timeout':
+                p.evaluate('window.oldCtl=ctl')
+                for _ in range(95):
+                    if p.evaluate('ctl!==oldCtl&&oldCtl.readyState===3'):break
+                    p.wait_for_timeout(100)
+                else:raise AssertionError('old control still active')
+                p.wait_for_timeout(3500)
+                assert p.is_disabled('#keyboard')
+                assert len([m for m in host.messages if m['type']=='acquire'])==2
+                assert not wire()
+                return
             if case in ('current','legacy','pending'):
                 p.wait_for_timeout(450)
                 assert any(m['type']=='acquire' for m in host.messages)
@@ -103,9 +125,22 @@ def run(browser,case):
                     p.evaluate("inject({type:'focus',windowId:'fixture',epoch:'retired',generation:1})")
                     assert p.is_visible('#pick')
                     p.evaluate("inject({type:'focus',windowId:'fixture',epoch:'demo',generation:1})")
-                assert p.is_visible('#choices [data-target=fixture]') and '激活' in p.inner_text('#notice')
+                assert p.is_visible('#retryFocus') and p.is_disabled('#keyboard') and '激活' in p.inner_text('#notice')
                 return
             p.wait_for_selector('#keyboard:enabled')
+            if case=='lost':
+                lost=dict(type='rejected',error='focus_lost',windowId='fixture',epoch='demo',
+                          generation=1,protection=0,state='VIEWING',confirm=True)
+                p.evaluate('m=>inject(m)',dict(lost,leaseId='old'))
+                assert p.is_enabled('#keyboard')
+                p.evaluate('m=>inject(m)',dict(lost,leaseId='demo'))
+                p.wait_for_timeout(450)
+                assert p.is_visible('#plane canvas') and p.is_disabled('#keyboard')
+                assert len([m for m in host.messages if m['type']=='acquire'])==1
+                p.tap('#retryFocus')
+                p.wait_for_selector('#keyboard:enabled')
+                assert not p.is_visible('#retryFocus') and not p.is_visible('#overlaySheet')
+                return
             if case in ('late','bare'):
                 p.tap('#pick')
                 p.tap('.fs-card[data-target=second]')
@@ -115,6 +150,7 @@ def run(browser,case):
                 assert p.is_visible('#pick') and p.is_enabled('#keyboard')
                 return
             p.tap('#keyboard')
+            p.tap('#fallbackKeys')
             p.wait_for_timeout(300)
             if case=='async':
                 p.evaluate('window.waitPaste=true')
@@ -160,12 +196,13 @@ def run(browser,case):
             assert wire()==['a','粘贴测试']
         finally:
             p.close()
+            if case=='timeout':binding.stop()
 
 
 if __name__=='__main__':
     with browser_session(Path(os.environ['NX_BROWSER'])) as browser:
         failed=[]
-        for case in sys.argv[1:] or ('uncertain','stalled','async','late','bare','pending','current','legacy','server','oldFollow'):
+        for case in sys.argv[1:] or ('timeout','lost','uncertain','stalled','async','late','bare','pending','current','legacy','server','oldFollow'):
             try:
                 run(browser,case)
                 print(case,'PASS')

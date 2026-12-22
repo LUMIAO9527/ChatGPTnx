@@ -19,7 +19,7 @@ fn count(v: &Json) -> Option<u64> {
         .and_then(|s| s.parse().ok())
         .or_else(|| v.as_i64()?.try_into().ok())
 }
-pub(super) fn key(s: &Store, email: &str) -> Option<String> {
+pub(in crate::service) fn key(s: &Store, email: &str) -> Option<String> {
     let raw = if s.current_account().as_deref() == Some(email) {
         s.read_live_raw()
     } else {
@@ -78,6 +78,46 @@ fn cached(v: &Json) -> Json {
     clean
 }
 impl Service {
+    pub(crate) fn poll_agents(&mut self) {
+        if self.quitting {
+            return;
+        }
+        let now = self.ports.clock.now_unix();
+        if self
+            .extra
+            .last_discovery
+            .is_some_and(|t| (0..15).contains(&(now - t)))
+        {
+            return;
+        }
+        self.extra.last_discovery = Some(now);
+        let (Some(store), Some(home)) = (self.store.as_ref(), self.ports.process.usage_home())
+        else {
+            return;
+        };
+        let data = store.data_dir();
+        self.extra
+            .agent_quota
+            .refresh(&home, data, now, false, None);
+        self.extra.logs.prefetch(store, now, home.clone());
+        let dir = data.to_owned();
+        let profile = home.clone();
+        if self
+            .extra
+            .discovery
+            .as_ref()
+            .is_none_or(|h| h.is_finished())
+        {
+            self.extra.discovery = Some(std::thread::spawn(move || {
+                logs::adapters::discover(&profile, &dir)
+            }));
+        }
+        #[cfg(windows)]
+        self.extra.dsh_wallet.refresh(&home, data, now, false, None);
+        #[cfg(windows)]
+        self.extra.zcode.refresh(&home, data, now, false, None);
+    }
+
     fn activity(&self, s: &Store, days: i64, scope: Option<&str>) -> Result<Json> {
         let now = self.ports.clock.now_unix();
         let all = days == i64::MAX;
@@ -275,6 +315,47 @@ impl Service {
                 .and_then(Json::as_array)
                 .is_none_or(|a| a.is_empty())
             {
+                let home = self.ports.process.usage_home();
+                if let Some(root) = home.as_ref() {
+                    #[cfg(windows)]
+                    if matches!(
+                        args.get(1).and_then(Json::as_str),
+                        None | Some("all" | "zcode")
+                    ) {
+                        self.extra.zcode.refresh(
+                            root,
+                            s.data_dir(),
+                            now,
+                            args.get(3) == Some(&Json::Bool(true)),
+                            args.get(2).and_then(Json::as_str),
+                        );
+                    }
+                    #[cfg(windows)]
+                    if matches!(
+                        args.get(1).and_then(Json::as_str),
+                        None | Some("all" | "dsh")
+                    ) {
+                        self.extra.dsh_wallet.refresh(
+                            root,
+                            s.data_dir(),
+                            now,
+                            args.get(3) == Some(&Json::Bool(true)),
+                            args.get(2).and_then(Json::as_str),
+                        );
+                    }
+                    if matches!(
+                        args.get(1).and_then(Json::as_str),
+                        None | Some("all" | "antigravity")
+                    ) {
+                        self.extra.agent_quota.refresh(
+                            root,
+                            s.data_dir(),
+                            now,
+                            args.get(3) == Some(&Json::Bool(true)),
+                            args.get(2).and_then(Json::as_str),
+                        );
+                    }
+                }
                 report = self.extra.logs.read(
                     s,
                     if days == i64::MAX {
@@ -284,8 +365,9 @@ impl Service {
                     },
                     now,
                     args.get(3) == Some(&Json::Bool(true)),
-                    self.ports.process.usage_home(),
+                    home,
                 );
+                logs::enrich(&mut report, s.data_dir());
             }
             let platform = args.get(1).and_then(Json::as_str).unwrap_or("all");
             let scope = args.get(2).and_then(Json::as_str);
@@ -297,7 +379,8 @@ impl Service {
                             .filter(|r| {
                                 (platform == "all" || r.str_at("platform") == Some(platform))
                                     && scope.is_none_or(|v| {
-                                        r.str_at("email") == Some(v)
+                                        r.str_at("id") == Some(v)
+                                            || r.str_at("email") == Some(v)
                                             || r.str_at("account") == Some(v)
                                     })
                             })
@@ -431,6 +514,71 @@ impl Service {
         }
         out.set("failed", failed.into());
         Ok(out)
+    }
+    pub(in crate::service) fn record_quota(&mut self, s: &Store, email: &str, mut value: Json) {
+        if let Some(identity) = key(s, email) {
+            if value.str_at("email").is_some_and(|name| name != email) {
+                return;
+            }
+            value.set("identity_key", identity.into());
+            value.set("email", email.into());
+            let saved = if value.bool_at("ok") == Some(true) {
+                value.clone()
+            } else {
+                let mut failed = Json::object([
+                    ("email", email.into()),
+                    ("ok", false.into()),
+                    ("windows", Json::Array(vec![])),
+                ]);
+                for k in [
+                    "identity_key",
+                    "error_code",
+                    "attempted_at",
+                    "paused",
+                    "retry_at",
+                ] {
+                    if let Some(v) = value.get(k) {
+                        failed.set(k, v.clone())
+                    }
+                }
+                failed
+            };
+            if update_state(s, |state| {
+                let mut cache = state
+                    .get("cache")
+                    .filter(|x| x.as_object().is_some())
+                    .cloned()
+                    .unwrap_or(Json::Object(vec![]));
+                let mut rows = cache
+                    .get("accounts")
+                    .and_then(Json::as_array)
+                    .unwrap_or_default()
+                    .to_vec();
+                rows.retain(|row| row.str_at("email") != Some(email));
+                rows.push(saved.clone());
+                cache.set("accounts", Json::Array(rows));
+                if let Some(ts) = value.get("fetched_at") {
+                    cache.set("updated", ts.clone())
+                }
+                state.set("cache", cache);
+                Ok(())
+            })
+            .is_err()
+            {
+                self.extra.error = Some(Json::object([
+                    ("id", "quota-cache".into()),
+                    ("message", "本次额度未能保存，重启后请重新刷新".into()),
+                ]));
+            }
+        }
+        self.notices.record(
+            &self.settings,
+            email,
+            s.current_account().as_deref() == Some(email),
+            &value,
+            self.ports.clock.now_unix(),
+        );
+        self.quota_results.insert(email.to_owned(), value);
     }
     pub(in crate::service) fn record_usage(&mut self, s: &Store, email: &str, mut value: Json) {
         if value.bool_at("ok") != Some(true) {

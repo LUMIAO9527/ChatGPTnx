@@ -3,7 +3,7 @@ access_log off;
 error_log /dev/null emerg;
 client_max_body_size 12k;
 client_body_buffer_size 16k;
-location ~ ^/(h/|_relay/(host|frames)$) {
+location ~ ^/($|h/|_relay/(host|frames)$) {
     proxy_pass http://127.0.0.1:18767;
     proxy_http_version 1.1;
     proxy_set_header Host $http_host;
@@ -22,6 +22,7 @@ location ~ ^/(h/|_relay/(host|frames)$) {
 }
 location @offline {
     add_header Cache-Control no-store always;
-    return 503 "电脑暂时离线，请稍后重新扫码。";
+    default_type text/html;
+    return 503 '<!doctype html><html lang=zh-CN><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><meta name=color-scheme content="light dark"><title>ChatGPTnx · 远程连接</title><body style="margin:0;display:grid;min-height:100svh;place-items:center;font:15px/1.6 system-ui;text-align:center"><main style="padding:24px"><strong>ChatGPTnx</strong><h1 style="font-size:22px">云中继暂时不可用</h1><p>请稍后刷新页面，再尝试连接。</p></main></body></html>';
 }
 location / { return 404; }

@@ -1,6 +1,6 @@
 # ChatGPTnx v2.4.0 全 Rust 架构
 
-工作区使用 Rust 2021 和标准库（无第三方 crate 依赖），所有 crate 均可独立于桌面程序运行测试。v2.4.0 桌面程序使用 Rust 和内嵌的 WebView2 界面。桌面版本由 `crates/nx-desktop/Cargo.toml` 定义，旧版 Python 保留在 v2.3.2。
+工作区使用 Rust 2021，桌面端用 ruzstd 读取压缩会话（首次离线构建前运行 cargo fetch --locked），所有 crate 均可独立于桌面程序运行测试。v2.4.0 桌面程序使用 Rust 和内嵌的 WebView2 界面。桌面版本由 `crates/nx-desktop/Cargo.toml` 定义，旧版 Python 保留在 v2.3.2。
 
 ## Crate 地图
 

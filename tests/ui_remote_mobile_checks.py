@@ -57,6 +57,104 @@ def canvas_boundaries(page):
     assert page.evaluate('blank()'), 'revocation left pixels in the hidden canvas'
 
 
+def pairing_card(browser,theme):
+    with fixture(False) as remote:
+        page=browser.new_page(viewport=dict(width=320,height=640),color_scheme=theme)
+        try:
+            page.route('**/v2/pair',lambda route: route.fulfill(
+                status=202,headers={'X-NX':'2'},json={'id':'NX1234ABCDE','proof':'fixture'}))
+            page.goto(remote.url)
+            code=page.locator('.pair-code')
+            code.wait_for(timeout=4000)
+            assert code.inner_text()=='NX1234 ABCDE'
+            assert page.is_hidden('#home')
+            assert code.evaluate('(el)=>el.scrollWidth<=el.clientWidth && el.parentElement.scrollWidth<=el.parentElement.clientWidth')
+            assert not page.evaluate('location.hash')
+        finally:
+            page.close()
+
+
+def native_titles(browser):
+    with fixture(True) as remote:
+        remote.native_titles=True
+        page=browser.new_page(viewport=dict(width=390,height=844),has_touch=True)
+        errors=[]
+        page.on('pageerror',lambda e:errors.append(str(e)))
+        try:
+            page.add_init_script("""{
+              const Native=WebSocket;window.frameOpens=0;
+              window.WebSocket=class extends Native {
+                constructor(...a){super(...a);if(a[0].endsWith('/frames')){window.frameOpens++;window.frameSocket=this}}
+              }
+            }""")
+            page.goto(remote.url)
+            page.wait_for_selector('#permission:visible' ,timeout=7000)
+            assert not errors,errors
+            assert page.is_hidden('#stateCard')
+            assert page.locator('#resumeCard .cta-continue').get_attribute('data-target')=='1a-2b-3c'
+            assert '文档 · 测试' in page.inner_text('#resumeCard')
+            assert '终端' in page.inner_text('#switchList')
+            page.click('#resumeCard .cta-continue')
+            page.wait_for_selector('#plane canvas',timeout=5000)
+            assert '文档 · 测试' in page.inner_text('#cTargetName')
+            page.evaluate('frameSocket.close()')
+            for _ in range(50):
+                if page.evaluate('frameOpens')==2:break
+                page.wait_for_timeout(100)
+            assert page.evaluate('frameOpens')==2,(errors,page.inner_text('#notice'))
+            page.wait_for_selector('#keyboard:enabled',timeout=5000)
+            assert '文档 · 测试' in page.inner_text('#cTargetName')
+            assert not errors,errors
+        finally:
+            page.close()
+
+
+def resume_after_approval(browser):
+    with fixture(True) as remote:
+        page=browser.new_page(viewport=dict(width=390,height=844))
+        try:
+            page.add_init_script("""{
+              // Also lose the first control list while pong replies keep arriving.
+              const Native=WebSocket;
+              window.WebSocket=class extends Native {
+                constructor(...args){
+                  super(...args);
+                  if(args[0].endsWith('/control'))this.addEventListener('message',e=>{
+                    if(!window.dropped&&JSON.parse(e.data).type==='list'){
+                      window.dropped=true;
+                      e.stopImmediatePropagation();
+                    }
+                  });
+                }
+              };
+              const native=window.fetch;
+              window.sessions=0;
+              window.fetch=async(...args)=>{
+                if(String(args[0]).endsWith('/v2/session')&&++window.sessions===1){
+                  Object.defineProperty(document,'hidden',{configurable:true,value:true});
+                  document.dispatchEvent(new Event('visibilitychange'));
+                }
+                return native(...args);
+              };
+            }""")
+            page.goto(remote.url)
+            for _ in range(60):
+                if page.evaluate('window.sessions')==1:break
+                page.wait_for_timeout(100)
+            assert page.evaluate('window.sessions')==1
+            page.wait_for_timeout(250)
+            page.evaluate("""()=>{
+              delete document.hidden;
+              document.dispatchEvent(new Event('visibilitychange'));
+            }""")
+            page.wait_for_selector('#choices .target-item',timeout=6000)
+            assert page.evaluate('window.sessions===2&&window.dropped')
+            assert any(m['type']=='windows' for m in remote.messages)
+            assert page.is_hidden('#stateCard')
+        finally:
+            page.close()
+
+
 def mobile(browser,theme,out):
     with fixture(True) as remote:
         page=browser.new_page(viewport=dict(width=390,height=844),color_scheme=theme,has_touch=True)
@@ -199,13 +297,25 @@ def mobile(browser,theme,out):
             page.wait_for_selector('#bar')
             page.click('#keyboard')
             page.wait_for_timeout(300)
+            assert page.is_visible('#systemText:focus')
+            ime=page.context.new_cdp_session(page)
+            ime.send('Input.imeSetComposition',dict(text='shubiao',selectionStart=7,selectionEnd=7))
+            assert page.is_disabled('#commitText')
+            assert not [m for m in remote.messages if m['type'] in ('key','text')]
+            ime.send('Input.insertText',dict(text='鼠标指针'))
+            page.click('#commitText')
+            page.wait_for_timeout(250)
+            assert [m['value'] for m in remote.messages if m['type'] in ('key','text')]==['鼠标指针']
+            assert page.is_disabled('#commitText')
+            page.click('#fallbackKeys')
+            page.wait_for_timeout(300)
             assert page.is_visible('#trackpad') and not page.is_visible('textarea:focus,input:focus')
             for _ in range(2):
                 for ch in 'ha':
                     page.locator('#keyRows').get_by_text(ch,exact=True).click()
                 page.locator('#suggestions').get_by_text('哈',exact=True).click()
             page.wait_for_timeout(200)
-            assert [m['value'] for m in remote.messages if m['type'] in ('key','text')]==['哈','哈']
+            assert [m['value'] for m in remote.messages if m['type'] in ('key','text')]==['鼠标指针','哈','哈']
             assert not page.locator('#draftInput').count()
             def layout():
                 return page.evaluate("""()=>['#screen','#stage','#plane canvas'].map(s=>{
@@ -275,6 +385,9 @@ if __name__=='__main__':
     out=Path(os.environ.get('NX_SCREENSHOTS',ROOT/'_wip/screenshots'))
     out.mkdir(parents=True,exist_ok=True)
     with browser_session(Path(sys.argv[1])) as browser:
+        native_titles(browser)
+        resume_after_approval(browser)
         for theme in ('light','dark'):
+            pairing_card(browser,theme)
             mobile(browser,theme,out)
             print(theme,'passed')

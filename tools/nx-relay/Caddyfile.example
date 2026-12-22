@@ -5,7 +5,7 @@ relay.example.com {
         X-Content-Type-Options nosniff
         -Server
     }
-    @relay path /h/* /_relay/host /_relay/frames
+    @relay path / /h/* /_relay/host /_relay/frames
     handle @relay {
         request_body {
             max_size 12288
@@ -24,11 +24,12 @@ relay.example.com {
         }
     }
     handle {
-        respond "电脑暂时离线，请在电脑上开启远程连接后重新扫码。" 503
+        respond 404
     }
     handle_errors {
         @large expression {err.status_code} == 413
         respond @large "Payload too large" 413
-        respond "电脑暂时离线，请稍后重新扫码。" 503
+        header Content-Type "text/html; charset=utf-8"
+        respond `<!doctype html><html lang=zh-CN><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><meta name=color-scheme content="light dark"><title>ChatGPTnx · 远程连接</title><body style="margin:0;display:grid;min-height:100svh;place-items:center;font:15px/1.6 system-ui;text-align:center"><main style="padding:24px"><strong>ChatGPTnx</strong><h1 style="font-size:22px">云中继暂时不可用</h1><p>请稍后刷新页面，再尝试连接。</p></main></body></html>` 503
     }
 }

@@ -54,6 +54,7 @@ struct Input {
 unsafe extern "system" {
     fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
     fn GetForegroundWindow() -> isize;
+    fn GetAsyncKeyState(key: i32) -> i16;
     fn SetForegroundWindow(window: isize) -> i32;
     fn GetAncestor(window: isize, flag: u32) -> isize;
     fn GetCursorPos(point: *mut Point) -> i32;
@@ -128,10 +129,45 @@ fn foreground(window: WindowId) -> io::Result<()> {
 }
 
 pub fn acquire(window: WindowId, automatic: bool) -> io::Result<()> {
+    if automatic || foreground(window).is_ok() {
+        return foreground(window);
+    }
     verify_window(window)?;
-    if !automatic && foreground(window).is_err() {
-        // SAFETY: the caller requested activation of this verified HWND.
-        unsafe { SetForegroundWindow(window.hwnd) };
+    // Do not interrupt a local drag. Match the original explicit selection
+    // path with a relative zero-distance move, never a click or keypress.
+    // SAFETY: these are the five Win32 mouse button virtual keys.
+    if [1, 2, 4, 5, 6]
+        .iter()
+        .any(|&key| unsafe { GetAsyncKeyState(key) } < 0)
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    send(&[mouse(0, 0, 1, 0)])?;
+    verify_window(window)?;
+    // SAFETY: the caller explicitly selected this verified HWND.
+    let previous = unsafe { GetForegroundWindow() };
+    let accepted = unsafe { SetForegroundWindow(window.hwnd) };
+    // A foreground transition across input queues can finish asynchronously.
+    for tick in 0..20 {
+        // The zero-distance event may still be queued at the first call.
+        // Never retry over a new foreground owner or a local drag.
+        if tick == 2 && accepted == 0 {
+            verify_window(window)?;
+            // SAFETY: queries take scalar arguments and the HWND was revalidated.
+            unsafe {
+                if GetForegroundWindow() == previous
+                    && [1, 2, 4, 5, 6]
+                        .iter()
+                        .all(|&key| GetAsyncKeyState(key) >= 0)
+                {
+                    SetForegroundWindow(window.hwnd);
+                }
+            }
+        }
+        if foreground(window).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     foreground(window)
 }
@@ -176,7 +212,9 @@ pub fn move_pointer(window: WindowId, x: u16, y: u16) -> io::Result<()> {
         y: coordinate(rect.top, rect.bottom, y),
     };
     if !hit(window, point) {
-        return Err(io::ErrorKind::PermissionDenied.into());
+        // A rounded corner or an overlapping window is not an input target.
+        foreground(window)?;
+        return Err(io::ErrorKind::WouldBlock.into());
     }
     // SAFETY: the virtual-screen metrics accept numeric indices and return scalars.
     let (left, top, width, height) = unsafe {

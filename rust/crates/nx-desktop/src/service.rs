@@ -29,6 +29,7 @@ use std::sync::Arc;
 #[cfg(windows)]
 mod auto_limit;
 pub(crate) mod bot_resume;
+mod notices;
 mod operations;
 mod preferences;
 
@@ -399,13 +400,22 @@ pub struct Service {
     mobile: Option<crate::mobile_http::Mobile>,
     mobile_listeners: Vec<crate::mobile_listener::ListenerTask>,
     wifi_adapter: Option<String>,
+    private_video_ip: Option<std::net::Ipv4Addr>,
     mobile_pair: Option<Json>,
     mobile_private: Option<Json>,
     mobile_relay: String,
+    default_relay: String,
+    preferred_route: String,
+    auto_path: bool,
     mobile_enabled: bool,
     mobile_started: bool,
+    mobile_retry_at: Option<std::time::Instant>,
+    mobile_load_retry: Option<std::time::Instant>,
+    mobile_save_retry: Option<std::time::Instant>,
     mobile_identity: Option<String>,
     relay_identity: Option<crate::relay_client::RelayIdentity>,
+    #[cfg(windows)]
+    direct_session: Option<crate::relay_client::direct::Session>,
     #[cfg(windows)]
     relay_task: Option<crate::relay_winhttp::RelayTask>,
     #[cfg(windows)]
@@ -429,6 +439,7 @@ pub struct Service {
     login_result: Option<Json>,
     login_progress: Option<Json>,
     quota_state: Option<QuotaState>,
+    notices: notices::Notices,
     quota_results: HashMap<String, Json>,
     usage_results: HashMap<String, Json>,
     recovery_needed: bool,
@@ -592,13 +603,22 @@ impl Service {
             mobile: None,
             mobile_listeners: Vec::new(),
             wifi_adapter: None,
+            private_video_ip: None,
             mobile_pair: None,
             mobile_private: None,
             mobile_relay: String::new(),
+            default_relay: String::new(),
+            preferred_route: String::new(),
+            auto_path: true,
             mobile_enabled: false,
             mobile_started: false,
+            mobile_retry_at: None,
+            mobile_load_retry: None,
+            mobile_save_retry: None,
             mobile_identity: None,
             relay_identity: None,
+            #[cfg(windows)]
+            direct_session: None,
             #[cfg(windows)]
             relay_task: None,
             #[cfg(windows)]
@@ -621,6 +641,7 @@ impl Service {
             login_result: None,
             login_progress: None,
             quota_state: None,
+            notices: Default::default(),
             quota_results: HashMap::new(),
             usage_results: HashMap::new(),
             recovery_needed: false,
@@ -873,6 +894,9 @@ impl Service {
     }
 
     fn cached_agent_usage(&self) -> Json {
+        if self.ports.process.usage_home().is_some() {
+            return empty_agent_usage_report();
+        }
         project_usage_report(
             &self
                 .ports
@@ -898,6 +922,13 @@ impl Service {
             .as_ref()
             .and_then(Store::current_account)
             .map_or(Json::Null, Json::from);
+        let (recommended, automatic, order, updated) = self.relay_view(&accounts, current.as_str());
+        #[cfg(windows)]
+        let background = self.extra.jobs.background;
+        #[cfg(not(windows))]
+        let background = false;
+        let refreshing = !background
+            && self.extra.operation.as_ref().and_then(|o| o.str_at("kind")) == Some("refresh");
         let flow_json = self.login_flow.as_ref().map_or(Json::Null, login_flow_json);
         let flow_kind = self.login_flow.as_ref().map(LoginFlow::kind);
         let retrying = self.login_flow.as_ref().is_some_and(LoginFlow::is_retrying);
@@ -908,16 +939,20 @@ impl Service {
         };
         let mut data = Json::object([
             ("version", Json::from(PRODUCT_VERSION)),
-            ("updated", Json::Null),
+            ("updated", updated),
             ("accounts", accounts),
             ("current", current),
             (
                 "operation",
-                self.extra.operation.clone().unwrap_or(Json::Null),
+                if background {
+                    Json::Null
+                } else {
+                    self.extra.operation.clone().unwrap_or(Json::Null)
+                },
             ),
             ("switching", Json::Null),
-            ("refreshing", Json::Bool(false)),
-            ("background_refreshing", Json::Bool(false)),
+            ("refreshing", Json::Bool(refreshing)),
+            ("background_refreshing", Json::Bool(background)),
             (
                 "login",
                 if flow_kind.is_some() {
@@ -956,9 +991,9 @@ impl Service {
             ("settings", self.settings.clone()),
             ("relay_wait", self.relay_wait()),
             ("terminal_relay", Json::Object(Vec::new())),
-            ("relay_email", Json::Null),
-            ("auto_relay_email", Json::Null),
-            ("relay_order", Json::Array(Vec::new())),
+            ("relay_email", recommended),
+            ("auto_relay_email", automatic),
+            ("relay_order", order),
             ("chatgpt_running", Json::Bool(self.chatgpt_running())),
             ("pending", Json::Null),
             ("location", self.setup_data().unwrap_or(Json::Null)),
@@ -985,7 +1020,18 @@ impl Service {
             ),
         ]);
         if initial {
-            data.set("agent_usage", self.cached_agent_usage());
+            let mut report = self.cached_agent_usage();
+            if report
+                .get("rows")
+                .and_then(Json::as_array)
+                .is_none_or(|r| r.is_empty())
+            {
+                if let Some(store) = self.store.as_ref() {
+                    report = operations::logs::cached(store.data_dir(), 30);
+                    operations::logs::enrich(&mut report, store.data_dir());
+                }
+            }
+            data.set("agent_usage", report);
         }
         data
     }
@@ -1030,7 +1076,13 @@ impl Service {
         self.ports
             .orca
             .resume_details()
-            .map(|value| project_resume_details(&value))
+            .map(|value| {
+                let mut details = project_resume_details(&value);
+                if let Some(store) = &self.store {
+                    crate::desktop_resume::fill_names(store.codex_home(), &mut details);
+                }
+                details
+            })
             .unwrap_or_else(|_| Json::Array(Vec::new()))
     }
 
@@ -1270,7 +1322,11 @@ impl Service {
         let mut mobile = self.mobile.take();
         self.mobile_listeners.clear();
         #[cfg(windows)]
-        let relay = self.relay_task.take();
+        let relay = {
+            let task = self.relay_task.take();
+            let direct = self.direct_session.take();
+            (task.is_some() || direct.is_some()).then_some((task, direct))
+        };
         #[cfg(not(windows))]
         let relay: Option<()> = None;
         if mobile.is_none() && relay.is_none() {
@@ -1454,10 +1510,23 @@ impl Service {
     ) -> std::io::Result<()> {
         let listener = crate::mobile_listener::ListenerTask::start(listener)?;
         if let Some(mobile) = self.mobile.as_mut() {
-            mobile.cancel();
-            mobile.revoke_control();
+            if self
+                .mobile_listeners
+                .iter()
+                .any(|route| route.mode == listener.mode)
+            {
+                mobile.revoke_control();
+            }
+            mobile.cancel_mode(listener.mode);
+            if self
+                .mobile_pair
+                .as_ref()
+                .and_then(|card| card.str_at("mode"))
+                == Some(listener.mode.name())
+            {
+                self.mobile_pair = None;
+            }
         }
-        self.mobile_pair = None;
         self.mobile_listeners
             .retain(|existing| existing.mode != listener.mode);
         self.mobile_listeners.push(listener);
@@ -1469,6 +1538,12 @@ impl Service {
             return None;
         }
         if self.mobile.is_none() {
+            if self
+                .mobile_load_retry
+                .is_some_and(|at| std::time::Instant::now() < at)
+            {
+                return None;
+            }
             let key = crate::relay_client::entropy::<32>().ok()?;
             let mut mobile = crate::mobile_http::Mobile::new(key);
             mobile.enforce_screen_gate();
@@ -1476,6 +1551,18 @@ impl Service {
             mobile.set_media(crate::remote_media_channel::MediaChannels::native(
                 self.pauses.remote_input.clone(),
             ));
+            #[cfg(windows)]
+            if let Some(store) = self.store.as_ref() {
+                if mobile
+                    .load_devices(store.data_dir(), self.mobile_now())
+                    .is_err()
+                {
+                    self.mobile_load_retry =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
+                    return None;
+                }
+                self.mobile_load_retry = None;
+            }
             mobile.enabled = self.mobile_enabled;
             self.mobile = Some(mobile);
         }
@@ -1487,8 +1574,15 @@ impl Service {
             return;
         };
         let path = store.data_dir().join("mobile.json");
-        let Ok(raw) = std::fs::read(path) else {
-            return;
+        (self.default_relay, self.preferred_route) =
+            crate::relay_client::legacy_relay(store.data_dir()).unwrap_or_default();
+        let raw = match std::fs::read(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.mobile_relay = self.default_relay.clone();
+                return;
+            }
+            Err(_) => return,
         };
         if raw.len() > 8192 {
             return;
@@ -1499,7 +1593,17 @@ impl Service {
         if let Some(enabled) = document.bool_at("enabled") {
             self.mobile_enabled = enabled;
         }
-        if let Some(url) = document.str_at("relay_url") {
+        self.auto_path = document.bool_at("auto_path").unwrap_or(true);
+        if let Some(mode) = document.str_at("preferred_mode") {
+            self.preferred_route = mode.into();
+        }
+        if document.str_at("relay_profile") == Some("disabled") {
+            self.mobile_relay.clear();
+        } else if document.str_at("relay_profile") == Some("default")
+            || document.get("relay_url").is_none() && document.get("relay_profile").is_none()
+        {
+            self.mobile_relay = self.default_relay.clone();
+        } else if let Some(url) = document.str_at("relay_url") {
             self.mobile_relay = crate::relay_client::canonical_origin(url).unwrap_or_default();
         }
         if let Some(private) = document.get("private") {
@@ -1518,6 +1622,18 @@ impl Service {
         let path = store.data_dir().join("mobile.json");
         let bytes = Json::object([
             ("enabled", Json::Bool(self.mobile_enabled)),
+            ("preferred_mode", Json::from(self.preferred_route.as_str())),
+            ("auto_path", Json::Bool(self.auto_path)),
+            (
+                "relay_profile",
+                Json::from(if self.mobile_relay.is_empty() {
+                    "disabled"
+                } else if self.mobile_relay == self.default_relay {
+                    "default"
+                } else {
+                    "custom"
+                }),
+            ),
             ("relay_url", Json::from(self.mobile_relay.as_str())),
             ("private", self.mobile_private.clone().unwrap_or(Json::Null)),
         ])
@@ -1534,6 +1650,30 @@ impl Service {
         }
         if self.store.is_some() {
             self.recheck_wifi();
+            // Tailscale installs /32 addresses. Use the CGNAT range for
+            // authenticated WebRTC only, never to broaden the HTTP listener.
+            let adapters = crate::mobile_adapters::adapters();
+            self.private_video_ip = adapters
+                .iter()
+                .find(|a| {
+                    a.name.eq_ignore_ascii_case("Tailscale")
+                        && a.prefix == 32
+                        && u32::from(a.ip) & crate::mobile_adapters::mask(10) == 0x64400000
+                })
+                .map(|a| a.ip);
+            if let Some(id) = self
+                .mobile_private
+                .as_ref()
+                .and_then(|config| config.str_at("id"))
+            {
+                if !adapters.iter().any(|a| a.id == id) {
+                    self.mobile_listeners.retain(|l| l.mode != Mode::Private);
+                    if let Some(mobile) = self.mobile.as_mut() {
+                        mobile.cancel_mode(Mode::Private);
+                        mobile.revoke_route(Mode::Private);
+                    }
+                }
+            }
             if !self
                 .mobile_listeners
                 .iter()
@@ -1547,6 +1687,17 @@ impl Service {
         }
         #[cfg(windows)]
         self.ensure_relay_attached();
+        let missing = self.store.is_some()
+            && (self.wifi_adapter.is_none()
+                || (self.mobile_private.is_some()
+                    && !self
+                        .mobile_listeners
+                        .iter()
+                        .any(|l| l.mode == Mode::Private)));
+        self.mobile_retry_at = self.store.is_some().then(|| {
+            std::time::Instant::now()
+                + std::time::Duration::from_secs(if missing { 10 } else { 30 })
+        });
         self.mobile_started = true;
     }
 
@@ -1626,6 +1777,15 @@ impl Service {
         if self.quitting {
             return;
         }
+        if self
+            .mobile_save_retry
+            .is_some_and(|at| std::time::Instant::now() >= at)
+        {
+            self.mobile_save_retry = self
+                .save_mobile_state()
+                .err()
+                .map(|_| std::time::Instant::now() + std::time::Duration::from_secs(10));
+        }
         let should_run =
             self.mobile.is_some() || !self.mobile_listeners.is_empty() || self.mobile_enabled;
         if !should_run {
@@ -1635,7 +1795,11 @@ impl Service {
             return;
         }
         if self.mobile.as_ref().is_some_and(|mobile| mobile.enabled) {
-            if !self.mobile_started {
+            if !self.mobile_started
+                || self
+                    .mobile_retry_at
+                    .is_some_and(|at| std::time::Instant::now() >= at)
+            {
                 self.restore_mobile_routes();
             }
             #[cfg(windows)]
@@ -1695,6 +1859,17 @@ impl Service {
     }
 
     #[cfg(windows)]
+    fn prepare_relay(&mut self, origin: &str, host: &str) {
+        if !self
+            .direct_session
+            .as_ref()
+            .is_some_and(|d| d.matches_reconnect(origin, host))
+        {
+            self.revoke_mobile_control();
+        }
+    }
+
+    #[cfg(windows)]
     pub fn attach_relay(
         &mut self,
         origin: String,
@@ -1713,7 +1888,7 @@ impl Service {
         if self.ensure_mobile().is_none() {
             return Err(std::io::Error::other("mobile state unavailable"));
         }
-        self.revoke_mobile_control();
+        self.prepare_relay(&origin, &host);
         let task =
             crate::relay_winhttp::RelayTask::start(origin.clone(), host, credential, counters)?;
         self.relay_task = Some(task);
@@ -1731,11 +1906,32 @@ impl Service {
         identity_changed: bool,
     ) {
         let retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        let mut routes = [None, None];
+        if self.auto_path {
+            for listener in &self.mobile_listeners {
+                if let Some(network) = listener.network {
+                    routes[usize::from(listener.mode == crate::mobile_http::Mode::Private)] =
+                        Some(network);
+                }
+            }
+        }
+        if self.auto_path && self.mobile_private.is_none() {
+            routes[1] = self
+                .private_video_ip
+                .map(|ip| (ip, 0x64400000, crate::mobile_adapters::mask(10)));
+        }
+        if let Some(mut session) = self.direct_session.take() {
+            if unlocked && !identity_changed && session.poll(mobile, self, now, routes).is_ok() {
+                self.direct_session = Some(session)
+            }
+        }
         let Some(mut link) = self.relay_task.take() else {
             return;
         };
         if !link.alive() {
-            link.client.disconnect(mobile);
+            if self.direct_session.is_none() {
+                link.client.disconnect(mobile);
+            }
             mobile.cancel_mode(crate::mobile_http::Mode::Relay);
             if self.mobile_pair.as_ref().and_then(|row| row.str_at("mode")) == Some("relay") {
                 self.mobile_pair = None;
@@ -1753,17 +1949,22 @@ impl Service {
             .into_iter()
             .any(|record| !link.send(record))
         {
-            link.client.disconnect(mobile);
+            if self.direct_session.is_none() {
+                link.client.disconnect(mobile);
+            }
             self.relay_retry_at = retry_at;
             return;
         }
+        link.client.set_routes(routes);
         for _ in 0..8 {
             let Some(record) = link.receive() else { break };
             let values = record.as_array().unwrap_or_default();
             let op = values.first().and_then(Json::as_str);
             if op == Some("ready") {
-                if link.client.ready(&record).is_err() {
-                    link.client.disconnect(mobile);
+                if link.client.ready(&record).is_err() || !link.restore_devices(mobile, now) {
+                    if self.direct_session.is_none() {
+                        link.client.disconnect(mobile);
+                    }
                     self.relay_retry_at = retry_at;
                     return;
                 }
@@ -1771,33 +1972,40 @@ impl Service {
             }
             if op == Some("bound") {
                 let name = values.get(1).and_then(Json::as_str);
-                if link
-                    .pair_ack
-                    .as_ref()
-                    .is_some_and(|(slot, _)| Some(slot.as_str()) == name)
-                {
+                if link.pair_ack.as_ref().is_some_and(|(slot, _)| {
+                    Some(slot.as_str()) == name && mobile.awaiting_relay(slot, now)
+                }) {
                     self.mobile_pair = link.pair_ack.take().map(|(_, card)| card);
                 }
             }
             match link.client.record(&record, mobile, self, now) {
                 Ok(replies) => {
                     if replies.into_iter().any(|reply| !link.send(reply)) {
-                        link.client.disconnect(mobile);
+                        if self.direct_session.is_none() {
+                            link.client.disconnect(mobile);
+                        }
                         self.relay_retry_at = retry_at;
                         return;
                     }
                 }
                 Err(_) => {
-                    link.client.disconnect(mobile);
+                    if self.direct_session.is_none() {
+                        link.client.disconnect(mobile);
+                    }
                     self.relay_retry_at = retry_at;
                     return;
                 }
             }
         }
+        if self.direct_session.is_none() {
+            self.direct_session = link.client.promote();
+        }
         if link.poll_media() && link.sync_slots(mobile, now) {
             self.relay_task = Some(link);
         } else {
-            link.client.disconnect(mobile);
+            if self.direct_session.is_none() {
+                link.client.disconnect(mobile);
+            }
             self.relay_retry_at = retry_at;
         }
     }
@@ -1828,12 +2036,14 @@ impl Service {
         if adapter.as_ref().map(|adapter| &adapter.id) == self.wifi_adapter.as_ref() {
             return;
         }
-        self.wifi_adapter = None;
+        let replacing = self.wifi_adapter.take().is_some();
         self.mobile_listeners
             .retain(|route| route.mode != Mode::Wifi);
-        if let Some(mobile) = self.mobile.as_mut() {
-            mobile.cancel_mode(Mode::Wifi);
-            mobile.revoke_control();
+        if replacing {
+            if let Some(mobile) = self.mobile.as_mut() {
+                mobile.cancel_mode(Mode::Wifi);
+                mobile.revoke_route(Mode::Wifi);
+            }
         }
         let Some(adapter) = adapter else { return };
         let address = std::net::SocketAddrV4::new(adapter.ip, 8767);
@@ -1866,6 +2076,31 @@ impl Service {
                 ),
             )]);
         }
+        // Rebinding a listener we already own would fail with address in use.
+        let same_private = self
+            .mobile_private
+            .as_ref()
+            .zip(data)
+            .is_some_and(|(saved, next)| {
+                ["id", "port", "cidr", "host"].iter().all(|key| {
+                    let value = |j: &Json| {
+                        j.str_at(key)
+                            .map(str::to_owned)
+                            .or_else(|| j.int_at(key).map(|x| x.to_string()))
+                            .unwrap_or_default()
+                    };
+                    value(saved) == value(next)
+                }) && crate::mobile_adapters::adapters()
+                    .iter()
+                    .any(|a| Some(a.id.as_str()) == saved.str_at("id"))
+            })
+            && self
+                .mobile_listeners
+                .iter()
+                .any(|l| l.mode == Mode::Private);
+        if action == "test-private" && same_private {
+            return Json::object([("steps", Json::Array(vec![Json::from("私网已在监听")]))]);
+        }
         if action == "test-private" {
             return match private_listener(data) {
                 Ok(_) => Json::object([(
@@ -1877,37 +2112,39 @@ impl Service {
         }
         if action == "test-relay" {
             let raw = text("relay_url");
-            let trimmed = raw.trim();
+            let trimmed = if raw.trim().is_empty() && text("profile") == "default" {
+                self.default_relay.as_str()
+            } else {
+                raw.trim()
+            };
             if trimmed.is_empty() {
-                return Json::object([("error", Json::from("官方中继待开通"))]);
+                return Json::object([("error", Json::from("请先配置自建中继地址"))]);
             }
             let Some(origin) = crate::relay_client::canonical_origin(trimmed) else {
                 return Json::object([("error", Json::from("请检查 HTTPS 来源及电脑凭据"))]);
             };
-            let registered = self.relay_identity_for(&origin, false).is_some();
+            let identity = self.relay_identity_for(&origin, false);
             #[cfg(windows)]
             let active = self
                 .relay_task
                 .as_ref()
-                .filter(|link| link.origin == origin)
-                .map(|link| {
-                    if link.client.is_ready() {
-                        "已登记"
-                    } else {
-                        "请检查当前登记状态"
-                    }
-                });
+                .filter(|link| link.origin == origin && link.alive())
+                .map(|link| link.client.is_ready());
             #[cfg(not(windows))]
-            let active: Option<&str> = None;
+            let active = None;
             return crate::relay_client::probe_relay(
                 &origin,
-                registered,
+                identity.as_ref(),
                 active,
                 &*self.ports.http,
             );
         }
         if self.ensure_mobile().is_none() {
-            return error_result("mobile_random_unavailable");
+            return error_result(if self.mobile_load_retry.is_some() {
+                "无法读取已配对设备，请检查当前 Windows 用户及数据目录权限"
+            } else {
+                "mobile_random_unavailable"
+            });
         }
         let now = self.mobile_now();
         if action == "pair"
@@ -1921,10 +2158,31 @@ impl Service {
         let mut persist_state = false;
         let mut attach_relay = false;
         let mut restore_routes = false;
+        if matches!(action, "pair" | "clear")
+            && matches!(text("mode"), "relay" | "wifi" | "tailscale")
+            && data.and_then(|d| d.bool_at("automatic")) != Some(true)
+        {
+            self.preferred_route = text("mode").into();
+            persist_state = true;
+        }
         {
             let mobile = self.mobile.as_mut().unwrap();
+            #[cfg(windows)]
+            if matches!(action, "pair" | "close" | "clear" | "toggle") {
+                if let Some(task) = self.relay_task.as_mut() {
+                    task.pair_ack = None;
+                }
+            }
             match action {
                 "status" => (),
+                "auto-path" => {
+                    if let Some(value) = data.and_then(|v| v.bool_at("enabled")) {
+                        self.auto_path = value;
+                        persist_state = true;
+                    } else {
+                        error = "invalid_auto_path";
+                    }
+                }
                 "recheck" => {
                     if mobile.enabled {
                         restore_routes = true;
@@ -1964,11 +2222,18 @@ impl Service {
                     self.mobile_pair = None;
                     #[cfg(windows)]
                     if text("mode") == "relay" {
-                        let issuing = mobile.available()
-                            && self
+                        let waiting = mobile.enabled
+                            && !self.mobile_relay.is_empty()
+                            && !self
                                 .relay_task
-                                .as_mut()
-                                .is_some_and(|link| link.pair(mobile, now).is_ok());
+                                .as_ref()
+                                .is_some_and(|task| task.alive() && task.client.is_ready());
+                        let issuing = waiting
+                            || mobile.available()
+                                && self
+                                    .relay_task
+                                    .as_mut()
+                                    .is_some_and(|link| link.pair(mobile, now).is_ok());
                         if !issuing {
                             error = "route_unavailable";
                         }
@@ -1981,19 +2246,20 @@ impl Service {
                         if let Some(secret) =
                             mobile.issue(listener.mode, &listener.origin, None, now)
                         {
+                            let url = format!("{}/#pair={secret}", listener.origin);
+                            let Some(qr) = crate::relay_client::pairing_qr(&url) else {
+                                mobile.cancel();
+                                return error_result("qr_unavailable");
+                            };
                             self.mobile_pair = Some(Json::object([
                                 ("mode", Json::from(listener.mode.name())),
-                                (
-                                    "url",
-                                    Json::from(format!("{}/#pair={secret}", listener.origin)),
-                                ),
-                                ("qr", Json::from("")),
+                                ("url", Json::from(url)),
+                                ("qr", Json::from(qr)),
                                 ("expiresAt", Json::Int(now.saturating_add(120) as i64)),
                             ]));
                         }
                     }
-                    if self.mobile_pair.is_none() && (text("mode") != "relay" || !mobile.pairing())
-                    {
+                    if self.mobile_pair.is_none() && (text("mode") != "relay" || !cfg!(windows)) {
                         error = "route_unavailable";
                     }
                 }
@@ -2009,11 +2275,19 @@ impl Service {
                 }
                 "revoke" => {
                     if !mobile.revoke(text("deviceId")) {
-                        error = "invalid_device";
+                        error = if mobile.removal_pending() {
+                            "设备已断开，移除尚未保存，请重试后再重启"
+                        } else {
+                            "invalid_device"
+                        };
                     }
                 }
                 "configure-relay" => {
-                    let url = text("relay_url").trim().trim_end_matches('/');
+                    let url = if text("profile") == "default" {
+                        self.default_relay.as_str()
+                    } else {
+                        text("relay_url").trim().trim_end_matches('/')
+                    };
                     if url.is_empty() {
                         self.mobile_relay.clear();
                         self.relay_identity = None;
@@ -2052,6 +2326,11 @@ impl Service {
                     } else {
                         error = "invalid_relay_url";
                     }
+                }
+                "configure-private"
+                    if same_private || (self.mobile_private.is_none() && text("id").is_empty()) =>
+                {
+                    ()
                 }
                 "configure-private" => {
                     if text("id").is_empty() {
@@ -2095,7 +2374,13 @@ impl Service {
             self.ensure_relay_attached();
         }
         if persist_state {
-            let _ = self.save_mobile_state();
+            self.mobile_save_retry = self
+                .save_mobile_state()
+                .err()
+                .map(|_| std::time::Instant::now() + std::time::Duration::from_secs(10));
+        }
+        if self.mobile_save_retry.is_some() {
+            error = "远程连接设置尚未保存，正在重试，请勿重启";
         }
         let registration = self.relay_registration();
         let (enabled, pending, devices, relay_ready, relay_issuing) = {
@@ -2114,7 +2399,9 @@ impl Service {
                 self.relay_task.as_ref().map_or((false, false), |link| {
                     (
                         link.client.is_ready(),
-                        link.pair_ack.is_some() && mobile.pairing(),
+                        link.pair_ack
+                            .as_ref()
+                            .is_some_and(|(slot, _)| mobile.awaiting_relay(slot, now)),
                     )
                 });
             #[cfg(not(windows))]
@@ -2127,10 +2414,22 @@ impl Service {
                 relay_issuing,
             )
         };
-        let preferred_mode = self
-            .mobile_listeners
-            .first()
-            .map_or("wifi", |listener| listener.mode.name());
+        #[cfg(windows)]
+        let connecting = self.relay_task.as_ref().is_some_and(|task| task.alive());
+        #[cfg(not(windows))]
+        let connecting = false;
+        let preferred_mode = if matches!(
+            self.preferred_route.as_str(),
+            "relay" | "wifi" | "tailscale"
+        ) {
+            self.preferred_route.as_str()
+        } else if !self.mobile_relay.is_empty() {
+            "relay"
+        } else {
+            self.mobile_listeners
+                .first()
+                .map_or("wifi", |listener| listener.mode.name())
+        };
         let ready = |mode: Mode| {
             self.mobile_listeners
                 .iter()
@@ -2144,6 +2443,15 @@ impl Service {
                 Json::from(if enabled { "connected" } else { "paused" }),
             ),
             ("preferred_mode", Json::from(preferred_mode)),
+            ("auto_path", Json::Bool(self.auto_path)),
+            (
+                "private_direct",
+                Json::Bool(
+                    self.auto_path
+                        && self.mobile_private.is_none()
+                        && self.private_video_ip.is_some(),
+                ),
+            ),
             (
                 "routes",
                 Json::object([
@@ -2165,12 +2473,27 @@ impl Service {
                     ),
                     (
                         "relay",
-                        Json::from(if relay_ready { "ready" } else { "unavailable" }),
+                        Json::from(if relay_ready {
+                            "ready"
+                        } else if connecting {
+                            "relay_connecting"
+                        } else if self.mobile_relay.is_empty() {
+                            "relay_empty"
+                        } else {
+                            "relay_offline"
+                        }),
                     ),
                 ]),
             ),
             ("private", self.mobile_private.clone().unwrap_or(Json::Null)),
             ("relay_url", Json::from(self.mobile_relay.as_str())),
+            ("default_relay", Json::Bool(!self.default_relay.is_empty())),
+            (
+                "using_default",
+                Json::Bool(
+                    !self.mobile_relay.is_empty() && self.mobile_relay == self.default_relay,
+                ),
+            ),
             ("registration", Json::from(registration)),
             ("issuing", Json::Bool(relay_issuing)),
             ("pair", pair),
@@ -2496,6 +2819,9 @@ impl Service {
             }
         };
         if result.contains_key("id") && result.contains_key("quota_ok") {
+            if let Some(email) = result.str_at("email") {
+                self.quota_results.remove(email);
+            }
             self.login_result = Some(result.clone());
             self.login_progress = None;
             self.login_flow = None;
@@ -2582,7 +2908,11 @@ impl Service {
                         let age = self.ports.clock.now_unix() - stamp;
                         (0..600).contains(&age)
                     });
-                    if fresh {
+                    if fresh
+                        && previous.str_at("identity_key").is_some_and(|id| {
+                            operations::usage::key(&store, email).as_deref() == Some(id)
+                        })
+                    {
                         return previous.clone();
                     }
                 }
@@ -2616,7 +2946,7 @@ impl Service {
         let Some(result) = self.quota_net_result(|net| net.refresh(email, current, None)) else {
             return Self::vault_unavailable();
         };
-        self.quota_results.insert(email.to_owned(), result.clone());
+        self.record_quota(&store, email, result.clone());
         self.bump_revision();
         result
     }
@@ -2626,6 +2956,12 @@ impl Service {
             return Self::vault_unavailable();
         }
         let email = args.first().and_then(Json::as_str).unwrap_or("");
+        if !self.store.as_ref().is_some_and(|s| {
+            s.read_accounts()
+                .is_ok_and(|rows| rows.iter().any(|e| e == email))
+        }) {
+            return Json::object([("ok", false.into()), ("error", "账号不在清单中".into())]);
+        }
         let credit_id = args.get(1).and_then(Json::as_str).unwrap_or("");
         let request_id = args.get(2).and_then(Json::as_str).unwrap_or("");
         let Some(result) =
@@ -2742,6 +3078,21 @@ impl Service {
         self.pauses.set_remote_input_paused(false);
         let result_json = match result {
             Ok(outcome) => {
+                if outcome.committed {
+                    if let Some(target) = outcome
+                        .target
+                        .as_deref()
+                        .filter(|v| Some(*v) == self.settings.str_at("relay_pick"))
+                    {
+                        let _ = operations::update_state(&store, |state| {
+                            if state.str_at("relay_pick") == Some(target) {
+                                state.set("relay_pick", Json::Null)
+                            }
+                            Ok(())
+                        });
+                        self.settings.set("relay_pick", Json::Null);
+                    }
+                }
                 self.recovery_needed = false;
                 self.pauses.set_continuation_paused(false);
                 Self::switch_outcome_json(&outcome, &operation_id)
@@ -2828,13 +3179,13 @@ impl Service {
                 ])
             }
         };
-        let target = explicit.or_else(|| {
-            self.settings
-                .get("relay_pick")
-                .and_then(Json::as_str)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-        });
+        let recommended = self
+            .relay_view(&self.public_accounts(), store.current_account().as_deref())
+            .0;
+        let target = recommended
+            .as_str()
+            .filter(|v| explicit.as_deref().is_none_or(|e| e == *v))
+            .map(str::to_owned);
         let Some(target) = target else {
             return Json::object([
                 ("ok", Json::Bool(false)),
@@ -3046,6 +3397,59 @@ impl Service {
         }
     }
 
+    fn relay_view(&self, accounts: &Json, current: Option<&str>) -> (Json, Json, Json, Json) {
+        use nx_vault::quota::{automatic_targets, relay_candidates, AccountQuota};
+        let rows = accounts.as_array().unwrap_or_default();
+        let quotas: Vec<_> = rows.iter().filter_map(AccountQuota::from_json).collect();
+        let excluded: Vec<_> = self
+            .settings
+            .get("auto_relay_excluded")
+            .and_then(Json::as_array)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(Json::as_str)
+            .map(str::to_owned)
+            .collect();
+        let now = self.ports.clock.now_unix() as f64;
+        let picked = self.settings.str_at("relay_pick").filter(|e| {
+            Some(*e) != current
+                && quotas
+                    .iter()
+                    .any(|q| q.email == *e && q.relay_plan() != "free")
+        });
+        let order = relay_candidates(&quotas, current, &[], now, None);
+        let recommended = picked.or_else(|| {
+            order
+                .iter()
+                .map(|&i| &quotas[i].email)
+                .find(|e| !excluded.contains(e))
+                .map(String::as_str)
+        });
+        let automatic = current
+            .filter(|e| !excluded.iter().any(|x| x == e))
+            .and_then(|e| {
+                automatic_targets(&quotas, Some(e), &excluded, picked, false, now, None)
+                    .into_iter()
+                    .next()
+            });
+        let updated = rows
+            .iter()
+            .filter_map(|v| v.number_at("fetched_at"))
+            .filter(|&ts| ts > 0.0 && ts <= now + 60.0)
+            .max_by(f64::total_cmp);
+        (
+            recommended.map_or(Json::Null, Json::from),
+            automatic.map_or(Json::Null, Json::from),
+            Json::Array(
+                order
+                    .iter()
+                    .map(|&i| Json::from(&quotas[i].email))
+                    .collect(),
+            ),
+            updated.map_or(Json::Null, Json::Float),
+        )
+    }
+
     fn public_accounts(&self) -> Json {
         let Some(store) = self.store.as_ref() else {
             return Json::Array(Vec::new());
@@ -3088,7 +3492,11 @@ impl Service {
                         ("windows", Json::Array(Vec::new())),
                         ("plan", Json::from("unknown")),
                     ]);
-                    if let Some(source) = source {
+                    if let Some(source) = source.filter(|v| {
+                        v.str_at("identity_key").is_some_and(|id| {
+                            operations::usage::key(store, email).as_deref() == Some(id)
+                        })
+                    }) {
                         for key in [
                             "ok",
                             "err",
@@ -3142,6 +3550,9 @@ impl Service {
                         }
                     }
                     if let Some(account_meta) = meta.get(email) {
+                        if let Some(date) = account_meta.str_at("subscription_date") {
+                            row.set("manual_subscription_date", date.into());
+                        }
                         for key in ["alias", "subscription_date"] {
                             if let Some(value) = account_meta.get(key) {
                                 if value.as_str().is_some_and(|text| !text.is_empty()) {
@@ -3428,6 +3839,7 @@ const USAGE_ROW_SCALARS: &[&str] = &[
     "archived",
     "included",
     "device_total",
+    "grant_only",
     "cumulative_only",
     "route",
     "wallet_status",

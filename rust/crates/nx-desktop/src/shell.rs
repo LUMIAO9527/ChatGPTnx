@@ -1440,6 +1440,15 @@ pub(crate) mod win32 {
         fn GetDpiForSystem() -> u32;
         fn RegisterHotKey(hwnd: *mut c_void, id: i32, modifiers: u32, key: u32) -> i32;
         fn UnregisterHotKey(hwnd: *mut c_void, id: i32) -> i32;
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn LoadImageW(
+            module: *mut c_void,
+            name: *const u16,
+            kind: u32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> *mut c_void;
         fn LoadIconW(instance: *mut c_void, name: *const u16) -> *mut c_void;
     }
 
@@ -1510,7 +1519,10 @@ pub(crate) mod win32 {
     const KEY_SET_VALUE: u32 = 0x0002;
     const REG_SZ: u32 = 1;
     const ERROR_FILE_NOT_FOUND: i32 = 2;
-    const IDI_APPLICATION: usize = 32512;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    }
 
     pub(super) fn wide_null(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -1550,11 +1562,56 @@ pub(crate) mod win32 {
         unsafe { Shell_NotifyIconW(command.as_u32(), &raw) != 0 }
     }
 
-    /// Shared application icon; the returned handle is borrowed from user32.
+    // Resource IDs match desktop.rc in build.rs. Shared handles belong to user32.
+    pub fn window_icon() -> *mut c_void {
+        // SAFETY: NULL selects this process image. Resource 1 is the full NX mark.
+        unsafe {
+            LoadIconW(
+                GetModuleHandleW(std::ptr::null()),
+                std::ptr::without_provenance(1),
+            )
+        }
+    }
+
     pub fn application_icon() -> Option<usize> {
-        // SAFETY: a null module with IDI_APPLICATION (MAKEINTRESOURCEW(32512))
-        // requests the shared system application icon.
-        let handle = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION as *const u16) };
+        let key = wide_null(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        let name = wide_null("SystemUsesLightTheme");
+        let mut light = 0u32;
+        let mut len = 4u32;
+        // SAFETY: both names are terminated and RRF_RT_REG_DWORD limits the value to four bytes.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                0x10,
+                std::ptr::null_mut(),
+                (&mut light as *mut u32).cast(),
+                &mut len,
+            )
+        };
+        let id = if status == 0 && light != 0 {
+            3usize
+        } else {
+            2usize
+        };
+        // SAFETY: the process image owns both icon groups. Request the taskbar's small icon size.
+        let handle = unsafe {
+            let size = GetSystemMetrics(49).max(16); // SM_CXSMICON
+            LoadImageW(
+                GetModuleHandleW(std::ptr::null()),
+                std::ptr::without_provenance(id),
+                1,
+                size,
+                size,
+                0x8000,
+            )
+        };
+        let handle = if handle.is_null() {
+            window_icon()
+        } else {
+            handle
+        };
         (!handle.is_null()).then_some(handle as usize)
     }
 

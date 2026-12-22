@@ -127,7 +127,7 @@ pub(super) struct Pipe(File, i64);
 
 // Only a live packaged desktop in our session can be stopped by this handoff.
 // Orphaned history entries from a previous application lifetime are not active work.
-pub(super) fn desktop_since() -> Option<i64> {
+pub(crate) fn desktop_since() -> Option<i64> {
     let mut oldest = i64::MAX;
     for row in crate::ports::win_desktop::desktop_processes().ok()? {
         let (path, born) = process(row.pid)?;

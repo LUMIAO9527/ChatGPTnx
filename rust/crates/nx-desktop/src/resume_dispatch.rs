@@ -331,6 +331,29 @@ impl OrcaCliRunner for NativeOrcaCli {
     }
 }
 
+/// Reuse bounded process containment for installed local tools with literal arguments.
+/// No CLI discovery, account management, or implicit JSON flags.
+pub(crate) fn run_local_tool(program: &Path, args: &[&str], timeout_ms: u64) -> Option<Vec<u8>> {
+    if !program.is_absolute() || !program.is_file() {
+        return None;
+    }
+    let plan = OrcaCliCommand {
+        program: program.into(),
+        args: args.iter().map(|s| s.to_string()).collect(),
+        env: std::env::vars_os()
+            .filter(|(k, _)| {
+                !k.to_string_lossy()
+                    .to_ascii_uppercase()
+                    .starts_with("ORCA_")
+            })
+            .collect(),
+        timeout_ms,
+        use_shell: false,
+    };
+    let (output, timeout, _) = run_planned_command(&plan).ok()?;
+    (!timeout && output.len() <= 262144).then_some(output)
+}
+
 fn base_cli_command(plan: &OrcaCliCommand) -> Command {
     let mut command = Command::new(&plan.program);
     command

@@ -32,7 +32,12 @@ export function viewport(send,discardMove,release,inputLease){
   }
   function zoomHome(){zoom=1;x=y=0;draw()}
   $('#zoomPill').onclick=zoomHome;
+  const marker=document.createElement('span');
+  marker.style.cssText='position:absolute;pointer-events:none;width:16px;height:16px;border-radius:50%;border:2px solid white;box-shadow:0 0 0 1px #0009,inset 0 0 0 1px #0009';
+  marker.hidden=true;cursor.after(marker);
+  let fade;
   function visibility(){
+    if(!controlled||isDirect()||meta?.overlay)marker.hidden=true;
     // SVG does not reflect the HTML hidden property. Only replace an omitted OS cursor.
     cursor.toggleAttribute('hidden',!controlled||isDirect()||meta?.overlay!==true);
   }
@@ -49,6 +54,8 @@ export function viewport(send,discardMove,release,inputLease){
       cursor.style.left=((l+px*w)/meta.size[0]*100)+'%';
       cursor.style.top=((t+py*h)/meta.size[1]*100)+'%';
       cursor.style.transform='scale('+(1/zoom)+')';
+      marker.style.left=cursor.style.left;marker.style.top=cursor.style.top;
+      marker.style.transform='translate(-50%,-50%) '+cursor.style.transform;
     }
   }
   function point(e){
@@ -70,6 +77,7 @@ export function viewport(send,discardMove,release,inputLease){
   let two;
   let auxiliary;
   function cancel(){
+    marker.hidden=true;
     auxiliary=null;
     two=null;
     const previous=anchor;
@@ -259,9 +267,9 @@ export function viewport(send,discardMove,release,inputLease){
   }
   function move(e){
     if(!fingers.has(e.pointerId))return;
-    const [a,b,d]=pair(),old=fingers.get(e.pointerId);
+    const [a,b,d]=pair(),old=!multi&&!moved?start:fingers.get(e.pointerId);
     fingers.set(e.pointerId,e);
-    const [c,f,r]=pair(),dx=c-a,dy=f-b;
+    const [c,f,r]=pair(),dx=c-(!multi&&!moved?start.clientX:a),dy=f-(!multi&&!moved?start.clientY:b);
     if(multi&&fingers.size<2)return;
     if(Math.hypot(e.clientX-start.clientX,e.clientY-start.clientY)>=5){moved=true;clearTimeout(hold)}
     const rect=origin.getBoundingClientRect();
@@ -300,10 +308,14 @@ export function viewport(send,discardMove,release,inputLease){
       const gain=(slow?.32:1)*(.55+1.55*velocity/(.65+velocity))/zoom;
       const [,,w,h]=meta.client||[0,0,...meta.size];
       const next={x:clamp((anchor?.next?.x??px)+dx*gain/rect.width,1),
-                  y:clamp((anchor?.next?.y??py)+dy*gain/(origin===track?rect.height:rect.width*h/w),1)};
+                  y:clamp((anchor?.next?.y??py)+dy*gain/(rect.width*h/w),1)};
       if(anchor)return dragTo(next);
       if(!send('move',null,next,[px,py]))return;
       px=next.x;py=next.y;draw();
+      if(!meta.overlay){
+        marker.hidden=false;clearTimeout(fade);
+        fade=setTimeout(()=>{marker.hidden=true},240);
+      }
     }
   }
   function up(e){

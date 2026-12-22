@@ -105,6 +105,16 @@ impl Listener {
             origin,
         })
     }
+    pub(crate) fn direct_network(&self) -> Option<(Ipv4Addr, u32, u32)> {
+        let SocketAddr::V4(addr) = self.addr().ok()? else {
+            return None;
+        };
+        matches!(self.mode, Mode::Wifi | Mode::Private).then_some((
+            *addr.ip(),
+            u32::from(self.network) & self.mask,
+            self.mask,
+        ))
+    }
     pub fn addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }

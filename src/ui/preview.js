@@ -136,7 +136,7 @@
       const family=button.matches('.control')?'action':button.matches('.switch')?'switch':button.matches('.control--embedded')?'joined':button.matches('.support-code')?'media':button.matches('.status-bar')?'notification':'row';
       const proportionalRow=button.closest('.detail-compact')||button.matches('.settings-disclosure > summary,.settings-list > .link-row,.settings-list > .toggle-line,.settings-list > .setting-choice,.row,#home .current-card > .current-identity');
       const notification=button.closest('.status-notification');
-      const expected=button.matches('.remote-refresh-btn')?50:button.matches('.connection-more')?0:
+      const expected=button.matches('.remote-refresh-btn')?height*.375:button.matches('.connection-more')?0:
         button.matches('.remote-power,.remote-address')?height*.375:family==='action'||family==='switch'?height*.375:family==='joined'?0:family==='media'?12:family==='notification'?parseFloat(getComputedStyle(notification||button).height)*.375:button.matches('.section-link')?12:proportionalRow?height*.375:16;
       if(Math.abs(radius-expected)>.1)problems.push('控件圆角比例不一致：'+label);
       if(family==='action') {

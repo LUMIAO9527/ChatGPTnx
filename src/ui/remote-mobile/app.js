@@ -1,7 +1,7 @@
 import {surface} from './surface.js?v=__NXV__';
 import {render} from './control.js?v=__NXV__';
 import {windows} from './window.js?v=__NXV__';
-import {relay,request,channel} from './relay.js?v=__NXV__';
+import {relay,request,channel,directLabel,directRequest} from './relay.js?v=__NXV__';
 const scan = new URLSearchParams(location.hash.slice(1));
 let ticket=scan.get('pair');
 if(relay && !ticket && !scan.has('k')){
@@ -43,7 +43,7 @@ async function api(path,data){
     // old request tear down a newer authenticated connection.
     if(e.terminal&&epoch===generation&&online){
       disconnect(ws,false);
-      session=null;
+      session=null;sessionWanted=false;
       note(e,true);
     }
     throw e;
@@ -52,12 +52,17 @@ async function api(path,data){
 async function fetchApi(path,data){
   if(relay){
     const epoch=generation;
+    if(session&&online&&['status','resume/toggle'].includes(path)){
+      const local=directRequest(path,data,session.csrf);
+      if(local)return local;
+    }
     const challenge=data&&path!=='pair'?(await request('session')).challenge:null;
     if(challenge&&(epoch!==generation||!online))throw Error('已断开连接');
     return request(path,data,session?.csrf,challenge);
   }
   const r=await fetch('/v2/'+path,{redirect:'error',cache:'no-store',method:data?'POST':'GET',
     headers:data?{'Content-Type':'application/json','X-NX-CSRF':session?.csrf||''}:{},body:data?JSON.stringify(data):undefined});
+  if(r.status===503)throw Error('电脑暂时不可用，正在重连…');
   if(r.status===403)throw Object.assign(Error('连接已失效，请重新扫码'),{terminal:true});
   if(r.headers.get('X-NX')!=='2')throw Error('疑似网络登录门户，请检查 Wi-Fi');
   if(!r.ok)throw Error(r.status===409?'状态已变化，请刷新':'连接已失效或被拒绝，请重新扫码');
@@ -68,7 +73,7 @@ function status(s){
   last=s;
   render(s,online&&session.write&&!writing,post,refreshStatus);
 }
-function route(){return {relay:'云中继',tailscale:'Tailscale',wifi:'Wi-Fi'}[session?.route]}
+function route(){return directLabel()||{relay:'云中继',tailscale:'私网',wifi:'局域网'}[session?.route]}
 async function refreshStatus(){
   if(!online)return;
   const epoch=generation;
@@ -102,7 +107,7 @@ function requestWindows(){
   command({type:'windows'});
   return true;
 }
-const win=windows(socket,command,note,requestWindows);
+const win=windows(socket,command,note,requestWindows,()=>disconnect(ws,true));
 surface();
 function tab(show){
   $('#viewHubHome').classList.toggle('hidden',!show);
@@ -116,7 +121,7 @@ function tab(show){
   if(online){if(show)win.open();else refreshStatus()}
 }
 $('#home').onclick=()=>tab(false);$('#view').onclick=()=>tab(true);
-let generation=0,received=0,checking=false,stoppedSession;
+let generation=0,received=0,checking=false,stoppedSession,sessionWanted=false;
 // One deadline or one backoff per connection. Repeated unsolicited errors
 // do not postpone the next request or multiply timers.
 let listRequests;
@@ -250,60 +255,119 @@ function connect(){
       overflow=false;
       const allowed=session.write===true&&m.supported===true;
       if(!allowed)m.windows=[];
-      else m.windows=m.windows.filter(w=>w.control!==false);
+      else {
+        // Earlier Rust desktops sent title only. Preserve the opaque target id.
+        const rows=m.windows;
+        m.windows=rows.filter(w=>w&&typeof w.id==='string'&&w.id.trim()&&w.control!==false)
+          .map(w=>{
+            const label=[w.label,w.title].find(s=>typeof s==='string'&&s.trim());
+            return {...w,label:label?.trim()||'未命名窗口'};
+          });
+        if(rows.length&&!m.windows.length)m.note='error';
+      }
       if(session.write===false)m.note='readonly';
       else if(session.write!==true)m.note='error';
       else if(m.supported===false)m.note='console_only';
       checking=false;
+      $('#permission').hidden=true;
+      win.message(m);
       $('#permission').hidden=!allowed||!m.windows.length;
       $('#permission').textContent=allowed&&m.windows.length?'可控制':'';
+      return;
     }
     win.message(m);
   };
-  let sent=0;
+  // Heartbeats alone do not prove that the initial desktop list arrived.
+  const opened=Date.now();
+  let sent=0,requested=false;
   ping=setInterval(()=>{
-    if(s!==ws)return;
-    if(Date.now()-received>=5000)return disconnect(s,true);
+    if(s!==ws||document.hidden)return;
+    const elapsed=Date.now()-opened;
+    if(online&&Date.now()-received>=3500&&s.recoverDirect?.()){received=Date.now();return}
+    if(Date.now()-received>=5000||(!online&&elapsed>=8000))return disconnect(s,true);
+    if(!online&&!requested&&elapsed>=3000&&s.readyState===1){
+      requested=true;
+      note('正在重新读取电脑窗口…',true);
+      requestWindows();
+    }
     if(Date.now()-sent>=2000){sent=Date.now();command({type:'ping'})}
   },250);
   s.onerror=s.onclose=()=>disconnect(s,true);
 }
 async function recover(){
-  if(document.hidden||ws)return;
+  if(document.hidden||ws||!sessionWanted)return;
+  clearTimeout(retry);
   const epoch=++generation;
   try{
-    const next=await api('session');
+    let timeout;
+    const next=await Promise.race([
+      api('session'),
+      new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('连接电脑超时，正在重试…')),15000)})
+    ]).finally(()=>clearTimeout(timeout));
     if(epoch!==generation||document.hidden)return;
     session=next;connect();
   }catch(e){
     if(epoch!==generation)return;
     note(e,!!e.terminal);
     if(!e.terminal)retry=setTimeout(recover,1500);
-    else session=null;
+    else {session=null;sessionWanted=false;$('#link span:last-child').textContent='离线'}
   }
 }
 $('#retry').onclick=()=>{
   clearTimeout(retry);
-  if(session)recover();
+  if(sessionWanted)recover();
   else start().catch(e=>note(e,true));
 };
-function hide(){disconnect(ws,false)}
+function hide(event){
+  if(event?.type!=='pagehide'&&ws&&directLabel()){
+    win.leave(true);
+    listRequests?.reset();
+    return;
+  }
+  if(ws)disconnect(ws,false);
+  else {++generation;clearTimeout(retry)}
+}
+function resume(){
+  if(document.hidden||!sessionWanted)return;
+  if(!ws)recover();
+  else if(directLabel()){
+    received=Date.now();
+    requestWindows();
+  }
+}
 addEventListener('pagehide',hide);
-addEventListener('pageshow',e=>{if(e.persisted&&session)recover()});
-document.addEventListener('visibilitychange',()=>{if(document.hidden)hide();else if(session)recover()});
+addEventListener('pageshow',e=>{if(e.persisted)resume()});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)hide();else resume()});
 async function start(){
   if(ticket){
     const proof=await api('pair',{ticket});
-    note('确认码 '+proof.id+' · 请在电脑上核对并允许连接',true);
-    while(true){
-      await new Promise(r=>setTimeout(r,900));
-      if((await api('pair',proof)).ok)break;
+    const card=$('#stateCard'),text=$('#stateText'),label=$('#link span:last-child');
+    note('核对确认码',true);
+    card.dataset.pairing='';
+    label.textContent='等待确认';
+    const code=document.createElement('strong'),hint=document.createElement('span');
+    code.className='pair-code';
+    const id=String(proof.id),split=Math.ceil(id.length/2);
+    code.textContent=id.slice(0,split)+' '+id.slice(split);
+    hint.className='pair-hint';
+    hint.textContent='打开电脑端「远程连接」，确认两端号码一致后，点击「允许」。';
+    text.append(code,hint);
+    try {
+      while(true){
+        await new Promise(r=>setTimeout(r,900));
+        if((await api('pair',proof)).ok)break;
+      }
+      note('配对成功，正在连接电脑…',true);
+      label.textContent='连接中';
+    } finally {
+      delete card.dataset.pairing;
+      code.remove();hint.remove();
     }
   }
-  if(relay){ticket=null;return recover()}
-  try{session=await api('session')}
-  catch(e){if(e instanceof TypeError)throw e;throw Error(ticket?'Cookie 被拒，请改用 Tailscale 私网或其他浏览器':e.message)}
-  ticket=null;note('');connect();
+  // Approval consumes the ticket. Resume even if hidden before the first session reply.
+  ticket=null;
+  sessionWanted=true;
+  return recover();
 }
 // A failed CSS response can still expose an empty sheet. Only start a
 // session after the browser has applied this layout and the shared palette.
