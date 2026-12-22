@@ -1894,6 +1894,13 @@ fn tray_icon_flag_is_never_set_with_a_null_handle() {
         let mut port = shell::Win32TrayPort;
         let handle = TrayPort::icon_handle(&mut port);
         assert!(handle.is_some_and(|value| value != 0));
+        #[link(name = "user32")]
+        extern "system" {
+            fn LoadIconW(instance: usize, name: usize) -> usize;
+        }
+        // SAFETY: IDI_APPLICATION is the shared Windows placeholder, never the NX mark.
+        let placeholder = unsafe { LoadIconW(0, 32512) };
+        assert_ne!(handle, Some(placeholder));
     }
 }
 

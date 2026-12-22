@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub(crate) const REPO: &str = "luirai/ChatGPTnx";
-const API: &str = "https://api.github.com/repos/luirai/ChatGPTnx/releases/latest";
+const API: &str = "https://api.github.com/repositories/1390625230/releases/latest";
 pub const METADATA_LIMIT: usize = 1024 * 1024;
 pub const BINARY_LIMIT: usize = 150 * 1024 * 1024;
 pub const EXIT_TIMEOUT: Duration = Duration::from_secs(45);
@@ -209,7 +209,7 @@ fn fetch(
         }
         match response.status {
             200 => return Ok(response.body),
-            301 | 302 | 303 | 307 | 308 => {
+            301 | 302 | 303 | 307 | 308 if start != API => {
                 let mut locations = response
                     .headers
                     .iter()
@@ -308,7 +308,21 @@ pub fn check(source: &dyn ReleaseSource, current: &str, cancel: &AtomicBool) -> 
         return Err(err("duplicate release asset"));
     }
     let url = text(asset, "browser_download_url")?;
-    if url != format!("https://github.com/{REPO}/releases/download/{tag}/{NAME}") {
+    // The numeric endpoint pins repository identity. Never infer the owner from the asset.
+    let (owner, id) = release
+        .str_at("url")
+        .and_then(|s| s.strip_prefix("https://api.github.com/repos/"))
+        .and_then(|s| s.split_once("/ChatGPTnx/releases/"))
+        .ok_or_else(|| err("invalid release origin"))?;
+    if owner.is_empty()
+        || !owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || id.is_empty()
+        || id.starts_with('0')
+        || !id.bytes().all(|b| b.is_ascii_digit())
+        || url != format!("https://github.com/{owner}/ChatGPTnx/releases/download/{tag}/{NAME}")
+    {
         return Err(err("unexpected release asset URL"));
     }
     let size = usize::try_from(integer(asset, "size")?).map_err(|_| err("invalid asset size"))?;

@@ -398,7 +398,7 @@ window.NXDataTransfer = (() => {
   // One account, entered from its own detail page: the page always names the
   // account it works on and only ever touches that one.
   function blankAccount(){
-    return {stage:'input',text:'',working:'',error:'',notice:'',password:false,secret:false};
+    return {stage:'input',text:'',working:'',error:'',notice:'',password:false,secret:false,exportEmail:null};
   }
   function accountDraft(c){
     if(!state)reset(c);
@@ -424,6 +424,12 @@ window.NXDataTransfer = (() => {
     const entry=window.NXVault.find(c.data,a.email);
     const material=!!(entry&&(entry.has_password||entry.has_secret));
     const credential=!!a.credential_ready;
+    if(credential&&accountDraft(c).exportEmail===a.email){
+      return {title:'导出登录凭据',cls:'transfer-body account-transfer-body',
+        body:`${accountTarget(c,a)}<p class="transfer-help">此 JSON 含未加密的登录令牌。获得文件的人可能使用这些令牌登录此账号。跨电脑迁移时请妥善保管，或返回使用密码保护的备份。</p>`,
+        foot:button(c,'取消','account-transfer-export-cancel',{secondary:true})+
+          button(c,'导出未加密 JSON','account-transfer-export-confirm',{confirm:true}),footClass:'transfer-footer'};
+    }
     const body=`${accountTarget(c,a)}<div class="settings-content">
       ${c.settingsGroup('导出',
         accountRow(c,'account-transfer-credential','导出登录凭据',{note:'未保存',disabled:!credential})+
@@ -639,7 +645,16 @@ window.NXDataTransfer = (() => {
         c.show('account-transfer',c.ui.email);break;
       }
       case 'account-transfer-credential':
-        accountRun(c,'account_export_credential',{email:c.ui.email},
+        if(c.ui.page==='account-transfer'&&targetAccount(c)?.credential_ready){
+          accountDraft(c).exportEmail=c.ui.email;c.render();
+        }
+        break;
+      case 'account-transfer-export-cancel':
+        accountDraft(c).exportEmail=null;c.render();break;
+      case 'account-transfer-export-confirm':
+        if(c.ui.page!=='account-transfer'||accountDraft(c).exportEmail!==c.ui.email||!targetAccount(c)?.credential_ready)break;
+        accountDraft(c).exportEmail=null;
+        accountRun(c,'account_export_credential',{email:c.ui.email,confirm_plaintext:true},
           async result=>{accountDraft(c).notice=`已保存 ${result.filename||'登录凭据'}`;});
         break;
       case 'account-transfer-copy':

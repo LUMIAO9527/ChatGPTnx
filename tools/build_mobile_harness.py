@@ -43,6 +43,8 @@ class Demo(Remote):
                                          dict(id='chrome',label='Chrome · 3',control=True)])
         for i,row in enumerate(listing['windows']):
             row.update(kind='display' if i<2 else 'window',primary=i==0)
+        if getattr(self,'native_titles',False):
+            listing['windows']=[dict(id='1a-2b-3c',title='文档 · 测试'),dict(id='2a-2b-3c',title='终端')]
         ws.send(json.dumps(dict(listing, windows=[], note='unknown')))
         while True:
             m = json.loads(ws.recv(timeout=6))
@@ -53,6 +55,8 @@ class Demo(Remote):
                 response = dict(listing,windows=[],note='empty') if getattr(self,'empty',False) else listing
             elif m['type']=='acquire':
                 response = dict(type='acquired',leaseId='demo',inputAck='lease-v1')
+                if hasattr(self,'activate_test_window') and not self.activate_test_window(m):
+                    response = dict(type='focus',windowId=m['windowId'],epoch=m['epoch'])
             elif m['type']=='leave':
                 with self.lock:
                     old=ws.session['channels'].pop('/v2/frames',None)

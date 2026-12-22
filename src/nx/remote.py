@@ -467,7 +467,7 @@ class Remote(Streams):
             if action=='test-relay':
                 origin = canonical(data['relay_url'].strip())
                 if not origin:
-                    return dict(error='官方中继待开通')
+                    return dict(error='请先配置自建中继地址')
                 with self.lock:
                     active = ''
                     if origin==self.relay_url and 'relay' in self.routes:

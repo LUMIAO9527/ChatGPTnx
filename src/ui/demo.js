@@ -190,7 +190,7 @@ window.NXDemo = (() => {
         if (email==='enable-tailscale') remote.routes={...remote.routes,tailscale:'ready'};
         if (email==='recheck') remote.routes={...remote.routes,tailscale:'ready',wifi:'ready'};
         if(email==='interfaces')return {interfaces:[{id:'private',name:'虚拟网卡',ip:'10.8.0.6',network:'10.8.0.0/24'}]};
-        if(email==='test-relay')return force.relay_url?{steps:['公网连接正常','证书有效','WSS 正常','电脑待登记']}:{error:'官方中继待开通'};
+        if(email==='test-relay')return force.relay_url?{steps:['公网连接正常','证书有效','WSS 正常','电脑待登记']}:{error:'请先配置自建中继地址'};
         if(email==='test-private')return {steps:force.id?['网卡与地址匹配','端口可用','来源与网段有效']:['desktop.example.ts.net:10000','Serve 端口空闲']};
         if(email==='configure-private'){remote.private=force.id?force:null;return {steps:['已保存']};}
         if(email==='configure-relay'){

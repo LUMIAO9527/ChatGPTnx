@@ -333,6 +333,7 @@ pub struct LoginFlow {
     commit_lock: Arc<Mutex<()>>,
     finished: Arc<AtomicBool>,
     deadline_ms: u64,
+    callback: Option<String>,
     completed_at_ms: Option<u64>,
     completed: bool,
     raw: Option<Vec<u8>>,
@@ -356,6 +357,43 @@ impl fmt::Debug for LoginFlow {
 }
 
 impl LoginFlow {
+    pub(crate) fn ready(&mut self, now: u64) -> bool {
+        if self.retry {
+            return false;
+        }
+        if now >= self.deadline_ms || self.cancel.is_cancelled() {
+            return true;
+        }
+        if self.callback.is_none() && !self.completed {
+            let Some(session) = self.session.as_mut() else {
+                return true;
+            };
+            match session.recv_line(0) {
+                Ok(Some(line)) => {
+                    let Ok(message) = Json::parse(&line) else {
+                        return false;
+                    };
+                    if message.str_at("method") != Some("account/login/completed") {
+                        return false;
+                    }
+                    let params = message.get("params").unwrap_or(&Json::Null);
+                    let rejected = params.str_at("loginId") != self.login_id.as_deref()
+                        || params.bool_at("success") != Some(true);
+                    self.callback = Some(line);
+                    if rejected {
+                        return true;
+                    }
+                    self.deadline_ms = now.saturating_add(AUTH_FILE_WINDOW_MS);
+                }
+                Ok(None) | Err(PortError::Timeout) => return false,
+                Err(_) => {
+                    self.session = None;
+                    return true;
+                }
+            }
+        }
+        self.home.join("auth.json").is_file()
+    }
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -686,6 +724,7 @@ impl<'a> LoginEngine<'a> {
                 .clock
                 .monotonic_ms()
                 .saturating_add(INITIALIZE_TIMEOUT_MS),
+            callback: None,
             completed_at_ms: None,
             completed: false,
             raw: None,
@@ -1098,7 +1137,11 @@ impl<'a> LoginEngine<'a> {
                     return Err(LoginFailure::new("timeout", "登录未完成", true));
                 }
                 let timeout = (flow.deadline_ms - now).min(100);
-                match session.recv_line(timeout.max(1)) {
+                match flow
+                    .callback
+                    .take()
+                    .map_or_else(|| session.recv_line(timeout.max(1)), |line| Ok(Some(line)))
+                {
                     Ok(Some(line)) => {
                         let Ok(message) = Json::parse_bytes(line.as_bytes()) else {
                             continue;

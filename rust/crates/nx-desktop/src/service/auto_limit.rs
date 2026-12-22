@@ -1,5 +1,4 @@
-//! Only an explicit opt-in, recent desktop or local Bot failure and confirmed exhausted
-//! quota can initiate a switch. Network probes never run on the UI thread.
+//! Require opt-in and confirmed exhaustion. Only a proven failed turn may be replayed.
 use super::{Json, QuotaNet, QuotaState, Service, Store};
 use crate::{
     desktop_resume,
@@ -32,6 +31,9 @@ impl Watcher {
             cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
+    pub(in crate::service) fn busy(&self) -> bool {
+        self.job.is_some() && !self.cancelled.load(Ordering::Acquire)
+    }
     pub(super) fn cancel(&mut self) {
         self.cancelled.store(true, Ordering::Release)
     }
@@ -52,10 +54,8 @@ struct Plan {
 }
 fn policy(store: &Store) -> Option<Json> {
     let doc = nx_vault::settings::read_state(&store.state_path()).ok()?;
-    let mut settings = doc.get("settings")?.clone();
-    if settings.bool_at("auto_relay") != Some(true)
-        || settings.bool_at("task_continuation") != Some(true)
-    {
+    let mut settings = nx_vault::settings::settings_from_state(&doc);
+    if settings.bool_at("auto_relay") != Some(true) {
         return None;
     }
     settings.set(
@@ -86,7 +86,7 @@ fn prepare(store: Store, cancel: Arc<AtomicBool>) -> Option<Plan> {
     let from = before.email?;
     let mut list = store.read_accounts().ok()?;
     let picked = settings.str_at("relay_pick");
-    list.sort_by_key(|email| Some(email.as_str()) != picked);
+
     let excluded = settings
         .get("auto_relay_excluded")?
         .as_array()?
@@ -96,9 +96,25 @@ fn prepare(store: Store, cancel: Arc<AtomicBool>) -> Option<Plan> {
     if !list.contains(&from) || excluded.contains(&from) || cancel.load(Ordering::Acquire) {
         return None;
     }
-    let trigger = desktop_resume::capture(&store, &NativeProcess, now, &before.digest)
-        .pop()
-        .or_else(|| bot_trigger(&store, now, &before.digest))?;
+    let trigger = if settings.bool_at("task_continuation") == Some(true) {
+        desktop_resume::capture(&store, &NativeProcess, now, &before.digest)
+            .pop()
+            .or_else(|| bot_trigger(&store, now, &before.digest))
+    } else {
+        None
+    };
+    // Without a failed turn, probe only after a recent identity-bound refresh indicates exhaustion.
+    if trigger.is_none() {
+        let doc = nx_vault::settings::read_state(&store.state_path()).ok()?;
+        let id = super::operations::usage::key(&store, &from)?;
+        let cached = doc
+            .get_path(&["cache", "accounts"])?
+            .as_array()?
+            .iter()
+            .find(|v| v.str_at("email") == Some(&from) && v.str_at("identity_key") == Some(&id))?;
+        exhausted(cached, &from, now)?;
+    }
+    let trigger = trigger.unwrap_or(Json::Null);
     if !desktop_resume::switch_idle(store.codex_home(), now, &NativeProcess, &trigger)
         || crate::account_switch::journal_requires_recovery(&store).unwrap_or(true)
     {
@@ -118,10 +134,57 @@ fn prepare(store: Store, cancel: Arc<AtomicBool>) -> Option<Plan> {
         .min()?
         .min(now + 90);
     let mut quotas = vec![source];
+    // Rank fresh identity-bound snapshots exactly as in the panel. Revalidate
+    // each candidate against its current credential before committing.
+    let doc = nx_vault::settings::read_state(&store.state_path()).ok()?;
+    let mut known = quotas.clone();
+    for row in doc
+        .get_path(&["cache", "accounts"])
+        .and_then(Json::as_array)
+        .unwrap_or_default()
+    {
+        let Some(q) = AccountQuota::from_json(row) else {
+            continue;
+        };
+        if q.email != from
+            && list.contains(&q.email)
+            && row.str_at("identity_key").is_some_and(|id| {
+                super::operations::usage::key(&store, &q.email).as_deref() == Some(id)
+            })
+        {
+            known.push(q)
+        }
+    }
+    let ordered = automatic_targets(
+        &known,
+        Some(&from),
+        &excluded,
+        picked,
+        false,
+        now as f64,
+        None,
+    );
+    list.sort_by_key(|email| {
+        ordered
+            .iter()
+            .position(|e| e == email)
+            .unwrap_or(usize::MAX)
+    });
+    let prefer_pro = quotas[0].relay_plan() == "pro";
     let mut hashes = std::collections::HashMap::new();
     for email in list {
         if cancel.load(Ordering::Acquire) || SystemClock.now_unix() >= until {
             return None;
+        }
+        // Do not spend a verified fallback's remaining validity on another probe.
+        if quotas.len() > 1 {
+            let timeout = settings
+                .int_at("query_timeout")
+                .unwrap_or(crate::quota_net::DEFAULT_QUERY_TIMEOUT_SECONDS as i64)
+                .clamp(5, 180);
+            if SystemClock.now_unix() + timeout + 5 >= until {
+                break;
+            }
         }
         if email == from || excluded.contains(&email) {
             continue;
@@ -148,16 +211,17 @@ fn prepare(store: Store, cancel: Arc<AtomicBool>) -> Option<Plan> {
             quotas.push(q);
             // A second network request can outlive the first candidate's
             // verified quota. Stop as soon as the relay policy accepts one.
-            if !automatic_targets(
-                &quotas,
-                Some(&from),
-                &excluded,
-                picked,
-                false,
-                SystemClock.now_unix() as f64,
-                None,
-            )
-            .is_empty()
+            if (!prefer_pro || quotas.last()?.relay_plan() == "pro")
+                && !automatic_targets(
+                    &quotas,
+                    Some(&from),
+                    &excluded,
+                    picked,
+                    false,
+                    SystemClock.now_unix() as f64,
+                    None,
+                )
+                .is_empty()
             {
                 break;
             }
@@ -211,8 +275,8 @@ impl Service {
                         .read_accounts()
                         .is_ok_and(|a| a.contains(&p.to) && a.contains(&p.from))
                     // The transaction checks the exact Bot session under the switch lock.
-                    && (p.trigger.str_at("bot_proof")==Some("live_system_v1") ||
-                        desktop_resume::idle(store.codex_home(),now) &&
+                    && (p.trigger.is_null() && desktop_resume::idle(store.codex_home(),now) || p.trigger.str_at("bot_proof")==Some("live_system_v1") ||
+                        !p.trigger.is_null() && desktop_resume::idle(store.codex_home(),now) &&
                         desktop_resume::capture(&store, &*self.ports.process, now, &p.before)
                             .iter()
                             .any(|r| {
@@ -222,6 +286,13 @@ impl Service {
                     )
                 {
                     w.due = Instant::now() + Duration::from_secs(60);
+                    if p.trigger.is_null() {
+                        let request = crate::account_switch::SwitchRequest::auto(
+                            &p.from, &p.to, &p.before, &p.target, p.until,
+                        );
+                        self.execute_switch_operation(request, "auto");
+                        return true;
+                    }
                     let mut request = crate::account_switch::SwitchRequest::auto_limit(
                         &p.from, &p.to, &p.before, &p.target, p.until,
                     );

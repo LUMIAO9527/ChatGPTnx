@@ -19,12 +19,14 @@ const BASELINE_CODEC: &str = "avc1.42C00D";
 pub enum AnnexMode {
     V1,
     Baseline,
+    Hd,
 }
 
 impl AnnexMode {
     fn format(self) -> (&'static str, &'static str, [u8; 3]) {
         match self {
             Self::V1 => (ANNEX_PROTOCOL, ANNEX_CODEC, [0x42, 0x40, 0x1f]),
+            Self::Hd => (BASELINE_PROTOCOL, "avc1.42C01F", [0x42, 0xc0, 0x1f]),
             Self::Baseline => (BASELINE_PROTOCOL, BASELINE_CODEC, [0x42, 0xc0, 0x0d]),
         }
     }
@@ -49,6 +51,9 @@ pub(crate) fn annex_offered(hello: &Json) -> Option<AnnexMode> {
     if std::env::var("NX_WSS_H264").as_deref() == Ok("0") {
         return None;
     }
+    if hello.str_at("annexHD") == Some("avc1.42C01F") {
+        return Some(AnnexMode::Hd);
+    }
     if hello.str_at("annexV2") == Some(BASELINE_CODEC) {
         Some(AnnexMode::Baseline)
     } else if hello.str_at("video") == Some(ANNEX_PROTOCOL)
@@ -60,9 +65,11 @@ pub(crate) fn annex_offered(hello: &Json) -> Option<AnnexMode> {
     }
 }
 
-pub(super) fn phone_packet(frame: Frame) -> io::Result<Frame> {
-    let (width, height) = jpeg_size(&frame.payload).ok_or(ErrorKind::InvalidData)?;
-    encode_phone_packet(frame, [width.into(), height.into()], None)
+pub(super) fn phone_packet((frame, source): (Frame, [i64; 2])) -> io::Result<Frame> {
+    jpeg_size(&frame.payload).ok_or(ErrorKind::InvalidData)?;
+    // JPEG is scaled and rounded. Touch layout and hit testing must use
+    // the same capture bounds as subsequent H.264 frames.
+    encode_phone_packet(frame, source, None)
 }
 
 fn encode_phone_packet(
@@ -81,6 +88,7 @@ fn encode_phone_packet(
         ("generation", epoch.clone()),
         ("protection", epoch),
         ("frameBinding", Json::from("protection-v1")),
+        ("paintOrder", Json::from("control-v1")),
         ("confirm", Json::Bool(false)),
         ("overlay", Json::Bool(false)),
         ("timestamp", Json::Int(frame.sample_qpc_us as i64)),
@@ -90,7 +98,7 @@ fn encode_phone_packet(
         meta.set("version", Json::Int(2));
         meta.set("video", Json::from(protocol));
         meta.set("codec", Json::from(codec));
-        if mode == AnnexMode::Baseline {
+        if mode != AnnexMode::V1 {
             meta.set("configRev", Json::Int(frame.config_rev.into()));
         }
         meta.set("key", Json::Bool(frame.is_keyframe));
@@ -152,8 +160,8 @@ pub(super) fn annex_packet(
     {
         return Err(ErrorKind::Unsupported.into());
     }
-    if mode == AnnexMode::Baseline {
-        baseline::validate(&units, encoded, key)?;
+    if mode != AnnexMode::V1 {
+        baseline::validate(&units, encoded, key, mode == AnnexMode::Hd)?;
     }
     if let Some(index) = aud.filter(|index| *index > 0) {
         let unit = units.remove(index);
@@ -297,6 +305,89 @@ mod tests {
             is_keyframe: true,
             payload: payload.to_vec(),
         }
+    }
+
+    #[test]
+    fn scaled_jpeg_keeps_the_same_touch_geometry_as_video() {
+        let jpeg = [
+            0xff, 0xd8, 0xff, 0xc0, 0, 8, 8, 2, 127, 3, 192, 0, 0xff, 0xd9,
+        ];
+        assert_eq!(jpeg_size(&jpeg), Some((960, 639)));
+        let source = [1236, 823];
+        let metadata = |packet: Frame| {
+            let len = u32::from_be_bytes(packet.payload[..4].try_into().unwrap()) as usize;
+            Json::parse_bytes(&packet.payload[4..4 + len]).unwrap()
+        };
+        let first = metadata(phone_packet((frame(&jpeg), source)).unwrap());
+        let video =
+            metadata(annex_packet(frame(KEY), source, [320, 240], AnnexMode::Baseline).unwrap());
+        for field in ["size", "client"] {
+            assert_eq!(first.get(field), video.get(field));
+        }
+    }
+
+    #[test]
+    fn hd_requires_level_31_and_checks_the_decoded_dimensions() {
+        let mut key = KEY.to_vec();
+        key[7] = 0x1f;
+        let size = [320, 240];
+        assert!(annex_packet(frame(&key), size, size, AnnexMode::Hd).is_ok());
+        assert!(annex_packet(frame(KEY), size, size, AnnexMode::Hd).is_err());
+        assert!(annex_packet(frame(&key), size, [1280, 720], AnnexMode::Hd).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires Windows Media Foundation"]
+    fn native_hd_sequence() {
+        use nx_win::{
+            in_process::{MftEncoder, Surface},
+            VideoEncoder,
+        };
+        let mut enc = MftEncoder::default();
+        enc.h264_level(Some(31));
+        enc.quality(1280, 3_000_000);
+        let started = std::time::Instant::now();
+        let mut n = 0;
+        for seq in 1..=36 {
+            let mut pixels = vec![245; 1280 * 720 * 4];
+            for y in 20..700 {
+                let x = (seq as usize * 13 + y / 40) % 900;
+                pixels[(y * 1280 + x) * 4..(y * 1280 + x + 320) * 4].fill(32);
+            }
+            let surface = Surface {
+                width: 1280,
+                height: 720,
+                sample_us: seq * 55556,
+                bgra: pixels,
+            };
+            let proof = Proof {
+                seq,
+                session_epoch: 1,
+                target_rev: 1,
+            };
+            let frame = match enc.encode(surface, proof, seq * 55556, seq == 1) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+                result => result.unwrap(),
+            };
+            if n == 0 {
+                eprintln!(
+                    "first sample {:?}",
+                    &frame.payload[..24.min(frame.payload.len())]
+                );
+                assert!(frame.is_keyframe);
+            }
+            let packet = annex_packet(frame, [1280, 720], [1280, 720], AnnexMode::Hd).unwrap();
+            if let Some(dir) = std::env::var_os("NX_HD_FIXTURE") {
+                std::fs::write(
+                    std::path::PathBuf::from(dir).join(format!("frame-{n:02}.bin")),
+                    packet.payload,
+                )
+                .unwrap();
+            }
+            n += 1;
+        }
+        assert!(n >= 30);
+        eprintln!("HD {n} frames in {:?}", started.elapsed());
     }
 
     #[test]

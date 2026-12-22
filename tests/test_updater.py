@@ -13,13 +13,27 @@ from nx.version import APP_VERSION
 
 
 def fixture_release(content, tag='v1.4'):
-    return {'tag_name':tag,'draft':False,'prerelease':False,'body':'A <script>must stay plain text</script>',
+    return {'url':'https://api.github.com/repos/luirai/ChatGPTnx/releases/12','tag_name':tag,'draft':False,'prerelease':False,'body':'A <script>must stay plain text</script>',
             'assets':[{'name':'ChatGPTnx.exe','state':'uploaded','size':len(content),
                 'digest':'sha256:'+hashlib.sha256(content).hexdigest(),
                 'browser_download_url':f'https://github.com/luirai/ChatGPTnx/releases/download/{tag}/ChatGPTnx.exe'}]}
 
 
 class UpdateTests(unittest.TestCase):
+    def test_renamed_owner_must_match_release_from_numeric_endpoint(self):
+        from nx.updater import API
+        self.assertEqual(API, 'https://api.github.com/repositories/1390625230/releases/latest')
+        doc = fixture_release(b'x' * 1024)
+        doc['url'] = doc['url'].replace('luirai', 'new-owner')
+        with self.assertRaises(UpdateError):
+            release_asset(doc, '1.3')
+        asset = doc['assets'][0]
+        asset['browser_download_url'] = asset['browser_download_url'].replace('luirai', 'new-owner')
+        self.assertTrue(release_asset(doc, '1.3')['available'])
+        doc['url'] = doc['url'].replace('ChatGPTnx', 'other')
+        with self.assertRaises(UpdateError):
+            release_asset(doc, '1.3')
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)

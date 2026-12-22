@@ -176,6 +176,20 @@ async def main(browser, output, screenshots=None):
                                and len(geometry['groups']) == 1 and geometry['family'] and geometry['scrollX']})
                 if screenshots:
                     await page.locator('#app').screenshot(path=screenshots / f'account-transfer-{appearance}.png')
+                export_row = page.locator(f'{ROW_SELECTOR}[data-action="account-transfer-credential"]')
+                chooser_calls = host.choose_export_file.call_count
+                await export_row.click()
+                confirm = page.get_by_role('button', name='导出未加密 JSON')
+                await confirm.wait_for()
+                checks.append({'name': f'{appearance}-export-warns-before-file-dialog',
+                               'ok': '未加密的登录令牌' in await page.locator('.transfer-help').inner_text()
+                               and host.choose_export_file.call_count == chooser_calls})
+                if screenshots:
+                    await page.locator('#app').screenshot(path=screenshots / f'account-export-confirm-{appearance}.png')
+                await page.get_by_role('button', name='取消', exact=True).click()
+                checks.append({'name': f'{appearance}-cancel-does-not-export',
+                               'ok': await export_row.is_visible()
+                               and host.choose_export_file.call_count == chooser_calls})
                 if appearance == 'light':
                     await page.locator(f'{ROW_SELECTOR}[data-action="account-transfer-copy"]').click()
                     await page.wait_for_selector('.account-notice')
@@ -191,6 +205,7 @@ async def main(browser, output, screenshots=None):
                                    == f'{CURRENT}----{PASSWORD}----{SECRET}'})
                     host.choose_export_file.return_value = {'ok': True, 'path': str(exported)}
                     await page.locator(f'{ROW_SELECTOR}[data-action="account-transfer-credential"]').click()
+                    await confirm.click()
                     await page.wait_for_function(
                         "document.querySelector('.account-notice')?.textContent.includes('已保存')")
                     document = json.loads(exported.read_text(encoding='utf-8'))

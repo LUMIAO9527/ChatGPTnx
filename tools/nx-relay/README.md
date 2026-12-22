@@ -40,4 +40,4 @@
 
 桌面和中继在生成版本号与 SRI 前，按源码的独立 SHA-256 核对 11 个文件。只对该校验统一 LF 与 CRLF。缺文件或内容不符时仅显示手动恢复页，中继健康检查返回 503。
 
-修改手机页面后，先审阅完整源码，再从仓库根目录运行 `python -B src/nx/remote_assets.py`，将结果同步到该文件的 `SOURCE_SHA256` 和 `tools/nx-relay/server.mjs` 的 `complete` 比较值。不要在启动时或根据部署目录自动刷新校验值。发布时保持同一提交的服务端和全部静态资源一起切换。
+修改手机页面后，先审阅完整源码，再从仓库根目录运行 `python -B tools/sync_mobile_assets.py`，同步 Python 加载器、Node 中继和 Rust 中继的固定摘要。用 `python -B tools/sync_mobile_assets.py --check` 核对三处摘要。服务端和全部静态资源应来自同一提交。

@@ -1,3 +1,4 @@
+pub(crate) mod direct;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -7,9 +8,10 @@ use nx_vault::sha256::digest_hex;
 use nx_vault::{atomic, base64, json::Json};
 
 use crate::mobile_http::{
-    control_list, dispatch, equal, hmac, ChannelAuth, Desktop, Dispatch, Mobile, Mode, Response,
+    control_list, dispatch_with_slot, equal, hmac, ChannelAuth, Desktop, Dispatch, Mobile, Mode,
+    Response,
 };
-use crate::ports::{HttpPort, HttpRequest};
+use crate::ports::HttpPort;
 use crate::vault_store::cng;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +39,7 @@ pub fn encode(raw: &[u8]) -> String {
         .replace('/', "_")
 }
 
-fn decode(text: &str) -> Result<Vec<u8>, Rejected> {
+pub(crate) fn decode(text: &str) -> Result<Vec<u8>, Rejected> {
     let bytes = base64::decode_url(text).map_err(|_| Rejected)?;
     if encode(&bytes) != text {
         return Err(Rejected);
@@ -154,59 +156,140 @@ pub fn identity_path(data_dir: &Path, origin: &str) -> PathBuf {
     data_dir.join(format!("relay-{}.dat", digest_hex(origin.as_bytes())))
 }
 
+pub(crate) fn pairing_qr(url: &str) -> Option<String> {
+    use qrcodegen::{QrCode, QrCodeEcc};
+    use std::fmt::Write;
+    let code = QrCode::encode_text(url, QrCodeEcc::Medium).ok()?;
+    let n = code.size();
+    let side = n + 8;
+    let mut svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {side} {side}" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="white"/><path d=""#
+    );
+    for y in 0..n {
+        let mut x = 0;
+        while x < n {
+            if !code.get_module(x, y) {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < n && code.get_module(x, y) {
+                x += 1;
+            }
+            let width = x - start;
+            write!(svg, "M{} {}h{width}v1h-{width}z", start + 4, y + 4).ok()?;
+        }
+    }
+    svg.push_str(r#""/></svg>"#);
+    Some(format!(
+        "data:image/svg+xml;base64,{}",
+        base64::encode(svg.as_bytes())
+    ))
+}
+
+#[test]
+fn pairing_image_has_no_literal_ticket() {
+    let url = format!(
+        "https://relay.example.invalid/h/{0}/{0}/#pair={1}&k={1}",
+        "a".repeat(22),
+        "b".repeat(43)
+    );
+    let image = pairing_qr(&url).unwrap();
+    assert!(image.starts_with("data:image/svg+xml;base64,"));
+    assert!(!image.contains(&url));
+    if let Some(path) = std::env::var_os("NX_SYNTHETIC_QR") {
+        std::fs::write(path, format!("{url}\n{image}")).unwrap();
+    }
+}
+
+pub(crate) fn bounded_read(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(atomic::assert_safe_path(path).ok()?)
+        .ok()?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+pub(crate) fn legacy_relay(data_dir: &Path) -> Option<(String, String)> {
+    let raw = bounded_read(&data_dir.join("remote/v2/devices.json"), 1024 * 1024)?;
+    let config = Json::parse_bytes(&raw).ok()?;
+    if config.bool_at("enabled") != Some(true) {
+        return None;
+    }
+    let origin = canonical_origin(config.str_at("relay_url")?)?;
+    load_identity(data_dir, &origin)?;
+    Some((
+        origin,
+        config
+            .str_at("preferred_mode")
+            .unwrap_or_default()
+            .to_owned(),
+    ))
+}
+
 pub fn load_identity(data_dir: &Path, origin: &str) -> Option<RelayIdentity> {
-    let path = identity_path(data_dir, origin);
-    let raw = nx_vault::credential::read_credential_bytes(&path).ok()?;
-    RelayIdentity::decode(origin, &raw)
+    let legacy = data_dir.join("remote/v2");
+    for path in [
+        identity_path(data_dir, origin),
+        identity_path(&legacy, origin),
+        legacy.join("relay.dat"),
+    ] {
+        if !path.try_exists().ok()? {
+            continue;
+        }
+        let raw = bounded_read(&path, 65536)?;
+        if Json::parse_bytes(&raw)
+            .ok()?
+            .int_at(nx_vault::credential::FORMAT_KEY)
+            != Some(1)
+        {
+            return None;
+        }
+        let decoded = nx_vault::credential::decode_credential_bytes(&raw).ok()?;
+        return RelayIdentity::decode(origin, &decoded);
+    }
+    None
 }
 
 pub fn save_identity(data_dir: &Path, identity: &RelayIdentity) -> Result<(), Rejected> {
     std::fs::create_dir_all(data_dir).map_err(|_| Rejected)?;
     let path = identity_path(data_dir, &identity.origin);
+    if path.try_exists().map_err(|_| Rejected)? {
+        return Err(Rejected);
+    }
     nx_vault::credential::write_credential_bytes(&path, &identity.encode(), None)
         .map_err(|_| Rejected)
 }
 
-/// Probe one relay origin through the injectable HTTP boundary. This never
-/// touches the network directly so offline tests can script the outcome.
 pub fn probe_relay(
     origin: &str,
-    registered: bool,
-    active: Option<&str>,
+    identity: Option<&RelayIdentity>,
+    active: Option<bool>,
     http: &dyn HttpPort,
 ) -> Json {
-    let mut steps: Vec<Json> = Vec::new();
-    let mut push = |step: &str| steps.push(Json::from(step));
-    let request = HttpRequest {
-        method: "GET".into(),
-        url: format!("{origin}/healthz"),
-        headers: Vec::new(),
-        body: Vec::new(),
+    let result = match active {
+        Some(true) => Ok(()),
+        Some(false) => Err("正在连接中继，请稍后重试"),
+        None => http.probe_relay(origin, identity),
     };
-    match http.send_with_timeout(&request, 4000) {
-        Ok(response) if response.status == 200 => {
-            push("公网连接正常");
-            push("证书有效");
-            push("WSS 正常");
-            match active {
-                Some(active) => push(active),
-                None if registered => push("已登记"),
-                None => push("电脑待登记"),
-            }
-            Json::object([("steps", Json::Array(steps))])
-        }
-        Ok(_) => {
-            push("公网连接正常");
-            push("证书有效");
-            Json::object([
-                ("steps", Json::Array(steps)),
-                ("error", Json::from("检查 WSS 转发与子协议")),
-            ])
-        }
-        Err(_) => Json::object([
-            ("steps", Json::Array(steps)),
-            ("error", Json::from("检查公网地址、DNS 与端口")),
-        ]),
+    match result {
+        Ok(()) => Json::object([(
+            "steps",
+            Json::Array(vec![
+                Json::from("公网连接正常"),
+                Json::from("证书有效"),
+                Json::from("WSS 正常"),
+                Json::from(if identity.is_some() || active == Some(true) {
+                    "已登记"
+                } else {
+                    "电脑待登记"
+                }),
+            ]),
+        )]),
+        Err(error) => Json::object([("steps", Json::Array(vec![])), ("error", Json::from(error))]),
     }
 }
 
@@ -259,6 +342,12 @@ impl<C: Counters> Client<C> {
         Ok(true)
     }
 
+    pub(crate) fn set_routes(&mut self, routes: direct::Routes) {
+        if routes != self.routes {
+            self.direct = None;
+            self.routes = routes;
+        }
+    }
     pub(crate) fn poll_media(
         &mut self,
         mut send: impl FnMut(
@@ -349,6 +438,8 @@ impl<C: Counters> Client<C> {
             }
             Some("http") => self.http(record, mobile, desktop, now).map(Some),
             Some("open") => self.open_channel(values, mobile, now).map(Some),
+            // The last relay heartbeat can race the acknowledgement on DTLS.
+            Some("data") if self.transferred == Some(id) => return Ok(Vec::new()),
             Some("data") => self.channel_data(values, mobile, desktop, now),
             _ => return Err(std::io::ErrorKind::InvalidData.into()),
         };
@@ -480,6 +571,9 @@ impl<C: Counters> Client<C> {
                             crate::remote_media_channel::annex_offered(&message),
                         )
                         .map_err(|_| Rejected)?;
+                    if message.str_at("paintOrder") == Some("control-v1") {
+                        connection.ordered_frames().map_err(|_| Rejected)?;
+                    }
                 }
                 None
             }
@@ -490,6 +584,35 @@ impl<C: Counters> Client<C> {
                 crate::mobile_http::add_windows(&mut list, media.as_ref());
             }
             Some(list)
+        } else if channel.control && message.str_at("type") == Some("direct-offer") {
+            let lane = match message.str_at("lane") {
+                Some("wifi") => 0,
+                Some("private") => 1,
+                _ => return Err(Rejected),
+            };
+            let answer = self.routes[lane]
+                .filter(|_| channel.connection.is_some() && message.int_at("version") == Some(2))
+                .and_then(|route| direct::Peer::answer(route, message.str_at("sdp")?));
+            let mut sdp = String::new();
+            if self.direct.as_ref().is_none_or(|(owner, _)| *owner == id) {
+                self.direct = answer.map(|(peer, reply)| {
+                    sdp = reply;
+                    (id, peer)
+                });
+            }
+            Some(Json::object([
+                ("type", Json::from("direct-answer")),
+                ("sdp", Json::from(sdp)),
+                (
+                    "lane",
+                    Json::from(if lane == 0 { "wifi" } else { "private" }),
+                ),
+            ]))
+        } else if channel.control && message.str_at("type") == Some("direct-stop") {
+            if self.direct.as_ref().is_some_and(|(owner, _)| *owner == id) {
+                self.direct = None;
+            }
+            None
         } else if let Some(connection) = &channel.connection {
             match connection.reply(&message) {
                 Ok(reply) => reply,
@@ -510,7 +633,15 @@ impl<C: Counters> Client<C> {
         };
         channel.rx += 1;
         channel.deadline = Instant::now() + Duration::from_secs(6);
-        let Some(reply) = reply else { return Ok(None) };
+        let Some(mut reply) = reply else {
+            return Ok(None);
+        };
+        if channel.control && matches!(reply.str_at("type"), Some("pong" | "list")) {
+            reply.set(
+                "directControl",
+                Json::Bool(channel.connection.is_some() && self.routes.iter().any(Option::is_some)),
+            );
+        }
         let reply = channel.encrypt(slot, &reply.to_bytes().map_err(|_| Rejected)?)?;
         channel.tx += 1;
         Ok(Some(data_record(id, reply)))
@@ -685,6 +816,34 @@ impl Slot {
             seal_key,
         })
     }
+    // Persist only the material required to reopen this route. A challenge
+    // belongs to the live authenticated channel, never to a saved device.
+    pub(crate) fn pairing_data(&self) -> Json {
+        Json::object([
+            ("base", Json::from(self.base.as_str())),
+            ("salt", Json::from(encode(&self.salt))),
+            ("seal", Json::from(encode(&self.seal_key))),
+        ])
+    }
+    pub(crate) fn restore(name: &str, data: &Json) -> Option<Self> {
+        let base = data.str_at("base")?;
+        let (origin, route) = base.rsplit_once("/h/")?;
+        let (host, tail) = route.split_once('/')?;
+        if canonical_origin(origin)? != origin
+            || decode(host).ok()?.len() != 16
+            || decode(name).ok()?.len() != 16
+            || tail != format!("{name}/")
+        {
+            return None;
+        }
+        Some(Self {
+            name: name.into(),
+            base: base.into(),
+            challenge: None,
+            salt: decode(data.str_at("salt")?).ok()?.try_into().ok()?,
+            seal_key: decode(data.str_at("seal")?).ok()?.try_into().ok()?,
+        })
+    }
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -830,9 +989,12 @@ pub struct Client<C> {
     counters: C,
     generation: u64,
     last_id: i64,
+    transferred: Option<i64>,
     ready: bool,
     unlocked: bool,
     channels: BTreeMap<i64, RelayChannel>,
+    routes: direct::Routes,
+    direct: Option<(i64, direct::Peer)>,
 }
 impl<C: Counters> Client<C> {
     pub fn new(origin: String, host: String, counters: C) -> Self {
@@ -843,9 +1005,12 @@ impl<C: Counters> Client<C> {
             counters,
             generation: 0,
             last_id: 0,
+            transferred: None,
             ready: false,
             unlocked: false,
             channels: BTreeMap::new(),
+            routes: [None, None],
+            direct: None,
         }
     }
 
@@ -868,6 +1033,7 @@ impl<C: Counters> Client<C> {
             return Err(Rejected);
         }
         self.last_id = 0;
+        self.transferred = None;
         self.ready = true;
         Ok(())
     }
@@ -890,6 +1056,26 @@ impl<C: Counters> Client<C> {
         ]);
         self.slots.insert(slot.name.clone(), slot);
         Ok(record)
+    }
+
+    #[cfg(windows)]
+    pub fn restored_bindings(
+        &mut self,
+        mobile: &Mobile,
+        now: u64,
+    ) -> Result<Vec<(String, u64, Json)>, Rejected> {
+        if !self.ready || !self.slots.is_empty() {
+            return Err(Rejected);
+        }
+        mobile
+            .saved_slots(&self.origin, &self.host, now)
+            .into_iter()
+            .map(|(slot, ttl)| {
+                let name = slot.name.clone();
+                let bind = self.bind(slot, ttl)?;
+                Ok((name, now.saturating_add(u64::from(ttl)), bind))
+            })
+            .collect()
     }
 
     #[cfg(windows)]
@@ -918,6 +1104,7 @@ impl<C: Counters> Client<C> {
     }
 
     fn revoke(&mut self, mobile: &mut Mobile) {
+        self.direct = None;
         self.generation = self.generation.wrapping_add(1);
         for slot in self.slots.values_mut() {
             slot.challenge = None;
@@ -982,7 +1169,7 @@ impl<C: Counters> Client<C> {
             cookie.as_str().and_then(|text| slot.unseal(text).ok())
         };
         let mut result = if self.unlocked && challenged {
-            dispatch(
+            dispatch_with_slot(
                 mobile,
                 desktop,
                 Dispatch {
@@ -997,6 +1184,7 @@ impl<C: Counters> Client<C> {
                     ua: ua.as_str().ok_or(Rejected)?,
                 },
                 now,
+                Some(slot),
             )
         } else {
             Response::error(if path == "/v2/session" && !self.unlocked {

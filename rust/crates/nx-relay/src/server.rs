@@ -1214,12 +1214,15 @@ fn handle_http(
         host.http += 1;
         *requests += 1;
         let host_ws = host.ws.clone();
-        let user_agent: String = request
-            .header("user-agent")
-            .unwrap_or("")
-            .chars()
-            .take(96)
-            .collect();
+        let ua = request.header("user-agent").unwrap_or("");
+        let lower = ua.to_ascii_lowercase();
+        let user_agent: String = if lower.contains("harmony") || lower.contains("arkweb") {
+            "HarmonyOS".into()
+        } else if lower.contains("huawei") {
+            "Huawei".into()
+        } else {
+            ua.chars().take(96).collect()
+        };
         record_host_http(
             &host_ws,
             next_id,
