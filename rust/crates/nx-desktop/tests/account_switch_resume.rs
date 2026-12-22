@@ -613,6 +613,7 @@ impl SwitchIo for HookIo {
 
 #[derive(Clone)]
 struct ScriptedProcess {
+    busy: bool,
     inner: FakeProcess,
     desktop_script: Rc<RefCell<VecDeque<Option<Vec<DesktopProcess>>>>>,
     stop_script: Rc<RefCell<VecDeque<StopScriptItem>>>,
@@ -621,6 +622,7 @@ struct ScriptedProcess {
 impl ScriptedProcess {
     fn new(chatgpt_running: bool) -> Self {
         Self {
+            busy: false,
             inner: FakeProcess::new(chatgpt_running),
             desktop_script: Rc::new(RefCell::new(VecDeque::new())),
             stop_script: Rc::new(RefCell::new(VecDeque::new())),
@@ -647,6 +649,12 @@ impl ScriptedProcess {
 }
 
 impl ProcessPort for ScriptedProcess {
+    fn can_stop_desktop(&self, _: &std::path::Path, _: i64) -> bool {
+        !self.busy
+    }
+    fn desktop_turn_active(&self, _: &str, _: &str) -> bool {
+        self.busy
+    }
     fn desktop_turn_owner(&self, pid: u32, started: i64, _thread: &str, _turn: &str) -> bool {
         pid == 26044 && started == 1_735_689_900
     }
@@ -1776,6 +1784,10 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
     const TURN: &str = "bbbbbbbb-1111-2222-3333-444444444444";
     for case in [
         "desktop",
+        "running",
+        "relay_running",
+        "stale_running",
+        "manual_disabled",
         "other_process",
         "newer_turn",
         "subagent",
@@ -1794,15 +1806,21 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
         logs.exec(&format!(r#"CREATE TABLE logs(thread_id,ts,target,feedback_log_body,process_uuid);
          INSERT INTO logs VALUES('{ID}',1735689920,'codex_core::session::turn','submission.id="{TURN}"','pid:26044:{ID}');"#));
         match case{
+         "running"|"relay_running"|"stale_running"|"manual_disabled"=>history.exec("UPDATE thread_turns SET status='inProgress',completed_at=NULL,error_json=NULL"),
          "subagent"=>state.exec("UPDATE threads SET agent_role='worker'"),
          "other_process"=>logs.exec("UPDATE logs SET process_uuid=replace(process_uuid,'26044','26045')"),
          "ambiguous"=>logs.exec("INSERT INTO logs SELECT thread_id,ts,target,feedback_log_body,replace(process_uuid,'26044','26045') FROM logs"),
          "newer_turn"=>history.exec(&format!("INSERT INTO thread_turns VALUES('{ID}','{ID}',1735689980,NULL,NULL,'inProgress',2,'{ID}')")),
          _=>()
       }
-        let mut request = SwitchRequest::manual("b@example.com");
-        request.task_continuation = case != "disabled";
-        let process = ScriptedProcess::new(true);
+        let mut request = if case == "relay_running" {
+            SwitchRequest::relay("b@example.com")
+        } else {
+            SwitchRequest::manual("b@example.com")
+        };
+        request.task_continuation = !matches!(case, "disabled" | "manual_disabled");
+        let mut process = ScriptedProcess::new(true);
+        process.busy = matches!(case, "running" | "relay_running" | "manual_disabled");
         let clock = FakeClock::new(1_735_690_000);
         let result = AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
             .execute(&request)
@@ -1810,8 +1828,16 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
         let store =
             ContinuationStore::open(fixture.store.data_dir(), clock.now_unix() as f64).unwrap();
         let row = store.data.get_path(&["work", ID]);
-        if case == "desktop" {
+        if matches!(case, "desktop" | "running" | "relay_running") {
             let row = row.expect("desktop turn was skipped");
+            assert_eq!(
+                row.str_at("failure_kind"),
+                Some(if case == "desktop" {
+                    "usage_limit"
+                } else {
+                    "manual_restart"
+                })
+            );
             assert_eq!(row.str_at("turn_id"), Some(TURN));
             assert_eq!(row.str_at("route"), Some("desktop"));
             assert_eq!(row.str_at("state"), Some("queued"));
@@ -1821,6 +1847,27 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
             assert!(row.is_none(), "{case}");
         }
     }
+}
+
+#[test]
+fn automatic_switch_still_respects_busy_desktop() {
+    let fixture = build_fixture("busy-auto", true, false);
+    let mut process = ScriptedProcess::new(true);
+    process.busy = true;
+    let clock = FakeClock::new(1_735_690_000);
+    let request = SwitchRequest::auto(
+        "a@example.com",
+        "b@example.com",
+        &fixture.source_sha,
+        &fixture.target_file_sha,
+        clock.now_unix() + 60,
+    );
+    let err = AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
+        .execute(&request)
+        .unwrap_err();
+    assert_eq!(err.code, "desktop_busy");
+    assert_eq!(process.inner().stop_calls(), 0);
+    fixture.assert_original_intact();
 }
 
 #[test]

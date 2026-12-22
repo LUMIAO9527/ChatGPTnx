@@ -186,6 +186,10 @@ impl Files for FakeFiles {
 /// these injected hooks to exercise a fake `app-server` without any live
 /// process; `NativeProcess` provides the real Windows implementation.
 pub trait ProcessPort {
+    fn desktop_started_at(&self)->Option<i64>{None}
+    fn desktop_turn_active(&self, _thread: &str, _turn: &str) -> bool {
+        false
+    }
     fn can_stop_desktop(&self, _home: &std::path::Path, _now: i64) -> bool {
         true
     }
@@ -601,6 +605,12 @@ mod clipboard;
 mod dialogs;
 
 impl ProcessPort for NativeProcess {
+    #[cfg(windows)]
+    fn desktop_started_at(&self)->Option<i64>{crate::desktop_resume::desktop_since()}
+    #[cfg(windows)]
+    fn desktop_turn_active(&self, thread: &str, turn: &str) -> bool {
+        crate::desktop_resume::active(thread, turn)
+    }
     #[cfg(windows)]
     fn can_stop_desktop(&self, home: &std::path::Path, now: i64) -> bool {
         crate::desktop_resume::idle(home, now)
