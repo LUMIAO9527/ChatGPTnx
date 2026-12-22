@@ -1068,7 +1068,13 @@ impl Service {
         self.ports
             .orca
             .resume_details()
-            .map(|value| project_resume_details(&value))
+            .map(|value| {
+                let mut details = project_resume_details(&value);
+                if let Some(store) = &self.store {
+                    crate::desktop_resume::fill_names(store.codex_home(), &mut details);
+                }
+                details
+            })
             .unwrap_or_else(|_| Json::Array(Vec::new()))
     }
 
