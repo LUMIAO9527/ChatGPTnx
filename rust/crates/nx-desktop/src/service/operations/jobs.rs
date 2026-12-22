@@ -6,7 +6,10 @@ use crate::{
 };
 use nx_vault::{credential::credential_facts, quota::AccountQuota};
 use std::{
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc,
+    },
     time::{Duration, Instant},
 };
 struct Reply {
@@ -26,6 +29,7 @@ pub(in crate::service) struct Worker {
     rx: Option<mpsc::Receiver<Reply>>,
     cancel: CancelFlag,
     full_refresh: bool,
+    pub(in crate::service) source_priority: Arc<AtomicUsize>,
     failed: usize,
     completed: usize,
     recovery: Option<std::thread::JoinHandle<Option<Recovery>>>,
@@ -88,6 +92,7 @@ impl Service {
         m: &str,
         mut accounts: Vec<String>,
         force: bool,
+        full_refresh: bool,
     ) -> Result<Json> {
         if self.active_operations() != 0 || self.login_flow.is_some() {
             return Err("busy");
@@ -107,11 +112,7 @@ impl Service {
         if accounts.is_empty() {
             return Ok(out);
         }
-        let full_refresh = accounts.len() > 1;
-        let priority = self
-            .auto_limit
-            .as_ref()
-            .map(|w| w.priority());
+        let priority = self.extra.jobs.source_priority.clone();
         let id = token()?;
         out.set("operation_id", Json::from(&id));
         let usage = matches!(m, "refresh_usage_scope" | "get_usage_all");
@@ -126,10 +127,7 @@ impl Service {
                 let net = QuotaNet::new(&WinHttpPort, &SystemClock, &state);
                 for name in accounts {
                     for is_usage in [true, false] {
-                        while priority
-                            .as_ref()
-                            .is_some_and(|active| active.load(std::sync::atomic::Ordering::Acquire))
-                        {
+                        while full_refresh && priority.load(Ordering::Acquire) != 0 {
                             if cancel.is_cancelled() {
                                 return;
                             }
@@ -220,7 +218,7 @@ impl Service {
                 if let Some(name) = self.extra.jobs.scheduled.pop() {
                     if s.read_accounts().is_ok_and(|a| a.contains(&name))
                         && self
-                            .start_queries(&s, "refresh_all", vec![name], false)
+                            .start_queries(&s, "refresh_all", vec![name], false, true)
                             .is_ok()
                     {
                         self.extra.jobs.background = true;

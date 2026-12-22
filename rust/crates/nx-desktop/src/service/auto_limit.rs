@@ -14,7 +14,7 @@ use nx_vault::{
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     thread::JoinHandle,
@@ -31,7 +31,6 @@ pub(super) struct Watcher {
     schedule: Schedule,
     signal: Signal,
     stop: Arc<AtomicBool>,
-    priority: Arc<AtomicBool>,
     listeners: Vec<JoinHandle<()>>,
     source_job: Option<JoinHandle<(State, Option<CandidateWork>)>>,
     candidate_job: Option<JoinHandle<(Candidates, Option<Plan>)>>,
@@ -79,7 +78,6 @@ impl Watcher {
             },
             signal,
             stop,
-            priority: Arc::default(),
             listeners,
             source_job: None,
             candidate_job: None,
@@ -90,9 +88,6 @@ impl Watcher {
             dispatched: HashMap::new(),
             cancelled: CancelFlag::default(),
         }
-    }
-    pub(super) fn priority(&self) -> Arc<AtomicBool> {
-        self.priority.clone()
     }
     pub(super) fn busy(&self) -> bool {
         (self.source_job.is_some()
@@ -676,11 +671,18 @@ fn prepare_candidates(
     })
 }
 
-struct Priority(Arc<AtomicBool>);
+struct Priority(Arc<AtomicUsize>);
+
+impl Priority {
+    fn enter(active: Arc<AtomicUsize>) -> Self {
+        active.fetch_add(1, Ordering::AcqRel);
+        Self(active)
+    }
+}
 
 impl Drop for Priority {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -799,9 +801,7 @@ impl Service {
             w.dispatched
                 .retain(|_, at| at.elapsed() < Duration::from_secs(360));
             let dispatched = w.dispatched.clone();
-            let priority = w.priority();
-            priority.store(true, Ordering::Release);
-            let priority = Priority(priority);
+            let priority = Priority::enter(self.extra.jobs.source_priority.clone());
             w.source_job = std::thread::Builder::new()
                 .name("nx-limit-source".into())
                 .spawn(move || {
@@ -994,5 +994,18 @@ mod tests {
         );
         event.remove("completed");
         assert!(client_time(&event).is_none());
+    }
+
+    #[test]
+    fn replacing_source_worker_preserves_refresh_priority_until_both_exit() {
+        let service = Service::new();
+        let refresh = service.extra.jobs.source_priority.clone();
+        assert!(service.auto_limit.is_none());
+        let old = Priority::enter(service.extra.jobs.source_priority.clone());
+        let new = Priority::enter(service.extra.jobs.source_priority.clone());
+        drop(old);
+        assert_eq!(refresh.load(Ordering::Acquire), 1);
+        drop(new);
+        assert_eq!(refresh.load(Ordering::Acquire), 0);
     }
 }
