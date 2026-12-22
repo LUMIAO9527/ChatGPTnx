@@ -31,6 +31,7 @@ def run(browser, width, height, native):
           addEventListener('pointermove',e=>moves.push([e.clientX,e.clientY,e.timeStamp]),true);
           addEventListener('pointerdown',e=>moves.push([e.clientX,e.clientY,e.timeStamp]),true);
         }""")
+        page.add_init_script("sessionStorage.setItem('nx-keyboard','fallback')")
         page.goto(remote.url)
         page.wait_for_selector('#choices button')
         page.evaluate("history.pushState({prior:true},'','#prior');history.pushState(null,'',location.pathname)")
@@ -73,7 +74,10 @@ def run(browser, width, height, native):
         (ax,ay,at),(bx,by,bt)=page.evaluate('moves.slice(-2)')
         speed=((bx-ax)**2+(by-ay)**2)**.5/max(4,bt-at)
         gain=.55+1.55*speed/(.65+speed)
-        expected=[.5+(bx-ax)*gain/w,.5+(by-ay)*gain/h]
+        # The same finger distance on either axis covers the same
+        # number of desktop pixels, independent of touchpad height.
+        _,_,pw,ph=box('plane')
+        expected=[.5+(bx-ax)*gain/w,.5+(by-ay)*gain*pw/(w*ph)]
         msg=messages('move')[-1]
         actual=[msg['x'],msg['y']]
         check('move',near(actual,expected),actual=actual,expected=expected,track=[l,t,w,h],stage=box('pad'))

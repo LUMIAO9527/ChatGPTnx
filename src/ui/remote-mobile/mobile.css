@@ -618,6 +618,13 @@ html,body,:root[data-appearance="dark"] body {background:var(--bg)}
   transition:height .24s ease,opacity .18s ease,margin-top .24s ease;
   user-select:none; touch-action:none; -webkit-touch-callout:none;
 }
+#kbdSheet.native:not([inert]) {height:50px;grid-template-rows:1fr;touch-action:auto}
+#kbdSheet.native :is(#candidateBar,#keyRows),#kbdSheet:not(.native) #systemBar {display:none}
+#systemBar {display:flex;gap:5px;align-items:center}
+#systemText {min-width:0;flex:1;height:42px;border:1px solid var(--rim);border-radius:12px;background:var(--surface);color:inherit;font-size:16px;padding:0 10px;user-select:text;-webkit-user-select:text;-webkit-touch-callout:default}
+#kbdSheet #commitText,#kbdSheet #fallbackKeys {min-width:44px;height:42px;background:var(--chip)}
+#kbdSheet #commitText:enabled,#retryFocus {background:var(--contrast);color:var(--paper)}
+#retryFocus {flex:none;border-radius:12px;padding:6px 10px;font-size:13px}
 #kbdSheet[inert] {height:0;opacity:0;margin-top:0;box-shadow:none}
 #kbdSheet>* {min-height:0;min-width:0;padding:2px 3px}
 #kbdSheet button {min-height:0;height:100%;min-width:0;border-radius:8px;padding:0 6px;font-size:13px}

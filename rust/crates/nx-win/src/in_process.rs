@@ -193,7 +193,7 @@ struct Size {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 struct TextureDesc {
     width: u32,
     height: u32,
@@ -267,6 +267,7 @@ fn reduction_keeps_single_pixel_strokes() {
 pub struct WgcSource {
     _session: Closable,
     pool: Closable,
+    staging: Option<(TextureDesc, Com)>,
     context: Com,
     device: Com,
     target: WindowId,
@@ -333,6 +334,7 @@ impl WgcSource {
         Ok(Self {
             _session: session,
             pool,
+            staging: None,
             context,
             device,
             target,
@@ -373,7 +375,17 @@ impl CaptureSource for WgcSource {
             if frame.is_null() {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
-            let frame = Closable(Com::take(frame)?);
+            let mut frame = Closable(Com::take(frame)?);
+            // The pool has two buffers. Prefer the newest complete frame
+            // after a slow ACK, without looping against a live producer.
+            let mut newer = null_mut();
+            check(
+                com!(self.pool.0.raw(), 7, (*mut Raw) -> Hr, &mut newer),
+                "TryGetNextFrame",
+            )?;
+            if !newer.is_null() {
+                frame = Closable(Com::take(newer)?);
+            }
             check(
                 com!(frame.0.raw(), 8, (*mut Size) -> Hr, &mut size),
                 "capture content size",
@@ -403,7 +415,7 @@ impl CaptureSource for WgcSource {
             (texture, frame)
         };
         let mut desc = TextureDesc::default();
-        let mut staging = null_mut();
+        let mut resource = null_mut();
         let mut mapped = Mapped {
             data: null_mut(),
             row_pitch: 0,
@@ -426,12 +438,17 @@ impl CaptureSource for WgcSource {
             desc.bind = 0;
             desc.misc = 0;
             desc.cpu_access = 0x20000; // D3D11_CPU_ACCESS_READ
-            check(
-                com!(self.device.raw(), 5, (*const TextureDesc, Raw, *mut Raw) -> Hr,
-                &desc, null_mut(), &mut staging),
-                "CreateTexture2D",
-            )?;
-            let staging = Com::take(staging)?;
+                                       // Map is synchronous and every successful map is unmapped
+                                       // before returning. Only reuse an exact match on this device.
+            if self.staging.as_ref().is_none_or(|(key, _)| key != &desc) {
+                check(
+                    com!(self.device.raw(), 5, (*const TextureDesc, Raw, *mut Raw) -> Hr,
+                    &desc, null_mut(), &mut resource),
+                    "CreateTexture2D",
+                )?;
+                self.staging = Some((desc, Com::take(resource)?));
+            }
+            let staging = &self.staging.as_ref().unwrap().1;
             com!(self.context.raw(), 47, (Raw, Raw) -> (), staging.raw(), texture.0.raw());
             check(
                 com!(self.context.raw(), 14, (Raw, u32, u32, u32, *mut Mapped) -> Hr,
@@ -440,7 +457,7 @@ impl CaptureSource for WgcSource {
             )?;
             staging
         };
-        let (width, height) = (desc.width as usize, desc.height as usize);
+        let (width, height) = (size.width as usize, size.height as usize);
         let pitch = mapped.row_pitch as usize;
         // SAFETY: a successful read map provides height rows with the reported
         // pitch. Copy the visible bytes before unmapping the same subresource.

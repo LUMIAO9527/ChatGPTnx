@@ -103,7 +103,7 @@ def run(browser,case):
                     p.evaluate("inject({type:'focus',windowId:'fixture',epoch:'retired',generation:1})")
                     assert p.is_visible('#pick')
                     p.evaluate("inject({type:'focus',windowId:'fixture',epoch:'demo',generation:1})")
-                assert p.is_visible('#choices [data-target=fixture]') and '激活' in p.inner_text('#notice')
+                assert p.is_visible('#retryFocus') and p.is_disabled('#keyboard') and '激活' in p.inner_text('#notice')
                 return
             p.wait_for_selector('#keyboard:enabled')
             if case in ('late','bare'):
@@ -115,6 +115,7 @@ def run(browser,case):
                 assert p.is_visible('#pick') and p.is_enabled('#keyboard')
                 return
             p.tap('#keyboard')
+            p.tap('#fallbackKeys')
             p.wait_for_timeout(300)
             if case=='async':
                 p.evaluate('window.waitPaste=true')

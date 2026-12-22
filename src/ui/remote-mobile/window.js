@@ -180,7 +180,7 @@ export function windows(socket,command,note,requestWindows){
     listHint(reasons.unknown);
   }
   // Keep pointer events below the relay rate even on 120 Hz phones.
-  let movement,moveTimer,sampled=-1;
+  let movement,moveTimer,sampled=-1,lastMove=-Infinity;
   function takeMove(){
     clearTimeout(moveTimer);
     const batch=movement;movement=null;
@@ -188,7 +188,7 @@ export function windows(socket,command,note,requestWindows){
   }
   function flushMove(){
     const batch=takeMove();
-    if(batch)transmit('move',null,batch.args);
+    if(batch){lastMove=performance.now();transmit('move',null,batch.args)}
   }
   function inputLease(){
     return !privateMode&&!suspended&&lease&&frameReady(frame)&&!screenLease?.paused?lease:null;
@@ -198,10 +198,11 @@ export function windows(socket,command,note,requestWindows){
     if(type==='move'){
       if(!movement){
         // Coalesce the endpoint, but keep the position before the first sample.
-        movement={before};
-        moveTimer=setTimeout(flushMove,25);
-      }
-      movement.args=extras;
+        movement={before,args:extras};
+        const delay=22-(performance.now()-lastMove);
+        if(delay<=0)flushMove();
+        else moveTimer=setTimeout(flushMove,delay);
+      }else movement.args=extras;
       return true;
     }
     flushMove();return transmit(type,value,extras);
@@ -312,6 +313,12 @@ export function windows(socket,command,note,requestWindows){
       (!bound||(meta.frameBinding===frameBinding&&Number.isSafeInteger(meta.frameId)&&meta.frameId>0&&
         Number.isSafeInteger(meta.protection)&&meta.protection>=0&&(!control||control.protection===meta.protection)));
   }
+  const retryFocus=$('#retryFocus');
+  retryFocus.onclick=()=>{
+    if(!active||target||lease||!attempt||!frameReady(frame)||privateMode||suspended)
+      return note('等待最新画面后重试');
+    attempt=null;claimControl();
+  };
   function claimControl(){
     if(lease||privateMode||suspended||!frameReady(frame))return;
     const proof=target?rendered:frame;
@@ -329,6 +336,7 @@ export function windows(socket,command,note,requestWindows){
     const automatic=resume||m?.confirm||proof.confirm||attempt?.retry;
     const evidence=target||bound?{protection:proof.protection,frameId:proof.frameId}:{};
     attempt={epoch:proof.epoch,targetId:proof.targetId,generation,frameId:proof.frameId,retry:false};
+    retryFocus.hidden=true;
     requested=true;
     player.send({type:resume?'resume':'acquire',windowId:active,epoch:proof.epoch,generation,
       ...(automatic?{automatic:true}:{}),...evidence,...binding(proof),shown:proof.shown});
@@ -402,6 +410,7 @@ export function windows(socket,command,note,requestWindows){
     annex?.reset();annex=null;
     player.close();rtcLive=false;page.classList.remove('immersive','choosing');
     if(document.fullscreenElement===page)document.exitFullscreen().catch(()=>{});
+    retryFocus.hidden=true;
     control=target=rendered=followId=attempt=null;bound=false;requested=false;masked=false;
     if(page.hidden&&!disconnected){
       choices=[];catalog.clear();
@@ -573,7 +582,8 @@ export function windows(socket,command,note,requestWindows){
       const legacy=m.windowId===undefined&&m.epoch===undefined&&m.generation===undefined;
       if(active&&!target&&!lease&&attempt&&!attempt.retry&&attempt.epoch===frame?.epoch&&
          (legacy||m.windowId===active&&sameAttempt(m))){
-        selected='';catalog.clear();leave();note('无法安全激活窗口，请重新选择');
+        retryFocus.hidden=false;
+        note(m.error==='stale_frame'?'画面延迟，暂时仅查看':'窗口未激活，暂时仅查看');
       }
       return;
     }
@@ -588,6 +598,7 @@ export function windows(socket,command,note,requestWindows){
       if(m.type!=='ack'||p.token===m.gestureId)settle(m.seq,m.type==='ack');
     }
     if(m.type==='rejected'){
+      if(m.error==='move_skipped'&&lease&&m.leaseId===lease&&m.windowId===active&&m.epoch===frame?.epoch)return;
       if(m.error==='cleanup_pending')note('电脑正在释放按键，请稍候');
       view.cancel();
     }
