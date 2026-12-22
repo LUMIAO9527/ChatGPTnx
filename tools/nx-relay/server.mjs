@@ -38,7 +38,7 @@ for (const name of [...assets.keys()].sort()) {
   const bytes = assets.get(name).toString('latin1').replaceAll('\r\n', '\n');
   source.update(name + '\0').update(bytes, 'latin1').update('\0');
 }
-const complete = source.digest('hex') === '9cbff1cb06da6be4cdac043276a0b293e3ccab1c8b0a3c9535cc1ef2079cb902';
+const complete = source.digest('hex') === '7cfdfbe7694593ae03e0aa5029822fb43bbd26ef016dcab9db75621ff8fdf6d2';
 // One digest per asset generation. The page asks for `?v=` and gets its own
 // build injected here, so a phone cannot keep executing stale modules.
 const version = createHash('sha256')
@@ -174,11 +174,13 @@ const offline = '暂时无法连接，请检查电脑上的远程连接。';
 function reconnect() {
   const mode = document.body.dataset.mode;
   const slot = /^\/h\/[\w-]{22}\/[\w-]{22}\/$/;
+  let known = false;
   if (!location.hash && mode !== 'assets') {
     try {
       const saved = localStorage.getItem('nx-last-slot');
       const paired = path => /^[\w-]{43}$/.test(localStorage.getItem('nx-key:' + location.origin + path));
-      if (slot.test(saved) && saved !== location.pathname && !paired(location.pathname) && paired(saved))
+      known = slot.test(location.pathname) && paired(location.pathname);
+      if (slot.test(saved) && saved !== location.pathname && !known && paired(saved))
         return location.replace(saved);
     } catch {}
   }
@@ -191,10 +193,14 @@ function reconnect() {
     retry.onclick = () => location.reload();
     return;
   }
+  if (known) {
+    document.querySelector('ol').hidden = true;
+    message.textContent = '已保存配对。电脑上线后会自动连接。';
+  }
   let timer, busy = false, left = 4;
   function schedule() {
     clearTimeout(timer);
-    if (left && !document.hidden) timer = setTimeout(check, 3000);
+    if ((known || left) && !document.hidden) timer = setTimeout(check, left ? 3000 : 15000);
   }
   async function check() {
     if (busy || document.hidden) return;
@@ -210,6 +216,7 @@ function reconnect() {
       });
       await response.body?.cancel();
       if (response.ok && response.headers.get('X-NX') === '2') return location.reload();
+      if (response.status === 403) known = false;
       if (response.status !== 503) left = 1;
     } catch { network = true; }
     finally { clearTimeout(deadline); }
@@ -217,14 +224,20 @@ function reconnect() {
     retry.textContent = '重新连接';
     if (--left > 0) return schedule();
     left = 0;
+    if (known) {
+      title.textContent = network ? '正在等待网络恢复' : '正在等待电脑上线';
+      message.textContent = '配对已保存。请确认电脑已启动 ChatGPTnx 并开启云中继。';
+      return schedule();
+    }
+    document.querySelector('ol').hidden = false;
     title.textContent = network ? '网络连接中断' : '暂时无法恢复连接';
-    message.textContent = network ? '请检查手机网络，再试一次。' : '请确认云中继已开启。电脑端重启后，请扫描新的二维码。';
+    message.textContent = network ? '请检查手机网络，再试一次。' : '请确认云中继已开启。如果配对已失效，请扫描新的二维码。';
     status.textContent = network ? '网络异常' : '未连接';
     document.body.dataset.mode = 'paused';
   }
   retry.onclick = () => { left = 1; check(); };
   document.addEventListener('visibilitychange', schedule);
-  window.addEventListener('online', () => { if (left) check(); });
+  window.addEventListener('online', () => { if (known || left) check(); });
   schedule();
 }
 const resume = '(' + reconnect.toString().replaceAll('\r\n', '\n') + ')()';

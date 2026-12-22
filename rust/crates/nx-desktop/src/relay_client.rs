@@ -7,7 +7,8 @@ use nx_vault::sha256::digest_hex;
 use nx_vault::{atomic, base64, json::Json};
 
 use crate::mobile_http::{
-    control_list, dispatch, equal, hmac, ChannelAuth, Desktop, Dispatch, Mobile, Mode, Response,
+    control_list, dispatch_with_slot, equal, hmac, ChannelAuth, Desktop, Dispatch, Mobile, Mode,
+    Response,
 };
 use crate::ports::HttpPort;
 use crate::vault_store::cng;
@@ -37,7 +38,7 @@ pub fn encode(raw: &[u8]) -> String {
         .replace('/', "_")
 }
 
-fn decode(text: &str) -> Result<Vec<u8>, Rejected> {
+pub(crate) fn decode(text: &str) -> Result<Vec<u8>, Rejected> {
     let bytes = base64::decode_url(text).map_err(|_| Rejected)?;
     if encode(&bytes) != text {
         return Err(Rejected);
@@ -200,7 +201,7 @@ fn pairing_image_has_no_literal_ticket() {
     }
 }
 
-fn bounded_read(path: &Path, limit: u64) -> Option<Vec<u8>> {
+pub(crate) fn bounded_read(path: &Path, limit: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open(atomic::assert_safe_path(path).ok()?)
@@ -766,6 +767,34 @@ impl Slot {
             seal_key,
         })
     }
+    // Persist only the material required to reopen this route. A challenge
+    // belongs to the live authenticated channel, never to a saved device.
+    pub(crate) fn pairing_data(&self) -> Json {
+        Json::object([
+            ("base", Json::from(self.base.as_str())),
+            ("salt", Json::from(encode(&self.salt))),
+            ("seal", Json::from(encode(&self.seal_key))),
+        ])
+    }
+    pub(crate) fn restore(name: &str, data: &Json) -> Option<Self> {
+        let base = data.str_at("base")?;
+        let (origin, route) = base.rsplit_once("/h/")?;
+        let (host, tail) = route.split_once('/')?;
+        if canonical_origin(origin)? != origin
+            || decode(host).ok()?.len() != 16
+            || decode(name).ok()?.len() != 16
+            || tail != format!("{name}/")
+        {
+            return None;
+        }
+        Some(Self {
+            name: name.into(),
+            base: base.into(),
+            challenge: None,
+            salt: decode(data.str_at("salt")?).ok()?.try_into().ok()?,
+            seal_key: decode(data.str_at("seal")?).ok()?.try_into().ok()?,
+        })
+    }
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -974,6 +1003,26 @@ impl<C: Counters> Client<C> {
     }
 
     #[cfg(windows)]
+    pub fn restored_bindings(
+        &mut self,
+        mobile: &Mobile,
+        now: u64,
+    ) -> Result<Vec<(String, u64, Json)>, Rejected> {
+        if !self.ready || !self.slots.is_empty() {
+            return Err(Rejected);
+        }
+        mobile
+            .saved_slots(&self.origin, &self.host, now)
+            .into_iter()
+            .map(|(slot, ttl)| {
+                let name = slot.name.clone();
+                let bind = self.bind(slot, ttl)?;
+                Ok((name, now.saturating_add(u64::from(ttl)), bind))
+            })
+            .collect()
+    }
+
+    #[cfg(windows)]
     pub(crate) fn unbind(&mut self, name: &str) -> Json {
         self.slots.remove(name);
         self.channels.retain(|_, channel| channel.slot != name);
@@ -1063,7 +1112,7 @@ impl<C: Counters> Client<C> {
             cookie.as_str().and_then(|text| slot.unseal(text).ok())
         };
         let mut result = if self.unlocked && challenged {
-            dispatch(
+            dispatch_with_slot(
                 mobile,
                 desktop,
                 Dispatch {
@@ -1078,6 +1127,7 @@ impl<C: Counters> Client<C> {
                     ua: ua.as_str().ok_or(Rejected)?,
                 },
                 now,
+                Some(slot),
             )
         } else {
             Response::error(if path == "/v2/session" && !self.unlocked {

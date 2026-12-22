@@ -380,3 +380,109 @@ class Loopback(unittest.TestCase):
         wait(lambda:r.grant is None)
         page.wait_for_selector('#link.live',state='detached')
         self.assert_canvas_cleared(page)
+
+@unittest.skipUnless(os.getenv('NX_RUST_RESTART_TEST'), 'requires Rust debug and release mobile_relay_e2e binaries')
+class RustRestart(unittest.TestCase):
+    def test_restart(self):
+        """Chrome keeps the same profile across Rust host exits and Node restarts."""
+        from playwright.sync_api import sync_playwright
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root/'fixture-only').touch()
+        pin = cert(root)
+        public = root/'public'
+        public.mkdir()
+        for name in FILES:
+            src = ROOT/'src/ui'/('' if name=='tokens.css' else 'remote-mobile')/name
+            (public/name).write_bytes(src.read_bytes().replace(b'\r\n',b'\n'))
+        def enc(b):
+            return base64.urlsafe_b64encode(b).decode().rstrip('=')
+        host = enc(bytes([11])*16)
+        (root/'hosts.json').write_text('{"'+host+'":"'+enc(hashlib.sha256(bytes([22])*32).digest())+'"}')
+        backend,front = port(),port()
+        origin = f'https://127.0.0.1:{front}'
+        script = """
+        const tls=require('node:tls'),net=require('node:net'),fs=require('node:fs');
+        tls.createServer({key:fs.readFileSync('key'),cert:fs.readFileSync('cert')},a=>{
+          const b=net.connect(+process.env.NX_PORT,'127.0.0.1');
+          a.on('error',()=>b.destroy());b.on('error',()=>a.destroy());
+          a.on('close',()=>b.destroy());b.on('close',()=>a.destroy());
+          a.pipe(b).pipe(a)
+        }).listen(+process.env.FRONT,'127.0.0.1');
+        import(process.env.SERVER)
+        """
+        def stop(child):
+            if child.poll() is None:
+                child.terminate()
+                child.wait(timeout=8)
+            if child.stdout:
+                child.stdout.close()
+        def relay():
+            child = subprocess.Popen(['node','-e',script],cwd=root,env=dict(os.environ,
+                SERVER=(ROOT/'tools/nx-relay/server.mjs').as_uri(),NX_PORT=str(backend),
+                FRONT=str(front),NX_ORIGIN=origin,NX_PUBLIC=str(public),NX_HOSTS=str(root/'hosts.json')))
+            self.addCleanup(stop,child)
+            def healthy():
+                c=http.client.HTTPConnection('127.0.0.1',backend,timeout=1)
+                try:
+                    c.request('GET','/healthz')
+                    return c.getresponse().status==200
+                except OSError:
+                    return False
+                finally:
+                    c.close()
+            wait(healthy)
+            return child
+        exe = root/'fixture.exe'
+        def install(profile):
+            path=Path(os.environ['CARGO_TARGET_DIR'])/profile
+            binary,=path.rglob('mobile_relay_e2e-*.exe')
+            shutil.copyfile(binary,root/'next.exe')
+            os.replace(root/'next.exe',exe)
+        def start(fresh=False):
+            child=subprocess.Popen([exe,'--ignored','--exact','relay::browser_restart_host','--nocapture'],
+                cwd=root,env=dict(os.environ,NX_FIXTURE_ROOT=str(root),NX_FIXTURE_ADDR=f'127.0.0.1:{backend}',
+                NX_FIXTURE_TLS=str(front),NX_FIXTURE_FRESH=str(int(fresh))),stdout=subprocess.PIPE,text=True)
+            self.addCleanup(stop,child)
+            return child
+        node=relay()
+        install('debug')
+        child=start(True)
+        ticket=next(line.split()[-1] for line in child.stdout if 'fixture-ticket ' in line)
+        engine=self.enterContext(sync_playwright())
+        browser=engine.chromium.launch(executable_path=os.environ['NX_BROWSER'],
+            args=['--ignore-certificate-errors-spki-list='+pin,'--no-proxy-server'])
+        self.addCleanup(browser.close)
+        page=browser.new_page(viewport={'width':390,'height':750})
+        page.set_default_timeout(18000)
+        pairs=[]
+        page.on('request',lambda req:pairs.append(True) if req.url.endswith('/v2/pair') else None)
+        page.goto(origin+'/h/'+host+'/'+enc(bytes([31])*16)+'/#pair='+ticket+'&k='+enc(bytes([42])*32))
+        def live():
+            page.wait_for_selector('#link.live')
+            page.wait_for_timeout(500)
+            self.assertTrue(page.locator('#link.live').is_visible())
+        def offline():
+            page.wait_for_selector('#link.live',state='detached')
+        live()
+        initial=len(pairs)
+        self.assertGreaterEqual(initial,2)
+        stop(child)
+        offline()
+        child=start()
+        live()
+        self.assertEqual(len(pairs),initial)
+        stop(node)
+        offline()
+        node=relay()
+        live()
+        self.assertEqual(len(pairs),initial)
+        stop(child)
+        offline()
+        page.reload()
+        page.wait_for_selector('body[data-mode=waiting]')
+        page.get_by_role('heading',name='正在等待电脑上线').wait_for()
+        install('release')
+        child=start()
+        live()
+        self.assertEqual(len(pairs),initial)
+        self.assertIsNone(child.poll())
