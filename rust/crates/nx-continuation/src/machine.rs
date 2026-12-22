@@ -227,6 +227,14 @@ pub enum Admission {
     },
 }
 
+impl Admission {
+    fn confirms_not_admitted(&self, original: &Request) -> bool {
+        matches!(self, Self::ConfirmedNotAdmitted { operation, request }
+            if !operation.is_empty() && !request.is_empty()
+                && operation == &original.operation && request == &original.request)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvidenceSource {
     NxExclusive,
@@ -555,11 +563,7 @@ impl Attempt {
             {
                 State::Ready
             }
-            Admission::ConfirmedNotAdmitted { operation, request }
-                if operation == &self.request.operation && request == &self.request.request =>
-            {
-                State::Ready
-            }
+            proof if proof.confirms_not_admitted(&self.request) => State::Ready,
             Admission::Accepted {
                 request, operation, ..
             } if request == &self.request.request && !operation.is_empty() => State::AwaitingStart,
@@ -655,6 +659,50 @@ impl Attempt {
     fn move_to(&mut self, next: State) {
         self.state = next;
         self.revision += 1;
+    }
+
+    /// Preserve the original request when an older writer released uncertainty
+    /// without evidence. Later revisions on the unproven fallback are still
+    /// counted so that a new lookup of the original request can be recorded.
+    pub(crate) fn replay_reconciliation(&mut self, previous: &Self) {
+        let same_call = self.request == previous.request && self.action == previous.action;
+        let accepted = matches!(previous.admission, Some(Admission::Accepted { .. }));
+        let bound_rejection = self
+            .admission
+            .as_ref()
+            .is_some_and(|proof| proof.confirms_not_admitted(&previous.request));
+        let allowed = match previous.state {
+            State::Reconciling => {
+                same_call
+                    && match self.state {
+                        State::Reconciling => !accepted || self.admission == previous.admission,
+                        State::Ready => !accepted && bound_rejection,
+                        State::AwaitingStart => {
+                            !accepted
+                                && matches!(&self.admission,
+                    Some(Admission::Accepted { request, operation, .. })
+                        if request == &previous.request.request && !operation.is_empty())
+                        }
+                        State::Started | State::SameTurnResumed => {
+                            accepted && self.admission == previous.admission
+                        }
+                        _ => false,
+                    }
+            }
+            State::Dispatching
+                if self.state == State::Ready
+                    && matches!(self.admission, Some(Admission::ConfirmedNotAdmitted { .. })) =>
+            {
+                same_call && bound_rejection
+            }
+            _ => true,
+        };
+        if !allowed {
+            let revision = self.revision;
+            self.clone_from(previous);
+            self.state = State::Reconciling;
+            self.revision = revision;
+        }
     }
 
     pub(crate) fn document(&self) -> Json {
@@ -787,8 +835,8 @@ impl Attempt {
                 "not_invoked" => Admission::NotInvoked,
                 "rejected" => Admission::RejectedBeforeAdmission,
                 "confirmed_not_admitted" => Admission::ConfirmedNotAdmitted {
-                    operation: doc.str_at("operation")?.into(),
-                    request: doc.str_at("request")?.into(),
+                    operation: doc.str_at("operation").unwrap_or_default().into(),
+                    request: doc.str_at("request").unwrap_or_default().into(),
                 },
                 "unknown" => Admission::Unknown {
                     lookup_key: doc.str_at("lookup").map(str::to_owned),

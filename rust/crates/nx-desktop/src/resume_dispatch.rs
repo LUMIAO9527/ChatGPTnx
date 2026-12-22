@@ -10,10 +10,9 @@ use crate::ports::Clock;
 use nx_continuation::model::{delegated_changes, note, stamp_json, Ownership};
 use nx_continuation::ownership::classify_ownership;
 use nx_continuation::policy::ContinuationError;
-use nx_continuation::store::{block_duplicate_claim, AppendMode, ClaimKey, ContinuationStore};
+use nx_continuation::store::{block_duplicate_claim, AppendMode, ContinuationStore};
 use nx_continuation::switch::dispatch_fence_guard_with_evidence;
 use nx_vault::json::Json;
-use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -178,114 +177,8 @@ fn extract_request_id(reply: &Json) -> Option<String> {
     Some(value.to_owned())
 }
 
-type ActiveClaims = (
-    HashMap<ClaimKey, String>,
-    HashMap<(String, String), ClaimKey>,
-);
-
-fn ledger_active_claims(ledger_path: &Path) -> Result<ActiveClaims, String> {
-    let raw = std::fs::read(ledger_path).map_err(|error| error.to_string())?;
-    let end = raw
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(0, |index| index + 1);
-    let mut claims: HashMap<ClaimKey, String> = HashMap::new();
-    let mut aliases: HashMap<(String, String), ClaimKey> = HashMap::new();
-    for line in raw[..end].split(|byte| *byte == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        let event = Json::parse_bytes(line).map_err(|_| "invalid ledger record".to_owned())?;
-        if !matches!(event, Json::Object(_)) {
-            return Err("invalid ledger record".to_owned());
-        }
-        let thread = event
-            .str_at("thread_id")
-            .ok_or_else(|| "ledger thread_id missing".to_owned())?
-            .to_owned();
-        let turn = event
-            .str_at("failed_turn_id")
-            .ok_or_else(|| "ledger failed_turn_id missing".to_owned())?
-            .to_owned();
-        let claim = event
-            .str_at("claim")
-            .ok_or_else(|| "ledger claim missing".to_owned())?
-            .to_owned();
-        let cause = event
-            .str_at("cause")
-            .ok_or_else(|| "ledger cause missing".to_owned())?
-            .to_owned();
-        let cut_key = match event.get("cut_key") {
-            None | Some(Json::Null) => None,
-            Some(Json::Array(items)) if items.is_empty() => None,
-            Some(Json::Array(items)) => {
-                let mut values = Vec::with_capacity(items.len());
-                for item in items {
-                    let text = item
-                        .as_str()
-                        .ok_or_else(|| "ledger cut_key must hold strings".to_owned())?;
-                    values.push(text.to_owned());
-                }
-                Some(ClaimKey::canonical(values))
-            }
-            Some(_) => {
-                return Err("ledger cut_key must be an array or null".to_owned());
-            }
-        };
-        let key = cut_key.unwrap_or_else(|| ClaimKey::pair(&thread, &turn));
-        let alias = (thread, turn);
-        if matches!(cause.as_str(), "manual_ack" | "pre_send_abort") {
-            if claims.get(&key) != Some(&claim) {
-                return Err("ledger claim mismatch".to_owned());
-            }
-            claims.remove(&key);
-            if aliases.get(&alias) == Some(&key) {
-                aliases.remove(&alias);
-            }
-        } else {
-            claims.insert(key.clone(), claim);
-            aliases.insert(alias, key);
-        }
-    }
-    Ok((claims, aliases))
-}
-
-/// Resolve the exact active claim token stored in the append-only ledger for
-/// one row. Missing rows, missing tokens, malformed ledgers and token
-/// mismatches all return `None` so callers fail closed.
 fn exact_ledger_claim(ledger_path: &Path, row: &Json) -> Result<Option<String>, String> {
-    let (claims, aliases) = ledger_active_claims(ledger_path)?;
-    let mut key = None;
-    if let Ok(candidate) = ClaimKey::from_row(row) {
-        if claims.contains_key(&candidate) {
-            key = Some(candidate);
-        }
-    }
-    if key.is_none() {
-        if let (Some(thread), Some(turn)) = (row.str_at("thread_id"), row.str_at("turn_id")) {
-            let pair = ClaimKey::pair(thread, turn);
-            if claims.contains_key(&pair) {
-                key = Some(pair);
-            } else if let Some(alias) = aliases.get(&(thread.to_owned(), turn.to_owned())) {
-                if claims.contains_key(alias) {
-                    key = Some(alias.clone());
-                }
-            }
-        }
-    }
-    let Some(key) = key else {
-        return Ok(None);
-    };
-    let Some(stored) = claims.get(&key) else {
-        return Ok(None);
-    };
-    let Some(current) = row.str_at("claim").filter(|value| !value.is_empty()) else {
-        return Ok(None);
-    };
-    if stored.is_empty() || stored != current {
-        return Ok(None);
-    }
-    Ok(Some(stored.clone()))
+    ContinuationStore::exact_ledger_claim(ledger_path, row).map_err(|error| error.to_string())
 }
 
 pub trait OrcaCliRunner {

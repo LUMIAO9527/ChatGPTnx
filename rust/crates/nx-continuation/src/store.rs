@@ -6,7 +6,7 @@ use crate::policy::ContinuationError;
 use nx_vault::atomic::{atomic_replace, exclusive_file_lock, preserve_recovery};
 use nx_vault::json::Json;
 use nx_vault::sha256::digest_hex;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -178,12 +178,19 @@ pub struct ContinuationStore {
     pub data: Json,
     pub blocked: bool,
     pub recovery_path: Option<PathBuf>,
+    ledger: Ledger,
+    live_dispatches: HashMap<String, u64>,
+    depth: usize,
+}
+
+#[derive(Default)]
+struct Ledger {
     claims: HashMap<ClaimKey, String>,
     aliases: HashMap<(String, String), ClaimKey>,
     attempts: BTreeMap<String, Attempt>,
-    live_dispatches: HashMap<String, u64>,
+    collisions: HashSet<ClaimKey>,
+    dispatched_fallbacks: HashSet<String>,
     end: usize,
-    depth: usize,
 }
 
 impl ContinuationStore {
@@ -252,11 +259,8 @@ impl ContinuationStore {
             data,
             blocked,
             recovery_path,
-            claims: HashMap::new(),
-            aliases: HashMap::new(),
-            attempts: BTreeMap::new(),
+            ledger: Ledger::default(),
             live_dispatches: HashMap::new(),
-            end: 0,
             depth: 1,
         };
         let result = store.transaction_inner(now, |store| {
@@ -294,7 +298,7 @@ impl ContinuationStore {
             // A crash between ledger fsync and projection replacement leaves a
             // queued row with a missing/null `cut_key` or provider-only IDs.
             // Resolve the canonical alias identity while holding the lock.
-            if let Some(canonical) = self.claimed_identity(&row) {
+            if let Some(canonical) = self.ledger.claimed_identity(&row) {
                 let differs_from_pair = match (row.str_at("thread_id"), row.str_at("turn_id")) {
                     (Some(thread_id), Some(turn)) => canonical != ClaimKey::pair(thread_id, turn),
                     _ => true,
@@ -308,8 +312,16 @@ impl ContinuationStore {
                 key = canonical;
             }
             let state = row.str_at("state").unwrap_or("");
-            if state == "sending" || (state == "queued" && self.claims.contains_key(&key)) {
-                let claim = self.claims.get(&key).map(Json::from).unwrap_or(Json::Null);
+            if state == "sending" || (state == "queued" && self.ledger.claims.contains_key(&key)) {
+                let claim = if self.ledger.collisions.contains(&key) {
+                    Json::Null
+                } else {
+                    self.ledger
+                        .claims
+                        .get(&key)
+                        .map(Json::from)
+                        .unwrap_or(Json::Null)
+                };
                 let changes = Json::object([
                     ("state", Json::from("failed")),
                     ("note", Json::from("发送结果待核实")),
@@ -329,18 +341,56 @@ impl ContinuationStore {
     }
 
     fn read_ledger(&mut self) -> Result<(), ContinuationError> {
-        let raw = fs::read(&self.ledger_path).map_err(ContinuationError::store)?;
+        let recorded = self.data.int_at("size").unwrap_or(0).max(0) as usize;
+        self.ledger = Ledger::read(&self.ledger_path, recorded)?;
+        if !self.ledger.attempts.is_empty() || self.data.contains_key("attempts") {
+            self.data.set(
+                "attempts",
+                Json::Object(
+                    self.ledger
+                        .attempts
+                        .iter()
+                        .map(|(operation, attempt)| (operation.clone(), attempt.document()))
+                        .collect(),
+                ),
+            );
+        }
+        self.data.set("size", Json::Int(self.ledger.end as i64));
+        Ok(())
+    }
+
+    /// Verify a legacy row's exact active token from the same replay used by
+    /// writers. A collision never authorizes the legacy adapter to act.
+    pub fn exact_ledger_claim(
+        path: &Path,
+        row: &Json,
+    ) -> Result<Option<String>, ContinuationError> {
+        let ledger = Ledger::read(path, 0)?;
+        Ok(ledger
+            .claimed_identity(row)
+            .filter(|key| !ledger.collisions.contains(key))
+            .and_then(|key| ledger.claims.get(&key))
+            .filter(|claim| !claim.is_empty() && row.str_at("claim") == Some(claim.as_str()))
+            .cloned())
+    }
+}
+
+impl Ledger {
+    fn read(path: &Path, recorded: usize) -> Result<Self, ContinuationError> {
+        let raw = fs::read(path).map_err(ContinuationError::store)?;
         let end = raw
             .iter()
             .rposition(|byte| *byte == b'\n')
             .map_or(0, |index| index + 1);
-        let recorded = self.data.int_at("size").unwrap_or(0).max(0) as usize;
         if end < recorded {
             return Err(ContinuationError::store("ledger shrank"));
         }
-        let mut claims = HashMap::new();
-        let mut aliases = HashMap::new();
+        // Validate each historical fence independently. The canonical
+        // projection is built after exact claims, revisions and releases replay.
+        let mut active: HashMap<ClaimKey, HashMap<ClaimKey, String>> = HashMap::new();
+        let mut aliases: HashMap<(String, String), ClaimKey> = HashMap::new();
         let mut attempts: BTreeMap<String, Attempt> = BTreeMap::new();
+        let mut dispatched_fallbacks = HashSet::new();
         for line in raw[..end].split(|byte| *byte == b'\n') {
             if line.is_empty() {
                 continue;
@@ -380,7 +430,7 @@ impl ContinuationStore {
                                 .to_owned(),
                         );
                     }
-                    Some(ClaimKey::canonical(values))
+                    Some(ClaimKey(values))
                 }
                 Some(_) => {
                     return Err(ContinuationError::store(
@@ -388,10 +438,13 @@ impl ContinuationStore {
                     ))
                 }
             };
-            let key = cut_key.unwrap_or_else(|| ClaimKey::pair(&thread, &turn));
+            let raw_key = cut_key.unwrap_or_else(|| ClaimKey::pair(&thread, &turn));
+            let key = ClaimKey::canonical(raw_key.0.clone());
             let alias = (thread, turn);
+            let previous_alias = aliases.get(&alias).filter(|key| active.contains_key(*key));
+            let group = active.entry(key.clone()).or_default();
             if cause == "nx_attempt_v1" {
-                let attempt = event
+                let mut attempt = event
                     .get("attempt")
                     .and_then(Attempt::from_document)
                     .ok_or_else(|| ContinuationError::store("invalid continuation attempt"))?;
@@ -404,15 +457,22 @@ impl ContinuationStore {
                         )
                     || match attempts.get(&claim) {
                         Some(previous) => {
-                            claims.get(&key) != Some(&claim)
+                            Self::matching_claim(
+                                group,
+                                (raw_key != key).then_some(&raw_key),
+                                &claim,
+                            )
+                            .is_none()
                                 || previous.action.cut != attempt.action.cut
                                 || previous.revision.checked_add(1) != Some(attempt.revision)
                         }
                         None => {
                             attempt.revision != 0
                                 || attempt.state != State::Reserved
-                                || claims.contains_key(&key)
-                                || aliases.contains_key(&alias)
+                                || group.contains_key(&raw_key)
+                                || (raw_key == key && !group.is_empty())
+                                || previous_alias
+                                    .is_some_and(|saved| saved != &key || raw_key == key)
                         }
                     }
                 {
@@ -420,57 +480,126 @@ impl ContinuationStore {
                         "continuation attempt identity mismatch",
                     ));
                 }
-                attempts.insert(claim.clone(), attempt);
-            }
-            if matches!(cause.as_str(), "manual_ack" | "pre_send_abort") {
+                if let Some(previous) = attempts.get(&claim) {
+                    if previous.state == State::Reconciling
+                        && previous.request != attempt.request
+                        && matches!(
+                            attempt.state,
+                            State::Dispatching
+                                | State::AwaitingStart
+                                | State::Reconciling
+                                | State::Started
+                                | State::SameTurnResumed
+                                | State::Ready
+                                | State::Finished
+                                | State::TurnFailed
+                        )
+                    {
+                        dispatched_fallbacks.insert(claim.clone());
+                    }
+                    if dispatched_fallbacks.contains(&claim) {
+                        // The old fallback might also have run. Evidence about
+                        // the original request alone cannot release this session.
+                        let revision = attempt.revision;
+                        attempt.clone_from(previous);
+                        attempt.revision = revision;
+                    } else {
+                        attempt.replay_reconciliation(previous);
+                    }
+                } else {
+                    group.insert(raw_key, claim.clone());
+                }
+                attempts.insert(claim, attempt);
+            } else if matches!(cause.as_str(), "manual_ack" | "pre_send_abort") {
                 if attempts.contains_key(&claim) {
                     return Err(ContinuationError::store(
                         "continuation attempt cannot be released by a legacy event",
                     ));
                 }
-                if claims.get(&key) != Some(&claim) {
+                let matched = Self::matching_claim(group, None, &claim).cloned();
+                let Some(matched) = matched else {
                     return Err(ContinuationError::store("ledger claim mismatch"));
+                };
+                group.remove(&matched);
+                if group.is_empty() {
+                    active.remove(&key);
+                    aliases.retain(|_, saved| saved != &key);
                 }
-                claims.remove(&key);
-                if aliases.get(&alias) == Some(&key) {
-                    aliases.remove(&alias);
-                }
+                continue;
             } else {
-                if claims
-                    .get(&key)
+                if group
+                    .get(&raw_key)
                     .is_some_and(|old| attempts.contains_key(old) && old != &claim)
-                    || aliases
-                        .get(&alias)
-                        .and_then(|previous| claims.get(previous))
-                        .is_some_and(|old| attempts.contains_key(old) && old != &claim)
+                    || (raw_key == key
+                        && group
+                            .values()
+                            .any(|old| attempts.contains_key(old) && old != &claim))
+                    || (previous_alias.is_some_and(|previous| previous != &key)
+                        && attempts.values().any(|attempt| {
+                            attempt.action.cut.target.provider_thread == alias.0
+                                && attempt.action.cut.old_turn == alias.1
+                        }))
                 {
                     return Err(ContinuationError::store("continuation attempt overwritten"));
                 }
-                claims.insert(key.clone(), claim);
-                // Track the provider-ID alias for every ledger claim, even
-                // when the recorded `cut_key` was null.
-                aliases.insert(alias, key);
+                group.insert(raw_key, claim);
+            }
+            aliases.insert(alias, key);
+        }
+        let mut claims = HashMap::new();
+        let mut collisions = HashSet::new();
+        for (key, group) in active {
+            if group.len() > 1 {
+                collisions.insert(key.clone());
+            }
+            if let Some(claim) = group.into_values().max_by(|a, b| {
+                Self::claim_priority(attempts.get(a))
+                    .cmp(&Self::claim_priority(attempts.get(b)))
+                    .then_with(|| a.cmp(b))
+            }) {
+                claims.insert(key, claim);
             }
         }
-        self.claims = claims;
-        self.aliases = aliases;
-        if !attempts.is_empty() || self.data.contains_key("attempts") {
-            self.data.set(
-                "attempts",
-                Json::Object(
-                    attempts
-                        .iter()
-                        .map(|(operation, attempt)| (operation.clone(), attempt.document()))
-                        .collect(),
-                ),
-            );
-        }
-        self.attempts = attempts;
-        self.end = end;
-        self.data.set("size", Json::Int(end as i64));
-        Ok(())
+        Ok(Self {
+            claims,
+            aliases,
+            attempts,
+            collisions,
+            dispatched_fallbacks,
+            end,
+        })
     }
 
+    fn matching_claim<'a>(
+        group: &'a HashMap<ClaimKey, String>,
+        fenced: Option<&ClaimKey>,
+        token: &str,
+    ) -> Option<&'a ClaimKey> {
+        if let Some(raw) = fenced {
+            return group
+                .get_key_value(raw)
+                .filter(|(_, claim)| *claim == token)
+                .map(|(key, _)| key);
+        }
+        // New revisions and releases of pre-migration records use the canonical
+        // key. Match their exact token to the original fenced record.
+        let mut matches = group.iter().filter(|(_, claim)| *claim == token);
+        let (key, _) = matches.next()?;
+        matches.next().is_none().then_some(key)
+    }
+
+    fn claim_priority(attempt: Option<&Attempt>) -> u8 {
+        match attempt.map(Attempt::review_state) {
+            Some(State::Reconciling | State::AwaitingStart) => 4,
+            None => 3, // Legacy claim with no admission evidence.
+            Some(State::Started | State::SameTurnResumed) => 2,
+            Some(State::Ready | State::Reserved) => 1,
+            _ => 0,
+        }
+    }
+}
+
+impl ContinuationStore {
     pub fn claim_key(&self, row: &Json) -> Result<ClaimKey, ContinuationError> {
         ClaimKey::from_row(row)
     }
@@ -494,13 +623,15 @@ impl ContinuationStore {
         if legacy_has {
             return true;
         }
-        self.claimed_identity(row).is_some()
+        self.ledger.claimed_identity(row).is_some()
     }
 
     pub fn has_claim(&self, row: &Json) -> bool {
-        self.claimed_identity(row).is_some()
+        self.ledger.claimed_identity(row).is_some()
     }
+}
 
+impl Ledger {
     /// Resolve the canonical claimed key for a row from its explicit
     /// `cut_key`, the provider `(thread_id, turn_id)` key, and any recorded
     /// alias mapping. Checks every identity before admitting a claim.
@@ -520,7 +651,9 @@ impl ContinuationStore {
         let alias = self.aliases.get(&(thread.to_owned(), turn.to_owned()))?;
         self.claims.contains_key(alias).then(|| alias.clone())
     }
+}
 
+impl ContinuationStore {
     /// Append one ledger record before any adapter send. A crash after fsync
     /// can only lose a send, never duplicate one.
     pub fn append(
@@ -555,7 +688,7 @@ impl ContinuationStore {
         let (key, claim, cause, abort_reason) = match &mode {
             AppendMode::Claim => {
                 if self.consumed(row)
-                    || self.attempts.values().any(|attempt| {
+                    || self.attempts().any(|attempt| {
                         attempt.holds_session()
                             && attempt.action.cut.target.provider_thread == thread_id
                     })
@@ -578,13 +711,13 @@ impl ContinuationStore {
                     .str_at("claim")
                     .ok_or_else(|| ContinuationError::store("ack requires a claim"))?
                     .to_owned();
-                let Some(key) = self.claimed_identity(row) else {
+                let Some(key) = self.ledger.claimed_identity(row) else {
                     return Ok(false);
                 };
-                if self.claims.get(&key) != Some(&claim) {
-                    return Ok(false);
-                }
-                if self.attempts.contains_key(&claim) {
+                if self.ledger.claims.get(&key) != Some(&claim)
+                    || self.ledger.collisions.contains(&key)
+                    || self.ledger.attempts.contains_key(&claim)
+                {
                     return Ok(false);
                 }
                 (key, claim, "manual_ack".to_owned(), None)
@@ -594,13 +727,13 @@ impl ContinuationStore {
                     .str_at("claim")
                     .ok_or_else(|| ContinuationError::store("abort requires a claim"))?
                     .to_owned();
-                let Some(key) = self.claimed_identity(row) else {
+                let Some(key) = self.ledger.claimed_identity(row) else {
                     return Ok(false);
                 };
-                if self.claims.get(&key) != Some(&claim) {
-                    return Ok(false);
-                }
-                if self.attempts.contains_key(&claim) {
+                if self.ledger.claims.get(&key) != Some(&claim)
+                    || self.ledger.collisions.contains(&key)
+                    || self.ledger.attempts.contains_key(&claim)
+                {
                     return Ok(false);
                 }
                 (
@@ -611,9 +744,7 @@ impl ContinuationStore {
                 )
             }
         };
-        let cut_key = if key == row_key {
-            row.get("cut_key").cloned().unwrap_or(Json::Null)
-        } else if key == ClaimKey::pair(&thread_id, &failed_turn_id) {
+        let cut_key = if key == ClaimKey::pair(&thread_id, &failed_turn_id) {
             Json::Null
         } else {
             Json::Array(key.0.iter().map(Json::from).collect())
@@ -644,7 +775,7 @@ impl ContinuationStore {
                 .open(&self.ledger_path)
                 .map_err(ContinuationError::store)?;
             let current_len = stream.metadata().map_err(ContinuationError::store)?.len();
-            let end = self.end as u64;
+            let end = self.ledger.end as u64;
             if current_len < end {
                 return Err(ContinuationError::store("ledger shrank"));
             }
@@ -702,7 +833,7 @@ impl ContinuationStore {
             let row = Self::cut_row(&action.cut);
             let target = &action.cut.target;
             if store.consumed(&row)
-                || store.attempts.values().any(|attempt| {
+                || store.attempts().any(|attempt| {
                     let old = &attempt.action.cut.target;
                     // A new epoch on the same placement cannot release unknown admission.
                     attempt.holds_session()
@@ -755,11 +886,19 @@ impl ContinuationStore {
     ) -> Result<Option<Attempt>, ContinuationError> {
         let updated = self.transaction(now, |store| {
             store.read_ledger()?;
-            let Some(mut attempt) = store.attempts.get(operation).cloned() else {
+            if store.ledger.dispatched_fallbacks.contains(operation) {
+                return Ok(None);
+            }
+            let Some(mut attempt) = store.ledger.attempts.get(operation).cloned() else {
                 return Ok(None);
             };
             let previous_state = attempt.state;
             if attempt.revision != expected_revision || !transition(&mut attempt) {
+                return Ok(None);
+            }
+            if matches!(attempt.state, State::Dispatching | State::Reserved)
+                && store.ledger.collisions.contains(&attempt.action.cut.key())
+            {
                 return Ok(None);
             }
             if previous_state == State::Dispatching
@@ -792,12 +931,12 @@ impl ContinuationStore {
     }
 
     pub fn attempt(&self, cut: &Cut) -> Option<&Attempt> {
-        let key = self.claimed_identity(&Self::cut_row(cut))?;
-        self.attempts.get(self.claims.get(&key)?)
+        let key = self.ledger.claimed_identity(&Self::cut_row(cut))?;
+        self.ledger.attempts.get(self.ledger.claims.get(&key)?)
     }
 
     pub fn attempts(&self) -> impl Iterator<Item = &Attempt> {
-        self.attempts.values()
+        self.ledger.attempts.values()
     }
 
     pub fn visible_attempts(&self) -> impl Iterator<Item = &Attempt> {
@@ -828,9 +967,9 @@ impl ContinuationStore {
 
     /// Includes legacy claims without a projected row and manually hidden rows.
     pub fn legacy_review(&self, cut: &Cut) -> Option<(Option<&str>, bool)> {
-        let key = self.claimed_identity(&Self::cut_row(cut));
-        let claim = key.as_ref().and_then(|key| self.claims.get(key));
-        if claim.is_some_and(|claim| self.attempts.contains_key(claim)) {
+        let key = self.ledger.claimed_identity(&Self::cut_row(cut));
+        let claim = key.as_ref().and_then(|key| self.ledger.claims.get(key));
+        if claim.is_some_and(|claim| self.ledger.attempts.contains_key(claim)) {
             return None;
         }
         let unresolved = self.review_rows().any(|row| {
@@ -849,7 +988,9 @@ impl ContinuationStore {
                 .chain(
                     row.str_at("thread_id")
                         .zip(row.str_at("turn_id"))
-                        .and_then(|(thread, turn)| self.aliases.get(&(thread.into(), turn.into())))
+                        .and_then(|(thread, turn)| {
+                            self.ledger.aliases.get(&(thread.into(), turn.into()))
+                        })
                         .cloned(),
                 )
                 .any(|key| key == cut_key || key.matches_session(target))
