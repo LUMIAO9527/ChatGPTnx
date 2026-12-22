@@ -147,9 +147,9 @@ window.NXViews.usage = c => {
     note=queried?'上次查询 '+queried:inactive?'非当前活跃账号 · 切到此号后自动读取实时额度':'等待读取实时额度';
   }else if(platform==='dsh'&&!all){
     const time=t=>t?new Date(t*1000).toLocaleTimeString('zh-CN',clockOptions):'';
-    const wallet=detail?.wallets||[],failed=detail?.wallet_status==='failed';
+    const wallet=detail?.wallets||[],failed=detail?.wallet_status==='failed',cachedWallet=detail?.stale===true;
     const status=failed?'读取失败':detail?.wallet_status==='signed-out'?'未登录':'读取中';
-    note=`<span class="wallet-line">DeepSeek 账号余额<span>${wallet.length?(failed?'读取失败 · 上次 ':'')+time(detail.wallet_at)+(failed?'':' 更新'):status}</span></span>`;
+    note=`<span class="wallet-line">DeepSeek 账号余额<span>${wallet.length?(failed?'读取失败 · 上次 ':cachedWallet?'上次查询 ':'')+time(detail.wallet_at)+(failed||cachedWallet?'':' 更新'):status}</span></span>`;
     for(const currency of new Set(wallet.map(w=>w.currency))){
       const values=wallet.filter(w=>w.currency===currency).map(w=>
         `<span>${w.kind==='bonus'?'赠金':'充值'} <b>${esc(w.currency)} ${esc(w.amount)}</b></span>`);
@@ -183,7 +183,7 @@ window.NXViews.usage = c => {
           periodValue:lifetime?(r.included?r.tokens:null):r.period_tokens};
       }):[]),
       ...selected.map(r=>({id:'agent:'+r.id,platform:r.platform,label:r.name,active:r.active,periodValue:r.tokens,fallback:r.cumulative_only?r.lifetime_tokens:null,
-        note:r.active!=null?(r.active?'查看额度':r.quota?'上次查询':'未查询'):r.cumulative_only&&!lifetime?'本机累计':r.tokens==null&&r.quota?'实时额度':''})),
+        note:r.active!=null?(r.active&&!r.quota?.stale?'查看额度':r.quota?'上次查询':'未查询'):r.cumulative_only&&!lifetime?'本机累计':r.tokens==null&&r.quota?'实时额度':''})),
     ].sort((a,b)=>{const diff=(math.count(b.periodValue)??-1n)-(math.count(a.periodValue)??-1n);return diff<0n?-1:diff>0n?1:0;});
     const markup=rows.map(r=>{
       const isCodex=r.platform==='codex',label=isCodex?name(r.account):r.label;

@@ -5,10 +5,13 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+mod agent_quota;
+#[cfg(windows)]
+mod dsh_wallet;
 #[cfg(windows)]
 mod jobs;
 mod location;
-mod logs;
+pub(super) mod logs;
 mod otp;
 mod pricing;
 mod transfer;
@@ -21,6 +24,9 @@ pub(super) struct Pending {
     pub(super) operation: Option<Json>,
     pub(super) result: Option<Json>,
     logs: logs::Cache,
+    agent_quota: agent_quota::Probe,
+    #[cfg(windows)]
+    dsh_wallet: dsh_wallet::Probe,
     #[cfg(windows)]
     hotkeys: Option<crate::shell::HotkeysController<crate::shell::Win32HotkeyPort>>,
     pub(super) usage_revision: i64,

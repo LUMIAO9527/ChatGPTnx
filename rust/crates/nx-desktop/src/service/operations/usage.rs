@@ -275,6 +275,32 @@ impl Service {
                 .and_then(Json::as_array)
                 .is_none_or(|a| a.is_empty())
             {
+                let home = self.ports.process.usage_home();
+                if let Some(root) = home.as_ref() {
+                    #[cfg(windows)]
+                    if matches!(
+                        args.get(1).and_then(Json::as_str),
+                        None | Some("all" | "dsh")
+                    ) {
+                        self.extra.dsh_wallet.refresh(
+                            root,
+                            s.data_dir(),
+                            now,
+                            args.get(3) == Some(&Json::Bool(true)),
+                        );
+                    }
+                    if matches!(
+                        args.get(1).and_then(Json::as_str),
+                        None | Some("all" | "antigravity")
+                    ) {
+                        self.extra.agent_quota.refresh(
+                            root,
+                            s.data_dir(),
+                            now,
+                            args.get(3) == Some(&Json::Bool(true)),
+                        );
+                    }
+                }
                 report = self.extra.logs.read(
                     s,
                     if days == i64::MAX {
@@ -284,7 +310,7 @@ impl Service {
                     },
                     now,
                     args.get(3) == Some(&Json::Bool(true)),
-                    self.ports.process.usage_home(),
+                    home,
                 );
                 logs::enrich(&mut report, s.data_dir());
             }

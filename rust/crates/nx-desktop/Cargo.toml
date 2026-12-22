@@ -23,6 +23,7 @@ nx-media = { path = '../nx-media' }
 nx-proto = { workspace = true }
 ruzstd = "0.9.1"
 qrcodegen = "1.8.0"
+yaml-rust2 = { version = "0.10", default-features = false }
 
 [build-dependencies]
 nx-vault = { workspace = true }

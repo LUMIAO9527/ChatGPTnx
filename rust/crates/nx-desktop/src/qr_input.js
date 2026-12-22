@@ -47,14 +47,3 @@ for (const method of ['authenticator_choose', 'mfa_choose', 'mfa_clipboard']) {
     return submit({email, uris});
   };
 }
-
-const readAgentUsage = api.read_agent_usage;
-api.read_agent_usage = async (...args) => {
-  let report = await readAgentUsage(...args);
-  for (let poll = 0; report?.scanning && poll < 240; poll++) {
-    await new Promise(resolve => setTimeout(resolve, 250));
-    args[3] = false;
-    report = await readAgentUsage(...args);
-  }
-  return report;
-};

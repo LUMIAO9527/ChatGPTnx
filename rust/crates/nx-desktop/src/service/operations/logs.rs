@@ -30,7 +30,9 @@ impl Cache {
             }
         }
         if force {
-            self.ready.remove(&days);
+            if let Some((stamp, _)) = self.ready.get_mut(&days) {
+                *stamp = 0;
+            }
         }
         if let Some((stamp, v)) = self.ready.get(&days) {
             if (0..300).contains(&(now - *stamp)) {
@@ -55,16 +57,35 @@ impl Cache {
                     ("antigravity", home.join(".gemini/antigravity/brain")),
                 ]);
             }
+            let path = s.data_dir().join("agent-usage.json");
             let (tx, rx) = mpsc::channel();
             self.work = Some(rx);
             std::thread::spawn(move || {
-                let _ = tx.send((
-                    days,
-                    scan(roots, &local_day(now - (days - 1) * 86400), &local_day(now)),
-                ));
+                let report = scan(roots, &local_day(now - (days - 1) * 86400), &local_day(now));
+                if let Some(period) = period_key(days) {
+                    if report
+                        .get("available")
+                        .and_then(Json::as_object)
+                        .is_some_and(|a| !a.is_empty())
+                    {
+                        let mut saved = source(path.clone()).unwrap_or(Json::Object(vec![]));
+                        saved.set(period, report.clone());
+                        if let Ok(bytes) = saved.to_bytes() {
+                            if bytes.len() <= 2_097_152 {
+                                let _ = nx_vault::atomic::atomic_replace(&path, &bytes, true);
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send((days, report));
             });
         }
-        let mut out = empty_agent_usage_report();
+        // Serve the last matching period immediately, even during a forced refresh.
+        let mut out = self
+            .ready
+            .get(&days)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| cached(s.data_dir(), days));
         out.set("pending", true.into());
         out.set("scanning", true.into());
         out
@@ -179,8 +200,8 @@ fn scan(roots: Vec<(&str, PathBuf)>, start: &str, end: &str) -> Json {
                 let Ok(text) = std::str::from_utf8(&line) else {
                     continue;
                 };
-                if agent != "dsh"
-                    && !text.contains("turn_context")
+                if !text.contains("turn_context")
+                    && !(agent == "dsh" && text.contains("session"))
                     && !text.contains("request/context")
                     && !text.contains("model/selection")
                     && !text.contains("session_meta")
@@ -497,7 +518,29 @@ fn scan(roots: Vec<(&str, PathBuf)>, start: &str, end: &str) -> Json {
     report
 }
 
-fn source(path: PathBuf) -> Option<Json> {
+fn period_key(days: i64) -> Option<&'static str> {
+    match days {
+        7 => Some("7"),
+        30 => Some("30"),
+        180 => Some("180"),
+        n if n > 3650 => Some("all"),
+        _ => None,
+    }
+}
+
+pub(crate) fn cached(data: &Path, days: i64) -> Json {
+    period_key(days)
+        .and_then(|period| {
+            let saved = source(data.join("agent-usage.json"))?;
+            let result = crate::service::project_usage_report(saved.get(period)?);
+            result.get("rows")?.as_array()?;
+            result.get("available")?.as_object()?;
+            Some(result)
+        })
+        .unwrap_or_else(empty_agent_usage_report)
+}
+
+pub(super) fn source(path: PathBuf) -> Option<Json> {
     nx_vault::atomic::assert_safe_path(&path).ok()?;
     let file = fs::File::open(path).ok()?;
     if !file.metadata().ok()?.is_file() {
@@ -510,7 +553,7 @@ fn source(path: PathBuf) -> Option<Json> {
     }
     Json::parse_bytes(&bytes).ok()
 }
-pub(super) fn enrich(report: &mut Json, data: &std::path::Path) {
+pub(crate) fn enrich(report: &mut Json, data: &std::path::Path) {
     let mut rows = report
         .get("rows")
         .and_then(Json::as_array)
@@ -527,6 +570,11 @@ pub(super) fn enrich(report: &mut Json, data: &std::path::Path) {
     ] {
         let Some(src) = source(data.join(file)) else {
             continue;
+        };
+        let src = if agent == "zcode" {
+            src.get("quota").cloned().unwrap_or(src)
+        } else {
+            src
         };
         let mut accounts = vec![];
         let mut ids = HashSet::new();
@@ -553,8 +601,20 @@ pub(super) fn enrich(report: &mut Json, data: &std::path::Path) {
                     ("stale", true.into()),
                     ("included", false.into()),
                 ]);
+                account.set("active", entry.bool_at("active").unwrap_or(false).into());
                 if let Some(q) = src.get_path(&["snapshots", id]) {
-                    account.set("quota", q.clone())
+                    let mut quota = q.clone();
+                    let active = entry.bool_at("active") == Some(true);
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64;
+                    let stale = !active
+                        || q.int_at("updated_at")
+                            .is_none_or(|t| !(0..=300).contains(&(now - t)));
+                    quota.set("stale", stale.into());
+                    account.set("stale", stale.into());
+                    account.set("quota", quota)
                 }
                 accounts.push(account);
             }
@@ -608,7 +668,15 @@ pub(super) fn enrich(report: &mut Json, data: &std::path::Path) {
             for k in ["id", "name", "platform"] {
                 row.set(k, agent.into())
             }
-            row.set("stale", true.into());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let stale = agent != "dsh"
+                || row
+                    .int_at("wallet_at")
+                    .is_none_or(|t| !(0..=300).contains(&(now - t)));
+            row.set("stale", stale.into());
             accounts.push(row);
         }
         // Quota-only rows can arrive while logs are still being scanned.
@@ -741,4 +809,29 @@ fn timestamp_respects_offset() {
         timestamp("2026-12-22T00:01:00+08:00"),
         timestamp("2026-12-21T16:01:00.001Z")
     );
+}
+
+#[test]
+#[ignore = "requires local summary fixtures"]
+fn inspect_cached_usage() {
+    let data = PathBuf::from(std::env::var_os("NX_TEST_DATA").unwrap());
+    for days in [7, 30, 180, 20000] {
+        let mut report = cached(&data, days);
+        enrich(&mut report, &data);
+        let rows = report.get("rows").unwrap().as_array().unwrap();
+        let groups = rows
+            .iter()
+            .filter(|r| {
+                r.get_path(&["quota", "groups"])
+                    .and_then(Json::as_array)
+                    .is_some_and(|a| !a.is_empty())
+            })
+            .count();
+        eprintln!("period={days} rows={} quotas={groups}", rows.len());
+        assert!(groups >= 1 && report.get_path(&["stats", "codex", "input"]).is_some());
+        assert!(report.get("device_usage").is_some());
+        assert!(rows
+            .iter()
+            .any(|r| r.str_at("platform") == Some("dsh") && r.get("wallets").is_some()));
+    }
 }

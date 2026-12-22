@@ -2853,6 +2853,11 @@ fn write_reset_records(path: &Path, records: &Json) -> Result<(), String> {
 pub struct WinHttpPort;
 
 #[cfg(windows)]
+pub(crate) fn dsh_wallet(token: &str) -> Result<HttpResponse, PortError> {
+    winhttp_impl::wallet(token)
+}
+
+#[cfg(windows)]
 impl HttpPort for WinHttpPort {
     #[cfg(windows)]
     fn probe_relay(
@@ -3423,11 +3428,29 @@ mod winhttp_impl {
         send_with(request, 180_000, &RealWinHttp, Some((limit, cancel)))
     }
 
+    pub(super) fn wallet(token: &str) -> Result<HttpResponse, PortError> {
+        let request = HttpRequest {
+            method: "GET".into(),
+            url: "https://platform.deepseek.com/api/v0/users/get_user_summary".into(),
+            headers: vec![("x-dsh-auth-token".into(), token.into())],
+            body: vec![],
+        };
+        send_to(&request, 8000, &RealWinHttp, None, true)
+    }
     fn send_with<A: WinHttpApi + ?Sized>(
         request: &HttpRequest,
         timeout_ms: u64,
         api: &A,
         release: Option<(usize, &AtomicBool)>,
+    ) -> Result<HttpResponse, PortError> {
+        send_to(request, timeout_ms, api, release, false)
+    }
+    fn send_to<A: WinHttpApi + ?Sized>(
+        request: &HttpRequest,
+        timeout_ms: u64,
+        api: &A,
+        release: Option<(usize, &AtomicBool)>,
+        wallet: bool,
     ) -> Result<HttpResponse, PortError> {
         if !matches!(request.method.as_str(), "GET" | "POST") {
             return Err(invalid_request());
@@ -3439,7 +3462,9 @@ mod winhttp_impl {
         {
             return Err(invalid_request());
         }
-        let (host, rest) = if release.is_some() {
+        let (host, rest) = if wallet {
+            ("platform.deepseek.com", "/api/v0/users/get_user_summary")
+        } else if release.is_some() {
             let rest = request
                 .url
                 .strip_prefix("https://")
@@ -3605,7 +3630,11 @@ mod winhttp_impl {
         }
         let mut response_body = Vec::new();
         let mut chunk = [0u8; 16 * 1024];
-        let limit = release.map_or(MAX_RESPONSE_BYTES, |(limit, _)| limit);
+        let limit = if wallet {
+            65536
+        } else {
+            release.map_or(MAX_RESPONSE_BYTES, |(limit, _)| limit)
+        };
         while release.is_none() || status == 200 {
             if release.is_some_and(|(_, cancel)| cancel.load(Ordering::Acquire)) {
                 return Err(PortError::Io("release request cancelled".into()));

@@ -1003,7 +1003,18 @@ impl Service {
             ),
         ]);
         if initial {
-            data.set("agent_usage", self.cached_agent_usage());
+            let mut report = self.cached_agent_usage();
+            if report
+                .get("rows")
+                .and_then(Json::as_array)
+                .is_none_or(|r| r.is_empty())
+            {
+                if let Some(store) = self.store.as_ref() {
+                    report = operations::logs::cached(store.data_dir(), 30);
+                    operations::logs::enrich(&mut report, store.data_dir());
+                }
+            }
+            data.set("agent_usage", report);
         }
         data
     }
