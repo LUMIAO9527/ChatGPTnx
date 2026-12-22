@@ -1,7 +1,9 @@
 """Phone remote layout contracts, reviewed asset pin and offline page sync."""
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
@@ -9,10 +11,68 @@ sys.path.insert(0, str(ROOT / 'tools'))
 
 
 class MobileAssetTests(unittest.TestCase):
+    def pin_fixture(self, rust_digest=b'a' * 64):
+        import sync_mobile_assets as sync
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        pins = tuple((root / path.name, prefix, suffix) for path, prefix, suffix in sync.PINS)
+        paths = [path for path, _, _ in pins]
+        original = (
+            b"SOURCE_SHA256 = '" + b'a' * 64 + b"'",
+            b"source.digest('hex') === '" + b'a' * 64 + b"'",
+            b'pub const SOURCE_SHA256: &str = "' + rust_digest + b'";',
+        )
+        for path, content in zip(paths, original):
+            path.write_bytes(content)
+        self.enterContext(patch.multiple(sync, ROOT=root, PINS=pins))
+        return sync, root, paths, original
+
+    def test_sync_rejects_malformed_rust_pin_before_writing(self):
+        sync, _, paths, original = self.pin_fixture(b'invalid')
+        with self.assertRaisesRegex(RuntimeError, 'assets[.]rs'):
+            sync.write_pins(b'b' * 64)
+        self.assertEqual(tuple(path.read_bytes() for path in paths), original)
+
+    def test_sync_recovers_from_partial_staged_write(self):
+        sync, root, paths, original = self.pin_fixture()
+        write_bytes = Path.write_bytes
+
+        def partial_write(path, data):
+            if path.name.startswith('.assets.rs.'):
+                write_bytes(path, data[:10])
+                raise OSError('injected partial write')
+            return write_bytes(path, data)
+
+        with patch.object(Path, 'write_bytes', partial_write):
+            with self.assertRaisesRegex(OSError, 'injected partial write'):
+                sync.write_pins(b'b' * 64)
+        self.assertEqual(tuple(path.read_bytes() for path in paths), original)
+        self.assertCountEqual(root.iterdir(), paths)
+        self.assertEqual(sync.write_pins(b'b' * 64), [path.name for path in paths])
+        sync.verify_pins(b'b' * 64)
+        self.assertCountEqual(root.iterdir(), paths)
+
+    def test_sync_rolls_back_when_final_replace_fails(self):
+        sync, root, paths, original = self.pin_fixture()
+        replace = sync.os.replace
+
+        def fail_final_replace(source, destination):
+            if destination == paths[-1]:
+                raise OSError('injected replace failure')
+            return replace(source, destination)
+
+        with patch.object(sync.os, 'replace', fail_final_replace):
+            with self.assertRaisesRegex(OSError, 'injected replace failure'):
+                sync.write_pins(b'b' * 64)
+        self.assertEqual(tuple(path.read_bytes() for path in paths), original)
+        self.assertCountEqual(root.iterdir(), paths)
+        sync.write_pins(b'b' * 64)
+        sync.verify_pins(b'b' * 64)
+
     def test_source_pin_matches_desktop_relay_and_offline_explorer(self):
         from nx.remote_assets import FILES, SOURCE_SHA256, source_digest
-        from nx.version import APP_VERSION
         from build import ui_source_digest
+        from desktop_version import DESKTOP_VERSION
         ui = ROOT / 'src/ui'
         files = {name: (ui / ('' if name == 'tokens.css' else 'remote-mobile') / name).read_bytes()
                  for name in FILES}
@@ -22,8 +82,11 @@ class MobileAssetTests(unittest.TestCase):
                                         for name, data in files.items()}), SOURCE_SHA256)
         relay = (ROOT / 'tools/nx-relay/server.mjs').read_text(encoding='utf-8')
         self.assertIn("source.digest('hex') === '" + SOURCE_SHA256 + "'", relay)
-        offline = (ROOT / f'ChatGPTnx-v{APP_VERSION}.html').read_text(encoding='utf-8')
-        self.assertIn('const sourceDigest="' + ui_source_digest() + '"', offline)
+        offline = (ROOT / f'ChatGPTnx-v{DESKTOP_VERSION}.html').read_text(encoding='utf-8')
+        self.assertTrue(
+            'const sourceDigest="' + ui_source_digest() + '"' in offline,
+            'Regenerate the offline explorer with python -B -X utf8 tools/build_explorer.py',
+        )
 
     def test_mobile_page_keeps_remote_workspace_contract(self):
         html = (ROOT / 'src/ui/remote-mobile/index.html').read_text(encoding='utf-8')
