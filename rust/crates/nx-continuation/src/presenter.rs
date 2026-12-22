@@ -82,6 +82,41 @@ pub fn uncertain_accounts(rows: &[Json], switches: &[SwitchFact]) -> HashSet<Str
 }
 
 /// Project one persisted row into a read-only UI item dictionary.
+pub fn attempt_row(attempt: &crate::machine::Attempt) -> Json {
+    use crate::machine::{Host, State};
+    let state = attempt.review_state();
+    let (legacy_state, note) = match state {
+        State::Detected | State::Waiting => ("queued", "等待可用宿主"),
+        State::Ready | State::Reserved => ("queued", "等待接续"),
+        State::Delegated => ("delegated", "由宿主接续"),
+        State::AwaitingStart => ("sent", "已受理，等待原线程启动"),
+        State::Dispatching | State::Reconciling => ("failed", "结果待核实"),
+        State::Started => ("done", "原线程已启动新回合"),
+        State::Finished => ("done", "新回合已完成"),
+        State::TurnFailed => ("failed", "新回合启动后失败"),
+        State::SameTurnResumed => ("done", "原回合已恢复"),
+        State::Superseded => ("blocked", "原回合已有新输入"),
+        State::Cancelled => ("blocked", "已取消"),
+        State::Blocked => ("blocked", "接续条件未满足"),
+    };
+    let cut = &attempt.action().cut;
+    let route = match cut.target.host {
+        Host::ChatGptDesktop => "desktop",
+        Host::CodexCli => "cli",
+        Host::Orca => "orca",
+    };
+    Json::object([
+        ("thread_id", Json::from(&cut.target.provider_thread)),
+        ("turn_id", Json::from(&cut.old_turn)),
+        ("route", Json::from(route)),
+        ("revision", Json::from(&attempt.request().operation)),
+        ("state", Json::from(legacy_state)),
+        ("continuation_state", Json::from(state.name())),
+        ("note", Json::from(note)),
+        ("updated_at", Json::Int(attempt.updated_at())),
+    ])
+}
+
 pub fn display_item(
     row: &Json,
     info: &Json,
@@ -139,6 +174,9 @@ pub fn display_item(
         ("intended_target", intended_target),
         ("verified_account", verified_account),
     ]);
+    if let Some(state) = row.str_at("continuation_state") {
+        item.set("continuation_state", Json::from(state));
+    }
     if uncertain {
         item.set("account_unverified", Json::Bool(true));
         if state == "done" {

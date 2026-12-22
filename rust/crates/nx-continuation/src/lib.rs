@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod held_notice;
+pub mod machine;
 pub mod model;
 pub mod ownership;
 pub mod policy;

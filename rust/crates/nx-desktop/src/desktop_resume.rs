@@ -28,9 +28,24 @@ pub(crate) fn desktop_runtime(_: u32, _: i64) -> bool {
     false
 }
 
+pub(crate) fn shadow_process(
+    pid: u32,
+    started: i64,
+) -> Option<(nx_continuation::machine::Host, i64)> {
+    #[cfg(windows)]
+    {
+        windows::shadow_process(pid, started)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, started);
+        None
+    }
+}
+
 const WINDOW: i64 = 300;
 
-fn database(home: &Path, prefix: &str) -> Option<PathBuf> {
+pub(crate) fn database(home: &Path, prefix: &str) -> Option<PathBuf> {
     let mut versions = Vec::new();
     for item in std::fs::read_dir(home).ok()? {
         let item = item.ok()?;
@@ -50,7 +65,7 @@ fn database(home: &Path, prefix: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-fn text(s: &str) -> SqlValue {
+pub(crate) fn text(s: &str) -> SqlValue {
     SqlValue::Text(s.to_owned())
 }
 
@@ -285,21 +300,61 @@ trait Bridge {
 }
 
 fn compatible(doc: &Json) -> bool {
+    bridge_capability(doc).1
+}
+
+fn bridge_capability(doc: &Json) -> (bool, bool) {
     let Some(tools) = doc.get("tools").and_then(Json::as_array) else {
-        return false;
+        return (false, false);
     };
-    ["read_thread", "send_message_to_thread"]
-        .iter()
-        .all(|&name| {
-            tools.iter().any(|t| {
-                t.str_at("namespace") == Some("codex_app")
-                    && t.str_at("name") == Some(name)
-                    && t.get_path(&["inputSchema", "properties"]).is_some_and(|p| {
-                        p.contains_key("threadId")
-                            && (name == "read_thread" || p.contains_key("prompt"))
-                    })
-            })
+    let has_tool = |name, fields: &[&str]| {
+        tools.iter().any(|tool| {
+            tool.str_at("namespace") == Some("codex_app")
+                && tool.str_at("name") == Some(name)
+                && (fields.is_empty()
+                    || tool
+                        .get_path(&["inputSchema", "properties"])
+                        .is_some_and(|p| fields.iter().all(|field| p.contains_key(field))))
         })
+    };
+    (
+        has_tool("send_message_to_thread", &[]),
+        has_tool("read_thread", &["threadId"])
+            && has_tool("send_message_to_thread", &["threadId", "prompt"]),
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn shadow_probe(
+    commit: i64,
+    caller: Option<&str>,
+    cut: &nx_continuation::machine::Cut,
+) -> nx_continuation::machine::ChannelCapability {
+    let Some((mut pipe, catalog)) = windows::Pipe::discover(commit) else {
+        return Default::default();
+    };
+    let (command, parameters) = bridge_capability(&catalog);
+    let reachable = caller
+        .filter(|id| valid_thread_id(id) && *id != cut.target.provider_thread)
+        .is_some_and(|id| verify(&mut pipe, id, &cut.target.provider_thread, &cut.old_turn));
+    nx_continuation::machine::ChannelCapability {
+        command,
+        parameters,
+        reachable,
+        preserves_context: reachable,
+        // The bridge can return a successor ID, but does not publish a
+        // durable admission/operation lookup contract in its tool catalog.
+        ..Default::default()
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn shadow_probe(
+    _: i64,
+    _: Option<&str>,
+    _: &nx_continuation::machine::Cut,
+) -> nx_continuation::machine::ChannelCapability {
+    Default::default()
 }
 
 fn call(pipe: &mut dyn Bridge, source: &str, tool: &str, args: Json) -> Option<Json> {

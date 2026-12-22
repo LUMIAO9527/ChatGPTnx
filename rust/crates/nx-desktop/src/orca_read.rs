@@ -1067,6 +1067,68 @@ impl OrcaRead {
         })
     }
 
+    // The shadow classifier must distinguish a positively absent Orca
+    // submission from an old epoch or an unreadable journal.
+    pub(crate) fn shadow_submission_seen(
+        &self,
+        thread: &str,
+        turn: &str,
+    ) -> Result<bool, OrcaReadError> {
+        let db = self.root()?.join("agent-session-domain.db");
+        if !db
+            .try_exists()
+            .map_err(|e| OrcaReadError::Io(e.to_string()))?
+        {
+            return Ok(false);
+        }
+        self.with_session(&db, |session| {
+            Ok(!self
+                .query_in(
+                    session,
+                    "SELECT 1 FROM journal_submission_attempts
+                 WHERE codex_thread_id=?1 AND codex_turn_id=?2 LIMIT 1",
+                    &[SqlValue::Text(thread.into()), SqlValue::Text(turn.into())],
+                )?
+                .is_empty())
+        })
+    }
+
+    pub(crate) fn shadow_submissions_since(
+        &self,
+        since_ms: i64,
+    ) -> Result<Vec<(String, String)>, OrcaReadError> {
+        let db = self.root()?.join("agent-session-domain.db");
+        self.with_session(&db, |session| {
+            Ok(self
+                .query_in(
+                    session,
+                    "SELECT DISTINCT codex_thread_id, codex_turn_id
+                 FROM journal_submission_attempts JOIN journal_chat_state USING(session_id, epoch)
+                 WHERE current=1 AND dispatch_state='accepted' AND submitted_at>=?1",
+                    &[SqlValue::Integer(since_ms)],
+                )?
+                .iter()
+                .filter_map(|row| {
+                    Some((
+                        row.str("codex_thread_id")?.to_owned(),
+                        row.str("codex_turn_id")?.to_owned(),
+                    ))
+                })
+                .collect())
+        })
+    }
+
+    pub(crate) fn shadow_confirmation_schema(&self) -> bool {
+        self.probe_domain_schema().is_ok_and(|schema| {
+            schema.attempts_payload_json
+                && schema.cards_payload_json
+                && schema.items_sequence
+                && schema.has_column("journal_submission_attempts", "message_id")
+                && schema.has_column("journal_queue_cards", "message_id")
+                && schema.has_column("journal_submission_attempts", "dispatch_fence")
+        })
+    }
+
     fn dispatch_ownership_checked(
         &self,
         session_id: &str,
@@ -2200,6 +2262,20 @@ impl OrcaRead {
             .map_err(|error| OrcaReadError::Io(format!("continuation store: {error}")))?;
         let blocked = store.blocked;
         let mut rows = store.work_rows();
+        if details && !blocked {
+            let attempts = store
+                .visible_attempts()
+                .filter(|attempt| {
+                    let cut = &attempt.action().cut;
+                    !rows.iter().any(|row| {
+                        row.str_at("thread_id") == Some(&cut.target.provider_thread)
+                            && row.str_at("turn_id") == Some(&cut.old_turn)
+                    })
+                })
+                .map(nx_continuation::presenter::attempt_row)
+                .collect::<Vec<_>>();
+            rows.extend(attempts);
+        }
         rows.retain(|row| !row.get("hidden").is_some_and(Json::truthy));
         if details {
             if let Some(history) = store.data.get("history").and_then(Json::as_array) {
@@ -2390,8 +2466,27 @@ impl OrcaRead {
         _explicit_role: Option<&str>,
         codex_home: Option<&Path>,
     ) -> Result<SubmissionBinding, OrcaReadError> {
+        self.read_submission_binding(thread_id, turn_id, codex_home, false)
+            .map(|(binding, _)| binding)
+    }
+
+    pub(crate) fn shadow_binding(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<(SubmissionBinding, Json), OrcaReadError> {
+        self.read_submission_binding(thread_id, turn_id, None, true)
+    }
+
+    fn read_submission_binding(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        codex_home: Option<&Path>,
+        shadow: bool,
+    ) -> Result<(SubmissionBinding, Json), OrcaReadError> {
         let profile = self.read_profile_state()?;
-        if profile.self_managed() {
+        if !shadow && profile.self_managed() {
             return Err(OrcaReadError::SelfManaged);
         }
         let root = self.root()?;
@@ -2479,10 +2574,11 @@ impl OrcaRead {
         let location = record
             .get("location")
             .ok_or_else(|| OrcaReadError::Schema("location missing".to_owned()))?;
-        if location.str_at("executionHostId") != Some("local")
-            || location
-                .str_at("wslDistro")
-                .is_some_and(|value| !value.is_empty())
+        if !shadow
+            && (location.str_at("executionHostId") != Some("local")
+                || location
+                    .str_at("wslDistro")
+                    .is_some_and(|value| !value.is_empty()))
         {
             return Err(OrcaReadError::NotFound("orca_no_binding".to_owned()));
         }
@@ -2511,7 +2607,7 @@ impl OrcaRead {
             .get("launchedAccount")
             .and_then(|launched| launched.int_at("fence"));
         let info = self.role_for_record(&session_id, &record)?;
-        Ok(SubmissionBinding {
+        let binding = SubmissionBinding {
             session_id,
             epoch,
             fence,
@@ -2554,7 +2650,8 @@ impl OrcaRead {
                 !plan.is_null()
                     && !matches!(plan.str_at("state"), Some("cancelled" | "failed" | "off"))
             }),
-        })
+        };
+        Ok((binding, record))
     }
 
     /// Verify that a submitted or queued message was consumed into exactly one
@@ -2780,6 +2877,7 @@ impl OrcaRead {
         store
             .transaction(now, |store| {
                 store.data.set("history", Json::Array(Vec::new()));
+                store.hide_finished_attempts();
                 if let Some(entries) = store.data.get_mut("work").and_then(Json::as_object_mut) {
                     for (_, row) in entries.iter_mut() {
                         let state = row.str_at("state").unwrap_or("");

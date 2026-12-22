@@ -448,6 +448,328 @@ fn create_domain(path: &Path) -> TestDb {
     db
 }
 
+#[test]
+fn unified_shadow_scans_exact_same_name_hosts_and_orca_roles_without_writes() {
+    use nx_continuation::machine::{Host, Ineligible, State, TurnCondition};
+    use nx_desktop::continuation_shadow::{Context, Watcher};
+    use nx_desktop::resume_dispatch::{CliFailure, OrcaCliRunner};
+
+    const THREADS: [&str; 3] = [
+        "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222",
+        "33333333-3333-4333-8333-333333333333",
+    ];
+    const TURN: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const TOKEN: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const SESSION: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const NOW: i64 = 1_700_000_020;
+
+    struct Cli {
+        send: Cell<bool>,
+        params: Cell<bool>,
+        reachable: Cell<bool>,
+        writes: Cell<usize>,
+    }
+    impl OrcaCliRunner for Cli {
+        fn run(&self, args: &[&str]) -> Result<Json, CliFailure> {
+            let value = match args {
+                ["agent-context"] => {
+                    let entry = |name, args: &[&str]| {
+                        Json::object([
+                            ("command", Json::from(name)),
+                            ("flags", Json::Array(vec![Json::from("json")])),
+                            (
+                                "positionalArgs",
+                                Json::Array(args.iter().copied().map(Json::from).collect()),
+                            ),
+                        ])
+                    };
+                    let mut commands = vec![
+                        entry("agent show", &["id"]),
+                        entry("agent wait", &["request-id"]),
+                    ];
+                    if self.send.get() {
+                        let args: &[_] = if self.params.get() {
+                            &["id", "text"]
+                        } else {
+                            &["id"]
+                        };
+                        commands.push(entry("agent send", args));
+                    }
+                    Json::object([("commands", Json::Array(commands))])
+                }
+                ["agent", "show", id] => {
+                    assert_eq!(*id, format!("orca_session_id:{SESSION}"));
+                    Json::object([
+                        (
+                            "orcaSessionId",
+                            Json::from(if self.reachable.get() {
+                                SESSION
+                            } else {
+                                "other"
+                            }),
+                        ),
+                        ("kind", Json::from("chat")),
+                        (
+                            "places",
+                            Json::Array(vec![Json::object([
+                                ("orcaSessionId", Json::from(SESSION)),
+                                ("hostId", Json::from("local")),
+                                ("kind", Json::from("chat")),
+                                ("agent", Json::from("codex")),
+                                ("state", Json::from("done")),
+                            ])]),
+                        ),
+                    ])
+                }
+                _ => {
+                    self.writes.set(self.writes.get() + 1);
+                    panic!("shadow invoked an unexpected command");
+                }
+            };
+            Ok(Json::object([("ok", Json::Bool(true)), ("result", value)]))
+        }
+    }
+
+    let temp = TempDir::new("unified-shadow");
+    let home = temp.path().join("codex");
+    fs::create_dir(&home).unwrap();
+    let history = TestDb::open(&home.join("thread_history_1.sqlite"));
+    history.exec(
+        "CREATE TABLE thread_turns(thread_id, turn_id, root_turn_id, status, started_at INTEGER,
+        completed_at INTEGER, rollout_ordinal INTEGER, error_json);",
+    );
+    let logs = TestDb::open(&home.join("logs_1.sqlite"));
+    logs.exec("CREATE TABLE logs(thread_id, ts INTEGER, target, process_uuid, feedback_log_body);");
+    let threads = TestDb::open(&home.join("state_1.sqlite"));
+    threads.exec(
+        "CREATE TABLE threads(id, title, cwd, rollout_path, attached_thread_parent_id,
+        archived INTEGER, agent_role, agent_nickname, thread_source);",
+    );
+    for (index, thread) in THREADS.iter().enumerate() {
+        let error = sql_text(r#"{"codexErrorInfo":"usageLimitExceeded"}"#);
+        history.exec(&format!(
+            "INSERT INTO thread_turns VALUES ('{thread}', '{TURN}', '{TURN}',
+            'failed', {}, {}, 1, {error});",
+            NOW - 21,
+            NOW - 1
+        ));
+        logs.exec(&format!(
+            r#"INSERT INTO logs VALUES ('{thread}', {}, 'codex_core::session::turn',
+            'pid:{}:{TOKEN}', 'submission.id="{TURN}"');"#,
+            NOW - 21,
+            index + 10
+        ));
+        threads.exec(&format!(
+            "INSERT INTO threads VALUES ('{thread}', 'same title', {}, {},
+            NULL, 0, NULL, NULL, 'user');",
+            sql_text(home.to_str().unwrap()),
+            sql_text(home.join(format!("rollout-{index}")).to_str().unwrap())
+        ));
+    }
+
+    write_profile_index(temp.path(), "alpha", false);
+    write_profile(temp.path(), "alpha", "{}", "[]", "[]", "{}");
+    write_orchestration(temp.path(), SESSION, "completed", Some(1));
+    let domain_path = temp.path().join("agent-session-domain.db");
+    let db = create_domain(&domain_path);
+    insert_base_domain(&db, SESSION, "ep", THREADS[2], TURN, 2);
+    insert_usage_limit(&db, SESSION, "ep", TURN, 2, 2, 1_800_000_000_000);
+    db.exec(
+        "INSERT INTO agent_session_background SELECT session_id FROM agent_session_tabs;
+             DELETE FROM agent_session_tabs;",
+    );
+    let cli = Cli {
+        send: Cell::new(true),
+        params: Cell::new(true),
+        reachable: Cell::new(true),
+        writes: Cell::new(0),
+    };
+    let reader = OrcaRead::at(temp.path());
+    let sqlite = Winsqlite3::system();
+    let reused = Cell::new(false);
+    let process = |pid, start| {
+        let host = match pid {
+            10 => Host::ChatGptDesktop,
+            11 | 12 => Host::CodexCli,
+            _ => return None,
+        };
+        Some((
+            host,
+            if reused.get() {
+                start * 1000 + 1
+            } else {
+                (start - 1) * 1000
+            },
+        ))
+    };
+    let watcher = Watcher {
+        codex_home: &home,
+        sqlite: &sqlite,
+        orca: &reader,
+        orca_cli: Some(&cli),
+        codex_cli: None,
+        process_owner: &process,
+    };
+    let context = Context {
+        now: NOW,
+        switch_operation: Some("switch-fixture"),
+        account_route: "system",
+        ..Default::default()
+    };
+    let before = snapshot_file(&domain_path);
+    let found = watcher.scan(NOW - 60, &context);
+    assert_eq!(found.len(), 3);
+    assert_eq!(
+        found
+            .iter()
+            .map(|d| d.snapshot.as_ref().unwrap().cut.target.host)
+            .collect::<Vec<_>>(),
+        [Host::ChatGptDesktop, Host::CodexCli, Host::Orca]
+    );
+    let orca_target = &found[2].snapshot.as_ref().unwrap().cut;
+    assert_eq!(
+        orca_target.target.workspace,
+        found[0].snapshot.as_ref().unwrap().cut.target.workspace
+    );
+    assert_eq!(orca_target.host_item, Some(("turn1".into(), 2)));
+    assert_eq!(found[2].role.as_deref(), Some("ordinary_chat"));
+    assert_eq!(snapshot_file(&domain_path), before);
+
+    let vault = nx_desktop::vault_store::Store::new(temp.path().join("nx"), &home).unwrap();
+    let review_reader = reader.clone().with_store_dir(vault.data_dir());
+    let service = Service::with_ports(Ports {
+        clock: Box::new(FakeClock::new(NOW)),
+        files: Box::new(FakeFiles::new()),
+        process: Box::new(FakeProcess::new(false)),
+        http: Box::new(FakeHttp::new()),
+        orca: Box::new(review_reader),
+        ui: Box::new(HeadlessUi),
+    })
+    .with_store(vault.clone());
+    // The production service uses the same reader. The fixture has no live
+    // Codex PID, so its local submission logs cannot authorize either host.
+    let service_scan =
+        service.scan_continuation_shadow(&reader, Some(&cli), None, NOW - 60, &context);
+    assert_eq!(service_scan[2].snapshot.as_ref().unwrap().cut, *orca_target);
+    assert!(service_scan[..2].iter().all(|d| d.snapshot.is_none()));
+
+    use nx_continuation::machine::{Attempt, PreparedAction, Strategy};
+    let mut store = ContinuationStore::open(vault.data_dir(), NOW as f64).unwrap();
+    let mut verified = found[2].snapshot.clone().unwrap();
+    verified.competing_writer = false; // isolated reservation with no external writer
+    let attempt = store
+        .reserve_attempt(
+            &verified,
+            PreparedAction {
+                cut: verified.cut.clone(),
+                expected: verified.revision.clone(),
+                strategy: Strategy::SendMessage,
+            },
+            "fixture-runtime",
+            NOW as f64,
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .update_attempt(&attempt.request().operation, 0, NOW as f64, Attempt::begin)
+        .unwrap()
+        .unwrap();
+    drop(store);
+    let details = service.get_resume_details();
+    let groups = details.as_array().unwrap();
+    let items = groups[0].get("items").unwrap().as_array().unwrap();
+    assert_eq!(items[0].str_at("continuation_state"), Some("Reconciling"));
+    assert_eq!(items[0].bool_at("can_ack"), Some(false));
+    assert_eq!(snapshot_file(&domain_path), before);
+
+    let inspect_orca = || watcher.inspect(THREADS[2], TURN, &context);
+    let cap = || inspect_orca().capabilities.unwrap().send_message;
+    assert!(cap().eligible());
+    cli.send.set(false);
+    assert!(!cap().command && cap().reachable && cap().attributable_confirmation);
+    cli.send.set(true);
+    cli.params.set(false);
+    assert!(cap().command && !cap().parameters && cap().reachable);
+    cli.params.set(true);
+    cli.reachable.set(false);
+    assert!(
+        cap().command && cap().parameters && !cap().reachable && cap().attributable_confirmation
+    );
+    cli.reachable.set(true);
+    db.exec("ALTER TABLE journal_queue_cards RENAME COLUMN payload_json TO old_payload;");
+    assert!(cap().reachable && !cap().attributable_confirmation);
+    db.exec("ALTER TABLE journal_queue_cards RENAME COLUMN old_payload TO payload_json;");
+    db.exec(
+        "UPDATE agent_session_records SET record_json =
+        json_set(record_json,'$.location.wslDistro','fixture-wsl');",
+    );
+    assert!(!cap().reachable);
+    assert_eq!(
+        inspect_orca().snapshot.unwrap().cut.target.execution_host,
+        "local/wsl/fixture-wsl",
+    );
+    db.exec(
+        "UPDATE agent_session_records SET record_json =
+        json_remove(record_json,'$.location.wslDistro');",
+    );
+
+    let orch = TestDb::open(&temp.path().join("orchestration.db"));
+    orch.exec(&format!(
+        "INSERT INTO bot_conversation_acts_for VALUES ('{SESSION}');"
+    ));
+    assert_eq!(inspect_orca().role.as_deref(), Some("bot_thread"));
+    let bots = format!(r#"[{{"chatSessionId":"{SESSION}","hostId":"local","id":"bot-a"}}]"#);
+    write_profile(temp.path(), "alpha", "{}", &bots, "[]", "{}");
+    assert_eq!(inspect_orca().role.as_deref(), Some("local_bot_home"));
+    orch.exec("UPDATE dispatch_contexts SET status='dispatched',completed_at=NULL;");
+    let worker = inspect_orca();
+    assert_eq!(worker.role.as_deref(), Some("structworker"));
+    assert_eq!(worker.assessment.state, State::Delegated);
+    db.exec("UPDATE journal_chat_state SET epoch='after-clear';");
+    assert_eq!(
+        inspect_orca().assessment.reason,
+        Some(Ineligible::StaleTarget)
+    );
+
+    let inspect_cli = || watcher.inspect(THREADS[1], TURN, &context);
+    reused.set(true);
+    assert_eq!(
+        inspect_cli().assessment.reason,
+        Some(Ineligible::IdentityUnknown)
+    );
+    reused.set(false);
+    logs.exec(&format!(
+        "INSERT INTO logs SELECT thread_id, ts, target, 'pid:55:{TOKEN}', feedback_log_body
+        FROM logs WHERE thread_id='{}';",
+        THREADS[1]
+    ));
+    assert_eq!(
+        inspect_cli().assessment.reason,
+        Some(Ineligible::CompetingWriter)
+    );
+    history.exec(&format!(
+        "UPDATE thread_turns SET status='awaitingApproval' WHERE thread_id='{}';",
+        THREADS[0]
+    ));
+    let desktop = || watcher.inspect(THREADS[0], TURN, &context);
+    assert_eq!(
+        desktop().snapshot.unwrap().condition,
+        TurnCondition::AwaitingApproval
+    );
+    history.exec(&format!(
+        "UPDATE thread_turns SET status='aborted' WHERE thread_id='{}';",
+        THREADS[0]
+    ));
+    assert_eq!(desktop().assessment.state, State::Cancelled);
+    threads.exec("ALTER TABLE threads RENAME COLUMN cwd TO old_cwd;");
+    assert_eq!(
+        desktop().assessment.reason,
+        Some(Ineligible::IdentityUnknown)
+    );
+    assert_eq!(cli.writes.get(), 0);
+}
+
 fn session_record(session_id: &str, thread_id: &str, fence: i64, owner_start_ms: i64) -> String {
     let home = r"C:\synthetic\codex-home";
     let record = Json::object([

@@ -1034,6 +1034,30 @@ impl Service {
             .unwrap_or_else(|_| Json::Array(Vec::new()))
     }
 
+    /// Explicit shadow entry point for diagnostics. Scheduling and host
+    /// admission remain on the existing background paths.
+    pub fn scan_continuation_shadow(
+        &self,
+        orca: &crate::OrcaRead,
+        orca_cli: Option<&dyn crate::resume_dispatch::OrcaCliRunner>,
+        codex_cli: Option<&std::path::Path>,
+        since: i64,
+        context: &crate::continuation_shadow::Context<'_>,
+    ) -> Vec<crate::continuation_shadow::Detection> {
+        let Some(store) = self.store.as_ref() else {
+            return Vec::new();
+        };
+        crate::continuation_shadow::Watcher {
+            codex_home: store.codex_home(),
+            sqlite: &crate::Winsqlite3::system(),
+            orca,
+            orca_cli,
+            codex_cli,
+            process_owner: &crate::desktop_resume::shadow_process,
+        }
+        .scan(since, context)
+    }
+
     pub fn chatgpt_status(&self) -> Json {
         Json::object([("running", Json::Bool(self.chatgpt_running()))])
     }
@@ -3431,6 +3455,7 @@ const RESUME_GROUP_SCALARS: &[&str] = &[
     "seen",
 ];
 const RESUME_ITEM_SCALARS: &[&str] = &[
+    "continuation_state",
     "thread_id",
     "route",
     "revision",

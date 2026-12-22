@@ -30,6 +30,26 @@ extern "system" {
 }
 
 fn process(pid: u32) -> Option<(PathBuf, i64)> {
+    let (path, start) = local_process(pid)?;
+    let apps = PathBuf::from(
+        std::env::var("ProgramW6432")
+            .or_else(|_| std::env::var("ProgramFiles"))
+            .ok()?
+            .to_ascii_lowercase(),
+    )
+    .join("windowsapps");
+    let package = path
+        .strip_prefix(apps)
+        .ok()?
+        .components()
+        .next()?
+        .as_os_str()
+        .to_str()?;
+    (package.starts_with("openai.codex_") && package.ends_with("__2p2nqsd0c76g0"))
+        .then_some((path, start))
+}
+
+fn local_process(pid: u32) -> Option<(PathBuf, i64)> {
     // SAFETY: each native out pointer is live for the call. OwnedHandle closes once.
     unsafe {
         let (mut local, mut remote) = (0, 0);
@@ -45,25 +65,48 @@ fn process(pid: u32) -> Option<(PathBuf, i64)> {
             return None;
         }
         let path = PathBuf::from(path.to_str()?.to_ascii_lowercase());
-        let apps = PathBuf::from(
-            std::env::var("ProgramW6432")
-                .or_else(|_| std::env::var("ProgramFiles"))
-                .ok()?
-                .to_ascii_lowercase(),
-        )
-        .join("windowsapps");
-        let package = path
-            .strip_prefix(apps)
-            .ok()?
-            .components()
-            .next()?
-            .as_os_str()
-            .to_str()?;
-        if !package.starts_with("openai.codex_") || !package.ends_with("__2p2nqsd0c76g0") {
-            return None;
-        }
         Some((path, start / 10_000 - 11_644_473_600_000))
     }
+}
+
+pub(super) fn shadow_process(
+    pid: u32,
+    started: i64,
+) -> Option<(nx_continuation::machine::Host, i64)> {
+    use nx_continuation::machine::Host;
+    let (image, birth) = local_process(pid)?;
+    if birth >= started.checked_mul(1000)? || !image.ends_with("codex.exe") {
+        return None;
+    }
+    if desktop_runtime(pid, started) {
+        return Some((Host::ChatGptDesktop, birth));
+    }
+    if image
+        .components()
+        .any(|part| part.as_os_str() == "windowsapps")
+    {
+        return None;
+    }
+    let mut child = pid;
+    let mut child_birth = birth;
+    for _ in 0..24 {
+        let parent = crate::ports::win_desktop::parent_pid(child)?;
+        let (path, created) = local_process(parent)?;
+        if created >= child_birth
+            || path
+                .components()
+                .any(|part| part.as_os_str().to_string_lossy().contains("orca"))
+            || path.ends_with("chatgpt.exe")
+        {
+            return None;
+        }
+        if path.ends_with("explorer.exe") {
+            return Some((Host::CodexCli, birth));
+        }
+        child = parent;
+        child_birth = created;
+    }
+    None
 }
 pub(crate) fn desktop_runtime(pid: u32, started: i64) -> bool {
     let Some((path, born)) = process(pid) else {
@@ -113,6 +156,11 @@ pub(super) fn independent_cli(pid: u32, started: i64) -> bool {
 }
 impl Pipe {
     pub(super) fn connect(commit: i64) -> Option<Self> {
+        let (pipe, catalog) = Self::discover(commit)?;
+        compatible(&catalog).then_some(pipe)
+    }
+
+    pub(super) fn discover(commit: i64) -> Option<(Self, Json)> {
         let mut paths = std::fs::read_dir(r"\\.\pipe\")
             .ok()?
             .filter_map(Result::ok)
@@ -146,7 +194,7 @@ impl Pipe {
             "tools/list",
             Json::object([("threadStartKind", Json::from("all"))]),
         )?;
-        compatible(&catalog).then_some(pipe)
+        Some((pipe, catalog))
     }
 
     fn transfer(&self, mut data: &mut [u8], write: bool, until: Instant) -> Option<()> {

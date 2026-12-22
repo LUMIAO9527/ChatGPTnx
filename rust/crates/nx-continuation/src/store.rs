@@ -1,11 +1,12 @@
 //! Process-serialized continuation store. The append-only `send_once.jsonl`
 //! ledger wins over the `continuation.json` projection.
+use crate::machine::{Attempt, Cut, PreparedAction, Request, Snapshot, State};
 use crate::model::{stamp_json, turn_digest};
 use crate::policy::ContinuationError;
 use nx_vault::atomic::{atomic_replace, exclusive_file_lock, preserve_recovery};
 use nx_vault::json::Json;
 use nx_vault::sha256::digest_hex;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -148,6 +149,7 @@ pub struct ContinuationStore {
     pub recovery_path: Option<PathBuf>,
     claims: HashMap<ClaimKey, String>,
     aliases: HashMap<(String, String), ClaimKey>,
+    attempts: BTreeMap<String, Attempt>,
     end: usize,
     depth: usize,
 }
@@ -220,6 +222,7 @@ impl ContinuationStore {
             recovery_path,
             claims: HashMap::new(),
             aliases: HashMap::new(),
+            attempts: BTreeMap::new(),
             end: 0,
             depth: 1,
         };
@@ -304,6 +307,7 @@ impl ContinuationStore {
         }
         let mut claims = HashMap::new();
         let mut aliases = HashMap::new();
+        let mut attempts: BTreeMap<String, Attempt> = BTreeMap::new();
         for line in raw[..end].split(|byte| *byte == b'\n') {
             if line.is_empty() {
                 continue;
@@ -353,7 +357,44 @@ impl ContinuationStore {
             };
             let key = cut_key.unwrap_or_else(|| ClaimKey::pair(&thread, &turn));
             let alias = (thread, turn);
+            if cause == "nx_attempt_v1" {
+                let attempt = event
+                    .get("attempt")
+                    .and_then(Attempt::from_document)
+                    .ok_or_else(|| ContinuationError::store("invalid continuation attempt"))?;
+                if attempt.request.operation != claim
+                    || attempt.action.cut.key() != key
+                    || alias
+                        != (
+                            attempt.action.cut.target.provider_thread.clone(),
+                            attempt.action.cut.old_turn.clone(),
+                        )
+                    || match attempts.get(&claim) {
+                        Some(previous) => {
+                            claims.get(&key) != Some(&claim)
+                                || previous.action.cut != attempt.action.cut
+                                || previous.revision.checked_add(1) != Some(attempt.revision)
+                        }
+                        None => {
+                            attempt.revision != 0
+                                || attempt.state != State::Reserved
+                                || claims.contains_key(&key)
+                                || aliases.contains_key(&alias)
+                        }
+                    }
+                {
+                    return Err(ContinuationError::store(
+                        "continuation attempt identity mismatch",
+                    ));
+                }
+                attempts.insert(claim.clone(), attempt);
+            }
             if matches!(cause.as_str(), "manual_ack" | "pre_send_abort") {
+                if attempts.contains_key(&claim) {
+                    return Err(ContinuationError::store(
+                        "continuation attempt cannot be released by a legacy event",
+                    ));
+                }
                 if claims.get(&key) != Some(&claim) {
                     return Err(ContinuationError::store("ledger claim mismatch"));
                 }
@@ -362,6 +403,16 @@ impl ContinuationStore {
                     aliases.remove(&alias);
                 }
             } else {
+                if claims
+                    .get(&key)
+                    .is_some_and(|old| attempts.contains_key(old) && old != &claim)
+                    || aliases
+                        .get(&alias)
+                        .and_then(|previous| claims.get(previous))
+                        .is_some_and(|old| attempts.contains_key(old) && old != &claim)
+                {
+                    return Err(ContinuationError::store("continuation attempt overwritten"));
+                }
                 claims.insert(key.clone(), claim);
                 // Track the provider-ID alias for every ledger claim, even
                 // when the recorded `cut_key` was null.
@@ -370,6 +421,18 @@ impl ContinuationStore {
         }
         self.claims = claims;
         self.aliases = aliases;
+        if !attempts.is_empty() || self.data.contains_key("attempts") {
+            self.data.set(
+                "attempts",
+                Json::Object(
+                    attempts
+                        .iter()
+                        .map(|(operation, attempt)| (operation.clone(), attempt.document()))
+                        .collect(),
+                ),
+            );
+        }
+        self.attempts = attempts;
         self.end = end;
         self.data.set("size", Json::Int(end as i64));
         Ok(())
@@ -458,7 +521,12 @@ impl ContinuationStore {
             .to_owned();
         let (key, claim, cause, abort_reason) = match &mode {
             AppendMode::Claim => {
-                if self.consumed(row) {
+                if self.consumed(row)
+                    || self.attempts.values().any(|attempt| {
+                        attempt.holds_session()
+                            && attempt.action.cut.target.provider_thread == thread_id
+                    })
+                {
                     return Ok(false);
                 }
                 let failure_kind = row
@@ -483,6 +551,9 @@ impl ContinuationStore {
                 if self.claims.get(&key) != Some(&claim) {
                     return Ok(false);
                 }
+                if self.attempts.contains_key(&claim) {
+                    return Ok(false);
+                }
                 (key, claim, "manual_ack".to_owned(), None)
             }
             AppendMode::Abort { reason } => {
@@ -494,6 +565,9 @@ impl ContinuationStore {
                     return Ok(false);
                 };
                 if self.claims.get(&key) != Some(&claim) {
+                    return Ok(false);
+                }
+                if self.attempts.contains_key(&claim) {
                     return Ok(false);
                 }
                 (
@@ -522,6 +596,12 @@ impl ContinuationStore {
         if let Some(reason) = abort_reason {
             event.set("reason", Json::from(reason));
         }
+        self.write_event(&event)?;
+        row.set("claim", Json::from(claim));
+        Ok(true)
+    }
+
+    fn write_event(&mut self, event: &Json) -> Result<(), ContinuationError> {
         let write_result = (|| -> Result<(), ContinuationError> {
             let mut stream = OpenOptions::new()
                 .read(true)
@@ -561,8 +641,190 @@ impl ContinuationStore {
             self.blocked = true;
             return Err(error);
         }
-        row.set("claim", Json::from(claim));
-        Ok(true)
+        Ok(())
+    }
+
+    /// A fresh reservation and every subsequent revision are fsynced before
+    /// replacing the compatible JSON projection. A failed projection write
+    /// leaves the reservation discoverable through journal replay.
+    pub fn reserve_attempt(
+        &mut self,
+        snapshot: &Snapshot,
+        action: PreparedAction,
+        runtime_generation: &str,
+        now: f64,
+    ) -> Result<Option<Attempt>, ContinuationError> {
+        if snapshot.assess().state != State::Detected
+            || snapshot.cut != action.cut
+            || snapshot.revision != action.expected
+            || runtime_generation.is_empty()
+            || snapshot.account_route.is_empty()
+            || action.expected.cursor.is_empty()
+            || action.expected.owner_generation.is_empty()
+        {
+            return Ok(None);
+        }
+        self.transaction(now, |store| {
+            store.read_ledger()?;
+            let row = Self::cut_row(&action.cut);
+            let target = &action.cut.target;
+            if store.consumed(&row)
+                || store.attempts.values().any(|attempt| {
+                    let old = &attempt.action.cut.target;
+                    // A new epoch on the same placement cannot release unknown admission.
+                    attempt.holds_session()
+                        && (old.provider_thread == target.provider_thread
+                            || (old.host == target.host
+                                && old.execution_host == target.execution_host
+                                && old.profile == target.profile
+                                && old.session == target.session))
+                })
+                || store.review_rows().any(|old| {
+                    old.str_at("thread_id") == Some(target.provider_thread.as_str())
+                        && (old.bool_at("unresolved") == Some(true)
+                            || matches!(old.str_at("state"), Some("sending" | "sent")))
+                })
+            {
+                return Ok(None);
+            }
+            let attempt = Attempt {
+                action,
+                request: Request {
+                    operation: nx_vault::random_hex(16),
+                    request: nx_vault::random_hex(16),
+                    attempt: 1,
+                },
+                account_route: snapshot.account_route.clone(),
+                runtime_generation: runtime_generation.to_owned(),
+                state: State::Reserved,
+                revision: 0,
+                admission: None,
+                successor: None,
+                resumed_generation: None,
+                evidence_cursor: None,
+                updated_at: now as i64,
+            };
+            store.write_attempt(&attempt, now)?;
+            Ok(Some(attempt))
+        })
+    }
+
+    /// Compare and swap a single state-machine transition. A caller must
+    /// successfully commit Dispatching here before calling an external writer.
+    pub fn update_attempt(
+        &mut self,
+        operation: &str,
+        expected_revision: u64,
+        now: f64,
+        transition: impl FnOnce(&mut Attempt) -> bool,
+    ) -> Result<Option<Attempt>, ContinuationError> {
+        self.transaction(now, |store| {
+            store.read_ledger()?;
+            let Some(mut attempt) = store.attempts.get(operation).cloned() else {
+                return Ok(None);
+            };
+            if attempt.revision != expected_revision || !transition(&mut attempt) {
+                return Ok(None);
+            }
+            if attempt.revision != expected_revision + 1 || attempt.request.operation != operation {
+                return Err(ContinuationError::store(
+                    "expected one continuation transition",
+                ));
+            }
+            attempt.updated_at = now as i64;
+            store.write_attempt(&attempt, now)?;
+            Ok(Some(attempt))
+        })
+    }
+
+    pub fn attempt(&self, cut: &Cut) -> Option<&Attempt> {
+        let key = self.claimed_identity(&Self::cut_row(cut))?;
+        self.attempts.get(self.claims.get(&key)?)
+    }
+
+    pub fn attempts(&self) -> impl Iterator<Item = &Attempt> {
+        self.attempts.values()
+    }
+
+    pub fn visible_attempts(&self) -> impl Iterator<Item = &Attempt> {
+        self.attempts().filter(|attempt| {
+            !self
+                .data
+                .get("hidden_attempts")
+                .is_some_and(|hidden| hidden.bool_at(&attempt.request.operation) == Some(true))
+        })
+    }
+
+    /// Presentation only. An unresolved attempt remains visible and every
+    /// terminal attempt keeps its journal claim.
+    pub fn hide_finished_attempts(&mut self) {
+        let mut hidden = self
+            .data
+            .get("hidden_attempts")
+            .cloned()
+            .filter(|value| value.as_object().is_some())
+            .unwrap_or(Json::Object(Vec::new()));
+        for attempt in self.attempts().filter(|attempt| !attempt.holds_session()) {
+            hidden.set(&attempt.request.operation, Json::Bool(true));
+        }
+        if hidden.truthy() {
+            self.data.set("hidden_attempts", hidden);
+        }
+    }
+
+    /// Includes legacy claims without a projected row and manually hidden rows.
+    pub fn legacy_review(&self, cut: &Cut) -> Option<(Option<&str>, bool)> {
+        let key = self.claimed_identity(&Self::cut_row(cut));
+        let claim = key.as_ref().and_then(|key| self.claims.get(key));
+        if claim.is_some_and(|claim| self.attempts.contains_key(claim)) {
+            return None;
+        }
+        let unresolved = self.review_rows().any(|row| {
+            row.bool_at("unresolved") == Some(true)
+                && ((row.str_at("thread_id") == Some(cut.target.provider_thread.as_str())
+                    && row.str_at("turn_id") == Some(cut.old_turn.as_str()))
+                    || key
+                        .as_ref()
+                        .is_some_and(|key| self.claimed_identity(row).as_ref() == Some(key)))
+        });
+        (claim.is_some() || unresolved).then_some((claim.map(String::as_str), unresolved))
+    }
+
+    fn review_rows(&self) -> impl Iterator<Item = &Json> {
+        self.data
+            .get("work")
+            .and_then(Json::as_object)
+            .unwrap_or_default()
+            .iter()
+            .map(|(_, row)| row)
+            .chain(
+                self.data
+                    .get("history")
+                    .and_then(Json::as_array)
+                    .unwrap_or_default(),
+            )
+    }
+
+    fn cut_row(cut: &Cut) -> Json {
+        Json::object([
+            ("thread_id", Json::from(&cut.target.provider_thread)),
+            ("turn_id", Json::from(&cut.old_turn)),
+            (
+                "cut_key",
+                Json::Array(cut.key().0.iter().map(Json::from).collect()),
+            ),
+        ])
+    }
+
+    fn write_attempt(&mut self, attempt: &Attempt, now: f64) -> Result<(), ContinuationError> {
+        let mut event = Self::cut_row(&attempt.action.cut);
+        event.remove("turn_id");
+        event.set("failed_turn_id", Json::from(&attempt.action.cut.old_turn));
+        event.set("claim", Json::from(&attempt.request.operation));
+        event.set("cause", Json::from("nx_attempt_v1"));
+        event.set("occupied_at", Json::Float(now));
+        event.set("attempt", attempt.document());
+        self.write_event(&event)
     }
 
     pub fn persist(&self) -> Result<(), ContinuationError> {

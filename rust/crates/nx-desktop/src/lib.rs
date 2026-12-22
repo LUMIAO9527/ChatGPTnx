@@ -9,6 +9,7 @@
 pub mod account_switch;
 pub mod assets;
 pub mod bridge;
+pub mod continuation_shadow;
 mod desktop_resume;
 pub mod lifecycle;
 pub mod login;
