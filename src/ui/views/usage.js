@@ -27,8 +27,11 @@ window.NXViews.usage = c => {
   const codexStats=local?.stats?.codex;
   const ownStats=local?.stats?.codex_accounts?.[account?.identity_key];
   const detail=withCodex?ownStats:selected[0];
-  const device=['all','antigravity'].includes(platform)?local?.device_usage:null;
-  const counters=device?[...selected,device]:selected;
+  const device=all&&['all','antigravity'].includes(platform)?local?.device_usage:null;
+  const counters=all?[...new Set(selected.map(r=>r.platform).concat(device?['antigravity']:[]))].flatMap(p=>{
+    const total=local?.stats?.[p]||(p==='antigravity'&&device)||selected.find(r=>r.platform===p&&r.device_total);
+    return total?[total]:selected.filter(r=>r.platform===p);
+  }):selected;
   const detailStats=device?.cumulative||device||detail?.cumulative||detail;
   const stats=all?[...(withCodex&&codexStats?[codexStats]:[]),...counters]:detailStats?[detailStats]:[];
   const sum=values=>{
@@ -67,18 +70,21 @@ window.NXViews.usage = c => {
   const u={daily,period:{start,end,span_days:start?Math.round((endMs-Date.parse(start+'T00:00:00Z'))/86400000)+1:0}};
   const filters=segmented({label:'用量时间范围',action:'usage-period',options:[[7,'7天'],[30,'30天'],[180,'180天'],['all','全部']],value:period,className:'usage-filter quota-slot'});
   const accountCount=ui.usage?.unique_accounts??data.accounts.length;
+  const countAccounts=rows=>rows.filter(r=>!r.device_total&&!r.grant_only).length;
+  const platformCount=withCodex?accountCount:countAccounts(selected);
+  const platformSummary=platformCount?platformCount+' 个账号':selected.some(r=>r.grant_only)?selected.filter(r=>r.grant_only).length+(platform==='dsh'?' 个钱包授权':' 个套餐授权'):'本机用量';
   const formal={dsh:'DeepSeek Harness',claude:'Claude Code',copilot:'GitHub Copilot'};
-  const row=selected[0];
+  const row=selected.find(r=>r.active&&r.grant_only)||selected[0];
   const balance=row?.balances?.find(b=>b.currency==='CNY')?.amount;
   const wallet=row?.wallets?.filter(b=>b.currency==='CNY');
   const funds=balance??(wallet?.length&&row.wallet_status==='ready'?wallet.reduce((n,b)=>n+Number(b.amount),0):null);
   const route={tsinghua:'清华',official:'官方',custom:'自定义'}[row?.route];
-  const extra=platform==='dsh'?(funds!=null&&Number.isFinite(Number(funds))?'余额 ¥'+Number(funds).toFixed(2):route):'';
+  const extra=platform==='dsh'&&row?.active!==false&&!row?.stale?(funds!=null&&Number.isFinite(Number(funds))?'余额 ¥'+Number(funds).toFixed(2):route):'';
   const title=all?formal[platform]||platforms[platform][0]:withCodex?name(account):detail?.name||platforms[platform][1];
-  const sub=all ? platform==='all'?`${accountCount+localRows.length} 个账号 · ${available.length-1} 个平台` :
-    `${withCodex?accountCount:selected.length} 个账号${extra?' · '+extra:''}` :
+  const sub=all ? platform==='all'?`${accountCount+countAccounts(localRows)} 个账号 · ${available.length-1} 个平台` :
+    `${platformSummary}${extra?' · '+extra:''}` :
     withCodex?`${plan(account?.plan)} · Codex${account?.archived?' · 已归档':''}`:device?`Antigravity${detail?.active?' · 当前':''}`:platforms[platform][1]===title?platforms[platform][0]:platforms[platform][1];
-  const refresh=account?.archived||!all&&withCodex&&!account?'':tool('refresh','usage-refresh','刷新用量与实时额度',disabled()||ui.agentRefreshing?'disabled':'',
+  const refresh=account?.archived||!all&&withCodex&&!account?'':tool('refresh','usage-refresh',!all&&!withCodex&&(!detail?.grant_only&&!(platform==='antigravity'&&detail?.active))?'刷新本机用量':'刷新用量与实时额度',disabled()||ui.agentRefreshing?'disabled':'',
     data.operation?.kind==='usage'||ui.agentRefreshing?'spinner':'');
   const tab=p=>{
     const label=p==='all'?'Nx（所有账号）':platforms[p][0];
@@ -108,7 +114,7 @@ window.NXViews.usage = c => {
   const costLine=all||costs.length?`<div class="usage-cost">${costs.join('')}</div>`:'';
   const hint=cumulative?'<small>本机累计</small>':decimals?`<small>缓存命中 <b>${decimals}</b></small>`:'';
   const hero=`<div class="usage-hero"><div class="usage-headline"><div class="eyebrow">${fallback?fallback.note+(fallback.value!=null?' Tokens':''):device&&platform==='antigravity'?'本机合计 Tokens':'累计 Tokens'}</div>${hint}</div><div class="usage-total mono" data-count-key="usage-total" data-count-value="${math.count(totalValue)??''}" data-count-format="tokens" aria-label="${math.exact(totalValue)} Tokens">${countMarkup(totalValue)}</div>${costLine}</div>`;
-  const noTimeline=platform==='antigravity'&&(device?[device]:selected).some(r=>r.cumulative_only||r.lifetime_tokens==null&&r.quota);
+  const noTimeline=platform==='antigravity'&&!daily.length&&(device?[device]:selected).some(r=>r.cumulative_only||r.lifetime_tokens==null&&r.quota);
   const {groups,groupLabel,chartStartLabel,chartEndLabel}=math.trendGroups(u,lifetime);
   const max=groups.reduce((m,g)=>g.tokens>m?g.tokens:m,1n);
   const bars=(!noTimeline&&(daily.length||withCodex&&original)?groups:[]).map(g=>{
@@ -119,7 +125,7 @@ window.NXViews.usage = c => {
   }).join('');
   const todayValue=historical?null:daily.find(d=>d.date===end)?.tokens;
   const todayLabel=todayValue==null?'':` · 今日 <span class="usage-today mono" data-count-key="usage-today" data-count-value="${todayValue}" data-count-format="tokens">${countMarkup(todayValue)}</span>`;
-  const chart=`<section class="usage-trend"><div class="usage-chart-heading"><strong>${lastDay?'历史趋势':lifetime?'月度用量':'用量趋势'}</strong><span>${groupLabel}${todayLabel}</span></div><div class="trend" role="group" aria-label="Token 用量趋势">${bars||`<span class="usage-chart-empty">${noTimeline?'该平台暂仅支持累计与实时额度':original||local?'暂无用量记录':'正在读取…'}</span>`}</div><div class="trend-labels"><span>${noTimeline?'':chartStartLabel||''}</span><span>${noTimeline?'':chartEndLabel||''}</span></div></section>`;
+  const chart=`<section class="usage-trend"><div class="usage-chart-heading"><strong>${lastDay?'历史趋势':lifetime?'月度用量':'用量趋势'}</strong><span>${groupLabel}${todayLabel}</span></div><div class="trend" role="group" aria-label="Token 用量趋势">${bars||`<span class="usage-chart-empty">${noTimeline?'暂无可归属的用量记录':original||local?'暂无用量记录':'正在读取…'}</span>`}</div><div class="trend-labels"><span>${noTimeline?'':chartStartLabel||''}</span><span>${noTimeline?'':chartEndLabel||''}</span></div></section>`;
 
   const codexWindows=withCodex&&!all?window.NXComponents.displayWindows(account?.archived?{...account,ok:true}:account).filter(w=>[300,10080].includes(w.duration_mins)):[];
   const quota=withCodex?codexWindows.length?{updated_at:account.archived?account.quota_at:account.fetched_at,groups:[{name:'',buckets:codexWindows.map(w=>({
@@ -132,7 +138,7 @@ window.NXViews.usage = c => {
     return when.toLocaleDateString()===today.toLocaleDateString()?when.toLocaleTimeString('zh-CN',clockOptions):
       when.toLocaleDateString('zh-CN',when-today<7*86400000?{weekday:'short'}:{month:'numeric',day:'numeric'});
   }
-  const inactive=detail?.active===false||quota?.stale;
+  const inactive=(!detail?.grant_only&&detail?.active===false)||quota?.stale;
   const quotaCard=!all&&!personalCard&&quota?.groups?.length?`<section class="agent-quota" aria-label="${account?.archived?'归档额度':inactive?'上次查询额度':'实时额度'}"><div class="agent-quota-groups">${quota.groups.map(g=>
     `<div class="agent-quota-group">${g.name?`<strong>${esc(g.name)}</strong>`:''}<div class="agent-quota-windows">${g.buckets.map(w=>{
       const pct=Math.min(100,Math.max(0,w.remaining_fraction*100));
@@ -140,16 +146,16 @@ window.NXViews.usage = c => {
       return `<div class="agent-quota-window ${pct<=20?'low danger':''}"><div class="quota-bar-head"><span class="quota-label">${w.window==='mcp'?'MCP':w.window==='5h'?'5h':'周'}剩余</span><span class="reset mono">${label}</span><b class="mono">${Number(pct.toFixed(1))}%</b></div><div class="track"><span style="width:${pct}%"></span></div></div>`;
     }).join('')}</div></div>`).join('')}</div></section>`:'';
   const updated=quota?.stale?' · 上次查询'+(quota.updated_at?' '+new Date(quota.updated_at*1000).toLocaleString('zh-CN',{...clockOptions,month:'numeric',day:'numeric'}):''):inactive||device?'':account?.archived&&account.fetched_at?` · ${new Date(account.fetched_at*1000).toLocaleDateString('zh-CN',{month:'numeric',day:'numeric'})} 查询`:quotaCard&&quota.updated_at?` · ${new Date(quota.updated_at*1000).toLocaleTimeString('zh-CN',clockOptions)} 更新`:'';
-  const identityText=`<div class="identity-copy"><span class="identity-title"><strong>${esc(title)}</strong></span><small>${esc(platform==='dsh'?'默认推理 · '+({tsinghua:'清华',official:'DeepSeek 官方',custom:'自定义'}[detail?.route]||'未知'):sub+updated)}</small></div>`;
+  const identityText=`<div class="identity-copy"><span class="identity-title"><strong>${esc(title)}</strong></span><small>${esc(platform==='dsh'&&detail?.route?'默认推理 · '+({tsinghua:'清华',official:'DeepSeek 官方',custom:'自定义'}[detail?.route]||'未知'):sub+updated)}</small></div>`;
   let note='';
-  if(device&&detail?.active!=null){
+  if(!all&&platform==='antigravity'&&detail?.active!=null){
     const queried=quota?.updated_at&&new Date(quota.updated_at*1000).toLocaleString('zh-CN',{...clockOptions,month:'numeric',day:'numeric'});
-    note=queried?'上次查询 '+queried:inactive?'非当前活跃账号 · 切到此号后自动读取实时额度':'等待读取实时额度';
-  }else if(platform==='dsh'&&!all){
+    note=detail.active===false?(queried?'上次查询 '+queried+' · ':'')+'切到此号后自动读取实时额度':inactive?'查询未成功 · 保留上次结果':queried?'已查询 '+queried:'等待读取实时额度';
+  }else if(platform==='dsh'&&!all&&(detail?.grant_only||detail?.wallets||detail?.route||detail?.balances)){
     const time=t=>t?new Date(t*1000).toLocaleTimeString('zh-CN',clockOptions):'';
     const wallet=detail?.wallets||[],failed=detail?.wallet_status==='failed',cachedWallet=detail?.stale===true;
-    const status=failed?'读取失败':detail?.wallet_status==='signed-out'?'未登录':'读取中';
-    note=`<span class="wallet-line">DeepSeek 账号余额<span>${wallet.length?(failed?'读取失败 · 上次 ':cachedWallet?'上次查询 ':'')+time(detail.wallet_at)+(failed||cachedWallet?'':' 更新'):status}</span></span>`;
+    const status=detail?.wallet_status==='reauth'?'需要重新授权':failed?'读取失败':detail?.wallet_status==='signed-out'?'未登录':'读取中';
+    note=`<span class="wallet-line">DeepSeek 账号余额<span>${wallet.length?(detail.wallet_status==='reauth'?'需授权 · 上次 ':failed?'读取失败 · 上次 ':cachedWallet?'上次查询 ':'')+time(detail.wallet_at)+(failed||cachedWallet?'':' 更新'):status}</span></span>`;
     for(const currency of new Set(wallet.map(w=>w.currency))){
       const values=wallet.filter(w=>w.currency===currency).map(w=>
         `<span>${w.kind==='bonus'?'赠金':'充值'} <b>${esc(w.currency)} ${esc(w.amount)}</b></span>`);
@@ -158,6 +164,10 @@ window.NXViews.usage = c => {
     if(detail?.balances?.length)note+='<span class="wallet-line">API Key 余额 <span>'+detail.balances.map(v=>
       `<b>${esc(v.currency)} ${esc(v.amount)}</b>`).join(' / ')+'</span></span>';
   }
+  if(!all&&platform==='zcode'&&detail?.wallet_status)note=detail.wallet_status==='reauth'?'套餐授权已失效':detail.wallet_status==='failed'?(quota?'查询失败，显示上次额度':'套餐查询失败，请重试'):detail.wallet_status==='cached'?'本机套餐快照':'按套餐授权查询';
+  if(!all&&platform==='dsh'&&detail?.grant_only)note+='<br>按授权查询余额，Token 仅统计到本机';
+  if(!all&&!withCodex&&detail&&!detail.device_total&&!detail.grant_only&&detail.tokens==null)
+    note+=(note?'<br>':'')+'暂无可归属到此账号的用量';
   const sourceNote=note?`<p class="usage-source-note">${note}</p>`:'';
   const profile=all?`<div class="usage-platform-line usage-platforms" role="group" aria-label="用量平台">${tabs}${refresh}</div><div class="usage-scope-line"><strong>${esc(title)}</strong><small>${esc(sub)}</small></div>`:
     `<div class="current-identity detail-profile usage-top"><div class="identity usage-source">${badge(platform,'usage-platform-mark')}${identityText}</div>${refresh}</div>${sourceNote}${quotaCard}`;
@@ -182,13 +192,13 @@ window.NXViews.usage = c => {
           platform:'codex',archived:r.archived,fallback:saved?.value,note:saved?.note,
           periodValue:lifetime?(r.included?r.tokens:null):r.period_tokens};
       }):[]),
-      ...selected.map(r=>({id:'agent:'+r.id,platform:r.platform,label:r.name,active:r.active,periodValue:r.tokens,fallback:r.cumulative_only?r.lifetime_tokens:null,
-        note:r.active!=null?(r.active&&!r.quota?.stale?'查看额度':r.quota?'上次查询':'未查询'):r.cumulative_only&&!lifetime?'本机累计':r.tokens==null&&r.quota?'实时额度':''})),
+      ...selected.map(r=>({id:'agent:'+r.id,platform:r.platform,label:r.device_total&&!r.quota&&!r.wallets?platforms[r.platform][0]+' · 本机合计':r.name,active:r.active,periodValue:r.tokens,fallback:r.cumulative_only?r.lifetime_tokens:null,
+        note:r.wallet_status?(r.wallet_status==='reauth'?'需要授权':r.wallet_status==='failed'?'查询失败':r.stale?'上次查询':r.platform==='zcode'?'查看额度':'查看余额'):r.active!=null?(r.quota?(r.quota.stale?'上次查询':'查看额度'):r.active?'当前账号':'已记录'):r.cumulative_only&&!lifetime?'本机累计':r.tokens==null&&r.quota?'实时额度':''})),
     ].sort((a,b)=>{const diff=(math.count(b.periodValue)??-1n)-(math.count(a.periodValue)??-1n);return diff<0n?-1:diff>0n?1:0;});
     const markup=rows.map(r=>{
       const isCodex=r.platform==='codex',label=isCodex?name(r.account):r.label;
       const sub=isCodex?`${plan(r.account.plan)}${platform==='all'?' · Codex':''}`:
-        ({antigravity:r.active?'Antigravity · 当前':'Antigravity',dsh:'DeepSeek · 本机',claude:'Claude Code'})[r.platform]||platforms[r.platform][1];
+        ({antigravity:r.active?'Antigravity · 当前':'Antigravity',dsh:r.active===false?'DeepSeek · 已记录':r.active?'DeepSeek · 当前':'DeepSeek · 本机',claude:'Claude Code'})[r.platform]||platforms[r.platform][1];
       const value=math.count(r.periodValue??r.fallback),share=value!==null&&totalValue>0n?Number(value*1000n/totalValue)/10:null;
       return `<button class="account-usage-row usage-account${r.archived?' archived':''}" data-platform="${r.platform}" data-action="usage-account" data-email="${esc(r.id)}">${badge(r.platform,'avatar')}<span class="identity-copy"><strong>${esc(label)}${r.archived?' <span class="archive-mark">· 已归档</span>':''}</strong><small>${esc(sub)}</small></span><span class="usage-number mono" data-count-key="${esc(r.id)}" data-count-value="${value??''}" data-count-format="tokens">${countMarkup(value)}<small>${r.note||(share==null?'查看详情':share.toFixed(1)+'%')}</small></span>${icon('chevron')}</button>`;
     }).join('');

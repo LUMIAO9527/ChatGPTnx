@@ -926,7 +926,7 @@
     try {
       let request=force?null:agentUsageReads.get(period);
       if(!request){
-        request=api('read_agent_usage',period,platform,null,force,false);
+        request=api('read_agent_usage',period,platform,force&&['antigravity','dsh','zcode'].includes(platform)&&ui.scope.startsWith('agent:')?ui.scope.slice(6):null,force,false);
         if(!force){
           request=request.finally(()=>agentUsageReads.delete(period));
           agentUsageReads.set(period,request);

@@ -78,6 +78,46 @@ fn cached(v: &Json) -> Json {
     clean
 }
 impl Service {
+    pub(crate) fn poll_agents(&mut self) {
+        if self.quitting {
+            return;
+        }
+        let now = self.ports.clock.now_unix();
+        if self
+            .extra
+            .last_discovery
+            .is_some_and(|t| (0..15).contains(&(now - t)))
+        {
+            return;
+        }
+        self.extra.last_discovery = Some(now);
+        let (Some(store), Some(home)) = (self.store.as_ref(), self.ports.process.usage_home())
+        else {
+            return;
+        };
+        let data = store.data_dir();
+        self.extra
+            .agent_quota
+            .refresh(&home, data, now, false, None);
+        self.extra.logs.prefetch(store, now, home.clone());
+        let dir = data.to_owned();
+        let profile = home.clone();
+        if self
+            .extra
+            .discovery
+            .as_ref()
+            .is_none_or(|h| h.is_finished())
+        {
+            self.extra.discovery = Some(std::thread::spawn(move || {
+                logs::adapters::discover(&profile, &dir)
+            }));
+        }
+        #[cfg(windows)]
+        self.extra.dsh_wallet.refresh(&home, data, now, false, None);
+        #[cfg(windows)]
+        self.extra.zcode.refresh(&home, data, now, false, None);
+    }
+
     fn activity(&self, s: &Store, days: i64, scope: Option<&str>) -> Result<Json> {
         let now = self.ports.clock.now_unix();
         let all = days == i64::MAX;
@@ -280,6 +320,19 @@ impl Service {
                     #[cfg(windows)]
                     if matches!(
                         args.get(1).and_then(Json::as_str),
+                        None | Some("all" | "zcode")
+                    ) {
+                        self.extra.zcode.refresh(
+                            root,
+                            s.data_dir(),
+                            now,
+                            args.get(3) == Some(&Json::Bool(true)),
+                            args.get(2).and_then(Json::as_str),
+                        );
+                    }
+                    #[cfg(windows)]
+                    if matches!(
+                        args.get(1).and_then(Json::as_str),
                         None | Some("all" | "dsh")
                     ) {
                         self.extra.dsh_wallet.refresh(
@@ -287,6 +340,7 @@ impl Service {
                             s.data_dir(),
                             now,
                             args.get(3) == Some(&Json::Bool(true)),
+                            args.get(2).and_then(Json::as_str),
                         );
                     }
                     if matches!(
@@ -298,6 +352,7 @@ impl Service {
                             s.data_dir(),
                             now,
                             args.get(3) == Some(&Json::Bool(true)),
+                            args.get(2).and_then(Json::as_str),
                         );
                     }
                 }

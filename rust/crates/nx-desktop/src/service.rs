@@ -880,6 +880,9 @@ impl Service {
     }
 
     fn cached_agent_usage(&self) -> Json {
+        if self.ports.process.usage_home().is_some() {
+            return empty_agent_usage_report();
+        }
         project_usage_report(
             &self
                 .ports
@@ -3598,6 +3601,7 @@ const USAGE_ROW_SCALARS: &[&str] = &[
     "archived",
     "included",
     "device_total",
+    "grant_only",
     "cumulative_only",
     "route",
     "wallet_status",

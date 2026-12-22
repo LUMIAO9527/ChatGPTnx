@@ -2853,6 +2853,10 @@ fn write_reset_records(path: &Path, records: &Json) -> Result<(), String> {
 pub struct WinHttpPort;
 
 #[cfg(windows)]
+pub(crate) fn zcode_plan(provider: &str, key: &str) -> Result<HttpResponse, PortError> {
+    winhttp_impl::plan(provider, key)
+}
+#[cfg(windows)]
 pub(crate) fn dsh_wallet(token: &str) -> Result<HttpResponse, PortError> {
     winhttp_impl::wallet(token)
 }
@@ -3428,6 +3432,23 @@ mod winhttp_impl {
         send_with(request, 180_000, &RealWinHttp, Some((limit, cancel)))
     }
 
+    pub(super) fn plan(provider: &str, key: &str) -> Result<HttpResponse, PortError> {
+        let host = match provider {
+            "zai" => "api.z.ai",
+            "bigmodel" => "open.bigmodel.cn",
+            _ => return Err(invalid_request()),
+        };
+        if key.is_empty() || key.len() > 8192 || !key.bytes().all(|v| v.is_ascii_graphic()) {
+            return Err(invalid_request());
+        }
+        let req = HttpRequest {
+            method: "GET".into(),
+            url: format!("https://{host}/api/monitor/usage/quota/limit"),
+            headers: vec![("Authorization".into(), key.into())],
+            body: vec![],
+        };
+        send_to(&req, 8000, &RealWinHttp, None, true)
+    }
     pub(super) fn wallet(token: &str) -> Result<HttpResponse, PortError> {
         let request = HttpRequest {
             method: "GET".into(),
@@ -3463,7 +3484,18 @@ mod winhttp_impl {
             return Err(invalid_request());
         }
         let (host, rest) = if wallet {
-            ("platform.deepseek.com", "/api/v0/users/get_user_summary")
+            match request.url.as_str() {
+                "https://platform.deepseek.com/api/v0/users/get_user_summary" => {
+                    ("platform.deepseek.com", "/api/v0/users/get_user_summary")
+                }
+                "https://api.z.ai/api/monitor/usage/quota/limit" => {
+                    ("api.z.ai", "/api/monitor/usage/quota/limit")
+                }
+                "https://open.bigmodel.cn/api/monitor/usage/quota/limit" => {
+                    ("open.bigmodel.cn", "/api/monitor/usage/quota/limit")
+                }
+                _ => return Err(invalid_request()),
+            }
         } else if release.is_some() {
             let rest = request
                 .url

@@ -94,6 +94,8 @@ def check(browser, quota):
     click(back)
     click('.usage-account:last-child')
     assert '切到此号后自动读取实时额度' in page.locator('.usage-source-note').inner_text()
+    assert page.locator('.usage-total').get_attribute('data-count-value') == ''
+    assert page.locator('[data-action=usage-refresh]').get_attribute('aria-label') == '刷新本机用量'
     assert not page.locator('.agent-quota-window').count()
     page.evaluate('window.hasHistory=true')
     click('[data-action=usage-refresh]')

@@ -11,14 +11,7 @@ pub(super) struct Cache {
     ready: HashMap<i64, (i64, Json)>,
 }
 impl Cache {
-    pub(super) fn read(
-        &mut self,
-        s: &Store,
-        days: i64,
-        now: i64,
-        force: bool,
-        home: Option<PathBuf>,
-    ) -> Json {
+    fn drain(&mut self, now: i64) {
         if let Some(rx) = &self.work {
             match rx.try_recv() {
                 Ok((period, data)) => {
@@ -29,6 +22,27 @@ impl Cache {
                 _ => {}
             }
         }
+    }
+    pub(super) fn prefetch(&mut self, store: &Store, now: i64, home: PathBuf) {
+        self.drain(now);
+        if self.work.is_none()
+            && self
+                .ready
+                .get(&30)
+                .is_none_or(|(t, _)| !(0..86400).contains(&(now - *t)))
+        {
+            let _ = self.read(store, 30, now, false, Some(home));
+        }
+    }
+    pub(super) fn read(
+        &mut self,
+        s: &Store,
+        days: i64,
+        now: i64,
+        force: bool,
+        home: Option<PathBuf>,
+    ) -> Json {
+        self.drain(now);
         if force {
             if let Some((stamp, _)) = self.ready.get_mut(&days) {
                 *stamp = 0;
@@ -53,6 +67,10 @@ impl Cache {
                 }
                 roots.extend([
                     ("claude", home.join(".claude/projects")),
+                    ("opencode", home.join(".local/share/opencode")),
+                    ("gemini", home.join(".gemini/tmp")),
+                    ("zcode", home.join(".zcode/v2")),
+                    ("copilot", home.join(".copilot/session-state")),
                     ("dsh", home.join(".dsh/sessions")),
                     ("antigravity", home.join(".gemini/antigravity/brain")),
                     ("antigravity", home.join(".gemini/antigravity-cli/brain")),
@@ -62,7 +80,12 @@ impl Cache {
             let (tx, rx) = mpsc::channel();
             self.work = Some(rx);
             std::thread::spawn(move || {
-                let report = scan(roots, &local_day(now - (days - 1) * 86400), &local_day(now));
+                let start = local_day(now - (days - 1) * 86400);
+                let end = local_day(now);
+                let mut report = scan(roots, &start, &end);
+                if let Some(data) = path.parent() {
+                    adapters::remember(data, &mut report, &start, &end);
+                }
                 if let Some(period) = period_key(days) {
                     if report
                         .get("available")
@@ -124,11 +147,26 @@ impl Read for Frames {
         }
     }
 }
+#[path = "agent_adapters.rs"]
+pub(super) mod adapters;
 fn scan(roots: Vec<(&str, PathBuf)>, start: &str, end: &str) -> Json {
     let mut totals = BTreeMap::<&str, Totals>::new();
+    let mut labels = BTreeMap::new();
     let mut owners = BTreeMap::<String, Totals>::new();
     let mut seen = HashSet::new();
     for (agent, root) in roots {
+        if matches!(agent, "zcode" | "opencode" | "gemini" | "copilot") {
+            adapters::collect(
+                agent,
+                &root,
+                start,
+                end,
+                &mut totals,
+                &mut owners,
+                &mut labels,
+            );
+            continue;
+        }
         let mut paths = vec![root];
         while let Some(path) = paths.pop() {
             if nx_vault::atomic::assert_safe_path(&path).is_err() {
@@ -392,6 +430,9 @@ fn scan(roots: Vec<(&str, PathBuf)>, start: &str, end: &str) -> Json {
                 } else {
                     "未知模型".into()
                 };
+                if agent != "codex" {
+                    owner = adapters::owner(agent, &event, &mut labels);
+                }
                 if agent == "dsh" {
                     if let (Some(turn), Some(step)) = (
                         event.get_path(&["data", "turn"]),
@@ -403,7 +444,7 @@ fn scan(roots: Vec<(&str, PathBuf)>, start: &str, end: &str) -> Json {
                         {
                             committed.insert(
                                 format!("{turn:?}:{step:?}"),
-                                (label, date, input, cached, output),
+                                (label, date, input, cached, output, owner.clone()),
                             );
                             continue;
                         }
@@ -433,13 +474,23 @@ fn scan(roots: Vec<(&str, PathBuf)>, start: &str, end: &str) -> Json {
                 t.output += output;
                 *t.daily.entry(date).or_default() += total;
             }
-            for (step, (label, date, input, cached, output)) in committed {
+            for (step, (label, date, input, cached, output, owner)) in committed {
                 if session.as_ref().is_some_and(|s| {
                     !seen.insert(nx_vault::sha256::digest_hex(
                         format!("dsh:{s}:{step}").as_bytes(),
                     ))
                 }) {
                     continue;
+                }
+                if let Some(id) = owner {
+                    adapters::add(
+                        owners.entry(id).or_default(),
+                        &date,
+                        &label,
+                        input,
+                        cached,
+                        output,
+                    );
                 }
                 let t = totals.entry(agent).or_default();
                 let total = input + cached + output;
@@ -497,6 +548,15 @@ fn scan(roots: Vec<(&str, PathBuf)>, start: &str, end: &str) -> Json {
         ]);
         if name.len() == 64 {
             per_account.set(name, row);
+            continue;
+        }
+        if let Some((platform, label)) = labels.get(name) {
+            row.set("name", Json::from(label.as_str()));
+            row.set("platform", Json::from(platform.as_str()));
+            row.set("id", name.into());
+            row.set("period_tokens", total.into());
+            row.set("included", false.into());
+            rows.push(row);
             continue;
         }
         stats.set(name, row.clone());
@@ -610,7 +670,8 @@ pub(crate) fn enrich(report: &mut Json, data: &std::path::Path) {
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs() as i64;
-                    let stale = !active
+                    let stale = entry.bool_at("failed") == Some(true)
+                        || !active
                         || q.int_at("updated_at")
                             .is_none_or(|t| !(0..=300).contains(&(now - t)));
                     quota.set("stale", stale.into());
@@ -618,6 +679,45 @@ pub(crate) fn enrich(report: &mut Json, data: &std::path::Path) {
                     account.set("quota", quota)
                 }
                 accounts.push(account);
+            }
+        }
+        if agent == "dsh" {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            for (id, record) in src
+                .get("wallet_history")
+                .and_then(Json::as_object)
+                .unwrap_or_default()
+            {
+                if !nx_vault::credential::is_lower_hex_64(id) {
+                    continue;
+                }
+                let active = src.str_at("wallet_id") == Some(id.as_str());
+                let mut row = record.clone();
+                row.set("platform", "dsh".into());
+                row.set("id", format!("dsh:grant:{id}").into());
+                row.set("grant_only", true.into());
+                row.set("name", format!("钱包授权 · {}", &id[..8]).into());
+                row.set("active", active.into());
+                row.set("included", false.into());
+                row.set(
+                    "stale",
+                    (record.str_at("wallet_status") != Some("ready")
+                        || record
+                            .int_at("wallet_at")
+                            .is_none_or(|t| !(0..300).contains(&(now - t))))
+                    .into(),
+                );
+                if active {
+                    for key in ["route", "balances"] {
+                        if let Some(v) = src.get(key) {
+                            row.set(key, v.clone())
+                        }
+                    }
+                }
+                accounts.push(row);
             }
         }
         if accounts.is_empty()
@@ -636,12 +736,12 @@ pub(crate) fn enrich(report: &mut Json, data: &std::path::Path) {
             continue;
         }
         available.set(agent, true.into());
-        let pos = rows
-            .iter()
-            .position(|r| r.str_at("platform") == Some(agent));
+        let pos = rows.iter().position(|r| r.str_at("id") == Some(agent));
         if !accounts.is_empty() {
-            if let Some(i) = pos {
-                report.set("device_usage", rows.remove(i))
+            if agent == "antigravity" {
+                if let Some(i) = pos {
+                    report.set("device_usage", rows.remove(i));
+                }
             }
         } else {
             let mut row = if agent == "dsh" {
@@ -682,6 +782,23 @@ pub(crate) fn enrich(report: &mut Json, data: &std::path::Path) {
         }
         // Quota-only rows can arrive while logs are still being scanned.
         for row in &mut accounts {
+            if let Some(i) = rows.iter().position(|r| r.str_at("id") == row.str_at("id")) {
+                let usage = rows.remove(i);
+                for k in [
+                    "tokens",
+                    "daily",
+                    "models",
+                    "input",
+                    "output",
+                    "cached",
+                    "costs",
+                    "period_tokens",
+                ] {
+                    if let Some(v) = usage.get(k) {
+                        row.set(k, v.clone());
+                    }
+                }
+            }
             for field in ["daily", "models", "costs"] {
                 if row.get(field).and_then(Json::as_array).is_none() {
                     row.set(field, Json::Array(vec![]))
@@ -697,6 +814,9 @@ pub(crate) fn enrich(report: &mut Json, data: &std::path::Path) {
                 .cloned(),
         );
     }
+    #[cfg(windows)]
+    zcode::enrich(data, &mut rows, &mut available);
+    adapters::merge_known(data, &mut rows, &mut available);
     report.set("rows", Json::Array(rows));
     report.set("available", available);
 }

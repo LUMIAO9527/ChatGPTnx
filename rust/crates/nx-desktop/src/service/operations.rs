@@ -16,6 +16,8 @@ mod otp;
 mod pricing;
 mod transfer;
 pub(super) mod usage;
+#[cfg(windows)]
+mod zcode;
 type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Default)]
 pub(super) struct Pending {
@@ -24,9 +26,13 @@ pub(super) struct Pending {
     pub(super) operation: Option<Json>,
     pub(super) result: Option<Json>,
     logs: logs::Cache,
+    last_discovery: Option<i64>,
+    discovery: Option<std::thread::JoinHandle<()>>,
     agent_quota: agent_quota::Probe,
     #[cfg(windows)]
     dsh_wallet: dsh_wallet::Probe,
+    #[cfg(windows)]
+    zcode: zcode::Probe,
     #[cfg(windows)]
     hotkeys: Option<crate::shell::HotkeysController<crate::shell::Win32HotkeyPort>>,
     pub(super) usage_revision: i64,
