@@ -117,6 +117,37 @@ impl Cost {
         }
         self.missing.extend(other.missing.iter().cloned());
     }
+    pub(super) fn add_report_entry(&mut self, row: &Json) {
+        self.missing.extend(
+            row.get("unpriced_models")
+                .and_then(Json::as_array)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(Json::as_str)
+                .map(str::to_owned),
+        );
+        let currency = match row.str_at("currency") {
+            Some("USD") => "USD",
+            Some("CNY") => "CNY",
+            _ => return,
+        };
+        // Older cached summaries store rounded monetary amounts in cents.
+        let amount = |field| {
+            let (units, cents) = row.str_at(field)?.split_once('.')?;
+            if cents.len() != 2 {
+                return None;
+            }
+            let cents = u128::from(units.parse::<u64>().ok()?) * 100
+                + u128::from(cents.parse::<u8>().ok()?);
+            Some(cents * 40_000_000)
+        };
+        if let Some(high) = amount("amount_max").or_else(|| amount("amount")) {
+            let low = amount("amount_min").unwrap_or(high);
+            let pair = self.by_currency.entry(currency).or_default();
+            pair.0 += low;
+            pair.1 += high;
+        }
+    }
     pub(super) fn report(&self) -> Json {
         let money = |v: u128| {
             let cents = (v + 20_000_000) / 40_000_000;

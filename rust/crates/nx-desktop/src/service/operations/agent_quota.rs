@@ -281,7 +281,11 @@ impl Roster {
             }
             let active = Some(uid) == active_id;
             if active {
-                roster.active = Some((id.clone(), account.id));
+                // agy login --status reports only an email. For an ambiguous
+                // email, use only Orca readings keyed by the exact account ID.
+                if unambiguous {
+                    roster.active = Some((id.clone(), account.id));
+                }
                 roster.accounts.retain(|row| row.str_at("id") != Some(&id));
             }
             if !roster
@@ -684,6 +688,41 @@ mod tests {
         assert_eq!(quota.bool_at("stale"), Some(true));
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn quota_boundary_rejects_email_only_proof_for_multiple_subjects() {
+        let reply = ORCA.replace("example2@example.test", "EXAMPLE@example.test");
+        for active_uid in ["current", "email-alias"] {
+            let reply = reply.replace(
+                "\"activeAccountId\":\"current\"",
+                &format!("\"activeAccountId\":\"{active_uid}\""),
+            );
+            let roster = Roster::parse(&Json::parse(&reply).unwrap()).unwrap();
+            let result = roster.reconcile(None, 50, true, None, &mut |args| {
+                if args == ["login", "--status"] {
+                    Some(FIRST.to_vec())
+                } else {
+                    panic!("email-only status must not authorize a quota probe");
+                }
+            });
+            let rows = result.get("accounts").unwrap().as_array().unwrap();
+            assert_eq!(rows[0].bool_at("active"), Some(true));
+            assert!(result
+                .get_path(&["snapshots", &key("subject:google-one")])
+                .is_none());
+            assert!(result
+                .get_path(&["snapshots", &key("email:example@example.test")])
+                .is_none());
+            assert_eq!(
+                result.get_path(&["snapshots", &key("subject:google-two"), "source"]),
+                Some(&"orca".into())
+            );
+            assert!(roster
+                .usage_ids
+                .get(&key("agy:example@example.test"))
+                .is_none());
+        }
     }
 
     #[test]

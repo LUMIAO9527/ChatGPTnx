@@ -532,9 +532,15 @@ fn scan(roots: Vec<(&str, PathBuf)>, start: &str, end: &str) -> Json {
         let total = (t.input + t.output + t.cached).to_string();
         let mut models = t.models.into_iter().collect::<Vec<_>>();
         models.sort_by_key(|v| std::cmp::Reverse(v.1));
+        // Subject-level ranking happens after all Antigravity aliases are merged.
+        let model_limit = if name.starts_with("antigravity:") {
+            models.len()
+        } else {
+            5
+        };
         let models = models
             .into_iter()
-            .take(5)
+            .take(model_limit)
             .map(|(m, n)| Json::object([("name", m.into()), ("tokens", n.to_string().into())]))
             .collect();
         let mut row = Json::object([
@@ -788,38 +794,12 @@ pub(crate) fn enrich(report: &mut Json, data: &std::path::Path) {
             row.set("stale", stale.into());
             accounts.push(row);
         }
-        // Quota-only rows can arrive while logs are still being scanned.
         for row in &mut accounts {
-            if let Some(i) = rows.iter().position(|r| {
-                let id = r.str_at("id");
-                id == row.str_at("id")
-                    || (agent == "antigravity"
-                        && id.is_some_and(|key| {
-                            usage_ids.as_ref().and_then(|aliases| aliases.str_at(key))
-                                == row.str_at("id")
-                        }))
-            }) {
-                let usage = rows.remove(i);
-                for k in [
-                    "tokens",
-                    "daily",
-                    "models",
-                    "input",
-                    "output",
-                    "cached",
-                    "costs",
-                    "period_tokens",
-                ] {
-                    if let Some(v) = usage.get(k) {
-                        row.set(k, v.clone());
-                    }
-                }
-            }
-            for field in ["daily", "models", "costs"] {
-                if row.get(field).and_then(Json::as_array).is_none() {
-                    row.set(field, Json::Array(vec![]))
-                }
-            }
+            merge_account_usage(
+                row,
+                &mut rows,
+                usage_ids.as_ref().filter(|_| agent == "antigravity"),
+            );
         }
         rows.extend(
             crate::service::project_usage_report(&Json::object([("rows", Json::Array(accounts))]))
@@ -835,6 +815,120 @@ pub(crate) fn enrich(report: &mut Json, data: &std::path::Path) {
     adapters::merge_known(data, &mut rows, &mut available);
     report.set("rows", Json::Array(rows));
     report.set("available", available);
+}
+
+fn merge_account_usage(account: &mut Json, rows: &mut Vec<Json>, aliases: Option<&Json>) {
+    const COUNTERS: [&str; 5] = ["tokens", "input", "output", "cached", "period_tokens"];
+    const DETAILS: [&str; 3] = ["daily", "models", "costs"];
+    let id = account.str_at("id");
+    let usages: Vec<_> = rows
+        .extract_if(.., |row| {
+            row.str_at("id").is_some_and(|key| {
+                Some(key) == id || aliases.and_then(|aliases| aliases.str_at(key)) == id
+            })
+        })
+        .collect();
+    if let [usage] = usages.as_slice() {
+        for field in COUNTERS.into_iter().chain(DETAILS) {
+            if let Some(value) = usage.get(field) {
+                account.set(field, value.clone());
+            }
+        }
+    } else if !usages.is_empty() {
+        for field in COUNTERS {
+            let total = usages
+                .iter()
+                .filter_map(|row| token_count(row, field))
+                .reduce(u128::saturating_add);
+            if let Some(total) = total {
+                account.set(field, total.to_string().into());
+            }
+        }
+        for (field, key) in [("daily", "date"), ("models", "name")] {
+            let mut buckets = BTreeMap::<&str, (u128, bool)>::new();
+            for bucket in usages.iter().flat_map(|row| usage_detail(row, field)) {
+                if let (Some(label), Some(count)) =
+                    (bucket.str_at(key), token_count(bucket, "tokens"))
+                {
+                    let (tokens, complete) = buckets.entry(label).or_insert((0, true));
+                    *tokens = tokens.saturating_add(count);
+                    *complete &= bucket.bool_at("complete") == Some(true);
+                }
+            }
+            let buckets = buckets.into_iter().map(|(label, (tokens, complete))| {
+                let mut bucket =
+                    Json::object([(key, label.into()), ("tokens", tokens.to_string().into())]);
+                if field == "daily" {
+                    bucket.set("complete", complete.into());
+                }
+                bucket
+            });
+            account.set(field, Json::Array(buckets.collect()));
+        }
+        let mut cost = super::pricing::Cost::default();
+        for entry in usages.iter().flat_map(|row| usage_detail(row, "costs")) {
+            cost.add_report_entry(entry);
+        }
+        account.set("costs", cost.report());
+    }
+    for field in DETAILS {
+        if account.get(field).and_then(Json::as_array).is_none() {
+            account.set(field, Json::Array(vec![]));
+        }
+    }
+}
+
+fn usage_detail<'a>(row: &'a Json, key: &str) -> &'a [Json] {
+    row.get(key).and_then(Json::as_array).unwrap_or_default()
+}
+
+fn token_count(row: &Json, key: &str) -> Option<u128> {
+    row.str_at(key)
+        .and_then(|value| value.parse().ok())
+        .or_else(|| row.int_at(key).and_then(|value| value.try_into().ok()))
+}
+
+#[test]
+fn quota_boundary_merges_all_subject_alias_usage() {
+    let mut account = Json::parse(r#"{"id":"subject","active":true}"#).unwrap();
+    let aliases = Json::parse(r#"{"first-email":"subject","second-email":"subject"}"#).unwrap();
+    let mut rows = Json::parse(r#"[
+        {"id":"first-email","tokens":"30","input":"20","output":"9","cached":"1","period_tokens":"30",
+         "daily":[{"date":"2026-12-21","tokens":"30","complete":true}],
+         "models":[{"name":"shared","tokens":"30"}],
+         "costs":[{"currency":"USD","amount":"0.32","amount_min":"0.20","unpriced_models":["missing"]}]},
+        {"id":"second-email","tokens":"50","input":"35","output":"10","cached":"5","period_tokens":"50",
+         "daily":[{"date":"2026-12-21","tokens":"10","complete":false},{"date":"2026-12-22","tokens":"40","complete":true}],
+         "models":[{"name":"shared","tokens":"10"},{"name":"other","tokens":"40"}],
+         "costs":[{"currency":"USD","amount":"0.18","unpriced_models":["missing","unknown"]}]},
+        {"id":"subject","tokens":"3"}, {"id":"unmapped-email","tokens":"99"}
+    ]"#).unwrap().as_array().unwrap().to_vec();
+    merge_account_usage(&mut account, &mut rows, Some(&aliases));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].str_at("id"), Some("unmapped-email"));
+    assert_eq!(account.bool_at("active"), Some(true));
+    for (field, total) in [
+        ("tokens", "83"),
+        ("period_tokens", "80"),
+        ("input", "55"),
+        ("output", "19"),
+        ("cached", "6"),
+    ] {
+        assert_eq!(account.str_at(field), Some(total));
+    }
+    let daily = usage_detail(&account, "daily");
+    assert_eq!(daily.len(), 2);
+    assert_eq!(daily[0].str_at("tokens"), Some("40"));
+    assert_eq!(daily[0].bool_at("complete"), Some(false));
+    assert_eq!(daily[1].str_at("tokens"), Some("40"));
+    let models = usage_detail(&account, "models");
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[1].str_at("name"), Some("shared"));
+    assert_eq!(models[1].str_at("tokens"), Some("40"));
+    let costs = usage_detail(&account, "costs");
+    assert_eq!(costs[0].str_at("amount"), Some("0.50"));
+    assert_eq!(costs[0].str_at("amount_min"), Some("0.38"));
+    assert_eq!(usage_detail(&costs[1], "unpriced_models").len(), 2);
 }
 
 #[test]
