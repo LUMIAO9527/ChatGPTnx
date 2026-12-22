@@ -14,7 +14,7 @@ const MEDIA_DEPTH: usize = 3;
 /// Media side of a sender, also driven directly by in-process transports.
 pub struct FrameSender {
     queue: FrameQueue,
-    pending: Option<Proof>,
+    pending: VecDeque<Proof>,
     age: u64,
 }
 
@@ -28,21 +28,27 @@ impl FrameSender {
     }
 
     pub fn pop(&mut self, now: u64) -> Option<Frame> {
-        if self.pending.is_some() {
+        self.pop_window(now, 1)
+    }
+
+    /// Legacy callers remain stop-and-wait. Only ordered clients may
+    /// pipeline frames, and never beyond the bounded media depth.
+    pub fn pop_window(&mut self, now: u64, depth: usize) -> Option<Frame> {
+        if self.pending.len() >= depth.min(MEDIA_DEPTH) {
             return None;
         }
         self.queue.pop(now)
     }
 
     pub fn sent(&mut self, proof: Proof) {
-        self.pending = Some(proof);
+        self.pending.push_back(proof);
     }
 
     pub fn presented(&mut self, proof: Proof) -> bool {
-        if self.pending != Some(proof) {
+        if self.pending.front() != Some(&proof) {
             return false;
         }
-        self.pending = None;
+        self.pending.pop_front();
         true
     }
 
@@ -81,7 +87,7 @@ impl Sender {
     pub fn frames(age: u64) -> FrameSender {
         FrameSender {
             queue: FrameQueue::new(MEDIA_DEPTH, age),
-            pending: None,
+            pending: VecDeque::new(),
             age,
         }
     }

@@ -157,7 +157,11 @@ impl RemoteMedia {
     }
 
     pub fn next_frame(&mut self, now: u64) -> Option<Frame> {
-        let frame = self.frames.pop(now)?;
+        self.next_windowed(now, 1)
+    }
+
+    pub(crate) fn next_windowed(&mut self, now: u64, depth: usize) -> Option<Frame> {
+        let frame = self.frames.pop_window(now, depth)?;
         if self.session.record_external_frame(&frame, now).is_err() {
             self.frames.invalidate_reference();
             return None;

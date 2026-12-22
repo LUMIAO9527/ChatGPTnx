@@ -88,6 +88,7 @@ fn encode_phone_packet(
         ("generation", epoch.clone()),
         ("protection", epoch),
         ("frameBinding", Json::from("protection-v1")),
+        ("paintOrder", Json::from("control-v1")),
         ("confirm", Json::Bool(false)),
         ("overlay", Json::Bool(false)),
         ("timestamp", Json::Int(frame.sample_qpc_us as i64)),

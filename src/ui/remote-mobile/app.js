@@ -103,7 +103,7 @@ function requestWindows(){
   command({type:'windows'});
   return true;
 }
-const win=windows(socket,command,note,requestWindows);
+const win=windows(socket,command,note,requestWindows,()=>disconnect(ws,true));
 surface();
 function tab(show){
   $('#viewHubHome').classList.toggle('hidden',!show);

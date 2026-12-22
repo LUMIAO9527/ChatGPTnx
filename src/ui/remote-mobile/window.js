@@ -113,7 +113,8 @@ export function annexPlayer(ack,valid,draw,offer){
   return {push,reset,prepare};
 }
 
-export function windows(socket,command,note,requestWindows){
+export function windows(socket,command,note,requestWindows,reconnectControl){
+  let acquireTimeouts=0;
   const page=$('#screen'),canvas=$('#plane canvas'),stop=$('#control'),refresh=$('#refresh');
   let closing,leaving=false,frames,frame,lease,seq=0,choices=[],active='',watch;
   let reconnectTimer,recoverTarget='',failures=0,stableSince=0;
@@ -199,7 +200,7 @@ export function windows(socket,command,note,requestWindows){
       if(!movement){
         // Coalesce the endpoint, but keep the position before the first sample.
         movement={before,args:extras};
-        // The single-frame relay presents at most 18 fps. Keep the
+        // Keep room for paint receipts on the ordered socket. Keep the
         // leading sample immediate and coalesce intermediate absolute
         // positions instead of queuing stale moves ahead of taps.
         const cadence=relay&&!rtcLive&&bound?1000/18:22;
@@ -286,7 +287,7 @@ export function windows(socket,command,note,requestWindows){
     keyboardUI.clear();
     view.cancel();
     for(const n of receipts.keys())settle(n,false);
-    if(id){attempt=null;clearFocusNotice()}
+    if(id){acquireTimeouts=0;attempt=null;clearFocusNotice()}
     inputAck=!!id&&receipt?.inputAck==='lease-v1';
     lease=id;seq=moving=0;sampled=-1;lastMove=-Infinity;
     screenLease=null;
@@ -324,11 +325,37 @@ export function windows(socket,command,note,requestWindows){
     retryFocus.hidden=true;
   }
   const retryFocus=$('#retryFocus');
-  retryFocus.onclick=()=>{
+  // Retain the original attempt identity until pointer release. A delayed
+  // compatibility click must never acquire a different window.
+  let retryPress;
+  retryFocus.onpointerdown=e=>{
+    if(e.isPrimary&&e.button===0)retryPress={id:e.pointerId,attempt};
+  };
+  retryFocus.onpointercancel=()=>{retryPress=null};
+  retryFocus.onpointerup=e=>{
+    const press=retryPress;
+    if(press?.id!==e.pointerId||press.attempt!==attempt||
+       !retryFocus.contains(document.elementFromPoint(e.clientX,e.clientY))){
+      retryPress=null;return;
+    }
+    // Keep the button under the finger until click dispatch. Otherwise
+    // Chrome can send the compatibility click to the options underneath.
+    press.released=true;
+    setTimeout(()=>{
+      if(retryPress===press&&press.attempt===attempt&&!retryFocus.hidden){
+        retryPress=null;retryControl();
+      }
+    },400);
+  };
+  retryFocus.onclick=e=>{
+    const press=retryPress;retryPress=null;
+    if(!e.detail||press?.released&&press.attempt===attempt)retryControl();
+  };
+  function retryControl(){
     if(!active||target||lease||!attempt||!frameReady(frame)||privateMode||suspended)
       return note('等待最新画面后重试');
     recoveryView=false;attempt=null;claimControl();
-  };
+  }
   function claimControl(){
     if(lease||privateMode||suspended||!frameReady(frame))return;
     const proof=target?rendered:frame;
@@ -348,6 +375,18 @@ export function windows(socket,command,note,requestWindows){
     attempt={epoch:proof.epoch,targetId:proof.targetId,generation,frameId:proof.frameId,retry:false};
     retryFocus.hidden=true;
     requested=true;
+    if(!target&&bound){
+      const sent=attempt,socket=frames;
+      setTimeout(()=>{
+        if(socket!==frames||attempt!==sent||lease||!retryFocus.hidden||!active)return;
+        // Retire a possibly granted lease via the normal leave handshake.
+        // Re-enter in automatic mode, without replaying any input.
+        if(document.hidden||page.hidden||privateMode||suspended||masked||++acquireTimeouts>1){
+          leave();note('未收到操控确认，请重新选择窗口');return;
+        }
+        recoveryView=true;leave(false,true);open();
+      },2500);
+    }
     player.send({type:resume?'resume':'acquire',windowId:active,epoch:proof.epoch,generation,
       ...(automatic?{automatic:true}:{}),...evidence,...binding(proof),shown:proof.shown});
   }
@@ -438,8 +477,15 @@ export function windows(socket,command,note,requestWindows){
         if(closing!==previous)return;
         closing=null;open();
       };
-      leaving=true;command({type:'leave'});
-      setTimeout(()=>previous.close(),3500);
+      leaving=previous;command({type:'leave'});
+      setTimeout(()=>{
+        if(leaving!==previous&&closing!==previous)return;
+        // A live heartbeat does not prove the old lease was released.
+        // Invalidate both channels before requesting a fresh window list.
+        const id=!document.hidden&&!page.hidden&&!privateMode&&!suspended&&selected;
+        reconnectControl();
+        if(id)recoverTarget=id;
+      },3500);
     }
     frames=frame=null;active='';setLease(null);reset(disconnected);catalog.update(choices,selected);
     clearCanvas();stop.disabled=true;$('#hint').hidden=false;
@@ -485,7 +531,7 @@ export function windows(socket,command,note,requestWindows){
     active=selected;stop.disabled=false;catalog.update(choices,active);$('#hint').textContent='正在连接画面…';
     const selectedOffer=offer;
     followId=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
-    const ws=frames=socket('frames',{...selectedOffer,frameBinding,follow:'picker-v1',followId,pointer:'overlay-v1',cursor:relay?'cursor-v1':undefined,windowId:active,rtc:window.RTCPeerConnection?'rtc-v1':undefined});
+    const ws=frames=socket('frames',{...selectedOffer,paintOrder:relay?'control-v1':undefined,frameBinding,follow:'picker-v1',followId,pointer:'overlay-v1',cursor:relay?'cursor-v1':undefined,windowId:active,rtc:window.RTCPeerConnection?'rtc-v1':undefined});
     ws.binaryType='arraybuffer';
     const lost=()=>{
       if(ws!==frames)return;
@@ -506,7 +552,17 @@ export function windows(socket,command,note,requestWindows){
     ws.onerror=ws.onclose=lost;
     const valid=meta=>ws===frames&&accepts(meta)&&!masked&&!rtcLive&&control?.state!=='TERMINATED'&&
       !(meta.protection<control?.protection);
-    const ackFrame=(ack,video)=>{if(ws===frames)ws.send(JSON.stringify({ack,video}))};
+    let orderedEpoch,lastPing=-Infinity;
+    const ackFrame=(ack,video)=>{
+      if(ws!==frames)return;
+      if(orderedEpoch===undefined){ws.send(JSON.stringify({ack,video}));return}
+      // The ordered control socket carries paint fences and inputs in
+      // the exact order the browser observed them, even under jitter.
+      command({type:'painted',windowId:active,epoch:orderedEpoch,ack,video});
+      if(performance.now()-lastPing>1500){
+        ws.send(JSON.stringify({type:'framePing'}));lastPing=performance.now();
+      }
+    };
     function paint(meta,image){
       if(!stableSince)stableSince=performance.now();
       if(failures&&performance.now()-stableSince>5000){failures=0;note('')}
@@ -522,6 +578,7 @@ export function windows(socket,command,note,requestWindows){
       try{
         const len=new DataView(e.data).getUint32(0);
         const meta=JSON.parse(new TextDecoder().decode(new Uint8Array(e.data,4,len)));
+        if(relay&&meta.paintOrder==='control-v1')orderedEpoch=meta.epoch;
         if(valid(meta))boundary(meta);
         if(meta.video){
           if(!selectedOffer){ackFrame(meta.frameId,'jpeg');return}
@@ -531,7 +588,7 @@ export function windows(socket,command,note,requestWindows){
         const image=await createImageBitmap(new Blob([e.data.slice(4+len)],{type:'image/jpeg'}));
         if(ws!==frames){image.close();return}
         if(!valid(meta)){
-          image.close();ws.send(JSON.stringify({ack:meta.frameId}));return;
+          image.close();ackFrame(meta.frameId,orderedEpoch===undefined?undefined:'idr');return;
         }
         try{paint(meta,image)}finally{image.close()}
         ackFrame(meta.frameId);
@@ -547,7 +604,7 @@ export function windows(socket,command,note,requestWindows){
       $('#keys').animate([{transform:'translateY(5px)',opacity:.55},{transform:'none',opacity:1}],
         {duration:130,easing:'ease-out'});
     if(id===active)return;
-    recoveryView=false;selected=id;
+    acquireTimeouts=0;recoveryView=false;selected=id;
     if(active)leave(false,true);
     else catalog.update(choices,selected);
     open();

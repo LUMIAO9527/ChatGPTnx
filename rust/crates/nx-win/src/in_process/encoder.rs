@@ -104,7 +104,7 @@ fn media_type(
         }
         for (key, value) in [
             (SIZE, (width as u64) << 32 | height as u64),
-            (RATE, (18u64 << 32) | 1),
+            (RATE, (30u64 << 32) | 1),
         ] {
             check(
                 com!(media.raw(), 22, (*const Guid, u64) -> Hr, &key, value),
@@ -245,7 +245,7 @@ impl Transform {
             )?;
             check(com!(input.raw(), 36, (i64) -> Hr, ticks), "set sample time")?;
             check(
-                com!(input.raw(), 38, (i64) -> Hr, 10_000_000 / 18),
+                com!(input.raw(), 38, (i64) -> Hr, 10_000_000 / 30),
                 "set sample duration",
             )?;
             check(
