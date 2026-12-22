@@ -55,6 +55,8 @@ class Demo(Remote):
                 response = dict(listing,windows=[],note='empty') if getattr(self,'empty',False) else listing
             elif m['type']=='acquire':
                 response = dict(type='acquired',leaseId='demo',inputAck='lease-v1')
+                if hasattr(self,'activate_test_window') and not self.activate_test_window(m):
+                    response = dict(type='focus',windowId=m['windowId'],epoch=m['epoch'])
             elif m['type']=='leave':
                 with self.lock:
                     old=ws.session['channels'].pop('/v2/frames',None)
