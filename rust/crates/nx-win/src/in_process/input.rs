@@ -145,9 +145,25 @@ pub fn acquire(window: WindowId, automatic: bool) -> io::Result<()> {
     send(&[mouse(0, 0, 1, 0)])?;
     verify_window(window)?;
     // SAFETY: the caller explicitly selected this verified HWND.
-    unsafe { SetForegroundWindow(window.hwnd) };
+    let previous = unsafe { GetForegroundWindow() };
+    let accepted = unsafe { SetForegroundWindow(window.hwnd) };
     // A foreground transition across input queues can finish asynchronously.
-    for _ in 0..20 {
+    for tick in 0..20 {
+        // The zero-distance event may still be queued at the first call.
+        // Never retry over a new foreground owner or a local drag.
+        if tick == 2 && accepted == 0 {
+            verify_window(window)?;
+            // SAFETY: queries take scalar arguments and the HWND was revalidated.
+            unsafe {
+                if GetForegroundWindow() == previous
+                    && [1, 2, 4, 5, 6]
+                        .iter()
+                        .all(|&key| GetAsyncKeyState(key) >= 0)
+                {
+                    SetForegroundWindow(window.hwnd);
+                }
+            }
+        }
         if foreground(window).is_ok() {
             return Ok(());
         }

@@ -181,6 +181,10 @@ impl Worker {
 struct Active {
     window: WindowId,
     proof: Proof,
+    ordered: bool,
+    // Fully written predecessors awaiting ordered paint receipts.
+    prior: std::collections::VecDeque<(Proof, u64, u64)>,
+    draining: bool,
     sent_at: Option<u64>,
     written: bool,
     next_at: u64,
@@ -450,7 +454,7 @@ impl State {
         if self
             .active
             .as_ref()
-            .and_then(|active| active.sent_at)
+            .and_then(|active| active.prior.front().map(|entry| entry.2).or(active.sent_at))
             .is_some_and(|sent| now.saturating_sub(sent) >= 1_500_000)
         {
             self.stop();
@@ -472,6 +476,7 @@ impl State {
             return Ok(());
         };
         let worker = self.worker.as_ref().ok_or(ErrorKind::NotConnected)?;
+        let mut submitted = false;
         match worker.frames.try_recv() {
             Ok(Captured {
                 proof,
@@ -483,6 +488,7 @@ impl State {
                     match result {
                         Ok(frame) => {
                             if self.media.submit(frame, now) {
+                                submitted = true;
                                 active.proof.seq = active
                                     .proof
                                     .seq
@@ -520,21 +526,35 @@ impl State {
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => return Err(ErrorKind::NotConnected.into()),
         }
-        // The wire permits one unacknowledged frame. Encode at most one
+        // Encode at most one
         // successor so a delayed ACK cannot exhaust the delta reference queue.
         let buffered = active.phone
             && active.sent_at.is_some()
             && active
                 .delivered
                 .is_some_and(|(p, _)| active.proof.seq.saturating_sub(p.seq) > 1);
-        if !self.waiting && !buffered && now >= active.next_at && self.health.available(&(), now) {
+        // Bootstrap JPEG must finish before a second capture. Otherwise
+        // a queued JPEG can race the first hardware-decoded H.264 frame.
+        let bootstrap = active.phone && active.annex.is_some() && active.presented.is_none();
+        if !self.waiting
+            && !(bootstrap && (submitted || active.sent_at.is_some()))
+            && !buffered
+            && !active.draining
+            && now >= active.next_at
+            && self.health.available(&(), now)
+        {
             let delay = match active.tier {
+                Tier::Medium | Tier::High if active.ordered && active.annex.is_some() => 33_333,
                 Tier::Low => 125_000,
                 Tier::Medium if active.phone => 55_556,
                 Tier::Medium => 80_000,
                 Tier::High => 55_556,
             };
-            active.next_at = now.saturating_add(delay);
+            // Absorb timer quantization without accumulating a catch-up burst.
+            active.next_at = active
+                .next_at
+                .max(now.saturating_sub(10_000))
+                .saturating_add(delay);
             worker
                 .requests
                 .try_send(Request {
@@ -807,6 +827,9 @@ impl Connection {
         state.active = Some(Active {
             window: target,
             proof,
+            ordered: false,
+            prior: Default::default(),
+            draining: false,
             sent_at: None,
             written: false,
             next_at: now,
@@ -872,6 +895,25 @@ impl Connection {
         Ok(true)
     }
 
+    pub(crate) fn ordered_frames(&self) -> io::Result<()> {
+        let mut state = self.hub.lock();
+        if self.control
+            || !state
+                .frames
+                .as_ref()
+                .is_some_and(|f| Arc::ptr_eq(f, &self.lease))
+            || !state.permitted()
+        {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        state
+            .active
+            .as_mut()
+            .ok_or(ErrorKind::NotConnected)?
+            .ordered = true;
+        Ok(())
+    }
+
     pub(crate) fn reply(&self, message: &Json) -> io::Result<Option<Json>> {
         let kind = message.str_at("type").unwrap_or("");
         if self.control && matches!(kind, "ping" | "windows" | "hideWindows") {
@@ -898,29 +940,66 @@ impl Connection {
                 ("targetRev", Json::Int(proof.target_rev as i64)),
             ])));
         }
-        if !self.control && message.get("ack").is_some() {
+        if !self.control && kind == "framePing" && self.lease.live() {
+            return Ok(None);
+        }
+        if (!self.control && message.get("ack").is_some()) || (self.control && kind == "painted") {
             let mut state = self.hub.lock();
-            if !self.lease.live() || !state.permitted() {
+            let owner = if self.control {
+                state.control.as_ref().map(|(_, lease)| lease)
+            } else {
+                state.frames.as_ref()
+            };
+            if !owner.is_some_and(|lease| Arc::ptr_eq(lease, &self.lease)) || !state.permitted() {
                 return Err(ErrorKind::PermissionDenied.into());
             }
             let now = state.now();
             state.check_deadline(now)?;
             let active = state.active.as_mut().ok_or(ErrorKind::NotConnected)?;
-            let (proof, sampled) = active.delivered.ok_or(ErrorKind::InvalidData)?;
-            if number(message, "ack")? != proof.seq || !active.phone || !active.written {
+            if !active.phone
+                || active.ordered != self.control
+                || (active.ordered
+                    && (number(message, "epoch")? != active.proof.session_epoch
+                        || message.str_at("windowId") != Some(&window_id(active.window))))
+            {
                 return Err(ErrorKind::InvalidData.into());
             }
+            let prior = active.prior.front().copied();
+            let (proof, sampled, sent) = if let Some(front) = prior {
+                front
+            } else {
+                let (proof, sampled) = active
+                    .delivered
+                    .filter(|_| active.written)
+                    .ok_or(ErrorKind::InvalidData)?;
+                (
+                    proof,
+                    sampled,
+                    active.sent_at.ok_or(ErrorKind::InvalidData)?,
+                )
+            };
             let action = message.str_at("video");
-            if !matches!(action, None | Some("idr" | "jpeg")) {
+            if number(message, "ack")? != proof.seq
+                || !matches!(action, None | Some("idr" | "jpeg"))
+            {
                 return Err(ErrorKind::InvalidData.into());
             }
-            let lag = (now.saturating_sub(active.sent_at.take().ok_or(ErrorKind::InvalidData)?)
-                / 1000) as u32;
-            if action.is_some() {
+            let lag = (now.saturating_sub(sent) / 1000) as u32;
+            if prior.is_some() {
+                active.prior.pop_front();
+            } else {
+                active.sent_at = None;
+            }
+            if action.is_some() || active.draining {
                 if action == Some("jpeg") {
                     active.annex = None;
                 }
-                active.delivered = active.presented;
+                // Already submitted deltas depend on the lost frame. Drain
+                // their receipts without treating any of them as presented.
+                active.draining = active.sent_at.is_some();
+                if !active.draining {
+                    active.delivered = active.presented;
+                }
                 state.media.discard_pending();
             } else {
                 active.presented = Some((proof, sampled));
@@ -968,7 +1047,16 @@ impl Connection {
         }
         let result = (|| {
             state.pump(now)?;
-            if let Some(frame) = state.media.next_frame(now) {
+            let active = state.active.as_ref().ok_or(ErrorKind::NotConnected)?;
+            if active.draining || (active.sent_at.is_some() && !active.written) {
+                return Ok(());
+            }
+            let depth = if active.ordered && active.presented.is_some() && active.annex.is_some() {
+                3
+            } else {
+                1
+            };
+            if let Some(frame) = state.media.next_windowed(now, depth) {
                 let active = state.active.as_mut().ok_or(ErrorKind::NotConnected)?;
                 let proof = frame.proof;
                 let sampled = frame.sample_qpc_us;
@@ -987,6 +1075,10 @@ impl Connection {
                         proof,
                     },
                 )?;
+                if let Some(sent) = active.sent_at {
+                    let (previous, at) = active.delivered.ok_or(ErrorKind::InvalidData)?;
+                    active.prior.push_back((previous, at, sent));
+                }
                 active.sent_at = Some(now);
                 active.written = false;
                 active.delivered = Some((proof, sampled));
@@ -1495,6 +1587,105 @@ mod tests {
                 .kind(),
             ErrorKind::TimedOut
         );
+    }
+
+    #[test]
+    fn ordered_paint_and_move_follow_the_visible_frame() {
+        use nx_win::{SyntheticEncoder, VideoEncoder};
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, frames, permit) = channels(&hub);
+        frames.ordered_frames().unwrap();
+        let proof = permit.proof;
+        let epoch = proof.session_epoch as i64;
+        let mut message = Json::object([
+            ("windowId", Json::from(window_id(WINDOW).as_str())),
+            ("epoch", Json::Int(epoch)),
+            ("generation", Json::Int(epoch)),
+            ("protection", Json::Int(epoch)),
+            ("x", Json::Int(0)),
+            ("y", Json::Int(1)),
+        ]);
+        {
+            let mut state = hub.lock();
+            let active = state.active.as_mut().unwrap();
+            active.annex = Some(AnnexMode::V1);
+            active.next_at = u64::MAX;
+            active.delivered = None;
+            active.sent_at = None;
+        }
+        let send = |seq| {
+            let mut state = hub.lock();
+            let now = state.now();
+            let frame = SyntheticEncoder
+                .encode([0; 16], Proof { seq, ..proof }, now, seq <= 2)
+                .unwrap();
+            assert!(state.media.submit(frame, now));
+            drop(state);
+            let mut pending = None;
+            frames
+                .deliver(|_, p| {
+                    pending = Some(p);
+                    Ok(())
+                })
+                .unwrap();
+            pending.unwrap().write(|| Ok(())).unwrap();
+        };
+        send(1);
+        for seq in 1..=4 {
+            message.set("type", Json::from("painted"));
+            message.set("ack", Json::Int(seq));
+            control.reply(&message).unwrap();
+            message.set("frameId", Json::Int(seq));
+            if seq == 1 {
+                message.set("type", Json::from("acquire"));
+                let grant = control.reply(&message).unwrap().unwrap();
+                message.set("leaseId", grant.get("leaseId").unwrap().clone());
+                for next in 2..=4 {
+                    send(next);
+                }
+            } else {
+                message.set("type", Json::from("move"));
+                message.set("seq", Json::Int(seq - 1));
+                let reply = control.reply(&message).unwrap().unwrap();
+                assert_eq!(reply.str_at("type"), Some("ack"));
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_phone_paint_requires_written_fifo_and_epoch() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, frames, permit) = channels(&hub);
+        frames.ordered_frames().unwrap();
+        let proof = permit.proof;
+        let ack = |seq, epoch| {
+            Json::object([
+                ("type", Json::from("painted")),
+                ("windowId", Json::from(window_id(WINDOW).as_str())),
+                ("epoch", Json::Int(epoch)),
+                ("ack", Json::Int(seq)),
+            ])
+        };
+        let epoch = proof.session_epoch as i64;
+        assert!(control.reply(&ack(1, epoch)).is_err());
+        permit.write(|| Ok(())).unwrap();
+        {
+            let mut state = hub.lock();
+            let active = state.active.as_mut().unwrap();
+            active.prior.push_back((proof, 0, 0));
+            active.delivered = Some((Proof { seq: 2, ..proof }, 0));
+        }
+        assert!(frames.reply(&ack(1, epoch)).is_err());
+        assert!(control.reply(&ack(2, epoch)).is_err());
+        assert!(control.reply(&ack(1, epoch + 1)).is_err());
+        let mut lost = ack(1, epoch);
+        lost.set("video", Json::from("idr"));
+        control.reply(&lost).unwrap();
+        assert!(hub.lock().active.as_ref().unwrap().draining);
+        control.reply(&ack(2, epoch)).unwrap();
+        let state = hub.lock();
+        let active = state.active.as_ref().unwrap();
+        assert!(!active.draining && active.presented.is_none() && active.sent_at.is_none());
     }
 
     #[test]

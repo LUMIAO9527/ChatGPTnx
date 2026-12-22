@@ -562,6 +562,9 @@ impl<C: Counters> Client<C> {
                             crate::remote_media_channel::annex_offered(&message),
                         )
                         .map_err(|_| Rejected)?;
+                    if message.str_at("paintOrder") == Some("control-v1") {
+                        connection.ordered_frames().map_err(|_| Rejected)?;
+                    }
                 }
                 None
             }
