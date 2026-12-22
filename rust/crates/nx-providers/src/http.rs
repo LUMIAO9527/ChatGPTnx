@@ -11,7 +11,7 @@ pub(crate) struct Route {
 pub(crate) struct Response {
     pub(crate) status: u32,
     retry_after: Option<String>,
-    github_primary_exhausted: bool,
+    github_rate_limited: bool,
     github_reset: Option<u64>,
     pub(crate) body: Vec<u8>,
 }
@@ -26,7 +26,7 @@ pub(crate) fn get(_: &Route, _: &str) -> Result<Response, Status> {
 
 impl Response {
     pub(crate) fn rate_limit_retry_at(&self, now: SystemTime) -> Option<SystemTime> {
-        if self.status != 429 && self.retry_after.is_none() && !self.github_primary_exhausted {
+        if self.status != 429 && self.retry_after.is_none() && !self.github_rate_limited {
             return None;
         }
         let retry_after = self
@@ -72,6 +72,7 @@ mod windows {
     const STATUS_NUMBER: u32 = 19 | 0x2000_0000;
     const CUSTOM_HEADER: u32 = 65535;
     const MAX_BODY: usize = 4 * 1024 * 1024;
+    const MAX_GITHUB_ERROR_BODY: usize = 8 * 1024;
     const IO_TIMEOUT_MS: i32 = 10_000;
 
     #[repr(C)]
@@ -196,6 +197,34 @@ mod windows {
         (found != 0).then(|| String::from_utf16_lossy(&value[..size as usize / 2]))
     }
 
+    fn read_body(request: &Handle, deadline: Instant, limit: usize) -> Result<Vec<u8>, Status> {
+        let mut body = Vec::new();
+        let mut buffer = [0_u8; 8192];
+        loop {
+            let mut read = 0;
+            // SAFETY: the request is live and the buffer has the supplied capacity.
+            if Instant::now() >= deadline
+                || unsafe {
+                    WinHttpReadData(
+                        request.0,
+                        buffer.as_mut_ptr().cast(),
+                        buffer.len() as u32,
+                        &mut read,
+                    )
+                } == 0
+            {
+                return Err(Status::Network);
+            }
+            if read == 0 {
+                return Ok(body);
+            }
+            if body.len() + read as usize > limit {
+                return Err(Status::InvalidResponse);
+            }
+            body.extend_from_slice(&buffer[..read as usize]);
+        }
+    }
+
     pub(super) fn http_date(value: &str) -> Option<SystemTime> {
         let mut date = DateFields::default();
         let mut ticks = [0_u32; 2];
@@ -312,34 +341,31 @@ mod windows {
                 .flatten()
                 .and_then(|value| value.trim().parse::<u64>().ok());
 
-            let mut body = Vec::new();
-            if status == 200 {
-                let mut buffer = [0_u8; 8192];
-                loop {
-                    let mut read = 0;
-                    if Instant::now() >= deadline
-                        || WinHttpReadData(
-                            request.0,
-                            buffer.as_mut_ptr().cast(),
-                            buffer.len() as u32,
-                            &mut read,
-                        ) == 0
-                    {
-                        return Err(Status::Network);
-                    }
-                    if read == 0 {
-                        break;
-                    }
-                    if body.len() + read as usize > MAX_BODY {
-                        return Err(Status::InvalidResponse);
-                    }
-                    body.extend_from_slice(&buffer[..read as usize]);
-                }
-            }
+            let github_secondary_limited = route.github
+                && status == 403
+                && retry_after.is_none()
+                && !github_primary_exhausted
+                && read_body(&request, deadline, MAX_GITHUB_ERROR_BODY)
+                    .ok()
+                    .and_then(|body| nx_vault::json::parse_bytes(&body).ok())
+                    .is_some_and(|doc| {
+                        doc.get("message")
+                            .and_then(|message| message.as_str())
+                            .is_some_and(|message| {
+                                message
+                                    .to_ascii_lowercase()
+                                    .contains("secondary rate limit")
+                            })
+                    });
+            let body = if status == 200 {
+                read_body(&request, deadline, MAX_BODY)?
+            } else {
+                Vec::new()
+            };
             Ok(Response {
                 status,
                 retry_after,
-                github_primary_exhausted,
+                github_rate_limited: github_primary_exhausted || github_secondary_limited,
                 github_reset,
                 body,
             })

@@ -516,6 +516,49 @@ fn github_403_and_429_honor_primary_reset_and_retry_after() {
 }
 
 #[test]
+fn github_403_distinguishes_secondary_rate_limit_from_missing_permission() {
+    let root = TestRoot::new();
+    let server = listener();
+    let client = client(&root, &server);
+    let connection = client
+        .bind(
+            account(Provider::GitHub, Region::International, "github-forbidden"),
+            "fixture-github-forbidden",
+        )
+        .unwrap();
+    let headers = "X-RateLimit-Remaining: 5\r\n";
+    let forbidden = next_mock(
+        &server,
+        &client,
+        &connection,
+        403,
+        headers,
+        r#"{"message":"Resource not accessible by personal access token","documentation_url":"https://example.test/secondary rate limit"}"#,
+    );
+    assert_eq!(forbidden.status, Status::Forbidden);
+
+    let before = SystemTime::now();
+    let limited = next_mock(
+        &server,
+        &client,
+        &connection,
+        403,
+        headers,
+        r#"{"message":"You have exceeded a secondary rate limit. Please wait before trying again."}"#,
+    );
+    let Status::RateLimited { retry_at } = limited.status else {
+        panic!("expected a secondary rate limit, got {:?}", limited.status);
+    };
+    assert!(retry_at >= before + Duration::from_secs(60));
+    assert!(retry_at <= SystemTime::now() + Duration::from_secs(60));
+    assert_eq!(client.read_snapshot(&connection), limited);
+    assert_eq!(
+        server.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn redirect_never_contacts_the_other_origin_and_offline_retains_stale() {
     let root = TestRoot::new();
     let server = listener();
