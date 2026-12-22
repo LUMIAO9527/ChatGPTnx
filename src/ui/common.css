@@ -229,11 +229,13 @@ h3 { font-size: var(--font-page-title); font-weight: 620; }
 .quota-bar-head .reset { min-width:0; overflow:hidden; text-overflow:ellipsis; font-size:var(--font-caption); white-space:nowrap; }
 .track { height: 5px; margin-top: var(--space-3); background: var(--surface-2); overflow: hidden; }
 .track > span { height: 100%; background: var(--ink); display: block; border-radius: inherit; }
-.low .track > span { background: var(--danger); }
+:root { --quota-low: var(--danger); }
+:root[data-appearance="dark"] { --quota-low: #ffe7e3; }
+.low .track > span { background: var(--quota-low); }
 :root[data-motion="on"] .track > span {
   transition:width 300ms cubic-bezier(.2,0,.2,1),background-color 180ms var(--ease);
 }
-.low b { color: var(--danger); }
+.low b { color: var(--quota-low); }
 .reset { color: var(--muted); font-size: var(--font-caption); font-weight: 400; }
 .relay { width: 100%; height: 62px; min-height: 62px; flex: 0 0 62px; display: flex; align-items: center; justify-content: space-between;
   text-align: left; padding: 10px 13px; background: var(--action); color: var(--action-ink); }
