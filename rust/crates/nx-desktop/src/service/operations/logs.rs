@@ -932,6 +932,37 @@ fn quota_boundary_merges_all_subject_alias_usage() {
 }
 
 #[test]
+fn quota_boundary_rounds_cost_after_merging_subject_aliases() {
+    let mut combined = super::pricing::Cost::default();
+    let rows = ["first-email", "second-email"]
+        .into_iter()
+        .map(|id| {
+            let mut cost = super::pricing::Cost::default();
+            cost.record("claude-haiku-4-5", 4_000, 0, 0, 0, 0);
+            combined.merge(&cost);
+            let row = Json::object([("id", id.into()), ("costs", cost.report())]);
+            assert_eq!(
+                usage_detail(&row, "costs")[0].str_at("amount"),
+                Some("0.00")
+            );
+            row
+        })
+        .collect();
+    let report = Json::object([("rows", Json::Array(rows))]);
+    let cached = Json::parse_bytes(&report.to_bytes().unwrap()).unwrap();
+    let projected = crate::service::project_usage_report(&cached);
+    let mut rows = usage_detail(&projected, "rows").to_vec();
+    let aliases = Json::parse(r#"{"first-email":"subject","second-email":"subject"}"#).unwrap();
+    let mut account = Json::object([("id", "subject".into())]);
+    merge_account_usage(&mut account, &mut rows, Some(&aliases));
+    assert!(rows.is_empty());
+    let cost = &usage_detail(&account, "costs")[0];
+    assert_eq!(cost.str_at("amount"), Some("0.01"));
+    assert_eq!(cost.str_at("amount_min"), Some("0.01"));
+    assert_eq!(account.get("costs"), Some(&combined.report()));
+}
+
+#[test]
 #[ignore = "requires explicit local fixture roots"]
 fn inspect_local_sources() {
     let home = PathBuf::from(std::env::var_os("NX_TEST_HOME").unwrap());
