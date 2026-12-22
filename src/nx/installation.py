@@ -19,7 +19,7 @@ def register_application(executable):
     import winreg
     executable=Path(executable).resolve()
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER,APP_KEY) as key:
-        for name,value in {'DisplayName':'ChatGPTnx','DisplayVersion':APP_VERSION,'Publisher':'LUMIAO9527',
+        for name,value in {'DisplayName':'ChatGPTnx','DisplayVersion':APP_VERSION,'Publisher':'luirai',
                            'InstallLocation':str(executable.parent),'DisplayIcon':str(executable),
                            'UninstallString':f'"{executable}" --uninstall',
                            'URLInfoAbout':'https://github.com/luirai/ChatGPTnx'}.items():

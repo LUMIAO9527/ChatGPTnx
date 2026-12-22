@@ -232,6 +232,7 @@ def run_theme(browser, theme, out):
             assert [m['type'] for m in abort]==['mouse_down','mouse_up'],abort
             assert abort[0]['gestureId']==abort[1]['gestureId']
             page.click('#keyboard')
+            page.click('#fallbackKeys')
             page.wait_for_timeout(330)
             for ch in 'qing':
                 page.locator('#keyRows').get_by_text(ch,exact=True).click()

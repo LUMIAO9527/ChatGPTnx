@@ -1605,11 +1605,13 @@ mod db_watch;
 
 #[test]
 fn switch_watch_observes_sqlite_commits_and_wal_recreation() {
-    use db_watch::{Change, Database, Schedule, Signal, Wake, RETRY};
+    use db_watch::{Database, Schedule, Signal, Wake, RETRY};
     use std::sync::{atomic::AtomicBool, Arc};
 
     for (name, kind) in [
         ("thread_history_1.sqlite", Database::Desktop),
+        ("state_5.sqlite", Database::Desktop),
+        ("logs_1.sqlite", Database::Desktop),
         ("agent-session-domain.db", Database::Orca),
     ] {
         let temp = TempDir::new("switch-watch");
@@ -1656,8 +1658,7 @@ fn switch_watch_observes_sqlite_commits_and_wal_recreation() {
             writer.exec("INSERT INTO fixture VALUES (1); INSERT INTO fixture VALUES (2);");
             expected += 2;
             loop {
-                if let Some(Wake::Event(change)) = schedule.next(Instant::now(), &signal) {
-                    assert!(change.utc <= SystemTime::now());
+                if let Some(Wake::Event) = schedule.next(Instant::now(), &signal) {
                     assert_eq!(count(), Some(expected));
                     samples.push(committed.elapsed().as_millis());
                     break;
@@ -1677,7 +1678,7 @@ fn switch_watch_observes_sqlite_commits_and_wal_recreation() {
         writer.exec("INSERT INTO fixture VALUES (3);");
         assert!(PathBuf::from(&wal).exists(), "{name} WAL recreated");
         loop {
-            if let Some(Wake::Event(_)) = schedule.next(Instant::now(), &signal) {
+            if let Some(Wake::Event) = schedule.next(Instant::now(), &signal) {
                 assert_eq!(count(), Some(expected + 1));
                 samples.push(committed.elapsed().as_millis());
                 break;
@@ -1700,17 +1701,11 @@ fn switch_watch_observes_sqlite_commits_and_wal_recreation() {
         assert!(matches!(busy, Err(SqliteError::Busy(_))));
         writer.exec("COMMIT;");
         let now = Instant::now();
-        schedule.retry = Some((
-            now + RETRY,
-            Change {
-                at: now,
-                utc: SystemTime::now(),
-            },
-        ));
+        schedule.retry = Some(now + RETRY);
         assert!(schedule.next(now + RETRY / 2, &signal).is_none());
         assert!(matches!(
             schedule.next(now + RETRY, &signal),
-            Some(Wake::Retry(change)) if change.at == now
+            Some(Wake::Retry)
         ));
         assert_eq!(count(), Some(expected + 2));
 

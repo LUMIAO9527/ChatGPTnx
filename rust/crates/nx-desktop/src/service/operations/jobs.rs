@@ -22,7 +22,7 @@ struct Recovery {
     until: i64,
 }
 #[derive(Default)]
-pub(super) struct Worker {
+pub(in crate::service) struct Worker {
     rx: Option<mpsc::Receiver<Reply>>,
     cancel: CancelFlag,
     full_refresh: bool,
@@ -30,6 +30,9 @@ pub(super) struct Worker {
     completed: usize,
     recovery: Option<std::thread::JoinHandle<Option<Recovery>>>,
     due: Option<Instant>,
+    refresh_due: Option<Instant>,
+    scheduled: Vec<String>,
+    pub(in crate::service) background: bool,
 }
 fn verify(s: Store, request: Json, cancel: CancelFlag) -> Option<Recovery> {
     let origin = request.str_at("origin")?;
@@ -70,12 +73,13 @@ fn verify(s: Store, request: Json, cancel: CancelFlag) -> Option<Recovery> {
 }
 impl Service {
     pub(in crate::service) fn full_refresh_running(&self) -> bool {
-        self.extra.jobs.full_refresh && self.extra.jobs.rx.is_some()
+        (self.extra.jobs.full_refresh || self.extra.jobs.background) && self.extra.jobs.rx.is_some()
     }
 
     pub(in crate::service) fn stop_queries(&mut self) {
         self.extra.jobs.cancel.cancel();
         self.extra.jobs.rx = None;
+        self.extra.jobs.background = false;
         self.extra.operation = None
     }
     pub(super) fn start_queries(
@@ -107,7 +111,6 @@ impl Service {
         let priority = self
             .auto_limit
             .as_ref()
-            .filter(|_| full_refresh)
             .map(|w| w.priority());
         let id = token()?;
         out.set("operation_id", Json::from(&id));
@@ -186,6 +189,45 @@ impl Service {
         let Some(s) = self.store.clone() else {
             return false;
         };
+        if self.extra.jobs.rx.is_none()
+            && self.extra.operation.is_none()
+            && self.login_flow.is_none()
+            && !self.switching()
+            && self.active_operations() == 0
+            && self.updates.is_some()
+        {
+            let now = Instant::now();
+            let due = self
+                .extra
+                .jobs
+                .refresh_due
+                .get_or_insert(now + Duration::from_secs(10));
+            if now >= *due && self.extra.jobs.scheduled.is_empty() {
+                *due = now
+                    + Duration::from_secs(
+                        self.settings
+                            .int_at("poll_minutes")
+                            .unwrap_or(10)
+                            .clamp(1, 1440) as u64
+                            * 60,
+                    );
+                let mut names = s.read_accounts().unwrap_or_default();
+                let current = s.current_account();
+                names.sort_by_key(|e| Some(e) == current.as_ref());
+                self.extra.jobs.scheduled = names;
+            }
+            if !self.auto_limit.as_ref().is_some_and(|watch| watch.busy()) {
+                if let Some(name) = self.extra.jobs.scheduled.pop() {
+                    if s.read_accounts().is_ok_and(|a| a.contains(&name))
+                        && self
+                            .start_queries(&s, "refresh_all", vec![name], false)
+                            .is_ok()
+                    {
+                        self.extra.jobs.background = true;
+                    }
+                }
+            }
+        }
         if let Some(rx) = self.extra.jobs.rx.as_ref() {
             match rx.try_recv() {
                 Ok(v) => {
@@ -200,7 +242,7 @@ impl Service {
                         if v.usage {
                             self.record_usage(&s, &v.name, v.data)
                         } else {
-                            self.quota_results.insert(v.name, v.data);
+                            self.record_quota(&s, &v.name, v.data);
                         }
                     } else {
                         self.extra.jobs.failed += 1
@@ -209,6 +251,11 @@ impl Service {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.extra.jobs.rx = None;
+                    if std::mem::take(&mut self.extra.jobs.background) {
+                        self.extra.operation = None;
+                        self.bump_revision();
+                        return true;
+                    }
                     let id = self
                         .extra
                         .operation

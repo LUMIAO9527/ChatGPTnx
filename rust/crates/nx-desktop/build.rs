@@ -303,12 +303,16 @@ fn desktop_resources(root: &Path, out: &Path, version: &str) {
                 .max()
         })
         .unwrap_or_else(|| PathBuf::from("rc.exe"));
-    let icon = root.join("src/assets/nx.ico");
-    println!("cargo:rerun-if-changed={}", icon.display());
-    fs::copy(icon, out.join("nx.ico")).expect("desktop icon");
+    for name in ["nx.ico", "nx-light.ico", "nx-dark.ico"] {
+        let icon = root.join("src/assets").join(name);
+        println!("cargo:rerun-if-changed={}", icon.display());
+        fs::copy(icon, out.join(name)).expect("desktop icon");
+    }
     let numbers = version.replace('.', ",");
     let script = format!(
         r#"1 ICON "nx.ico"
+2 ICON "nx-light.ico"
+3 ICON "nx-dark.ico"
 1 VERSIONINFO
 FILEVERSION {numbers},0
 PRODUCTVERSION {numbers},0
@@ -342,6 +346,10 @@ END
     if !status.success() {
         fail("Windows resource compilation failed");
     }
+    println!(
+        "cargo:rustc-link-arg-tests={}",
+        out.join("desktop.res").display()
+    );
     println!(
         "cargo:rustc-link-arg-bin=ChatGPTnx={}",
         out.join("desktop.res").display()

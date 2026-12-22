@@ -88,15 +88,7 @@ impl JpegEncoder {
         }
         let width = (surface.width * edge.min(largest) / largest).max(1);
         let height = (surface.height * edge.min(largest) / largest).max(1);
-        let mut pixels = vec![0; width * height * 4];
-        for y in 0..height {
-            for x in 0..width {
-                let source =
-                    (y * surface.height / height * surface.width + x * surface.width / width) * 4;
-                let output = (y * width + x) * 4;
-                pixels[output..output + 4].copy_from_slice(&surface.bgra[source..source + 4]);
-            }
-        }
+        let mut pixels = super::scaled_pixels(surface, width, height);
         let mut bitmap = null_mut();
         // SAFETY: the bitmap borrows the aligned-by-stride BGRA buffer until it is disposed.
         check(unsafe {

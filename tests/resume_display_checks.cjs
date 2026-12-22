@@ -97,6 +97,7 @@ fs.mkdirSync(output, {recursive:true});
         assert.equal(await page.evaluate(()=>window.resumeNavigationCalls[1]),'ea10a953-d3a4-53b9-b010-6361794c2a22');
         await page.locator('[data-action="resume-page"][data-value="prev"]').click();
       });
+      await load('resume-subagent-history',appearance);
       await check(name('compact-panel-contains-titles'),async()=>{
         assert.equal(await page.evaluate(()=>{
           const body=document.querySelector('.sheet-body');
@@ -104,12 +105,13 @@ fs.mkdirSync(output, {recursive:true});
           const rect=element=>element.getBoundingClientRect();
           return NXPreview.info().width===NX_CONFIG.sizes.home[0]&&NXPreview.info().height===NX_CONFIG.sizes.home[1]
             &&body.scrollWidth<=body.clientWidth+1
+            &&copy.length>0
             &&copy.every(element=>rect(element).width>0&&[...element.children].every(child=>rect(child).right<=rect(element).right+1))
             &&[...document.querySelectorAll('.is-subagent .resume-inline-title')].every(element=>getComputedStyle(element).textOverflow==='ellipsis');
         }),true);
       });
-      await page.locator('.sheet-body').evaluate(element=>element.scrollTop=0);
-      await page.screenshot({path:path.join(output,'resume-subagent-'+appearance+'.png')});
+      await page.locator('.is-subagent .resume-inline-task').first().scrollIntoViewIfNeeded();
+      await page.locator('#app').screenshot({path:path.join(output,'resume-subagent-'+appearance+'.png')});
       await check(name('child-cannot-inherit-manual-retry'),async()=>{
         await page.evaluate(async()=>{
           const call=NXDemo.call,details=await call('get_resume_details');

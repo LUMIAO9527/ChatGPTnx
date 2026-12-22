@@ -186,6 +186,13 @@ impl Files for FakeFiles {
 /// these injected hooks to exercise a fake `app-server` without any live
 /// process; `NativeProcess` provides the real Windows implementation.
 pub trait ProcessPort {
+    fn desktop_started_at(&self)->Option<i64>{None}
+    fn desktop_turn_active(&self, _thread: &str, _turn: &str) -> bool {
+        false
+    }
+    fn can_stop_desktop(&self, _home: &std::path::Path, _now: i64) -> bool {
+        true
+    }
     fn usage_home(&self) -> Option<std::path::PathBuf> {
         None
     }
@@ -598,6 +605,16 @@ mod clipboard;
 mod dialogs;
 
 impl ProcessPort for NativeProcess {
+    #[cfg(windows)]
+    fn desktop_started_at(&self)->Option<i64>{crate::desktop_resume::desktop_since()}
+    #[cfg(windows)]
+    fn desktop_turn_active(&self, thread: &str, turn: &str) -> bool {
+        crate::desktop_resume::active(thread, turn)
+    }
+    #[cfg(windows)]
+    fn can_stop_desktop(&self, home: &std::path::Path, now: i64) -> bool {
+        crate::desktop_resume::idle(home, now)
+    }
     fn usage_home(&self) -> Option<std::path::PathBuf> {
         std::env::var_os("USERPROFILE").map(Into::into)
     }
@@ -1211,6 +1228,13 @@ pub struct HttpResponse {
 
 /// HTTP transport boundary; live quota/login networking arrives in C-2b-1c.
 pub trait HttpPort {
+    fn probe_relay(
+        &self,
+        _origin: &str,
+        _identity: Option<&crate::relay_client::RelayIdentity>,
+    ) -> Result<(), &'static str> {
+        Err("无法测试中继")
+    }
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, PortError>;
 
     fn send_bounded(
@@ -1271,6 +1295,30 @@ impl FakeHttp {
 }
 
 impl HttpPort for FakeHttp {
+    fn probe_relay(
+        &self,
+        origin: &str,
+        identity: Option<&crate::relay_client::RelayIdentity>,
+    ) -> Result<(), &'static str> {
+        let response = self
+            .send(&HttpRequest {
+                method: "GET".into(),
+                url: format!(
+                    "wss://{}/_relay/host",
+                    origin.trim_start_matches("https://")
+                ),
+                headers: vec![],
+                body: vec![],
+            })
+            .map_err(|_| "检查公网地址、DNS 与端口")?;
+        if response.status != 101 {
+            return Err("检查 WSS 转发与子协议");
+        }
+        if identity.is_some() && response.body != b"ready" {
+            return Err("中继未确认电脑登记");
+        }
+        Ok(())
+    }
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, PortError> {
         self.requests.borrow_mut().push(request.clone());
         self.responses

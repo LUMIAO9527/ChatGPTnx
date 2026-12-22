@@ -8,7 +8,7 @@ import {relay} from './relay.js?v=__NXV__';
 const protocol='annexb-v1',frameBinding='protection-v1';
 const config={codec:'avc1.42401F',codedWidth:1056,codedHeight:704,
   hardwareAcceleration:'prefer-hardware',optimizeForLatency:true};
-const baselineProtocol='annexb-v2',baselineCodec='avc1.42C00D';
+const baselineProtocol='annexb-v2',baselineCodec='avc1.42C00D',hdCodec='avc1.42C01F';
 async function supported(videoConfig){
   try{
     if((await VideoDecoder.isConfigSupported(videoConfig)).supported)return true;
@@ -19,18 +19,22 @@ async function supported(videoConfig){
 async function capability(){
   if(!relay||!isSecureContext||!window.VideoDecoder||!window.EncodedVideoChunk)return;
   const baseline={...config,codec:baselineCodec,codedWidth:352,codedHeight:256};
-  const [v1,v2]=await Promise.all([supported(config),supported(baseline)]);
-  if(v1||v2)return {...(v1?{video:protocol,codec:config.codec}:{}),...(v2?{annexV2:baselineCodec}:{})};
+  const hd={...config,codec:hdCodec,codedWidth:1280,codedHeight:720};
+  const [v1,v2,vhd]=await Promise.all([supported(config),supported(baseline),supported(hd)]);
+  if(vhd)return {annexHD:hdCodec};
+  if(v1)return {video:protocol,codec:config.codec};
+  if(v2)return {annexV2:baselineCodec};
 }
 
 function baselineConfig(meta,offer){
-  if(offer?.annexV2!==baselineCodec||meta.codec!==baselineCodec||meta.version!==2||
+  const hd=meta.codec===hdCodec&&offer?.annexHD===hdCodec;
+  if((!hd&&(offer?.annexV2!==baselineCodec||meta.codec!==baselineCodec))||meta.version!==2||
     !Array.isArray(meta.encoded)||meta.encoded.length!==2||
     !Number.isSafeInteger(meta.configRev)||meta.configRev<1)return;
   const [w,h]=meta.encoded;
-  if(![w,h].every(n=>Number.isInteger(n)&&n>=16&&n<=352&&n%2===0)||
-    Math.ceil(w/16)*Math.ceil(h/16)>396)return;
-  return {...config,codec:baselineCodec,codedWidth:w,codedHeight:h,hardwareAcceleration:'no-preference'};
+  if(![w,h].every(n=>Number.isInteger(n)&&n>=16&&n<=(hd?1280:352)&&n%2===0)||
+    Math.ceil(w/16)*Math.ceil(h/16)>(hd?3600:396))return;
+  return {...config,codec:meta.codec,codedWidth:w,codedHeight:h,hardwareAcceleration:'no-preference'};
 }
 
 // ACK in decode order after painting. Cancel both decoder and queued animation
@@ -109,9 +113,14 @@ export function annexPlayer(ack,valid,draw,offer){
   return {push,reset,prepare};
 }
 
-export function windows(socket,command,note,requestWindows){
+export function windows(socket,command,note,requestWindows,reconnectControl){
+  let acquireTimeouts=0;
   const page=$('#screen'),canvas=$('#plane canvas'),stop=$('#control'),refresh=$('#refresh');
   let closing,leaving=false,frames,frame,lease,seq=0,choices=[],active='',watch;
+  let reconnectTimer,recoverTarget='',failures=0,stableSince=0;
+  function stopRecovery(){
+    clearTimeout(reconnectTimer);recoverTarget='';failures=0;stableSince=0;
+  }
   let suspended=false,selected='',caps={},privateMode=false,permitted=false;
   const video=$('video'),catalog=directory(select,refresh),receipts=new Map();
   function badge(){
@@ -172,7 +181,7 @@ export function windows(socket,command,note,requestWindows){
     listHint(reasons.unknown);
   }
   // Keep pointer events below the relay rate even on 120 Hz phones.
-  let movement,moveTimer,sampled=-1;
+  let movement,moveTimer,sampled=-1,lastMove=-Infinity;
   function takeMove(){
     clearTimeout(moveTimer);
     const batch=movement;movement=null;
@@ -180,7 +189,7 @@ export function windows(socket,command,note,requestWindows){
   }
   function flushMove(){
     const batch=takeMove();
-    if(batch)transmit('move',null,batch.args);
+    if(batch){lastMove=performance.now();transmit('move',null,batch.args)}
   }
   function inputLease(){
     return !privateMode&&!suspended&&lease&&frameReady(frame)&&!screenLease?.paused?lease:null;
@@ -190,10 +199,15 @@ export function windows(socket,command,note,requestWindows){
     if(type==='move'){
       if(!movement){
         // Coalesce the endpoint, but keep the position before the first sample.
-        movement={before};
-        moveTimer=setTimeout(flushMove,25);
-      }
-      movement.args=extras;
+        movement={before,args:extras};
+        // Keep room for paint receipts on the ordered socket. Keep the
+        // leading sample immediate and coalesce intermediate absolute
+        // positions instead of queuing stale moves ahead of taps.
+        const cadence=relay&&!rtcLive&&bound?1000/18:22;
+        const delay=cadence-(performance.now()-lastMove);
+        if(delay<=0)flushMove();
+        else moveTimer=setTimeout(flushMove,delay);
+      }else movement.args=extras;
       return true;
     }
     flushMove();return transmit(type,value,extras);
@@ -273,9 +287,9 @@ export function windows(socket,command,note,requestWindows){
     keyboardUI.clear();
     view.cancel();
     for(const n of receipts.keys())settle(n,false);
-    if(id)attempt=null;
+    if(id){acquireTimeouts=0;attempt=null;clearFocusNotice()}
     inputAck=!!id&&receipt?.inputAck==='lease-v1';
-    lease=id;seq=moving=0;sampled=-1;
+    lease=id;seq=moving=0;sampled=-1;lastMove=-Infinity;
     screenLease=null;
     if(id&&bound&&!target&&receipt?.state==='CONTROLLING'&&receipt.windowId===active&&
        receipt.epoch===frame?.epoch&&Number.isSafeInteger(receipt.generation)){
@@ -304,6 +318,44 @@ export function windows(socket,command,note,requestWindows){
       (!bound||(meta.frameBinding===frameBinding&&Number.isSafeInteger(meta.frameId)&&meta.frameId>0&&
         Number.isSafeInteger(meta.protection)&&meta.protection>=0&&(!control||control.protection===meta.protection)));
   }
+  let recoveryView=false,focusNotice='';
+  function clearFocusNotice(){
+    if(focusNotice&&$('#notice').textContent===focusNotice)note('');
+    focusNotice='';
+    retryFocus.hidden=true;
+  }
+  const retryFocus=$('#retryFocus');
+  // Retain the original attempt identity until pointer release. A delayed
+  // compatibility click must never acquire a different window.
+  let retryPress;
+  retryFocus.onpointerdown=e=>{
+    if(e.isPrimary&&e.button===0)retryPress={id:e.pointerId,attempt};
+  };
+  retryFocus.onpointercancel=()=>{retryPress=null};
+  retryFocus.onpointerup=e=>{
+    const press=retryPress;
+    if(press?.id!==e.pointerId||press.attempt!==attempt||
+       !retryFocus.contains(document.elementFromPoint(e.clientX,e.clientY))){
+      retryPress=null;return;
+    }
+    // Keep the button under the finger until click dispatch. Otherwise
+    // Chrome can send the compatibility click to the options underneath.
+    press.released=true;
+    setTimeout(()=>{
+      if(retryPress===press&&press.attempt===attempt&&!retryFocus.hidden){
+        retryPress=null;retryControl();
+      }
+    },400);
+  };
+  retryFocus.onclick=e=>{
+    const press=retryPress;retryPress=null;
+    if(!e.detail||press?.released&&press.attempt===attempt)retryControl();
+  };
+  function retryControl(){
+    if(!active||target||lease||!attempt||!frameReady(frame)||privateMode||suspended)
+      return note('等待最新画面后重试');
+    recoveryView=false;attempt=null;claimControl();
+  }
   function claimControl(){
     if(lease||privateMode||suspended||!frameReady(frame))return;
     const proof=target?rendered:frame;
@@ -318,10 +370,23 @@ export function windows(socket,command,note,requestWindows){
     const previous=sameAttempt({...proof,generation});
     if(previous&&(!attempt.retry||attempt.frameId===proof.frameId))return;
     const resume=m?.state==='LOCAL_READY';
-    const automatic=resume||m?.confirm||proof.confirm||attempt?.retry;
+    const automatic=recoveryView||resume||m?.confirm||proof.confirm||attempt?.retry;
     const evidence=target||bound?{protection:proof.protection,frameId:proof.frameId}:{};
     attempt={epoch:proof.epoch,targetId:proof.targetId,generation,frameId:proof.frameId,retry:false};
+    retryFocus.hidden=true;
     requested=true;
+    if(!target&&bound){
+      const sent=attempt,socket=frames;
+      setTimeout(()=>{
+        if(socket!==frames||attempt!==sent||lease||!retryFocus.hidden||!active)return;
+        // Retire a possibly granted lease via the normal leave handshake.
+        // Re-enter in automatic mode, without replaying any input.
+        if(document.hidden||page.hidden||privateMode||suspended||masked||++acquireTimeouts>1){
+          leave();note('未收到操控确认，请重新选择窗口');return;
+        }
+        recoveryView=true;leave(false,true);open();
+      },2500);
+    }
     player.send({type:resume?'resume':'acquire',windowId:active,epoch:proof.epoch,generation,
       ...(automatic?{automatic:true}:{}),...evidence,...binding(proof),shown:proof.shown});
   }
@@ -387,12 +452,14 @@ export function windows(socket,command,note,requestWindows){
     badge();
   }
   function leave(disconnected=false,switching=false){
+    stopRecovery();
     close();view.remember();
     if(!switching){selected='';privateMode=false;$('#privacyCurtain').classList.add('hidden')}
     if(disconnected){catalog.clear();choices=[]}
     annex?.reset();annex=null;
     player.close();rtcLive=false;page.classList.remove('immersive','choosing');
     if(document.fullscreenElement===page)document.exitFullscreen().catch(()=>{});
+    clearFocusNotice();
     control=target=rendered=followId=attempt=null;bound=false;requested=false;masked=false;
     if(page.hidden&&!disconnected){
       choices=[];catalog.clear();
@@ -410,8 +477,15 @@ export function windows(socket,command,note,requestWindows){
         if(closing!==previous)return;
         closing=null;open();
       };
-      leaving=true;command({type:'leave'});
-      setTimeout(()=>previous.close(),3500);
+      leaving=previous;command({type:'leave'});
+      setTimeout(()=>{
+        if(leaving!==previous&&closing!==previous)return;
+        // A live heartbeat does not prove the old lease was released.
+        // Invalidate both channels before requesting a fresh window list.
+        const id=!document.hidden&&!page.hidden&&!privateMode&&!suspended&&selected;
+        reconnectControl();
+        if(id)recoverTarget=id;
+      },3500);
     }
     frames=frame=null;active='';setLease(null);reset(disconnected);catalog.update(choices,selected);
     clearCanvas();stop.disabled=true;$('#hint').hidden=false;
@@ -434,6 +508,7 @@ export function windows(socket,command,note,requestWindows){
     if(first){
       if(attempt&&attempt.epoch!==meta.epoch)attempt=null;
       setLease(null);
+      if(failures)note('画面已恢复');
       page.classList.remove('choosing');
     }
     if(frame&&(frame.depth!==meta.depth||frame.viewId!==meta.viewId))keyboardUI.clear();
@@ -456,18 +531,41 @@ export function windows(socket,command,note,requestWindows){
     active=selected;stop.disabled=false;catalog.update(choices,active);$('#hint').textContent='正在连接画面…';
     const selectedOffer=offer;
     followId=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
-    const ws=frames=socket('frames',{...selectedOffer,frameBinding,follow:'picker-v1',followId,pointer:'overlay-v1',cursor:relay?'cursor-v1':undefined,windowId:active,rtc:window.RTCPeerConnection?'rtc-v1':undefined});
+    const ws=frames=socket('frames',{...selectedOffer,paintOrder:relay?'control-v1':undefined,frameBinding,follow:'picker-v1',followId,pointer:'overlay-v1',cursor:relay?'cursor-v1':undefined,windowId:active,rtc:window.RTCPeerConnection?'rtc-v1':undefined});
     ws.binaryType='arraybuffer';
     const lost=()=>{
       if(ws!==frames)return;
-      selected='';catalog.clear();leave();note('画面中断或窗口被占用，请重新选择');
+      const id=active,count=failures+1,hadFrame=!!frame;
+      const retry=id&&!document.hidden&&!page.hidden&&!privateMode&&!masked&&!suspended&&!target&&
+        !leaving&&count<=2&&control?.state!=='TERMINATED';
+      selected='';catalog.clear();leave();
+      if(!retry){note(hadFrame?'画面连接已断开，请重新选择窗口':'未收到画面，请检查电脑端窗口和捕获权限');return}
+      failures=count;
+      note('画面中断，正在重新连接…');
+      reconnectTimer=setTimeout(()=>{
+        if(selected||active||document.hidden||page.hidden||suspended)return;
+        recoverTarget=id;
+        requestList();
+      },count*450);
     };
     watch=setTimeout(lost,18000);
     ws.onerror=ws.onclose=lost;
     const valid=meta=>ws===frames&&accepts(meta)&&!masked&&!rtcLive&&control?.state!=='TERMINATED'&&
       !(meta.protection<control?.protection);
-    const ackFrame=(ack,video)=>{if(ws===frames)ws.send(JSON.stringify({ack,video}))};
+    let orderedEpoch,lastPing=-Infinity;
+    const ackFrame=(ack,video)=>{
+      if(ws!==frames)return;
+      if(orderedEpoch===undefined){ws.send(JSON.stringify({ack,video}));return}
+      // The ordered control socket carries paint fences and inputs in
+      // the exact order the browser observed them, even under jitter.
+      command({type:'painted',windowId:active,epoch:orderedEpoch,ack,video});
+      if(performance.now()-lastPing>1500){
+        ws.send(JSON.stringify({type:'framePing'}));lastPing=performance.now();
+      }
+    };
     function paint(meta,image){
+      if(!stableSince)stableSince=performance.now();
+      if(failures&&performance.now()-stableSince>5000){failures=0;note('')}
       const [l,t,w,h]=meta.contentRect||[0,0,image.width,image.height];
       if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
       canvas.getContext('2d').drawImage(image,l,t,w,h,0,0,w,h);
@@ -480,6 +578,7 @@ export function windows(socket,command,note,requestWindows){
       try{
         const len=new DataView(e.data).getUint32(0);
         const meta=JSON.parse(new TextDecoder().decode(new Uint8Array(e.data,4,len)));
+        if(relay&&meta.paintOrder==='control-v1')orderedEpoch=meta.epoch;
         if(valid(meta))boundary(meta);
         if(meta.video){
           if(!selectedOffer){ackFrame(meta.frameId,'jpeg');return}
@@ -489,7 +588,7 @@ export function windows(socket,command,note,requestWindows){
         const image=await createImageBitmap(new Blob([e.data.slice(4+len)],{type:'image/jpeg'}));
         if(ws!==frames){image.close();return}
         if(!valid(meta)){
-          image.close();ws.send(JSON.stringify({ack:meta.frameId}));return;
+          image.close();ackFrame(meta.frameId,orderedEpoch===undefined?undefined:'idr');return;
         }
         try{paint(meta,image)}finally{image.close()}
         ackFrame(meta.frameId);
@@ -498,13 +597,14 @@ export function windows(socket,command,note,requestWindows){
   }
   function select(id){
     if(!choices.some(w=>w.id===id))return;
+    stopRecovery();
     const picking=page.classList.contains('choosing');
     close();
     if(picking&&!matchMedia('(prefers-reduced-motion: reduce)').matches)
       $('#keys').animate([{transform:'translateY(5px)',opacity:.55},{transform:'none',opacity:1}],
         {duration:130,easing:'ease-out'});
     if(id===active)return;
-    selected=id;
+    acquireTimeouts=0;recoveryView=false;selected=id;
     if(active)leave(false,true);
     else catalog.update(choices,selected);
     open();
@@ -532,10 +632,10 @@ export function windows(socket,command,note,requestWindows){
     catalog.bind(session);caps=session.capabilities||{};capabilities();
   },suspend(value){
     suspended=value;
-    if(value)view.cancel();
+    if(value){stopRecovery();view.cancel();}
     enableInput(!!lease&&!masked&&!screenLease?.paused);
     if(!value)claimControl();
-  },refresh:requestList,listTimeout(){finishList('读取超时，请刷新重试')},
+  },refresh:requestList,listTimeout(){stopRecovery();finishList('读取超时，请刷新重试')},
   open(){requestList();open()},leave,message(m){
     if(m.type==='rtc-v1'){
       if(active&&m.windowId===active){
@@ -549,7 +649,9 @@ export function windows(socket,command,note,requestWindows){
       const legacy=m.windowId===undefined&&m.epoch===undefined&&m.generation===undefined;
       if(active&&!target&&!lease&&attempt&&!attempt.retry&&attempt.epoch===frame?.epoch&&
          (legacy||m.windowId===active&&sameAttempt(m))){
-        selected='';catalog.clear();leave();note('无法安全激活窗口，请重新选择');
+        retryFocus.hidden=false;
+        focusNotice=m.error==='stale_frame'?'画面延迟，暂时仅查看':'窗口未激活，暂时仅查看';
+        note(focusNotice);
       }
       return;
     }
@@ -558,12 +660,24 @@ export function windows(socket,command,note,requestWindows){
         (m.targetId!==target.targetId||m.targetRev!==target.targetRev||!lease||m.leaseId!==lease||m.generation!==control?.generation))return;
     if(m.type==='rejected'&&m.requestGeneration<control?.generation)return;
     if(m.generation<control?.generation&&['ack','rejected','obscured','acquired'].includes(m.type))return;
+    if(m.type==='rejected'&&m.error==='focus_lost'){
+      if(target||!lease||m.leaseId!==lease||m.windowId!==active||
+         m.epoch!==frame?.epoch||m.generation!==control?.generation||m.protection!==frame.protection)return;
+      setLease(null);
+      control={...m,confirm:false};
+      attempt={epoch:m.epoch,generation:m.generation,frameId:frame.frameId,retry:false};
+      retryFocus.hidden=false;
+      focusNotice='电脑已切换窗口，暂时仅查看';
+      note(focusNotice);
+      return;
+    }
     if(['ack','rejected','obscured'].includes(m.type)&&receipts.has(m.seq)){
       const p=receipts.get(m.seq);
       if(p.input&&m.type==='ack'&&m.leaseId!==lease)return;
       if(m.type!=='ack'||p.token===m.gestureId)settle(m.seq,m.type==='ack');
     }
     if(m.type==='rejected'){
+      if(m.error==='move_skipped'&&lease&&m.leaseId===lease&&m.windowId===active&&m.epoch===frame?.epoch)return;
       if(m.error==='cleanup_pending')note('电脑正在释放按键，请稍候');
       view.cancel();
     }
@@ -591,6 +705,13 @@ export function windows(socket,command,note,requestWindows){
       if(!Array.isArray(m.windows))return finishList(reasons.error);
       if(active&&!m.windows.some(w=>w.id===active)){catalog.clear();leave()}
       choices=m.windows;
+      if(m.stopped||!m.supported||['readonly','stopped','locked','busy','error'].includes(m.note))stopRecovery();
+      if(recoverTarget){
+        const id=recoverTarget;recoverTarget='';
+        if(!selected&&!active&&!privateMode&&!document.hidden&&!suspended&&choices.some(w=>w.id===id&&w.control!==false)){
+          recoveryView=true;selected=id;open();
+        }else stopRecovery();
+      }
       if(!choices.some(w=>w.id===selected))selected='';
       catalog.update(choices,selected);
       finishList(!choices.length?(reasons[m.note]||reasons.empty):m.stopped?reasons.stopped:m.supported

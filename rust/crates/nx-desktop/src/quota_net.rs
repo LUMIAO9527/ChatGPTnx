@@ -253,6 +253,25 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         self.query(email, current, QueryMode::Usage, cancel)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn candidate_policy_allows(&self, email: &str, path: &Path) -> bool {
+        let Ok((bytes, _)) = self.state.store.read_credential_file_with_fingerprint(path) else {
+            return false;
+        };
+        let Ok(credential) = credential_fingerprint(&bytes) else {
+            return false;
+        };
+        policy_status(
+            self.state,
+            self.clock.now_unix() as f64,
+            email,
+            &credential,
+            false,
+            "account",
+        )
+        .is_ok_and(|status| status.ready)
+    }
+
     pub fn query(
         &self,
         email: &str,
@@ -1197,6 +1216,10 @@ impl<H: HttpPort + ?Sized, C: Clock + ?Sized> CandidateVerifier for QuotaNet<'_,
         }
         if let Some(cache) = state.get_mut("cache") {
             let mut row = checked.clone();
+            row.set(
+                "identity_key",
+                credential_identity_key(raw, email).map_err(|e| e.0)?.into(),
+            );
             row.set("email", Json::from(email));
             cache.set("updated", Json::Int(self.clock.now_unix()));
             if !matches!(cache.get("accounts"), Some(Json::Array(_))) {
@@ -2040,7 +2063,7 @@ fn limits_payload(raw: &Json) -> Result<Json, Failure> {
         return Err(Failure::code_str("schema").with_phase("quota"));
     };
     let window = |value: Option<&Json>| -> Json {
-        let Some(value) = value else {
+        let Some(value) = value.filter(|v| !v.is_null()) else {
             return Json::Null;
         };
         if !matches!(value, Json::Object(_)) {
@@ -2849,7 +2872,24 @@ fn write_reset_records(path: &Path, records: &Json) -> Result<(), String> {
 pub struct WinHttpPort;
 
 #[cfg(windows)]
+pub(crate) fn zcode_plan(provider: &str, key: &str) -> Result<HttpResponse, PortError> {
+    winhttp_impl::plan(provider, key)
+}
+#[cfg(windows)]
+pub(crate) fn dsh_wallet(token: &str) -> Result<HttpResponse, PortError> {
+    winhttp_impl::wallet(token)
+}
+
+#[cfg(windows)]
 impl HttpPort for WinHttpPort {
+    #[cfg(windows)]
+    fn probe_relay(
+        &self,
+        origin: &str,
+        identity: Option<&crate::relay_client::RelayIdentity>,
+    ) -> Result<(), &'static str> {
+        crate::relay_winhttp::probe(origin, identity)
+    }
     fn send_bounded(
         &self,
         request: &HttpRequest,
@@ -3411,11 +3451,46 @@ mod winhttp_impl {
         send_with(request, 180_000, &RealWinHttp, Some((limit, cancel)))
     }
 
+    pub(super) fn plan(provider: &str, key: &str) -> Result<HttpResponse, PortError> {
+        let host = match provider {
+            "zai" => "api.z.ai",
+            "bigmodel" => "open.bigmodel.cn",
+            _ => return Err(invalid_request()),
+        };
+        if key.is_empty() || key.len() > 8192 || !key.bytes().all(|v| v.is_ascii_graphic()) {
+            return Err(invalid_request());
+        }
+        let req = HttpRequest {
+            method: "GET".into(),
+            url: format!("https://{host}/api/monitor/usage/quota/limit"),
+            headers: vec![("Authorization".into(), key.into())],
+            body: vec![],
+        };
+        send_to(&req, 8000, &RealWinHttp, None, true)
+    }
+    pub(super) fn wallet(token: &str) -> Result<HttpResponse, PortError> {
+        let request = HttpRequest {
+            method: "GET".into(),
+            url: "https://platform.deepseek.com/api/v0/users/get_user_summary".into(),
+            headers: vec![("x-dsh-auth-token".into(), token.into())],
+            body: vec![],
+        };
+        send_to(&request, 8000, &RealWinHttp, None, true)
+    }
     fn send_with<A: WinHttpApi + ?Sized>(
         request: &HttpRequest,
         timeout_ms: u64,
         api: &A,
         release: Option<(usize, &AtomicBool)>,
+    ) -> Result<HttpResponse, PortError> {
+        send_to(request, timeout_ms, api, release, false)
+    }
+    fn send_to<A: WinHttpApi + ?Sized>(
+        request: &HttpRequest,
+        timeout_ms: u64,
+        api: &A,
+        release: Option<(usize, &AtomicBool)>,
+        wallet: bool,
     ) -> Result<HttpResponse, PortError> {
         if !matches!(request.method.as_str(), "GET" | "POST") {
             return Err(invalid_request());
@@ -3427,7 +3502,20 @@ mod winhttp_impl {
         {
             return Err(invalid_request());
         }
-        let (host, rest) = if release.is_some() {
+        let (host, rest) = if wallet {
+            match request.url.as_str() {
+                "https://platform.deepseek.com/api/v0/users/get_user_summary" => {
+                    ("platform.deepseek.com", "/api/v0/users/get_user_summary")
+                }
+                "https://api.z.ai/api/monitor/usage/quota/limit" => {
+                    ("api.z.ai", "/api/monitor/usage/quota/limit")
+                }
+                "https://open.bigmodel.cn/api/monitor/usage/quota/limit" => {
+                    ("open.bigmodel.cn", "/api/monitor/usage/quota/limit")
+                }
+                _ => return Err(invalid_request()),
+            }
+        } else if release.is_some() {
             let rest = request
                 .url
                 .strip_prefix("https://")
@@ -3593,7 +3681,11 @@ mod winhttp_impl {
         }
         let mut response_body = Vec::new();
         let mut chunk = [0u8; 16 * 1024];
-        let limit = release.map_or(MAX_RESPONSE_BYTES, |(limit, _)| limit);
+        let limit = if wallet {
+            65536
+        } else {
+            release.map_or(MAX_RESPONSE_BYTES, |(limit, _)| limit)
+        };
         while release.is_none() || status == 200 {
             if release.is_some_and(|(_, cancel)| cancel.load(Ordering::Acquire)) {
                 return Err(PortError::Io("release request cancelled".into()));
@@ -3623,5 +3715,71 @@ mod winhttp_impl {
             headers,
             body: response_body,
         })
+    }
+}
+
+#[test]
+fn single_window_allows_null_but_rejects_broken_secondary() {
+    for (secondary, valid) in [("null", true), ("{}", false), ("42", false)] {
+        let body=r#"{"rate_limit":{"primary_window":{"used_percent":25,"limit_window_seconds":18000,"reset_at":1900000000},"secondary_window":SECONDARY},"plan_type":"plus"}"#.replace("SECONDARY",secondary);
+        let raw = Json::parse_bytes(body.as_bytes()).unwrap();
+        assert_eq!(
+            limits_payload(&raw)
+                .and_then(|v| normalize_limits(&v, "a@example.com", 1800000000))
+                .is_ok(),
+            valid
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod preflight_tests {
+    use super::*;
+    use crate::ports::{FakeClock, FakeHttp};
+
+    #[test]
+    fn hot_candidate_obeys_latest_429_and_network_backoff() {
+        let root = std::env::temp_dir().join(format!("nx-hot-policy-{}", nx_vault::random_hex(8)));
+        let store = Store::new(root.join("store"), root.join("codex")).unwrap();
+        store.ensure_layout().unwrap();
+        let email = "fixture@example.invalid";
+        let claims = format!(r#"{{"email":"{email}"}}"#);
+        let claims = nx_vault::base64::encode_url_nopad(claims.as_bytes());
+        let raw = format!(
+            r#"{{"tokens":{{"account_id":"fixture","access_token":"fixture","id_token":"e30.{claims}.fixture"}}}}"#
+        );
+        store.write_snapshot(email, raw.as_bytes()).unwrap();
+        let path = store.snapshot_path(email).unwrap();
+        let state = QuotaState::new(store.clone());
+        let clock = FakeClock::new(1_700_000_000);
+        let http = FakeHttp::new();
+        let net = QuotaNet::new(&http, &clock, &state);
+        assert!(net.candidate_policy_allows(email, &path));
+
+        let mut data = PolicyData::default();
+        let credential = credential_fingerprint(raw.as_bytes()).unwrap();
+        data.accounts.insert(
+            account_key(email, "account"),
+            PolicyEntry {
+                credential,
+                error_code: Some(429.into()),
+                retry_at: clock.now_unix() as f64 + 30.0,
+                updated_at: clock.now_unix() as f64,
+                ..PolicyEntry::default()
+            },
+        );
+        write_policy(&store, &data).unwrap();
+        assert!(!net.candidate_policy_allows(email, &path));
+        clock.advance(30);
+        assert!(net.candidate_policy_allows(email, &path));
+
+        data.network
+            .recent
+            .insert(account_key(email, "account"), clock.now_unix() as f64);
+        data.network.retry_at = clock.now_unix() as f64 + 30.0;
+        write_policy(&store, &data).unwrap();
+        assert!(!net.candidate_policy_allows(email, &path));
+        assert!(http.requests().is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
 }

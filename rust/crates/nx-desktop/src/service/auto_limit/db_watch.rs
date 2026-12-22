@@ -8,7 +8,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 type Handle = *mut c_void;
@@ -57,12 +57,7 @@ impl Drop for OwnedHandle {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Change {
-    pub at: Instant,
-    pub utc: SystemTime,
-}
-pub(super) type Signal = Arc<Mutex<Option<Change>>>;
+pub(super) type Signal = Arc<Mutex<Option<Instant>>>;
 
 #[derive(Clone, Copy)]
 pub(super) enum Database {
@@ -74,10 +69,11 @@ impl Database {
     fn matches(self, name: &str) -> bool {
         let base = name.strip_suffix("-wal").unwrap_or(name);
         match self {
-            Self::Desktop => base
-                .strip_prefix("thread_history_")
-                .and_then(|name| name.strip_suffix(".sqlite"))
-                .is_some_and(|version| version.parse::<u32>().is_ok()),
+            Self::Desktop => ["thread_history_", "state_", "logs_"].iter().any(|prefix| {
+                base.strip_prefix(prefix)
+                    .and_then(|name| name.strip_suffix(".sqlite"))
+                    .is_some_and(|version| version.parse::<u32>().is_ok())
+            }),
             Self::Orca => base == "agent-session-domain.db",
         }
     }
@@ -96,7 +92,7 @@ pub(super) fn start(
             while !stop.load(Ordering::Acquire) {
                 watch(&path, db, &signal, &stop);
                 if !stop.load(Ordering::Acquire) {
-                    thread::sleep(Duration::from_secs(1));
+                    thread::park_timeout(Duration::from_secs(1));
                 }
             }
         })
@@ -182,10 +178,7 @@ fn watch(path: &[u16], db: Database, signal: &Signal, stop: &AtomicBool) {
         let data = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast(), bytes as usize) };
         if relevant(db, data) {
             if let Ok(mut pending) = signal.lock() {
-                pending.get_or_insert_with(|| Change {
-                    at: Instant::now(),
-                    utc: SystemTime::now(),
-                });
+                pending.get_or_insert_with(Instant::now);
             }
         }
     }
@@ -198,28 +191,26 @@ pub(super) const RETRY: Duration = Duration::from_millis(500);
 pub(super) struct Schedule {
     pub(super) due: Instant,
     pub(super) cooldown: Instant,
-    pub(super) retry: Option<(Instant, Change)>,
+    pub(super) retry: Option<Instant>,
 }
 impl Schedule {
     pub(super) fn next(&mut self, now: Instant, change: &Signal) -> Option<Wake> {
         if now < self.cooldown {
             return None;
         }
-        let mut change = change.lock().unwrap();
-        if change.is_some_and(|c| now >= c.at + MERGE) {
-            self.retry = None;
-            return Some(Wake::Event(change.take().unwrap()));
-        }
         if now >= self.due {
             self.due = now + POLL;
-            self.retry = None;
             return Some(Wake::Poll);
         }
-        if let Some((retry, change)) = self.retry {
-            if now >= retry {
-                self.retry = None;
-                return Some(Wake::Retry(change));
-            }
+        if self.retry.is_some_and(|retry| now >= retry) {
+            self.retry = None;
+            return Some(Wake::Retry);
+        }
+        let mut change = change.lock().unwrap();
+        if change.is_some_and(|c| now >= c + MERGE) {
+            *change = None;
+            self.retry.get_or_insert(now + RETRY);
+            return Some(Wake::Event);
         }
         None
     }
@@ -227,7 +218,38 @@ impl Schedule {
 
 #[derive(Clone, Copy)]
 pub(super) enum Wake {
-    Event(Change),
+    Event,
     Poll,
-    Retry(Change),
+    Retry,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuous_changes_cannot_starve_poll_or_retry() {
+        let start = Instant::now();
+        let signal = Signal::default();
+        let mut schedule = Schedule {
+            due: start + POLL,
+            cooldown: start,
+            retry: None,
+        };
+        for step in 1..100 {
+            let now = start + Duration::from_millis(200 * step);
+            *signal.lock().unwrap() = Some(now - MERGE);
+            assert!(matches!(
+                schedule.next(now, &signal),
+                Some(Wake::Event | Wake::Retry)
+            ));
+        }
+        let due = start + POLL;
+        *signal.lock().unwrap() = Some(due - MERGE);
+        schedule.retry = Some(due);
+        assert!(matches!(schedule.next(due, &signal), Some(Wake::Poll)));
+        assert!(matches!(schedule.next(due, &signal), Some(Wake::Retry)));
+        assert!(matches!(schedule.next(due, &signal), Some(Wake::Event)));
+        assert_eq!(schedule.due, due + POLL);
+    }
 }

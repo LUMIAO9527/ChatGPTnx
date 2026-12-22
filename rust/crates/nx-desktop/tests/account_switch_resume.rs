@@ -613,6 +613,7 @@ impl SwitchIo for HookIo {
 
 #[derive(Clone)]
 struct ScriptedProcess {
+    busy: bool,
     inner: FakeProcess,
     desktop_script: Rc<RefCell<VecDeque<Option<Vec<DesktopProcess>>>>>,
     stop_script: Rc<RefCell<VecDeque<StopScriptItem>>>,
@@ -621,6 +622,7 @@ struct ScriptedProcess {
 impl ScriptedProcess {
     fn new(chatgpt_running: bool) -> Self {
         Self {
+            busy: false,
             inner: FakeProcess::new(chatgpt_running),
             desktop_script: Rc::new(RefCell::new(VecDeque::new())),
             stop_script: Rc::new(RefCell::new(VecDeque::new())),
@@ -647,6 +649,12 @@ impl ScriptedProcess {
 }
 
 impl ProcessPort for ScriptedProcess {
+    fn can_stop_desktop(&self, _: &std::path::Path, _: i64) -> bool {
+        !self.busy
+    }
+    fn desktop_turn_active(&self, _: &str, _: &str) -> bool {
+        self.busy
+    }
     fn desktop_turn_owner(&self, pid: u32, started: i64, _thread: &str, _turn: &str) -> bool {
         pid == 26044 && started == 1_735_689_900
     }
@@ -1688,7 +1696,16 @@ fn service_switch_wiring_pauses_flags_and_blocks_after_failure() {
     assert_eq!(service.operation_source(&operation_id), Some("manual"));
     // Switch back with relay (the snapshot for a@example.com now matches the
     // original source credential).
-    let relay = service.relay_method(&[Json::from("a@example.com")]);
+    let target = [Json::from("a@example.com")];
+    assert_eq!(service.relay_method(&target).bool_at("ok"), Some(false));
+    assert_eq!(
+        service
+            .dispatch("set_relay_pick", &target)
+            .unwrap()
+            .str_at("mode"),
+        Some("picked")
+    );
+    let relay = service.relay_method(&target);
     assert_eq!(relay.bool_at("ok"), Some(true));
     assert_eq!(relay.bool_at("accepted"), Some(true));
     assert_eq!(relay.str_at("source"), Some("relay"));
@@ -1767,6 +1784,17 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
     const TURN: &str = "bbbbbbbb-1111-2222-3333-444444444444";
     for case in [
         "desktop",
+        "running",
+        "relay_running",
+        "side_running",
+        "side_quota",
+        "from_side",
+        "unrelated",
+        "side_worker",
+        "side_archived",
+        "side_orphan",
+        "stale_running",
+        "manual_disabled",
         "other_process",
         "newer_turn",
         "subagent",
@@ -1784,16 +1812,50 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
         let logs = TestDb::open(&home.join("logs_2.sqlite"));
         logs.exec(&format!(r#"CREATE TABLE logs(thread_id,ts,target,feedback_log_body,process_uuid);
          INSERT INTO logs VALUES('{ID}',1735689920,'codex_core::session::turn','submission.id="{TURN}"','pid:26044:{ID}');"#));
+        if matches!(case, "from_side" | "unrelated") {
+            let parent = if case == "from_side" { ID } else { "" };
+            let root = "cccccccc-1111-2222-3333-444444444444";
+            state.exec(&format!("ALTER TABLE threads ADD COLUMN agent_path;
+            INSERT INTO threads VALUES('{TURN}','desktop',0,'{parent}',NULL,NULL,'user','vscode',NULL);"));
+            history.exec(&format!("UPDATE thread_turns SET root_turn_id='{root}';
+            INSERT INTO thread_turns VALUES('{TURN}','{root}',1735689880,1735689890,NULL,'completed',1,'{root}');"));
+        }
+        if case.starts_with("side_") {
+            state.exec(&format!(
+                "ALTER TABLE threads ADD COLUMN agent_path;
+            UPDATE threads SET attached_thread_parent_id='{TURN}';
+            INSERT INTO threads VALUES('{TURN}','desktop',0,NULL,NULL,NULL,'user','vscode',NULL);"
+            ));
+            match case {
+                "side_worker" => state.exec(&format!(
+                    "UPDATE threads SET agent_path='/root/worker' WHERE id='{ID}'"
+                )),
+                "side_archived" => {
+                    state.exec(&format!("UPDATE threads SET archived=1 WHERE id='{TURN}'"))
+                }
+                "side_orphan" => state.exec(&format!("DELETE FROM threads WHERE id='{TURN}'")),
+                _ => (),
+            }
+        }
         match case{
+         "side_running"|"running"|"relay_running"|"stale_running"|"manual_disabled"=>history.exec("UPDATE thread_turns SET status='inProgress',completed_at=NULL,error_json=NULL"),
          "subagent"=>state.exec("UPDATE threads SET agent_role='worker'"),
          "other_process"=>logs.exec("UPDATE logs SET process_uuid=replace(process_uuid,'26044','26045')"),
          "ambiguous"=>logs.exec("INSERT INTO logs SELECT thread_id,ts,target,feedback_log_body,replace(process_uuid,'26044','26045') FROM logs"),
          "newer_turn"=>history.exec(&format!("INSERT INTO thread_turns VALUES('{ID}','{ID}',1735689980,NULL,NULL,'inProgress',2,'{ID}')")),
          _=>()
       }
-        let mut request = SwitchRequest::manual("b@example.com");
-        request.task_continuation = case != "disabled";
-        let process = ScriptedProcess::new(true);
+        let mut request = if matches!(case, "relay_running" | "side_running") {
+            SwitchRequest::relay("b@example.com")
+        } else {
+            SwitchRequest::manual("b@example.com")
+        };
+        request.task_continuation = !matches!(case, "disabled" | "manual_disabled");
+        let mut process = ScriptedProcess::new(true);
+        process.busy = matches!(
+            case,
+            "side_running" | "running" | "relay_running" | "manual_disabled"
+        );
         let clock = FakeClock::new(1_735_690_000);
         let result = AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
             .execute(&request)
@@ -1801,17 +1863,98 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
         let store =
             ContinuationStore::open(fixture.store.data_dir(), clock.now_unix() as f64).unwrap();
         let row = store.data.get_path(&["work", ID]);
-        if case == "desktop" {
+        if matches!(
+            case,
+            "desktop" | "running" | "relay_running" | "side_running" | "side_quota" | "from_side"
+        ) {
             let row = row.expect("desktop turn was skipped");
+            assert_eq!(
+                row.str_at("failure_kind"),
+                Some(if matches!(case, "desktop" | "side_quota" | "from_side") {
+                    "usage_limit"
+                } else {
+                    "manual_restart"
+                })
+            );
             assert_eq!(row.str_at("turn_id"), Some(TURN));
             assert_eq!(row.str_at("route"), Some("desktop"));
             assert_eq!(row.str_at("state"), Some("queued"));
+            assert_eq!(
+                row.str_at("desktop_parent"),
+                case.starts_with("side_").then_some(TURN)
+            );
+            assert!(store.data.get_path(&["work", TURN]).is_none());
             assert_eq!(row.str_at("desktop_switch"), result.operation_id.as_deref());
             assert!(!store.consumed(row));
         } else {
             assert!(row.is_none(), "{case}");
         }
     }
+}
+
+#[test]
+fn resume_display_names_are_live_and_do_not_expose_prompts() {
+    const ID: &str = "aaaaaaaa-1111-2222-3333-444444444444";
+    let fixture = build_fixture("display-name", true, false);
+    let db = TestDb::open(&fixture.store.codex_home().join("state_5.sqlite"));
+    db.exec(&format!("CREATE TABLE threads(id,name,title); INSERT INTO threads VALUES('{ID}', '任务甲','private prompt');"));
+    let orca = FakeOrcaRead::new();
+    orca.set_resume_details(Json::Array(vec![Json::object([(
+        "items",
+        Json::Array(vec![
+            Json::object([
+                ("thread_id", Json::from(ID)),
+                ("route", Json::from("desktop")),
+            ]),
+            Json::object([
+                ("thread_id", Json::from(ID)),
+                ("route", Json::from("orca")),
+                ("title", Json::from("Orca 任务")),
+            ]),
+        ]),
+    )])]));
+    let service = Service::with_ports(Ports {
+        clock: Box::new(FakeClock::new(1_735_690_000)),
+        files: Box::new(FakeFiles::new()),
+        process: Box::new(FakeProcess::new(false)),
+        http: Box::new(FakeHttp::new()),
+        orca: Box::new(orca),
+        ui: Box::new(FakeUi::new()),
+    })
+    .with_store(fixture.store.clone());
+    for name in ["任务甲", "改名后", ""] {
+        db.exec(&format!("UPDATE threads SET name='{name}'"));
+        let details = service.get_resume_details();
+        let items = details.as_array().unwrap()[0]
+            .get("items")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(items[0].str_at("title"), (!name.is_empty()).then_some(name));
+        assert_eq!(items[1].str_at("title"), Some("Orca 任务"));
+        assert!(!details.to_compact().unwrap().contains("private prompt"));
+    }
+}
+
+#[test]
+fn automatic_switch_still_respects_busy_desktop() {
+    let fixture = build_fixture("busy-auto", true, false);
+    let mut process = ScriptedProcess::new(true);
+    process.busy = true;
+    let clock = FakeClock::new(1_735_690_000);
+    let request = SwitchRequest::auto(
+        "a@example.com",
+        "b@example.com",
+        &fixture.source_sha,
+        &fixture.target_file_sha,
+        clock.now_unix() + 60,
+    );
+    let err = AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
+        .execute(&request)
+        .unwrap_err();
+    assert_eq!(err.code, "desktop_busy");
+    assert_eq!(process.inner().stop_calls(), 0);
+    fixture.assert_original_intact();
 }
 
 #[test]
@@ -4455,17 +4598,63 @@ fn native_account_operations() {
     assert_eq!(f.store.read_accounts().unwrap().len(), 2);
 }
 #[test]
+fn native_account_export_writes_portable_credentials_only() {
+    let f = build_fixture("native-export", true, false);
+    let mut snapshot = Json::parse_bytes(&f.source_raw).unwrap();
+    snapshot.set("OPENAI_API_KEY", "fixture-only".into());
+    snapshot.set("local_metadata", "not portable".into());
+    f.store
+        .write_snapshot("a@example.com", &snapshot.to_bytes().unwrap())
+        .unwrap();
+    let destination = TestDir::new("native-export-destination");
+    let path = destination.path().join("export.json");
+    let mut ports = Ports::headless();
+    ports.process = Box::new(FileChoice(path.clone()));
+    let mut service = Service::with_ports(ports).with_store(f.store.clone());
+    let unconfirmed = rpc(
+        &mut service,
+        "account_export_credential",
+        &[Json::object([("email", "a@example.com".into())])],
+    );
+    assert_eq!(unconfirmed.bool_at("ok"), Some(false));
+    assert!(!path.exists());
+    let result = rpc(
+        &mut service,
+        "account_export_credential",
+        &[Json::object([
+            ("email", "a@example.com".into()),
+            ("confirm_plaintext", true.into()),
+        ])],
+    );
+    assert_eq!(result.bool_at("ok"), Some(true));
+    assert_eq!(result.str_at("filename"), Some("export.json"));
+    let export = Json::parse_bytes(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(export.str_at("auth_mode"), Some("chatgpt"));
+    assert_eq!(export.get("OPENAI_API_KEY"), Some(&Json::Null));
+    assert!(export.get("local_metadata").is_none());
+    for key in ["access_token", "refresh_token", "id_token", "account_id"] {
+        assert_eq!(
+            export.get_path(&["tokens", key]),
+            snapshot.get_path(&["tokens", key])
+        );
+    }
+    assert_eq!(export.get("last_refresh"), snapshot.get("last_refresh"));
+    assert_eq!(
+        Json::parse_bytes(&f.store.read_snapshot("a@example.com").unwrap()).unwrap(),
+        snapshot
+    );
+}
+
+#[test]
 fn native_import_review_and_commit() {
     let f = build_fixture("native-import", true, false);
     f.store
         .write_snapshot("a@example.com", &f.source_raw)
         .unwrap();
     let path = f.store.root().join("test.json");
-    fs::write(
-        &path,
-        make_auth("c@example.com", "ws-c", "sub-c", "user-c", "sample"),
-    )
-    .unwrap();
+    let account = make_auth("c@example.com", "ws-c", "sub-c", "user-c", "sample");
+    let legacy = Json::object([("accounts", Json::Array(vec![Json::parse_bytes(&account).unwrap()]))]);
+    fs::write(&path, legacy.to_bytes().unwrap()).unwrap();
     let mut ports = Ports::headless();
     ports.process = Box::new(FileChoice(path));
     let mut s = Service::with_ports(ports).with_store(f.store.clone());
@@ -4482,6 +4671,28 @@ fn native_import_review_and_commit() {
     );
     assert_eq!(f.store.read_accounts().unwrap().len(), 3);
 }
+#[test]
+fn native_import_accepts_same_user_protected_snapshot() {
+    let f = build_fixture("native-import-protected", true, false);
+    let path = f.store.root().join("protected.json");
+    let payload = make_auth("c@example.com", "ws-c", "sub-c", "user-c", "sample");
+    fs::write(&path, Store::encrypt_credential(&payload).unwrap()).unwrap();
+    let mut ports = Ports::headless();
+    ports.process = Box::new(FileChoice(path));
+    let mut service = Service::with_ports(ports).with_store(f.store.clone());
+    let review = rpc(&mut service, "credential_import_choose", &[]);
+    assert_eq!(review.get("accounts").unwrap().as_array().unwrap().len(), 1);
+    assert!(!review.to_compact().unwrap().contains("refresh-sample"));
+    let save = rpc(&mut service, "credential_import_save", &[]);
+    assert_eq!(save.int_at("added"), Some(1));
+    assert!(f.store.read_accounts().unwrap().contains(&"c@example.com".into()));
+    let snapshot = f.store.read_snapshot("c@example.com").unwrap();
+    assert_eq!(
+        Json::parse_bytes(&snapshot).unwrap().str_at("last_refresh"),
+        Some("2026-01-01T00:00:00Z")
+    );
+}
+
 #[test]
 fn native_otp_preview_and_confirmation() {
     let f = build_fixture("native-otp", true, false);
@@ -4563,6 +4774,47 @@ fn native_location_rejects_arbitrary_folder_and_existing_files() {
 }
 
 #[test]
+fn relay_requires_fresh_matching_identity_and_respects_exclusion() {
+    let f = build_fixture("relay-cache", true, false);
+    let email = "b@example.com";
+    let raw = f.store.read_snapshot(email).unwrap();
+    let id = nx_desktop::vault_store::credential_identity_key(&raw, email).unwrap();
+    for (key, age, excluded, expected) in [
+        (Some(id.as_str()), 0, false, true),
+        (None, 0, false, false),
+        (Some("old"), 0, false, false),
+        (Some(id.as_str()), 601, false, false),
+        (Some(id.as_str()), 0, true, false),
+    ] {
+        let mut row=Json::parse(r#"{"email":"b@example.com","ok":true,"identity_verified":true,"allowed":true,"plan":"plus","windows":[{"duration_mins":300,"used":0,"resets_at":1700010000},{"duration_mins":10080,"used":0,"resets_at":1700600000}]}"#).unwrap();
+        row.set("fetched_at", Json::Int(1700000000 - age));
+        if let Some(k) = key {
+            row.set("identity_key", k.into())
+        }
+        let settings = Json::object([(
+            "auto_relay_excluded",
+            Json::Array(if excluded { vec![email.into()] } else { vec![] }),
+        )]);
+        let state = Json::object([
+            (
+                "cache",
+                Json::object([("accounts", Json::Array(vec![row]))]),
+            ),
+            ("settings", settings),
+        ]);
+        f.store
+            .write_raw_private(&f.store.state_path(), &state.to_bytes().unwrap())
+            .unwrap();
+        let mut ports = Ports::headless();
+        ports.clock = Box::new(FakeClock::new(1700000000));
+        let service = Service::with_ports(ports).with_store(f.store.clone());
+        assert_eq!(
+            service.get_data(false).str_at("relay_email"),
+            expected.then_some(email)
+        );
+    }
+}
+#[test]
 fn native_usage_filters_stale_identity_and_deduplicates_rollouts() {
     let f = build_fixture("native-usage", true, false);
     f.store
@@ -4595,12 +4847,13 @@ fn native_usage_filters_stale_identity_and_deduplicates_rollouts() {
         .unwrap();
     let sessions = f.codex_home.join("sessions");
     fs::create_dir_all(&sessions).unwrap();
-    let line = r#"{"timestamp":"2023-11-14T15:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":45},"last_token_usage":{"input_tokens":40,"cached_input_tokens":30,"output_tokens":5,"total_tokens":45}}}}"#;
+    let line = r#"{"timestamp":"2023-11-14T22:13:20Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":145},"last_token_usage":{"input_tokens":40,"cached_input_tokens":30,"output_tokens":5,"total_tokens":45}}}}"#;
     fs::write(
         sessions.join("rollout-test.jsonl"),
         format!(
-            "{}\n{line}\n{line}\n",
-            r#"{"type":"session_meta","payload":{"user_id":"sub-source","account_id":"ws-source"}}"#
+            "{}\n{}\n{line}\n{line}\n",
+            r#"{"type":"session_meta","payload":{"user_id":"sub-source","account_id":"ws-source"}}"#,
+            r#"{"timestamp":"2023-11-13T22:13:20Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":100},"last_token_usage":{"input_tokens":100,"total_tokens":100}}}}"#
         ),
     )
     .unwrap();

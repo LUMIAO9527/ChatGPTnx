@@ -21,6 +21,10 @@ nx-remote = { path = '../nx-remote' }
 nx-transport = { path = '../nx-transport' }
 nx-media = { path = '../nx-media' }
 nx-proto = { workspace = true }
+ruzstd = "0.9.1"
+qrcodegen = "1.8.0"
+yaml-rust2 = { version = "0.10", default-features = false }
+str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
 
 [build-dependencies]
 nx-vault = { workspace = true }

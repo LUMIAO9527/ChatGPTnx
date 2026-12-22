@@ -97,7 +97,7 @@ mod service_regressions {
             "test-relay",
             Json::parse(r#"{"relay_url":"   "}"#).unwrap(),
         );
-        assert_eq!(empty.str_at("error"), Some("官方中继待开通"));
+        assert_eq!(empty.str_at("error"), Some("请先配置自建中继地址"));
         assert_ne!(empty.str_at("error"), Some("unknown_remote_action"));
         let invalid = remote(
             &mut service,
@@ -108,9 +108,9 @@ mod service_regressions {
         assert!(http.requests().is_empty());
 
         http.push_response(HttpResponse {
-            status: 200,
+            status: 101,
             headers: Vec::new(),
-            body: b"ok".to_vec(),
+            body: b"ready".to_vec(),
         });
         let result = remote(
             &mut service,
@@ -127,10 +127,10 @@ mod service_regressions {
         let requests = http.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, "GET");
-        assert_eq!(requests[0].url, "https://relay.example.invalid/healthz");
+        assert_eq!(requests[0].url, "wss://relay.example.invalid/_relay/host");
 
         http.push_response(HttpResponse {
-            status: 503,
+            status: 200,
             headers: Vec::new(),
             body: Vec::new(),
         });
@@ -156,9 +156,9 @@ mod service_regressions {
             .str_at("registration")
             .is_some_and(|value| !value.is_empty()));
         http.push_response(HttpResponse {
-            status: 200,
+            status: 101,
             headers: Vec::new(),
-            body: b"ok".to_vec(),
+            body: b"ready".to_vec(),
         });
         let registered = remote(
             &mut service,
@@ -170,6 +170,69 @@ mod service_regressions {
             .iter()
             .filter_map(Json::as_str)
             .any(|step| step == "已登记"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registered_legacy_relay_survives_upgrade_but_not_explicit_clear() {
+        use nx_desktop::relay_client::{
+            identity_path, load_identity, save_identity, RelayIdentity,
+        };
+        let dir = TestDir::new("upgrade");
+        let store = Store::new(dir.path().join("root"), dir.path().join("codex")).unwrap();
+        let root = store.data_dir();
+        let old = root.join("remote/v2");
+        let origin = "https://relay.example.invalid";
+        let id = RelayIdentity::generate(origin).unwrap();
+        save_identity(&old, &id).unwrap();
+        fs::rename(identity_path(&old, origin), old.join("relay.dat")).unwrap();
+        fs::write(
+            old.join("devices.json"),
+            br#"{"enabled":true,"relay_url":"https://relay.example.invalid"}"#,
+        )
+        .unwrap();
+        fs::write(root.join("mobile.json"), br#"{"enabled":false}"#).unwrap();
+        assert!(load_identity(root, "https://wrong.example.invalid").is_none());
+        let mut service = Service::new().with_store(store.clone());
+        let status = remote(&mut service, "status", Json::Null);
+        assert_eq!(status.bool_at("enabled"), Some(false));
+        assert_eq!(status.bool_at("using_default"), Some(true));
+        assert!(status.str_at("registration") == Some(id.registration().as_str()));
+        assert!(!identity_path(root, origin).exists());
+        remote(
+            &mut service,
+            "configure-relay",
+            Json::parse(r#"{"relay_url":""}"#).unwrap(),
+        );
+        fs::write(
+            root.join("mobile.json"),
+            br#"{"enabled":false,"relay_url":""}"#,
+        )
+        .unwrap();
+        let mut next = Service::new().with_store(store.clone());
+        assert_eq!(
+            remote(&mut next, "status", Json::Null).str_at("relay_url"),
+            Some("")
+        );
+        let reset = remote(
+            &mut next,
+            "configure-relay",
+            Json::parse(r#"{"profile":"default"}"#).unwrap(),
+        );
+        assert_eq!(reset.str_at("relay_url"), Some(origin));
+        remote(
+            &mut next,
+            "clear",
+            Json::parse(r#"{"mode":"wifi"}"#).unwrap(),
+        );
+        let mut restarted = Service::new().with_store(store.clone());
+        assert_eq!(
+            remote(&mut restarted, "status", Json::Null).str_at("preferred_mode"),
+            Some("wifi")
+        );
+        fs::write(identity_path(root, origin), b"damaged").unwrap();
+        assert!(load_identity(root, origin).is_none());
+        assert!(save_identity(root, &id).is_err());
     }
 
     #[test]
@@ -484,6 +547,33 @@ fn cookie(response: &Response, mode: Mode) -> String {
     assert!(value.contains("Path=/v2; HttpOnly; SameSite=Strict; Max-Age=34560000"));
     format!("Cookie: {}\r\n", value.split(';').next().unwrap())
 }
+#[test]
+fn pairing_prefers_platform_markers_over_android_compatibility() {
+    for (ua, expected) in [
+        ("Android 12 Huawei OpenHarmony", "鸿蒙手机"),
+        ("Android HuaweiBrowser ArkWeb/4", "鸿蒙手机"),
+        ("Android HUAWEI", "华为手机"),
+        ("Android 14", "安卓手机"),
+        ("unknown", "手机"),
+    ] {
+        let mut state = appliance();
+        let ticket = state.issue(Mode::Wifi, ORIGIN, None, 100).unwrap();
+        let first = request(
+            &mut state,
+            &mut FixtureDesktop::default(),
+            &post(
+                "/v2/pair",
+                &format!("User-Agent: {ua}\r\n"),
+                &format!(r#"{{"ticket":"{ticket}"}}"#),
+            ),
+            101,
+        );
+        assert_eq!(first.code, 202);
+        let pending = state.pending(102);
+        assert_eq!(pending.as_array().unwrap()[0].str_at("ua"), Some(expected));
+    }
+}
+
 fn pair(state: &mut Mobile, desktop: &mut FixtureDesktop) -> (String, String) {
     let ticket = state.issue(Mode::Wifi, ORIGIN, None, 100).unwrap();
     let first = request(
@@ -863,6 +953,126 @@ mod relay {
     }
 
     #[test]
+    fn direct_device_grant_survives_restart_but_not_revoke() {
+        let dir = Temp(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "nx-direct-{}",
+            nx_relay::crypto::random_base64url(10)
+        )));
+        fs::create_dir_all(&dir.0).unwrap();
+        let mut first = appliance();
+        first.load_devices(&dir.0, 100).unwrap();
+        let mut desktop = FixtureDesktop::default();
+        let (cookie, old_csrf) = pair(&mut first, &mut desktop);
+        let rows = first.devices(106);
+        let id = rows.as_array().unwrap()[0].str_at("id").unwrap();
+        assert!(first.rename(id, "test phone"));
+        let path = dir.0.join("mobile-paired.dat");
+        let bytes = fs::read_to_string(&path).unwrap();
+        assert!(bytes.contains("dpapi-current-user"));
+        assert!(!bytes.contains("test phone") && !bytes.contains(id) && !bytes.contains(&old_csrf));
+        first.issue(Mode::Wifi, super::ORIGIN, None, 106).unwrap();
+        drop(first);
+        let mut after = appliance();
+        after.load_devices(&dir.0, 107).unwrap();
+        assert!(!after.pairing());
+        assert_eq!(
+            after.devices(107).as_array().unwrap()[0].str_at("name"),
+            Some("test phone")
+        );
+        let resp = request(&mut after, &mut desktop, &get("/v2/session", &cookie), 108);
+        assert_eq!(resp.code, 200);
+        assert_ne!(data(&resp).str_at("csrf"), Some(old_csrf.as_str()));
+        // Block replacement while allowing reads, exactly as a Windows
+        // reader without FILE_SHARE_DELETE would during an update.
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        assert!(!after.revoke(id));
+        assert_eq!(
+            request(&mut after, &mut desktop, &get("/v2/session", &cookie), 108).code,
+            403
+        );
+        assert_eq!(
+            after.devices(108).as_array().unwrap()[0].bool_at("retry"),
+            Some(true)
+        );
+        drop(held);
+        assert!(after.revoke(id));
+        let mut clean = appliance();
+        clean.load_devices(&dir.0, 109).unwrap();
+        assert_eq!(
+            request(&mut clean, &mut desktop, &get("/v2/session", &cookie), 109).code,
+            403
+        );
+    }
+
+    // Driven only by the isolated browser fixture. No real desktop, store,
+    // account, public relay or input controller is connected to this host.
+    #[test]
+    #[ignore = "requires the loopback Chrome restart fixture"]
+    fn browser_restart_host() {
+        let env = |name| std::env::var(name).unwrap();
+        let root = PathBuf::from(env("NX_FIXTURE_ROOT"));
+        assert!(root.join("fixture-only").is_file());
+        let addr: SocketAddr = env("NX_FIXTURE_ADDR").parse().unwrap();
+        assert!(addr.ip().is_loopback());
+        let origin = format!(
+            "https://127.0.0.1:{}",
+            env("NX_FIXTURE_TLS").parse::<u16>().unwrap()
+        );
+        let host = encode(&[11; 16]);
+        let mut state = appliance();
+        state.load_devices(&root, 101).unwrap();
+        let mut desktop = FixtureDesktop::default();
+        let mut fresh = env("NX_FIXTURE_FRESH") == "1";
+        let mut connected = false;
+        for _ in 0..180 {
+            let Ok(mut wire) = LoopbackWire::connect(addr, &origin) else {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            };
+            let mut client = Client::new(
+                origin.clone(),
+                host.clone(),
+                FileCounters(root.join("relay-sequence.json")),
+            );
+            if client.authenticate(&mut wire, &encode(&[22; 32])).is_err() {
+                continue;
+            }
+            client.unlocked(true, &mut state);
+            if fresh {
+                let name = encode(&[31; 16]);
+                let slot = Slot::new(&origin, &host, &name, [42; 32], [53; 32]).unwrap();
+                wire.send(&client.bind(slot, 120).unwrap()).unwrap();
+                let ticket = state.issue(Mode::Relay, &origin, Some(name), 100).unwrap();
+                // Private pipe to the parent process, never a log file.
+                println!("fixture-ticket {ticket}");
+                fresh = false;
+            } else {
+                let binds = client.restored_bindings(&state, 101).unwrap();
+                assert_eq!(binds.len(), 1);
+                for (_, _, record) in binds {
+                    wire.send(&record).unwrap();
+                }
+            }
+            println!("fixture-ready");
+            connected = true;
+            while matches!(
+                client.service_one(&mut wire, &mut state, &mut desktop, 101),
+                Ok(true)
+            ) {
+                if let Some(row) = state.pending(101).as_array().unwrap().first() {
+                    assert!(state.decide(row.str_at("id").unwrap(), true, true, 101));
+                }
+            }
+        }
+        assert!(connected);
+    }
+
+    #[test]
     fn encrypted_roundtrip_against_nx_relay() {
         let dir = Temp(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "nx-mobile-relay-{}",
@@ -915,6 +1125,7 @@ mod relay {
             );
         }
         let mut state = appliance();
+        state.load_devices(&dir.0, 100).unwrap();
         let ticket = state
             .issue(Mode::Relay, ORIGIN, Some(names[0].clone()), 100)
             .unwrap();
@@ -1040,5 +1251,96 @@ mod relay {
             Ok(true)
         ));
         assert_ne!(carrier.state.epoch(), epoch);
+        let prior_csrf = session.str_at("csrf").unwrap();
+        let mut stale = appliance();
+        stale.load_devices(&dir.0, 102).unwrap();
+        for restart in [false, true] {
+            // First replace only the relay. Then discard the entire desktop
+            // instance and recreate it with the same private data directory.
+            if restart {
+                carrier.state = Mobile::new([55; 32]);
+                carrier.state.enabled = true;
+                carrier.state.load_devices(&dir.0, 103).unwrap();
+            }
+            relay =
+                Relay::bind(Config::new(ORIGIN, &allow, &public, "127.0.0.1", 0).unwrap()).unwrap();
+            phone.addr = relay.local_addr();
+            carrier.wire = LoopbackWire::connect(phone.addr, ORIGIN).unwrap();
+            carrier.client =
+                Client::new(ORIGIN.into(), host.clone(), FileCounters(counters.clone()));
+            carrier
+                .client
+                .authenticate(&mut carrier.wire, &encode(&secret))
+                .unwrap();
+            carrier.client.unlocked(true, &mut carrier.state);
+            let bindings = carrier
+                .client
+                .restored_bindings(&carrier.state, 103)
+                .unwrap();
+            assert_eq!(bindings.len(), 1);
+            for (name, _, record) in bindings {
+                assert_eq!(name, names[0]);
+                carrier.wire.send(&record).unwrap();
+                assert_eq!(
+                    carrier.wire.recv().unwrap().unwrap().as_array().unwrap()[0].as_str(),
+                    Some("bound")
+                );
+            }
+            let seq = if restart { 20 } else { 10 };
+            assert_ne!(carrier.exchange(&mut phone, "/v2/status", &replay).0, 200);
+            assert_eq!(
+                carrier.call(&mut phone, "/v2/resume/toggle", seq, args()).0,
+                403
+            );
+            let (code, renewed) = carrier.call(
+                &mut phone,
+                "/v2/session",
+                seq + 1,
+                payload(Json::parse("{}").unwrap(), None, None),
+            );
+            assert_eq!(code, 200);
+            if restart {
+                assert_ne!(renewed.str_at("csrf"), Some(prior_csrf));
+            }
+            assert_eq!(
+                carrier
+                    .call(
+                        &mut phone,
+                        "/v2/status",
+                        seq + 2,
+                        payload(Json::parse("{}").unwrap(), None, None)
+                    )
+                    .0,
+                200
+            );
+            relay.shutdown();
+            carrier.client.disconnect(&mut carrier.state);
+        }
+        let devices = carrier.state.devices(104);
+        let id = devices.as_array().unwrap()[0].str_at("id").unwrap();
+        assert!(carrier
+            .state
+            .saved_slots("https://other.invalid", &host, 104)
+            .is_empty());
+        assert!(carrier
+            .state
+            .saved_slots(ORIGIN, &encode(&[1; 16]), 104)
+            .is_empty());
+        assert!(carrier
+            .state
+            .saved_slots(ORIGIN, &host, 104 + 30 * 86400)
+            .is_empty());
+        assert!(carrier.state.revoke(id));
+        assert!(!stale.rename(id, "stale"));
+        let mut after = appliance();
+        after.load_devices(&dir.0, 105).unwrap();
+        assert!(after.devices(105).as_array().unwrap().is_empty());
+        assert!(after.saved_slots(ORIGIN, &host, 105).is_empty());
+        fs::write(
+            dir.0.join("mobile-paired.dat"),
+            br#"{"schema":"nx-mobile-grants-v1","devices":[]}"#,
+        )
+        .unwrap();
+        assert!(appliance().load_devices(&dir.0, 106).is_err());
     }
 }
