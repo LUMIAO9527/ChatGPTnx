@@ -48,10 +48,20 @@ impl VaultSession {
         };
         let key = format!("{provider}/{product}/{region}/{}", account.account_id);
         let identity = nx_vault::sha256::digest_hex(key.as_bytes());
-        let directory = root.join("provider-credentials-v1").join(&identity);
+        let base = root.join("provider-credentials-v1");
+        let legacy = assert_safe_path(&base.join(&identity)).map_err(|_| Status::Vault)?;
+        let (directory, filename) = if legacy.try_exists().map_err(|_| Status::Vault)? {
+            (legacy, "grant.json".to_owned())
+        } else {
+            // Retain a 128-bit lookup key and validate the full digest inside the envelope.
+            (
+                base.join(&identity[..24]),
+                format!("{}.json", &identity[24..32]),
+            )
+        };
         let directory = assert_safe_path(&directory).map_err(|_| Status::Vault)?;
         let lock = nx_vault::exclusive_store_lock(&directory).map_err(|_| Status::Vault)?;
-        let path = assert_safe_path(&directory.join("grant.json")).map_err(|_| Status::Vault)?;
+        let path = assert_safe_path(&directory.join(filename)).map_err(|_| Status::Vault)?;
         Ok(Self {
             path,
             identity,

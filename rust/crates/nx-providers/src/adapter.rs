@@ -125,10 +125,11 @@ impl ProviderClient {
             200 => official::decode(account, request, &response.body, now),
             300..=399 => Err(Status::RedirectBlocked),
             401 => Err(Status::Reauthorize),
-            403 if response.retry_after.is_none() => Err(Status::Forbidden),
-            403 | 429 => Err(Status::RateLimited {
-                retry_at: http::retry_after(response.retry_after.as_deref(), now),
-            }),
+            403 | 429 => Err(response
+                .rate_limit_retry_at(now)
+                .map_or(Status::Forbidden, |retry_at| Status::RateLimited {
+                    retry_at,
+                })),
             status => Err(Status::HttpError(status)),
         }
     }

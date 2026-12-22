@@ -288,7 +288,13 @@ fn unauthorized_revokes_only_own_grant_and_preserves_last_seen() {
         .unwrap();
     let bound_files: Vec<_> = fs::read_dir(root.0.join("provider-credentials-v1"))
         .unwrap()
-        .map(|entry| fs::read(entry.unwrap().path().join("grant.json")).unwrap())
+        .flat_map(|entry| fs::read_dir(entry.unwrap().path()).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .map(|path| fs::read(path).unwrap())
         .collect();
     assert_eq!(bound_files.len(), 2);
     for raw in bound_files {
@@ -332,6 +338,76 @@ fn unauthorized_revokes_only_own_grant_and_preserves_last_seen() {
 }
 
 #[test]
+fn ordinary_long_windows_path_supports_vault_refresh_and_revocation() {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+
+    let root = TestRoot::new();
+    let mut long_root = root.0.clone();
+    while long_root.as_os_str().encode_wide().count() < 270 {
+        long_root.push("余额".repeat(32));
+    }
+    assert!(matches!(
+        long_root.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))
+    ));
+    let server = listener();
+    let port = server.local_addr().unwrap().port();
+    let account = account(Provider::DeepSeek, Region::China, "long-path");
+    let client = ProviderClient::loopback(&long_root, port);
+    let connection = client.bind(account.clone(), "fixture-long-path").unwrap();
+    let identity = nx_vault::sha256::digest_hex(b"deepseek/api/cn/long-path");
+    let grant = long_root
+        .join("provider-credentials-v1")
+        .join(&identity[..24])
+        .join(format!("{}.json", &identity[24..32]));
+    assert!(grant.is_file());
+    drop(client);
+
+    let reopened = ProviderClient::loopback(&long_root, port);
+    assert_eq!(
+        reopened.resume(account.clone()).unwrap(),
+        Some(connection.clone())
+    );
+    assert_eq!(
+        next_mock(&server, &reopened, &connection, 200, "", DEEPSEEK).status,
+        Status::Fresh
+    );
+    reopened.disconnect(&connection).unwrap();
+    assert_eq!(reopened.resume(account).unwrap(), None);
+}
+
+#[test]
+fn legacy_provider_grants_remain_readable_and_revocable() {
+    let root = TestRoot::new();
+    let server = listener();
+    let account = account(Provider::DeepSeek, Region::China, "legacy");
+    let identity = nx_vault::sha256::digest_hex(b"deepseek/api/cn/legacy");
+    let path = root
+        .0
+        .join("provider-credentials-v1")
+        .join(&identity)
+        .join("grant.json");
+    let doc = nx_vault::Json::object([
+        ("version", nx_vault::Json::Int(1)),
+        ("binding", nx_vault::Json::from(&identity)),
+        ("generation", nx_vault::Json::from("legacy-generation")),
+        ("token", nx_vault::Json::from("fixture-legacy-grant")),
+        ("revoked", nx_vault::Json::Null),
+    ]);
+    nx_vault::write_credential_bytes(&path, &doc.to_bytes().unwrap(), None).unwrap();
+
+    let client = client(&root, &server);
+    let connection = client.resume(account.clone()).unwrap().unwrap();
+    assert_eq!(
+        next_mock(&server, &client, &connection, 200, "", DEEPSEEK).status,
+        Status::Fresh
+    );
+    client.disconnect(&connection).unwrap();
+    assert_eq!(client.resume(account).unwrap(), None);
+}
+
+#[test]
 fn rate_limit_honors_retry_after_and_refreshes_when_due() {
     let root = TestRoot::new();
     let server = listener();
@@ -368,8 +444,74 @@ fn rate_limit_honors_retry_after_and_refreshes_when_due() {
         Status::Fresh
     );
     assert_eq!(
-        http::retry_after(Some("Wed, 23 Dec 2026 10:00:00 GMT"), UNIX_EPOCH),
-        UNIX_EPOCH + Duration::from_secs(1_798_020_000),
+        http::parse_retry_after("Wed, 23 Dec 2026 10:00:00 GMT", UNIX_EPOCH),
+        Some(UNIX_EPOCH + Duration::from_secs(1_798_020_000)),
+    );
+}
+
+#[test]
+fn github_403_and_429_honor_primary_reset_and_retry_after() {
+    let root = TestRoot::new();
+    let server = listener();
+    let client = client(&root, &server);
+    let reset_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 120;
+    let reset_at = UNIX_EPOCH + Duration::from_secs(reset_seconds);
+    let primary = format!("X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {reset_seconds}\r\n");
+
+    let a = client
+        .bind(
+            account(Provider::GitHub, Region::International, "primary-limit"),
+            "fixture-primary",
+        )
+        .unwrap();
+    let b = client
+        .bind(
+            account(Provider::GitHub, Region::International, "secondary-limit"),
+            "fixture-secondary",
+        )
+        .unwrap();
+    let c = client
+        .bind(
+            account(Provider::GitHub, Region::International, "combined-limit"),
+            "fixture-combined",
+        )
+        .unwrap();
+    let forbidden = format!("X-RateLimit-Remaining: 5\r\nX-RateLimit-Reset: {reset_seconds}\r\n");
+    assert_eq!(
+        next_mock(&server, &client, &a, 403, &forbidden, "{}").status,
+        Status::Forbidden
+    );
+    let limited_403 = next_mock(&server, &client, &a, 403, &primary, "{}");
+    assert_eq!(
+        limited_403.status,
+        Status::RateLimited { retry_at: reset_at }
+    );
+    assert_eq!(client.read_snapshot(&a), limited_403);
+
+    let short_retry = format!("{primary}Retry-After: 1\r\n");
+    let limited_by_reset = next_mock(&server, &client, &c, 429, &short_retry, "{}");
+    assert_eq!(
+        limited_by_reset.status,
+        Status::RateLimited { retry_at: reset_at }
+    );
+    assert_eq!(client.read_snapshot(&c), limited_by_reset);
+
+    let both = format!("{primary}Retry-After: 180\r\n");
+    let before = SystemTime::now();
+    let limited_429 = next_mock(&server, &client, &b, 429, &both, "{}");
+    let Status::RateLimited { retry_at } = limited_429.status else {
+        panic!("expected a rate limit, got {:?}", limited_429.status);
+    };
+    assert!(retry_at >= before + Duration::from_secs(180));
+    assert!(retry_at <= SystemTime::now() + Duration::from_secs(180));
+    assert_eq!(client.read_snapshot(&b), limited_429);
+    assert_eq!(
+        server.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
     );
 }
 
@@ -557,7 +699,10 @@ fn mock_wallet_currencies_feed_separate_savings_with_cached_input() {
         );
         assert_eq!(
             result.difference,
-            Some(money(currency, if cn { "8.04" } else { "-0.494" }))
+            SavingsDifference::Partial {
+                covered_difference: money(currency, if cn { "8.04" } else { "-0.494" }),
+                coverage: result.estimate.coverage,
+            }
         );
         assert_eq!(
             result.estimate.coverage.observed_fraction(),

@@ -164,7 +164,13 @@ fn savings_uses_only_matching_subscription_usage_and_actual_allocation() {
     )
     .unwrap();
     assert_eq!(savings.estimate.api_equivalent, Some(amount("70.4")));
-    assert_eq!(savings.difference, Some(amount("60.4")));
+    assert_eq!(
+        savings.difference,
+        SavingsDifference::Partial {
+            covered_difference: amount("60.4"),
+            coverage: savings.estimate.coverage,
+        }
+    );
     assert!(savings.estimate.coverage.is_partial());
     assert_eq!(
         subscription_savings(
@@ -190,16 +196,55 @@ fn savings_uses_only_matching_subscription_usage_and_actual_allocation() {
         paid: None,
         ..subscription
     };
-    assert!(subscription_savings(
+    let savings = subscription_savings(
         &unknown_paid,
         &records,
         Currency::Usd,
         Capture::Sampled,
-        None
+        None,
     )
-    .unwrap()
-    .difference
-    .is_none());
+    .unwrap();
+    assert_eq!(savings.difference, SavingsDifference::Unavailable);
+}
+
+#[test]
+fn only_fully_priced_complete_usage_yields_a_complete_difference() {
+    let row = usage();
+    let subscription = Subscription {
+        scope: row.scope.clone(),
+        period: Period {
+            start: row.date,
+            end: Date::new(2027, 1, 1).unwrap(),
+        },
+        plan: "sample".into(),
+        paid: Some(amount("100")),
+    };
+    let savings = subscription_savings(
+        &subscription,
+        std::slice::from_ref(&row),
+        Currency::Usd,
+        Capture::Complete,
+        subscription.paid,
+    )
+    .unwrap();
+    assert_eq!(
+        savings.difference,
+        SavingsDifference::Complete(amount("-29.6"))
+    );
+
+    let unpriced = UsageRecord {
+        model: "unpriced".into(),
+        ..row
+    };
+    let savings = subscription_savings(
+        &subscription,
+        &[unpriced],
+        Currency::Usd,
+        Capture::Complete,
+        subscription.paid,
+    )
+    .unwrap();
+    assert_eq!(savings.difference, SavingsDifference::Unavailable);
 }
 
 #[test]

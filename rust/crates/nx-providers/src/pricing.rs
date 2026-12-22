@@ -252,8 +252,18 @@ pub struct Savings {
     pub period: Period,
     pub estimate: Estimate,
     pub allocated_subscription_paid: Option<Money>,
-    /// API equivalent minus allocated subscription payment. Check coverage for partial estimates.
-    pub difference: Option<Money>,
+    pub difference: SavingsDifference,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavingsDifference {
+    Complete(Money),
+    /// Priced usage minus the supplied subscription allocation.
+    Partial {
+        covered_difference: Money,
+        coverage: Coverage,
+    },
+    Unavailable,
 }
 
 pub fn subscription_savings(
@@ -283,13 +293,23 @@ pub fn subscription_savings(
             && row.date < period.end
     });
     let estimate = estimate_records(included, currency, capture)?;
-    let difference = estimate
-        .api_equivalent
-        .zip(allocated_paid)
-        .map(|(api, paid)| Money {
-            currency,
-            amount: Decimal(api.amount.0 - paid.amount.0),
-        });
+    let difference = estimate.api_equivalent.zip(allocated_paid).map_or(
+        SavingsDifference::Unavailable,
+        |(api, paid)| {
+            let amount = Money {
+                currency,
+                amount: Decimal(api.amount.0 - paid.amount.0),
+            };
+            if estimate.coverage.is_partial() {
+                SavingsDifference::Partial {
+                    covered_difference: amount,
+                    coverage: estimate.coverage,
+                }
+            } else {
+                SavingsDifference::Complete(amount)
+            }
+        },
+    );
     Ok(Savings {
         scope: subscription.scope.clone(),
         period,

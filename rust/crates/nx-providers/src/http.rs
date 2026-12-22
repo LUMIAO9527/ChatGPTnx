@@ -1,6 +1,6 @@
 #[cfg(not(windows))]
 use crate::Status;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) struct Route {
     pub(crate) host: &'static str,
@@ -10,7 +10,9 @@ pub(crate) struct Route {
 
 pub(crate) struct Response {
     pub(crate) status: u32,
-    pub(crate) retry_after: Option<String>,
+    retry_after: Option<String>,
+    github_primary_exhausted: bool,
+    github_reset: Option<u64>,
     pub(crate) body: Vec<u8>,
 }
 
@@ -22,20 +24,37 @@ pub(crate) fn get(_: &Route, _: &str) -> Result<Response, Status> {
     Err(Status::UnsupportedPlatform)
 }
 
-pub(crate) fn retry_after(value: Option<&str>, now: SystemTime) -> SystemTime {
-    let target = value.map(str::trim).and_then(|value| {
-        if let Ok(seconds) = value.parse::<u64>() {
-            // Saturate unrepresentable delays instead of polling ahead of the server.
-            return now
-                .checked_add(Duration::from_secs(seconds))
-                .or_else(|| now.checked_add(Duration::from_secs(3_155_760_000)));
+impl Response {
+    pub(crate) fn rate_limit_retry_at(&self, now: SystemTime) -> Option<SystemTime> {
+        if self.status != 429 && self.retry_after.is_none() && !self.github_primary_exhausted {
+            return None;
         }
-        #[cfg(windows)]
-        return windows::http_date(value).map(|date| date.max(now));
-        #[cfg(not(windows))]
-        None
-    });
-    target.unwrap_or_else(|| now + Duration::from_secs(60))
+        let retry_after = self
+            .retry_after
+            .as_deref()
+            .and_then(|value| parse_retry_after(value, now));
+        let reset = self
+            .github_reset
+            .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)))
+            .filter(|date| *date > now);
+        retry_after
+            .max(reset)
+            .or_else(|| now.checked_add(Duration::from_secs(60)))
+    }
+}
+
+pub(crate) fn parse_retry_after(value: &str, now: SystemTime) -> Option<SystemTime> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        // Saturate unrepresentable delays instead of polling ahead of the server.
+        return now
+            .checked_add(Duration::from_secs(seconds))
+            .or_else(|| now.checked_add(Duration::from_secs(3_155_760_000)));
+    }
+    #[cfg(windows)]
+    return windows::http_date(value).map(|date| date.max(now));
+    #[cfg(not(windows))]
+    None
 }
 
 #[cfg(windows)]
@@ -159,6 +178,24 @@ mod windows {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    fn response_header(handle: &Handle, name: &str) -> Option<String> {
+        let name = wide(name);
+        let mut value = [0_u16; 128];
+        let mut size = std::mem::size_of_val(&value) as u32;
+        // SAFETY: the request is live and both UTF-16 buffers have the supplied capacity.
+        let found = unsafe {
+            WinHttpQueryHeaders(
+                handle.0,
+                CUSTOM_HEADER,
+                name.as_ptr(),
+                value.as_mut_ptr().cast(),
+                &mut size,
+                null_mut(),
+            )
+        };
+        (found != 0).then(|| String::from_utf16_lossy(&value[..size as usize / 2]))
+    }
+
     pub(super) fn http_date(value: &str) -> Option<SystemTime> {
         let mut date = DateFields::default();
         let mut ticks = [0_u32; 2];
@@ -262,19 +299,18 @@ mod windows {
                 return Err(Status::Network);
             }
 
-            let source = wide("Retry-After");
-            let mut value = [0_u16; 128];
-            let mut size = (value.len() * 2) as u32;
-            let retry_after = (matches!(status, 403 | 429)
-                && WinHttpQueryHeaders(
-                    request.0,
-                    CUSTOM_HEADER,
-                    source.as_ptr(),
-                    value.as_mut_ptr().cast(),
-                    &mut size,
-                    null_mut(),
-                ) != 0)
-                .then(|| String::from_utf16_lossy(&value[..size as usize / 2]));
+            let possible_limit = matches!(status, 403 | 429);
+            let retry_after = possible_limit
+                .then(|| response_header(&request, "Retry-After"))
+                .flatten();
+            let github_primary_exhausted = route.github
+                && possible_limit
+                && response_header(&request, "x-ratelimit-remaining")
+                    .is_some_and(|value| value.trim().parse::<u64>() == Ok(0));
+            let github_reset = github_primary_exhausted
+                .then(|| response_header(&request, "x-ratelimit-reset"))
+                .flatten()
+                .and_then(|value| value.trim().parse::<u64>().ok());
 
             let mut body = Vec::new();
             if status == 200 {
@@ -303,6 +339,8 @@ mod windows {
             Ok(Response {
                 status,
                 retry_after,
+                github_primary_exhausted,
+                github_reset,
                 body,
             })
         }
