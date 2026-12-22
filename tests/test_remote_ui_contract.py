@@ -7,7 +7,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT / 'tools'))
-from build import APP_VERSION, panel, ui_source_digest
+from build import DESKTOP_VERSION, panel, ui_source_digest
 from build_explorer import build_explorer
 
 
@@ -29,7 +29,7 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         for marker in ('remote-scrim', 'aria-modal="true"', 'remote-sharing-bar', 'remote-gear-btn', 'remote-devices-open', 'remote-devices-close', 'viewingDevices', 'remote-session', 'remote-desktop', 'remote-qr-badge'):
             self.assertNotIn(marker, source)
 
-    def test_address_box_shows_and_copies_site_url_without_pairing_ticket(self):
+    def test_single_pair_copy_keeps_ticket_out_of_display(self):
         source = (ROOT / 'src/ui/views/remote.js').read_text(encoding='utf-8')
         for marker in (
             'function siteAddress(value, pairing = false) {',
@@ -38,13 +38,14 @@ class RemoteDesktopPageContracts(unittest.TestCase):
             "url.search = '';",
             'url.hash = \'\';',
             'return url.href;',
-            'const address = siteAddress(pair?.url);',
-            'await ctx.copy(button,address);',
+            'const link = pairingLink();',
+            'await ctx.copy(button,link);',
             '<button type="button" class="remote-address" data-action="remote-copy"',
-            '<span class="remote-address-text">${esc(address)}</span>',
-            '<span class="remote-address-copy" aria-hidden="true">${icon(\'copy\')}</span>',
+            'title="${esc(address)}"',
+            '<span class="remote-address-copy" aria-hidden="true">${icon(\'copy\')}复制链接</span>',
         ):
             self.assertIn(marker, source)
+        self.assertNotIn('copy-pair', source)
         self.assertNotIn('ctx.copy(button,pair.url)', source)
         self.assertNotIn('new URL(pair.url).host', source)
         self.assertNotIn("document.querySelector('.remote-address')", source)
@@ -57,7 +58,8 @@ class RemoteDesktopPageContracts(unittest.TestCase):
     def test_optical_card(self):
         css = (ROOT / 'src/ui/remote.css').read_text(encoding='utf-8')
         card = css.split('.remote-qr-card {', 1)[1].split('}', 1)[0]
-        for marker in ('176px', 'padding: 12px', 'var(--remote-qr-shadow)', 'var(--remote-qr-bg)'):
+        self.assertIn('--remote-qr-size: 176px', css)
+        for marker in ('var(--remote-qr-size)', 'padding: 12px', 'var(--remote-qr-shadow)', 'var(--remote-qr-bg)'):
             self.assertIn(marker, card)
         self.assertNotIn('border:', card)
         self.assertNotIn('158px', css)
@@ -120,7 +122,7 @@ class RemoteDesktopPageContracts(unittest.TestCase):
     def test_offline_explorer_matches_current_sources(self):
         with tempfile.TemporaryDirectory() as folder:
             built = build_explorer(Path(folder) / 'explorer.html')
-        root = ROOT / f'ChatGPTnx-v{APP_VERSION}.html'
+        root = ROOT / f'ChatGPTnx-v{DESKTOP_VERSION}.html'
         self.assertEqual(root.read_text(encoding='utf-8'), built)
         self.assertIn(f'sourceDigest="{ui_source_digest()}"', built)
         for marker in ('请刷新后重新扫码', '配置中继地址', 'siteAddress', 'remote-address-copy'):

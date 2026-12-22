@@ -193,7 +193,7 @@ struct Size {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 struct TextureDesc {
     width: u32,
     height: u32,
@@ -221,9 +221,53 @@ pub struct Surface {
     pub bgra: Vec<u8>,
 }
 
+// Sample at pixel centres. Nearest-neighbour scaling drops strokes on
+// desktop text, in particular when reducing a HiDPI window by about 2x.
+fn scaled_pixels(surface: &Surface, width: usize, height: usize) -> Vec<u8> {
+    if (width, height) == (surface.width, surface.height) {
+        return surface.bgra.clone();
+    }
+    let axis = |i: usize, source: usize, destination: usize| {
+        let pos = ((2 * i + 1) * source * 128 / destination).saturating_sub(128);
+        let index = (pos >> 8).min(source - 1);
+        (index, (index + 1).min(source - 1), (pos & 255) as u32)
+    };
+    let columns = (0..width)
+        .map(|x| axis(x, surface.width, width))
+        .collect::<Vec<_>>();
+    let mut pixels = vec![255; width * height * 4];
+    for y in 0..height {
+        let (top, bottom, fy) = axis(y, surface.height, height);
+        let row = |j: usize| &surface.bgra[j * surface.width * 4..(j + 1) * surface.width * 4];
+        let (upper, lower) = (row(top), row(bottom));
+        for (x, &(left, right, fx)) in columns.iter().enumerate() {
+            for ch in 0..3 {
+                let sample = |r: &[u8]| {
+                    u32::from(r[left * 4 + ch]) * (256 - fx) + u32::from(r[right * 4 + ch]) * fx
+                };
+                pixels[(y * width + x) * 4 + ch] =
+                    ((sample(upper) * (256 - fy) + sample(lower) * fy + 32768) >> 16) as u8;
+            }
+        }
+    }
+    pixels
+}
+#[test]
+fn reduction_keeps_single_pixel_strokes() {
+    let surface = Surface {
+        width: 2,
+        height: 2,
+        sample_us: 0,
+        bgra: vec![
+            0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255,
+        ],
+    };
+    assert_eq!(scaled_pixels(&surface, 1, 1), [128, 128, 128, 255]);
+}
 pub struct WgcSource {
     _session: Closable,
     pool: Closable,
+    staging: Option<(TextureDesc, Com)>,
     context: Com,
     device: Com,
     target: WindowId,
@@ -290,6 +334,7 @@ impl WgcSource {
         Ok(Self {
             _session: session,
             pool,
+            staging: None,
             context,
             device,
             target,
@@ -330,7 +375,17 @@ impl CaptureSource for WgcSource {
             if frame.is_null() {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
-            let frame = Closable(Com::take(frame)?);
+            let mut frame = Closable(Com::take(frame)?);
+            // The pool has two buffers. Prefer the newest complete frame
+            // after a slow ACK, without looping against a live producer.
+            let mut newer = null_mut();
+            check(
+                com!(self.pool.0.raw(), 7, (*mut Raw) -> Hr, &mut newer),
+                "TryGetNextFrame",
+            )?;
+            if !newer.is_null() {
+                frame = Closable(Com::take(newer)?);
+            }
             check(
                 com!(frame.0.raw(), 8, (*mut Size) -> Hr, &mut size),
                 "capture content size",
@@ -360,7 +415,7 @@ impl CaptureSource for WgcSource {
             (texture, frame)
         };
         let mut desc = TextureDesc::default();
-        let mut staging = null_mut();
+        let mut resource = null_mut();
         let mut mapped = Mapped {
             data: null_mut(),
             row_pitch: 0,
@@ -383,12 +438,17 @@ impl CaptureSource for WgcSource {
             desc.bind = 0;
             desc.misc = 0;
             desc.cpu_access = 0x20000; // D3D11_CPU_ACCESS_READ
-            check(
-                com!(self.device.raw(), 5, (*const TextureDesc, Raw, *mut Raw) -> Hr,
-                &desc, null_mut(), &mut staging),
-                "CreateTexture2D",
-            )?;
-            let staging = Com::take(staging)?;
+                                       // Map is synchronous and every successful map is unmapped
+                                       // before returning. Only reuse an exact match on this device.
+            if self.staging.as_ref().is_none_or(|(key, _)| key != &desc) {
+                check(
+                    com!(self.device.raw(), 5, (*const TextureDesc, Raw, *mut Raw) -> Hr,
+                    &desc, null_mut(), &mut resource),
+                    "CreateTexture2D",
+                )?;
+                self.staging = Some((desc, Com::take(resource)?));
+            }
+            let staging = &self.staging.as_ref().unwrap().1;
             com!(self.context.raw(), 47, (Raw, Raw) -> (), staging.raw(), texture.0.raw());
             check(
                 com!(self.context.raw(), 14, (Raw, u32, u32, u32, *mut Mapped) -> Hr,
@@ -397,7 +457,7 @@ impl CaptureSource for WgcSource {
             )?;
             staging
         };
-        let (width, height) = (desc.width as usize, desc.height as usize);
+        let (width, height) = (size.width as usize, size.height as usize);
         let pitch = mapped.row_pitch as usize;
         // SAFETY: a successful read map provides height rows with the reported
         // pitch. Copy the visible bytes before unmapping the same subresource.
@@ -459,6 +519,7 @@ mod audit_capture {
         ) -> isize;
         fn DestroyWindow(window: isize) -> i32;
         fn UpdateWindow(window: isize) -> i32;
+        fn MoveWindow(window: isize, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
     }
 
     struct Window(isize);
@@ -535,5 +596,30 @@ mod audit_capture {
             jpeg.len(),
             frame.payload.len()
         );
+        // SAFETY: resize only the offscreen fixture owned by this thread.
+        assert_ne!(
+            unsafe { MoveWindow(window.0, -30000, -30000, 480, 320, 1) },
+            0
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut reopened = false;
+        loop {
+            assert!(Instant::now() < deadline, "WGC did not resume after resize");
+            // SAFETY: repaint only the fixture.
+            unsafe { UpdateWindow(window.0) };
+            match source.capture(1, 2) {
+                Ok(next) if (next.width, next.height) == (480, 320) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    drop(source);
+                    source = WgcSource::open(target).unwrap();
+                    reopened = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("resize capture: {e}"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        eprintln!("WGC resumed at 480x320, reopened={reopened}");
     }
 }

@@ -56,6 +56,10 @@ impl SwitchKind {
         }
     }
 
+    fn user_requested(self) -> bool {
+        matches!(self, Self::Manual | Self::Relay)
+    }
+
     pub fn is_automatic(self) -> bool {
         matches!(self, Self::Auto | Self::AutoLimit)
     }
@@ -1820,6 +1824,16 @@ impl<'a> AccountSwitch<'a> {
                 return Err(failure);
             }
         };
+        if desktop_was_running
+            && !request.kind.user_requested()
+            && !self
+                .process
+                .can_stop_desktop(self.store.codex_home(), self.clock.now_unix())
+        {
+            failure.code = "desktop_busy";
+            failure.message = "桌面端仍有任务运行或无法确认空闲，请待任务结束后再切换".to_owned();
+            return Err(failure);
+        }
         if let Some(automatic) = &request.automatic {
             if self.clock.now_unix() >= automatic.quota_valid_until {
                 failure.code = "quota_expired";
@@ -2140,11 +2154,12 @@ impl<'a> AccountSwitch<'a> {
             // 2. Stop desktop writers only when the desktop was already running.
             // Prove the current runtime before stopping it. Thread creation
             // metadata survives transfers between Orca and the desktop.
-            let desktop_turns = if desktop_was_running
+            let mut desktop_turns = if desktop_was_running
                 && request.task_continuation
                 && request.kind != SwitchKind::Park
             {
-                crate::desktop_resume::capture(
+                crate::desktop_resume::capture_for_switch(
+                    request.kind.user_requested(),
                     self.store,
                     self.process,
                     self.clock.now_unix(),
@@ -2206,6 +2221,17 @@ impl<'a> AccountSwitch<'a> {
                 }
             }
             if desktop_was_running {
+                if !request.kind.user_requested()
+                    && !self
+                        .process
+                        .can_stop_desktop(self.store.codex_home(), self.clock.now_unix())
+                {
+                    return Err(SwitchFailure::new(
+                        "desktop_busy",
+                        "桌面端出现新任务，已取消切换",
+                    ));
+                }
+                crate::desktop_resume::before_stop(self.store.codex_home(),&mut desktop_turns,self.clock.now_unix());
                 if let Err(error) = self.process.stop_desktop() {
                     recovery_needed = true;
                     failure_code = "stop_failed";
@@ -3022,6 +3048,12 @@ pub fn restore_projects(
     let mut rollback_failed = false;
     let result = (|| -> Result<(), SwitchFailure> {
         if desktop_was_running {
+            if !process.can_stop_desktop(store.codex_home(), clock.now_unix()) {
+                return Err(SwitchFailure::new(
+                    "desktop_busy",
+                    "桌面端仍有任务运行或无法确认空闲",
+                ));
+            }
             if let Err(error) = process.stop_desktop() {
                 recovery_needed = true;
                 return Err(SwitchFailure::new(

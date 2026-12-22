@@ -38,11 +38,7 @@ for (const name of [...assets.keys()].sort()) {
   const bytes = assets.get(name).toString('latin1').replaceAll('\r\n', '\n');
   source.update(name + '\0').update(bytes, 'latin1').update('\0');
 }
-const complete = source.digest('hex') === 'ae0511109e837f3f2940caaf9c09f1d93a8824a25b89677aba4e720d9cbee293';
-const assetError = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ChatGPTnx</title><main id="startup"><p>远控资源不完整，请稍后重试。首次连接请重新扫码。</p>
-<a href="./" style="display:inline-block;padding:14px">重新打开远控页</a></main></html>`;
+const complete = source.digest('hex') === 'fe29ecb4b978ba3d8f3a70a2c37ef698618123677cc5741f276e37bbe102e885';
 // One digest per asset generation. The page asks for `?v=` and gets its own
 // build injected here, so a phone cannot keep executing stale modules.
 const version = createHash('sha256')
@@ -173,33 +169,124 @@ function verify(req, upgrade = false) {
   if (upgrade || path.startsWith('v2/')) rate('host' + id, 12, 24);
   return { hst, p, path, cookie, name, asset, revoked };
 }
-const offline = '电脑暂时离线，请在电脑上开启远程连接。电脑恢复后本页会自动重连。';
-// The relay entry page can only navigate to a saved, same-origin slot.
-const resume = String.raw`(() => {
-  if (location.hash) return;
-  try {
-    const route = localStorage.getItem('nx-last-slot');
-    if (/^[\w-]{43}$/.test(localStorage.getItem('nx-key:' + location.origin + location.pathname))) return;
-    if (!/^\/h\/[\w-]{22}\/[\w-]{22}\/$/.test(route) || route === location.pathname) return;
-    if (/^[\w-]{43}$/.test(localStorage.getItem('nx-key:' + location.origin + route)))
-      location.replace(route);
-  } catch {}
-})();`;
-const resumeTag = '<script>' + resume + '</script>';
-const resumePolicy = "script-src 'self' 'sha256-" + createHash('sha256').update(resume).digest('base64') + "'; ";
-const landing = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ChatGPTnx</title>${resumeTag}<p>请重新扫码连接</p>`;
-// Pages wait for the PC instead of dead-ending: the phone keeps the same URL
-// and reconnects on its own once the desktop relay is back.
-const waiting = `<!doctype html><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="refresh" content="3">
-<title>ChatGPTnx</title>
-${resumeTag}
-<body style="font:14px/1.7 system-ui,sans-serif;padding:24px;background:#14161a;color:#eceff4">
-<strong>电脑暂时离线</strong>
-<p>正在等待电脑上线，本页每 3 秒自动重试；电脑开机后无需重新扫码。</p>`;
+const offline = '暂时无法连接，请检查电脑上的远程连接。';
+// Only resume saved routes on this origin. A scan fragment always takes priority.
+function reconnect() {
+  const mode = document.body.dataset.mode;
+  const slot = /^\/h\/[\w-]{22}\/[\w-]{22}\/$/;
+  let known = false;
+  if (!location.hash && mode !== 'assets') {
+    try {
+      const saved = localStorage.getItem('nx-last-slot');
+      const paired = path => /^[\w-]{43}$/.test(localStorage.getItem('nx-key:' + location.origin + path));
+      known = slot.test(location.pathname) && paired(location.pathname);
+      if (slot.test(saved) && saved !== location.pathname && !known && paired(saved))
+        return location.replace(saved);
+    } catch {}
+  }
+  if (mode === 'landing') return;
+  const retry = document.querySelector('button');
+  const title = document.querySelector('h1');
+  const message = document.querySelector('#message');
+  const status = document.querySelector('#status');
+  if (mode === 'assets') {
+    retry.onclick = () => location.reload();
+    return;
+  }
+  if (known) {
+    document.querySelector('ol').hidden = true;
+    message.textContent = '已保存配对。电脑上线后会自动连接。';
+  }
+  let timer, busy = false, left = 4;
+  function schedule() {
+    clearTimeout(timer);
+    if ((known || left) && !document.hidden) timer = setTimeout(check, left ? 3000 : 15000);
+  }
+  async function check() {
+    if (busy || document.hidden) return;
+    clearTimeout(timer);
+    busy = retry.disabled = true;
+    retry.textContent = '正在检查…';
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), 4500);
+    let network = false;
+    try {
+      const response = await fetch(location.pathname, {
+        cache: 'no-store', redirect: 'error', signal: controller.signal,
+      });
+      await response.body?.cancel();
+      if (response.ok && response.headers.get('X-NX') === '2') return location.reload();
+      if (response.status === 403) known = false;
+      if (response.status !== 503) left = 1;
+    } catch { network = true; }
+    finally { clearTimeout(deadline); }
+    busy = retry.disabled = false;
+    retry.textContent = '重新连接';
+    if (--left > 0) return schedule();
+    left = 0;
+    if (known) {
+      title.textContent = network ? '正在等待网络恢复' : '正在等待电脑上线';
+      message.textContent = '配对已保存。请确认电脑已启动 ChatGPTnx 并开启云中继。';
+      return schedule();
+    }
+    document.querySelector('ol').hidden = false;
+    title.textContent = network ? '网络连接中断' : '暂时无法恢复连接';
+    message.textContent = network ? '请检查手机网络，再试一次。' : '请确认云中继已开启。如果配对已失效，请扫描新的二维码。';
+    status.textContent = network ? '网络异常' : '未连接';
+    document.body.dataset.mode = 'paused';
+  }
+  retry.onclick = () => { left = 1; check(); };
+  document.addEventListener('visibilitychange', schedule);
+  window.addEventListener('online', () => { if (known || left) check(); });
+  schedule();
+}
+const resume = '(' + reconnect.toString().replaceAll('\r\n', '\n') + ')()';
+const resumePolicy = "script-src 'sha256-" + createHash('sha256').update(resume).digest('base64') + "'; ";
+function connectionPage(mode, status, title, message, action) {
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>ChatGPTnx · 远程连接</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f6f7;--paper:#fff;--ink:#191a1c;--sub:#60646b;--line:#e2e4e7}
+@media(prefers-color-scheme:dark){:root{--bg:#111214;--paper:#1e2023;--ink:#f5f6f7;--sub:#b6bac0;--line:#34363a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,sans-serif;min-height:100vh;min-height:100svh;display:flex;flex-direction:column;padding:calc(16px + env(safe-area-inset-top)) 20px calc(24px + env(safe-area-inset-bottom))}
+header,main{width:min(100%,400px);margin-inline:auto}
+header,span,li{display:flex;align-items:center;gap:10px}
+header{font-weight:650;font-size:17px;letter-spacing:-.4px}
+#status{margin-left:auto;color:var(--sub);font-size:13px;font-weight:500;gap:6px}
+#status:before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+[data-mode=waiting] #status:before{background:#da921c}
+main{margin-block:auto;text-align:center;padding:36px 0}
+.hero{display:block;margin:auto;width:146px;color:var(--ink)}
+h1{font-size:23px;line-height:1.35;margin:20px 0 8px;letter-spacing:-.5px}
+p{margin:0 auto;max-width:21em;color:var(--sub);text-wrap:balance}
+ol{margin:26px 0 16px;background:var(--paper);border:1px solid var(--line);border-radius:20px;padding:3px 16px;counter-reset:step;text-align:left}
+li{min-height:56px;padding:12px 0;counter-increment:step;font-size:14px}
+li+li{border-top:1px solid var(--line)}
+li:before{content:counter(step);display:grid;place-items:center;flex:none;border-radius:50%;width:24px;height:24px;background:var(--bg);font-size:13px;font-weight:600}
+button{display:block;width:100%;border:0;border-radius:16px;background:var(--ink);color:var(--bg);font:600 16px/1.4 system-ui;padding:14px;margin-top:16px;cursor:pointer}
+button:active,button:disabled{opacity:.72}
+[data-mode=waiting] circle{animation:pulse 1.5s ease-in-out infinite alternate}
+circle:nth-of-type(2){animation-delay:.25s}circle:nth-of-type(3){animation-delay:.5s}
+@keyframes pulse{from{opacity:.2}to{opacity:1}}
+@media(prefers-reduced-motion:reduce){circle{animation:none!important}}
+@media(max-height:550px){main{padding:18px 0}.hero{width:96px}h1{margin-top:10px}ol{margin-top:16px}}
+</style></head>
+<body data-mode="${mode}">
+<header><svg width="36" height="36" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="10" fill="#171717"/><path d="M6.5 22V14.2a4.8 4.8 0 0 1 9.6 0V22M20 13.6l6.4 6.4m0-6.4L20 20" fill="none" stroke="white" stroke-width="2.8" stroke-linecap="round"/></svg>ChatGPTnx<span id="status">${status}</span></header>
+<main id="startup">
+<svg class="hero" viewBox="0 0 146 76" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round">
+<rect x="4" y="16" width="62" height="42" rx="6"/><path d="M35 58v9m-13 0h26M5 49h60"/>
+<rect x="109" y="9" width="33" height="58" rx="7"/><path d="M121 60h9"/>
+<g fill="currentColor" stroke="none"><circle cx="77" cy="37" r="2.5"/><circle cx="87" cy="37" r="2.5"/><circle cx="97" cy="37" r="2.5"/></g></svg>
+<div aria-live="polite"><h1>${title}</h1><p id="message">${message}</p></div>
+${mode === 'assets' ? '' : '<ol><li>在电脑端打开「远程连接」</li><li>选择「云中继」并刷新二维码</li><li>用手机扫码，在电脑上确认配对</li></ol>'}
+${action ? '<button type="button">' + action + '</button>' : ''}</main><script>${resume}</script></body></html>`;
+}
+const landing = connectionPage('landing', '未配对', '请重新扫码连接', '使用这台手机扫描电脑上的二维码。');
+const waiting = connectionPage('waiting', '正在重连', '正在恢复连接', '正在检查原连接，稍后会自动重试。', '立即重试');
+const assetError = connectionPage('assets', '加载失败', '页面未能加载', '远程连接组件暂时不可用，请稍后重试。', '重新加载');
 function reply(res, status = 503, data = offline, type = 'text/plain', extra = {}, scripts = '') {
   if (res.destroyed || res.writableEnded) return;
   res.writeHead(status, {
@@ -262,11 +349,12 @@ async function request(req, res) {
     if (req.url === '/healthz' && req.method === 'GET') return complete ? reply(res, 200, 'ok') : reply(res, 503, 'invalid assets');
     const info = verify(req);
     if (info?.landing) return reply(res, 200, landing, 'text/html', {}, resumePolicy);
-    if (!info) return req.url.includes('/v2/') ? reply(res) : reply(res, 503, waiting, 'text/html', {}, resumePolicy);
+    if (!info) return req.method === 'GET' && /^\/h\/[\w-]{22}\/[\w-]{22}\/$/.test(req.url)
+      ? reply(res, 503, waiting, 'text/html', {}, resumePolicy) : reply(res);
     const { hst, p, path, cookie } = info;
     const file = path || 'index.html';
     if (assets.has(file) && req.method === 'GET') {
-      if (!complete) return reply(res, 503, file === 'index.html' ? assetError : '', 'text/html');
+      if (!complete) return reply(res, 503, file === 'index.html' ? assetError : '', 'text/html', {}, resumePolicy);
       if ((info.asset !== undefined || file !== 'index.html') && info.asset !== 'v=' + version)
         return reply(res, 409, '');
       return reply(
@@ -302,7 +390,10 @@ async function request(req, res) {
     hst.http++;
     requests++;
     res.once('close', () => finish(s));
-    record(hst.ws, 'http', s.id, p, path, cookie, box, (req.headers['user-agent'] || '').slice(0, 96));
+    // Android compatibility tokens can precede the platform marker by hundreds of bytes.
+    const ua = req.headers['user-agent'] || '';
+    const platform = /harmony|arkweb/i.test(ua) ? 'HarmonyOS' : /huawei/i.test(ua) ? 'Huawei' : ua.slice(0, 96);
+    record(hst.ws, 'http', s.id, p, path, cookie, box, platform);
   } catch (error) {
     if (error instanceof RateLimit) return reply(res);
     reply(res, 403, '');
@@ -525,4 +616,7 @@ setInterval(() => {
     if (now - ws.alive > 5500) ws.terminate();
     else if (ws.readyState === 1) ws.ping();
 }, 2000).unref();
-server.listen(Number(NX_PORT), NX_BIND);
+server.listen(Number(NX_PORT), NX_BIND, () => {
+  const { address, port } = server.address();
+  console.log(`Node relay listening on ${address} port ${port}`);
+});

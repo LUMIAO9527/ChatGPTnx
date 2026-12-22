@@ -322,6 +322,9 @@ impl Panel {
         }
         Ok(())
     }
+    pub fn notify(&mut self, message: &str) -> bool {
+        self.window.notify(message)
+    }
     pub fn pump(&mut self) -> Result<bool> {
         if !self.window.update() {
             return Ok(false);

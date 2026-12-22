@@ -39,7 +39,13 @@ impl Source {
     }
 }
 impl ReleaseSource for Source {
-    fn get(&self, _: &HttpRequest, _: usize, cancelled: &AtomicBool) -> Result<HttpResponse> {
+    fn get(&self, req: &HttpRequest, _: usize, cancelled: &AtomicBool) -> Result<HttpResponse> {
+        if req.url.starts_with("https://api.github.com/") {
+            assert_eq!(
+                req.url,
+                "https://api.github.com/repositories/1390625230/releases/latest"
+            );
+        }
         if self.1 {
             cancelled.store(true, Ordering::Release);
         }
@@ -51,7 +57,34 @@ impl ReleaseSource for Source {
     }
 }
 fn metadata(size: usize, hash: &str) -> HttpResponse {
-    response(200, format!(r#"{{"tag_name":"v3.0.1","draft":false,"prerelease":false,"assets":[{{"state":"uploaded","name":"ChatGPTnx.exe","size":{size},"digest":"sha256:{hash}","browser_download_url":"https://github.com/luirai/ChatGPTnx/releases/download/v3.0.1/ChatGPTnx.exe"}}]}}"#).into_bytes())
+    response(200, format!(r#"{{"url":"https://api.github.com/repos/luirai/ChatGPTnx/releases/12","tag_name":"v3.0.1","draft":false,"prerelease":false,"assets":[{{"state":"uploaded","name":"ChatGPTnx.exe","size":{size},"digest":"sha256:{hash}","browser_download_url":"https://github.com/luirai/ChatGPTnx/releases/download/v3.0.1/ChatGPTnx.exe"}}]}}"#).into_bytes())
+}
+
+#[test]
+fn renamed_repository_owner_is_bound_to_numeric_lookup() {
+    let cancel = AtomicBool::new(false);
+    let body = String::from_utf8(metadata(1024, &"a".repeat(64)).body).unwrap();
+    let check = |s: String| {
+        updater::check(
+            &Source::new(vec![response(200, s.into_bytes())]),
+            "3.0.0",
+            &cancel,
+        )
+    };
+    assert!(check(body.replace("luirai", "new-owner")).is_ok());
+    assert!(check(body.replacen("luirai", "new-owner", 1)).is_err());
+    assert!(check(body.replace("ChatGPTnx/", "other/")).is_err());
+    assert!(check(body.replace("luirai", "../other")).is_err());
+    let redirect = HttpResponse {
+        status: 302,
+        headers: vec![(
+            "Location".into(),
+            "https://api.github.com/repos/other/ChatGPTnx/releases/latest".into(),
+        )],
+        body: vec![],
+    };
+    let source = Source::new(vec![redirect, response(200, body.into_bytes())]);
+    assert!(updater::check(&source, "3.0.0", &cancel).is_err());
 }
 
 #[test]

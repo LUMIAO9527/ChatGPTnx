@@ -49,7 +49,7 @@ impl MediaBackend for Backend {
     }
 }
 impl CapturePipeline for Backend {
-    fn jpeg(&mut self, proof: Proof, now: u64, _: Tier) -> io::Result<Frame> {
+    fn jpeg(&mut self, proof: Proof, now: u64, _: Tier) -> io::Result<(Frame, [i64; 2])> {
         let mut frame = fixture_frame(proof, now, true);
         #[cfg(windows)]
         {
@@ -65,7 +65,7 @@ impl CapturePipeline for Backend {
         {
             frame.payload = vec![0xff, 0xd8, 0xff, 0xc0, 0, 8, 8, 0, 16, 0, 16, 0, 0xff, 0xd9];
         }
-        Ok(frame)
+        Ok((frame, [16, 16]))
     }
 
     fn frame(&mut self, proof: Proof, now: u64, idr: bool, _: Tier) -> io::Result<Frame> {

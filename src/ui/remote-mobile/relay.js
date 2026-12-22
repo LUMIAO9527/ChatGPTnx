@@ -129,7 +129,232 @@ export async function request(path, data, csrf, challenge) {
     clearTimeout(timer);
   }
 }
+// The relay authenticates the SDP fingerprints. Move the control lease only
+// after the desktop confirms the transfer on the ordered DTLS channel.
+let live,cloudFrames,retryAt=0,nextLane='wifi';
+export function directRequest(path,body,csrf){
+  return live?.request(path,body,csrf);
+}
+export function directLabel(){
+  return live?(live.lane==='wifi'?'局域网直连':'私网直连'):'';
+}
+function negotiate(control,csrf,retire,fail){
+  const pending=new Map();
+  let taking=false,peer,dc,timer,beat,closed=false,lane,frame,serial=0,parts=[];
+  let backup,probeTimer,changing=false,leaving=false;
+  function clearBackup(){
+    clearTimeout(probeTimer);
+    const old=backup;backup=null;
+    if(old){clearInterval(old.beat);old.pc.close()}
+  }
+  function later(){
+    clearBackup();
+    if(!closed&&live===api&&!changing)probeTimer=setTimeout(probe,30000);
+  }
+  async function probe(){
+    if(closed||live!==api||backup||changing)return;
+    try{
+      const pc=new RTCPeerConnection({iceServers:[]});
+      const b=backup={pc,lane:lane==='wifi'?'private':'wifi',id:++serial};
+      const ch=b.ch=pc.createDataChannel('nx-control-v2');
+      ch.binaryType='arraybuffer';
+      ch.onopen=()=>{
+        if(backup!==b)return;
+        clearTimeout(probeTimer);
+        b.beat=setInterval(()=>{if(ch.readyState==='open')ch.send('{"op":"beat"}')},900);
+      };
+      ch.onclose=ch.onerror=()=>{if(backup===b)later()};
+      ch.onmessage=e=>{
+        if(backup!==b)return;
+        const m=JSON.parse(text.decode(e.data));
+        if(m.op==='switch'&&!changing)retry();
+        if(m.op==='switched'&&changing){
+          clearTimeout(timer);clearInterval(b.beat);clearInterval(beat);
+          const old=peer;
+          peer=pc;dc=ch;lane=b.lane;backup=null;changing=false;
+          old?.close();
+          wire(pc,ch);
+          beat=setInterval(()=>send({op:'beat'}),900);
+          if(leaving)send({op:'control',body:{type:'leave'}});
+          frame?.close();
+          send({op:'control',body:{type:'windows'}});
+          later();
+        }
+      };
+      probeTimer=setTimeout(later,6000);
+      const offer=await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      if(backup===b)send({op:'standby',lane:b.lane,id:b.id,sdp:offer.sdp});
+    }catch{later()}
+  }
+  function stop(){
+    clearBackup();
+    clearTimeout(timer);clearInterval(beat);
+    const old=peer;peer=dc=null;old?.close();
+    if(live===api)live=null;
+    for(const item of pending.values())item.finish();
+    pending.clear();
+  }
+  function retry(){
+    if(closed||changing)return;
+    if(live===api&&backup?.ch.readyState==='open'){
+      changing=true;
+      clearInterval(beat);
+      // Keep the frame facade until the replacement can acknowledge leave.
+      // Discard incomplete bytes and never replay an input on the new route.
+      parts=[];
+      for(const item of pending.values())item.finish();
+      pending.clear();
+      timer=setTimeout(()=>{changing=false;clearBackup();retry()},2200);
+      try{backup.ch.send(JSON.stringify({op:'take',csrf}))}catch{clearBackup()}
+      return;
+    }
+    if(live===api||taking){
+      retryAt=Date.now()+3000;nextLane=lane==='wifi'?'private':'wifi';
+      api.close();fail();return;
+    }
+    stop();
+    control.send(JSON.stringify({type:'direct-stop'}));
+    timer=setTimeout(()=>start(lane==='wifi'?'private':'wifi'),lane==='wifi'?300:20000);
+  }
+  function send(msg){
+    if(changing)return;
+    try{
+      if(dc?.readyState!=='open'||dc.bufferedAmount>65536)throw Error();
+      dc.send(JSON.stringify(msg));
+    }catch{retry()}
+  }
+  function receive(bytes){
+    if(bytes[0]!==0){
+      const data=text.decode(bytes),m=JSON.parse(data);
+      if(m.op==='ready'){
+        if(live||control.readyState!==1)return retry();
+        clearTimeout(timer);
+        taking=false;live=api;
+        retire();probe();
+        cloudFrames?.close();
+        send({op:'control',body:{type:'windows'}});
+      }else if(live===api){
+        if(m.op==='standby'){
+          const b=backup;
+          if(b&&m.id===b.id){
+            if(!m.sdp)return later();
+            b.pc.setRemoteDescription({type:'answer',sdp:m.sdp}).catch(()=>{if(backup===b)later()});
+          }
+        }else if(m.op==='result'){pending.get(m.id)?.finish(m)}
+        else if(m.op==='closed'){if(frame?.id===m.id)frame.close()}
+        else {
+          if(m.type==='released'&&m.left)leaving=false;
+          control.onmessage?.({data});
+        }
+      }
+      return;
+    }
+    if(bytes.length<8||bytes.length>14007||live!==api)throw Error();
+    const id=new DataView(bytes.buffer).getUint32(3);
+    if(!frame||id!==frame.id)return;
+    if(bytes[1]!==parts.length||bytes[2]<1||bytes[2]>38)throw Error();
+    parts.push(bytes.subarray(7));
+    if(parts.length===bytes[2]){
+      const data=new Uint8Array(parts.reduce((n,p)=>n+p.length,0));
+      let at=0;
+      for(const p of parts){data.set(p,at);at+=p.length}
+      parts=[];
+      frame.onmessage?.({data:data.buffer});
+    }
+  }
+  function wire(pc,ch){
+      ch.onmessage=e=>{
+        if(pc!==peer||changing)return;
+        try{receive(new Uint8Array(e.data))}catch{retry()}
+      };
+      ch.onclose=ch.onerror=()=>{if(pc===peer)retry()};
+      pc.onconnectionstatechange=()=>{if(pc===peer&&['failed','disconnected'].includes(pc.connectionState))retry()};
+  }
+  async function start(next){
+    if(closed||peer||!window.RTCPeerConnection)return;
+    lane=next;
+    let pc;
+    try{
+      pc=peer=new RTCPeerConnection({iceServers:[]});
+      const ch=dc=pc.createDataChannel('nx-control-v2');
+      ch.binaryType='arraybuffer';
+      ch.onopen=()=>{
+        if(pc!==peer)return;
+        taking=true;send({op:'take',csrf});
+        if(pc===peer)beat=setInterval(()=>send({op:'beat'}),900);
+      };
+      wire(pc,ch);
+      timer=setTimeout(retry,5500);
+      const offer=await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      if(pc===peer)control.send(JSON.stringify({type:'direct-offer',version:2,lane,sdp:offer.sdp}));
+    }catch{if(pc===peer)retry()}
+  }
+  const api={
+    get lane(){return lane},
+    recover(){
+      if(changing)return true;
+      if(backup?.ch.readyState!=='open')return false;
+      retry();return true;
+    },
+    get taking(){return taking&&!closed},
+    answer(m){
+      if(!peer||m.lane!==lane)return;
+      if(!m.sdp)return retry();
+      const pc=peer;
+      pc.setRemoteDescription({type:'answer',sdp:m.sdp}).catch(()=>{if(peer===pc)retry()});
+    },
+    command(value){
+      const body=JSON.parse(value);
+      if(body.type==='leave')leaving=true;
+      send({op:'control',body});
+    },
+    request(path,body,csrf){
+      if(pending.size>=4)return Promise.reject(Error('请求过多'));
+      return new Promise((resolve,reject)=>{
+        const id=++serial;
+        const finish=m=>{
+          clearTimeout(timeout);pending.delete(id);
+          if(m?.code===200)resolve(m.body);
+          else reject(Error(m?.code===409?'状态已变化，请刷新':'操作结果待核实'));
+        };
+        const timeout=setTimeout(finish,6000);
+        pending.set(id,{finish});
+        send({op:'request',id,path,body,csrf});
+      });
+    },
+    frames(){
+      frame?.close();
+      let first=true;
+      const id=++serial;
+      const f=frame={id,readyState:0,
+        close(){
+          if(f.readyState===3)return;
+          f.readyState=3;
+          if(frame===f){frame=null;parts=[];if(live===api&&!first)send({op:'close',id})}
+          queueMicrotask(()=>f.onclose?.());
+        },
+        send(value){
+          if(frame!==f||live!==api)return;
+          send({op:first?'open':'frames',id,body:JSON.parse(value)});
+          first=false;
+        }
+      };
+      queueMicrotask(()=>{if(frame===f&&live===api){f.readyState=1;f.onopen?.()}});
+      return f;
+    },
+    close(){
+      closed=true;
+      if(live===api&&dc?.readyState==='open'){try{dc.send(JSON.stringify({op:'bye'}))}catch{}}
+      stop();frame?.close()
+    }
+  };
+  timer=setTimeout(()=>start(nextLane),Math.max(0,retryAt-Date.now()));
+  return api;
+}
 export function channel(path) {
+  if(path==='frames'&&live)return live.frames();
   const ws = new WebSocket(base.replace(/^https:/, 'wss:') + 'v2/' + path);
   ws.binaryType = 'arraybuffer';
   let context,
@@ -143,20 +368,28 @@ export function channel(path) {
     client.close();
     client.onerror?.();
   };
+  let direct,csrf,retired=false,waitingLeave=false;
   const client = {
     readyState: 0,
+    recoverDirect(){return retired&&direct?.recover()},
     close() {
+      direct?.close();
       client.readyState = 3;
       ws.close();
     },
     send(value) {
+      if(client.readyState!==1)return;
+      if(retired){direct.command(value);return}
+      if(path==='control'&&JSON.parse(value).type==='leave')waitingLeave=true;
+      if(direct?.taking&&ws.readyState!==1)return;
+      if(path==='control'&&tx===0&&!csrf)csrf=JSON.parse(value).csrf;
       if (++pending > 8) return fail();
       const at = Date.now();
       out = out
         .then(async () => {
           const b = await crypt('up|' + context, tx++, utf.encode(value), 'encrypt');
           pending--;
-          if (client.readyState !== 1) return;
+          if (client.readyState !== 1||retired) return;
           if (Date.now() - at > 1500 || ws.bufferedAmount > 65536) return fail();
           ws.send(b);
         })
@@ -164,11 +397,15 @@ export function channel(path) {
     },
   };
   ws.onclose = () => {
+    if(retired||direct?.taking)return;
+    if(cloudFrames===client)cloudFrames=null;
+    direct?.close();
     client.readyState = 3;
     client.onclose?.();
   };
-  ws.onerror = fail;
+  ws.onerror = ()=>{if(!retired&&!direct?.taking)fail()};
   ws.onmessage = (e) => {
+    if(retired)return;
     if (++waiting > 8) return fail();
     incoming = incoming
       .then(async () => {
@@ -178,10 +415,25 @@ export function channel(path) {
           if (e.data.byteLength !== 16) return fail();
           context = '/v2/' + path + '|' + pack(new Uint8Array(e.data));
           client.readyState = 1;
+          if(path==='frames')cloudFrames=client;
           client.onopen?.();
           return;
         }
-        const b = await crypt('down|' + context, rx++, e.data, 'decrypt');
+        const data=e.data;
+        const b = await crypt('down|' + context, rx++, data, 'decrypt');
+        if(client.readyState!==1||retired)return;
+        if(path==='control'){
+          const m=JSON.parse(text.decode(b));
+          if(m.type==='released'&&m.left)waitingLeave=false;
+          if(m.type==='direct-answer'){direct?.answer(m);return}
+          if(m.directControl===false&&direct){direct.close();direct=null}
+          if(m.directControl&&csrf&&!direct){
+            direct=negotiate(client,csrf,()=>{
+              retired=true;ws.close();
+              if(waitingLeave)direct.command('{"type":"leave"}');
+            },fail);
+          }
+        }
         if (client.readyState === 1)
           client.onmessage?.({ data: path === 'frames' ? b : text.decode(b) });
       })

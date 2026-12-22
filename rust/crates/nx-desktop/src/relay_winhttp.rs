@@ -11,6 +11,72 @@ use crate::relay_client::{authority, Wire};
 
 use crate::remote_media_channel::{ChannelLease, DeliveryPermit};
 
+pub(crate) fn probe(
+    origin: &str,
+    identity: Option<&crate::relay_client::RelayIdentity>,
+) -> Result<(), &'static str> {
+    use crate::relay_client::{encode, Client, FileCounters};
+    let mut wire = Wss::connect(origin).map_err(|error| match error.kind() {
+        io::ErrorKind::InvalidData => "检查 WSS 转发与子协议",
+        _ => "检查公网地址、证书与端口",
+    })?;
+    if let Some(id) = identity {
+        if id.origin != origin {
+            return Err("电脑登记地址不匹配");
+        }
+        let mut client = Client::new(
+            origin.into(),
+            id.host.clone(),
+            FileCounters(Default::default()),
+        );
+        client
+            .authenticate(&mut wire, &encode(&id.secret))
+            .map_err(|_| "中继未确认电脑登记")?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires explicit local deployment and matching protected credential"]
+fn registered_relay_live() {
+    use crate::relay_client::{legacy_relay, load_identity};
+    let root = std::path::PathBuf::from(std::env::var_os("NX_RELAY_FIXTURE_DATA").unwrap());
+    let (origin, _) = legacy_relay(&root).expect("registered legacy origin");
+    assert!(origin == std::env::var("NX_RELAY_FIXTURE_ORIGIN").unwrap());
+    let id = load_identity(&root, &origin).unwrap();
+    probe(&origin, Some(&id)).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    let mut task = RelayTask::start(origin, id.host, id.secret, Default::default()).unwrap();
+    let next = |task: &RelayTask| {
+        let until = std::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            if let Some(row) = task.receive() {
+                return row;
+            }
+            assert!(
+                task.alive() && std::time::Instant::now() < until,
+                "relay response unavailable"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    task.client.ready(&next(&task)).unwrap();
+    let mut mobile = crate::mobile_http::Mobile::new(crate::relay_client::entropy().unwrap());
+    mobile.enabled = true;
+    task.pair(&mut mobile, 100).unwrap();
+    let (name, card) = task.pair_ack.take().unwrap();
+    let ack = next(&task);
+    let fields = ack.as_array().unwrap();
+    assert!(fields[0].as_str() == Some("bound") && fields[1].as_str() == Some(&name));
+    assert!(card
+        .str_at("qr")
+        .unwrap()
+        .starts_with("data:image/svg+xml;base64,"));
+    let unbind = task.client.unbind(&name);
+    assert!(task.send(unbind));
+    std::thread::sleep(Duration::from_millis(200));
+}
+
 struct Outbound {
     record: Json,
     permit: Option<DeliveryPermit>,
@@ -113,6 +179,9 @@ impl RelayTask {
         now: u64,
     ) -> Result<(), crate::relay_client::Rejected> {
         use crate::relay_client::{encode, entropy, Rejected, Slot};
+        if self.renewals.len() >= 10 {
+            return Err(Rejected);
+        }
         let name = encode(&entropy::<16>()?);
         let key = entropy::<32>()?;
         let slot = Slot::new(&self.origin, &self.host, &name, key, entropy::<32>()?)?;
@@ -130,19 +199,31 @@ impl RelayTask {
                 now,
             )
             .ok_or(Rejected)?;
+        let url = format!("{base}#pair={ticket}&k={}", encode(&key));
+        let qr = crate::relay_client::pairing_qr(&url).ok_or(Rejected)?;
         self.pair_ack = Some((
             name,
             Json::object([
                 ("mode", Json::from("relay")),
-                (
-                    "url",
-                    Json::from(format!("{base}#pair={ticket}&k={}", encode(&key))),
-                ),
-                ("qr", Json::from("")),
+                ("url", Json::from(url)),
+                ("qr", Json::from(qr)),
                 ("expiresAt", Json::Int(now.saturating_add(120) as i64)),
             ]),
         ));
         Ok(())
+    }
+
+    pub fn restore_devices(&mut self, mobile: &crate::mobile_http::Mobile, now: u64) -> bool {
+        let Ok(records) = self.client.restored_bindings(mobile, now) else {
+            return false;
+        };
+        for (name, end, record) in records {
+            if !self.send(record) {
+                return false;
+            }
+            self.renewals.insert(name, end);
+        }
+        true
     }
 
     pub fn sync_slots(&mut self, mobile: &crate::mobile_http::Mobile, now: u64) -> bool {

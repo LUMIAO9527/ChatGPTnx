@@ -23,6 +23,7 @@ def run(browser,w,h):
             result=events()[n:]
             assert result and {k for k,v in result}=={kind},(w,h,result,kind)
             return result
+        p.add_init_script("sessionStorage.setItem('nx-keyboard','fallback')")
         p.goto(remote.url)
         p.click('#choices [data-target=fixture]')
         p.wait_for_selector('#keyboard:enabled')

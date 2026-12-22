@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+mod paired;
 const LIMIT: usize = 8192;
 const MAX_AGE: u64 = 400 * 86400;
 const IDLE: u64 = 30 * 86400;
@@ -225,6 +226,8 @@ struct Pending {
     approved: Option<bool>,
 }
 struct Session {
+    relay: Option<Json>,
+    saved_seen: u64,
     id: String,
     name: String,
     mode: Mode,
@@ -314,6 +317,8 @@ pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>) {
                 let title: String = entry.title.chars().take(96).collect();
                 Json::object([
                     ("id", Json::from(window_id(entry.id))),
+                    ("label", Json::from(title.as_str())),
+                    ("kind", Json::from("window")),
                     ("title", Json::from(title)),
                 ])
             })
@@ -497,6 +502,8 @@ pub trait Desktop {
     fn set_resume(&mut self, enabled: bool) -> Option<bool>;
 }
 pub struct Mobile {
+    paired: Option<paired::Store>,
+    pending_removals: BTreeMap<String, Json>,
     key: [u8; 32],
     ticket: Option<Ticket>,
     pending: BTreeMap<String, Pending>,
@@ -509,6 +516,8 @@ pub struct Mobile {
     status_revision: i64,
     media: Option<MediaChannels>,
     screen_gate: bool,
+    #[cfg(test)]
+    test_locked: bool,
 }
 impl Drop for Mobile {
     fn drop(&mut self) {
@@ -522,6 +531,8 @@ impl Mobile {
     pub fn new(key: [u8; 32]) -> Self {
         Self {
             key,
+            paired: None,
+            pending_removals: BTreeMap::new(),
             ticket: None,
             pending: BTreeMap::new(),
             attempts: BTreeMap::new(),
@@ -533,12 +544,21 @@ impl Mobile {
             status_revision: 0,
             media: None,
             screen_gate: false,
+            #[cfg(test)]
+            test_locked: false,
         }
     }
     pub fn set_media(&mut self, media: MediaChannels) {
         if let Some(current) = self.media.replace(media) {
             current.revoke();
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn awaiting_relay(&self, slot: &str, now: u64) -> bool {
+        self.ticket.as_ref().is_some_and(|t| {
+            t.mode == Mode::Relay && t.slot.as_deref() == Some(slot) && t.end > now
+        })
     }
 
     pub fn pairing(&self) -> bool {
@@ -603,6 +623,46 @@ impl Mobile {
             write: session.write,
         })
     }
+    // The encrypted relay handshake authenticated the SDP fingerprint. Only
+    // its still-live control lease may acquire a sibling frame lease.
+    pub(crate) fn direct_frames(
+        &mut self,
+        control: &ChannelAuth,
+        slot: &str,
+        now: u64,
+    ) -> Option<ChannelAuth> {
+        if !self.available() || !control.live() || !control.write {
+            return None;
+        }
+        self.expire(now);
+        let session = self.sessions.values_mut().find(|s| {
+            s.mode == Mode::Relay
+                && s.scope == slot
+                && s.write
+                && s.id == control.owner
+                && s.channels
+                    .get("control")
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|c| Arc::ptr_eq(&c, &control.lease) && c.live())
+        })?;
+        if session
+            .channels
+            .get("frames")
+            .and_then(Weak::upgrade)
+            .is_some_and(|f| f.live())
+        {
+            return None;
+        }
+        let lease = Arc::new(ChannelLease::new());
+        session.channels.insert("frames", Arc::downgrade(&lease));
+        session.seen = now;
+        Some(ChannelAuth {
+            lease,
+            owner: session.id.clone(),
+            csrf: session.csrf.clone(),
+            write: true,
+        })
+    }
     pub fn cancel(&mut self) {
         self.ticket = None;
         self.pending.clear();
@@ -613,6 +673,14 @@ impl Mobile {
             .map_or(Ok(()), |media| media.shutdown_input(deadline))
     }
 
+    pub(crate) fn revoke_route(&mut self, mode: Mode) {
+        for session in self.sessions.values_mut().filter(|s| s.mode == mode) {
+            session.revoke_channels();
+        }
+        if let Some(media) = &self.media {
+            media.revoke_expired()
+        }
+    }
     pub fn revoke_control(&mut self) {
         if let Some(media) = &self.media {
             media.revoke();
@@ -631,6 +699,10 @@ impl Mobile {
     }
 
     pub(crate) fn available(&self) -> bool {
+        #[cfg(test)]
+        if self.test_locked {
+            return false;
+        }
         self.enabled && (!self.screen_gate || crate::mobile_ws::interactive_desktop())
     }
 
@@ -705,10 +777,18 @@ impl Mobile {
                         ("id", Json::from(row.id.as_str())),
                         ("name", Json::from(row.name.as_str())),
                         ("mode", Json::from(row.mode.name())),
-                        ("live", Json::Bool(false)),
+                        (
+                            "live",
+                            Json::Bool(
+                                row.channels
+                                    .values()
+                                    .any(|c| c.upgrade().is_some_and(|lease| lease.live())),
+                            ),
+                        ),
                         ("retry", Json::Bool(false)),
                     ])
                 })
+                .chain(self.pending_removals.values().cloned())
                 .collect(),
         )
     }
@@ -720,29 +800,69 @@ impl Mobile {
         if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
             return false;
         }
-        row.name = name.into();
-        true
+        let old = std::mem::replace(&mut row.name, name.into());
+        if self.save_devices() {
+            return true;
+        }
+        if let Some(row) = self.sessions.values_mut().find(|row| row.id == id) {
+            row.name = old;
+        }
+        false
+    }
+    pub(crate) fn removal_pending(&self) -> bool {
+        !self.pending_removals.is_empty()
     }
     pub fn revoke(&mut self, id: &str) -> bool {
-        let count = self.sessions.len();
-        self.sessions.retain(|_, row| row.id != id);
-        if self.sessions.len() == count {
-            return false;
+        if self.pending_removals.contains_key(id) {
+            return self.save_devices();
         }
+        let Some(key) = self
+            .sessions
+            .iter()
+            .find_map(|(key, row)| (row.id == id).then_some(*key))
+        else {
+            return false;
+        };
         self.revoke_control();
-        true
+        let row = self.sessions.remove(&key).unwrap();
+        if self.save_devices() {
+            return true;
+        }
+        // Never restore a credential after the user has withdrawn consent.
+        // Keep only the display row for retrying a failed disk write.
+        self.pending_removals.insert(
+            id.into(),
+            Json::object([
+                ("id", Json::from(id)),
+                ("name", Json::from(row.name.as_str())),
+                ("mode", Json::from(row.mode.name())),
+                ("live", Json::Bool(false)),
+                ("retry", Json::Bool(true)),
+            ]),
+        );
+        false
     }
     fn expire(&mut self, now: u64) {
         if self.ticket.as_ref().is_some_and(|ticket| ticket.end <= now) {
             self.cancel();
         }
+        let before = self.sessions.len();
         self.sessions
             .retain(|_, row| row.end > now && now.saturating_sub(row.seen) < IDLE);
+        if before != self.sessions.len() {
+            self.save_devices();
+        }
+        self.checkpoint(now);
         if let Some(media) = &self.media {
             media.revoke_expired();
         }
     }
-    fn pair(&mut self, input: &Dispatch<'_>, now: u64) -> Response {
+    fn pair(
+        &mut self,
+        input: &Dispatch<'_>,
+        now: u64,
+        slot: Option<&crate::relay_client::Slot>,
+    ) -> Response {
         let data = input.data;
         let Some(ticket) = &self.ticket else {
             return Response::error(403);
@@ -785,8 +905,10 @@ impl Mobile {
             let name = [
                 ("iphone", "iPhone"),
                 ("ipad", "iPad"),
-                ("android", "安卓手机"),
                 ("harmony", "鸿蒙手机"),
+                ("arkweb", "鸿蒙手机"),
+                ("huawei", "华为手机"),
+                ("android", "安卓手机"),
             ]
             .into_iter()
             .find_map(|(key, name)| agent.contains(key).then_some(name))
@@ -822,9 +944,19 @@ impl Mobile {
         else {
             return Response::error(503);
         };
+        if self.sessions.len() >= 64
+            || (self.paired.is_some()
+                && input.mode == Mode::Relay
+                && !slot.is_some_and(|s| s.name() == input.scope()))
+        {
+            return Response::error(503);
+        }
+        let digest = sha256(secret.as_bytes());
         self.sessions.insert(
-            sha256(secret.as_bytes()),
+            digest,
             Session {
+                relay: slot.map(|s| s.pairing_data()),
+                saved_seen: now,
                 id,
                 name: row.name.clone(),
                 mode: input.mode,
@@ -837,6 +969,10 @@ impl Mobile {
                 channels: BTreeMap::new(),
             },
         );
+        if !self.save_devices() {
+            self.sessions.remove(&digest);
+            return Response::error(503);
+        }
         self.cancel();
         let mut response = Response::json(200, Json::object([("ok", Json::Bool(true))]));
         response.secret = Some(secret);
@@ -1063,11 +1199,46 @@ pub(crate) fn snapshot(mobile: &mut Mobile, source: &Json, now: u64) -> Json {
     result.set("revision", Json::Int(mobile.status_revision));
     result
 }
+// Session metadata only. Do not put the machine name in the public relay URL.
+fn host_label(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return "我的电脑".into();
+    }
+    let upper = name.to_ascii_uppercase();
+    if let Some(model) = upper.strip_prefix("MATEBOOK") {
+        let model = model.trim_start_matches(['-', ' ']);
+        if !model.is_empty()
+            && model.len() <= 6
+            && model.bytes().any(|c| c.is_ascii_digit())
+            && model.bytes().all(|c| c.is_ascii_alphanumeric())
+        {
+            return format!("MateBook {model}");
+        }
+    }
+    name.chars().take(63).collect()
+}
+#[test]
+fn authenticated_host_label() {
+    assert_eq!(host_label("MATEBOOKGT14"), "MateBook GT14");
+    assert_eq!(host_label("Studio-04"), "Studio-04");
+    assert_eq!(host_label(""), "我的电脑");
+}
+
 pub fn dispatch(
     mobile: &mut Mobile,
     desktop: &mut impl Desktop,
     input: Dispatch<'_>,
     now: u64,
+) -> Response {
+    dispatch_with_slot(mobile, desktop, input, now, None)
+}
+pub(crate) fn dispatch_with_slot(
+    mobile: &mut Mobile,
+    desktop: &mut impl Desktop,
+    input: Dispatch<'_>,
+    now: u64,
+    slot: Option<&crate::relay_client::Slot>,
 ) -> Response {
     let Some(post) = endpoint(input.path) else {
         return Response::error(404);
@@ -1075,16 +1246,75 @@ pub fn dispatch(
     if post != input.post {
         return Response::error(405);
     }
-    if !mobile.available() {
+    let available = mobile.available();
+    if !available && !(mobile.enabled && input.path == "/v2/session") {
         return Response::error(403);
     }
     mobile.expire(now);
     if input.path == "/v2/pair" {
-        return mobile.pair(&input, now);
+        return mobile.pair(&input, now, slot);
     }
     let Some(key) = input.secret.map(|secret| sha256(secret.as_bytes())) else {
         return Response::error(403);
     };
+    dispatch_authenticated(mobile, desktop, input, now, key, available)
+}
+
+// Direct calls cannot introduce a cookie, choose another slot or create a
+// pairing. Resolve the live channel lease back to the original session.
+pub(crate) fn direct_request(
+    mobile: &mut Mobile,
+    desktop: &mut impl Desktop,
+    auth: &ChannelAuth,
+    slot: &str,
+    msg: &Json,
+    now: u64,
+) -> Response {
+    mobile.expire(now);
+    if !mobile.available() || !auth.live() || !auth.write || !auth.verify(msg) {
+        return Response::error(403);
+    }
+    let Some(key) = mobile.sessions.iter().find_map(|(key, s)| {
+        (s.mode == Mode::Relay
+            && s.write
+            && s.scope == slot
+            && s.id == auth.owner
+            && s.channels
+                .get("control")
+                .and_then(Weak::upgrade)
+                .is_some_and(|lease| Arc::ptr_eq(&lease, &auth.lease) && lease.live()))
+        .then_some(*key)
+    }) else {
+        return Response::error(403);
+    };
+    let path = match msg.str_at("path") {
+        Some("status") => "/v2/status",
+        Some("resume/toggle") => "/v2/resume/toggle",
+        _ => return Response::error(404),
+    };
+    let input = Dispatch {
+        mode: Mode::Relay,
+        origin: "",
+        peer: slot,
+        path,
+        post: path != "/v2/status",
+        secret: None,
+        csrf: msg.str_at("csrf"),
+        ua: "",
+        data: msg.get("body").unwrap_or(&Json::Null),
+    };
+    dispatch_authenticated(mobile, desktop, input, now, key, true)
+}
+
+fn dispatch_authenticated(
+    mobile: &mut Mobile,
+    desktop: &mut impl Desktop,
+    input: Dispatch<'_>,
+    now: u64,
+    key: [u8; 32],
+    available: bool,
+) -> Response {
+    let post = input.post;
     let Some(session) = mobile
         .sessions
         .get_mut(&key)
@@ -1092,6 +1322,9 @@ pub fn dispatch(
     else {
         return Response::error(403);
     };
+    if !available {
+        return Response::error(503);
+    }
     if post
         && (!session.write
             || !input
@@ -1111,9 +1344,8 @@ pub fn dispatch(
                 ("route", Json::from(input.mode.name())),
                 (
                     "hostName",
-                    Json::from(format!(
-                        "PC-{}",
-                        hex(&hmac(&mobile.key, b"display hostname")[..4])
+                    Json::from(host_label(
+                        &std::env::var("COMPUTERNAME").unwrap_or_default(),
                     )),
                 ),
                 (
@@ -1128,7 +1360,7 @@ pub fn dispatch(
                             "multiClick",
                         ]
                         .into_iter()
-                        .map(|name| (name, Json::Bool(false))),
+                        .map(|name| (name, Json::Bool(session.write && mobile.media.is_some()))),
                     ),
                 ),
             ]),
@@ -1298,7 +1530,7 @@ pub fn handle(
     let post = request.method == "POST";
     let channel = matches!(path, "/v2/control" | "/v2/frames");
     if mode == Mode::Relay
-        || !mobile.available()
+        || !mobile.enabled
         || request.header("host") != origin.split_once("://").map(|(_, authority)| authority)
         || request
             .header("origin")
@@ -1326,6 +1558,9 @@ pub fn handle(
                     .any(|prefix| name.starts_with(prefix))
             }))
     {
+        return Response::error(403);
+    }
+    if !mobile.available() && (post || path != "/v2/session") {
         return Response::error(403);
     }
     if query.is_some() && (post || path.starts_with("/v2/")) {
@@ -1383,4 +1618,71 @@ pub fn handle(
         },
         now,
     )
+}
+
+#[test]
+fn direct_calls_require_the_original_live_write_lease() {
+    struct Stub;
+    impl Desktop for Stub {
+        fn snapshot(&mut self) -> Json {
+            Json::Null
+        }
+        fn switch(&mut self, _: &str) -> Json {
+            panic!("unexpected switch")
+        }
+        fn set_resume(&mut self, _: bool) -> Option<bool> {
+            panic!("unexpected mutation")
+        }
+    }
+    let mut mobile = Mobile::new([1; 32]);
+    mobile.enabled = true;
+    mobile.sessions.insert(
+        sha256(b"test"),
+        Session {
+            relay: None,
+            saved_seen: 100,
+            id: "phone".into(),
+            name: "fixture".into(),
+            mode: Mode::Relay,
+            csrf: "fixture".into(),
+            write: true,
+            scope: "slot".into(),
+            end: 200,
+            seen: 100,
+            results: VecDeque::new(),
+            channels: BTreeMap::new(),
+        },
+    );
+    let control = mobile
+        .reserve_channel(Mode::Relay, "slot", "test", "control", 100)
+        .unwrap();
+    let request = |m: &mut Mobile, slot: &str, csrf: &str, path: &str| {
+        direct_request(
+            m,
+            &mut Stub,
+            &control,
+            slot,
+            &Json::object([("csrf", Json::from(csrf)), ("path", Json::from(path))]),
+            100,
+        )
+        .code
+    };
+    assert_eq!(request(&mut mobile, "slot", "fixture", "status"), 200);
+    assert_eq!(request(&mut mobile, "other", "fixture", "status"), 403);
+    assert_eq!(request(&mut mobile, "slot", "bad", "resume/toggle"), 403);
+    assert_eq!(request(&mut mobile, "slot", "fixture", "pair"), 404);
+    assert!(mobile.direct_frames(&control, "other", 100).is_none());
+    let frame = mobile.direct_frames(&control, "slot", 100).unwrap();
+    assert!(mobile.direct_frames(&control, "slot", 100).is_none());
+    mobile.revoke_route(Mode::Wifi);
+    assert!(control.live() && frame.live());
+    mobile.revoke_control();
+    assert!(!frame.live());
+    assert_eq!(request(&mut mobile, "slot", "fixture", "status"), 403);
+    assert!(mobile.direct_frames(&control, "slot", 100).is_none());
+    mobile.sessions.get_mut(&sha256(b"test")).unwrap().write = false;
+    let read = mobile
+        .reserve_channel(Mode::Relay, "slot", "test", "control", 100)
+        .unwrap();
+    assert!(mobile.direct_frames(&read, "slot", 100).is_none());
 }

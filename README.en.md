@@ -26,6 +26,8 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
+<p>If version 2.3.2 or earlier rejects the release URL, quit from the system tray and replace only ChatGPTnx.exe in the original folder. Keep all other files.</p>
+
 <p>
   <img src="docs/images/badges/platform.svg" alt="Supported operating systems" height="20">
   &nbsp;
@@ -112,7 +114,7 @@ Open **Remote** on your PC and choose a route. Scan the QR code or open the copi
 | Route | Best For | Transport &amp; Security |
 | :--- | :--- | :--- |
 | **Cloud Relay (Self-Hosted)** | Access across public, campus, or cellular networks | HTTPS with end-to-end encrypted payloads ([setup guide](tools/nx-relay/README.md)) |
-| **Private network** | Both devices on the same supported virtual private network | Enable the private HTTPS service on the PC (port 10000) |
+| **Private network** | Both devices on the same supported virtual private network | Cloud pairing supports encrypted direct connections. Use manual HTTP endpoints only on trusted networks. |
 | **Wi-Fi** | Low-latency access on a trusted LAN | Plaintext local HTTP (port 8767), intended for trusted local networks only |
 
 - **Single-Window & Full-Display Control**: Switch between individual application windows or full monitors in the **window list** on your phone.

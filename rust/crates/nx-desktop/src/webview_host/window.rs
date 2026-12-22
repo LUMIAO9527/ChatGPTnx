@@ -178,7 +178,7 @@ impl Window {
                 cls: 0,
                 wnd: 0,
                 instance: module,
-                icon: null_mut(),
+                icon: shell::win32::window_icon(),
                 cursor: null_mut(),
                 background: null_mut(),
                 menu: std::ptr::null(),
@@ -312,6 +312,9 @@ impl Window {
             }
         }
     }
+    pub fn notify(&mut self, message: &str) -> bool {
+        self.tray.notify(message, "ChatGPTnx")
+    }
     pub fn update(&mut self) -> bool {
         if !messages() {
             return false;
@@ -329,6 +332,8 @@ impl Window {
         }
         if actions & READD != 0 {
             self.tray.taskbar_created();
+        } else if actions & RESTYLE != 0 {
+            self.tray.register();
         }
         if !self.tray.registered() && Instant::now() >= self.retry {
             self.tray.register();

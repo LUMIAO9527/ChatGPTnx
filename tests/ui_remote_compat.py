@@ -30,6 +30,7 @@ def check(browser, case, width=390, height=844):
         p.add_init_script('''window.WebSocket=class extends WebSocket {
             constructor(...a){super(...a);if(a[0].endsWith('/control'))window.ctl=this}
         }''')
+        p.add_init_script("sessionStorage.setItem('nx-keyboard','fallback')")
         p.goto(host.url)
         p.tap('#choices [data-target=fixture]')
         p.wait_for_selector('#pick:visible')
