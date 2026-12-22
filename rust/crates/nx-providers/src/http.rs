@@ -1,0 +1,313 @@
+#[cfg(not(windows))]
+use crate::Status;
+use std::time::{Duration, SystemTime};
+
+pub(crate) struct Route {
+    pub(crate) host: &'static str,
+    pub(crate) path: String,
+    pub(crate) github: bool,
+}
+
+pub(crate) struct Response {
+    pub(crate) status: u32,
+    pub(crate) retry_after: Option<String>,
+    pub(crate) body: Vec<u8>,
+}
+
+#[cfg(windows)]
+pub(crate) use windows::get;
+
+#[cfg(not(windows))]
+pub(crate) fn get(_: &Route, _: &str) -> Result<Response, Status> {
+    Err(Status::UnsupportedPlatform)
+}
+
+pub(crate) fn retry_after(value: Option<&str>, now: SystemTime) -> SystemTime {
+    let target = value.map(str::trim).and_then(|value| {
+        if let Ok(seconds) = value.parse::<u64>() {
+            // Saturate unrepresentable delays instead of polling ahead of the server.
+            return now
+                .checked_add(Duration::from_secs(seconds))
+                .or_else(|| now.checked_add(Duration::from_secs(3_155_760_000)));
+        }
+        #[cfg(windows)]
+        return windows::http_date(value).map(|date| date.max(now));
+        #[cfg(not(windows))]
+        None
+    });
+    target.unwrap_or_else(|| now + Duration::from_secs(60))
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::{Response, Route};
+    use crate::Status;
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    const SECURE: u32 = 0x0080_0000;
+    const NO_PROXY: u32 = 1;
+    const DISABLE_FEATURE: u32 = 63;
+    const DISABLE_COOKIES_REDIRECTS_AUTH: u32 = 1 | 2 | 4;
+    const STATUS_NUMBER: u32 = 19 | 0x2000_0000;
+    const CUSTOM_HEADER: u32 = 65535;
+    const MAX_BODY: usize = 4 * 1024 * 1024;
+    const IO_TIMEOUT_MS: i32 = 10_000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct DateFields {
+        year: u16,
+        month: u16,
+        weekday: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        millis: u16,
+    }
+
+    #[link(name = "winhttp")]
+    extern "system" {
+        fn WinHttpOpen(
+            agent: *const u16,
+            access: u32,
+            proxy: *const u16,
+            bypass: *const u16,
+            flags: u32,
+        ) -> *mut c_void;
+        fn WinHttpConnect(
+            session: *mut c_void,
+            host: *const u16,
+            port: u16,
+            reserved: u32,
+        ) -> *mut c_void;
+        fn WinHttpOpenRequest(
+            connection: *mut c_void,
+            verb: *const u16,
+            path: *const u16,
+            version: *const u16,
+            referer: *const u16,
+            accepts: *const *const u16,
+            flags: u32,
+        ) -> *mut c_void;
+        fn WinHttpSetOption(handle: *mut c_void, option: u32, value: *mut c_void, size: u32)
+            -> i32;
+        fn WinHttpSetTimeouts(
+            handle: *mut c_void,
+            resolve: i32,
+            connect: i32,
+            send: i32,
+            receive: i32,
+        ) -> i32;
+        fn WinHttpSendRequest(
+            request: *mut c_void,
+            headers: *const u16,
+            size: u32,
+            body: *mut c_void,
+            body_size: u32,
+            total_size: u32,
+            context: usize,
+        ) -> i32;
+        fn WinHttpReceiveResponse(request: *mut c_void, reserved: *mut c_void) -> i32;
+        fn WinHttpQueryHeaders(
+            request: *mut c_void,
+            level: u32,
+            name: *const u16,
+            value: *mut c_void,
+            size: *mut u32,
+            index: *mut u32,
+        ) -> i32;
+        fn WinHttpReadData(
+            request: *mut c_void,
+            buffer: *mut c_void,
+            size: u32,
+            bytes_read: *mut u32,
+        ) -> i32;
+        fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
+        fn WinHttpTimeToSystemTime(time: *const u16, date: *mut DateFields) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SystemTimeToFileTime(date: *const DateFields, ticks: *mut [u32; 2]) -> i32;
+    }
+
+    struct Handle(*mut c_void);
+
+    impl Handle {
+        fn checked(raw: *mut c_void) -> Result<Self, Status> {
+            if raw.is_null() {
+                Err(Status::Network)
+            } else {
+                Ok(Self(raw))
+            }
+        }
+    }
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: each handle represents one successful WinHTTP creation.
+            unsafe {
+                WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub(super) fn http_date(value: &str) -> Option<SystemTime> {
+        let mut date = DateFields::default();
+        let mut ticks = [0_u32; 2];
+        // SAFETY: the input is NUL-terminated and outputs match native layouts.
+        if unsafe {
+            WinHttpTimeToSystemTime(wide(value).as_ptr(), &mut date) == 0
+                || SystemTimeToFileTime(&date, &mut ticks) == 0
+        } {
+            return None;
+        }
+        let seconds = ((u64::from(ticks[1]) << 32) | u64::from(ticks[0])) / 10_000_000;
+        UNIX_EPOCH.checked_add(Duration::from_secs(seconds.saturating_sub(11_644_473_600)))
+    }
+
+    pub(crate) fn get(route: &Route, token: &str) -> Result<Response, Status> {
+        get_at(route, token, route.host, 443, SECURE)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_loopback(route: &Route, token: &str, port: u16) -> Result<Response, Status> {
+        get_at(route, token, "127.0.0.1", port, 0)
+    }
+
+    fn get_at(
+        route: &Route,
+        token: &str,
+        host: &str,
+        port: u16,
+        flags: u32,
+    ) -> Result<Response, Status> {
+        let agent = wide("ChatGPTnx");
+        let host = wide(host);
+        let path = wide(&route.path);
+        let verb = wide("GET");
+        let public_headers = if route.github {
+            "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2026-03-10"
+        } else {
+            "Accept: application/json"
+        };
+        let headers = wide(&format!(
+            "{public_headers}\r\nAuthorization: Bearer {token}\r\n"
+        ));
+        let deadline = Instant::now() + Duration::from_secs(30);
+
+        // SAFETY: string arguments are NUL-terminated buffers alive for each call.
+        // Handles stay alive in parent-to-child order. Output lengths match allocated buffers.
+        unsafe {
+            let session =
+                Handle::checked(WinHttpOpen(agent.as_ptr(), NO_PROXY, null(), null(), 0))?;
+            if WinHttpSetTimeouts(
+                session.0,
+                IO_TIMEOUT_MS,
+                IO_TIMEOUT_MS,
+                IO_TIMEOUT_MS,
+                IO_TIMEOUT_MS,
+            ) == 0
+            {
+                return Err(Status::Network);
+            }
+            let connection = Handle::checked(WinHttpConnect(session.0, host.as_ptr(), port, 0))?;
+            let request = Handle::checked(WinHttpOpenRequest(
+                connection.0,
+                verb.as_ptr(),
+                path.as_ptr(),
+                null(),
+                null(),
+                null(),
+                flags,
+            ))?;
+            let mut disabled = DISABLE_COOKIES_REDIRECTS_AUTH;
+            if WinHttpSetOption(
+                request.0,
+                DISABLE_FEATURE,
+                (&mut disabled as *mut u32).cast(),
+                4,
+            ) == 0
+                || WinHttpSendRequest(
+                    request.0,
+                    headers.as_ptr(),
+                    (headers.len() - 1) as u32,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                ) == 0
+                || WinHttpReceiveResponse(request.0, null_mut()) == 0
+            {
+                return Err(Status::Network);
+            }
+            let mut status = 0_u32;
+            let mut size = 4;
+            if WinHttpQueryHeaders(
+                request.0,
+                STATUS_NUMBER,
+                null(),
+                (&mut status as *mut u32).cast(),
+                &mut size,
+                null_mut(),
+            ) == 0
+            {
+                return Err(Status::Network);
+            }
+
+            let source = wide("Retry-After");
+            let mut value = [0_u16; 128];
+            let mut size = (value.len() * 2) as u32;
+            let retry_after = (matches!(status, 403 | 429)
+                && WinHttpQueryHeaders(
+                    request.0,
+                    CUSTOM_HEADER,
+                    source.as_ptr(),
+                    value.as_mut_ptr().cast(),
+                    &mut size,
+                    null_mut(),
+                ) != 0)
+                .then(|| String::from_utf16_lossy(&value[..size as usize / 2]));
+
+            let mut body = Vec::new();
+            if status == 200 {
+                let mut buffer = [0_u8; 8192];
+                loop {
+                    let mut read = 0;
+                    if Instant::now() >= deadline
+                        || WinHttpReadData(
+                            request.0,
+                            buffer.as_mut_ptr().cast(),
+                            buffer.len() as u32,
+                            &mut read,
+                        ) == 0
+                    {
+                        return Err(Status::Network);
+                    }
+                    if read == 0 {
+                        break;
+                    }
+                    if body.len() + read as usize > MAX_BODY {
+                        return Err(Status::InvalidResponse);
+                    }
+                    body.extend_from_slice(&buffer[..read as usize]);
+                }
+            }
+            Ok(Response {
+                status,
+                retry_after,
+                body,
+            })
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) use windows::get_loopback;
