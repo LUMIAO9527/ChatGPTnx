@@ -258,6 +258,25 @@ fn refuses_nested_source_and_target_in_both_directions() {
     assert!(!outer.join("_data").exists());
 }
 
+#[cfg(windows)]
+#[test]
+fn credential_snapshot_outranks_an_earlier_quota_only_candidate() {
+    let fixture = Fixture::new();
+    let weak = fixture.0.join("Nx");
+    let real = fixture.0.join("ChatGPTnx");
+    let new = fixture.0.join("new");
+    put(&weak, "_data/agent-quota.json", b"{}");
+    let snapshot = br#"{"tokens":{"access_token":"fixture-token"}}"#;
+    put(&real, "snapshots/nested/real.json", snapshot);
+    let candidates = [weak, real].map(legacy_profile::Candidate::discovered);
+    assert!(legacy_profile::import(&new, &candidates).unwrap());
+    assert_eq!(
+        credential::read_credential_bytes(&new.join("snapshots/nested/real.json")).unwrap(),
+        snapshot
+    );
+    assert!(!new.join("_data/agent-quota.json").exists());
+}
+
 #[test]
 fn cleans_only_generated_orphan_staging_names_even_when_target_is_initialized() {
     let fixture = Fixture::new();

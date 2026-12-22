@@ -71,7 +71,9 @@ impl Pinned {
             if !ancestor.has_root() {
                 continue;
             }
-            let handle = open(ancestor, 0)?;
+            // GENERIC_READ requests FILE_LIST_DIRECTORY, so Windows enforces
+            // the omitted FILE_SHARE_DELETE on directory opens as well.
+            let handle = open(ancestor, READ)?;
             if !handle.metadata()?.is_dir() {
                 return Err(io::ErrorKind::NotADirectory.into());
             }
@@ -89,7 +91,7 @@ impl Pinned {
     }
 
     pub(super) fn directory(path: &Path) -> io::Result<Self> {
-        let handle = Self::open(path, 0)?;
+        let handle = Self::open(path, READ)?;
         if !handle.file.metadata()?.is_dir() {
             return Err(io::ErrorKind::NotADirectory.into());
         }
@@ -230,7 +232,7 @@ mod windows {
 pub(super) fn publish(source: &Path, target: &Path, directory: bool) -> io::Result<()> {
     let target = absolute(target)?;
     let _parent = Pinned::directory(target.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-    let handle = Pinned::open(source, DELETE)?;
+    let handle = Pinned::open(source, READ | DELETE)?;
     if handle.file.metadata()?.is_dir() != directory {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -250,7 +252,7 @@ pub(super) fn publish(source: &Path, target: &Path, directory: bool) -> io::Resu
 }
 
 pub(super) fn remove_tree(path: &Path) -> io::Result<()> {
-    let handle = Pinned::open(path, DELETE)?;
+    let handle = Pinned::open(path, READ | DELETE)?;
     remove_open(path, &handle.file)
 }
 
@@ -269,7 +271,7 @@ fn remove_open(path: &Path, file: &File) -> io::Result<()> {
         for entry in fs::read_dir(path)? {
             let child = entry?.path();
             #[cfg(windows)]
-            let handle = open_no_follow(&child, DELETE)?;
+            let handle = open_no_follow(&child, READ | DELETE)?;
             #[cfg(not(windows))]
             let handle = match open_no_follow(&child, DELETE) {
                 Ok(handle) => handle,
@@ -296,15 +298,44 @@ fn remove_open(path: &Path, file: &File) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn pinned_read_prevents_replacing_file_or_parent() {
-        let root = PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| {
+    fn fixture_root() -> PathBuf {
+        PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| {
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../target")
                 .into_os_string()
         }))
         .join("tmp")
-        .join(format!("nx-pinned-{}", nx_vault::random_hex(16)));
+        .join(format!("nx-pinned-{}", nx_vault::random_hex(16)))
+    }
+
+    fn delete_open(path: &Path) -> io::Result<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(7)
+            .custom_flags(0x0200_0000) // BACKUP_SEMANTICS
+            .open(path)
+    }
+
+    #[test]
+    fn pinned_directory_denies_delete_access_for_itself_and_its_parent() {
+        let root = fixture_root();
+        let directory = root.join("parent/staged");
+        fs::create_dir_all(&directory).unwrap();
+        let pinned = Pinned::directory(&directory).unwrap();
+        for path in [&directory, &root.join("parent")] {
+            assert_eq!(delete_open(path).unwrap_err().raw_os_error(), Some(32));
+        }
+        drop(pinned);
+        for path in [&directory, &root.join("parent")] {
+            assert!(delete_open(path).is_ok());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pinned_read_prevents_replacing_file_or_parent() {
+        let root = fixture_root();
         fs::create_dir_all(root.join("original")).unwrap();
         let path = root.join("original/profile.json");
         fs::write(&path, b"original").unwrap();

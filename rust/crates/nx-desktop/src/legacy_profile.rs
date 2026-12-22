@@ -10,6 +10,7 @@ use paths::{absolute, publish, remove_tree, Pinned};
 const COMPLETE: &str = "_data/legacy-import.json";
 const PENDING: &str = "_wip/legacy-import-pending";
 const MAX_FILE: u64 = 64 * 1024 * 1024;
+const SNAPSHOT_DEPTH: usize = 5;
 const DATA_FILES: &[&str] = &[
     "state.json",
     "vault.json",
@@ -191,6 +192,43 @@ fn source_file(root: &Path, data: &Path, name: &str) -> PathBuf {
     }
 }
 
+fn has_credential_snapshot(path: &Path, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let Ok(_directory) = Pinned::directory(path) else {
+        return false;
+    };
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    entries.filter_map(Result::ok).any(|entry| {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            return false;
+        };
+        if kind.is_dir() {
+            return has_credential_snapshot(&path, depth - 1);
+        }
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            && read(&path)
+                .ok()
+                .and_then(|(raw, _)| credential::decode_credential_bytes(&raw).ok())
+                .and_then(|plain| document(&plain))
+                .is_some_and(|auth| {
+                    let populated =
+                        |value: Option<&str>| value.is_some_and(|value| !value.trim().is_empty());
+                    populated(auth.str_at("OPENAI_API_KEY"))
+                        || auth.get("tokens").is_some_and(|tokens| {
+                            ["access_token", "refresh_token", "id_token"]
+                                .iter()
+                                .any(|key| populated(tokens.str_at(key)))
+                        })
+                })
+    })
+}
+
 fn source_strength(root: &Path, data: &Path) -> u8 {
     let valid_accounts = read(&source_file(root, data, "accounts.txt"))
         .ok()
@@ -199,9 +237,11 @@ fn source_strength(root: &Path, data: &Path) -> u8 {
         || {
             let vault = data.join("vault.json");
             read(&vault).is_ok_and(|(raw, _)| {
-                nx_vault::vault::Vault::from_encrypted_bytes(&vault, &raw).is_ok()
+                nx_vault::vault::Vault::from_encrypted_bytes(&vault, &raw)
+                    .is_ok_and(|vault| !vault.is_empty())
             })
-        };
+        }
+        || has_credential_snapshot(&source_file(root, data, "snapshots"), SNAPSHOT_DEPTH);
     let valid_settings = ["state.json", "settings.json", "config.json"]
         .iter()
         .any(|name| {
@@ -224,8 +264,11 @@ fn source_strength(root: &Path, data: &Path) -> u8 {
                         })
                 })
         });
-    if valid_accounts || valid_settings {
-        return 2 + u8::from(valid_accounts && valid_settings);
+    if valid_accounts {
+        return 3 + u8::from(valid_settings);
+    }
+    if valid_settings {
+        return 2;
     }
     let anchored = ["accounts.txt", "snapshots"]
         .iter()
@@ -430,7 +473,7 @@ fn prepare(stage: &mut Stage, root: &Path, data: &Path) -> io::Result<()> {
         &source_file(root, data, "snapshots"),
         Path::new("snapshots"),
         true,
-        5,
+        SNAPSHOT_DEPTH,
     )?;
     for name in DATA_FILES
         .iter()

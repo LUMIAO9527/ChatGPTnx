@@ -177,8 +177,10 @@ impl ContinuationStore {
                             && matches!(saved.get("legacy"), Some(Json::Array(_)))
                             && saved.int_at("size").is_some();
                         if valid {
-                            if let Some(archive_hash) = saved.str_at("archive") {
-                                valid = archive_matches(folder, archive_hash, &saved);
+                            if let Some(archive_hash) = saved.get("archive") {
+                                valid = archive_hash
+                                    .as_str()
+                                    .is_some_and(|hash| archive_matches(folder, hash, &saved));
                             }
                         }
                         if valid {
@@ -675,13 +677,12 @@ fn required_keys_present(saved: &Json) -> bool {
         .all(|key| saved.contains_key(key))
 }
 
-fn import_legacy_resume(folder: &Path, path: &Path, now: f64) -> Result<Json, ContinuationError> {
+fn legacy_claims(
+    legacy: &Json,
+    now: f64,
+    mut visit: impl FnMut(&Json, f64),
+) -> Result<BTreeSet<String>, ContinuationError> {
     let malformed = || ContinuationError::store("Invalid legacy continuation record");
-    let original = folder.join("resume.json");
-    let original =
-        nx_vault::atomic::assert_safe_path(&original).map_err(ContinuationError::store)?;
-    let raw = fs::read(original).map_err(ContinuationError::store)?;
-    let legacy = Json::parse_bytes(&raw).map_err(ContinuationError::store)?;
     if legacy.as_object().is_none()
         || legacy
             .get("blocked")
@@ -704,7 +705,6 @@ fn import_legacy_resume(folder: &Path, path: &Path, now: f64) -> Result<Json, Co
             claims.insert(hash.to_owned());
         }
     }
-    let mut history = Vec::new();
     let mut add_items = |items: &Json, timestamp: f64| -> Result<(), ContinuationError> {
         for row in items.as_array().ok_or_else(malformed)? {
             if row.as_object().is_none() {
@@ -732,23 +732,7 @@ fn import_legacy_resume(folder: &Path, path: &Path, now: f64) -> Result<Json, Co
                     .ok_or_else(malformed)?;
                 claims.insert(ContinuationStore::digest_turn(turn));
             }
-            if let Some(thread) = row.str_at("thread_id").filter(|thread| !thread.is_empty()) {
-                history.push(Json::object([
-                    ("thread_id", thread.into()),
-                    ("state", "blocked".into()),
-                    ("updated_at", Json::Float(timestamp)),
-                    ("revision", nx_vault::random_hex(16).into()),
-                    (
-                        "note",
-                        if state == Some("done") {
-                            "旧版记录 · 已接续"
-                        } else {
-                            "旧版记录 · 请查看原任务"
-                        }
-                        .into(),
-                    ),
-                ]));
-            }
+            visit(row, timestamp);
         }
         Ok(())
     };
@@ -765,11 +749,43 @@ fn import_legacy_resume(folder: &Path, path: &Path, now: f64) -> Result<Json, Co
     if let Some(pending) = legacy.get("pending") {
         add_items(pending, now)?;
     }
+    Ok(claims)
+}
+
+fn import_legacy_resume(folder: &Path, path: &Path, now: f64) -> Result<Json, ContinuationError> {
+    let original = nx_vault::atomic::assert_safe_path(&folder.join("resume.json"))
+        .map_err(ContinuationError::store)?;
+    let raw = fs::read(original).map_err(ContinuationError::store)?;
+    let legacy = Json::parse_bytes(&raw).map_err(ContinuationError::store)?;
+    let mut history = Vec::new();
+    let claims = legacy_claims(&legacy, now, |row, timestamp| {
+        if let Some(thread) = row.str_at("thread_id").filter(|thread| !thread.is_empty()) {
+            history.push(Json::object([
+                ("thread_id", thread.into()),
+                ("state", "blocked".into()),
+                ("updated_at", Json::Float(timestamp)),
+                ("revision", nx_vault::random_hex(16).into()),
+                (
+                    "note",
+                    if row.str_at("state") == Some("done") {
+                        "旧版记录 · 已接续"
+                    } else {
+                        "旧版记录 · 请查看原任务"
+                    }
+                    .into(),
+                ),
+            ]));
+        }
+    })?;
     let archive = folder.join("resume.legacy.json");
     let archive = nx_vault::atomic::assert_safe_path(&archive).map_err(ContinuationError::store)?;
     match fs::read(&archive) {
         Ok(existing) if existing == raw => {}
-        Ok(_) => return Err(malformed()),
+        Ok(_) => {
+            return Err(ContinuationError::store(
+                "Invalid legacy continuation record",
+            ))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             atomic_replace(&archive, &raw, true).map_err(ContinuationError::store)?;
         }
@@ -797,26 +813,15 @@ fn archive_matches(folder: &Path, expected: &str, saved: &Json) -> bool {
     let Ok(document) = Json::parse_bytes(&archive) else {
         return false;
     };
-    let claims: Vec<&str> = match document.get("claims") {
-        None => Vec::new(),
-        Some(Json::Array(items)) => {
-            let Some(values) = items
-                .iter()
-                .map(Json::as_str)
-                .collect::<Option<Vec<&str>>>()
-            else {
-                return false;
-            };
-            values
-        }
-        Some(_) => return false,
+    let Ok(claims) = legacy_claims(&document, 0.0, |_, _| {}) else {
+        return false;
     };
-    let legacy: Vec<&str> = match saved.get("legacy").and_then(Json::as_array) {
+    let legacy: BTreeSet<&str> = match saved.get("legacy").and_then(Json::as_array) {
         Some(items) => {
             let Some(values) = items
                 .iter()
                 .map(Json::as_str)
-                .collect::<Option<Vec<&str>>>()
+                .collect::<Option<BTreeSet<&str>>>()
             else {
                 return false;
             };
@@ -824,7 +829,7 @@ fn archive_matches(folder: &Path, expected: &str, saved: &Json) -> bool {
         }
         None => return false,
     };
-    claims.iter().all(|claim| legacy.contains(claim))
+    claims.iter().all(|claim| legacy.contains(claim.as_str()))
 }
 
 /// Helper used by the scheduler when a claim reservation is refused because
