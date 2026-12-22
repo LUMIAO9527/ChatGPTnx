@@ -65,9 +65,11 @@ pub(crate) fn annex_offered(hello: &Json) -> Option<AnnexMode> {
     }
 }
 
-pub(super) fn phone_packet(frame: Frame) -> io::Result<Frame> {
-    let (width, height) = jpeg_size(&frame.payload).ok_or(ErrorKind::InvalidData)?;
-    encode_phone_packet(frame, [width.into(), height.into()], None)
+pub(super) fn phone_packet((frame, source): (Frame, [i64; 2])) -> io::Result<Frame> {
+    jpeg_size(&frame.payload).ok_or(ErrorKind::InvalidData)?;
+    // JPEG is scaled and rounded. Touch layout and hit testing must use
+    // the same capture bounds as subsequent H.264 frames.
+    encode_phone_packet(frame, source, None)
 }
 
 fn encode_phone_packet(
@@ -301,6 +303,25 @@ mod tests {
             config_rev: 2,
             is_keyframe: true,
             payload: payload.to_vec(),
+        }
+    }
+
+    #[test]
+    fn scaled_jpeg_keeps_the_same_touch_geometry_as_video() {
+        let jpeg = [
+            0xff, 0xd8, 0xff, 0xc0, 0, 8, 8, 2, 127, 3, 192, 0, 0xff, 0xd9,
+        ];
+        assert_eq!(jpeg_size(&jpeg), Some((960, 639)));
+        let source = [1236, 823];
+        let metadata = |packet: Frame| {
+            let len = u32::from_be_bytes(packet.payload[..4].try_into().unwrap()) as usize;
+            Json::parse_bytes(&packet.payload[4..4 + len]).unwrap()
+        };
+        let first = metadata(phone_packet((frame(&jpeg), source)).unwrap());
+        let video =
+            metadata(annex_packet(frame(KEY), source, [320, 240], AnnexMode::Baseline).unwrap());
+        for field in ["size", "client"] {
+            assert_eq!(first.get(field), video.get(field));
         }
     }
 

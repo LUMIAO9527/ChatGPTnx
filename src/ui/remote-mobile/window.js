@@ -199,7 +199,11 @@ export function windows(socket,command,note,requestWindows){
       if(!movement){
         // Coalesce the endpoint, but keep the position before the first sample.
         movement={before,args:extras};
-        const delay=22-(performance.now()-lastMove);
+        // The single-frame relay presents at most 18 fps. Keep the
+        // leading sample immediate and coalesce intermediate absolute
+        // positions instead of queuing stale moves ahead of taps.
+        const cadence=relay&&!rtcLive&&bound?1000/18:22;
+        const delay=cadence-(performance.now()-lastMove);
         if(delay<=0)flushMove();
         else moveTimer=setTimeout(flushMove,delay);
       }else movement.args=extras;
@@ -284,7 +288,7 @@ export function windows(socket,command,note,requestWindows){
     for(const n of receipts.keys())settle(n,false);
     if(id){attempt=null;clearFocusNotice()}
     inputAck=!!id&&receipt?.inputAck==='lease-v1';
-    lease=id;seq=moving=0;sampled=-1;
+    lease=id;seq=moving=0;sampled=-1;lastMove=-Infinity;
     screenLease=null;
     if(id&&bound&&!target&&receipt?.state==='CONTROLLING'&&receipt.windowId===active&&
        receipt.epoch===frame?.epoch&&Number.isSafeInteger(receipt.generation)){
