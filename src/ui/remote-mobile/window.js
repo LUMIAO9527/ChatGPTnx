@@ -603,6 +603,17 @@ export function windows(socket,command,note,requestWindows){
         (m.targetId!==target.targetId||m.targetRev!==target.targetRev||!lease||m.leaseId!==lease||m.generation!==control?.generation))return;
     if(m.type==='rejected'&&m.requestGeneration<control?.generation)return;
     if(m.generation<control?.generation&&['ack','rejected','obscured','acquired'].includes(m.type))return;
+    if(m.type==='rejected'&&m.error==='focus_lost'){
+      if(target||!lease||m.leaseId!==lease||m.windowId!==active||
+         m.epoch!==frame?.epoch||m.generation!==control?.generation||m.protection!==frame.protection)return;
+      setLease(null);
+      control={...m,confirm:false};
+      attempt={epoch:m.epoch,generation:m.generation,frameId:frame.frameId,retry:false};
+      retryFocus.hidden=false;
+      focusNotice='电脑已切换窗口，暂时仅查看';
+      note(focusNotice);
+      return;
+    }
     if(['ack','rejected','obscured'].includes(m.type)&&receipts.has(m.seq)){
       const p=receipts.get(m.seq);
       if(p.input&&m.type==='ack'&&m.leaseId!==lease)return;

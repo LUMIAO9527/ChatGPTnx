@@ -366,6 +366,26 @@ impl State {
                 return Err(denied.into());
             }
             active.sequence = request;
+            // A local foreground change withdraws input, not permission
+            // to keep watching this same window. Never reactivate on input.
+            if self
+                .media
+                .acquire_input(true)
+                .is_err_and(|e| e.kind() == denied)
+            {
+                active.gesture = None;
+                receipt.set("leaseId", Json::from(active.lease.take().unwrap().as_str()));
+                if let Err(error) = self.media.release_input() {
+                    self.media.revoke();
+                    return Err(error);
+                }
+                receipt.set("type", Json::from("rejected"));
+                receipt.set("seq", Json::Int(request as i64));
+                receipt.set("state", Json::from("VIEWING"));
+                receipt.set("confirm", Json::Bool(true));
+                receipt.set("error", Json::from("focus_lost"));
+                return Ok(receipt);
+            }
             let proof = Proof {
                 seq,
                 ..active.proof
