@@ -69,25 +69,23 @@ window.NXRemote = (() => {
     const sec=String(remaining%60).padStart(2,'0');
     return min+':'+sec;
   }
-  // The site is shareable; query strings, credentials and the pairing ticket
-  // in the fragment are not.
+  // Only the explicit pairing copy may include the ticket.
   function siteAddress(value, pairing = false) {
     if (!value) return '';
     try {
       const url = new URL(value);
       if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
       if (url.username || url.password) return '';
-      if (!pairing) {
-        url.search = '';
-        url.hash = '';
-      }
+      url.search = '';
+      if (!pairing) url.hash = '';
+      else if (!/^#pair=[\w-]+(?:&k=[\w-]+)?$/.test(url.hash)) return '';
       return url.href;
     } catch { return ''; }
   }
   function pairingLink() {
     const pair = state.pair;
     if (!state.enabled || !canPair() || state.pending?.length || pair?.mode!==mode ||
-        pair.expiresAt<=Date.now()/1000 || (mode==='relay' && state.relayDeviceLimit)) return '';
+        !(pair.expiresAt>Date.now()/1000) || (mode==='relay' && state.relayDeviceLimit)) return '';
     return siteAddress(pair.url,true);
   }
   // One dot state per route: green ready, amber checking, gray not ready.
@@ -166,9 +164,8 @@ window.NXRemote = (() => {
         <span class="remote-state-icon" data-tone="${symbol==='warning'?'warn':''}">${icon(symbol)}</span>
         <h3>${esc(title)}</h3>${content}
       </div>
-      <div class="remote-qr-meta" aria-hidden="true"></div>
     </div></div>
-    <div class="remote-bar remote-actions-row">${actions}</div>`;
+    <div class="remote-bar remote-actions-row remote-qr-meta">${actions}</div>`;
   }
 
   function confirmation(locked) {
@@ -176,8 +173,8 @@ window.NXRemote = (() => {
     if (!pending || !state.enabled) return '';
     const attr = 'data-device="'+esc(pending.id)+'" '+locked;
     const code = String(pending.id);
-    const half = code.length / 2;
-    const pin = half===3 || half===4 ? code.slice(0,half)+' '+code.slice(half) : code;
+    const half = Math.ceil(code.length / 2);
+    const pin = half===3 || half===4 || half===6 ? code.slice(0,half)+' '+code.slice(half) : code;
     const permission = '允许后，手机可查看并操控电脑上的窗口和整个屏幕。';
     return `<section class="remote-confirmation" role="group" aria-labelledby="remote-confirm-title">
       <h3 id="remote-confirm-title">${state.alert?'多次请求，请核对':'核对手机确认码'}</h3>
@@ -214,10 +211,13 @@ window.NXRemote = (() => {
     }
     const relay = mode==='relay';
     const settings = '<button type="button" class="remote-qr-overlay-btn" data-action="connection" data-value="'+mode+'">打开连接设置</button>';
-    if (relay && !state.relay_url && state.default_relay)
-      return panel('globe','已找到电脑登记','<p>可沿用原有的云中继</p><button type="button" class="remote-qr-overlay-btn" data-action="remote-restore">恢复中继连接</button>');
-    if (relay && !state.relay_url)
-      return panel('globe','配置中继地址','<p>请设置已登记的中继地址</p>'+settings);
+    if (relay && !state.relay_url) {
+      const restore = state.default_relay;
+      const description = restore ? '这台电脑已登记，可恢复原有连接。' : '配置中继地址后即可扫码。';
+      const action = restore ? command('恢复中继连接','restore',locked,primary)
+        : actionButton({content:'打开连接设置',action:'connection',attrs:'data-value="relay" '+locked,size:'small',...primary});
+      return panel('globe','云中继未开启','<p>'+description+'</p>',action);
+    }
     const pair = currentPair();
     const reason = state.routes?.[mode];
     if (pair || state.issuing || (relay && reason==='relay_connecting') || (locked && reason==='ready'))
@@ -241,7 +241,7 @@ window.NXRemote = (() => {
     const warn = !!pair && !expired && left<=30;
     const address = state.enabled ? siteAddress(pair?.url) : pausedAddress;
     const copyReady = Boolean(pairingLink());
-    const hint = {relay:'自托管加密中继',wifi:'HTTP 明文 · 仅限可信局域网',tailscale:state.private?'HTTP 明文 · 仅限可信私网':'需加入同一 Tailscale 私网'}[mode];
+    const hint = {relay:'加密中继',wifi:'HTTP 明文',tailscale:state.private?'HTTP 明文':'Tailscale'}[mode];
     let overlay = confirmation(locked);
     if (!state.enabled) overlay = `
       ${icon('pause')}<strong>远程连接已暂停</strong>
@@ -263,21 +263,18 @@ window.NXRemote = (() => {
         <div class="remote-qr-slot">${qr?`<img class="remote-qr-image" alt="配对二维码" src="${esc(qr)}">`:''}</div>
         <div class="remote-qr-overlay" role="status" data-active="${!!overlay}" aria-hidden="${!overlay}">${overlay}</div>
       </div>
-      ${limit?'<div class="remote-qr-meta" aria-hidden="true"></div>':`<div class="remote-qr-meta">
-        <span class="remote-qr-hint" data-tone="${mode==='wifi'?'warn':''}">${hint}</span>
+    </div></div>
+      ${limit?'<div class="remote-bar remote-actions-row remote-qr-meta"></div>':`<div class="remote-bar remote-qr-meta remote-pair-tools">
+        <button type="button" class="remote-address" data-action="remote-copy" data-key="${expired?'expired':address||'empty'}"
+          aria-label="${address?'复制配对链接 '+esc(address):'复制配对链接'}"${address?` title="${esc(address)}"`:''} ${address&&copyReady&&!expired&&!failed?locked:'disabled'}${address?'':' data-empty'}>
+          <span class="remote-copy-heading"><span class="remote-address-copy" aria-hidden="true">${icon('copy')}复制配对链接</span><span class="remote-qr-hint" data-tone="${mode==='wifi'?'warn':''}">${hint}</span></span>
+          <span class="remote-address-text">${esc(address)}</span>
+        </button>
         <span class="remote-qr-timer" data-warn="${warn}">
           <span data-remote-seconds aria-label="配对码有效时间"${!pair||failed?' hidden':''}>${secondsText(left)}</span>
           <button type="button" class="remote-refresh-btn" data-action="remote-pair" aria-label="刷新二维码" ${pair?locked:'disabled'}>${icon('refresh')}</button>
         </span>
-      </div>`}</div></div>
-      ${limit?'<div class="remote-bar remote-actions-row"></div>':`<div class="remote-bar">
-        <button type="button" class="remote-address" data-action="remote-copy" data-key="${expired?'expired':address||'empty'}"
-          aria-label="${address?'复制网址 '+esc(address):'复制网址'}"${address?` title="${esc(address)}"`:''} ${address&&state.enabled&&!expired&&!failed?locked:'disabled'}${address?'':' data-empty'}>
-          <span class="remote-address-text">${esc(address)}</span>
-          <span class="remote-address-copy" aria-hidden="true">${icon('copy')}</span>
-        </button>
-      </div>
-      ${command('复制配对链接','copy-pair', 'data-key="'+(copyReady?'available':'unavailable')+'" '+(copyReady?locked:'disabled'), {className:'remote-pair-link'})}`}`;
+      </div>`}`;
   }
 
   function newlyPaired(previous, next) {
@@ -419,15 +416,9 @@ window.NXRemote = (() => {
       root.querySelector('#remote-devices-title')?.focus();
       return;
     }
-    if (action==='copy-pair') {
+    if (action==='copy') {
       const link = pairingLink();
       if (link) await ctx.copy(button,link);
-      return;
-    }
-    if (action==='copy') {
-      const pair = currentPair();
-      const address = siteAddress(pair?.url);
-      if (pair?.expiresAt > Date.now()/1000 && address) await ctx.copy(button,address);
       return;
     }
     if (action==='rename' || action==='revoke' || action==='cancel') {

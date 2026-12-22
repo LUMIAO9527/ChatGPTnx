@@ -94,7 +94,7 @@ def connection_checks(engine,palette,material='glass'):
 
 
 def configure_cloud(page):
-    page.click('.remote-stage [data-action=connection]')
+    page.click('.remote-actions-row [data-action=connection]')
     page.click('.connection-page [data-value=custom]')
     page.fill('[data-connection=url]','https://relay.example.com')
     page.click('.sheet-foot [data-value=save]')
@@ -115,6 +115,7 @@ CASES = [
         return {...await real(method,action,payload),default_relay:true,using_default:restored};
       };
       const box=()=>document.querySelector('.remote-qr-card').getBoundingClientRect();
+      await wait(450);
       const initial=box();
       document.querySelector('[data-value="relay"]').click();await wait(220);
       const restore=box();
@@ -255,6 +256,10 @@ CASES = [
           const {x,y,width,height}=e.getBoundingClientRect();
           return [x,y,width,height].map(v=>Math.round(v*devicePixelRatio));
         });
+        const qr=document.querySelector('.remote-qr-card').getBoundingClientRect();
+        const bar=document.querySelector('.remote-bar').getBoundingClientRect();
+        const list=document.querySelector('.remote-devices').getBoundingClientRect();
+        if(bar.top-qr.bottom>12||list.top-bar.bottom>12)heights.add('unexpected empty row');
         heights.add(dimensions.join('/'));
         if(!done)requestAnimationFrame(sample);
       }
@@ -275,12 +280,13 @@ CASES = [
     ('remote/relay-setup-then-full-width-address', 'open=remote', r'''async () => {
       const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
       document.querySelector('[data-value="relay"]').click();await wait(120);
-      if(!document.querySelector('.remote-glass-panel').innerText.includes('打开连接设置'))return false;
+      if(!document.querySelector('.remote-glass-panel').innerText.includes('云中继未开启')
+        || !document.querySelector('.remote-actions-row [data-action=connection][data-value=relay]')?.innerText.includes('打开连接设置'))return false;
       await NXDemo.call('remote_connection','configure-relay',{relay_url:'https://relay.example.com'});
       document.querySelector('[data-value="wifi"]').click();await wait(160);
       document.querySelector('[data-value="relay"]').click();await wait(260);
       const before=document.querySelector('.remote-address-text').textContent;
-      const address=document.querySelector('.remote-address');
+      const address=document.querySelector('.remote-bar');
       return before==='https://relay.example.com/h/demo-host/demo-slot/'
         && !document.querySelector('.remote-bar [data-action="remote-config"]')
         && address.offsetWidth===document.querySelector('.remote-routes').offsetWidth
@@ -471,11 +477,12 @@ CASES = [
         && recovered && countdownBack && pairs.length===2 && pairs.join(',')==='wifi,wifi'
         && card.height>0 && Math.abs(document.querySelector('.remote-bar').getBoundingClientRect().width-284)<.5;
     }'''),
-    ('remote/address-box-copies-full-site-without-ticket', 'open=remote',
+    ('remote/address-box-copies-link-only-on-explicit-action', 'open=remote',
      'Object.defineProperty(navigator, "clipboard", {value: {writeText: async () => {}}, configurable: true});',
      r'''async () => {
       const wait=ms=>new Promise(r=>setTimeout(r,ms));
       await wait(60);
+      await wait(420);
       const copied=[];
       Object.defineProperty(navigator,'clipboard',{configurable:true,
         value:{writeText:async value=>{copied.push(value);}}});
@@ -494,12 +501,12 @@ CASES = [
       const after=box.getBoundingClientRect().toJSON();
       return shown==='https://remote.example.invalid/'
         && box.title===shown
-        && Math.abs(before.width-cardRect.width)<.5 && Math.abs(before.left-cardRect.left)<.5
+        && Math.abs(document.querySelector('.remote-bar').getBoundingClientRect().width-cardRect.width)<.5 && Math.abs(before.left-cardRect.left)<.5
         && before.top>=cardRect.bottom
-        && copied.length===2 && copied.every(value=>value===shown&&!value.includes('#pair')&&!value.includes('k='))
+        && copied.length===2 && copied.every(value=>value===shown+'#pair=demo-pair-ticket&k=demo-slot-key') && !box.outerHTML.includes('demo-slot-key')
         && showed && JSON.stringify(before)===JSON.stringify(during) && JSON.stringify(before)===JSON.stringify(after);
     }'''),
-    ('remote/long-relay-address-fits-and-copies-whole-site-without-ticket', 'open=remote',
+    ('remote/long-relay-address-keeps-secrets-off-screen', 'open=remote',
      'Object.defineProperty(navigator, "clipboard", {value: {writeText: async () => {}}, configurable: true});',
      r'''async () => {
       const wait=ms=>new Promise(r=>setTimeout(r,ms));
@@ -520,12 +527,12 @@ CASES = [
       const card=document.querySelector('.remote-qr-card'),body=document.querySelector('.sheet-body');
       const shown=text.textContent;
       const clipped=text.scrollWidth>text.clientWidth&&box.scrollWidth<=box.clientWidth+1
-        && Math.abs(box.getBoundingClientRect().width-284)<.5
+        && Math.abs(box.closest('.remote-bar').getBoundingClientRect().width-284)<.5
         && body.scrollWidth<=body.clientWidth+1;
       box.click();await wait(100);
       NXDemo.call=real;
       return shown===expected && clipped && box.title===expected
-        && copied.length===1 && copied[0]===expected
+        && copied.length===1 && copied[0]===long
         && !box.title.includes('#pair')&&!box.title.includes('secret');
     }'''),
     ('remote/address-box-strips-query-and-rejects-userinfo-scheme-empty', 'open=remote',
@@ -572,14 +579,14 @@ CASES = [
         const title=box?.getAttribute('title')||'';
         const key=box?.dataset.key||'';
         const attrsOk=expected
-          ? text===expected&&title===expected&&label==='复制网址 '+expected&&key===expected
+          ? text===expected&&title===expected&&label==='复制配对链接 '+expected&&key===expected
             &&!title.includes('secret')&&!title.includes('token')&&!label.includes('secret')
             &&!text.includes('secret')&&!text.includes('token')&&!box.hasAttribute('data-empty')
-          : text===''&&!box?.hasAttribute('title')&&label==='复制网址'&&key==='empty'&&box?.hasAttribute('data-empty');
+          : text===''&&!box?.hasAttribute('title')&&label==='复制配对链接'&&key==='empty'&&box?.hasAttribute('data-empty');
         box?.click();await wait(40);
         box?.querySelector('.remote-address-copy')?.click();await wait(50);
         const clicksOk=expected
-          ? copied.length===2&&copied.every(v=>v===expected&&!v.includes('secret')&&!v.includes('token')&&!v.includes('#pair'))
+          ? copied.length===2&&copied.every(v=>v===expected+new URL(value).hash&&!v.includes('token='))
           : copied.length===0;
         if(!attrsOk||!clicksOk)failures.push(JSON.stringify({value,expected,text,label,title,key,copied:[...copied]}));
         if(expected)for(let i=0;i<40&&document.querySelector('.remote-address')?.classList.contains('has-feedback');i++)await wait(50);
@@ -778,7 +785,8 @@ def panel_fits(metrics, width, height):
     return (metrics['overflow'] <= 0
             and all(abs(row['width']-(width-28)) < .5 and abs(row['left']-14) < .5
                     and row['bottom'] <= height for row in metrics['rows'])
-            and metrics['rows'][0]['height'] == 36 and metrics['rows'][-1]['height'] == 36
+            and metrics['rows'][0]['height'] == 36 and metrics['rows'][-1]['height'] == 44
+            and abs(metrics['rows'][-1]['top'] - metrics['card']['bottom'] - 10) < .5
             and metrics['card']['width'] == metrics['card']['height'] == 176
             and metrics['slot']['width'] == metrics['slot']['height'] == 152)
 
@@ -825,7 +833,8 @@ def pairing_link_and_device_cap(browser, out):
           Object.defineProperty(navigator, 'clipboard', {configurable:true,
             value:{writeText:async value=>copied.push(value)}});
         }''')
-        copy = page.locator('[data-action=remote-copy-pair]')
+        assert page.locator('.remote-pair-link,[data-action=remote-copy-pair]').count()==0
+        copy = page.locator('[data-action=remote-copy]')
         copy.click()
         assert page.evaluate('copied') == [
             'https://remote.example.invalid/#pair=demo-pair-ticket&k=demo-slot-key']

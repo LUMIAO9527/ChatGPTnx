@@ -514,26 +514,17 @@ html,body,:root[data-appearance="dark"] body {background:var(--bg)}
 #panel .pool-item {padding-block:7px}
 #panel .q-stack {gap:8px}
 
-:root[data-appearance="light"] .shell,:root[data-appearance="light"] .console-shell {
-    color: #141923;
-    background:
-      radial-gradient(ellipse 95% 58% at 12% 6%, rgba(164, 198, 248, 0.72) 0%, transparent 58%),
-      radial-gradient(ellipse 85% 56% at 92% 28%, rgba(196, 186, 244, 0.60) 0%, transparent 56%),
-      radial-gradient(ellipse 95% 60% at 50% 94%, rgba(154, 192, 242, 0.62) 0%, transparent 60%),
-      linear-gradient(172deg, #dbe6f6 0%, #e7eef9 48%, #d4e0f2 100%);
-  }
-
-:root[data-appearance="dark"] .shell,:root[data-appearance="dark"] .console-shell {
-    color: #f2f6fc;
-    background:
-      radial-gradient(ellipse 95% 52% at 14% 8%, rgba(74, 122, 188, 0.34) 0%, transparent 56%),
-      radial-gradient(ellipse 85% 52% at 90% 34%, rgba(108, 86, 168, 0.28) 0%, transparent 56%),
-      radial-gradient(ellipse 95% 58% at 50% 94%, rgba(62, 114, 178, 0.30) 0%, transparent 62%),
-      linear-gradient(172deg, #141a24 0%, #19202d 50%, #131923 100%);
-  }
+:root[data-appearance="light"] :is(.shell,.console-shell) {
+  color: #17191c;
+  background: linear-gradient(162deg, #f9fafb, #eef1f3 55%, #e7ebee);
+}
+:root[data-appearance="dark"] :is(.shell,.console-shell) {
+  color: #f4f5f6;
+  background: linear-gradient(162deg, #202225, #151719 55%, #101113);
+}
 
 :root {--glass-bg:#ffffff65;--rim:#ffffffbe;--chip:#ffffff80;--contrast:#171b24;--paper:#fff;--fog:#f2f7ffd9}
-:root[data-appearance=dark] {--glass-bg:#91b1ec17;--rim:#ffffff24;--chip:#d4e7ff19;--contrast:#eff5ff;--paper:#141923;--fog:#202c40ed}
+:root[data-appearance=dark] {--glass-bg:#ffffff12;--rim:#ffffff24;--chip:#ffffff17;--contrast:#eff5ff;--paper:#141923;--fog:#202c40ed}
 [data-appearance=dark] .nx-mark rect {fill:#fff}
 [data-appearance=dark] .nx-mark g {stroke:#171717}
 .hub-brand {flex:1}
@@ -561,7 +552,7 @@ html,body,:root[data-appearance="dark"] body {background:var(--bg)}
 .c-target {flex:1;height:100%}
 .c-stop-btn {background:var(--chip);color:inherit}
 .c-main {flex:1;display:grid;grid-template-rows:minmax(0,1fr) 16px 42px var(--deck);transition:grid-template-rows .25s}
-.stage {min-height:0;border-radius:17px;background:#111b2b14;border:1px solid var(--rim)}
+.stage {min-height:0;border-radius:17px;background:#111b2b14;box-shadow:inset 0 0 0 1px var(--rim)}
 @container (orientation: portrait) {
   .c-main {grid-template-rows:minmax(0,max-content) 16px 42px minmax(var(--deck),1fr)}
   .stage {width:100%;max-height:100%;aspect-ratio:var(--frame-ratio,16 / 9)}
@@ -710,14 +701,19 @@ html,body,:root[data-appearance="dark"] body {background:var(--bg)}
 .nx-mark {border-radius:11px;box-shadow:0 6px 18px #0f192d29}
 #link.live {color:var(--muted)}
 #link.live .dot {box-shadow:0 0 0 2.5px #1fa36038}
-:root[data-appearance=light] #hubShell {
-    background:
-      radial-gradient(ellipse 96% 58% at 10% 4%, rgba(162, 198, 248, 0.78) 0%, transparent 56%),
-      radial-gradient(ellipse 84% 54% at 92% 20%, rgba(196, 186, 244, 0.62) 0%, transparent 56%),
-      radial-gradient(ellipse 92% 60% at 16% 84%, rgba(152, 190, 242, 0.58) 0%, transparent 60%),
-      radial-gradient(ellipse 82% 54% at 88% 92%, rgba(224, 212, 246, 0.56) 0%, transparent 58%),
-      linear-gradient(168deg, #dbe6f6 0%, #e8effa 48%, #d6e1f3 100%);
+#hubShell:has(#stateCard[data-pairing]) #home {visibility:hidden}
+#stateCard[data-pairing] {
+  flex-direction: column; gap: 12px; text-align: center; align-self: center;
+  width: calc(100% - 2 * var(--edge)); max-width: 400px; padding: 26px 16px;
+  margin: clamp(24px, 12vh, 112px) auto 12px; border-radius: 22px;
 }
+#stateCard[data-pairing] #stateText {display:grid;gap:12px;justify-items:center}
+#stateText .pair-code {
+  font: 650 clamp(18px, 6vw, 25px)/1.5 var(--font-mono);
+  letter-spacing:.045em; white-space:nowrap; padding:7px 14px;
+  border-radius:12px; background:var(--surface-2);
+}
+#stateText .pair-hint {font-size:13px;line-height:1.65;color:var(--muted);max-width:20em;text-wrap:balance}
   .device-title-row { display: flex; align-items: center; gap: 7px; }
   .perm-pill {
     display: inline-flex; align-items: center;

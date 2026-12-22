@@ -294,10 +294,27 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden)hide();else
 async function start(){
   if(ticket){
     const proof=await api('pair',{ticket});
-    note('确认码 '+proof.id+' · 请在电脑上核对并允许连接',true);
-    while(true){
-      await new Promise(r=>setTimeout(r,900));
-      if((await api('pair',proof)).ok)break;
+    const card=$('#stateCard'),text=$('#stateText'),label=$('#link span:last-child');
+    note('核对确认码',true);
+    card.dataset.pairing='';
+    label.textContent='等待确认';
+    const code=document.createElement('strong'),hint=document.createElement('span');
+    code.className='pair-code';
+    const id=String(proof.id),split=Math.ceil(id.length/2);
+    code.textContent=id.slice(0,split)+' '+id.slice(split);
+    hint.className='pair-hint';
+    hint.textContent='打开电脑端「远程连接」，确认两端号码一致后，点击「允许」。';
+    text.append(code,hint);
+    try {
+      while(true){
+        await new Promise(r=>setTimeout(r,900));
+        if((await api('pair',proof)).ok)break;
+      }
+      note('配对成功，正在连接电脑…',true);
+      label.textContent='连接中';
+    } finally {
+      delete card.dataset.pairing;
+      code.remove();hint.remove();
     }
   }
   if(relay){ticket=null;return recover()}

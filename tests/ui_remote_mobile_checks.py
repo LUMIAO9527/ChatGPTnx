@@ -57,6 +57,23 @@ def canvas_boundaries(page):
     assert page.evaluate('blank()'), 'revocation left pixels in the hidden canvas'
 
 
+def pairing_card(browser,theme):
+    with fixture(False) as remote:
+        page=browser.new_page(viewport=dict(width=320,height=640),color_scheme=theme)
+        try:
+            page.route('**/v2/pair',lambda route: route.fulfill(
+                status=202,headers={'X-NX':'2'},json={'id':'NX1234ABCDE','proof':'fixture'}))
+            page.goto(remote.url)
+            code=page.locator('.pair-code')
+            code.wait_for(timeout=4000)
+            assert code.inner_text()=='NX1234 ABCDE'
+            assert page.is_hidden('#home')
+            assert code.evaluate('(el)=>el.scrollWidth<=el.clientWidth && el.parentElement.scrollWidth<=el.parentElement.clientWidth')
+            assert not page.evaluate('location.hash')
+        finally:
+            page.close()
+
+
 def mobile(browser,theme,out):
     with fixture(True) as remote:
         page=browser.new_page(viewport=dict(width=390,height=844),color_scheme=theme,has_touch=True)
@@ -276,5 +293,6 @@ if __name__=='__main__':
     out.mkdir(parents=True,exist_ok=True)
     with browser_session(Path(sys.argv[1])) as browser:
         for theme in ('light','dark'):
+            pairing_card(browser,theme)
             mobile(browser,theme,out)
             print(theme,'passed')

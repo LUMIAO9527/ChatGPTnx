@@ -29,7 +29,7 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         for marker in ('remote-scrim', 'aria-modal="true"', 'remote-sharing-bar', 'remote-gear-btn', 'remote-devices-open', 'remote-devices-close', 'viewingDevices', 'remote-session', 'remote-desktop', 'remote-qr-badge'):
             self.assertNotIn(marker, source)
 
-    def test_address_box_shows_and_copies_site_url_without_pairing_ticket(self):
+    def test_single_pair_copy_keeps_ticket_out_of_display(self):
         source = (ROOT / 'src/ui/views/remote.js').read_text(encoding='utf-8')
         for marker in (
             'function siteAddress(value, pairing = false) {',
@@ -38,13 +38,14 @@ class RemoteDesktopPageContracts(unittest.TestCase):
             "url.search = '';",
             'url.hash = \'\';',
             'return url.href;',
-            'const address = siteAddress(pair?.url);',
-            'await ctx.copy(button,address);',
+            'const link = pairingLink();',
+            'await ctx.copy(button,link);',
             '<button type="button" class="remote-address" data-action="remote-copy"',
             '<span class="remote-address-text">${esc(address)}</span>',
-            '<span class="remote-address-copy" aria-hidden="true">${icon(\'copy\')}</span>',
+            '<span class="remote-address-copy" aria-hidden="true">${icon(\'copy\')}复制配对链接</span>',
         ):
             self.assertIn(marker, source)
+        self.assertNotIn('copy-pair', source)
         self.assertNotIn('ctx.copy(button,pair.url)', source)
         self.assertNotIn('new URL(pair.url).host', source)
         self.assertNotIn("document.querySelector('.remote-address')", source)

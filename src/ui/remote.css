@@ -108,7 +108,7 @@
 
 /* 4.5 核心展台 (.remote-stage)：居中，承载二维码 / 中继配置 / 异常 / 暂停 */
 .remote-stage {
-  flex: none; padding-block: 6px;
+  flex: none; padding-block: 3px 0;
   display: flex; flex-direction: column;
   align-items: center; justify-content: center;
   position: relative;
@@ -176,24 +176,15 @@
 .remote-qr-overlay-btn:hover { opacity: .88; }
 .remote-qr-overlay-btn .icon { width: 13px; height: 13px; }
 
-/* 二维码下方极简元信息行（路由语义提示 + 倒计时 + 刷新） */
-.remote-qr-meta {
-  margin-top: 10px;
-  width: 100%; max-width: 260px; height: 22px;
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  font-size: var(--font-small); color: var(--muted);
-}
-.remote-qr-hint {
-  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  display: inline-flex; align-items: center; gap: 5px;
-}
+/* Pairing and setup use the same single row below the card. */
+.remote-qr-meta { font-size: var(--font-small); color: var(--muted); }
+.remote-copy-heading { display:flex; gap:8px; align-items:center; min-width:0; }
+.remote-qr-hint { font-size:var(--font-small); color:var(--muted); white-space:nowrap; }
 .remote-qr-hint[data-tone="warn"] { color: var(--remote-warn); }
 .remote-qr-timer {
-  flex: none; display: inline-flex; align-items: center; gap: 4px;
-  width: 62px; justify-content: flex-end; font-variant-numeric: tabular-nums;
+  flex:none; display:flex; align-items:center; justify-content:flex-end;
+  width:80px; gap:6px; font-variant-numeric:tabular-nums; border-left:1px solid var(--line);
 }
-[data-remote-seconds] { width: 36px; text-align: right; }
-:root[data-motion="on"] #app :is(.remote-refresh-btn, .remote-address) { --nx-press-scale: 1; }
 .remote-qr-timer[data-warn="true"] { color: var(--remote-warn); font-weight: 600; }
 button.remote-refresh-btn {
   --interaction-shadow: none;
@@ -228,7 +219,7 @@ button.remote-refresh-btn {
 }
 .remote-confirmation h3 { margin: 0; font-size: 13px; line-height: 18px; font-weight: 600; }
 .remote-confirmation .remote-pin-code {
-  font: 700 25px/32px Consolas, ui-monospace, monospace;
+  font: 700 18px/32px Consolas, ui-monospace, monospace;
   white-space: nowrap; color: #111318;
 }
 .remote-pin-source { font-size: 12px; line-height: 16px; color: #50545c; }
@@ -250,38 +241,32 @@ button.remote-refresh-btn {
 .remote-field:focus { border-color: var(--ink); }
 .remote-actions-row {
   width: 100%; display: flex; gap: 8px;
-  /* Reserve the copy-link row and its gap even before a ticket exists. */
-  margin-bottom: calc(var(--control-size-small) + 10px);
 }
 /* 4.6 全宽网址复制条 (284px 严格对齐) */
 .remote-bar {
   display: flex; align-items: center; gap: 6px;
-  height: 36px; min-height: 36px; flex-shrink: 0;
+  height:44px; min-height:44px; flex-shrink:0;
+}
+.remote-pair-tools {
+  border-radius:16.5px; padding-right:6px; background:var(--surface);
+  box-shadow:inset 0 0 0 1px var(--glass-card-edge);
 }
 .remote-address {
-  flex: 1; min-width: 0; height: 36px;
-  display: flex; align-items: center; gap: 8px;
-  padding: 0 6px 0 12px;
-  border-radius: 13.5px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  box-shadow: inset 0 0 0 1px var(--glass-card-edge);
-  color: var(--muted); text-align: left;
+  flex:1; min-width:0; height:100%; display:grid; grid-template-columns:minmax(0,1fr);
+  align-content:center; gap:2px; padding:0 8px 0 12px; border-radius:16.5px;
+  background:transparent; color:var(--muted); text-align:left;
 }
-.remote-address:hover:not(:disabled) {
-  color: var(--ink); box-shadow: var(--shadow-selected), inset 0 0 0 1px var(--glass-card-edge);
-}
+.remote-address:hover:not(:disabled) { background:var(--surface-2); }
 .remote-address-text {
-  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  font-size: var(--font-small); line-height: 1.3;
+  min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+  font-size:var(--font-small); line-height:1.3;
 }
 .remote-address-copy {
-  width: 24px; height: 24px; border-radius: 8px; flex: 0 0 24px;
-  display: grid; place-items: center; color: var(--ink); opacity: .7;
+  display:inline-flex; align-items:center; gap:5px; white-space:nowrap;
+  font-size:var(--font-body); font-weight:550; color:var(--ink);
 }
-.remote-address:hover:not(:disabled) .remote-address-copy { opacity: 1; }
 .remote-address-copy .icon { width: 14px; height: 14px; }
-.remote-pair-link { align-self: flex-start; }
+
 
 /* 4.7 已配对设备随整页滚动 */
 /* Keep the scroll range stable as the last two rows are removed. */
@@ -302,7 +287,7 @@ button.remote-refresh-btn {
 
 .remote-device, .remote-device-copy { display:flex; align-items:center; min-width:0; gap:8px; }
 .remote-device { flex:none; }
-.remote-actions-row .control { flex:1; --control-size:32px; }
+.remote-actions-row .control { flex:1; --control-size:44px; }
 .remote-actions-row .control:not(.primary) { background:var(--surface-2); border:1px solid var(--line); }
 .remote-pin-source .segment-dot { margin-right:5px; vertical-align:middle; }
 .remote-pin-source { display:block; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
