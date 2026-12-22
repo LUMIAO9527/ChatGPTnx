@@ -405,6 +405,7 @@ pub struct Service {
     mobile_relay: String,
     default_relay: String,
     preferred_route: String,
+    auto_path: bool,
     mobile_enabled: bool,
     mobile_started: bool,
     mobile_retry_at: Option<std::time::Instant>,
@@ -604,6 +605,7 @@ impl Service {
             mobile_relay: String::new(),
             default_relay: String::new(),
             preferred_route: String::new(),
+            auto_path: true,
             mobile_enabled: false,
             mobile_started: false,
             mobile_retry_at: None,
@@ -1557,6 +1559,7 @@ impl Service {
         if let Some(enabled) = document.bool_at("enabled") {
             self.mobile_enabled = enabled;
         }
+        self.auto_path = document.bool_at("auto_path").unwrap_or(true);
         if let Some(mode) = document.str_at("preferred_mode") {
             self.preferred_route = mode.into();
         }
@@ -1586,6 +1589,7 @@ impl Service {
         let bytes = Json::object([
             ("enabled", Json::Bool(self.mobile_enabled)),
             ("preferred_mode", Json::from(self.preferred_route.as_str())),
+            ("auto_path", Json::Bool(self.auto_path)),
             (
                 "relay_profile",
                 Json::from(if self.mobile_relay.is_empty() {
@@ -1632,8 +1636,10 @@ impl Service {
                         .mobile_listeners
                         .iter()
                         .any(|l| l.mode == Mode::Private)));
-        self.mobile_retry_at =
-            missing.then(|| std::time::Instant::now() + std::time::Duration::from_secs(10));
+        self.mobile_retry_at = self.store.is_some().then(|| {
+            std::time::Instant::now()
+                + std::time::Duration::from_secs(if missing { 10 } else { 30 })
+        });
         self.mobile_started = true;
     }
 
@@ -1857,6 +1863,16 @@ impl Service {
             self.relay_retry_at = retry_at;
             return;
         }
+        let mut routes = [None, None];
+        if self.auto_path {
+            for listener in &self.mobile_listeners {
+                if let Some(network) = listener.network {
+                    routes[usize::from(listener.mode == crate::mobile_http::Mode::Private)] =
+                        Some(network);
+                }
+            }
+        }
+        link.client.set_routes(routes);
         for _ in 0..8 {
             let Some(record) = link.receive() else { break };
             let values = record.as_array().unwrap_or_default();
@@ -1966,6 +1982,31 @@ impl Service {
                 ),
             )]);
         }
+        // Rebinding a listener we already own would fail with address in use.
+        let same_private = self
+            .mobile_private
+            .as_ref()
+            .zip(data)
+            .is_some_and(|(saved, next)| {
+                ["id", "port", "cidr", "host"].iter().all(|key| {
+                    let value = |j: &Json| {
+                        j.str_at(key)
+                            .map(str::to_owned)
+                            .or_else(|| j.int_at(key).map(|x| x.to_string()))
+                            .unwrap_or_default()
+                    };
+                    value(saved) == value(next)
+                }) && crate::mobile_adapters::adapters()
+                    .iter()
+                    .any(|a| Some(a.id.as_str()) == saved.str_at("id"))
+            })
+            && self
+                .mobile_listeners
+                .iter()
+                .any(|l| l.mode == Mode::Private);
+        if action == "test-private" && same_private {
+            return Json::object([("steps", Json::Array(vec![Json::from("私网已在监听")]))]);
+        }
         if action == "test-private" {
             return match private_listener(data) {
                 Ok(_) => Json::object([(
@@ -2040,6 +2081,14 @@ impl Service {
             }
             match action {
                 "status" => (),
+                "auto-path" => {
+                    if let Some(value) = data.and_then(|v| v.bool_at("enabled")) {
+                        self.auto_path = value;
+                        persist_state = true;
+                    } else {
+                        error = "invalid_auto_path";
+                    }
+                }
                 "recheck" => {
                     if mobile.enabled {
                         restore_routes = true;
@@ -2184,6 +2233,11 @@ impl Service {
                         error = "invalid_relay_url";
                     }
                 }
+                "configure-private"
+                    if same_private || (self.mobile_private.is_none() && text("id").is_empty()) =>
+                {
+                    ()
+                }
                 "configure-private" => {
                     if text("id").is_empty() {
                         self.mobile_private = None;
@@ -2295,6 +2349,7 @@ impl Service {
                 Json::from(if enabled { "connected" } else { "paused" }),
             ),
             ("preferred_mode", Json::from(preferred_mode)),
+            ("auto_path", Json::Bool(self.auto_path)),
             (
                 "routes",
                 Json::object([

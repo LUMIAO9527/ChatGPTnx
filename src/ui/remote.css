@@ -271,7 +271,7 @@ button.remote-refresh-btn {
 
 /* 4.7 已配对设备随整页滚动 */
 /* Keep the scroll range stable as the last two rows are removed. */
-.remote-devices { min-height: 120px; }
+
 .remote-devices h3 {
   display: flex; align-items: center; justify-content: space-between;
   margin: 4px 4px 8px; font-size: var(--font-body); font-weight: 600;
@@ -385,3 +385,16 @@ button.remote-refresh-btn {
   .connection-row+label { animation:connection-reveal .18s ease-out; }
   @keyframes connection-reveal { from {opacity:0; transform:translateY(-4px)} }
 }
+
+.remote-config-link{display:flex;align-items:center;gap:6px;width:100%;min-height:36px;padding:0 4px;color:inherit;background:none;border:0;font:inherit;font-weight:600;cursor:pointer}
+.remote-config-link svg{width:14px;height:14px;color:var(--muted)}
+.remote-config-link small{margin-left:auto;font-size:11px;font-weight:400;color:var(--muted)}
+.remote-device-head{display:flex;align-items:center;justify-content:space-between;margin:-5px 0 1px}
+.remote-device-head h3{margin:0 4px;gap:6px}
+.remote-body .remote-config-link{width:auto;gap:2px;min-height:32px;color:var(--muted);font-size:12px}
+.connection-overview h3{font-size:11px;color:var(--muted);margin:4px}
+.connection-overview article>*{min-height:44px;padding:0}
+.connection-overview article>*+*{border-top:1px solid var(--edge)}
+.remote-config-link:hover{color:var(--ink)}
+.remote-state-icon.spinner svg{animation:spin 1s linear infinite}
+.connection-explain{color:var(--muted);margin:0 4px;font-size:var(--font-small)}

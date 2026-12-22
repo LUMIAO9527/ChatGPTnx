@@ -1,3 +1,4 @@
+mod direct;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -341,6 +342,12 @@ impl<C: Counters> Client<C> {
         Ok(true)
     }
 
+    pub(crate) fn set_routes(&mut self, routes: direct::Routes) {
+        if routes != self.routes {
+            self.direct = None;
+            self.routes = routes;
+        }
+    }
     pub(crate) fn poll_media(
         &mut self,
         mut send: impl FnMut(
@@ -349,6 +356,28 @@ impl<C: Counters> Client<C> {
         ) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut closed = Vec::new();
+        if let Some((owner, peer)) = &mut self.direct {
+            if !self
+                .channels
+                .get(owner)
+                .is_some_and(|c| c.auth.live() && c.deadline > Instant::now())
+                || !peer.poll()
+            {
+                self.direct = None;
+            }
+        }
+        let direct_slot = self
+            .direct
+            .as_ref()
+            .and_then(|(owner, _)| self.channels.get(owner))
+            .filter(|c| {
+                self.channels
+                    .values()
+                    .filter(|other| other.control && other.slot == c.slot)
+                    .count()
+                    == 1
+            })
+            .map(|c| c.slot.clone());
         for (&id, channel) in &mut self.channels {
             if channel.control || channel.rx == 0 {
                 continue;
@@ -382,7 +411,35 @@ impl<C: Counters> Client<C> {
                     .is_err()
             {
                 closed.push(id);
-            } else if let Some((record, permit)) = queued {
+            } else if let Some((mut record, permit)) = queued {
+                // Keep ordering and revocation on the existing carrier. Only
+                // the already encrypted frame goes over the negotiated path.
+                if direct_slot.as_ref() == Some(&channel.slot) {
+                    if let Some((_, peer)) = &mut self.direct {
+                        if let Some(parts) = record.as_array_mut() {
+                            if let Some(payload) = parts[2].as_str() {
+                                // Withhold the ciphertext prefix and authentication tag
+                                // until the normal final-write permit succeeds.
+                                if payload.len() > 160
+                                    && peer.send(
+                                        &channel.context,
+                                        channel.tx,
+                                        &payload[24..payload.len() - 24],
+                                    )
+                                {
+                                    parts[2] = Json::from(encode(
+                                        format!(
+                                            "NXV1{}{}",
+                                            &payload[..24],
+                                            &payload[payload.len() - 24..]
+                                        )
+                                        .as_bytes(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
                 if send(record, Some(permit)).is_ok() {
                     channel.tx += 1;
                 } else {
@@ -575,6 +632,35 @@ impl<C: Counters> Client<C> {
                 crate::mobile_http::add_windows(&mut list, media.as_ref());
             }
             Some(list)
+        } else if channel.control && message.str_at("type") == Some("direct-offer") {
+            let lane = match message.str_at("lane") {
+                Some("wifi") => 0,
+                Some("private") => 1,
+                _ => return Err(Rejected),
+            };
+            let answer = self.routes[lane]
+                .filter(|_| channel.connection.is_some())
+                .and_then(|route| direct::Peer::answer(route, message.str_at("sdp")?));
+            let mut sdp = String::new();
+            if self.direct.as_ref().is_none_or(|(owner, _)| *owner == id) {
+                self.direct = answer.map(|(peer, reply)| {
+                    sdp = reply;
+                    (id, peer)
+                });
+            }
+            Some(Json::object([
+                ("type", Json::from("direct-answer")),
+                ("sdp", Json::from(sdp)),
+                (
+                    "lane",
+                    Json::from(if lane == 0 { "wifi" } else { "private" }),
+                ),
+            ]))
+        } else if channel.control && message.str_at("type") == Some("direct-stop") {
+            if self.direct.as_ref().is_some_and(|(owner, _)| *owner == id) {
+                self.direct = None;
+            }
+            None
         } else if let Some(connection) = &channel.connection {
             match connection.reply(&message) {
                 Ok(reply) => reply,
@@ -595,7 +681,15 @@ impl<C: Counters> Client<C> {
         };
         channel.rx += 1;
         channel.deadline = Instant::now() + Duration::from_secs(6);
-        let Some(reply) = reply else { return Ok(None) };
+        let Some(mut reply) = reply else {
+            return Ok(None);
+        };
+        if channel.control && matches!(reply.str_at("type"), Some("pong" | "list")) {
+            reply.set(
+                "directVideo",
+                Json::Bool(channel.connection.is_some() && self.routes.iter().any(Option::is_some)),
+            );
+        }
         let reply = channel.encrypt(slot, &reply.to_bytes().map_err(|_| Rejected)?)?;
         channel.tx += 1;
         Ok(Some(data_record(id, reply)))
@@ -946,6 +1040,8 @@ pub struct Client<C> {
     ready: bool,
     unlocked: bool,
     channels: BTreeMap<i64, RelayChannel>,
+    routes: direct::Routes,
+    direct: Option<(i64, direct::Peer)>,
 }
 impl<C: Counters> Client<C> {
     pub fn new(origin: String, host: String, counters: C) -> Self {
@@ -959,6 +1055,8 @@ impl<C: Counters> Client<C> {
             ready: false,
             unlocked: false,
             channels: BTreeMap::new(),
+            routes: [None, None],
+            direct: None,
         }
     }
 
@@ -1051,6 +1149,7 @@ impl<C: Counters> Client<C> {
     }
 
     fn revoke(&mut self, mobile: &mut Mobile) {
+        self.direct = None;
         self.generation = self.generation.wrapping_add(1);
         for slot in self.slots.values_mut() {
             slot.challenge = None;

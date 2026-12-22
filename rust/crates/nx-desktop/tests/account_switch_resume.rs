@@ -1788,6 +1788,8 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
         "relay_running",
         "side_running",
         "side_quota",
+        "from_side",
+        "unrelated",
         "side_worker",
         "side_archived",
         "side_orphan",
@@ -1810,6 +1812,14 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
         let logs = TestDb::open(&home.join("logs_2.sqlite"));
         logs.exec(&format!(r#"CREATE TABLE logs(thread_id,ts,target,feedback_log_body,process_uuid);
          INSERT INTO logs VALUES('{ID}',1735689920,'codex_core::session::turn','submission.id="{TURN}"','pid:26044:{ID}');"#));
+        if matches!(case, "from_side" | "unrelated") {
+            let parent = if case == "from_side" { ID } else { "" };
+            let root = "cccccccc-1111-2222-3333-444444444444";
+            state.exec(&format!("ALTER TABLE threads ADD COLUMN agent_path;
+            INSERT INTO threads VALUES('{TURN}','desktop',0,'{parent}',NULL,NULL,'user','vscode',NULL);"));
+            history.exec(&format!("UPDATE thread_turns SET root_turn_id='{root}';
+            INSERT INTO thread_turns VALUES('{TURN}','{root}',1735689880,1735689890,NULL,'completed',1,'{root}');"));
+        }
         if case.starts_with("side_") {
             state.exec(&format!(
                 "ALTER TABLE threads ADD COLUMN agent_path;
@@ -1855,12 +1865,12 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
         let row = store.data.get_path(&["work", ID]);
         if matches!(
             case,
-            "desktop" | "running" | "relay_running" | "side_running" | "side_quota"
+            "desktop" | "running" | "relay_running" | "side_running" | "side_quota" | "from_side"
         ) {
             let row = row.expect("desktop turn was skipped");
             assert_eq!(
                 row.str_at("failure_kind"),
-                Some(if matches!(case, "desktop" | "side_quota") {
+                Some(if matches!(case, "desktop" | "side_quota" | "from_side") {
                     "usage_limit"
                 } else {
                     "manual_restart"
