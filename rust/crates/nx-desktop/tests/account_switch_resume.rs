@@ -1883,6 +1883,50 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
 }
 
 #[test]
+fn resume_display_names_are_live_and_do_not_expose_prompts() {
+    const ID: &str = "aaaaaaaa-1111-2222-3333-444444444444";
+    let fixture = build_fixture("display-name", true, false);
+    let db = TestDb::open(&fixture.store.codex_home().join("state_5.sqlite"));
+    db.exec(&format!("CREATE TABLE threads(id,name,title); INSERT INTO threads VALUES('{ID}', '任务甲','private prompt');"));
+    let orca = FakeOrcaRead::new();
+    orca.set_resume_details(Json::Array(vec![Json::object([(
+        "items",
+        Json::Array(vec![
+            Json::object([
+                ("thread_id", Json::from(ID)),
+                ("route", Json::from("desktop")),
+            ]),
+            Json::object([
+                ("thread_id", Json::from(ID)),
+                ("route", Json::from("orca")),
+                ("title", Json::from("Orca 任务")),
+            ]),
+        ]),
+    )])]));
+    let service = Service::with_ports(Ports {
+        clock: Box::new(FakeClock::new(1_735_690_000)),
+        files: Box::new(FakeFiles::new()),
+        process: Box::new(FakeProcess::new(false)),
+        http: Box::new(FakeHttp::new()),
+        orca: Box::new(orca),
+        ui: Box::new(FakeUi::new()),
+    })
+    .with_store(fixture.store.clone());
+    for name in ["任务甲", "改名后", ""] {
+        db.exec(&format!("UPDATE threads SET name='{name}'"));
+        let details = service.get_resume_details();
+        let items = details.as_array().unwrap()[0]
+            .get("items")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(items[0].str_at("title"), (!name.is_empty()).then_some(name));
+        assert_eq!(items[1].str_at("title"), Some("Orca 任务"));
+        assert!(!details.to_compact().unwrap().contains("private prompt"));
+    }
+}
+
+#[test]
 fn automatic_switch_still_respects_busy_desktop() {
     let fixture = build_fixture("busy-auto", true, false);
     let mut process = ScriptedProcess::new(true);

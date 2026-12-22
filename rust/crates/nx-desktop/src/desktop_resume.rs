@@ -94,6 +94,55 @@ pub(crate) fn idle(home: &Path, now: i64) -> bool {
         owner(&values,start,windows::independent_cli)
     })
 }
+// Only resolve display names for the details page. A desktop "title"
+// can contain the entire first prompt, so never use it as a name.
+pub(crate) fn fill_names(home: &Path, groups: &mut Json) {
+    let Some(path) = database(home, "state_") else {
+        return;
+    };
+    let Some(groups) = groups.as_array_mut() else {
+        return;
+    };
+    let ids = groups
+        .iter()
+        .filter_map(|g| g.get("items").and_then(Json::as_array))
+        .flatten()
+        .filter_map(|i| i.str_at("thread_id"))
+        .filter(|id| valid_thread_id(id))
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut names = std::collections::BTreeMap::new();
+    let ids: Vec<_> = ids.into_iter().map(text).collect();
+    for batch in ids.chunks(200) {
+        let sql=format!("SELECT id,substr(name,1,240) AS name FROM threads WHERE id IN ({}) AND length(trim(name))>0",vec!["?";batch.len()].join(","));
+        let Ok(rows) = Winsqlite3::system().query(&path, &sql, batch) else {
+            break;
+        };
+        for row in rows {
+            if let (Some(id), Some(name)) = (row.str("id"), row.str("name")) {
+                let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !name.is_empty() {
+                    names.insert(id.to_owned(), name);
+                }
+            }
+        }
+    }
+    for group in groups {
+        let Some(items) = group.get_mut("items").and_then(Json::as_array_mut) else {
+            continue;
+        };
+        for item in items {
+            if item.str_at("route") == Some("orca")
+                && item.str_at("title").is_some_and(|v| !v.trim().is_empty())
+            {
+                continue;
+            }
+            if let Some(name) = item.str_at("thread_id").and_then(|id| names.get(id)) {
+                item.set("title", Json::from(name.as_str()));
+            }
+        }
+    }
+}
+
 fn user_thread(home: &Path, id: &str) -> bool {
     let Some(path) = database(home, "state_") else {
         return false;

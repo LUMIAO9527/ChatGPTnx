@@ -60,7 +60,8 @@ window.NXSettingsContent = (()=>{
   function resumeRecord(c,s,i,collection=false) {
     const {esc,actionButton}=c;
     const target=window.NXResumeDisplay.target(i),subagent=!!i.is_subagent;
-    const rawTitle=i.title||'未命名任务';
+    const suffix=/^[0-9a-f-]{36}$/i.test(i.thread_id||'')?i.thread_id.slice(-6):'';
+    const rawTitle=i.title||(suffix?'历史任务 · '+suffix:'未命名任务');
     const title=subagent&&!rawTitle.startsWith('后台子任务：')?'后台子任务：'+rawTitle:rawTitle;
     const status=({done:'已接续',failed:'需查看',blocked:'未发送',delegated:'已交 Orca',queued:'等待中',sending:'发送中',sent:'已受理',skipped:'已跳过',acting:'接续中',waiting:'等待中'})[i.state]||'处理中';
     const reason=window.NXResumeDisplay.reason(i);
