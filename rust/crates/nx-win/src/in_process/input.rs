@@ -54,6 +54,7 @@ struct Input {
 unsafe extern "system" {
     fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
     fn GetForegroundWindow() -> isize;
+    fn GetAsyncKeyState(key: i32) -> i16;
     fn SetForegroundWindow(window: isize) -> i32;
     fn GetAncestor(window: isize, flag: u32) -> isize;
     fn GetCursorPos(point: *mut Point) -> i32;
@@ -128,17 +129,29 @@ fn foreground(window: WindowId) -> io::Result<()> {
 }
 
 pub fn acquire(window: WindowId, automatic: bool) -> io::Result<()> {
+    if automatic || foreground(window).is_ok() {
+        return foreground(window);
+    }
     verify_window(window)?;
-    if !automatic && foreground(window).is_err() {
-        // SAFETY: the caller requested activation of this verified HWND.
-        unsafe { SetForegroundWindow(window.hwnd) };
-        // Foreground changes across input queues can finish asynchronously.
-        for _ in 0..8 {
-            if foreground(window).is_ok() {
-                return Ok(());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+    // Do not interrupt a local drag. Match the original explicit selection
+    // path with a relative zero-distance move, never a click or keypress.
+    // SAFETY: these are the five Win32 mouse button virtual keys.
+    if [1, 2, 4, 5, 6]
+        .iter()
+        .any(|&key| unsafe { GetAsyncKeyState(key) } < 0)
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    send(&[mouse(0, 0, 1, 0)])?;
+    verify_window(window)?;
+    // SAFETY: the caller explicitly selected this verified HWND.
+    unsafe { SetForegroundWindow(window.hwnd) };
+    // A foreground transition across input queues can finish asynchronously.
+    for _ in 0..20 {
+        if foreground(window).is_ok() {
+            return Ok(());
         }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     foreground(window)
 }

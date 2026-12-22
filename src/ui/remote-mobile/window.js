@@ -282,7 +282,7 @@ export function windows(socket,command,note,requestWindows){
     keyboardUI.clear();
     view.cancel();
     for(const n of receipts.keys())settle(n,false);
-    if(id)attempt=null;
+    if(id){attempt=null;clearFocusNotice()}
     inputAck=!!id&&receipt?.inputAck==='lease-v1';
     lease=id;seq=moving=0;sampled=-1;
     screenLease=null;
@@ -313,11 +313,17 @@ export function windows(socket,command,note,requestWindows){
       (!bound||(meta.frameBinding===frameBinding&&Number.isSafeInteger(meta.frameId)&&meta.frameId>0&&
         Number.isSafeInteger(meta.protection)&&meta.protection>=0&&(!control||control.protection===meta.protection)));
   }
+  let recoveryView=false,focusNotice='';
+  function clearFocusNotice(){
+    if(focusNotice&&$('#notice').textContent===focusNotice)note('');
+    focusNotice='';
+    retryFocus.hidden=true;
+  }
   const retryFocus=$('#retryFocus');
   retryFocus.onclick=()=>{
     if(!active||target||lease||!attempt||!frameReady(frame)||privateMode||suspended)
       return note('等待最新画面后重试');
-    attempt=null;claimControl();
+    recoveryView=false;attempt=null;claimControl();
   };
   function claimControl(){
     if(lease||privateMode||suspended||!frameReady(frame))return;
@@ -333,7 +339,7 @@ export function windows(socket,command,note,requestWindows){
     const previous=sameAttempt({...proof,generation});
     if(previous&&(!attempt.retry||attempt.frameId===proof.frameId))return;
     const resume=m?.state==='LOCAL_READY';
-    const automatic=resume||m?.confirm||proof.confirm||attempt?.retry;
+    const automatic=recoveryView||resume||m?.confirm||proof.confirm||attempt?.retry;
     const evidence=target||bound?{protection:proof.protection,frameId:proof.frameId}:{};
     attempt={epoch:proof.epoch,targetId:proof.targetId,generation,frameId:proof.frameId,retry:false};
     retryFocus.hidden=true;
@@ -410,7 +416,7 @@ export function windows(socket,command,note,requestWindows){
     annex?.reset();annex=null;
     player.close();rtcLive=false;page.classList.remove('immersive','choosing');
     if(document.fullscreenElement===page)document.exitFullscreen().catch(()=>{});
-    retryFocus.hidden=true;
+    clearFocusNotice();
     control=target=rendered=followId=attempt=null;bound=false;requested=false;masked=false;
     if(page.hidden&&!disconnected){
       choices=[];catalog.clear();
@@ -537,7 +543,7 @@ export function windows(socket,command,note,requestWindows){
       $('#keys').animate([{transform:'translateY(5px)',opacity:.55},{transform:'none',opacity:1}],
         {duration:130,easing:'ease-out'});
     if(id===active)return;
-    selected=id;
+    recoveryView=false;selected=id;
     if(active)leave(false,true);
     else catalog.update(choices,selected);
     open();
@@ -583,7 +589,8 @@ export function windows(socket,command,note,requestWindows){
       if(active&&!target&&!lease&&attempt&&!attempt.retry&&attempt.epoch===frame?.epoch&&
          (legacy||m.windowId===active&&sameAttempt(m))){
         retryFocus.hidden=false;
-        note(m.error==='stale_frame'?'画面延迟，暂时仅查看':'窗口未激活，暂时仅查看');
+        focusNotice=m.error==='stale_frame'?'画面延迟，暂时仅查看':'窗口未激活，暂时仅查看';
+        note(focusNotice);
       }
       return;
     }
@@ -630,7 +637,7 @@ export function windows(socket,command,note,requestWindows){
       if(recoverTarget){
         const id=recoverTarget;recoverTarget='';
         if(!selected&&!active&&!privateMode&&!document.hidden&&!suspended&&choices.some(w=>w.id===id&&w.control!==false)){
-          selected=id;open();
+          recoveryView=true;selected=id;open();
         }else stopRecovery();
       }
       if(!choices.some(w=>w.id===selected))selected='';
