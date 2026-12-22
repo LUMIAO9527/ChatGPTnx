@@ -29,11 +29,10 @@ struct TestDir(PathBuf);
 impl TestDir {
     fn new(name: &str) -> Self {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!(
-                "nx-desktop-c2b1c-{name}-{}-{id}",
-                std::process::id()
-            ));
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "nx-desktop-c2b1c-{name}-{}-{id}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create test dir");
         Self(fs::canonicalize(&path).expect("canonical test dir"))

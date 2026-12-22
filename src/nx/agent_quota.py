@@ -1,10 +1,9 @@
 """Read Antigravity quota in the background without blocking the panel."""
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import json
 import logging
 from pathlib import Path
-import re
 import os
 import shutil
 import subprocess
@@ -66,31 +65,75 @@ def run_cli(exe, *args, timeout):
     ).stdout
 
 
-def accounts_from_orca(output):
-    accounts = {}
-    inside = False
-    for line in output.splitlines():
-        if line.startswith('Managed '):
-            inside = line.startswith('Managed Antigravity accounts')
-        elif inside:
-            match = re.fullmatch(r'\s*([\w-]+)\s+([^\s@]+)@([^\s@]+)(\s+\(active\))?\s*', line)
-            if match:
-                uid, user, domain, active = match.groups()
-                key = 'antigravity:' + hashlib.sha256(uid.encode()).hexdigest()
-                accounts[key] = dict(id=key, name=f'{user[:3]}***{user[-2:]}@{domain}', active=bool(active))
-    return list(accounts.values())
+def account_key(identity):
+    return 'antigravity:' + hashlib.sha256(identity.encode()).hexdigest()
+
+
+def accounts_from_orca(provider):
+    active = provider.get('activeAccountId')
+    entries = provider['accounts']
+    subjects = {}
+    for entry in entries:
+        if subject := entry.get('subject'):
+            subjects.setdefault((entry.get('email') or '').strip().casefold(), set()).add(subject)
+    accounts, aliases = {}, {}
+    for entry in entries:
+        uid = entry['id']
+        email = (entry.get('email') or '').strip().casefold()
+        user, separator, domain = email.partition('@')
+        if not uid or not separator or not user or not domain or '@' in domain:
+            raise ValueError('Invalid Antigravity account')
+        known_subjects = subjects.get(email, ())
+        subject = entry.get('subject') or (next(iter(known_subjects)) if len(known_subjects) == 1 else None)
+        key = account_key('subject:' + subject if subject else 'email:' + email)
+        aliases[uid] = key
+        previous = accounts.get(key)
+        if previous is None or uid == active:
+            accounts[key] = dict(id=key, name=f'{user[:3]}***{user[-2:]}@{domain}', active=uid == active)
+    return list(accounts.values()), aliases
+
+
+def cached_orca_quota(reading):
+    if not reading or reading.get('status') != 'ok':
+        return None
+    updated = reading.get('updatedAt')
+    if type(updated) is not int or updated <= 0:
+        return None
+    groups = {}
+    for bucket in reading.get('buckets') or []:
+        group = bucket.get('group')
+        window = {300: '5h', 10080: 'weekly'}.get(bucket.get('windowMinutes'))
+        used = bucket.get('usedPercent')
+        if group not in GROUP_NAMES or not window or type(used) not in (int, float) or not 0 <= used <= 100:
+            continue
+        reset = bucket.get('resetsAt')
+        try:
+            reset = datetime.fromtimestamp(reset / 1000, timezone.utc).isoformat() if reset else None
+        except (OSError, OverflowError, TypeError, ValueError):
+            reset = None
+        groups.setdefault(group, []).append(dict(window=window, remaining_fraction=(100 - used) / 100, reset_time=reset))
+    parsed = parse_quota(dict(status='SUCCESS', command=dict(data=dict(
+        groups=[dict(name=name, buckets=buckets) for name, buckets in groups.items()]))))
+    return dict(groups=parsed, updated_at=updated // 1000, stale=True) if parsed else None
 
 
 def discover():
     exe = executable('orca')
     if not exe:
-        return []
-    output = run_cli(exe, 'account', 'list', timeout=5).decode('utf-8')
-    accounts = accounts_from_orca(output)
-    count = re.search(r'Managed Antigravity accounts \((\d+)\)', output)
-    if count and len(accounts) != int(count[1]):
-        raise ValueError('account format')
-    return accounts
+        raise OSError('Orca executable missing')
+    result = json.loads(run_cli(exe, 'account', 'list', '--json', timeout=5))
+    if result.get('ok') is not True:
+        raise ValueError('Orca account list failed')
+    result = result['result']
+    accounts, aliases = accounts_from_orca(result['antigravity'])
+    limits = result.get('rateLimits') or {}
+    readings = {}
+    for item in limits.get('antigravityAccounts') or []:
+        if (key := aliases.get(item.get('accountId'))) and (quota := cached_orca_quota(item.get('rateLimits'))):
+            if quota['updated_at'] >= readings.get(key, {}).get('updated_at', 0):
+                readings[key] = quota
+    local_target = (limits.get('antigravityTarget') or {}).get('runtime', 'host') == 'host'
+    return accounts, aliases, readings, local_target
 
 
 class BackgroundSnapshot:
@@ -132,22 +175,40 @@ class BackgroundSnapshot:
 
 
 class AgentQuota(BackgroundSnapshot):
+    def read(self, force=False):
+        saved = super().read(force)
+        # Legacy rosters may contain obsolete Orca IDs. Reconcile with the
+        # authoritative roster before displaying those account rows.
+        return None if saved and saved.get('accounts') and saved.get('version') != 2 else saved
+
     def refresh(self):
         previous = self.result or {}
-        snapshots = previous.get('snapshots', {})
         try:
-            accounts = discover()
-        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            accounts, aliases, readings, local_target = discover()
+        except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as exc:
             self.log.warning('orca account list: %s', type(exc).__name__)
             if previous.get('accounts'):
                 return
             accounts = []
+            local_target = True
+        snapshots = {}
         if accounts:
-            self.publish(dict(accounts=accounts, snapshots=snapshots))
+            previous_snapshots = previous.get('snapshots', {})
+            snapshots = dict(readings)
+            for old_key, new_key in [(account_key(uid), key) for uid, key in aliases.items()] + [
+                (a['id'], a['id']) for a in accounts
+            ]:
+                cached = previous_snapshots.get(old_key)
+                if cached and cached['updated_at'] >= snapshots.get(new_key, {}).get('updated_at', 0):
+                    snapshots[new_key] = cached
+            self.publish(dict(version=2, accounts=accounts, snapshots=snapshots))
             active = [a['id'] for a in accounts if a['active']]
-            if len(active) != 1:
-                self.log.warning('orca: no unique active account')
+            if len(active) != 1 or not local_target:
                 return
+        elif previous.get('accounts'):
+            self.publish(dict(version=2, accounts=[], snapshots={}))
+        if not local_target:
+            return
         exe = executable('agy')
         if not exe:
             self.log.warning('agy: executable missing')
@@ -165,10 +226,10 @@ class AgentQuota(BackgroundSnapshot):
             return
         quota = dict(groups=groups, updated_at=int(time.time()))
         if accounts:
-            latest = discover()
-            if [a['id'] for a in latest if a['active']] != active:
+            latest, _, _, still_local = discover()
+            if not still_local or latest != accounts:
                 self.log.warning('agy: active account changed')
                 return
-            self.publish(dict(accounts=latest, snapshots={**snapshots, active[0]: quota}))
+            self.publish(dict(version=2, accounts=accounts, snapshots={**snapshots, active[0]: quota}))
         else:
             self.publish({**quota, 'snapshots': snapshots})

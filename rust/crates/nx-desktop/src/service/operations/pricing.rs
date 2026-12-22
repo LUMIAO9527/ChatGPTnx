@@ -1,6 +1,33 @@
 //! Reference tariff snapshot from v2.3.2. Integer milli-units per million tokens.
 use super::Json;
 use std::collections::{BTreeMap, BTreeSet};
+
+// Cost stores quarter milli-units per million tokens.
+const SUBUNITS_PER_MILLIONTH: u128 = 4_000;
+const SUBUNITS_PER_CENT: u128 = 40_000_000;
+
+fn millionths(subunits: u128) -> Json {
+    let whole = subunits / SUBUNITS_PER_MILLIONTH;
+    let fraction = (subunits % SUBUNITS_PER_MILLIONTH) * 25;
+    format!("{whole}.{fraction:05}").into()
+}
+
+fn parse_millionths(value: &str) -> Option<u128> {
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let whole = whole.parse::<u128>().ok()?;
+    let fraction = match fraction.len() {
+        0 => 0,
+        len @ 1..=5 => fraction.parse::<u128>().ok()? * 10u128.pow(5 - len as u32),
+        _ => return None,
+    };
+    if fraction % 25 != 0 {
+        return None;
+    }
+    whole
+        .checked_mul(SUBUNITS_PER_MILLIONTH)?
+        .checked_add(fraction / 25)
+}
+
 fn canonical(mut m: &str) -> &str {
     if let Some((base, date)) = m.rsplit_once('-') {
         if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) {
@@ -117,9 +144,47 @@ impl Cost {
         }
         self.missing.extend(other.missing.iter().cloned());
     }
+    pub(super) fn add_report_entry(&mut self, row: &Json) {
+        self.missing.extend(
+            row.get("unpriced_models")
+                .and_then(Json::as_array)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(Json::as_str)
+                .map(str::to_owned),
+        );
+        let currency = match row.str_at("currency") {
+            Some("USD") => "USD",
+            Some("CNY") => "CNY",
+            _ => return,
+        };
+        // Fall back to cents for caches written before exact amounts were stored.
+        let amount = |field| {
+            let (units, cents) = row.str_at(field)?.split_once('.')?;
+            if cents.len() != 2 {
+                return None;
+            }
+            let cents = u128::from(units.parse::<u64>().ok()?) * 100
+                + u128::from(cents.parse::<u8>().ok()?);
+            Some(cents * SUBUNITS_PER_CENT)
+        };
+        let exact = |field| row.str_at(field).and_then(parse_millionths);
+        if let Some(high) = exact("millionth_amount")
+            .or_else(|| amount("amount_max"))
+            .or_else(|| amount("amount"))
+        {
+            let low = exact("millionth_min")
+                .or_else(|| amount("amount_min"))
+                .unwrap_or(high);
+            let pair = self.by_currency.entry(currency).or_default();
+            pair.0 = pair.0.saturating_add(low);
+            pair.1 = pair.1.saturating_add(high);
+        }
+    }
     pub(super) fn report(&self) -> Json {
         let money = |v: u128| {
-            let cents = (v + 20_000_000) / 40_000_000;
+            let cents =
+                v / SUBUNITS_PER_CENT + u128::from(v % SUBUNITS_PER_CENT >= SUBUNITS_PER_CENT / 2);
             Json::from(format!("{}.{:02}", cents / 100, cents % 100))
         };
         let mut rows = vec![];
@@ -127,6 +192,8 @@ impl Cost {
             rows.push(Json::object([
                 ("currency", unit.into()),
                 ("price_version", "2026-12-13".into()),
+                ("millionth_amount", millionths(hi)),
+                ("millionth_min", millionths(lo)),
                 ("amount", money(hi)),
                 ("amount_min", money(lo)),
                 ("amount_max", money(hi)),

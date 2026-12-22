@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from nx.agent_quota import AgentQuota, accounts_from_orca, executable, parse_quota
+from nx.agent_quota import AgentQuota, account_key, accounts_from_orca, discover, executable, parse_quota
 from nx.dsh_balance import DshBalance, route
 from nx.core import Service
 from nx.multi_agent_usage import MultiAgentUsage, Usage, combine_costs, zstandard
@@ -90,7 +90,7 @@ class UsageParserTests(unittest.TestCase):
         first = MultiAgentUsage(roots=self.roots, data=self.root)
         first.reports.refresh()
         first.balance.publish({'route': 'custom'})
-        first.quota.publish({'accounts': accounts_from_orca(ORCA), 'snapshots': {}})
+        first.quota.publish({'version': 2, 'accounts': accounts_from_orca(ORCA)[0], 'snapshots': {}})
         second = MultiAgentUsage(roots=self.roots, data=self.root)
         with patch('nx.agent_quota.Thread') as thread:
             report = second.cached_report('all')
@@ -196,15 +196,63 @@ class UsageParserTests(unittest.TestCase):
         self.assertEqual(dsh['total_tokens'], '60')
 
 
-ORCA = """Managed Codex accounts (1):
-  ignored other@example.test (active)
-Managed Antigravity accounts (2):
-  id-one alpha@example.test (active)
-  id-two beta@example.test
-"""
+ORCA = dict(activeAccountId='id-one', accounts=[
+    dict(id='id-one', email='alpha@example.test', subject='subject-one'),
+    dict(id='id-two', email='beta@example.test', subject='subject-two'),
+])
 
 
 class PricingAndQuotaTests(unittest.TestCase):
+    def test_antigravity_migrates_roster_and_discards_unverified_masked_aliases(self):
+        roster = dict(ORCA, accounts=[*ORCA['accounts'],
+            dict(id='renamed', email=' ALPHA@EXAMPLE.TEST ', subject='subject-one'),
+            dict(id='email-only', email='Alpha@example.test'),
+            dict(id='distinct', email='alphha@example.test', subject='subject-three')])
+        accounts, aliases = accounts_from_orca(roster)
+        key = accounts[0]['id']
+        self.assertEqual(aliases['renamed'], key)
+        self.assertEqual(aliases['email-only'], key)
+        self.assertEqual(len(accounts), 3)
+        self.assertEqual(accounts[0]['name'], accounts[2]['name'])
+        self.assertNotEqual(key, accounts[2]['id'])
+        self.assertTrue(accounts[0]['active'])
+        old, orphan = account_key('renamed'), account_key('no-longer-listed')
+        reading = dict(updated_at=10, groups=parse_quota(QUOTAS))
+        with TemporaryDirectory() as temp:
+            cache = Path(temp) / 'quota.json'
+            cache.write_text(json.dumps({
+                'accounts': [dict(accounts[0], id=old), dict(accounts[0], id=orphan)],
+                'snapshots': {old: reading, orphan: dict(reading, updated_at=20)},
+            }))
+            quota = AgentQuota(path=cache)
+            with patch('nx.agent_quota.Thread'):
+                self.assertIsNone(quota.read())
+            with patch('nx.agent_quota.discover', return_value=(accounts, aliases, {}, True)), \
+                 patch('nx.agent_quota.executable', return_value=None):
+                quota.refresh()
+            saved = AgentQuota(path=cache)
+            self.assertEqual(saved.result, dict(version=2, accounts=accounts, snapshots={key: reading}))
+
+    def test_orca_returns_inactive_quota_with_original_read_time(self):
+        limits = dict(antigravityAccounts=[dict(accountId='id-two', rateLimits=dict(
+            status='ok', updatedAt=EPOCH * 1000, buckets=[
+                dict(group='Gemini Models', windowMinutes=10080, usedPercent=100, resetsAt=EPOCH * 1000),
+                dict(group='Claude and GPT models', windowMinutes=300, usedPercent=25),
+            ]))], antigravityTarget=dict(runtime='wsl'))
+        payload = dict(ok=True, result=dict(antigravity=ORCA, rateLimits=limits))
+        with patch('nx.agent_quota.executable', return_value='orca'), \
+             patch('nx.agent_quota.run_cli', return_value=json.dumps(payload).encode()) as launch:
+            accounts, _, readings, local = discover()
+            self.assertFalse(local)
+            self.assertEqual(set(readings), {accounts[1]['id']})
+            reading = readings[accounts[1]['id']]
+            self.assertTrue(reading['stale'])
+            self.assertEqual(reading['updated_at'], EPOCH)
+            self.assertEqual([g['buckets'][0]['remaining_fraction'] for g in reading['groups']], [0, .75])
+            AgentQuota().refresh()
+            self.assertEqual([call.args for call in launch.call_args_list],
+                             [('orca', 'account', 'list', '--json')] * 2)
+
     def test_mixed_routes_keep_currency_and_round_after_merge(self):
         from nx.multi_agent_usage import estimates
         one = Usage(0, 'deepseek-v4.1-flash', 3000, 0, 0, provider='tsinghua')
@@ -241,34 +289,36 @@ class PricingAndQuotaTests(unittest.TestCase):
             path.touch()
             self.assertEqual(executable('agy'), str(path))
             cache = Path(temp) / 'quota.json'
-            accounts = accounts_from_orca(ORCA)
+            accounts, aliases = accounts_from_orca(ORCA)
             self.assertEqual([a['active'] for a in accounts], [True, False])
             changed = [{**a, 'active': not a['active']} for a in accounts]
+            initial = accounts, aliases, {}, True
+            switched = changed, aliases, {}, True
             quota = AgentQuota(path=cache)
-            with patch('nx.agent_quota.discover', return_value=accounts), \
+            with patch('nx.agent_quota.discover', return_value=initial), \
                  patch('nx.agent_quota.run_cli', return_value=json.dumps(QUOTAS)):
                 quota.refresh()
             first, second = [a['id'] for a in accounts]
             before = quota.result['snapshots'][first]
-            with patch('nx.agent_quota.discover', return_value=changed), \
+            with patch('nx.agent_quota.discover', return_value=switched), \
                  patch('nx.agent_quota.run_cli', return_value=json.dumps(QUOTAS).replace('0.25', '0.75')):
                 quota.refresh()
             saved = AgentQuota(path=cache)
             self.assertEqual(saved.result['snapshots'][first], before)
             self.assertNotEqual(saved.result['snapshots'][second]['groups'], before['groups'])
-            with patch('nx.agent_quota.discover', return_value=changed), \
+            with patch('nx.agent_quota.discover', return_value=switched), \
                  patch('nx.agent_quota.run_cli', side_effect=subprocess.TimeoutExpired('private', 18)), \
                  self.assertLogs('nx.agent_quota', level='WARNING') as logs:
                 saved._update()
             self.assertNotIn('private', str(logs.output))
             self.assertEqual(AgentQuota(path=cache).result, quota.result)
-            with patch('nx.agent_quota.discover', side_effect=[changed, accounts]), \
+            with patch('nx.agent_quota.discover', side_effect=[switched, initial]), \
                  patch('nx.agent_quota.run_cli', return_value=json.dumps(QUOTAS)), \
                  self.assertLogs('nx.agent_quota', level='WARNING'):
                 saved._update()
             self.assertEqual(saved.result, quota.result)
 
-    @patch('nx.agent_quota.discover', return_value=[])
+    @patch('nx.agent_quota.discover', return_value=([], {}, {}, True))
     def test_quota_parse_and_background_ttl(self, discover):
         groups = parse_quota(QUOTAS)
         self.assertEqual([g['name'] for g in groups], ['Gemini', 'Claude & GPT'])
