@@ -98,7 +98,7 @@ window.NXRemote = (() => {
     return 'off';
   }
   function routeChoices(locked) {
-    const options = methods.map(([id,label])=>[id,id==='tailscale'&&state.private?'自定义私网':label,routeDot(id)]);
+    const options = methods.map(([id,label])=>[id,id==='wifi'&&mode===id?'Wi-Fi · 明文':id==='tailscale'&&state.private?'私网 · 明文':label,routeDot(id)]);
     const disabled = state.enabled ? locked : 'disabled';
     return segmented({label:'选择连接方式', action:'remote-mode', options,
       value: mode || 'tailscale', className:'remote-routes', attrs:`data-disabled="${!state.enabled}"`, disabled});
@@ -220,7 +220,7 @@ window.NXRemote = (() => {
     }
     const pair = currentPair();
     const reason = state.routes?.[mode];
-    if (pair || state.issuing || (relay && reason==='relay_connecting') || (locked && reason==='ready'))
+    if (pair || state.issuing || (relay && ['relay_connecting','relay_idle'].includes(reason)) || (locked && reason==='ready'))
       return scan(pair,locked);
     if (canPair()) return scan(null,locked,0,true);
     const [title,hint] = reason==='ready' ? ['配对服务暂不可用','']
@@ -267,12 +267,12 @@ window.NXRemote = (() => {
       ${limit?'<div class="remote-bar remote-actions-row remote-qr-meta"></div>':`<div class="remote-bar remote-qr-meta remote-pair-tools">
         <button type="button" class="remote-address" data-action="remote-copy" data-key="${expired?'expired':address||'empty'}"
           aria-label="${address?'复制配对链接 '+esc(address):'复制配对链接'}"${address?` title="${esc(address)}"`:''} ${address&&copyReady&&!expired&&!failed?locked:'disabled'}${address?'':' data-empty'}>
-          <span class="remote-copy-heading"><span class="remote-address-copy" aria-hidden="true">${icon('copy')}复制配对链接</span><span class="remote-qr-hint" data-tone="${mode==='wifi'?'warn':''}">${hint}</span></span>
-          <span class="remote-address-text">${esc(address)}</span>
+          <span class="remote-address-copy" aria-hidden="true">${icon('copy')}复制链接</span>
+          <span class="remote-qr-hint sr-only">${hint}</span>
         </button>
         <span class="remote-qr-timer" data-warn="${warn}">
-          <span data-remote-seconds aria-label="配对码有效时间"${!pair||failed?' hidden':''}>${secondsText(left)}</span>
-          <button type="button" class="remote-refresh-btn" data-action="remote-pair" aria-label="刷新二维码" ${pair?locked:'disabled'}>${icon('refresh')}</button>
+          <span class="remote-time-left" aria-label="配对码有效时间">${icon('clock')}<span data-remote-seconds${!pair||failed?' hidden':''}>${secondsText(left)}</span></span>
+          <button type="button" class="remote-refresh-btn" data-action="remote-pair" aria-label="刷新二维码" ${pair&&!state.pending?.length?locked:'disabled'}><span>${icon('refresh')}刷新</span></button>
         </span>
       </div>`}`;
   }

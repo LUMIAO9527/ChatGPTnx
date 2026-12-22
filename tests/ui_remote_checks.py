@@ -269,7 +269,7 @@ CASES = [
       document.querySelector('[data-value="wifi"]').click();await wait(160);
       document.querySelector('[data-value="relay"]').click();await wait();
 
-      const relay=document.querySelector('.remote-address-text').textContent==='https://relay.example.com/h/demo-host/demo-slot/'
+      const relay=document.querySelector('.remote-address').title==='https://relay.example.com/h/demo-host/demo-slot/'
         && Math.abs(document.querySelector('.remote-bar').getBoundingClientRect().width
           -document.querySelector('.remote-routes').getBoundingClientRect().width)<.5;
       document.querySelector('[data-value="wifi"]').click();await wait();
@@ -285,7 +285,7 @@ CASES = [
       await NXDemo.call('remote_connection','configure-relay',{relay_url:'https://relay.example.com'});
       document.querySelector('[data-value="wifi"]').click();await wait(160);
       document.querySelector('[data-value="relay"]').click();await wait(260);
-      const before=document.querySelector('.remote-address-text').textContent;
+      const before=document.querySelector('.remote-address').title;
       const address=document.querySelector('.remote-bar');
       return before==='https://relay.example.com/h/demo-host/demo-slot/'
         && !document.querySelector('.remote-bar [data-action="remote-config"]')
@@ -329,7 +329,7 @@ CASES = [
       NXDemo.call=real;
       return calls.filter(x=>x!=='status').join(',')==='pair,close,enter,pair'
         && document.querySelector('.remote-routes .active').textContent.includes('Wi-Fi')
-        && document.querySelector('.remote-address-text').textContent==='https://remote.example.invalid/'
+        && document.querySelector('.remote-address').title==='https://remote.example.invalid/'
         && !!document.querySelector('.remote-qr-image');
     }'''),
     ('remote/error-retry-stable-every-frame', 'open=remote', r'''async () => {
@@ -427,7 +427,7 @@ CASES = [
       await new Promise(r => setTimeout(r, 80));
       return before === loading && loading === height() && document.querySelector('.remote-routes .active').textContent.includes('Wi-Fi')
         && document.querySelector('.remote-qr-hint').textContent.includes('HTTP 明文')
-        && document.querySelector('.remote-address-text').textContent==='https://remote.example.invalid/'
+        && document.querySelector('.remote-address').title==='https://remote.example.invalid/'
         && Math.abs(document.querySelector('.remote-bar').getBoundingClientRect().width
           -document.querySelector('.remote-routes').getBoundingClientRect().width)<.5;
     }'''),
@@ -488,7 +488,7 @@ CASES = [
         value:{writeText:async value=>{copied.push(value);}}});
       const box=document.querySelector('.remote-address');
       const card=document.querySelector('.remote-qr-card');
-      const shown=box.querySelector('.remote-address-text').textContent;
+      const shown=box.title;
       const before=box.getBoundingClientRect().toJSON();
       const cardRect=document.querySelector('.remote-routes').getBoundingClientRect();
       box.click();await wait(80);
@@ -522,11 +522,11 @@ CASES = [
       Object.defineProperty(navigator,'clipboard',{configurable:true,
         value:{writeText:async value=>{copied.push(value);}}});
       document.querySelector('[data-action="remote-mode"][data-value="wifi"]').click();
-      for(let i=0;i<30&&document.querySelector('.remote-address-text')?.textContent!==expected;i++)await wait(50);
-      const box=document.querySelector('.remote-address'),text=box.querySelector('.remote-address-text');
+      for(let i=0;i<30&&document.querySelector('.remote-address')?.title!==expected;i++)await wait(50);
+      const box=document.querySelector('.remote-address');
       const card=document.querySelector('.remote-qr-card'),body=document.querySelector('.sheet-body');
-      const shown=text.textContent;
-      const clipped=text.scrollWidth>text.clientWidth&&box.scrollWidth<=box.clientWidth+1
+      const shown=box.title;
+      const clipped=!box.textContent.includes('https://')&&box.scrollWidth<=box.clientWidth+1
         && Math.abs(box.closest('.remote-bar').getBoundingClientRect().width-284)<.5
         && body.scrollWidth<=body.clientWidth+1;
       box.click();await wait(100);
@@ -571,7 +571,7 @@ CASES = [
         let box,text;
         for(let i=0;i<40;i++){
           box=document.querySelector('.remote-address');
-          text=box?.querySelector('.remote-address-text')?.textContent;
+          text=box?.title;
           if(expected ? text===expected : box?.hasAttribute('data-empty')) break;
           await wait(25);
         }
@@ -600,6 +600,14 @@ CASES = [
       const wait=ms=>new Promise(r=>setTimeout(r,ms));
       await wait(80);
       const card=document.querySelector('.remote-qr-card');
+      const tools=document.querySelector('.remote-pair-tools').getBoundingClientRect();
+      const items=['.remote-address-copy','.remote-time-left','.remote-refresh-btn span'];
+      for(const [i,sel] of items.entries()){
+        const r=document.querySelector(sel).getBoundingClientRect();
+        if(Math.abs((r.left+r.right)/2-tools.left-tools.width*(2*i+1)/6)>1 ||
+           Math.abs((r.top+r.bottom)/2-tools.top-tools.height/2)>1 ||
+           r.width>tools.width/3+1)throw Error('unbalanced '+sel);
+      }
       const duration=document.querySelector('.remote-qr-timer');
       const seconds=document.querySelector('[data-remote-seconds]');
       const refresh=duration.querySelector('[data-action="remote-pair"]');
@@ -998,7 +1006,7 @@ def main(browser_path: Path, output: Path) -> int:
                         page.mouse.move(2, 2)
                         page.wait_for_timeout(350)
                     assert refresh.evaluate("""(b,hovered)=>{
-                      const r=b.getBoundingClientRect(), i=b.querySelector('svg').getBoundingClientRect();
+                      const r=b.getBoundingClientRect(), i=b.querySelector('span').getBoundingClientRect();
                       const style=getComputedStyle(b);
                       return Math.abs(r.x+r.width/2-i.x-i.width/2)<=.5
                         && Math.abs(r.y+r.height/2-i.y-i.height/2)<=.5
@@ -1080,7 +1088,7 @@ def main(browser_path: Path, output: Path) -> int:
                     page.click('[data-value="relay"]')
                     configure_cloud(page)
                     page.wait_for_function(
-                        "document.querySelector('.remote-address-text')?.textContent.startsWith('https://relay.example.com/h/')",
+                        "document.querySelector('.remote-address')?.title.startsWith('https://relay.example.com/h/')",
                         timeout=3000)
                     page.wait_for_timeout(120)
                     demo = page.evaluate(FIT)

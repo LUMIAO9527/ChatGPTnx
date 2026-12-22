@@ -41,8 +41,8 @@ class RemoteDesktopPageContracts(unittest.TestCase):
             'const link = pairingLink();',
             'await ctx.copy(button,link);',
             '<button type="button" class="remote-address" data-action="remote-copy"',
-            '<span class="remote-address-text">${esc(address)}</span>',
-            '<span class="remote-address-copy" aria-hidden="true">${icon(\'copy\')}复制配对链接</span>',
+            'title="${esc(address)}"',
+            '<span class="remote-address-copy" aria-hidden="true">${icon(\'copy\')}复制链接</span>',
         ):
             self.assertIn(marker, source)
         self.assertNotIn('copy-pair', source)
