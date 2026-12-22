@@ -4611,10 +4611,20 @@ fn native_account_export_writes_portable_credentials_only() {
     let mut ports = Ports::headless();
     ports.process = Box::new(FileChoice(path.clone()));
     let mut service = Service::with_ports(ports).with_store(f.store.clone());
-    let result = rpc(
+    let unconfirmed = rpc(
         &mut service,
         "account_export_credential",
         &[Json::object([("email", "a@example.com".into())])],
+    );
+    assert_eq!(unconfirmed.bool_at("ok"), Some(false));
+    assert!(!path.exists());
+    let result = rpc(
+        &mut service,
+        "account_export_credential",
+        &[Json::object([
+            ("email", "a@example.com".into()),
+            ("confirm_plaintext", true.into()),
+        ])],
     );
     assert_eq!(result.bool_at("ok"), Some(true));
     assert_eq!(result.str_at("filename"), Some("export.json"));
@@ -4642,11 +4652,9 @@ fn native_import_review_and_commit() {
         .write_snapshot("a@example.com", &f.source_raw)
         .unwrap();
     let path = f.store.root().join("test.json");
-    fs::write(
-        &path,
-        make_auth("c@example.com", "ws-c", "sub-c", "user-c", "sample"),
-    )
-    .unwrap();
+    let account = make_auth("c@example.com", "ws-c", "sub-c", "user-c", "sample");
+    let legacy = Json::object([("accounts", Json::Array(vec![Json::parse_bytes(&account).unwrap()]))]);
+    fs::write(&path, legacy.to_bytes().unwrap()).unwrap();
     let mut ports = Ports::headless();
     ports.process = Box::new(FileChoice(path));
     let mut s = Service::with_ports(ports).with_store(f.store.clone());

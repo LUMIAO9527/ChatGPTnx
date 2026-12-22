@@ -104,6 +104,9 @@ fn documents(paths: Vec<PathBuf>) -> Result<Vec<Json>> {
                 .map_err(|_| "无法读取受保护的登录凭据")?;
             doc = Json::parse_bytes(&decoded).map_err(|_| "JSON 格式无效")?;
         }
+        if doc.get("accounts").and_then(Json::as_array).is_some() {
+            doc = doc.get("accounts").cloned().unwrap_or(Json::Null);
+        }
         match doc {
             Json::Array(items) => rows.extend(items),
             other => rows.push(other),
@@ -132,7 +135,8 @@ fn save(s: &Store, path: &Path, bytes: &[u8]) -> Result<Json> {
         }
     }
     let filename = path.file_name().ok_or("invalid_filename")?;
-    s.write_raw_private(path, bytes).map_err(|_| "save_failed")?;
+    s.write_raw_private(path, bytes)
+        .map_err(|_| "save_failed")?;
     Ok(Json::object([
         ("ok", true.into()),
         ("filename", filename.to_string_lossy().as_ref().into()),
@@ -286,6 +290,9 @@ impl Service {
                     .map_err(|_| "save_failed")?;
             }
             "account_export_credential" => {
+                if p.bool_at("confirm_plaintext") != Some(true) {
+                    return Err("导出文件包含未加密的登录凭据，请先确认");
+                }
                 let raw = s.read_snapshot(email).map_err(|_| "invalid_login")?;
                 let document = Json::parse_bytes(&raw).map_err(|_| "invalid_login")?;
                 let (account, portable) = parse(&document)?;
