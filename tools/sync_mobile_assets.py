@@ -1,8 +1,8 @@
 """Sync reviewed phone asset pins and verify byte-identical delivery copies.
 
 Pure standard-library helper; it never starts a browser, relay server or GUI.
-Default mode rewrites the reviewed pins in src/nx/remote_assets.py and
-tools/nx-relay/server.mjs when the source digest changes. --check verifies them
+Default mode rewrites the reviewed pins for the Python loader and both relay
+implementations when the source digest changes. --check verifies them
 without writing. --public copies the 11 reviewed source files byte-for-byte to
 a relay public directory and verifies the delivery copy matches the source.
 """
@@ -19,7 +19,13 @@ UI = ROOT / 'src/ui'
 REMOTE = UI / 'remote-mobile'
 ASSETS = ROOT / 'src/nx/remote_assets.py'
 RELAY = ROOT / 'tools/nx-relay/server.mjs'
+RUST_RELAY = ROOT / 'rust/crates/nx-relay/src/assets.rs'
 HEX = rb'[0-9a-f]{64}'
+PINS = (
+    (ASSETS, rb"SOURCE_SHA256\s*=\s*'", rb"'"),
+    (RELAY, rb"source\.digest\('hex'\)\s*===\s*'", rb"'"),
+    (RUST_RELAY, rb'pub const SOURCE_SHA256: &str\s*=\s*"', rb'"'),
+)
 
 
 def source_files():
@@ -32,13 +38,10 @@ def source_paths():
 
 
 def write_pins(digest):
-    patterns = [
-        (ASSETS, rb"(SOURCE_SHA256\s*=\s*')" + HEX + rb"(')"),
-        (RELAY, rb"(source\.digest\('hex'\)\s*===\s*')" + HEX + rb"(')"),
-    ]
     changed = []
-    for path, pattern in patterns:
+    for path, prefix, suffix in PINS:
         data = path.read_bytes()
+        pattern = rb'(' + prefix + rb')' + HEX + rb'(' + suffix + rb')'
         updated, count = re.subn(pattern, lambda match: match.group(1) + digest + match.group(2), data)
         if count != 1:
             raise RuntimeError(f'expected exactly one reviewed pin in {path}')
@@ -49,12 +52,11 @@ def write_pins(digest):
 
 
 def verify_pins(digest):
-    for path, pattern, label in (
-            (ASSETS, rb"SOURCE_SHA256\s*=\s*'(" + HEX + rb")'", 'src/nx/remote_assets.py SOURCE_SHA256'),
-            (RELAY, rb"source\.digest\('hex'\)\s*===\s*'(" + HEX + rb")'", 'tools/nx-relay/server.mjs source pin')):
+    for path, prefix, suffix in PINS:
+        pattern = prefix + rb'(' + HEX + rb')' + suffix
         matches = re.findall(pattern, path.read_bytes())
         if matches != [digest]:
-            raise RuntimeError(label + ' is stale')
+            raise RuntimeError(f'reviewed pin is stale in {path.relative_to(ROOT)}')
 
 
 def sync_public(folder):
