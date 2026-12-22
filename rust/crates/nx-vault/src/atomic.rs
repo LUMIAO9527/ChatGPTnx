@@ -2,12 +2,40 @@
 //! Windows sharing violations. Failed writes keep the original bytes intact.
 use crate::error::{Error, Result};
 use crate::win32;
-use std::fs::{self, FileTimes, OpenOptions};
+use std::fs::{self, File, FileTimes, Metadata, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const RETRY_DELAYS_MS: [u64; 6] = [0, 10, 20, 40, 80, 160];
+
+/// Validate the object that was opened, before using the same handle for I/O.
+pub fn checked_metadata(file: &File) -> Result<Metadata> {
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(Error::credential(
+                "Credential path contains a link or reparse point",
+            ));
+        }
+        if metadata.is_file() && win32::hard_link_count(file)? > 1 {
+            return Err(Error::credential("Credential path has multiple hard links"));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.is_file() && metadata.nlink() > 1 {
+            return Err(Error::credential("Credential path has multiple hard links"));
+        }
+    }
+    if !metadata.is_dir() && !metadata.is_file() {
+        return Err(Error::credential("Unsupported file type"));
+    }
+    Ok(metadata)
+}
 
 /// Reject links, junctions/reparse points and multiply-linked credential files.
 pub fn assert_safe_path(path: &Path) -> Result<PathBuf> {
@@ -26,18 +54,14 @@ pub fn assert_safe_path(path: &Path) -> Result<PathBuf> {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err(Error::credential(
-                    "Credential path contains a link or reparse point",
-                ));
-            }
-        }
-        if item == absolute.as_path() && metadata.is_file() {
-            let links = win32::hard_link_count(item)?;
-            if links > 1 {
-                return Err(Error::credential("Credential path has multiple hard links"));
+            use std::os::windows::fs::OpenOptionsExt;
+            if item.has_root() {
+                let file = OpenOptions::new()
+                    .access_mode(0)
+                    .share_mode(7)
+                    .custom_flags(0x0220_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+                    .open(item)?;
+                checked_metadata(&file)?;
             }
         }
     }

@@ -17,10 +17,6 @@ mod platform {
     const SE_FILE_OBJECT: u32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 4;
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
-    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
-    const GENERIC_READ_WRITE: u32 = 0xC000_0000;
-    const OPEN_ALWAYS: u32 = 4;
-    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
     const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
 
     #[repr(C)]
@@ -56,15 +52,6 @@ mod platform {
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
         fn GetCurrentProcess() -> *mut c_void;
         fn CloseHandle(handle: *mut c_void) -> i32;
-        fn CreateFileW(
-            name: *const u16,
-            access: u32,
-            share: u32,
-            security: *mut c_void,
-            creation: u32,
-            flags: u32,
-            template: *mut c_void,
-        ) -> *mut c_void;
         fn GetFileInformationByHandle(
             handle: *mut c_void,
             information: *mut ByHandleFileInformation,
@@ -322,41 +309,29 @@ mod platform {
     /// Exclusive, share-none handle used for the credential store and the
     /// continuation ledger. Closing the handle releases the lock.
     pub struct FileLock {
-        handle: *mut c_void,
+        _file: std::fs::File,
     }
 
     impl FileLock {
         pub fn acquire(path: &Path) -> Result<Self> {
-            let mut wide_path: Vec<u16> = path.as_os_str().encode_wide().collect();
-            wide_path.push(0);
-            // SAFETY: wide_path is NUL-terminated; share mode 0 denies other
-            // openers until this handle is closed.
-            let handle = unsafe {
-                CreateFileW(
-                    wide_path.as_ptr(),
-                    GENERIC_READ_WRITE,
-                    0,
-                    null_mut(),
-                    OPEN_ALWAYS,
-                    FILE_ATTRIBUTE_NORMAL,
-                    null_mut(),
-                )
-            };
-            if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-                return Err(Error::credential(
-                    "Credential store is busy; retry after the current operation finishes",
-                ));
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .share_mode(0)
+                .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+                .open(path)
+                .map_err(|_| {
+                    Error::credential(
+                        "Credential store is busy; retry after the current operation finishes",
+                    )
+                })?;
+            let metadata = crate::atomic::checked_metadata(&file)?;
+            if !metadata.is_file() {
+                return Err(Error::credential("Credential lock is not a file"));
             }
-            Ok(Self { handle })
-        }
-    }
-
-    impl Drop for FileLock {
-        fn drop(&mut self) {
-            // SAFETY: the lock owns exactly this handle for its whole lifetime.
-            unsafe {
-                CloseHandle(self.handle);
-            }
+            Ok(Self { _file: file })
         }
     }
 
@@ -384,25 +359,14 @@ mod platform {
         Ok(())
     }
 
-    pub fn hard_link_count(path: &Path) -> Result<u32> {
-        let mut wide_path: Vec<u16> = path.as_os_str().encode_wide().collect();
-        wide_path.push(0);
-        // SAFETY: wide_path is NUL-terminated; read attributes only with full sharing.
-        let handle =
-            unsafe { CreateFileW(wide_path.as_ptr(), 0x80, 7, null_mut(), 3, 0x80, null_mut()) };
-        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-            return Err(Error::Io(std::io::Error::last_os_error()));
-        }
+    pub fn hard_link_count(file: &std::fs::File) -> std::io::Result<u32> {
+        use std::os::windows::io::AsRawHandle;
         // SAFETY: fully zeroed POD structure matching BY_HANDLE_FILE_INFORMATION.
         let mut information: ByHandleFileInformation = unsafe { std::mem::zeroed() };
         // SAFETY: handle is live and information points to writable storage.
-        let ok = unsafe { GetFileInformationByHandle(handle, &mut information) };
-        // SAFETY: this function owns the handle.
-        unsafe {
-            CloseHandle(handle);
-        }
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) };
         if ok == 0 {
-            return Err(Error::Io(std::io::Error::last_os_error()));
+            return Err(std::io::Error::last_os_error());
         }
         Ok(information.links)
     }
@@ -465,10 +429,6 @@ mod platform {
     pub fn random_bytes(buffer: &mut [u8]) -> Result<()> {
         fallback_seed(buffer);
         Ok(())
-    }
-
-    pub fn hard_link_count(_path: &Path) -> Result<u32> {
-        Ok(1)
     }
 
     static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);

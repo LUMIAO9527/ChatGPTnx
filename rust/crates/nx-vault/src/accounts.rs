@@ -40,8 +40,12 @@ pub fn read_accounts(path: &Path) -> Result<Vec<String>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };
+    parse_accounts(&raw)
+}
+
+pub fn parse_accounts(raw: &[u8]) -> Result<Vec<String>> {
     let text =
-        std::str::from_utf8(strip_bom(&raw)).map_err(|_| Error::invalid("账号清单编码不正确"))?;
+        std::str::from_utf8(strip_bom(raw)).map_err(|_| Error::invalid("账号清单编码不正确"))?;
     let mut seen = HashSet::new();
     let mut result = Vec::new();
     for line in text.lines() {

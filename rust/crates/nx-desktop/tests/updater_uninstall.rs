@@ -95,7 +95,10 @@ fn release_requires_bounded_metadata_asset_and_matching_digest() {
     let mut stale = metadata(binary.len(), &hash);
     stale.body = String::from_utf8(stale.body)
         .unwrap()
-        .replace("/luirai/", "/former-owner/")
+        .replace(
+            "https://github.com/luirai/",
+            "https://github.com/former-owner/",
+        )
         .into_bytes();
     assert!(updater::check(&Source::new(vec![stale]), "3.0.0", &cancel).is_err());
     assert!(updater::check(

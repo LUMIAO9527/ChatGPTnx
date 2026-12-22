@@ -1,8 +1,11 @@
 //! Import a portable profile before the native store creates its defaults.
 use nx_vault::{accounts, atomic, credential, json::Json};
-use std::fs::{self, File, FileTimes};
+use std::fs::{self, FileTimes};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+
+mod paths;
+use paths::{absolute, publish, remove_tree, Pinned};
 
 const COMPLETE: &str = "_data/legacy-import.json";
 const PENDING: &str = "_wip/legacy-import-pending";
@@ -24,9 +27,30 @@ const DATA_FILES: &[&str] = &[
     "zcode-quota.json",
 ];
 
-pub fn system_candidates(root: &Path, exe: Option<&Path>, discover: bool) -> Vec<PathBuf> {
+pub struct Candidate {
+    path: PathBuf,
+    explicit: bool,
+}
+
+impl Candidate {
+    pub fn explicit(path: PathBuf) -> Self {
+        Self {
+            path,
+            explicit: true,
+        }
+    }
+
+    pub fn discovered(path: PathBuf) -> Self {
+        Self {
+            path,
+            explicit: false,
+        }
+    }
+}
+
+pub fn system_candidates(root: &Path, exe: Option<&Path>, discover: bool) -> Vec<Candidate> {
     if let Some(explicit) = std::env::var_os("CHATGPTNX_LEGACY_ROOT").filter(|p| !p.is_empty()) {
-        return vec![PathBuf::from(explicit)];
+        return vec![Candidate::explicit(PathBuf::from(explicit))];
     }
     if !discover {
         return Vec::new();
@@ -63,7 +87,9 @@ pub fn system_candidates(root: &Path, exe: Option<&Path>, discover: bool) -> Vec
         for name in ["ChatGPTnx", "Nx"] {
             paths.push(base.join(name));
         }
-        paths.push(base.to_path_buf());
+        if installation_marker(base) {
+            paths.push(base.to_path_buf());
+        }
     }
     for variable in [
         "LOCALAPPDATA",
@@ -86,15 +112,7 @@ pub fn system_candidates(root: &Path, exe: Option<&Path>, discover: bool) -> Vec
     }
     #[cfg(windows)]
     paths.push(PathBuf::from(r"D:\ChatGPTnx"));
-    paths
-}
-
-fn safe(path: &Path) -> io::Result<PathBuf> {
-    atomic::assert_safe_path(path).map_err(io::Error::other)
-}
-
-fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    atomic::atomic_replace(path, bytes, true).map_err(io::Error::other)
+    paths.into_iter().map(Candidate::discovered).collect()
 }
 
 fn document(bytes: &[u8]) -> Option<Json> {
@@ -109,7 +127,7 @@ fn has_data(path: &Path, depth: usize) -> io::Result<bool> {
         Err(error) => Err(error),
         Ok(meta) if !meta.is_dir() || depth == 0 => Ok(true),
         Ok(_) => {
-            safe(path)?;
+            let _directory = Pinned::directory(path)?;
             for child in fs::read_dir(path)? {
                 let child = child?;
                 if has_data(&child.path(), depth - 1)? {
@@ -130,40 +148,116 @@ fn destination_empty(root: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-fn source_layout(path: &Path) -> Option<(PathBuf, PathBuf)> {
-    if !path.is_absolute() || !path.is_dir() {
+fn installation_marker(root: &Path) -> bool {
+    read(&root.join(crate::lifecycle::LOCATION_MARKER))
+        .ok()
+        .and_then(|(raw, _)| document(&raw))
+        .is_some_and(|marker| matches!(marker.get("schema"), Some(Json::Int(1))))
+        || Pinned::read(&root.join("ChatGPTnx.exe"))
+            .and_then(|handle| handle.file.metadata())
+            .is_ok_and(|meta| meta.is_file())
+}
+
+fn source_layout(candidate: &Candidate) -> Option<(PathBuf, PathBuf)> {
+    let path = &candidate.path;
+    if !path.is_absolute() {
         return None;
     }
-    let path = safe(path).ok()?;
-    let (root, data) = if path.file_name().is_some_and(|name| name == "_data") {
+    let directory = Pinned::directory(path).ok()?;
+    let path = directory.canonical_path(path).ok()?;
+    let (root, data) = if path
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("_data"))
+    {
         (path.parent()?.to_path_buf(), path)
     } else if path.join("_data").is_dir() {
         (path.clone(), path.join("_data"))
     } else {
         (path.clone(), path)
     };
-    safe(&data).ok()?;
-    let recognizable = [&root, &data].iter().any(|folder| {
-        ["accounts.txt", "snapshots"]
-            .iter()
-            .any(|name| has_data(&folder.join(name), 6).unwrap_or(false))
-    }) || DATA_FILES
+    Pinned::directory(&data).ok()?;
+    let named = root.file_name().is_some_and(|name| {
+        name.eq_ignore_ascii_case("ChatGPTnx") || name.eq_ignore_ascii_case("Nx")
+    });
+    (candidate.explicit || named || installation_marker(&root)).then_some((root, data))
+}
+
+fn source_file(root: &Path, data: &Path, name: &str) -> PathBuf {
+    let preferred = root.join(name);
+    if fs::symlink_metadata(&preferred).is_ok() {
+        preferred
+    } else {
+        data.join(name)
+    }
+}
+
+fn source_strength(root: &Path, data: &Path) -> u8 {
+    let valid_accounts = read(&source_file(root, data, "accounts.txt"))
+        .ok()
+        .and_then(|(raw, _)| accounts::parse_accounts(&raw).ok())
+        .is_some_and(|roster| !roster.is_empty())
+        || {
+            let vault = data.join("vault.json");
+            read(&vault).is_ok_and(|(raw, _)| {
+                nx_vault::vault::Vault::from_encrypted_bytes(&vault, &raw).is_ok()
+            })
+        };
+    let valid_settings = ["state.json", "settings.json", "config.json"]
         .iter()
-        .chain(["settings.json", "config.json"].iter())
-        .any(|name| data.join(name).is_file());
-    recognizable.then_some((root, data))
+        .any(|name| {
+            read(&data.join(name))
+                .ok()
+                .and_then(|(raw, _)| document(&raw))
+                .is_some_and(|value| {
+                    let settings = value.get("settings").unwrap_or(&value);
+                    settings.as_object().is_some_and(|entries| {
+                        entries
+                            .iter()
+                            .any(|(key, value)| nx_vault::settings::valid_setting(key, value))
+                    }) || ["account_meta", "usage", "usage_archive"]
+                        .iter()
+                        .any(|key| {
+                            value
+                                .get(key)
+                                .and_then(Json::as_object)
+                                .is_some_and(|entries| !entries.is_empty())
+                        })
+                })
+        });
+    if valid_accounts || valid_settings {
+        return 2 + u8::from(valid_accounts && valid_settings);
+    }
+    let anchored = ["accounts.txt", "snapshots"]
+        .iter()
+        .any(|name| has_data(&source_file(root, data, name), 6).unwrap_or(false));
+    u8::from(
+        anchored
+            || DATA_FILES
+                .iter()
+                .chain(["settings.json", "config.json"].iter())
+                .any(|name| Pinned::read(&data.join(name)).is_ok()),
+    )
+}
+
+fn overlaps(left: &Path, right: &Path) -> bool {
+    use crate::lifecycle::{same_folder, SystemFileIdentity};
+    left.ancestors()
+        .any(|parent| same_folder(parent, right, &SystemFileIdentity))
+        || right
+            .ancestors()
+            .any(|parent| same_folder(parent, left, &SystemFileIdentity))
 }
 
 fn read(source: &Path) -> io::Result<(Vec<u8>, fs::Metadata)> {
-    let file = File::open(safe(source)?)?;
-    let metadata = file.metadata()?;
+    let handle = Pinned::read(source)?;
+    let metadata = handle.file.metadata()?;
     if !metadata.is_file() || metadata.len() > MAX_FILE {
         return Err(io::Error::other("unsupported legacy file"));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+    (&handle.file).take(MAX_FILE + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 != metadata.len()
-        || fs::metadata(source)?.modified()? != metadata.modified()?
+        || handle.file.metadata()?.modified()? != metadata.modified()?
     {
         return Err(io::Error::other("legacy file changed while being read"));
     }
@@ -178,7 +272,7 @@ struct Stage {
 
 impl Stage {
     fn write(&mut self, relative: &Path, bytes: &[u8]) -> io::Result<()> {
-        save(&self.path.join(relative), bytes)?;
+        paths::write_new(&self.path.join(relative), bytes, None)?;
         self.copied += 1;
         Ok(())
     }
@@ -206,12 +300,13 @@ impl Stage {
                     credential::encode_credential_bytes(&plaintext).map_err(io::Error::other)?;
             }
         }
-        self.write(relative, &bytes)?;
         // The snapshot mtime participates in freshness and quota metadata.
-        File::options()
-            .write(true)
-            .open(self.path.join(relative))?
-            .set_times(FileTimes::new().set_modified(meta.modified()?))?;
+        paths::write_new(
+            &self.path.join(relative),
+            &bytes,
+            Some(FileTimes::new().set_modified(meta.modified()?)),
+        )?;
+        self.copied += 1;
         Ok(())
     }
 
@@ -225,10 +320,17 @@ impl Stage {
         if !source.exists() {
             return Ok(());
         }
-        if depth == 0 || safe(source).is_err() {
+        if depth == 0 {
             self.skipped += 1;
             return Ok(());
         }
+        let _directory = match Pinned::directory(source) {
+            Ok(handle) => handle,
+            Err(_) => {
+                self.skipped += 1;
+                return Ok(());
+            }
+        };
         for entry in fs::read_dir(source)? {
             let entry = entry?;
             let target = relative.join(entry.file_name());
@@ -313,31 +415,23 @@ fn state(stage: &mut Stage, data: &Path) -> io::Result<()> {
 }
 
 fn prepare(stage: &mut Stage, root: &Path, data: &Path) -> io::Result<()> {
-    let source = |name: &str| {
-        let preferred = root.join(name);
-        if fs::symlink_metadata(&preferred).is_ok() {
-            preferred
-        } else {
-            data.join(name)
+    match read(&source_file(root, data, "accounts.txt")) {
+        Ok((raw, _)) if accounts::parse_accounts(&raw).is_ok() => {
+            stage.write(Path::new("accounts.txt"), &raw)?;
         }
-    };
-    let roster = source("accounts.txt");
-    if fs::symlink_metadata(&roster).is_ok() {
-        if safe(&roster)
-            .ok()
-            .is_some_and(|path| accounts::read_accounts(&path).is_ok())
-        {
-            stage.copy(&roster, Path::new("accounts.txt"), false)?;
-        } else {
+        Ok((raw, _)) => {
             stage.skipped += 1;
-            stage.copy(
-                &roster,
-                Path::new("_data/legacy-recovery/accounts.txt"),
-                false,
-            )?;
+            stage.write(Path::new("_data/legacy-recovery/accounts.txt"), &raw)?;
         }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => stage.skipped += 1,
     }
-    stage.tree(&source("snapshots"), Path::new("snapshots"), true, 5)?;
+    stage.tree(
+        &source_file(root, data, "snapshots"),
+        Path::new("snapshots"),
+        true,
+        5,
+    )?;
     for name in DATA_FILES
         .iter()
         .copied()
@@ -346,7 +440,9 @@ fn prepare(stage: &mut Stage, root: &Path, data: &Path) -> io::Result<()> {
         let relative = Path::new("_data").join(name);
         if name == "vault.json" {
             match read(&data.join(name)) {
-                Ok((raw, _)) if nx_vault::vault::Vault::open(&data.join(name)).is_ok() => {
+                Ok((raw, _))
+                    if nx_vault::vault::Vault::from_encrypted_bytes(&relative, &raw).is_ok() =>
+                {
                     stage.write(&relative, &raw)?;
                 }
                 Ok(_) => {
@@ -391,92 +487,124 @@ pub(crate) fn cached_usage(data: &Path, period: &str) -> Option<Json> {
     reports.get(period).cloned()
 }
 
-/// Windows rename with no replacement and write-through semantics. A file
-/// created after the initial emptiness check wins over a staged copy.
-#[cfg(windows)]
-fn publish(source: &Path, destination: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+fn publish_if_vacant(source: &Path, target: &Path) -> io::Result<()> {
+    match publish(source, target, false) {
+        Ok(()) => Ok(()),
+        Err(_) if fs::symlink_metadata(target).is_ok() => Ok(()),
+        Err(error) => Err(error),
     }
-    let wide = |path: &Path| {
-        path.as_os_str()
-            .encode_wide()
-            .chain([0])
-            .collect::<Vec<_>>()
-    };
-    let (from, to) = (wide(source), wide(destination));
-    // Both buffers are NUL-terminated and live through the call.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 8) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn publish(source: &Path, destination: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(destination).is_ok() {
-        return Err(io::ErrorKind::AlreadyExists.into());
-    }
-    fs::rename(source, destination)
 }
 
 fn commit(staged: &Path, destination: &Path, marker: &Path) -> io::Result<()> {
-    safe(staged)?;
-    safe(destination)?;
+    let _staged = Pinned::directory(staged)?;
+    let _destination = Pinned::directory(destination)?;
     for entry in fs::read_dir(staged)? {
         let entry = entry?;
         let path = entry.path();
         if path == marker {
             continue;
         }
-        safe(&path)?;
         let target = destination.join(entry.file_name());
-        safe(&target)?;
         if entry.file_type()?.is_dir() {
-            fs::create_dir_all(&target)?;
-            crate::vault_store::secure_private_path(&target).map_err(io::Error::other)?;
-            commit(&path, &target, marker)?;
+            match paths::ensure_directory(&target) {
+                Ok(_target) => commit(&path, &target, marker)?,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::NotADirectory
+                    ) && fs::symlink_metadata(&target).is_ok() =>
+                {
+                    // Leave the staged subtree for final cleanup. It may hold
+                    // the pending marker needed to resume the other files.
+                }
+                Err(error) => return Err(error),
+            }
         } else {
-            publish(&path, &target)?;
+            publish_if_vacant(&path, &target)?;
         }
     }
     Ok(())
 }
 
-/// Return true when the destination has a completed import. Original files are
-/// read only. Publishing resumes from the private staging tree after interruption.
-pub fn import(root: &Path, candidates: &[PathBuf]) -> io::Result<bool> {
-    let root = safe(root)?;
+fn cleanup_orphans(work: &Path) -> io::Result<()> {
+    let _directory = Pinned::directory(work)?;
+    for entry in fs::read_dir(work)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let token = name
+            .to_str()
+            .and_then(|text| text.strip_prefix("legacy-import-"));
+        if token
+            .is_some_and(|token| token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+            && entry.file_type()?.is_dir()
+        {
+            match remove_tree(&entry.path()) {
+                Ok(()) => {}
+                // A reparse entry or a removed directory is never traversed.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::NotFound
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn choose_source(root: &Path, candidates: &[Candidate]) -> Option<(PathBuf, PathBuf)> {
+    let mut best = None;
+    let mut rank = 0;
+    for (source, data) in candidates.iter().filter_map(source_layout) {
+        if overlaps(&source, root) {
+            continue;
+        }
+        let score = source_strength(&source, &data);
+        if score > rank {
+            best = Some((source, data));
+            rank = score;
+        }
+    }
+    best
+}
+
+/// Original files are read only. A completed staging tree can resume after interruption.
+pub fn import(root: &Path, candidates: &[Candidate]) -> io::Result<bool> {
+    let root = absolute(root)?;
+    let work = root.join("_wip");
+    if !work.exists()
+        && (candidates.is_empty()
+            || !destination_empty(&root)?
+            || choose_source(&root, candidates).is_none())
+    {
+        return Ok(false);
+    }
+    let _work = paths::ensure_directory(&work)?;
+    let _lock =
+        atomic::exclusive_file_lock(&work.join("legacy-import.lock")).map_err(io::Error::other)?;
+    cleanup_orphans(&work)?;
+
+    let root = Pinned::directory(&root)?.canonical_path(&root)?;
     let pending = root.join(PENDING);
     let complete = root.join(COMPLETE);
-    safe(&pending)?;
-    if !pending.exists() && (candidates.is_empty() || !destination_empty(&root)?) {
-        return Ok(false);
-    }
-    let selected = candidates
-        .iter()
-        .filter_map(|path| source_layout(path))
-        .find(|(source, _)| {
-            !crate::lifecycle::same_folder(source, &root, &crate::lifecycle::SystemFileIdentity)
-        });
-    if !pending.exists() && selected.is_none() {
-        return Ok(false);
-    }
-    let _lock = atomic::exclusive_file_lock(&root.join("_wip/legacy-import.lock"))
-        .map_err(io::Error::other)?;
-    if !pending.exists() {
+    if fs::symlink_metadata(&pending).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
         if !destination_empty(&root)? {
             return Ok(false);
         }
-        let Some((source, data)) = selected else {
+        let Some((source, data)) = choose_source(&root, candidates) else {
             return Ok(false);
         };
+        let source_handle = Pinned::directory(&source)?;
+        let _data = Pinned::directory(&data)?;
+        if overlaps(&source_handle.canonical_path(&source)?, &root) {
+            return Ok(false);
+        }
         let temp =
             pending.with_file_name(format!("legacy-import-{}", crate::updater::random_token()?));
         fs::create_dir(&temp)?;
         let result = (|| {
+            let _temp = Pinned::directory(&temp)?;
             crate::vault_store::secure_private_path(&temp).map_err(io::Error::other)?;
             let mut stage = Stage {
                 path: temp.clone(),
@@ -495,37 +623,39 @@ pub fn import(root: &Path, candidates: &[PathBuf]) -> io::Result<bool> {
             ])
             .to_bytes()
             .map_err(io::Error::other)?;
-            save(&temp.join(COMPLETE), &record)?;
-            publish(&temp, &pending)?;
+            paths::write_new(&temp.join(COMPLETE), &record, None)?;
+            drop(_temp);
+            publish(&temp, &pending, true)?;
             Ok(true)
         })();
         match result {
             Ok(true) => {}
             other => {
-                let _ = fs::remove_dir_all(&temp);
+                remove_tree(&temp)?;
                 return other;
             }
         }
     }
     let marker = pending.join(COMPLETE);
-    if marker.is_file() {
+    let has_marker = match read(&marker) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    if has_marker {
         commit(&pending, &root, &marker)?;
-        publish(&safe(&marker)?, &safe(&complete)?)?;
-    } else if !complete.is_file() {
-        return Err(io::Error::other("legacy import marker is missing"));
+        // A concurrently created state file or even a file where _data
+        // should be takes precedence over the optional migration marker.
+        match Pinned::directory(complete.parent().unwrap()) {
+            Ok(_data) => publish_if_vacant(&marker, &complete)?,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => return Err(error),
+        };
     }
-    // At this point the staging tree contains empty directories only.
-    remove_empty(&pending)?;
+    remove_tree(&pending)?;
     Ok(true)
-}
-
-fn remove_empty(path: &Path) -> io::Result<()> {
-    safe(path)?;
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            remove_empty(&entry.path())?;
-        }
-    }
-    fs::remove_dir(path)
 }

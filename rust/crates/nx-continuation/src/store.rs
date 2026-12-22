@@ -682,7 +682,11 @@ fn import_legacy_resume(folder: &Path, path: &Path, now: f64) -> Result<Json, Co
         nx_vault::atomic::assert_safe_path(&original).map_err(ContinuationError::store)?;
     let raw = fs::read(original).map_err(ContinuationError::store)?;
     let legacy = Json::parse_bytes(&raw).map_err(ContinuationError::store)?;
-    if legacy.as_object().is_none() || legacy.bool_at("blocked") == Some(true) {
+    if legacy.as_object().is_none()
+        || legacy
+            .get("blocked")
+            .is_some_and(|value| value.as_bool() != Some(false))
+    {
         return Err(malformed());
     }
     let mut claims = BTreeSet::new();
@@ -709,7 +713,9 @@ fn import_legacy_resume(folder: &Path, path: &Path, now: f64) -> Result<Json, Co
             let state = row.str_at("state");
             let reason = row.str_at("reason");
             if matches!(state, Some("acting" | "done" | "failed"))
-                || row.int_at("attempts").is_some_and(|value| value != 0)
+                || row
+                    .get("attempts")
+                    .is_some_and(|value| !matches!(value, Json::Int(0)))
                 || matches!(
                     reason,
                     Some(
