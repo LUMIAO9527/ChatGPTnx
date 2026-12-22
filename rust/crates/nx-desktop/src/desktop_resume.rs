@@ -104,6 +104,37 @@ fn user_thread(home: &Path, id: &str) -> bool {
  &[text(id)]).is_ok_and(|r|r.len()==1)
 }
 
+// Attached user chats have their own submission and receipt. Never use
+// the parent as a substitute target, or an attached chat as the caller.
+fn attached_parent(home: &Path, id: &str) -> Option<String> {
+    if !valid_thread_id(id) {
+        return None;
+    }
+    let path = database(home, "state_")?;
+    let rows = Winsqlite3::system()
+        .query(
+            &path,
+            "SELECT attached_thread_parent_id AS parent FROM threads
+         WHERE id=?1 AND archived=0 AND source='vscode' AND thread_source='user'
+         AND agent_role IS NULL AND agent_nickname IS NULL
+         AND (agent_path IS NULL OR agent_path='/root')
+         AND attached_thread_parent_id IS NOT NULL",
+            &[text(id)],
+        )
+        .ok()?;
+    let [row] = rows.as_slice() else { return None };
+    let parent = row.str("parent")?;
+    (parent != id && user_thread(home, parent)).then(|| parent.to_owned())
+}
+
+fn same_target(home: &Path, id: &str, row: &Json) -> bool {
+    match row.get("desktop_parent") {
+        None => user_thread(home, id),
+        Some(Json::Str(parent)) => attached_parent(home, id).as_ref() == Some(parent),
+        _ => false,
+    }
+}
+
 pub(crate) fn no_orca(reader: &OrcaRead, id: &str, turn: &str) -> bool {
     let Ok(root) = reader.root() else {
         return false;
@@ -214,10 +245,14 @@ pub(crate) fn capture_for_switch(
                     || start > end
                     || !(now - WINDOW..=now).contains(&end)))
                 || (!running && start < auth.mtime_ms() / 1000)
-                || !user_thread(home, id)
             {
                 return None;
             }
+            let parent = if user_thread(home, id) {
+                None
+            } else {
+                Some(attached_parent(home, id)?)
+            };
             let ids = db
                 .query(
                     &logs,
@@ -242,7 +277,7 @@ pub(crate) fn capture_for_switch(
             {
                 return None;
             }
-            Some(Json::object([
+            let mut row = Json::object([
                 ("thread_id", Json::from(id)),
                 ("turn_id", Json::from(turn)),
                 ("started_at", Json::Int(start)),
@@ -256,7 +291,11 @@ pub(crate) fn capture_for_switch(
                 ("channel", Json::from("desktop")),
                 ("desktop_proof", Json::from("submission_process_v1")),
                 ("origin_auth_sha", Json::from(origin)),
-            ]))
+            ]);
+            if let Some(parent) = parent {
+                row.set("desktop_parent", Json::from(parent));
+            }
+            Some(row)
         })
         .collect()
 }
@@ -650,7 +689,7 @@ impl Review<'_> {
         )
         .ok()?;
         if !eligible(row, &latest(home, id)?)
-            || !user_thread(home, id)
+            || !same_target(home, id, row)
             || !user_thread(home, &source)
             || !no_orca(reader, id, turn)
             || !guard(store, fact, settings, cancelled)
@@ -836,6 +875,23 @@ mod tests {
             .count();
         println!("running={running} quota={}", rows.len() - running);
         assert!(running > 0);
+        if let Ok(id) = std::env::var("NX_INSPECT_ATTACHED") {
+            let home = store.codex_home();
+            let parent = attached_parent(home, &id).expect("attached user chat required");
+            let (turn, status, _, _, _) = latest(home, &id).unwrap();
+            let mut row = Json::object([("desktop_parent", Json::from(parent.as_str()))]);
+            assert!(same_target(home, &id, &row));
+            assert!(!same_target(home, &parent, &row));
+            row.set("desktop_parent", Json::from(id.as_str()));
+            assert!(!same_target(home, &id, &row));
+            if status == "inProgress" && active(&id, &turn) {
+                assert!(rows.iter().any(|r| r.str_at("thread_id") == Some(&id)
+                    && r.str_at("turn_id") == Some(&turn)
+                    && r.str_at("desktop_parent") == Some(&parent)));
+                println!("active attached submission verified");
+            }
+            println!("attached identity verified");
+        }
     }
 
     struct Reply(Option<Json>);

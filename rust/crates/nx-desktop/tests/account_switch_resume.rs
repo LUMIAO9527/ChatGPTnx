@@ -1786,6 +1786,11 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
         "desktop",
         "running",
         "relay_running",
+        "side_running",
+        "side_quota",
+        "side_worker",
+        "side_archived",
+        "side_orphan",
         "stale_running",
         "manual_disabled",
         "other_process",
@@ -1805,22 +1810,42 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
         let logs = TestDb::open(&home.join("logs_2.sqlite"));
         logs.exec(&format!(r#"CREATE TABLE logs(thread_id,ts,target,feedback_log_body,process_uuid);
          INSERT INTO logs VALUES('{ID}',1735689920,'codex_core::session::turn','submission.id="{TURN}"','pid:26044:{ID}');"#));
+        if case.starts_with("side_") {
+            state.exec(&format!(
+                "ALTER TABLE threads ADD COLUMN agent_path;
+            UPDATE threads SET attached_thread_parent_id='{TURN}';
+            INSERT INTO threads VALUES('{TURN}','desktop',0,NULL,NULL,NULL,'user','vscode',NULL);"
+            ));
+            match case {
+                "side_worker" => state.exec(&format!(
+                    "UPDATE threads SET agent_path='/root/worker' WHERE id='{ID}'"
+                )),
+                "side_archived" => {
+                    state.exec(&format!("UPDATE threads SET archived=1 WHERE id='{TURN}'"))
+                }
+                "side_orphan" => state.exec(&format!("DELETE FROM threads WHERE id='{TURN}'")),
+                _ => (),
+            }
+        }
         match case{
-         "running"|"relay_running"|"stale_running"|"manual_disabled"=>history.exec("UPDATE thread_turns SET status='inProgress',completed_at=NULL,error_json=NULL"),
+         "side_running"|"running"|"relay_running"|"stale_running"|"manual_disabled"=>history.exec("UPDATE thread_turns SET status='inProgress',completed_at=NULL,error_json=NULL"),
          "subagent"=>state.exec("UPDATE threads SET agent_role='worker'"),
          "other_process"=>logs.exec("UPDATE logs SET process_uuid=replace(process_uuid,'26044','26045')"),
          "ambiguous"=>logs.exec("INSERT INTO logs SELECT thread_id,ts,target,feedback_log_body,replace(process_uuid,'26044','26045') FROM logs"),
          "newer_turn"=>history.exec(&format!("INSERT INTO thread_turns VALUES('{ID}','{ID}',1735689980,NULL,NULL,'inProgress',2,'{ID}')")),
          _=>()
       }
-        let mut request = if case == "relay_running" {
+        let mut request = if matches!(case, "relay_running" | "side_running") {
             SwitchRequest::relay("b@example.com")
         } else {
             SwitchRequest::manual("b@example.com")
         };
         request.task_continuation = !matches!(case, "disabled" | "manual_disabled");
         let mut process = ScriptedProcess::new(true);
-        process.busy = matches!(case, "running" | "relay_running" | "manual_disabled");
+        process.busy = matches!(
+            case,
+            "side_running" | "running" | "relay_running" | "manual_disabled"
+        );
         let clock = FakeClock::new(1_735_690_000);
         let result = AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
             .execute(&request)
@@ -1828,11 +1853,14 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
         let store =
             ContinuationStore::open(fixture.store.data_dir(), clock.now_unix() as f64).unwrap();
         let row = store.data.get_path(&["work", ID]);
-        if matches!(case, "desktop" | "running" | "relay_running") {
+        if matches!(
+            case,
+            "desktop" | "running" | "relay_running" | "side_running" | "side_quota"
+        ) {
             let row = row.expect("desktop turn was skipped");
             assert_eq!(
                 row.str_at("failure_kind"),
-                Some(if case == "desktop" {
+                Some(if matches!(case, "desktop" | "side_quota") {
                     "usage_limit"
                 } else {
                     "manual_restart"
@@ -1841,6 +1869,11 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
             assert_eq!(row.str_at("turn_id"), Some(TURN));
             assert_eq!(row.str_at("route"), Some("desktop"));
             assert_eq!(row.str_at("state"), Some("queued"));
+            assert_eq!(
+                row.str_at("desktop_parent"),
+                case.starts_with("side_").then_some(TURN)
+            );
+            assert!(store.data.get_path(&["work", TURN]).is_none());
             assert_eq!(row.str_at("desktop_switch"), result.operation_id.as_deref());
             assert!(!store.consumed(row));
         } else {
