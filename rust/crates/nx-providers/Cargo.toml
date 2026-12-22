@@ -1,0 +1,8 @@
+[package]
+name = "nx-providers"
+edition.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+nx-vault = { workspace = true }

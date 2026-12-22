@@ -413,6 +413,7 @@ fn write_value(
 struct Parser {
     chars: Vec<char>,
     position: usize,
+    exact_decimals: bool,
 }
 
 impl Parser {
@@ -618,6 +619,9 @@ impl Parser {
                 return Ok(Json::Int(number));
             }
         }
+        if self.exact_decimals {
+            return Ok(Json::Str(text));
+        }
         let number = text.parse::<f64>().map_err(|_| JsonError::InvalidNumber)?;
         if !number.is_finite() {
             return Err(JsonError::NonFiniteNumber);
@@ -627,9 +631,14 @@ impl Parser {
 }
 
 pub fn parse(text: &str) -> Result<Json, JsonError> {
+    parse_with_decimal_mode(text, false)
+}
+
+fn parse_with_decimal_mode(text: &str, exact_decimals: bool) -> Result<Json, JsonError> {
     let mut parser = Parser {
         chars: text.chars().collect(),
         position: 0,
+        exact_decimals,
     };
     let value = parser.value(0)?;
     parser.skip_whitespace();
@@ -643,4 +652,12 @@ pub fn parse_bytes(raw: &[u8]) -> Result<Json, JsonError> {
     let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
     let text = std::str::from_utf8(raw).map_err(|_| JsonError::UnicodeError)?;
     parse(text)
+}
+
+/// Keep fractional numbers and integers outside the i64 range as their exact
+/// wire text. Useful when a consumer parses decimal amounts into fixed point.
+pub fn parse_bytes_with_exact_decimals(raw: &[u8]) -> Result<Json, JsonError> {
+    let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+    let text = std::str::from_utf8(raw).map_err(|_| JsonError::UnicodeError)?;
+    parse_with_decimal_mode(text, true)
 }
