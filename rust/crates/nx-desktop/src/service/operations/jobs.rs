@@ -6,7 +6,10 @@ use crate::{
 };
 use nx_vault::{credential::credential_facts, quota::AccountQuota};
 use std::{
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc,
+    },
     time::{Duration, Instant},
 };
 struct Reply {
@@ -25,6 +28,8 @@ struct Recovery {
 pub(in crate::service) struct Worker {
     rx: Option<mpsc::Receiver<Reply>>,
     cancel: CancelFlag,
+    full_refresh: bool,
+    pub(in crate::service) source_priority: Arc<AtomicUsize>,
     failed: usize,
     completed: usize,
     recovery: Option<std::thread::JoinHandle<Option<Recovery>>>,
@@ -71,6 +76,10 @@ fn verify(s: Store, request: Json, cancel: CancelFlag) -> Option<Recovery> {
     })
 }
 impl Service {
+    pub(in crate::service) fn full_refresh_running(&self) -> bool {
+        (self.extra.jobs.full_refresh || self.extra.jobs.background) && self.extra.jobs.rx.is_some()
+    }
+
     pub(in crate::service) fn stop_queries(&mut self) {
         self.extra.jobs.cancel.cancel();
         self.extra.jobs.rx = None;
@@ -83,6 +92,7 @@ impl Service {
         m: &str,
         mut accounts: Vec<String>,
         force: bool,
+        full_refresh: bool,
     ) -> Result<Json> {
         if self.active_operations() != 0 || self.login_flow.is_some() {
             return Err("busy");
@@ -102,6 +112,7 @@ impl Service {
         if accounts.is_empty() {
             return Ok(out);
         }
+        let priority = self.extra.jobs.source_priority.clone();
         let id = token()?;
         out.set("operation_id", Json::from(&id));
         let usage = matches!(m, "refresh_usage_scope" | "get_usage_all");
@@ -116,6 +127,12 @@ impl Service {
                 let net = QuotaNet::new(&WinHttpPort, &SystemClock, &state);
                 for name in accounts {
                     for is_usage in [true, false] {
+                        while full_refresh && priority.load(Ordering::Acquire) != 0 {
+                            if cancel.is_cancelled() {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
                         if cancel.is_cancelled() {
                             return;
                         }
@@ -158,6 +175,7 @@ impl Service {
             ),
         ]));
         self.extra.jobs.rx = Some(rx);
+        self.extra.jobs.full_refresh = full_refresh;
         self.extra.jobs.failed = 0;
         self.extra.jobs.completed = 0;
         Ok(out)
@@ -200,7 +218,7 @@ impl Service {
                 if let Some(name) = self.extra.jobs.scheduled.pop() {
                     if s.read_accounts().is_ok_and(|a| a.contains(&name))
                         && self
-                            .start_queries(&s, "refresh_all", vec![name], false)
+                            .start_queries(&s, "refresh_all", vec![name], false, true)
                             .is_ok()
                     {
                         self.extra.jobs.background = true;

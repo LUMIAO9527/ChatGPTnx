@@ -11,6 +11,7 @@ pub mod assets;
 pub mod bridge;
 pub mod continuation_shadow;
 mod desktop_resume;
+mod switch_timing;
 pub mod lifecycle;
 pub mod login;
 pub mod orca_read;

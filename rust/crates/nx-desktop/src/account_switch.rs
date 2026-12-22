@@ -85,9 +85,17 @@ pub struct SwitchRequest {
     pub task_continuation: bool,
     pub desktop_wait_ms: u64,
     pub continuation_dir: Option<PathBuf>,
+    pub(crate) preflight_expiry: Option<std::time::Instant>,
+    pub(crate) timing: Option<crate::switch_timing::SwitchTiming>,
 }
 
 impl SwitchRequest {
+    fn mark_timing(&self, stage: &'static str) {
+        if let Some(timing) = &self.timing {
+            timing.mark(stage);
+        }
+    }
+
     pub fn manual(email: &str) -> Self {
         Self {
             kind: SwitchKind::Manual,
@@ -100,6 +108,8 @@ impl SwitchRequest {
             task_continuation: true,
             desktop_wait_ms: DEFAULT_DESKTOP_WAIT_MS,
             continuation_dir: None,
+            timing: None,
+            preflight_expiry: None,
         }
     }
 
@@ -133,6 +143,8 @@ impl SwitchRequest {
             task_continuation: true,
             desktop_wait_ms: DEFAULT_DESKTOP_WAIT_MS,
             continuation_dir: None,
+            timing: None,
+            preflight_expiry: None,
         }
     }
 
@@ -182,6 +194,8 @@ impl SwitchRequest {
             task_continuation: false,
             desktop_wait_ms: DEFAULT_DESKTOP_WAIT_MS,
             continuation_dir: None,
+            timing: None,
+            preflight_expiry: None,
         }
     }
 }
@@ -1640,6 +1654,7 @@ impl<'a> AccountSwitch<'a> {
     }
 
     pub fn execute(&self, request: &SwitchRequest) -> Result<SwitchOutcome, SwitchFailure> {
+        request.mark_timing("transaction_entry");
         let operation_id = request
             .operation_id
             .clone()
@@ -1675,6 +1690,14 @@ impl<'a> AccountSwitch<'a> {
                 return Err(failure);
             }
         };
+        request.mark_timing("transaction_lock_acquired");
+        if request
+            .preflight_expiry
+            .is_some_and(|at| std::time::Instant::now() >= at)
+        {
+            request.mark_timing("candidate_preflight_expired");
+            return Err(SwitchFailure::new("quota_expired", "Candidate preflight expired"));
+        }
         self.ensure_no_pending_journal(&journal_path)?;
 
         // Validate all relevant paths for links/reparse points before any I/O.
@@ -2391,7 +2414,9 @@ impl<'a> AccountSwitch<'a> {
                         }
                     }
                     if let Some(automatic) = &request.automatic {
-                        if self.clock.now_unix() >= automatic.quota_valid_until {
+                        if self.clock.now_unix() >= automatic.quota_valid_until
+                            || request.preflight_expiry.is_some_and(|at| std::time::Instant::now() >= at)
+                        {
                             return Err(
                                 "Quota confirmation expired during automatic account switch"
                                     .to_owned(),
@@ -2474,6 +2499,7 @@ impl<'a> AccountSwitch<'a> {
                         "Credential file verification failed".to_owned(),
                     ));
                 }
+                request.mark_timing("credentials_verified");
                 update_journal(self.io, self.store, &mut journal, "live_verified", false)
                     .map_err(|error| SwitchFailure::new("journal_failed", error))?;
             }
@@ -2580,6 +2606,7 @@ impl<'a> AccountSwitch<'a> {
                 match self.process.wait_desktop_window(request.desktop_wait_ms) {
                     Ok(true) => {
                         desktop_restarted = true;
+                        request.mark_timing("window_ready");
                     }
                     Ok(false) => {
                         return Err(SwitchFailure::new(
@@ -2594,6 +2621,10 @@ impl<'a> AccountSwitch<'a> {
                         ))
                     }
                 }
+            }
+
+            if !desktop_was_running {
+                request.mark_timing("window_not_required");
             }
 
             // 8. Write/sync the committed journal BEFORE emitting any SwitchFact,
@@ -2706,6 +2737,7 @@ impl<'a> AccountSwitch<'a> {
                 outcome.target_auth_sha = Some(fact.target_auth_sha.clone());
                 outcome.origin_auth_sha = Some(fact.origin_auth_sha.clone());
                 outcome.fact = Some(fact);
+                request.mark_timing("committed");
             } else {
                 update_journal(self.io, self.store, &mut journal, "committed", false)
                     .map_err(|error| SwitchFailure::new("journal_failed", error))?;

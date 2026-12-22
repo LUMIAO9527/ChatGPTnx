@@ -2144,6 +2144,7 @@ impl OrcaRead {
                     ("fence", b.fence.into()),
                     ("submitted", submitted.into()),
                     ("completed", completed.into()),
+                    ("completion_recorded", cut.completed_ms.is_some().into()),
                     ("orca_turn_item", cut.turn_item_id.into()),
                     ("orca_reset_ms", cut.resets_at_ms.into()),
                     ("origin_auth_sha", digest.into()),
