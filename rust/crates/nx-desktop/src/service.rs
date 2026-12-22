@@ -407,6 +407,9 @@ pub struct Service {
     preferred_route: String,
     mobile_enabled: bool,
     mobile_started: bool,
+    mobile_retry_at: Option<std::time::Instant>,
+    mobile_load_retry: Option<std::time::Instant>,
+    mobile_save_retry: Option<std::time::Instant>,
     mobile_identity: Option<String>,
     relay_identity: Option<crate::relay_client::RelayIdentity>,
     #[cfg(windows)]
@@ -603,6 +606,9 @@ impl Service {
             preferred_route: String::new(),
             mobile_enabled: false,
             mobile_started: false,
+            mobile_retry_at: None,
+            mobile_load_retry: None,
+            mobile_save_retry: None,
             mobile_identity: None,
             relay_identity: None,
             #[cfg(windows)]
@@ -1462,10 +1468,23 @@ impl Service {
     ) -> std::io::Result<()> {
         let listener = crate::mobile_listener::ListenerTask::start(listener)?;
         if let Some(mobile) = self.mobile.as_mut() {
-            mobile.cancel();
-            mobile.revoke_control();
+            if self
+                .mobile_listeners
+                .iter()
+                .any(|route| route.mode == listener.mode)
+            {
+                mobile.revoke_control();
+            }
+            mobile.cancel_mode(listener.mode);
+            if self
+                .mobile_pair
+                .as_ref()
+                .and_then(|card| card.str_at("mode"))
+                == Some(listener.mode.name())
+            {
+                self.mobile_pair = None;
+            }
         }
-        self.mobile_pair = None;
         self.mobile_listeners
             .retain(|existing| existing.mode != listener.mode);
         self.mobile_listeners.push(listener);
@@ -1477,6 +1496,12 @@ impl Service {
             return None;
         }
         if self.mobile.is_none() {
+            if self
+                .mobile_load_retry
+                .is_some_and(|at| std::time::Instant::now() < at)
+            {
+                return None;
+            }
             let key = crate::relay_client::entropy::<32>().ok()?;
             let mut mobile = crate::mobile_http::Mobile::new(key);
             mobile.enforce_screen_gate();
@@ -1484,6 +1509,18 @@ impl Service {
             mobile.set_media(crate::remote_media_channel::MediaChannels::native(
                 self.pauses.remote_input.clone(),
             ));
+            #[cfg(windows)]
+            if let Some(store) = self.store.as_ref() {
+                if mobile
+                    .load_devices(store.data_dir(), self.mobile_now())
+                    .is_err()
+                {
+                    self.mobile_load_retry =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
+                    return None;
+                }
+                self.mobile_load_retry = None;
+            }
             mobile.enabled = self.mobile_enabled;
             self.mobile = Some(mobile);
         }
@@ -1582,6 +1619,15 @@ impl Service {
         }
         #[cfg(windows)]
         self.ensure_relay_attached();
+        let missing = self.store.is_some()
+            && (self.wifi_adapter.is_none()
+                || (self.mobile_private.is_some()
+                    && !self
+                        .mobile_listeners
+                        .iter()
+                        .any(|l| l.mode == Mode::Private)));
+        self.mobile_retry_at =
+            missing.then(|| std::time::Instant::now() + std::time::Duration::from_secs(10));
         self.mobile_started = true;
     }
 
@@ -1661,6 +1707,15 @@ impl Service {
         if self.quitting {
             return;
         }
+        if self
+            .mobile_save_retry
+            .is_some_and(|at| std::time::Instant::now() >= at)
+        {
+            self.mobile_save_retry = self
+                .save_mobile_state()
+                .err()
+                .map(|_| std::time::Instant::now() + std::time::Duration::from_secs(10));
+        }
         let should_run =
             self.mobile.is_some() || !self.mobile_listeners.is_empty() || self.mobile_enabled;
         if !should_run {
@@ -1670,7 +1725,11 @@ impl Service {
             return;
         }
         if self.mobile.as_ref().is_some_and(|mobile| mobile.enabled) {
-            if !self.mobile_started {
+            if !self.mobile_started
+                || self
+                    .mobile_retry_at
+                    .is_some_and(|at| std::time::Instant::now() >= at)
+            {
                 self.restore_mobile_routes();
             }
             #[cfg(windows)]
@@ -1797,7 +1856,7 @@ impl Service {
             let values = record.as_array().unwrap_or_default();
             let op = values.first().and_then(Json::as_str);
             if op == Some("ready") {
-                if link.client.ready(&record).is_err() {
+                if link.client.ready(&record).is_err() || !link.restore_devices(mobile, now) {
                     link.client.disconnect(mobile);
                     self.relay_retry_at = retry_at;
                     return;
@@ -1861,12 +1920,14 @@ impl Service {
         if adapter.as_ref().map(|adapter| &adapter.id) == self.wifi_adapter.as_ref() {
             return;
         }
-        self.wifi_adapter = None;
+        let replacing = self.wifi_adapter.take().is_some();
         self.mobile_listeners
             .retain(|route| route.mode != Mode::Wifi);
-        if let Some(mobile) = self.mobile.as_mut() {
-            mobile.cancel_mode(Mode::Wifi);
-            mobile.revoke_control();
+        if replacing {
+            if let Some(mobile) = self.mobile.as_mut() {
+                mobile.cancel_mode(Mode::Wifi);
+                mobile.revoke_control();
+            }
         }
         let Some(adapter) = adapter else { return };
         let address = std::net::SocketAddrV4::new(adapter.ip, 8767);
@@ -1938,7 +1999,11 @@ impl Service {
             );
         }
         if self.ensure_mobile().is_none() {
-            return error_result("mobile_random_unavailable");
+            return error_result(if self.mobile_load_retry.is_some() {
+                "无法读取已配对设备，请检查当前 Windows 用户及数据目录权限"
+            } else {
+                "mobile_random_unavailable"
+            });
         }
         let now = self.mobile_now();
         if action == "pair"
@@ -2061,7 +2126,11 @@ impl Service {
                 }
                 "revoke" => {
                     if !mobile.revoke(text("deviceId")) {
-                        error = "invalid_device";
+                        error = if mobile.removal_pending() {
+                            "设备已断开，移除尚未保存，请重试后再重启"
+                        } else {
+                            "invalid_device"
+                        };
                     }
                 }
                 "configure-relay" => {
@@ -2151,7 +2220,13 @@ impl Service {
             self.ensure_relay_attached();
         }
         if persist_state {
-            let _ = self.save_mobile_state();
+            self.mobile_save_retry = self
+                .save_mobile_state()
+                .err()
+                .map(|_| std::time::Instant::now() + std::time::Duration::from_secs(10));
+        }
+        if self.mobile_save_retry.is_some() {
+            error = "远程连接设置尚未保存，正在重试，请勿重启";
         }
         let registration = self.relay_registration();
         let (enabled, pending, devices, relay_ready, relay_issuing) = {

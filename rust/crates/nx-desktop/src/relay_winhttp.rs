@@ -179,6 +179,9 @@ impl RelayTask {
         now: u64,
     ) -> Result<(), crate::relay_client::Rejected> {
         use crate::relay_client::{encode, entropy, Rejected, Slot};
+        if self.renewals.len() >= 10 {
+            return Err(Rejected);
+        }
         let name = encode(&entropy::<16>()?);
         let key = entropy::<32>()?;
         let slot = Slot::new(&self.origin, &self.host, &name, key, entropy::<32>()?)?;
@@ -208,6 +211,19 @@ impl RelayTask {
             ]),
         ));
         Ok(())
+    }
+
+    pub fn restore_devices(&mut self, mobile: &crate::mobile_http::Mobile, now: u64) -> bool {
+        let Ok(records) = self.client.restored_bindings(mobile, now) else {
+            return false;
+        };
+        for (name, end, record) in records {
+            if !self.send(record) {
+                return false;
+            }
+            self.renewals.insert(name, end);
+        }
+        true
     }
 
     pub fn sync_slots(&mut self, mobile: &crate::mobile_http::Mobile, now: u64) -> bool {

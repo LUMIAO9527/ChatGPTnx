@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+mod paired;
 const LIMIT: usize = 8192;
 const MAX_AGE: u64 = 400 * 86400;
 const IDLE: u64 = 30 * 86400;
@@ -225,6 +226,8 @@ struct Pending {
     approved: Option<bool>,
 }
 struct Session {
+    relay: Option<Json>,
+    saved_seen: u64,
     id: String,
     name: String,
     mode: Mode,
@@ -499,6 +502,8 @@ pub trait Desktop {
     fn set_resume(&mut self, enabled: bool) -> Option<bool>;
 }
 pub struct Mobile {
+    paired: Option<paired::Store>,
+    pending_removals: BTreeMap<String, Json>,
     key: [u8; 32],
     ticket: Option<Ticket>,
     pending: BTreeMap<String, Pending>,
@@ -511,6 +516,8 @@ pub struct Mobile {
     status_revision: i64,
     media: Option<MediaChannels>,
     screen_gate: bool,
+    #[cfg(test)]
+    test_locked: bool,
 }
 impl Drop for Mobile {
     fn drop(&mut self) {
@@ -524,6 +531,8 @@ impl Mobile {
     pub fn new(key: [u8; 32]) -> Self {
         Self {
             key,
+            paired: None,
+            pending_removals: BTreeMap::new(),
             ticket: None,
             pending: BTreeMap::new(),
             attempts: BTreeMap::new(),
@@ -535,6 +544,8 @@ impl Mobile {
             status_revision: 0,
             media: None,
             screen_gate: false,
+            #[cfg(test)]
+            test_locked: false,
         }
     }
     pub fn set_media(&mut self, media: MediaChannels) {
@@ -640,6 +651,10 @@ impl Mobile {
     }
 
     pub(crate) fn available(&self) -> bool {
+        #[cfg(test)]
+        if self.test_locked {
+            return false;
+        }
         self.enabled && (!self.screen_gate || crate::mobile_ws::interactive_desktop())
     }
 
@@ -714,10 +729,18 @@ impl Mobile {
                         ("id", Json::from(row.id.as_str())),
                         ("name", Json::from(row.name.as_str())),
                         ("mode", Json::from(row.mode.name())),
-                        ("live", Json::Bool(false)),
+                        (
+                            "live",
+                            Json::Bool(
+                                row.channels
+                                    .values()
+                                    .any(|c| c.upgrade().is_some_and(|lease| lease.live())),
+                            ),
+                        ),
                         ("retry", Json::Bool(false)),
                     ])
                 })
+                .chain(self.pending_removals.values().cloned())
                 .collect(),
         )
     }
@@ -729,29 +752,69 @@ impl Mobile {
         if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
             return false;
         }
-        row.name = name.into();
-        true
+        let old = std::mem::replace(&mut row.name, name.into());
+        if self.save_devices() {
+            return true;
+        }
+        if let Some(row) = self.sessions.values_mut().find(|row| row.id == id) {
+            row.name = old;
+        }
+        false
+    }
+    pub(crate) fn removal_pending(&self) -> bool {
+        !self.pending_removals.is_empty()
     }
     pub fn revoke(&mut self, id: &str) -> bool {
-        let count = self.sessions.len();
-        self.sessions.retain(|_, row| row.id != id);
-        if self.sessions.len() == count {
-            return false;
+        if self.pending_removals.contains_key(id) {
+            return self.save_devices();
         }
+        let Some(key) = self
+            .sessions
+            .iter()
+            .find_map(|(key, row)| (row.id == id).then_some(*key))
+        else {
+            return false;
+        };
         self.revoke_control();
-        true
+        let row = self.sessions.remove(&key).unwrap();
+        if self.save_devices() {
+            return true;
+        }
+        // Never restore a credential after the user has withdrawn consent.
+        // Keep only the display row for retrying a failed disk write.
+        self.pending_removals.insert(
+            id.into(),
+            Json::object([
+                ("id", Json::from(id)),
+                ("name", Json::from(row.name.as_str())),
+                ("mode", Json::from(row.mode.name())),
+                ("live", Json::Bool(false)),
+                ("retry", Json::Bool(true)),
+            ]),
+        );
+        false
     }
     fn expire(&mut self, now: u64) {
         if self.ticket.as_ref().is_some_and(|ticket| ticket.end <= now) {
             self.cancel();
         }
+        let before = self.sessions.len();
         self.sessions
             .retain(|_, row| row.end > now && now.saturating_sub(row.seen) < IDLE);
+        if before != self.sessions.len() {
+            self.save_devices();
+        }
+        self.checkpoint(now);
         if let Some(media) = &self.media {
             media.revoke_expired();
         }
     }
-    fn pair(&mut self, input: &Dispatch<'_>, now: u64) -> Response {
+    fn pair(
+        &mut self,
+        input: &Dispatch<'_>,
+        now: u64,
+        slot: Option<&crate::relay_client::Slot>,
+    ) -> Response {
         let data = input.data;
         let Some(ticket) = &self.ticket else {
             return Response::error(403);
@@ -833,9 +896,19 @@ impl Mobile {
         else {
             return Response::error(503);
         };
+        if self.sessions.len() >= 64
+            || (self.paired.is_some()
+                && input.mode == Mode::Relay
+                && !slot.is_some_and(|s| s.name() == input.scope()))
+        {
+            return Response::error(503);
+        }
+        let digest = sha256(secret.as_bytes());
         self.sessions.insert(
-            sha256(secret.as_bytes()),
+            digest,
             Session {
+                relay: slot.map(|s| s.pairing_data()),
+                saved_seen: now,
                 id,
                 name: row.name.clone(),
                 mode: input.mode,
@@ -848,6 +921,10 @@ impl Mobile {
                 channels: BTreeMap::new(),
             },
         );
+        if !self.save_devices() {
+            self.sessions.remove(&digest);
+            return Response::error(503);
+        }
         self.cancel();
         let mut response = Response::json(200, Json::object([("ok", Json::Bool(true))]));
         response.secret = Some(secret);
@@ -1106,18 +1183,28 @@ pub fn dispatch(
     input: Dispatch<'_>,
     now: u64,
 ) -> Response {
+    dispatch_with_slot(mobile, desktop, input, now, None)
+}
+pub(crate) fn dispatch_with_slot(
+    mobile: &mut Mobile,
+    desktop: &mut impl Desktop,
+    input: Dispatch<'_>,
+    now: u64,
+    slot: Option<&crate::relay_client::Slot>,
+) -> Response {
     let Some(post) = endpoint(input.path) else {
         return Response::error(404);
     };
     if post != input.post {
         return Response::error(405);
     }
-    if !mobile.available() {
+    let available = mobile.available();
+    if !available && !(mobile.enabled && input.path == "/v2/session") {
         return Response::error(403);
     }
     mobile.expire(now);
     if input.path == "/v2/pair" {
-        return mobile.pair(&input, now);
+        return mobile.pair(&input, now, slot);
     }
     let Some(key) = input.secret.map(|secret| sha256(secret.as_bytes())) else {
         return Response::error(403);
@@ -1129,6 +1216,9 @@ pub fn dispatch(
     else {
         return Response::error(403);
     };
+    if !available {
+        return Response::error(503);
+    }
     if post
         && (!session.write
             || !input
@@ -1334,7 +1424,7 @@ pub fn handle(
     let post = request.method == "POST";
     let channel = matches!(path, "/v2/control" | "/v2/frames");
     if mode == Mode::Relay
-        || !mobile.available()
+        || !mobile.enabled
         || request.header("host") != origin.split_once("://").map(|(_, authority)| authority)
         || request
             .header("origin")
@@ -1362,6 +1452,9 @@ pub fn handle(
                     .any(|prefix| name.starts_with(prefix))
             }))
     {
+        return Response::error(403);
+    }
+    if !mobile.available() && (post || path != "/v2/session") {
         return Response::error(403);
     }
     if query.is_some() && (post || path.starts_with("/v2/")) {

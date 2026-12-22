@@ -58,6 +58,7 @@ async function fetchApi(path,data){
   }
   const r=await fetch('/v2/'+path,{redirect:'error',cache:'no-store',method:data?'POST':'GET',
     headers:data?{'Content-Type':'application/json','X-NX-CSRF':session?.csrf||''}:{},body:data?JSON.stringify(data):undefined});
+  if(r.status===503)throw Error('电脑暂时不可用，正在重连…');
   if(r.status===403)throw Object.assign(Error('连接已失效，请重新扫码'),{terminal:true});
   if(r.headers.get('X-NX')!=='2')throw Error('疑似网络登录门户，请检查 Wi-Fi');
   if(!r.ok)throw Error(r.status===409?'状态已变化，请刷新':'连接已失效或被拒绝，请重新扫码');
