@@ -8,7 +8,7 @@ import {relay} from './relay.js?v=__NXV__';
 const protocol='annexb-v1',frameBinding='protection-v1';
 const config={codec:'avc1.42401F',codedWidth:1056,codedHeight:704,
   hardwareAcceleration:'prefer-hardware',optimizeForLatency:true};
-const baselineProtocol='annexb-v2',baselineCodec='avc1.42C00D';
+const baselineProtocol='annexb-v2',baselineCodec='avc1.42C00D',hdCodec='avc1.42C01F';
 async function supported(videoConfig){
   try{
     if((await VideoDecoder.isConfigSupported(videoConfig)).supported)return true;
@@ -19,18 +19,22 @@ async function supported(videoConfig){
 async function capability(){
   if(!relay||!isSecureContext||!window.VideoDecoder||!window.EncodedVideoChunk)return;
   const baseline={...config,codec:baselineCodec,codedWidth:352,codedHeight:256};
-  const [v1,v2]=await Promise.all([supported(config),supported(baseline)]);
-  if(v1||v2)return {...(v1?{video:protocol,codec:config.codec}:{}),...(v2?{annexV2:baselineCodec}:{})};
+  const hd={...config,codec:hdCodec,codedWidth:1280,codedHeight:720};
+  const [v1,v2,vhd]=await Promise.all([supported(config),supported(baseline),supported(hd)]);
+  if(vhd)return {annexHD:hdCodec};
+  if(v1)return {video:protocol,codec:config.codec};
+  if(v2)return {annexV2:baselineCodec};
 }
 
 function baselineConfig(meta,offer){
-  if(offer?.annexV2!==baselineCodec||meta.codec!==baselineCodec||meta.version!==2||
+  const hd=meta.codec===hdCodec&&offer?.annexHD===hdCodec;
+  if((!hd&&(offer?.annexV2!==baselineCodec||meta.codec!==baselineCodec))||meta.version!==2||
     !Array.isArray(meta.encoded)||meta.encoded.length!==2||
     !Number.isSafeInteger(meta.configRev)||meta.configRev<1)return;
   const [w,h]=meta.encoded;
-  if(![w,h].every(n=>Number.isInteger(n)&&n>=16&&n<=352&&n%2===0)||
-    Math.ceil(w/16)*Math.ceil(h/16)>396)return;
-  return {...config,codec:baselineCodec,codedWidth:w,codedHeight:h,hardwareAcceleration:'no-preference'};
+  if(![w,h].every(n=>Number.isInteger(n)&&n>=16&&n<=(hd?1280:352)&&n%2===0)||
+    Math.ceil(w/16)*Math.ceil(h/16)>(hd?3600:396))return;
+  return {...config,codec:meta.codec,codedWidth:w,codedHeight:h,hardwareAcceleration:'no-preference'};
 }
 
 // ACK in decode order after painting. Cancel both decoder and queued animation
@@ -112,6 +116,10 @@ export function annexPlayer(ack,valid,draw,offer){
 export function windows(socket,command,note,requestWindows){
   const page=$('#screen'),canvas=$('#plane canvas'),stop=$('#control'),refresh=$('#refresh');
   let closing,leaving=false,frames,frame,lease,seq=0,choices=[],active='',watch;
+  let reconnectTimer,recoverTarget='',failures=0,stableSince=0;
+  function stopRecovery(){
+    clearTimeout(reconnectTimer);recoverTarget='';failures=0;stableSince=0;
+  }
   let suspended=false,selected='',caps={},privateMode=false,permitted=false;
   const video=$('video'),catalog=directory(select,refresh),receipts=new Map();
   function badge(){
@@ -387,6 +395,7 @@ export function windows(socket,command,note,requestWindows){
     badge();
   }
   function leave(disconnected=false,switching=false){
+    stopRecovery();
     close();view.remember();
     if(!switching){selected='';privateMode=false;$('#privacyCurtain').classList.add('hidden')}
     if(disconnected){catalog.clear();choices=[]}
@@ -434,6 +443,7 @@ export function windows(socket,command,note,requestWindows){
     if(first){
       if(attempt&&attempt.epoch!==meta.epoch)attempt=null;
       setLease(null);
+      if(failures)note('画面已恢复');
       page.classList.remove('choosing');
     }
     if(frame&&(frame.depth!==meta.depth||frame.viewId!==meta.viewId))keyboardUI.clear();
@@ -460,7 +470,18 @@ export function windows(socket,command,note,requestWindows){
     ws.binaryType='arraybuffer';
     const lost=()=>{
       if(ws!==frames)return;
-      selected='';catalog.clear();leave();note('画面中断或窗口被占用，请重新选择');
+      const id=active,count=failures+1,hadFrame=!!frame;
+      const retry=id&&!document.hidden&&!page.hidden&&!privateMode&&!masked&&!suspended&&!target&&
+        !leaving&&count<=2&&control?.state!=='TERMINATED';
+      selected='';catalog.clear();leave();
+      if(!retry){note(hadFrame?'画面连接已断开，请重新选择窗口':'未收到画面，请检查电脑端窗口和捕获权限');return}
+      failures=count;
+      note('画面中断，正在重新连接…');
+      reconnectTimer=setTimeout(()=>{
+        if(selected||active||document.hidden||page.hidden||suspended)return;
+        recoverTarget=id;
+        requestList();
+      },count*450);
     };
     watch=setTimeout(lost,18000);
     ws.onerror=ws.onclose=lost;
@@ -468,6 +489,8 @@ export function windows(socket,command,note,requestWindows){
       !(meta.protection<control?.protection);
     const ackFrame=(ack,video)=>{if(ws===frames)ws.send(JSON.stringify({ack,video}))};
     function paint(meta,image){
+      if(!stableSince)stableSince=performance.now();
+      if(failures&&performance.now()-stableSince>5000){failures=0;note('')}
       const [l,t,w,h]=meta.contentRect||[0,0,image.width,image.height];
       if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
       canvas.getContext('2d').drawImage(image,l,t,w,h,0,0,w,h);
@@ -498,6 +521,7 @@ export function windows(socket,command,note,requestWindows){
   }
   function select(id){
     if(!choices.some(w=>w.id===id))return;
+    stopRecovery();
     const picking=page.classList.contains('choosing');
     close();
     if(picking&&!matchMedia('(prefers-reduced-motion: reduce)').matches)
@@ -532,10 +556,10 @@ export function windows(socket,command,note,requestWindows){
     catalog.bind(session);caps=session.capabilities||{};capabilities();
   },suspend(value){
     suspended=value;
-    if(value)view.cancel();
+    if(value){stopRecovery();view.cancel();}
     enableInput(!!lease&&!masked&&!screenLease?.paused);
     if(!value)claimControl();
-  },refresh:requestList,listTimeout(){finishList('读取超时，请刷新重试')},
+  },refresh:requestList,listTimeout(){stopRecovery();finishList('读取超时，请刷新重试')},
   open(){requestList();open()},leave,message(m){
     if(m.type==='rtc-v1'){
       if(active&&m.windowId===active){
@@ -591,6 +615,13 @@ export function windows(socket,command,note,requestWindows){
       if(!Array.isArray(m.windows))return finishList(reasons.error);
       if(active&&!m.windows.some(w=>w.id===active)){catalog.clear();leave()}
       choices=m.windows;
+      if(m.stopped||!m.supported||['readonly','stopped','locked','busy','error'].includes(m.note))stopRecovery();
+      if(recoverTarget){
+        const id=recoverTarget;recoverTarget='';
+        if(!selected&&!active&&!privateMode&&!document.hidden&&!suspended&&choices.some(w=>w.id===id&&w.control!==false)){
+          selected=id;open();
+        }else stopRecovery();
+      }
       if(!choices.some(w=>w.id===selected))selected='';
       catalog.update(choices,selected);
       finishList(!choices.length?(reasons[m.note]||reasons.empty):m.stopped?reasons.stopped:m.supported

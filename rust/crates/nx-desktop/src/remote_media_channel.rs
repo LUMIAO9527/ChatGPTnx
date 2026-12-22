@@ -94,6 +94,7 @@ impl Worker {
             .spawn(move || {
                 let mut pipeline = None;
                 let mut generation = None;
+                let mut starved_since = None;
                 loop {
                     let request = match incoming.recv_timeout(std::time::Duration::from_millis(250))
                     {
@@ -111,6 +112,7 @@ impl Worker {
                     if generation != Some(target) {
                         pipeline = None;
                         generation = Some(target);
+                        starved_since = None;
                     }
                     let reopen = pipeline.is_none();
                     let result = (|| {
@@ -139,11 +141,26 @@ impl Worker {
                             request.tier,
                         )
                     })();
+                    // Static windows can stop delivering WGC updates. Reopen the
+                    // same verified target before the relay's idle deadline.
                     if result
                         .as_ref()
-                        .is_err_and(|error| error.kind() != ErrorKind::WouldBlock)
+                        .is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
                     {
-                        pipeline = None;
+                        if request.phone
+                            && request
+                                .now
+                                .saturating_sub(*starved_since.get_or_insert(request.now))
+                                >= 1_500_000
+                        {
+                            pipeline = None;
+                            starved_since = None;
+                        }
+                    } else {
+                        starved_since = None;
+                        if result.is_err() {
+                            pipeline = None;
+                        }
                     }
                     if output
                         .send(Captured {
@@ -437,10 +454,18 @@ impl State {
                                     .seq
                                     .checked_add(1)
                                     .ok_or(ErrorKind::InvalidData)?;
+                            } else if active.phone && annex.is_some() {
+                                // Never encode deltas against an unsent stale frame.
+                                self.media.discard_queued();
                             }
                             self.health.reset(&());
                         }
                         Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                        // The worker has dropped the old frame pool. Reopen
+                        // this exact window and start a new reference chain.
+                        Err(error) if active.phone && error.kind() == ErrorKind::Interrupted => {
+                            self.media.discard_queued();
+                        }
                         Err(_) if annex.is_some() => {
                             active.annex = None;
                             self.media.discard_queued();
@@ -456,9 +481,17 @@ impl State {
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => return Err(ErrorKind::NotConnected.into()),
         }
-        if !self.waiting && now >= active.next_at && self.health.available(&(), now) {
+        // The wire permits one unacknowledged frame. Encode at most one
+        // successor so a delayed ACK cannot exhaust the delta reference queue.
+        let buffered = active.phone
+            && active.sent_at.is_some()
+            && active
+                .delivered
+                .is_some_and(|(p, _)| active.proof.seq.saturating_sub(p.seq) > 1);
+        if !self.waiting && !buffered && now >= active.next_at && self.health.available(&(), now) {
             let delay = match active.tier {
                 Tier::Low => 125_000,
+                Tier::Medium if active.phone => 55_556,
                 Tier::Medium => 80_000,
                 Tier::High => 55_556,
             };
@@ -856,7 +889,7 @@ impl Connection {
                     return Err(ErrorKind::InvalidData.into());
                 }
             }
-            let tier = state.media.quality(now, lag, lag);
+            let tier = state.media.phone_quality(now, lag);
             state.active.as_mut().unwrap().tier = tier;
             return Ok(None);
         }
@@ -1133,20 +1166,27 @@ impl CapturePipeline for NativePipeline {
     fn jpeg(&mut self, proof: Proof, _now: u64, tier: Tier) -> io::Result<Frame> {
         use nx_win::CaptureSource;
         let edge = match tier {
-            Tier::Low => 480,
-            Tier::Medium => 720,
-            Tier::High => 960,
+            Tier::Low => 720,
+            Tier::Medium => 960,
+            Tier::High => 1280,
         };
         let surface = self.source.capture(proof.target_rev, proof.seq)?;
         if self.jpeg.is_none() {
             self.jpeg = Some(nx_win::in_process::JpegEncoder::new()?);
         }
         let encoder = self.jpeg.as_ref().unwrap();
-        let payload = match encoder.encode(&surface, edge) {
-            Err(error) if error.kind() == ErrorKind::InvalidData => {
-                encoder.encode(&surface, 320)?
+        let mut edge = edge;
+        let payload = loop {
+            match encoder.encode(&surface, edge) {
+                Err(error) if error.kind() == ErrorKind::InvalidData && edge > 480 => {
+                    edge = match edge {
+                        1280 => 960,
+                        960 => 720,
+                        _ => 480,
+                    };
+                }
+                result => break result?,
             }
-            result => result?,
         };
         Ok(Frame {
             proof,
@@ -1171,7 +1211,9 @@ impl CapturePipeline for NativePipeline {
             Tier::Medium => (720, 750_000),
             Tier::High => (960, 1_200_000),
         };
-        if mode == AnnexMode::Baseline {
+        if mode == AnnexMode::Hd {
+            self.encoder.h264_level(Some(31));
+        } else if mode == AnnexMode::Baseline {
             self.encoder.quality(352, bitrate.min(750_000));
             self.encoder.h264_level(Some(13));
         } else {
@@ -1179,6 +1221,22 @@ impl CapturePipeline for NativePipeline {
             self.encoder.h264_level(None);
         }
         let surface = self.source.capture(proof.target_rev, proof.seq)?;
+        if mode == AnnexMode::Hd {
+            let (mut edge, rate) = match tier {
+                Tier::Low => (720, 1_100_000),
+                Tier::Medium => (960, 1_900_000),
+                Tier::High => (1280, 3_000_000),
+            };
+            // Level 3.1 allows 3600 macroblocks, including padding on portrait and square windows.
+            let largest = surface.width.max(surface.height);
+            while (surface.width * edge / largest).div_ceil(16)
+                * (surface.height * edge / largest).div_ceil(16)
+                > 3600
+            {
+                edge -= 16;
+            }
+            self.encoder.quality(edge, rate);
+        }
         let size = [surface.width as i64, surface.height as i64];
         let frame = self.encoder.encode(surface, proof, now, idr)?;
         let (width, height) = self.encoder.encoded_size();

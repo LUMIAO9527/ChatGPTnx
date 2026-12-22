@@ -448,15 +448,22 @@ fn nal_present(payload: &[u8], nal_type: u8) -> bool {
 }
 
 fn nv12(surface: &Surface, width: usize, height: usize) -> Vec<u8> {
+    let resized;
+    let pixels = if (width, height) == (surface.width, surface.height) {
+        &surface.bgra
+    } else {
+        resized = super::scaled_pixels(surface, width, height);
+        &resized
+    };
     let mut output = vec![0; width * height * 3 / 2];
     let (y_plane, uv_plane) = output.split_at_mut(width * height);
     for y in 0..height {
-        let row = y * surface.height / height * surface.width;
+        let row = y * width;
         for x in 0..width {
-            let offset = (row + x * surface.width / width) * 4;
-            let b = i32::from(surface.bgra[offset]);
-            let g = i32::from(surface.bgra[offset + 1]);
-            let r = i32::from(surface.bgra[offset + 2]);
+            let offset = (row + x) * 4;
+            let b = i32::from(pixels[offset]);
+            let g = i32::from(pixels[offset + 1]);
+            let r = i32::from(pixels[offset + 2]);
             y_plane[y * width + x] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
             if x % 2 == 0 && y % 2 == 0 {
                 let pos = y / 2 * width + x;
