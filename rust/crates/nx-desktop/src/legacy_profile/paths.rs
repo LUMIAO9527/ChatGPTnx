@@ -4,9 +4,17 @@ use std::path::{Component, Path, PathBuf};
 
 #[cfg(windows)]
 const READ: u32 = 0x8000_0000;
+#[cfg(windows)]
+const WRITE: u32 = 0x4000_0000;
 #[cfg(not(windows))]
 const READ: u32 = 0;
 const DELETE: u32 = 0x0001_0000;
+#[cfg(windows)]
+const FILE_SHARE_READ: u32 = 1;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
 pub(super) fn absolute(path: &Path) -> io::Result<PathBuf> {
     if path.components().any(|part| part == Component::ParentDir) {
@@ -28,8 +36,9 @@ fn open_no_follow(path: &Path, access: u32) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     fs::OpenOptions::new()
         .access_mode(access)
-        .share_mode(3) // Deny delete/rename while the handle is held.
-        .custom_flags(0x0220_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+        // Keep checked directories stable during path-based operations.
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
 }
 
@@ -72,7 +81,7 @@ impl Pinned {
                 continue;
             }
             // GENERIC_READ requests FILE_LIST_DIRECTORY, so Windows enforces
-            // the omitted FILE_SHARE_DELETE on directory opens as well.
+            // the omitted write and delete sharing on directory opens as well.
             let handle = open(ancestor, READ)?;
             if !handle.metadata()?.is_dir() {
                 return Err(io::ErrorKind::NotADirectory.into());
@@ -116,7 +125,9 @@ pub(super) fn write_new(path: &Path, bytes: &[u8], times: Option<FileTimes>) -> 
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        options.share_mode(0).custom_flags(0x0020_0000); // OPEN_REPARSE_POINT
+        options
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let mut file = options.open(path)?;
     check_handle(&file)?;
@@ -146,7 +157,7 @@ pub(super) fn ensure_directory(path: &Path) -> io::Result<Pinned> {
 #[cfg(windows)]
 mod windows {
     use super::*;
-    use std::ffi::c_void;
+    use std::ffi::{c_void, OsStr};
     use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
 
     #[link(name = "kernel32")]
@@ -163,6 +174,24 @@ mod windows {
             info: *const c_void,
             size: u32,
         ) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtSetInformationFile(
+            file: *mut c_void,
+            status: *mut IoStatusBlock,
+            information: *const c_void,
+            length: u32,
+            class: u32,
+        ) -> i32;
+        fn RtlNtStatusToDosError(status: i32) -> u32;
+    }
+
+    #[repr(C)]
+    struct IoStatusBlock {
+        status_or_pointer: usize,
+        information: usize,
     }
 
     pub(super) fn final_path(file: &File) -> io::Result<PathBuf> {
@@ -196,7 +225,8 @@ mod windows {
         Ok(())
     }
 
-    pub(super) fn rename(file: &File, target: &Path) -> io::Result<()> {
+    pub(super) fn rename_in_place(file: &File, name: &OsStr) -> io::Result<()> {
+        const FILE_RENAME_INFORMATION: u32 = 10;
         #[repr(C)]
         struct RenameInfo {
             replace: u32,
@@ -204,13 +234,13 @@ mod windows {
             length: u32,
             first: u16,
         }
-        // Win32 accepts an absolute DOS path in FileName with a null RootDirectory.
-        let name: Vec<u16> = target.as_os_str().encode_wide().collect();
+        let name: Vec<u16> = name.encode_wide().collect();
         let offset = std::mem::offset_of!(RenameInfo, first);
         let size = (offset + (name.len() + 1) * 2).max(std::mem::size_of::<RenameInfo>());
         let mut storage = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
         let info = storage.as_mut_ptr().cast::<RenameInfo>();
-        // Storage is aligned and zeroed, including ReplaceIfExists and RootDirectory.
+        // Storage is aligned and zeroed, so ReplaceIfExists stays false and
+        // RootDirectory stays null for a simple name in the current directory.
         // FileNameLength excludes the trailing zero, which remains in the buffer.
         unsafe {
             (*info).length = (name.len() * 2) as u32;
@@ -220,7 +250,28 @@ mod windows {
                 name.len(),
             );
         }
-        set(file, 3, info.cast(), size as u32)
+        let mut result = IoStatusBlock {
+            status_or_pointer: 0,
+            information: 0,
+        };
+        // The handles and buffers remain live for this synchronous native call.
+        // A simple name avoids reopening the parent for write access.
+        let status = unsafe {
+            NtSetInformationFile(
+                file.as_raw_handle(),
+                &mut result,
+                info.cast(),
+                size as u32,
+                FILE_RENAME_INFORMATION,
+            )
+        };
+        if status < 0 {
+            // SAFETY: the status is the value returned by NtSetInformationFile.
+            return Err(io::Error::from_raw_os_error(
+                unsafe { RtlNtStatusToDosError(status) } as i32,
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn delete(file: &File) -> io::Result<()> {
@@ -230,9 +281,15 @@ mod windows {
 }
 
 pub(super) fn publish(source: &Path, target: &Path, directory: bool) -> io::Result<()> {
+    let source = absolute(source)?;
     let target = absolute(target)?;
-    let _parent = Pinned::directory(target.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-    let handle = Pinned::open(source, READ | DELETE)?;
+    let parent = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let _parent = Pinned::directory(parent)?;
+    #[cfg(windows)]
+    if source.parent() != Some(parent) && !directory {
+        return publish_file(&source, &target);
+    }
+    let handle = Pinned::open(&source, READ | DELETE)?;
     if handle.file.metadata()?.is_dir() != directory {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -240,7 +297,15 @@ pub(super) fn publish(source: &Path, target: &Path, directory: bool) -> io::Resu
         ));
     }
     #[cfg(windows)]
-    return windows::rename(&handle.file, &target);
+    {
+        if source.parent() != Some(parent) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        windows::rename_in_place(
+            &handle.file,
+            target.file_name().ok_or(io::ErrorKind::InvalidInput)?,
+        )
+    }
     #[cfg(not(windows))]
     {
         let _handle = handle;
@@ -249,6 +314,61 @@ pub(super) fn publish(source: &Path, target: &Path, directory: bool) -> io::Resu
         }
         fs::rename(source, target)
     }
+}
+
+#[cfg(windows)]
+fn publish_temp(source: &Path, target: &Path) -> PathBuf {
+    let id = nx_vault::sha256::digest_hex(source.as_os_str().as_encoded_bytes());
+    target.with_file_name(format!(".chatgptnx-legacy-import-{id}.tmp"))
+}
+
+#[cfg(windows)]
+fn publish_file(source: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let mut source_handle = Pinned::read(source)?;
+    let metadata = source_handle.file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let temp = publish_temp(source, target);
+    // The pending source remains until the whole transaction is complete.
+    // Recover its destination-side temp file before retrying or skipping it.
+    match Pinned::open(&temp, READ | DELETE) {
+        Ok(previous) if previous.file.metadata()?.is_file() => windows::delete(&previous.file)?,
+        Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    match fs::symlink_metadata(target) {
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut output = fs::OpenOptions::new()
+        .create_new(true)
+        .access_mode(WRITE | DELETE)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&temp)?;
+    let result = (|| {
+        check_handle(&output)?;
+        crate::vault_store::secure_private_path(&temp).map_err(io::Error::other)?;
+        io::copy(&mut source_handle.file, &mut output)?;
+        output.set_times(FileTimes::new().set_modified(metadata.modified()?))?;
+        output.sync_all()?;
+        let name = target.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        match windows::rename_in_place(&output, name) {
+            Err(_) if fs::symlink_metadata(target).is_ok() => {
+                Err(io::ErrorKind::AlreadyExists.into())
+            }
+            result => result,
+        }
+    })();
+    if result.is_err() {
+        windows::delete(&output)?;
+    }
+    result
 }
 
 pub(super) fn remove_tree(path: &Path) -> io::Result<()> {
@@ -308,12 +428,12 @@ mod tests {
         .join(format!("nx-pinned-{}", nx_vault::random_hex(16)))
     }
 
-    fn delete_open(path: &Path) -> io::Result<File> {
+    fn open_directory_for_access(path: &Path, access: u32) -> io::Result<File> {
         use std::os::windows::fs::OpenOptionsExt;
         fs::OpenOptions::new()
-            .access_mode(DELETE)
+            .access_mode(access)
             .share_mode(7)
-            .custom_flags(0x0200_0000) // BACKUP_SEMANTICS
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
     }
 
@@ -324,12 +444,66 @@ mod tests {
         fs::create_dir_all(&directory).unwrap();
         let pinned = Pinned::directory(&directory).unwrap();
         for path in [&directory, &root.join("parent")] {
-            assert_eq!(delete_open(path).unwrap_err().raw_os_error(), Some(32));
+            assert_eq!(
+                open_directory_for_access(path, DELETE)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(32)
+            );
         }
         drop(pinned);
         for path in [&directory, &root.join("parent")] {
-            assert!(delete_open(path).is_ok());
+            assert!(open_directory_for_access(path, DELETE).is_ok());
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pinned_directory_denies_write_access_for_itself_and_its_parent() {
+        let root = fixture_root();
+        let parent = root.join("parent");
+        let directory = parent.join("staged");
+        fs::create_dir_all(&directory).unwrap();
+        let pinned = Pinned::directory(&directory).unwrap();
+        for path in [&directory, &parent] {
+            assert!(open_directory_for_access(path, READ).is_ok());
+            assert_eq!(
+                open_directory_for_access(path, WRITE)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(32)
+            );
+        }
+        drop(pinned);
+        for path in [&directory, &parent] {
+            let writer = open_directory_for_access(path, WRITE).unwrap();
+            assert_eq!(
+                Pinned::directory(&directory)
+                    .err()
+                    .and_then(|error| error.raw_os_error()),
+                Some(32)
+            );
+            drop(writer);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resumed_publish_cleans_destination_temp_and_keeps_existing_target() {
+        let root = fixture_root();
+        let source = root.join("pending/profile.json");
+        let target = root.join("destination/profile.json");
+        let temp = publish_temp(&absolute(&source).unwrap(), &absolute(&target).unwrap());
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&source, b"original").unwrap();
+        fs::write(&temp, b"interrupted write").unwrap();
+        fs::write(&target, b"new profile").unwrap();
+        let error = publish(&source, &target, false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!temp.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"new profile");
+        assert_eq!(fs::read(&source).unwrap(), b"original");
         fs::remove_dir_all(root).unwrap();
     }
 

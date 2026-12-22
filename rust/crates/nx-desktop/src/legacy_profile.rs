@@ -533,7 +533,7 @@ pub(crate) fn cached_usage(data: &Path, period: &str) -> Option<Json> {
 fn publish_if_vacant(source: &Path, target: &Path) -> io::Result<()> {
     match publish(source, target, false) {
         Ok(()) => Ok(()),
-        Err(_) if fs::symlink_metadata(target).is_ok() => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error),
     }
 }
