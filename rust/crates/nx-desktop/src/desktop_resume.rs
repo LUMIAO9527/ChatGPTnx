@@ -22,7 +22,7 @@ use std::{
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::desktop_runtime;
+pub(crate) use windows::{desktop_runtime, desktop_since};
 #[cfg(not(windows))]
 pub(crate) fn desktop_runtime(_: u32, _: i64) -> bool {
     false
@@ -163,6 +163,17 @@ pub(crate) fn capture(
     now: i64,
     origin: &str,
 ) -> Vec<Json> {
+    capture_for_switch(false, store, process, now, origin)
+}
+
+const INTERRUPTED: &str = "manual_restart";
+pub(crate) fn capture_for_switch(
+    manual: bool,
+    store: &Store,
+    process: &dyn ProcessPort,
+    now: i64,
+    origin: &str,
+) -> Vec<Json> {
     let Some(auth) = credential_facts(store.auth_path()).filter(|a| a.digest == origin) else {
         return vec![];
     };
@@ -175,8 +186,20 @@ pub(crate) fn capture(
     let Ok(rows) = db.query(
         &history,
         "SELECT DISTINCT thread_id FROM thread_turns
- WHERE status='failed' AND completed_at BETWEEN ?1 AND ?2",
-        &[SqlValue::Integer(now - WINDOW), SqlValue::Integer(now)],
+ WHERE (status='failed' AND completed_at BETWEEN ?1 AND ?2)
+ OR (?3=1 AND status='inProgress' AND completed_at IS NULL AND started_at BETWEEN ?4 AND ?2)",
+        &[
+            SqlValue::Integer(now - WINDOW),
+            SqlValue::Integer(now),
+            SqlValue::Integer(i64::from(manual)),
+            SqlValue::Integer(if manual {
+                process
+                    .desktop_started_at()
+                    .unwrap_or(auth.mtime_ms() / 1000)
+            } else {
+                now
+            }),
+        ],
     ) else {
         return vec![];
     };
@@ -184,11 +207,13 @@ pub(crate) fn capture(
         .filter_map(|r| {
             let id = r.str("thread_id")?;
             let (turn, status, start, end, quota) = latest(home, id)?;
-            if !quota
-                || status != "failed"
-                || start < auth.mtime_ms() / 1000
-                || start > end
-                || !(now - WINDOW..=now).contains(&end)
+            let running = manual && status == "inProgress" && end == 0 && start <= now;
+            if (!running
+                && (!quota
+                    || status != "failed"
+                    || start > end
+                    || !(now - WINDOW..=now).contains(&end)))
+                || (!running && start < auth.mtime_ms() / 1000)
                 || !user_thread(home, id)
             {
                 return None;
@@ -202,7 +227,7 @@ pub(crate) fn capture(
                     &[
                         text(id),
                         SqlValue::Integer(start),
-                        SqlValue::Integer(end),
+                        SqlValue::Integer(if running { now } else { end }),
                         text(&format!("submission.id=\"{turn}\"")),
                     ],
                 )
@@ -213,7 +238,8 @@ pub(crate) fn capture(
                 .collect::<Vec<_>>();
             if !owner(&values, start, |pid, s| {
                 process.desktop_turn_owner(pid, s, id, &turn)
-            }) {
+            }) || (running && !process.desktop_turn_active(id, &turn))
+            {
                 return None;
             }
             Some(Json::object([
@@ -222,7 +248,10 @@ pub(crate) fn capture(
                 ("started_at", Json::Int(start)),
                 ("completed_at", Json::Int(end)),
                 ("detected_at", Json::Int(now)),
-                ("failure_kind", Json::from("usage_limit")),
+                (
+                    "failure_kind",
+                    Json::from(if running { INTERRUPTED } else { "usage_limit" }),
+                ),
                 ("route", Json::from("desktop")),
                 ("channel", Json::from("desktop")),
                 ("desktop_proof", Json::from("submission_process_v1")),
@@ -230,6 +259,45 @@ pub(crate) fn capture(
             ]))
         })
         .collect()
+}
+
+pub(crate) fn before_stop(home: &Path, rows: &mut Vec<Json>, stop_at: i64) {
+    // A credential refresh is not a task boundary. Recheck the live turn
+    // immediately before stopping its owner, then bind the shutdown time.
+    rows.retain_mut(|row| {
+        if row.str_at("failure_kind") == Some(INTERRUPTED) {
+            row.set("stop_at", Json::Int(stop_at));
+        }
+        row.str_at("failure_kind") != Some(INTERRUPTED)
+            || row
+                .str_at("thread_id")
+                .and_then(|id| latest(home, id))
+                .is_some_and(|(turn, status, start, end, _)| {
+                    row.str_at("turn_id") == Some(&turn)
+                        && row.int_at("started_at") == Some(start)
+                        && status == "inProgress"
+                        && end == 0
+                })
+    });
+}
+
+fn eligible(row: &Json, current: &(String, String, i64, i64, bool)) -> bool {
+    let (turn, status, start, end, quota) = current;
+    row.str_at("turn_id") == Some(turn)
+        && row.int_at("started_at") == Some(*start)
+        && match row.str_at("failure_kind") {
+            Some(INTERRUPTED) => {
+                row.int_at("completed_at") == Some(0)
+                    && ((status == "inProgress" && *end == 0)
+                        || (status == "interrupted"
+                            && *end >= row.int_at("stop_at").unwrap_or(i64::MAX)
+                            && *end <= row.int_at("commit_fence").unwrap_or(0) / 1000 + 30))
+            }
+            Some("usage_limit") => {
+                status == "failed" && *quota && row.int_at("completed_at") == Some(*end)
+            }
+            _ => false,
+        }
 }
 
 fn replaceable(old: &Json, row: &Json) -> bool {
@@ -329,7 +397,17 @@ fn call(pipe: &mut dyn Bridge, source: &str, tool: &str, args: Json) -> Option<J
     Json::parse(item.str_at("text")?).ok()
 }
 
-fn verify(pipe: &mut dyn Bridge, source: &str, id: &str, turn: &str) -> bool {
+#[cfg(windows)]
+pub(crate) fn active(id: &str, turn: &str) -> bool {
+    windows::Pipe::connect(0)
+        .is_some_and(|mut pipe| verify_state(&mut pipe, id, id, turn, Check::Running))
+}
+enum Check {
+    Running,
+    Restart,
+    Quota,
+}
+fn verify_state(pipe: &mut dyn Bridge, source: &str, id: &str, turn: &str, check: Check) -> bool {
     let Some(doc) = call(
         pipe,
         source,
@@ -350,14 +428,20 @@ fn verify(pipe: &mut dyn Bridge, source: &str, id: &str, turn: &str) -> bool {
     let Some([last]) = doc.get("turns").and_then(Json::as_array) else {
         return false;
     };
+    let state = thread.get("status").and_then(|s| s.str_at("type"));
+    let idle = matches!(state, Some("idle" | "notLoaded"));
     thread.str_at("id") == Some(id)
         && thread.str_at("kind") == Some("codex")
-        && matches!(
-            thread.get("status").and_then(|s| s.str_at("type")),
-            Some("idle" | "notLoaded")
-        )
         && last.str_at("id") == Some(turn)
-        && last.str_at("status") == Some("failed")
+        && match check {
+            Check::Running => {
+                state == Some("active") && last.str_at("status") == Some("inProgress")
+            }
+            Check::Quota => idle && last.str_at("status") == Some("failed"),
+            Check::Restart => {
+                idle && matches!(last.str_at("status"), Some("interrupted" | "inProgress"))
+            }
+        }
 }
 
 fn send(
@@ -400,22 +484,14 @@ fn caller(
     let state = database(home, "state_")?;
     let db = Winsqlite3::system();
     if !configured.is_empty() {
-        if !valid_thread_id(configured) || configured == target {
+        if !valid_thread_id(configured) {
             return None;
         }
-        if !db
-            .query(
-                &state,
-                "SELECT id FROM threads WHERE id=?1",
-                &[text(configured)],
-            )
-            .ok()?
-            .is_empty()
-        {
-            return allowed(configured).then(|| configured.to_owned());
+        if allowed(configured) {
+            return Some(configured.to_owned());
         }
     }
-    // An old configured caller can disappear after the desktop replaces
+    // A configured caller can itself be interrupted, or disappear when the desktop replaces
     // its history. Current clients use thread_source even with has_user_event=0.
     let rows = db
         .query(
@@ -441,7 +517,12 @@ fn matches_switch(row: &Json, f: &SwitchFact) -> bool {
         && !f.operation_id.is_empty()
         && row.str_at("route") == Some("desktop")
         && row.str_at("desktop_proof") == Some("submission_process_v1")
-        && row.str_at("failure_kind") == Some("usage_limit")
+        && (row.str_at("failure_kind") == Some("usage_limit")
+            || (row.str_at("failure_kind") == Some(INTERRUPTED)
+                && matches!(f.source.as_str(), "manual" | "relay")
+                && row.int_at("stop_at").is_some_and(|t| {
+                    t <= f.commit_fence / 1000 && t >= row.int_at("detected_at").unwrap_or(i64::MAX)
+                })))
         && row.str_at("desktop_switch") == Some(&f.operation_id)
         && row.str_at("operation_id") == Some(&f.operation_id)
         && row.int_at("commit_fence") == Some(f.commit_fence)
@@ -550,7 +631,17 @@ impl Review<'_> {
         let home = store.codex_home();
         let source = caller(home, settings, id, ledger)?;
         let message = settings.str_at("resume_message")?;
-        if !verify(pipe, &source, id, turn) {
+        if !verify_state(
+            pipe,
+            &source,
+            id,
+            turn,
+            if row.str_at("failure_kind") == Some(INTERRUPTED) {
+                Check::Restart
+            } else {
+                Check::Quota
+            },
+        ) {
             return None;
         }
         let _account = nx_vault::exclusive_store_lock(store.snapshots_dir()).ok()?;
@@ -558,12 +649,7 @@ impl Review<'_> {
             &store.state_path().with_extension("mobile-settings.lock"),
         )
         .ok()?;
-        let (current, state, start, end, quota) = latest(home, id)?;
-        if current != turn
-            || state != "failed"
-            || !quota
-            || row.int_at("started_at") != Some(start)
-            || row.int_at("completed_at") != Some(end)
+        if !eligible(row, &latest(home, id)?)
             || !user_thread(home, id)
             || !user_thread(home, &source)
             || !no_orca(reader, id, turn)
@@ -680,10 +766,7 @@ pub(crate) fn poll(
             }
         }
         if state == Some("queued")
-            && (now >= until
-                || current.as_ref().is_some_and(|(t, status, _, _, quota)| {
-                    t != turn || status != "failed" || !*quota
-                }))
+            && (now >= until || current.as_ref().is_some_and(|v| !eligible(&row, v)))
         {
             update(
                 &mut ledger,
@@ -729,6 +812,32 @@ mod tests {
         assert!(!switch_idle(home, 1, &absent, &Json::Null));
         assert!(!switch_idle(home, 1, &FakeProcess::new(true), &bot));
     }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "read-only probe of the running desktop on an authorized host"]
+    fn inspect_running_desktop() {
+        use crate::ports::{Clock, NativeProcess, SystemClock};
+        let store = Store::new(
+            std::env::var("NX_INSPECT_ROOT").unwrap(),
+            PathBuf::from(std::env::var("USERPROFILE").unwrap()).join(".codex"),
+        )
+        .unwrap();
+        let auth = credential_facts(store.auth_path()).unwrap();
+        let rows = capture_for_switch(
+            true,
+            &store,
+            &NativeProcess,
+            SystemClock.now_unix(),
+            &auth.digest,
+        );
+        let running = rows
+            .iter()
+            .filter(|r| r.str_at("failure_kind") == Some(INTERRUPTED))
+            .count();
+        println!("running={running} quota={}", rows.len() - running);
+        assert!(running > 0);
+    }
+
     struct Reply(Option<Json>);
     impl Bridge for Reply {
         fn request(&mut self, _: &str, _: Json) -> Option<Json> {
@@ -746,7 +855,76 @@ mod tests {
         }
     }
     #[test]
+    fn only_the_original_turn_interrupted_during_shutdown_is_eligible() {
+        let row = Json::object([
+            ("failure_kind", Json::from(INTERRUPTED)),
+            ("started_at", Json::Int(1)),
+            ("completed_at", Json::Int(0)),
+            ("stop_at", Json::Int(10)),
+            ("commit_fence", Json::Int(11000)),
+            ("turn_id", Json::from("old")),
+        ]);
+        for (id, state, end, accept) in [
+            ("old", "inProgress", 0, true),
+            ("old", "completed", 10, false),
+            ("old", "interrupted", 9, false),
+            ("old", "interrupted", 10, true),
+            ("old", "interrupted", 42, false),
+            ("new", "inProgress", 0, false),
+        ] {
+            assert_eq!(
+                eligible(&row, &(id.to_owned(), state.to_owned(), 1, end, false)),
+                accept
+            );
+        }
+    }
+
+    #[test]
+    fn restart_needs_an_active_turn_before_and_inactive_same_turn_after() {
+        for (state, status, before, after) in [
+            ("active", "inProgress", true, false),
+            ("notLoaded", "inProgress", false, true),
+            ("idle", "interrupted", false, true),
+            ("idle", "completed", false, false),
+            ("idle", "failed", false, false),
+            ("active", "interrupted", false, false),
+        ] {
+            let doc=Json::parse(r#"{"thread":{"id":"target","kind":"codex","status":{"type":"STATE"}},"turns":[{"id":"original","status":"STATUS"}]}"#.replace("STATE",state).replace("STATUS",status).as_str()).unwrap();
+            assert_eq!(
+                verify_state(
+                    &mut Reply(Some(doc.clone())),
+                    "target",
+                    "target",
+                    "original",
+                    Check::Running
+                ),
+                before
+            );
+            assert_eq!(
+                verify_state(
+                    &mut Reply(Some(doc.clone())),
+                    "source",
+                    "target",
+                    "original",
+                    Check::Restart
+                ),
+                after
+            );
+            assert!(!verify_state(
+                &mut Reply(Some(doc)),
+                "source",
+                "target",
+                "new",
+                Check::Restart
+            ));
+        }
+    }
+
+    #[test]
     fn desktop_read_requires_exact_idle_failed_turn() {
+        let verify = |pipe: &mut dyn Bridge, source: &str, id: &str, turn: &str| {
+            verify_state(pipe, source, id, turn, Check::Quota)
+        };
         let doc=Json::parse(r#"{"thread":{"id":"target","kind":"codex","status":{"type":"idle"}},"turns":[{"id":"failed","status":"failed"}]}"#).unwrap();
         assert!(verify(
             &mut Reply(Some(doc.clone())),

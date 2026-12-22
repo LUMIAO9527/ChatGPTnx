@@ -56,6 +56,10 @@ impl SwitchKind {
         }
     }
 
+    fn user_requested(self) -> bool {
+        matches!(self, Self::Manual | Self::Relay)
+    }
+
     pub fn is_automatic(self) -> bool {
         matches!(self, Self::Auto | Self::AutoLimit)
     }
@@ -1821,6 +1825,7 @@ impl<'a> AccountSwitch<'a> {
             }
         };
         if desktop_was_running
+            && !request.kind.user_requested()
             && !self
                 .process
                 .can_stop_desktop(self.store.codex_home(), self.clock.now_unix())
@@ -2149,11 +2154,12 @@ impl<'a> AccountSwitch<'a> {
             // 2. Stop desktop writers only when the desktop was already running.
             // Prove the current runtime before stopping it. Thread creation
             // metadata survives transfers between Orca and the desktop.
-            let desktop_turns = if desktop_was_running
+            let mut desktop_turns = if desktop_was_running
                 && request.task_continuation
                 && request.kind != SwitchKind::Park
             {
-                crate::desktop_resume::capture(
+                crate::desktop_resume::capture_for_switch(
+                    request.kind.user_requested(),
                     self.store,
                     self.process,
                     self.clock.now_unix(),
@@ -2215,15 +2221,17 @@ impl<'a> AccountSwitch<'a> {
                 }
             }
             if desktop_was_running {
-                if !self
-                    .process
-                    .can_stop_desktop(self.store.codex_home(), self.clock.now_unix())
+                if !request.kind.user_requested()
+                    && !self
+                        .process
+                        .can_stop_desktop(self.store.codex_home(), self.clock.now_unix())
                 {
                     return Err(SwitchFailure::new(
                         "desktop_busy",
                         "桌面端出现新任务，已取消切换",
                     ));
                 }
+                crate::desktop_resume::before_stop(self.store.codex_home(),&mut desktop_turns,self.clock.now_unix());
                 if let Err(error) = self.process.stop_desktop() {
                     recovery_needed = true;
                     failure_code = "stop_failed";
