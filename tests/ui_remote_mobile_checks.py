@@ -81,8 +81,14 @@ def native_titles(browser):
         errors=[]
         page.on('pageerror',lambda e:errors.append(str(e)))
         try:
+            page.add_init_script("""{
+              const Native=WebSocket;window.frameOpens=0;
+              window.WebSocket=class extends Native {
+                constructor(...a){super(...a);if(a[0].endsWith('/frames')){window.frameOpens++;window.frameSocket=this}}
+              }
+            }""")
             page.goto(remote.url)
-            page.wait_for_selector('#permission:visible',timeout=7000)
+            page.wait_for_selector('#permission:visible' ,timeout=7000)
             assert not errors,errors
             assert page.is_hidden('#stateCard')
             assert page.locator('#resumeCard .cta-continue').get_attribute('data-target')=='1a-2b-3c'
@@ -90,6 +96,13 @@ def native_titles(browser):
             assert '终端' in page.inner_text('#switchList')
             page.click('#resumeCard .cta-continue')
             page.wait_for_selector('#plane canvas',timeout=5000)
+            assert '文档 · 测试' in page.inner_text('#cTargetName')
+            page.evaluate('frameSocket.close()')
+            for _ in range(50):
+                if page.evaluate('frameOpens')==2:break
+                page.wait_for_timeout(100)
+            assert page.evaluate('frameOpens')==2,(errors,page.inner_text('#notice'))
+            page.wait_for_selector('#keyboard:enabled',timeout=5000)
             assert '文档 · 测试' in page.inner_text('#cTargetName')
             assert not errors,errors
         finally:

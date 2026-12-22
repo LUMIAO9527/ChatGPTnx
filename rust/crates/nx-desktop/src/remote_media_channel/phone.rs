@@ -19,12 +19,14 @@ const BASELINE_CODEC: &str = "avc1.42C00D";
 pub enum AnnexMode {
     V1,
     Baseline,
+    Hd,
 }
 
 impl AnnexMode {
     fn format(self) -> (&'static str, &'static str, [u8; 3]) {
         match self {
             Self::V1 => (ANNEX_PROTOCOL, ANNEX_CODEC, [0x42, 0x40, 0x1f]),
+            Self::Hd => (BASELINE_PROTOCOL, "avc1.42C01F", [0x42, 0xc0, 0x1f]),
             Self::Baseline => (BASELINE_PROTOCOL, BASELINE_CODEC, [0x42, 0xc0, 0x0d]),
         }
     }
@@ -48,6 +50,9 @@ fn jpeg_size(data: &[u8]) -> Option<(u16, u16)> {
 pub(crate) fn annex_offered(hello: &Json) -> Option<AnnexMode> {
     if std::env::var("NX_WSS_H264").as_deref() == Ok("0") {
         return None;
+    }
+    if hello.str_at("annexHD") == Some("avc1.42C01F") {
+        return Some(AnnexMode::Hd);
     }
     if hello.str_at("annexV2") == Some(BASELINE_CODEC) {
         Some(AnnexMode::Baseline)
@@ -90,7 +95,7 @@ fn encode_phone_packet(
         meta.set("version", Json::Int(2));
         meta.set("video", Json::from(protocol));
         meta.set("codec", Json::from(codec));
-        if mode == AnnexMode::Baseline {
+        if mode != AnnexMode::V1 {
             meta.set("configRev", Json::Int(frame.config_rev.into()));
         }
         meta.set("key", Json::Bool(frame.is_keyframe));
@@ -152,8 +157,8 @@ pub(super) fn annex_packet(
     {
         return Err(ErrorKind::Unsupported.into());
     }
-    if mode == AnnexMode::Baseline {
-        baseline::validate(&units, encoded, key)?;
+    if mode != AnnexMode::V1 {
+        baseline::validate(&units, encoded, key, mode == AnnexMode::Hd)?;
     }
     if let Some(index) = aud.filter(|index| *index > 0) {
         let unit = units.remove(index);
@@ -297,6 +302,70 @@ mod tests {
             is_keyframe: true,
             payload: payload.to_vec(),
         }
+    }
+
+    #[test]
+    fn hd_requires_level_31_and_checks_the_decoded_dimensions() {
+        let mut key = KEY.to_vec();
+        key[7] = 0x1f;
+        let size = [320, 240];
+        assert!(annex_packet(frame(&key), size, size, AnnexMode::Hd).is_ok());
+        assert!(annex_packet(frame(KEY), size, size, AnnexMode::Hd).is_err());
+        assert!(annex_packet(frame(&key), size, [1280, 720], AnnexMode::Hd).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires Windows Media Foundation"]
+    fn native_hd_sequence() {
+        use nx_win::{
+            in_process::{MftEncoder, Surface},
+            VideoEncoder,
+        };
+        let mut enc = MftEncoder::default();
+        enc.h264_level(Some(31));
+        enc.quality(1280, 3_000_000);
+        let started = std::time::Instant::now();
+        let mut n = 0;
+        for seq in 1..=36 {
+            let mut pixels = vec![245; 1280 * 720 * 4];
+            for y in 20..700 {
+                let x = (seq as usize * 13 + y / 40) % 900;
+                pixels[(y * 1280 + x) * 4..(y * 1280 + x + 320) * 4].fill(32);
+            }
+            let surface = Surface {
+                width: 1280,
+                height: 720,
+                sample_us: seq * 55556,
+                bgra: pixels,
+            };
+            let proof = Proof {
+                seq,
+                session_epoch: 1,
+                target_rev: 1,
+            };
+            let frame = match enc.encode(surface, proof, seq * 55556, seq == 1) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+                result => result.unwrap(),
+            };
+            if n == 0 {
+                eprintln!(
+                    "first sample {:?}",
+                    &frame.payload[..24.min(frame.payload.len())]
+                );
+                assert!(frame.is_keyframe);
+            }
+            let packet = annex_packet(frame, [1280, 720], [1280, 720], AnnexMode::Hd).unwrap();
+            if let Some(dir) = std::env::var_os("NX_HD_FIXTURE") {
+                std::fs::write(
+                    std::path::PathBuf::from(dir).join(format!("frame-{n:02}.bin")),
+                    packet.payload,
+                )
+                .unwrap();
+            }
+            n += 1;
+        }
+        assert!(n >= 30);
+        eprintln!("HD {n} frames in {:?}", started.elapsed());
     }
 
     #[test]

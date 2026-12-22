@@ -20,6 +20,7 @@ pub struct RemoteMedia {
     frames: FrameSender,
     keyframes: Keyframes,
     quality: Quality,
+    phone_lag: Option<u32>,
     last_submitted: u64,
     presented: Option<Proof>,
 }
@@ -38,6 +39,7 @@ impl RemoteMedia {
             frames: Sender::frames(MAX_AGE_US),
             keyframes: Keyframes::default(),
             quality: Quality::default(),
+            phone_lag: None,
             last_submitted: 0,
             presented: None,
         }
@@ -109,6 +111,8 @@ impl RemoteMedia {
     }
 
     fn reset_media(&mut self) {
+        self.quality = Quality::default();
+        self.phone_lag = None;
         self.frames.reset();
         self.keyframes = Keyframes::default();
         self.last_submitted = 0;
@@ -117,6 +121,15 @@ impl RemoteMedia {
 
     pub fn quality(&mut self, now: u64, rtt_ms: u32, ack_lag_ms: u32) -> Tier {
         self.quality.observe(now, rtt_ms, ack_lag_ms)
+    }
+
+    // Browser ACK includes network, decode and the next animation frame.
+    // Ignore isolated spikes; do not count it twice as network-only RTT.
+    pub(crate) fn phone_quality(&mut self, now: u64, lag: u32) -> Tier {
+        let previous = self.phone_lag.unwrap_or(100);
+        let smooth = (3 * previous + lag.min(500)) / 4;
+        self.phone_lag = Some(smooth);
+        self.quality.observe(now, 0, smooth.saturating_sub(30))
     }
 
     pub fn request_idr(&mut self, now: u64) -> bool {
