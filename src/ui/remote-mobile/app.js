@@ -43,7 +43,7 @@ async function api(path,data){
     // old request tear down a newer authenticated connection.
     if(e.terminal&&epoch===generation&&online){
       disconnect(ws,false);
-      session=null;
+      session=null;sessionWanted=false;
       note(e,true);
     }
     throw e;
@@ -116,7 +116,7 @@ function tab(show){
   if(online){if(show)win.open();else refreshStatus()}
 }
 $('#home').onclick=()=>tab(false);$('#view').onclick=()=>tab(true);
-let generation=0,received=0,checking=false,stoppedSession;
+let generation=0,received=0,checking=false,stoppedSession,sessionWanted=false;
 // One deadline or one backoff per connection. Repeated unsolicited errors
 // do not postpone the next request or multiply timers.
 let listRequests;
@@ -260,37 +260,56 @@ function connect(){
     }
     win.message(m);
   };
-  let sent=0;
+  // Heartbeats alone do not prove that the initial desktop list arrived.
+  const opened=Date.now();
+  let sent=0,requested=false;
   ping=setInterval(()=>{
     if(s!==ws)return;
-    if(Date.now()-received>=5000)return disconnect(s,true);
+    const elapsed=Date.now()-opened;
+    if(Date.now()-received>=5000||(!online&&elapsed>=8000))return disconnect(s,true);
+    if(!online&&!requested&&elapsed>=3000&&s.readyState===1){
+      requested=true;
+      note('正在重新读取电脑窗口…',true);
+      requestWindows();
+    }
     if(Date.now()-sent>=2000){sent=Date.now();command({type:'ping'})}
   },250);
   s.onerror=s.onclose=()=>disconnect(s,true);
 }
 async function recover(){
-  if(document.hidden||ws)return;
+  if(document.hidden||ws||!sessionWanted)return;
+  clearTimeout(retry);
   const epoch=++generation;
   try{
-    const next=await api('session');
+    let timeout;
+    const next=await Promise.race([
+      api('session'),
+      new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('连接电脑超时，正在重试…')),15000)})
+    ]).finally(()=>clearTimeout(timeout));
     if(epoch!==generation||document.hidden)return;
     session=next;connect();
   }catch(e){
     if(epoch!==generation)return;
     note(e,!!e.terminal);
     if(!e.terminal)retry=setTimeout(recover,1500);
-    else session=null;
+    else {session=null;sessionWanted=false;$('#link span:last-child').textContent='离线'}
   }
 }
 $('#retry').onclick=()=>{
   clearTimeout(retry);
-  if(session)recover();
+  if(sessionWanted)recover();
   else start().catch(e=>note(e,true));
 };
-function hide(){disconnect(ws,false)}
+function hide(){
+  if(ws)disconnect(ws,false);
+  else {++generation;clearTimeout(retry)}
+}
+function resume(){
+  if(!document.hidden&&sessionWanted&&!ws)recover();
+}
 addEventListener('pagehide',hide);
-addEventListener('pageshow',e=>{if(e.persisted&&session)recover()});
-document.addEventListener('visibilitychange',()=>{if(document.hidden)hide();else if(session)recover()});
+addEventListener('pageshow',e=>{if(e.persisted)resume()});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)hide();else resume()});
 async function start(){
   if(ticket){
     const proof=await api('pair',{ticket});
@@ -317,10 +336,10 @@ async function start(){
       code.remove();hint.remove();
     }
   }
-  if(relay){ticket=null;return recover()}
-  try{session=await api('session')}
-  catch(e){if(e instanceof TypeError)throw e;throw Error(ticket?'Cookie 被拒，请改用 Tailscale 私网或其他浏览器':e.message)}
-  ticket=null;note('');connect();
+  // Approval consumes the ticket. Resume even if hidden before the first session reply.
+  ticket=null;
+  sessionWanted=true;
+  return recover();
 }
 // A failed CSS response can still expose an empty sheet. Only start a
 // session after the browser has applied this layout and the shared palette.

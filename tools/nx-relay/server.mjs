@@ -38,7 +38,7 @@ for (const name of [...assets.keys()].sort()) {
   const bytes = assets.get(name).toString('latin1').replaceAll('\r\n', '\n');
   source.update(name + '\0').update(bytes, 'latin1').update('\0');
 }
-const complete = source.digest('hex') === '36edd9fb20448a383a8bbab6564e8e9730e9b642118bc59e236297aa64f3b53c';
+const complete = source.digest('hex') === '7c1e743ce461a7de72b16c78fc6000b4102ec9858db94a58ea2803ab3bb2a286';
 const assetError = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ChatGPTnx</title><main id="startup"><p>远控资源不完整，请稍后重试。首次连接请重新扫码。</p>
@@ -302,7 +302,10 @@ async function request(req, res) {
     hst.http++;
     requests++;
     res.once('close', () => finish(s));
-    record(hst.ws, 'http', s.id, p, path, cookie, box, (req.headers['user-agent'] || '').slice(0, 96));
+    // Android compatibility tokens can precede the platform marker by hundreds of bytes.
+    const ua = req.headers['user-agent'] || '';
+    const platform = /harmony|arkweb/i.test(ua) ? 'HarmonyOS' : /huawei/i.test(ua) ? 'Huawei' : ua.slice(0, 96);
+    record(hst.ws, 'http', s.id, p, path, cookie, box, platform);
   } catch (error) {
     if (error instanceof RateLimit) return reply(res);
     reply(res, 403, '');

@@ -178,19 +178,19 @@
 
 /* Pairing and setup use the same single row below the card. */
 .remote-qr-meta { font-size: var(--font-small); color: var(--muted); }
-/* Align the three control centers with the three route tabs. */
+/* Keep one compact countdown and refresh target beside the copy action. */
 .remote-qr-timer {
-  display:grid; grid-template-columns:repeat(2,minmax(0,1fr));
-  align-items:center; height:100%; font-variant-numeric:tabular-nums;
+  position:relative; display:grid; place-items:center; height:100%;
+  font-variant-numeric:tabular-nums;
 }
-.remote-time-left,.remote-refresh-btn span,.remote-address-copy {
+.remote-qr-timer::before {
+  content:"";position:absolute;left:0;width:1px;height:16px;background:var(--line);
+}
+.remote-time-left,.remote-address-copy {
   display:inline-flex; align-items:center; justify-content:center;
-  gap:6px; white-space:nowrap; line-height:18px;
+  gap:7px; white-space:nowrap; line-height:18px;
 }
-.remote-time-left {
-  color:var(--ink); font-size:13px; font-weight:400;
-  border-inline:1px solid var(--line);
-}
+.remote-time-left {font-size:13px;font-weight:400;font-variant-numeric:tabular-nums}
 .remote-qr-timer[data-warn="true"] .remote-time-left { color:var(--remote-warn); }
 .remote-pair-tools .icon {width:16px;height:16px;flex:none}
 button.remote-refresh-btn {
@@ -249,13 +249,15 @@ button.remote-refresh-btn {
 .remote-actions-row {
   width: 100%; display: flex; gap: 8px;
 }
-/* 4.6 全宽网址复制条 (284px 严格对齐) */
+/* 4.6 配对操作 */
 .remote-bar {
   display: flex; align-items: center; gap: 6px;
   height:44px; min-height:44px; flex-shrink:0;
 }
-.remote-bar.remote-pair-tools {
-  display:grid; grid-template-columns:minmax(0,1fr) minmax(0,2fr); gap:0;
+.remote-pair-tools {
+  height:100%;
+  display:grid; grid-template-columns:minmax(0,1fr) 88px; gap:0;
+  width:min(100%,196px); margin-inline:auto;
   border-radius:16.5px; background:var(--surface);
   box-shadow:inset 0 0 0 1px var(--glass-card-edge);
 }

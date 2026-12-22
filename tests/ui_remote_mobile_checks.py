@@ -74,6 +74,52 @@ def pairing_card(browser,theme):
             page.close()
 
 
+def resume_after_approval(browser):
+    with fixture(True) as remote:
+        page=browser.new_page(viewport=dict(width=390,height=844))
+        try:
+            page.add_init_script("""{
+              // Also lose the first control list while pong replies keep arriving.
+              const Native=WebSocket;
+              window.WebSocket=class extends Native {
+                constructor(...args){
+                  super(...args);
+                  if(args[0].endsWith('/control'))this.addEventListener('message',e=>{
+                    if(!window.dropped&&JSON.parse(e.data).type==='list'){
+                      window.dropped=true;
+                      e.stopImmediatePropagation();
+                    }
+                  });
+                }
+              };
+              const native=window.fetch;
+              window.sessions=0;
+              window.fetch=async(...args)=>{
+                if(String(args[0]).endsWith('/v2/session')&&++window.sessions===1){
+                  Object.defineProperty(document,'hidden',{configurable:true,value:true});
+                  document.dispatchEvent(new Event('visibilitychange'));
+                }
+                return native(...args);
+              };
+            }""")
+            page.goto(remote.url)
+            for _ in range(60):
+                if page.evaluate('window.sessions')==1:break
+                page.wait_for_timeout(100)
+            assert page.evaluate('window.sessions')==1
+            page.wait_for_timeout(250)
+            page.evaluate("""()=>{
+              delete document.hidden;
+              document.dispatchEvent(new Event('visibilitychange'));
+            }""")
+            page.wait_for_selector('#choices .target-item',timeout=6000)
+            assert page.evaluate('window.sessions===2&&window.dropped')
+            assert any(m['type']=='windows' for m in remote.messages)
+            assert page.is_hidden('#stateCard')
+        finally:
+            page.close()
+
+
 def mobile(browser,theme,out):
     with fixture(True) as remote:
         page=browser.new_page(viewport=dict(width=390,height=844),color_scheme=theme,has_touch=True)
@@ -292,6 +338,7 @@ if __name__=='__main__':
     out=Path(os.environ.get('NX_SCREENSHOTS',ROOT/'_wip/screenshots'))
     out.mkdir(parents=True,exist_ok=True)
     with browser_session(Path(sys.argv[1])) as browser:
+        resume_after_approval(browser)
         for theme in ('light','dark'):
             pairing_card(browser,theme)
             mobile(browser,theme,out)

@@ -264,17 +264,19 @@ window.NXRemote = (() => {
         <div class="remote-qr-overlay" role="status" data-active="${!!overlay}" aria-hidden="${!overlay}">${overlay}</div>
       </div>
     </div></div>
-      ${limit?'<div class="remote-bar remote-actions-row remote-qr-meta"></div>':`<div class="remote-bar remote-qr-meta remote-pair-tools">
+      ${limit?'<div class="remote-bar remote-actions-row remote-qr-meta"></div>':`<div class="remote-bar remote-qr-meta"><div class="remote-pair-tools">
         <button type="button" class="remote-address" data-action="remote-copy" data-key="${expired?'expired':address||'empty'}"
           aria-label="${address?'复制配对链接 '+esc(address):'复制配对链接'}"${address?` title="${esc(address)}"`:''} ${address&&copyReady&&!expired&&!failed?locked:'disabled'}${address?'':' data-empty'}>
           <span class="remote-address-copy" aria-hidden="true">${icon('copy')}复制链接</span>
           <span class="remote-qr-hint sr-only">${hint}</span>
         </button>
         <span class="remote-qr-timer" data-warn="${warn}">
-          <span class="remote-time-left" aria-label="配对码有效时间">${icon('clock')}<span data-remote-seconds${!pair||failed?' hidden':''}>${secondsText(left)}</span></span>
-          <button type="button" class="remote-refresh-btn" data-action="remote-pair" aria-label="刷新二维码" ${pair&&!state.pending?.length?locked:'disabled'}><span>${icon('refresh')}刷新</span></button>
+          ${failed?'<span>不可用</span>':expired?'<span class="remote-time-left" data-remote-seconds>00:00</span>':`
+          <button type="button" class="remote-refresh-btn" data-action="remote-pair" aria-label="刷新二维码" title="刷新二维码" ${pair&&!state.pending?.length?locked:'disabled'}>
+            <span class="remote-time-left"><span data-remote-seconds${!pair?' hidden':''}>${secondsText(left)}</span>${icon('refresh')}</span>
+          </button>`}
         </span>
-      </div>`}`;
+      </div></div>`}`;
   }
 
   function newlyPaired(previous, next) {

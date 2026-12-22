@@ -501,7 +501,7 @@ CASES = [
       const after=box.getBoundingClientRect().toJSON();
       return shown==='https://remote.example.invalid/'
         && box.title===shown
-        && Math.abs(document.querySelector('.remote-bar').getBoundingClientRect().width-cardRect.width)<.5 && Math.abs(before.left-cardRect.left)<.5
+        && Math.abs(document.querySelector('.remote-bar').getBoundingClientRect().width-cardRect.width)<.5 && Math.abs(before.left-box.closest(".remote-pair-tools").getBoundingClientRect().left)<.5
         && before.top>=cardRect.bottom
         && copied.length===2 && copied.every(value=>value===shown+'#pair=demo-pair-ticket&k=demo-slot-key') && !box.outerHTML.includes('demo-slot-key')
         && showed && JSON.stringify(before)===JSON.stringify(during) && JSON.stringify(before)===JSON.stringify(after);
@@ -601,13 +601,11 @@ CASES = [
       await wait(80);
       const card=document.querySelector('.remote-qr-card');
       const tools=document.querySelector('.remote-pair-tools').getBoundingClientRect();
-      const items=['.remote-address-copy','.remote-time-left','.remote-refresh-btn span'];
-      for(const [i,sel] of items.entries()){
-        const r=document.querySelector(sel).getBoundingClientRect();
-        if(Math.abs((r.left+r.right)/2-tools.left-tools.width*(2*i+1)/6)>1 ||
-           Math.abs((r.top+r.bottom)/2-tools.top-tools.height/2)>1 ||
-           r.width>tools.width/3+1)throw Error('unbalanced '+sel);
-      }
+      const button=document.querySelector('.remote-refresh-btn');
+      const rect=button.getBoundingClientRect();
+      if(!button.contains(document.querySelector('[data-remote-seconds]'))||
+         !button.querySelector('.icon')||rect.width>90||rect.height<44||tools.width>198||
+         Math.abs(tools.x+tools.width/2-card.getBoundingClientRect().x-card.offsetWidth/2)>1)return false;
       const duration=document.querySelector('.remote-qr-timer');
       const seconds=document.querySelector('[data-remote-seconds]');
       const refresh=duration.querySelector('[data-action="remote-pair"]');
@@ -667,7 +665,8 @@ CASES = [
       const kept = document.querySelector('.remote-qr-card')?.dataset.expired === 'true';
       const refreshable = !document.querySelector('[data-action="remote-pair"]').disabled;
       return shown && frosted && text.includes('配对码已过期') && text.includes('刷新二维码')
-        && copy.disabled && kept && refreshable && document.querySelector('[data-remote-seconds]').textContent === '00:00';
+        && copy.disabled && kept && refreshable
+        && document.querySelectorAll('[data-action="remote-pair"]').length===1 && document.querySelector('[data-remote-seconds]').textContent === '00:00';
     }'''),
     ('remote/copy-reports-copied-with-a-check', 'open=remote',
      'Object.defineProperty(navigator, "clipboard", {value: {writeText: async () => {}}, configurable: true});', r'''async () => {

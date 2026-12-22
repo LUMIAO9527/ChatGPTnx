@@ -547,6 +547,33 @@ fn cookie(response: &Response, mode: Mode) -> String {
     assert!(value.contains("Path=/v2; HttpOnly; SameSite=Strict; Max-Age=34560000"));
     format!("Cookie: {}\r\n", value.split(';').next().unwrap())
 }
+#[test]
+fn pairing_prefers_platform_markers_over_android_compatibility() {
+    for (ua, expected) in [
+        ("Android 12 Huawei OpenHarmony", "鸿蒙手机"),
+        ("Android HuaweiBrowser ArkWeb/4", "鸿蒙手机"),
+        ("Android HUAWEI", "华为手机"),
+        ("Android 14", "安卓手机"),
+        ("unknown", "手机"),
+    ] {
+        let mut state = appliance();
+        let ticket = state.issue(Mode::Wifi, ORIGIN, None, 100).unwrap();
+        let first = request(
+            &mut state,
+            &mut FixtureDesktop::default(),
+            &post(
+                "/v2/pair",
+                &format!("User-Agent: {ua}\r\n"),
+                &format!(r#"{{"ticket":"{ticket}"}}"#),
+            ),
+            101,
+        );
+        assert_eq!(first.code, 202);
+        let pending = state.pending(102);
+        assert_eq!(pending.as_array().unwrap()[0].str_at("ua"), Some(expected));
+    }
+}
+
 fn pair(state: &mut Mobile, desktop: &mut FixtureDesktop) -> (String, String) {
     let ticket = state.issue(Mode::Wifi, ORIGIN, None, 100).unwrap();
     let first = request(

@@ -792,8 +792,10 @@ impl Mobile {
             let name = [
                 ("iphone", "iPhone"),
                 ("ipad", "iPad"),
-                ("android", "安卓手机"),
                 ("harmony", "鸿蒙手机"),
+                ("arkweb", "鸿蒙手机"),
+                ("huawei", "华为手机"),
+                ("android", "安卓手机"),
             ]
             .into_iter()
             .find_map(|(key, name)| agent.contains(key).then_some(name))
