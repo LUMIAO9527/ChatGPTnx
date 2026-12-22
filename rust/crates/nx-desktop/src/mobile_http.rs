@@ -314,6 +314,8 @@ pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>) {
                 let title: String = entry.title.chars().take(96).collect();
                 Json::object([
                     ("id", Json::from(window_id(entry.id))),
+                    ("label", Json::from(title.as_str())),
+                    ("kind", Json::from("window")),
                     ("title", Json::from(title)),
                 ])
             })
@@ -1072,6 +1074,32 @@ pub(crate) fn snapshot(mobile: &mut Mobile, source: &Json, now: u64) -> Json {
     result.set("revision", Json::Int(mobile.status_revision));
     result
 }
+// Session metadata only. Do not put the machine name in the public relay URL.
+fn host_label(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return "我的电脑".into();
+    }
+    let upper = name.to_ascii_uppercase();
+    if let Some(model) = upper.strip_prefix("MATEBOOK") {
+        let model = model.trim_start_matches(['-', ' ']);
+        if !model.is_empty()
+            && model.len() <= 6
+            && model.bytes().any(|c| c.is_ascii_digit())
+            && model.bytes().all(|c| c.is_ascii_alphanumeric())
+        {
+            return format!("MateBook {model}");
+        }
+    }
+    name.chars().take(63).collect()
+}
+#[test]
+fn authenticated_host_label() {
+    assert_eq!(host_label("MATEBOOKGT14"), "MateBook GT14");
+    assert_eq!(host_label("Studio-04"), "Studio-04");
+    assert_eq!(host_label(""), "我的电脑");
+}
+
 pub fn dispatch(
     mobile: &mut Mobile,
     desktop: &mut impl Desktop,
@@ -1120,9 +1148,8 @@ pub fn dispatch(
                 ("route", Json::from(input.mode.name())),
                 (
                     "hostName",
-                    Json::from(format!(
-                        "PC-{}",
-                        hex(&hmac(&mobile.key, b"display hostname")[..4])
+                    Json::from(host_label(
+                        &std::env::var("COMPUTERNAME").unwrap_or_default(),
                     )),
                 ),
                 (

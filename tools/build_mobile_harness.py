@@ -43,6 +43,8 @@ class Demo(Remote):
                                          dict(id='chrome',label='Chrome · 3',control=True)])
         for i,row in enumerate(listing['windows']):
             row.update(kind='display' if i<2 else 'window',primary=i==0)
+        if getattr(self,'native_titles',False):
+            listing['windows']=[dict(id='1a-2b-3c',title='文档 · 测试'),dict(id='2a-2b-3c',title='终端')]
         ws.send(json.dumps(dict(listing, windows=[], note='unknown')))
         while True:
             m = json.loads(ws.recv(timeout=6))
