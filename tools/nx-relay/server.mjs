@@ -616,4 +616,7 @@ setInterval(() => {
     if (now - ws.alive > 5500) ws.terminate();
     else if (ws.readyState === 1) ws.ping();
 }, 2000).unref();
-server.listen(Number(NX_PORT), NX_BIND);
+server.listen(Number(NX_PORT), NX_BIND, () => {
+  const { address, port } = server.address();
+  console.log(`Node relay listening on ${address} port ${port}`);
+});

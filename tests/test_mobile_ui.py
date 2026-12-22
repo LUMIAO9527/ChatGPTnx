@@ -1,7 +1,9 @@
 """Phone remote layout contracts, reviewed asset pin and offline page sync."""
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
@@ -9,10 +11,30 @@ sys.path.insert(0, str(ROOT / 'tools'))
 
 
 class MobileAssetTests(unittest.TestCase):
+    def test_sync_rejects_malformed_rust_pin_before_writing(self):
+        import sync_mobile_assets as sync
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            pins = tuple((root / path.name, prefix, suffix) for path, prefix, suffix in sync.PINS)
+            digests = (b'a' * 64, b'a' * 64, b'invalid')
+            templates = (
+                b"SOURCE_SHA256 = '{}'",
+                b"source.digest('hex') === '{}'",
+                b'pub const SOURCE_SHA256: &str = "{}";',
+            )
+            original = [template.replace(b'{}', digest) for template, digest in zip(templates, digests)]
+            for (path, _, _), content in zip(pins, original):
+                path.write_bytes(content)
+            with patch.multiple(sync, ROOT=root, PINS=pins):
+                with self.assertRaisesRegex(RuntimeError, 'assets[.]rs'):
+                    sync.write_pins(b'b' * 64)
+            self.assertEqual([path.read_bytes() for path, _, _ in pins], original)
+
     def test_source_pin_matches_desktop_relay_and_offline_explorer(self):
         from nx.remote_assets import FILES, SOURCE_SHA256, source_digest
-        from nx.version import APP_VERSION
         from build import ui_source_digest
+        from desktop_version import DESKTOP_VERSION
         ui = ROOT / 'src/ui'
         files = {name: (ui / ('' if name == 'tokens.css' else 'remote-mobile') / name).read_bytes()
                  for name in FILES}
@@ -22,8 +44,11 @@ class MobileAssetTests(unittest.TestCase):
                                         for name, data in files.items()}), SOURCE_SHA256)
         relay = (ROOT / 'tools/nx-relay/server.mjs').read_text(encoding='utf-8')
         self.assertIn("source.digest('hex') === '" + SOURCE_SHA256 + "'", relay)
-        offline = (ROOT / f'ChatGPTnx-v{APP_VERSION}.html').read_text(encoding='utf-8')
-        self.assertIn('const sourceDigest="' + ui_source_digest() + '"', offline)
+        offline = (ROOT / f'ChatGPTnx-v{DESKTOP_VERSION}.html').read_text(encoding='utf-8')
+        self.assertTrue(
+            'const sourceDigest="' + ui_source_digest() + '"' in offline,
+            'Regenerate the offline explorer with python -B -X utf8 tools/build_explorer.py',
+        )
 
     def test_mobile_page_keeps_remote_workspace_contract(self):
         html = (ROOT / 'src/ui/remote-mobile/index.html').read_text(encoding='utf-8')

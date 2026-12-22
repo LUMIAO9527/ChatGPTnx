@@ -386,6 +386,10 @@ class RustRestart(unittest.TestCase):
     def test_restart(self):
         """Chrome keeps the same profile across Rust host exits and Node restarts."""
         from playwright.sync_api import sync_playwright
+        evidence_path = os.getenv('NX_RUST_RESTART_EVIDENCE')
+        evidence = Path(evidence_path) if evidence_path else None
+        if evidence is not None:
+            evidence.mkdir(parents=True, exist_ok=True)
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (root/'fixture-only').touch()
         pin = cert(root)
@@ -402,12 +406,15 @@ class RustRestart(unittest.TestCase):
         origin = f'https://127.0.0.1:{front}'
         script = """
         const tls=require('node:tls'),net=require('node:net'),fs=require('node:fs');
-        tls.createServer({key:fs.readFileSync('key'),cert:fs.readFileSync('cert')},a=>{
+        const front=tls.createServer({key:fs.readFileSync('key'),cert:fs.readFileSync('cert')},a=>{
           const b=net.connect(+process.env.NX_PORT,'127.0.0.1');
           a.on('error',()=>b.destroy());b.on('error',()=>a.destroy());
           a.on('close',()=>b.destroy());b.on('close',()=>a.destroy());
           a.pipe(b).pipe(a)
-        }).listen(+process.env.FRONT,'127.0.0.1');
+        }).listen(+process.env.FRONT,'127.0.0.1',()=>{
+          const {address,port}=front.address();
+          console.log('TLS fixture listening on',address,'port',port);
+        });
         import(process.env.SERVER)
         """
         def stop(child):
@@ -418,7 +425,7 @@ class RustRestart(unittest.TestCase):
                 child.stdout.close()
         def relay():
             child = subprocess.Popen(['node','-e',script],cwd=root,env=dict(os.environ,
-                SERVER=(ROOT/'tools/nx-relay/server.mjs').as_uri(),NX_PORT=str(backend),
+                SERVER=(ROOT/'tools/nx-relay/server.mjs').as_uri(),NX_PORT=str(backend),NX_BIND='127.0.0.1',
                 FRONT=str(front),NX_ORIGIN=origin,NX_PUBLIC=str(public),NX_HOSTS=str(root/'hosts.json')))
             self.addCleanup(stop,child)
             def healthy():
@@ -463,26 +470,37 @@ class RustRestart(unittest.TestCase):
             self.assertTrue(page.locator('#link.live').is_visible())
         def offline():
             page.wait_for_selector('#link.live',state='detached')
+        def capture(stage):
+            if evidence is not None:
+                page.screenshot(path=evidence / f'{stage}.png')
+            print(f'{stage}: pairing requests={len(pairs)}', flush=True)
         live()
         initial=len(pairs)
         self.assertGreaterEqual(initial,2)
+        capture('01-debug-paired')
         stop(child)
         offline()
+        capture('02-host-stopped')
         child=start()
         live()
         self.assertEqual(len(pairs),initial)
+        capture('03-host-reconnected')
         stop(node)
         offline()
+        capture('04-relay-stopped')
         node=relay()
         live()
         self.assertEqual(len(pairs),initial)
+        capture('05-relay-reconnected')
         stop(child)
         offline()
         page.reload()
         page.wait_for_selector('body[data-mode=waiting]')
         page.get_by_role('heading',name='正在等待电脑上线').wait_for()
+        capture('06-offline-reload')
         install('release')
         child=start()
         live()
         self.assertEqual(len(pairs),initial)
         self.assertIsNone(child.poll())
+        capture('07-release-reconnected')

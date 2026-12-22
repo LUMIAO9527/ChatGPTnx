@@ -38,7 +38,7 @@ def source_paths():
 
 
 def write_pins(digest):
-    changed = []
+    changes = []
     for path, prefix, suffix in PINS:
         data = path.read_bytes()
         pattern = rb'(' + prefix + rb')' + HEX + rb'(' + suffix + rb')'
@@ -46,9 +46,10 @@ def write_pins(digest):
         if count != 1:
             raise RuntimeError(f'expected exactly one reviewed pin in {path}')
         if updated != data:
-            path.write_bytes(updated)
-            changed.append(path.relative_to(ROOT).as_posix())
-    return changed
+            changes.append((path, updated))
+    for path, updated in changes:
+        path.write_bytes(updated)
+    return [path.relative_to(ROOT).as_posix() for path, _ in changes]
 
 
 def verify_pins(digest):
