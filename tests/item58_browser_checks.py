@@ -164,7 +164,14 @@ def run(browser, baseline, output):
                 expect(frame.locator('.agent-quota')).to_have_count(1 if platform in ('antigravity', 'codex', 'zcode') else 0)
                 if platform == 'antigravity':
                     expect(frame.locator('.agent-quota-window')).to_have_count(4)
-                    expect(frame.locator('.agent-quota-window.danger')).to_have_count(1)
+                    expect(frame.locator('.agent-quota-window.low')).to_have_count(1)
+                    assert frame.locator('.agent-quota-window.low').evaluate("""row => {
+                        const normal = row.parentElement.querySelector('.agent-quota-window:not(.low)');
+                        const color = (node, selector) => getComputedStyle(node.querySelector(selector)).color;
+                        return color(row, '.quota-label') === color(normal, '.quota-label') &&
+                            color(row, 'b') !== color(normal, 'b') &&
+                            getComputedStyle(row.querySelector('.track span')).backgroundColor === color(row, 'b');
+                    }""")
                 expect_detail_layout(frame)
                 if platform == 'antigravity' or theme == 'dark' and platform in ('dsh', 'claude'):
                     page.mouse.move(400, 480)

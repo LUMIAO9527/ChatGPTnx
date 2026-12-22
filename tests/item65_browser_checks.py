@@ -93,7 +93,7 @@ def check(browser, quota):
     back = '.sheet-head [data-action=back]'
     click(back)
     click('.usage-account:last-child')
-    assert '切到此号后自动读取实时额度' in page.locator('.usage-source-note').inner_text()
+    assert page.locator('.usage-source-note').inner_text() == '实时查询仅限当前登录账号'
     assert not page.locator('.agent-quota-window').count()
     page.evaluate('window.hasHistory=true')
     click('[data-action=usage-refresh]')
