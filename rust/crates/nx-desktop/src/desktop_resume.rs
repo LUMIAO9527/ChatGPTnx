@@ -31,7 +31,7 @@ pub(crate) fn desktop_runtime(_: u32, _: i64) -> bool {
 pub(crate) fn shadow_process(
     pid: u32,
     started: i64,
-) -> Option<(nx_continuation::machine::Host, i64)> {
+) -> Option<crate::continuation_shadow::ProcessOwner> {
     #[cfg(windows)]
     {
         windows::shadow_process(pid, started)
@@ -511,7 +511,15 @@ pub(crate) fn shadow_probe(
     let (command, parameters) = bridge_capability(&catalog);
     let reachable = caller
         .filter(|id| valid_thread_id(id) && *id != cut.target.provider_thread)
-        .is_some_and(|id| verify(&mut pipe, id, &cut.target.provider_thread, &cut.old_turn));
+        .is_some_and(|id| {
+            verify_state(
+                &mut pipe,
+                id,
+                &cut.target.provider_thread,
+                &cut.old_turn,
+                Check::Quota,
+            )
+        });
     nx_continuation::machine::ChannelCapability {
         command,
         parameters,

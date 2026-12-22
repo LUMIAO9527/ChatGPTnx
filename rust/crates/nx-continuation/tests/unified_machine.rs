@@ -301,6 +301,204 @@ fn fallback_requires_authoritative_rejection_and_confirmation_requires_causation
 }
 
 #[test]
+fn reconciliation_rejects_unbound_negatives_and_persists_exact_proof() {
+    for previous_unknown in [false, true] {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let snap = snapshot();
+        let prepared = action(&snap, Strategy::SendMessage);
+        let initial = store
+            .reserve_attempt(&snap, prepared, "runtime", 100.0)
+            .unwrap()
+            .unwrap();
+        let original = initial.request().clone();
+        store
+            .update_attempt(&original.operation, 0, 101.0, Attempt::begin)
+            .unwrap()
+            .unwrap();
+        let reconciling = store
+            .update_attempt(&original.operation, 1, 102.0, |a| {
+                if previous_unknown {
+                    a.record_admission(Admission::Unknown {
+                        lookup_key: Some("original-lookup".into()),
+                    })
+                } else {
+                    a.reconcile()
+                }
+            })
+            .unwrap()
+            .unwrap();
+        drop(store);
+        let mut store = fixture.open();
+        for admission in [
+            Admission::NotInvoked,
+            Admission::RejectedBeforeAdmission,
+            Admission::ConfirmedNotAdmitted {
+                operation: "other".into(),
+                request: original.request.clone(),
+            },
+            Admission::ConfirmedNotAdmitted {
+                operation: original.operation.clone(),
+                request: "other".into(),
+            },
+        ] {
+            assert!(store
+                .update_attempt(&original.operation, reconciling.revision(), 103.0, |a| {
+                    a.record_admission(admission)
+                })
+                .unwrap()
+                .is_none());
+        }
+        assert_eq!(store.attempt(&snap.cut), Some(&reconciling));
+        let alternate = action(&snap, Strategy::InvokeContinue);
+        assert!(store
+            .update_attempt(&original.operation, reconciling.revision(), 104.0, |a| {
+                a.reserve_fallback(alternate.clone(), "fallback".into())
+            })
+            .unwrap()
+            .is_none());
+        assert!(store
+            .reserve_attempt(&snap, alternate.clone(), "runtime", 104.0)
+            .unwrap()
+            .is_none());
+        let proof = Admission::ConfirmedNotAdmitted {
+            operation: original.operation.clone(),
+            request: original.request.clone(),
+        };
+        let ready = store
+            .update_attempt(&original.operation, reconciling.revision(), 105.0, |a| {
+                a.record_admission(proof.clone())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready.state(), State::Ready);
+        let mut reopened = fixture.open();
+        assert_eq!(
+            reopened.attempt(&snap.cut).unwrap().admission(),
+            Some(&proof)
+        );
+        assert!(reopened
+            .update_attempt(&original.operation, ready.revision(), 106.0, |a| {
+                a.reserve_fallback(alternate, "fallback".into())
+            })
+            .unwrap()
+            .is_some());
+    }
+}
+
+#[test]
+fn remote_cut_survives_fence_changes_and_replays_fenced_keys() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let mut old = snapshot();
+    old.cut.target.execution_host = "remote".into();
+    let saved = store
+        .reserve_attempt(&old, action(&old, Strategy::SendMessage), "runtime", 100.0)
+        .unwrap()
+        .unwrap();
+    drop(store);
+    let ledger = fixture.0.join("send_once.jsonl");
+    let mut event = Json::parse_bytes(&fs::read(&ledger).unwrap()).unwrap();
+    let mut old_key = old.cut.key().0;
+    old_key.push("9".into());
+    event.set(
+        "cut_key",
+        Json::Array(old_key.iter().map(Json::from).collect()),
+    );
+    let mut bytes = event.to_bytes().unwrap();
+    bytes.push(b'\n');
+    fs::write(&ledger, bytes).unwrap();
+
+    let mut next = old.clone();
+    next.cut.host_item.as_mut().unwrap().1 = 99;
+    next.cut.target.provider_thread = "new-provider-alias".into();
+    next.cut.old_turn = "new-provider-turn".into();
+    assert_eq!(old.cut.key(), next.cut.key());
+    let mut reopened = fixture.open();
+    assert_eq!(reopened.attempt(&next.cut), Some(&saved));
+    assert!(reopened
+        .reserve_attempt(&next, action(&next, Strategy::SendMessage), "next", 101.0)
+        .unwrap()
+        .is_none());
+    assert!(reopened
+        .update_attempt(&saved.request().operation, 0, 102.0, Attempt::begin)
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn legacy_unresolved_blocks_cut_aliases_and_new_epochs_without_relying_on_thread() {
+    for identity in ["cut", "alias", "receipt"] {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let mut next = snapshot();
+        let mut old = Json::object([
+            ("thread_id", Json::from("old-thread")),
+            ("turn_id", Json::from("old-turn")),
+            ("state", Json::from("failed")),
+            ("failure_kind", Json::from("usage_limit")),
+            ("unresolved", Json::Bool(true)),
+        ]);
+        if identity == "receipt" {
+            old.set(
+                "receipt",
+                Json::object([(
+                    "binding",
+                    Json::object([("session_id", Json::from(&next.cut.target.session))]),
+                )]),
+            );
+        } else {
+            old.set(
+                "cut_key",
+                Json::Array(next.cut.key().0.iter().map(Json::from).collect()),
+            );
+            if identity == "alias" {
+                assert!(store.append(&mut old, AppendMode::Claim, 98.0).unwrap());
+                old.remove("cut_key");
+            }
+        }
+        store
+            .transaction(99.0, |store| {
+                store.data.set("history", Json::Array(vec![old]));
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.legacy_review(&next.cut).unwrap().1);
+        assert!(store
+            .reserve_attempt(
+                &next,
+                action(&next, Strategy::SendMessage),
+                "runtime",
+                100.0
+            )
+            .unwrap()
+            .is_none());
+        next.cut.target.epoch = "new-epoch".into();
+        next.cut.host_item = Some(("different-item".into(), 20));
+        assert!(store.legacy_review(&next.cut).unwrap().1);
+        assert!(store
+            .reserve_attempt(
+                &next,
+                action(&next, Strategy::InvokeContinue),
+                "runtime",
+                101.0
+            )
+            .unwrap()
+            .is_none());
+        next.cut.target.session = "unrelated".into();
+        assert!(store
+            .reserve_attempt(
+                &next,
+                action(&next, Strategy::SendMessage),
+                "runtime",
+                102.0
+            )
+            .unwrap()
+            .is_some());
+    }
+}
+
+#[test]
 fn old_orca_claim_and_hidden_unresolved_row_remain_reviewable() {
     let fixture = Fixture::new();
     let mut store = fixture.open();

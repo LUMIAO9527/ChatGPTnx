@@ -16,7 +16,10 @@ use nx_continuation::{
     Ownership,
 };
 use nx_vault::json::Json;
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 /// Account readiness is supplied by the caller's committed switch review.
 #[derive(Default)]
@@ -36,7 +39,20 @@ pub struct Watcher<'a> {
     pub orca: &'a OrcaRead,
     pub orca_cli: Option<&'a dyn OrcaCliRunner>,
     pub codex_cli: Option<&'a Path>,
-    pub process_owner: &'a dyn Fn(u32, i64) -> Option<(Host, i64)>,
+    pub process_owner: &'a dyn Fn(u32, i64) -> Option<ProcessOwner>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessOwner {
+    Desktop { birth: i64 },
+    Cli { birth: i64, image: PathBuf },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrcaReceiptSurface {
+    pub wait_command: bool,
+    pub retry_request_option: bool,
+    pub journal_columns: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +63,7 @@ pub struct Detection {
     pub snapshot: Option<Snapshot>,
     pub assessment: Assessment,
     pub capabilities: Option<Capabilities>,
+    pub orca_receipt_surface: Option<OrcaReceiptSurface>,
 }
 
 impl Watcher<'_> {
@@ -92,11 +109,12 @@ impl Watcher<'_> {
             role: None,
             snapshot: None,
             capabilities: None,
+            orca_receipt_surface: None,
             assessment: blocked(Ineligible::IdentityUnknown),
         };
         match facts {
             Ok((snapshot, role)) => {
-                let capabilities = self.probe_cut(&snapshot, context);
+                let (capabilities, surface) = self.probe_cut(&snapshot, context);
                 let reader = Review {
                     watcher: self,
                     thread,
@@ -119,6 +137,7 @@ impl Watcher<'_> {
                 detection.snapshot = Some(snapshot);
                 detection.role = role;
                 detection.capabilities = Some(capabilities);
+                detection.orca_receipt_surface = surface;
             }
             Err(Ineligible::CompetingWriter) => {
                 detection.assessment.state = machine::State::Waiting;
@@ -185,11 +204,21 @@ impl Watcher<'_> {
             .ok()
             .filter(|pid| *pid > 0)
             .ok_or(missing)?;
-        let (host, birth) = (self.process_owner)(pid, start)
-            .filter(|(host, birth)| {
-                *host != Host::Orca && *birth > 0 && *birth < start.saturating_mul(1000)
-            })
-            .ok_or(missing)?;
+        let (host, birth) = match (self.process_owner)(pid, start).ok_or(missing)? {
+            ProcessOwner::Desktop { birth } => (Host::ChatGptDesktop, birth),
+            ProcessOwner::Cli { birth, image } => {
+                if self.codex_cli.is_some_and(|requested| {
+                    !requested.is_absolute()
+                        || std::fs::canonicalize(requested).ok().as_ref() != Some(&image)
+                }) {
+                    return Err(missing);
+                }
+                (Host::CodexCli, birth)
+            }
+        };
+        if birth <= 0 || birth >= start.saturating_mul(1000) {
+            return Err(missing);
+        }
         let (workspace, epoch) = self.codex_location(thread, host).ok_or(missing)?;
         let target = Target {
             host,
@@ -400,41 +429,49 @@ impl Watcher<'_> {
         normalized_absolute(Path::new(row.str("cwd")?))
     }
 
-    fn probe_cut(&self, snapshot: &Snapshot, context: &Context<'_>) -> Capabilities {
+    fn probe_cut(
+        &self,
+        snapshot: &Snapshot,
+        context: &Context<'_>,
+    ) -> (Capabilities, Option<OrcaReceiptSurface>) {
+        let mut surface = None;
         let send_message = match snapshot.cut.target.host {
             Host::ChatGptDesktop => crate::desktop_resume::shadow_probe(
                 context.switch_commit_ms.unwrap_or_default(),
                 context.desktop_caller,
                 &snapshot.cut,
             ),
-            Host::CodexCli => self
-                .codex_cli
-                .map_or_else(ChannelCapability::default, |program| {
-                    cli_capability(
-                        crate::resume_dispatch::codex_resume_help(program).as_deref(),
-                        snapshot,
-                    )
-                }),
+            // A verified live owner proves reachability only. Shadow detection
+            // does not launch executables or establish a resume/receipt contract.
+            Host::CodexCli => ChannelCapability {
+                reachable: true,
+                ..Default::default()
+            },
             Host::Orca => self
                 .orca_cli
                 .map_or_else(ChannelCapability::default, |runner| {
-                    orca_capability(
+                    let (capability, advertised) = orca_capability(
                         runner,
                         &snapshot.cut.target,
                         self.orca.shadow_confirmation_schema(),
-                    )
+                    );
+                    surface = Some(advertised);
+                    capability
                 }),
         };
-        Capabilities {
-            target: snapshot.cut.target.clone(),
-            instance: snapshot.instance.clone(),
-            owner_generation: snapshot.revision.owner_generation.clone(),
-            account_route: snapshot.account_route.clone(),
-            inspected_at: context.now,
-            valid_until: context.now.saturating_add(1),
-            send_message,
-            invoke_continue: ChannelCapability::default(),
-        }
+        (
+            Capabilities {
+                target: snapshot.cut.target.clone(),
+                instance: snapshot.instance.clone(),
+                owner_generation: snapshot.revision.owner_generation.clone(),
+                account_route: snapshot.account_route.clone(),
+                inspected_at: context.now,
+                valid_until: context.now.saturating_add(1),
+                send_message,
+                invoke_continue: ChannelCapability::default(),
+            },
+            surface,
+        )
     }
 }
 
@@ -520,30 +557,11 @@ fn blocked(reason: Ineligible) -> Assessment {
     }
 }
 
-fn cli_capability(help: Option<&str>, snapshot: &Snapshot) -> ChannelCapability {
-    let usage = help.and_then(|text| {
-        text.lines()
-            .find_map(|line| line.trim().strip_prefix("Usage: codex exec resume "))
-    });
-    let parameters = usage
-        .is_some_and(|line| line.contains("[SESSION_ID]") && line.contains("[PROMPT]"))
-        && help.is_some_and(|text| {
-            text.lines()
-                .any(|line| line.split_whitespace().next() == Some("--json"))
-        });
-    // Help advertises JSON but cannot prove an exclusive writer or
-    // authoritative successor IDs for this exact session.
-    let reachable = snapshot.cut.target.is_bound();
-    ChannelCapability {
-        command: usage.is_some(),
-        parameters,
-        reachable,
-        preserves_context: reachable && parameters,
-        ..Default::default()
-    }
-}
-
-fn orca_capability(runner: &dyn OrcaCliRunner, target: &Target, schema: bool) -> ChannelCapability {
+fn orca_capability(
+    runner: &dyn OrcaCliRunner,
+    target: &Target,
+    schema: bool,
+) -> (ChannelCapability, OrcaReceiptSurface) {
     let catalog = execute_cli(runner, &["agent-context"]).ok();
     let commands = catalog
         .as_ref()
@@ -554,7 +572,8 @@ fn orca_capability(runner: &dyn OrcaCliRunner, target: &Target, schema: bool) ->
         .iter()
         .any(|entry| entry.str_at("command") == Some("agent send"));
     let parameters = command_supports(commands, "agent send", &["json"], &["id", "text"]);
-    let lookup_original = command_supports(commands, "agent send", &["retry-request"], &["id"]);
+    let retry_request_option =
+        command_supports(commands, "agent send", &["retry-request"], &["id"]);
     let wait = command_supports(commands, "agent wait", &["json"], &["request-id"]);
     let reachable = target.execution_host == "local"
         && command_supports(commands, "agent show", &["json"], &["id"])
@@ -569,15 +588,22 @@ fn orca_capability(runner: &dyn OrcaCliRunner, target: &Target, schema: bool) ->
                             && place.str_at("agent") == Some("codex")
                             && matches!(place.str_at("state"), Some("done" | "working" | "waiting")))
             });
-    ChannelCapability {
-        command,
-        parameters,
-        reachable,
-        preserves_context: reachable,
-        attributable_confirmation: wait && schema,
-        lookup_original,
-        ..Default::default()
-    }
+    (
+        ChannelCapability {
+            command,
+            parameters,
+            reachable,
+            preserves_context: reachable,
+            // The command catalog and journal column names carry no proof of
+            // request-to-operation-to-successor binding for this host instance.
+            ..Default::default()
+        },
+        OrcaReceiptSurface {
+            wait_command: wait,
+            retry_request_option,
+            journal_columns: schema,
+        },
+    )
 }
 
 struct Review<'a> {

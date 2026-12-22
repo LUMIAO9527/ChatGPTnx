@@ -451,7 +451,7 @@ fn create_domain(path: &Path) -> TestDb {
 #[test]
 fn unified_shadow_scans_exact_same_name_hosts_and_orca_roles_without_writes() {
     use nx_continuation::machine::{Host, Ineligible, State, TurnCondition};
-    use nx_desktop::continuation_shadow::{Context, Watcher};
+    use nx_desktop::continuation_shadow::{Context, ProcessOwner, Watcher};
     use nx_desktop::resume_dispatch::{CliFailure, OrcaCliRunner};
 
     const THREADS: [&str; 3] = [
@@ -588,20 +588,23 @@ fn unified_shadow_scans_exact_same_name_hosts_and_orca_roles_without_writes() {
     let reader = OrcaRead::at(temp.path());
     let sqlite = Winsqlite3::system();
     let reused = Cell::new(false);
+    let running_cli = home.join("codex.exe");
+    fs::write(&running_cli, b"fixture process image").unwrap();
+    let running_cli = running_cli.canonicalize().unwrap();
     let process = |pid, start| {
-        let host = match pid {
-            10 => Host::ChatGptDesktop,
-            11 | 12 => Host::CodexCli,
-            _ => return None,
+        let birth = if reused.get() {
+            start * 1000 + 1
+        } else {
+            (start - 1) * 1000
         };
-        Some((
-            host,
-            if reused.get() {
-                start * 1000 + 1
-            } else {
-                (start - 1) * 1000
-            },
-        ))
+        match pid {
+            10 => Some(ProcessOwner::Desktop { birth }),
+            11 | 12 => Some(ProcessOwner::Cli {
+                birth,
+                image: running_cli.clone(),
+            }),
+            _ => None,
+        }
     };
     let watcher = Watcher {
         codex_home: &home,
@@ -635,6 +638,26 @@ fn unified_shadow_scans_exact_same_name_hosts_and_orca_roles_without_writes() {
     assert_eq!(orca_target.host_item, Some(("turn1".into(), 2)));
     assert_eq!(found[2].role.as_deref(), Some("ordinary_chat"));
     assert_eq!(snapshot_file(&domain_path), before);
+
+    let unbound_cli = temp.path().join("codex.exe");
+    fs::write(&unbound_cli, b"another executable path").unwrap();
+    let conflicting = Watcher {
+        codex_cli: Some(&unbound_cli),
+        ..watcher
+    }
+    .inspect(THREADS[1], TURN, &context);
+    assert_eq!(
+        conflicting.assessment.reason,
+        Some(Ineligible::IdentityUnknown)
+    );
+    assert!(conflicting.capabilities.is_none());
+    let matching = Watcher {
+        codex_cli: Some(&running_cli),
+        ..watcher
+    }
+    .inspect(THREADS[1], TURN, &context);
+    let local_cap = matching.capabilities.unwrap().send_message;
+    assert!(local_cap.reachable && !local_cap.command && !local_cap.attributable_confirmation);
 
     let vault = nx_desktop::vault_store::Store::new(temp.path().join("nx"), &home).unwrap();
     let review_reader = reader.clone().with_store_dir(vault.data_dir());
@@ -685,20 +708,25 @@ fn unified_shadow_scans_exact_same_name_hosts_and_orca_roles_without_writes() {
 
     let inspect_orca = || watcher.inspect(THREADS[2], TURN, &context);
     let cap = || inspect_orca().capabilities.unwrap().send_message;
-    assert!(cap().eligible());
+    assert!(!cap().eligible());
+    assert!(cap().command && cap().parameters && cap().reachable);
+    let surface = inspect_orca().orca_receipt_surface.unwrap();
+    assert!(surface.wait_command && surface.journal_columns);
+    assert!(!cap().attributable_confirmation && !cap().lookup_original);
     cli.send.set(false);
-    assert!(!cap().command && cap().reachable && cap().attributable_confirmation);
+    assert!(!cap().command && cap().reachable && !cap().attributable_confirmation);
     cli.send.set(true);
     cli.params.set(false);
     assert!(cap().command && !cap().parameters && cap().reachable);
     cli.params.set(true);
     cli.reachable.set(false);
     assert!(
-        cap().command && cap().parameters && !cap().reachable && cap().attributable_confirmation
+        cap().command && cap().parameters && !cap().reachable && !cap().attributable_confirmation
     );
     cli.reachable.set(true);
     db.exec("ALTER TABLE journal_queue_cards RENAME COLUMN payload_json TO old_payload;");
     assert!(cap().reachable && !cap().attributable_confirmation);
+    assert!(!inspect_orca().orca_receipt_surface.unwrap().journal_columns);
     db.exec("ALTER TABLE journal_queue_cards RENAME COLUMN old_payload TO payload_json;");
     db.exec(
         "UPDATE agent_session_records SET record_json =
@@ -1061,15 +1089,15 @@ fn wal_read_only_query_succeeds_without_modification() {
          CREATE TABLE values_table(value TEXT);\
          INSERT INTO values_table VALUES ('wal-ok');",
     );
-    // Keep the writer open so the WAL and SHM sidecars exist. The primary
-    // database and WAL bytes/mtimes must remain untouched by a read-only read;
-    // SQLite's SHM reader index may still update its own read marks.
+    // Keep the writer open so the WAL and SHM sidecars exist.
     let db_before = snapshot_file(&db_path);
     let wal_path = temp.path().join("wal.db-wal");
     let wal_before = snapshot_file(&wal_path);
+    let shm_path = temp.path().join("wal.db-shm");
+    let shm_before = snapshot_file(&shm_path);
     let names_before: Vec<PathBuf> = snapshot_tree(temp.path()).into_keys().collect();
     let connection = ReadOnlyConnection::open(&db_path).expect("read-only WAL open");
-    assert!(connection.uri().ends_with("?mode=ro"));
+    assert!(connection.uri().ends_with("?mode=ro&readonly_shm=1"));
     assert!(!connection.uri().contains("immutable"));
     let rows = connection
         .query("SELECT value FROM values_table", &[])
@@ -1085,6 +1113,10 @@ fn wal_read_only_query_succeeds_without_modification() {
     drop(connection);
     assert_eq!(snapshot_file(&db_path), db_before);
     assert_eq!(snapshot_file(&wal_path), wal_before);
+    assert!(
+        snapshot_file(&shm_path) == shm_before,
+        "shared-memory file changed"
+    );
     let names_after: Vec<PathBuf> = snapshot_tree(temp.path()).into_keys().collect();
     assert_eq!(
         names_before, names_after,
@@ -1101,6 +1133,48 @@ fn wal_read_only_query_succeeds_without_modification() {
     );
     assert!(SqliteError::WalUnavailable("missing".to_owned()).is_unknown());
     drop(writer);
+}
+
+#[test]
+fn idle_wal_read_leaves_directory_unchanged_without_sidecars() {
+    let temp = TempDir::new("wal-no-sidecars");
+    let path = temp.path().join("idle.db");
+    let writer = TestDb::open(&path);
+    writer.exec("PRAGMA journal_mode=WAL; CREATE TABLE a(value); INSERT INTO a VALUES (42);");
+    drop(writer);
+
+    let directory = || {
+        fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = directory();
+    assert_eq!(before, ["idle.db".into()].into_iter().collect());
+    let connection = ReadOnlyConnection::open(&path).unwrap();
+    assert_eq!(
+        connection.query("SELECT value FROM a", &[]).unwrap()[0].int("value"),
+        Some(42)
+    );
+    assert_eq!(directory(), before);
+    drop(connection);
+    assert_eq!(directory(), before);
+    assert!(!temp.path().join("idle.db-wal").exists());
+    assert!(!temp.path().join("idle.db-shm").exists());
+
+    // A writable handle excludes immutable access even before it starts a transaction.
+    // The live read must not create sidecars on that path either.
+    let _writer = TestDb::open(&path);
+    let connection = ReadOnlyConnection::open(&path).unwrap();
+    assert!(connection.uri().contains("readonly_shm=1"));
+    let result = connection.query("SELECT value FROM a", &[]);
+    match result {
+        Ok(rows) => assert_eq!(rows[0].int("value"), Some(42)),
+        Err(error) => assert!(error.is_unknown(), "unexpected error: {error:?}"),
+    }
+    assert_eq!(directory(), before);
+    drop(connection);
+    assert_eq!(directory(), before);
 }
 
 #[test]

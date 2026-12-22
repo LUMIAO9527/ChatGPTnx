@@ -5,9 +5,8 @@
 //! no writable fallback. Every connection is opened with
 //! `SQLITE_OPEN_READONLY | SQLITE_OPEN_URI`, a 250 ms busy timeout, and
 //! `PRAGMA query_only = ON`, verified through `sqlite3_db_readonly("main")`.
-//! Connections are RAII and close immediately after the operation that opened
-//! them. Database files are never created, migrated, checkpointed, or opened
-//! with `immutable`.
+//! Live WAL reads use read-only shared memory. A database without sidecars
+//! can be read with `immutable` while a Windows file handle excludes writers.
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -313,7 +312,7 @@ impl SqliteRead for Winsqlite3 {
 ///
 /// The path uses forward slashes and percent-escapes every byte except ASCII
 /// unreserved characters plus `/` and `:`. The resulting URI always carries
-/// `?mode=ro` and never `immutable`.
+/// `?mode=ro`. The connection selects the remaining VFS options at open time.
 pub fn sqlite_file_uri(path: &Path) -> Result<String, SqliteError> {
     if path.as_os_str().is_empty() || !path.is_absolute() {
         return Err(SqliteError::InvalidPath(format!(
@@ -431,13 +430,14 @@ impl ReadOnlyConnection {
         let uri = sqlite_file_uri(path)?;
         #[cfg(windows)]
         {
+            let mut uri = uri;
             let library = platform::Library::load(dll_path)?;
-            let inner = platform::Connection::open(library, path, &uri)?;
+            let inner = platform::Connection::open(library, path, &mut uri)?;
             Ok(Self { uri, inner })
         }
         #[cfg(not(windows))]
         {
-            let _ = (dll_path, path);
+            let _ = (dll_path, path, uri);
             Err(SqliteError::Unavailable(
                 "winsqlite3.dll is only available on Windows".to_owned(),
             ))
@@ -633,12 +633,17 @@ mod platform {
     const SQLITE_OK: i32 = 0;
     const SQLITE_BUSY: i32 = 5;
     const SQLITE_LOCKED: i32 = 6;
+    const SQLITE_READONLY: i32 = 8;
     const SQLITE_IOERR: i32 = 10;
     const SQLITE_CANTOPEN: i32 = 14;
     const SQLITE_ROW: i32 = 100;
     const SQLITE_DONE: i32 = 101;
     const SQLITE_OPEN_READONLY: i32 = 0x0000_0001;
+    const SQLITE_OPEN_READWRITE: i32 = 0x0000_0002;
+    const SQLITE_OPEN_CREATE: i32 = 0x0000_0004;
+    const SQLITE_OPEN_DELETEONCLOSE: i32 = 0x0000_0008;
     const SQLITE_OPEN_URI: i32 = 0x0000_0040;
+    const SQLITE_OPEN_MAIN_DB: i32 = 0x0000_0100;
     const SQLITE_TRANSIENT: *const c_void = -1isize as *const c_void;
     const SQLITE_INTEGER: i32 = 1;
     const SQLITE_FLOAT: i32 = 2;
@@ -706,8 +711,205 @@ mod platform {
         unsafe extern "system" fn(statement: *mut c_void, index: i32) -> *const c_void;
     type ColumnBytes = unsafe extern "system" fn(statement: *mut c_void, index: i32) -> i32;
 
+    type VfsOpen = unsafe extern "C" fn(*mut Vfs, *const c_char, *mut c_void, i32, *mut i32) -> i32;
+    type VfsDelete = unsafe extern "C" fn(*mut Vfs, *const c_char, i32) -> i32;
+    type VfsFind = unsafe extern "system" fn(*const c_char) -> *mut Vfs;
+    type VfsRegister = unsafe extern "system" fn(*mut Vfs, i32) -> i32;
+    type VfsUnregister = unsafe extern "system" fn(*mut Vfs) -> i32;
+
+    // sqlite3_vfs v3 layout. The unchanged callbacks are copied as opaque
+    // function pointers and invoked by SQLite with their original signatures.
+    #[repr(C)]
+    struct Vfs {
+        version: i32,
+        file_size: i32,
+        max_path: i32,
+        next: *mut Vfs,
+        name: *const c_char,
+        app_data: *mut c_void,
+        open: Option<VfsOpen>,
+        delete: Option<VfsDelete>,
+        methods: [Option<unsafe extern "C" fn()>; 10],
+        current_time_int64: Option<unsafe extern "C" fn()>,
+        system_calls: [Option<unsafe extern "C" fn()>; 3],
+    }
+
+    #[repr(C)]
+    struct NoWriteVfs {
+        vfs: Vfs,
+        open_original: VfsOpen,
+    }
+
+    type IoClose = unsafe extern "C" fn(*mut c_void) -> i32;
+    type ShmMap = unsafe extern "C" fn(*mut c_void, i32, i32, i32, *mut *mut c_void) -> i32;
+
+    #[repr(C)]
+    struct IoMethods {
+        version: i32,
+        close: IoClose,
+        methods: [Option<unsafe extern "C" fn()>; 11],
+        shm_map: Option<ShmMap>,
+        shm_methods: [Option<unsafe extern "C" fn()>; 3],
+        mmap_methods: [Option<unsafe extern "C" fn()>; 2],
+    }
+
+    #[repr(C)]
+    struct ReadOnlyIo {
+        methods: IoMethods,
+        original: *const IoMethods,
+        shm_map: ShmMap,
+    }
+
+    unsafe extern "C" fn map_shm_read_only(
+        file: *mut c_void,
+        page: i32,
+        size: i32,
+        _: i32,
+        mapping: *mut *mut c_void,
+    ) -> i32 {
+        // SAFETY: the main database file holds our ReadOnlyIo at pMethods.
+        let io = unsafe { &**file.cast::<*const ReadOnlyIo>() };
+        let result = unsafe { (io.shm_map)(file, page, size, 0, mapping) };
+        // Windows SQLite can reuse a writable SHM mapping already opened in
+        // this process. Tell the WAL reader to use existing read marks only.
+        if result == SQLITE_OK {
+            SQLITE_READONLY
+        } else {
+            result
+        }
+    }
+
+    unsafe extern "C" fn close_read_only(file: *mut c_void) -> i32 {
+        let methods = file.cast::<*const IoMethods>();
+        // SAFETY: open_existing installed this box and SQLite closes the file once.
+        let io = unsafe { Box::from_raw(methods.read().cast_mut().cast::<ReadOnlyIo>()) };
+        unsafe {
+            methods.write(io.original);
+            ((*io.original).close)(file)
+        }
+    }
+
+    unsafe extern "C" fn open_existing(
+        vfs: *mut Vfs,
+        name: *const c_char,
+        file: *mut c_void,
+        flags: i32,
+        out: *mut i32,
+    ) -> i32 {
+        if name.is_null() || flags & SQLITE_OPEN_DELETEONCLOSE != 0 {
+            // SAFETY: the first member of the provided sqlite3_file is pMethods.
+            unsafe { file.cast::<*const c_void>().write(null()) };
+            return SQLITE_CANTOPEN;
+        }
+        // SQLite requests CREATE and READWRITE for its WAL even when main is read-only.
+        let flags = (flags & !(SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)) | SQLITE_OPEN_READONLY;
+        // SAFETY: the callback is registered only on the Vfs at offset zero of NoWriteVfs.
+        let original = unsafe { (*vfs.cast::<NoWriteVfs>()).open_original };
+        let result = unsafe { original(vfs, name, file, flags, out) };
+        if result == SQLITE_OK && flags & SQLITE_OPEN_MAIN_DB != 0 {
+            let methods = file.cast::<*const IoMethods>();
+            // SAFETY: a successful xOpen installed the native sqlite3_file methods.
+            let original = unsafe { methods.read() };
+            let version = unsafe { (*original).version };
+            if version >= 2 {
+                if let Some(shm_map) = unsafe { (*original).shm_map } {
+                    let io = Box::new(ReadOnlyIo {
+                        methods: IoMethods {
+                            version,
+                            close: close_read_only,
+                            methods: unsafe { (*original).methods },
+                            shm_map: Some(map_shm_read_only),
+                            shm_methods: unsafe { (*original).shm_methods },
+                            mmap_methods: if version >= 3 {
+                                unsafe { (*original).mmap_methods }
+                            } else {
+                                [None; 2]
+                            },
+                        },
+                        original,
+                        shm_map,
+                    });
+                    unsafe { methods.write(Box::into_raw(io).cast()) };
+                }
+            }
+        }
+        result
+    }
+
+    unsafe extern "C" fn deny_delete(_: *mut Vfs, _: *const c_char, _: i32) -> i32 {
+        SQLITE_READONLY
+    }
+
+    struct RegisteredVfs {
+        inner: Box<NoWriteVfs>,
+        name: CString,
+        unregister: VfsUnregister,
+    }
+
+    impl RegisteredVfs {
+        fn new(api: &Api) -> Result<Self, SqliteError> {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let name = CString::new(format!(
+                "nx-readonly-{}",
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ))
+            .unwrap();
+            // SAFETY: find returns SQLite's built-in Windows VFS or null. Raw field
+            // reads avoid aliasing the registry's concurrently mutable `next` field.
+            let default = unsafe { (api.vfs_find)(c"win32".as_ptr()) };
+            if default.is_null() || unsafe { (*default).version } != 3 {
+                return Err(SqliteError::Unavailable(
+                    "Windows SQLite VFS unavailable".into(),
+                ));
+            }
+            let open_original = unsafe { (*default).open }.ok_or_else(|| {
+                SqliteError::Unavailable("Windows SQLite open unavailable".into())
+            })?;
+            let mut inner = Box::new(NoWriteVfs {
+                vfs: unsafe {
+                    Vfs {
+                        version: (*default).version,
+                        file_size: (*default).file_size,
+                        max_path: (*default).max_path,
+                        next: null_mut(),
+                        name: name.as_ptr(),
+                        app_data: (*default).app_data,
+                        open: Some(open_existing),
+                        delete: Some(deny_delete),
+                        methods: (*default).methods,
+                        current_time_int64: (*default).current_time_int64,
+                        system_calls: (*default).system_calls,
+                    }
+                },
+                open_original,
+            });
+            // SAFETY: the boxed VFS and its name remain live until unregistration.
+            if unsafe { (api.vfs_register)(&mut inner.vfs, 0) } != SQLITE_OK {
+                return Err(SqliteError::Unavailable(
+                    "cannot register read-only SQLite VFS".into(),
+                ));
+            }
+            Ok(Self {
+                inner,
+                name,
+                unregister: api.vfs_unregister,
+            })
+        }
+    }
+
+    impl Drop for RegisteredVfs {
+        fn drop(&mut self) {
+            // SAFETY: the connection has closed and the DLL is still loaded.
+            unsafe { (self.unregister)(&mut self.inner.vfs) };
+        }
+    }
+
     struct Api {
         open_v2: OpenV2,
+        vfs_find: VfsFind,
+        vfs_register: VfsRegister,
+        vfs_unregister: VfsUnregister,
         close_v2: CloseV2,
         busy_timeout: BusyTimeout,
         prepare_v2: PrepareV2,
@@ -780,6 +982,9 @@ mod platform {
             }
             let api = Api {
                 open_v2: symbol!("sqlite3_open_v2", OpenV2),
+                vfs_find: symbol!("sqlite3_vfs_find", VfsFind),
+                vfs_register: symbol!("sqlite3_vfs_register", VfsRegister),
+                vfs_unregister: symbol!("sqlite3_vfs_unregister", VfsUnregister),
                 close_v2: symbol!("sqlite3_close_v2", CloseV2),
                 busy_timeout: symbol!("sqlite3_busy_timeout", BusyTimeout),
                 prepare_v2: symbol!("sqlite3_prepare_v2", PrepareV2),
@@ -861,6 +1066,9 @@ mod platform {
         match primary {
             SQLITE_BUSY => SqliteError::Busy(message),
             SQLITE_LOCKED => SqliteError::Locked(message),
+            SQLITE_READONLY if code != SQLITE_READONLY && looks_like_wal(path) => {
+                SqliteError::WalUnavailable(message)
+            }
             SQLITE_CANTOPEN | SQLITE_IOERR => {
                 if path.exists() {
                     if looks_like_wal(path) || message.to_lowercase().contains("wal") {
@@ -882,14 +1090,16 @@ mod platform {
     }
 
     pub struct Connection {
+        _vfs: RegisteredVfs,
         library: Library,
         db: *mut c_void,
         pub readonly: i32,
         path: PathBuf,
+        _immutable_guard: Option<fs::File>,
     }
 
     impl Connection {
-        pub fn open(library: Library, path: &Path, uri: &str) -> Result<Self, SqliteError> {
+        pub fn open(library: Library, path: &Path, uri: &mut String) -> Result<Self, SqliteError> {
             let metadata = fs::metadata(path).map_err(|error| match error.kind() {
                 io::ErrorKind::NotFound => {
                     SqliteError::NotFound(format!("database does not exist: {}", path.display()))
@@ -902,9 +1112,28 @@ mod platform {
                     path.display()
                 )));
             }
+            use std::os::windows::fs::OpenOptionsExt;
+            let immutable_guard = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(path)
+                .ok();
+            let immutable_guard = immutable_guard.filter(|_| {
+                ["-wal", "-shm", "-journal"].into_iter().all(|suffix| {
+                    let mut sidecar = path.as_os_str().to_os_string();
+                    sidecar.push(suffix);
+                    matches!(Path::new(&sidecar).try_exists(), Ok(false))
+                })
+            });
+            uri.push_str(if immutable_guard.is_some() {
+                "&immutable=1"
+            } else {
+                "&readonly_shm=1"
+            });
             let c_uri = CString::new(uri.as_bytes()).map_err(|_| {
                 SqliteError::InvalidPath("SQLite URI contains a NUL byte".to_owned())
             })?;
+            let vfs = RegisteredVfs::new(&library.api)?;
             let mut db = null_mut();
             // SAFETY: c_uri is a live NUL-terminated string and `db` is valid
             // writable storage for the sqlite3* output pointer.
@@ -913,7 +1142,7 @@ mod platform {
                     c_uri.as_ptr(),
                     &mut db,
                     SQLITE_OPEN_READONLY | SQLITE_OPEN_URI,
-                    null(),
+                    vfs.name.as_ptr(),
                 )
             };
             if code != SQLITE_OK || db.is_null() {
@@ -931,10 +1160,12 @@ mod platform {
                 return Err(classify_error(code, message, path));
             }
             let connection = Self {
+                _vfs: vfs,
                 library,
                 db,
                 readonly: -1,
                 path: path.to_path_buf(),
+                _immutable_guard: immutable_guard,
             };
             // SAFETY: db is a live SQLite connection and 250 is a bounded
             // integer busy timeout.
@@ -946,6 +1177,7 @@ mod platform {
                 return Err(classify_error(code, message, path));
             }
             connection.query("PRAGMA query_only = ON", &[])?;
+            connection.query("PRAGMA temp_store = MEMORY", &[])?;
             let check = connection.query("PRAGMA query_only", &[])?;
             let query_only = check
                 .first()

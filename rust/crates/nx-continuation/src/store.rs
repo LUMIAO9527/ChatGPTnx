@@ -88,7 +88,7 @@ impl ClaimKey {
                 if values.is_empty() {
                     return Err(ContinuationError::store("cut_key must not be empty"));
                 }
-                return Ok(Self(values));
+                return Ok(Self::canonical(values));
             }
         }
         let thread_id = row
@@ -98,6 +98,36 @@ impl ClaimKey {
             .str_at("turn_id")
             .ok_or_else(|| ContinuationError::store("row turn_id missing"))?;
         Ok(Self::pair(thread_id, turn_id))
+    }
+
+    fn canonical(mut values: Vec<String>) -> Self {
+        if let [version, host, _, _, _, _, _, fence] = values.as_slice() {
+            if version == "nx-cut-v1"
+                && matches!(host.as_str(), "ChatGptDesktop" | "CodexCli" | "Orca")
+                && fence.parse::<i64>().is_ok_and(|fence| fence > 0)
+            {
+                values.pop();
+            }
+        }
+        Self(values)
+    }
+
+    fn matches_session(&self, target: &crate::machine::Target) -> bool {
+        match self.0.as_slice() {
+            [version, host, execution_host, profile, session, _, _] if version == "nx-cut-v1" => {
+                *host == format!("{:?}", target.host)
+                    && execution_host == &target.execution_host
+                    && profile == &target.profile
+                    && session == &target.session
+            }
+            [profile, session, _, _] => {
+                target.host == crate::machine::Host::Orca
+                    && target.execution_host == "local"
+                    && profile == &target.profile
+                    && session == &target.session
+            }
+            _ => false,
+        }
     }
 }
 
@@ -347,7 +377,7 @@ impl ContinuationStore {
                                 .to_owned(),
                         );
                     }
-                    Some(ClaimKey(values))
+                    Some(ClaimKey::canonical(values))
                 }
                 Some(_) => {
                     return Err(ContinuationError::store(
@@ -680,9 +710,9 @@ impl ContinuationStore {
                                 && old.session == target.session))
                 })
                 || store.review_rows().any(|old| {
-                    old.str_at("thread_id") == Some(target.provider_thread.as_str())
-                        && (old.bool_at("unresolved") == Some(true)
-                            || matches!(old.str_at("state"), Some("sending" | "sent")))
+                    (old.bool_at("unresolved") == Some(true)
+                        || matches!(old.str_at("state"), Some("sending" | "sent")))
+                        && store.legacy_row_matches(old, &action.cut)
                 })
             {
                 return Ok(None);
@@ -780,14 +810,31 @@ impl ContinuationStore {
             return None;
         }
         let unresolved = self.review_rows().any(|row| {
-            row.bool_at("unresolved") == Some(true)
-                && ((row.str_at("thread_id") == Some(cut.target.provider_thread.as_str())
-                    && row.str_at("turn_id") == Some(cut.old_turn.as_str()))
-                    || key
-                        .as_ref()
-                        .is_some_and(|key| self.claimed_identity(row).as_ref() == Some(key)))
+            row.bool_at("unresolved") == Some(true) && self.legacy_row_matches(row, cut)
         });
         (claim.is_some() || unresolved).then_some((claim.map(String::as_str), unresolved))
+    }
+
+    fn legacy_row_matches(&self, row: &Json, cut: &Cut) -> bool {
+        let target = &cut.target;
+        let cut_key = cut.key();
+        row.str_at("thread_id") == Some(target.provider_thread.as_str())
+            || ClaimKey::from_row(row)
+                .ok()
+                .into_iter()
+                .chain(self.claimed_identity(row))
+                .any(|key| key == cut_key || key.matches_session(target))
+            || (target.host == crate::machine::Host::Orca
+                && target.execution_host == "local"
+                && (row.str_at("retired_orca_session") == Some(target.session.as_str())
+                    || row
+                        .get_path(&["receipt", "binding"])
+                        .is_some_and(|binding| {
+                            binding
+                                .str_at("session_id")
+                                .or_else(|| binding.str_at("session"))
+                                == Some(target.session.as_str())
+                        })))
     }
 
     fn review_rows(&self) -> impl Iterator<Item = &Json> {

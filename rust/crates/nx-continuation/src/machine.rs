@@ -56,7 +56,7 @@ pub struct Cut {
 
 impl Cut {
     pub fn key(&self) -> ClaimKey {
-        if let Some((item, fence)) = &self.host_item {
+        if let Some((item, _)) = &self.host_item {
             if self.target.host == Host::Orca && self.target.execution_host == "local" {
                 // Preserve the existing Orca journal-cut namespace. The fence
                 // guards the attempt, but a new owner does not create a new cut.
@@ -69,7 +69,7 @@ impl Cut {
             }
             let mut key = self.target.session_key().0;
             key.insert(0, "nx-cut-v1".into());
-            key.extend([item.clone(), fence.to_string()]);
+            key.push(item.clone());
             ClaimKey(key)
         } else {
             ClaimKey::pair(&self.target.provider_thread, &self.old_turn)
@@ -212,6 +212,11 @@ pub struct Request {
 pub enum Admission {
     NotInvoked,
     RejectedBeforeAdmission,
+    /// Authoritative host lookup confirmed that this exact original call was never admitted.
+    ConfirmedNotAdmitted {
+        operation: String,
+        request: String,
+    },
     Accepted {
         request: String,
         operation: String,
@@ -545,12 +550,21 @@ impl Attempt {
             return false;
         }
         let next = match &admission {
-            Admission::NotInvoked | Admission::RejectedBeforeAdmission => State::Ready,
+            Admission::NotInvoked | Admission::RejectedBeforeAdmission
+                if self.state == State::Dispatching =>
+            {
+                State::Ready
+            }
+            Admission::ConfirmedNotAdmitted { operation, request }
+                if operation == &self.request.operation && request == &self.request.request =>
+            {
+                State::Ready
+            }
             Admission::Accepted {
                 request, operation, ..
             } if request == &self.request.request && !operation.is_empty() => State::AwaitingStart,
             Admission::Unknown { .. } => State::Reconciling,
-            Admission::Accepted { .. } => return false,
+            _ => return false,
         };
         self.admission = Some(admission);
         self.move_to(next);
@@ -652,6 +666,11 @@ impl Attempt {
             Some(Admission::RejectedBeforeAdmission) => {
                 Json::object([("status", Json::from("rejected"))])
             }
+            Some(Admission::ConfirmedNotAdmitted { operation, request }) => Json::object([
+                ("status", Json::from("confirmed_not_admitted")),
+                ("operation", Json::from(operation)),
+                ("request", Json::from(request)),
+            ]),
             Some(Admission::Unknown { lookup_key }) => Json::object([
                 ("status", Json::from("unknown")),
                 ("lookup", optional_text(lookup_key)),
@@ -767,6 +786,10 @@ impl Attempt {
             Some(match doc.str_at("status")? {
                 "not_invoked" => Admission::NotInvoked,
                 "rejected" => Admission::RejectedBeforeAdmission,
+                "confirmed_not_admitted" => Admission::ConfirmedNotAdmitted {
+                    operation: doc.str_at("operation")?.into(),
+                    request: doc.str_at("request")?.into(),
+                },
                 "unknown" => Admission::Unknown {
                     lookup_key: doc.str_at("lookup").map(str::to_owned),
                 },

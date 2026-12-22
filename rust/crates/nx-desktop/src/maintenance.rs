@@ -240,6 +240,30 @@ mod process {
         low: u32,
         high: u32,
     }
+    #[repr(C)]
+    struct TokenStatistics {
+        token_id: [u32; 2],
+        authentication_id: [u32; 2],
+        expiration_time: i64,
+        token_type: u32,
+        impersonation_level: u32,
+        dynamic_charged: u32,
+        dynamic_available: u32,
+        group_count: u32,
+        privilege_count: u32,
+        modified_id: [u32; 2],
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+        fn GetTokenInformation(
+            token: *mut c_void,
+            class: i32,
+            data: *mut c_void,
+            size: u32,
+            returned: *mut u32,
+        ) -> i32;
+    }
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
@@ -289,6 +313,29 @@ mod process {
                 PathBuf::from(path),
                 (i64::from(created.high) << 32) | i64::from(created.low),
             ))
+        }
+        pub(crate) fn logon_id(&self) -> Result<[u32; 2]> {
+            use std::os::windows::io::{FromRawHandle, OwnedHandle};
+            let mut raw = std::ptr::null_mut();
+            // SAFETY: the process handle is live and `raw` is writable; the token is owned on success.
+            if unsafe { OpenProcessToken(self.0, 0x0008, &mut raw) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let _token = unsafe { OwnedHandle::from_raw_handle(raw) };
+            let mut stats = std::mem::MaybeUninit::<TokenStatistics>::uninit();
+            let mut returned = 0;
+            let size = std::mem::size_of::<TokenStatistics>() as u32;
+            // SAFETY: class 10 is TokenStatistics and the output has its native layout.
+            if unsafe {
+                GetTokenInformation(raw, 10, stats.as_mut_ptr().cast(), size, &mut returned)
+            } == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            if returned != size {
+                return Err(std::io::Error::other("unexpected token statistics size"));
+            }
+            Ok(unsafe { stats.assume_init() }.authentication_id)
         }
         pub fn exited(&self, timeout: Duration) -> Result<bool> {
             // SAFETY: The owned process handle has SYNCHRONIZE access and stays open during the wait.

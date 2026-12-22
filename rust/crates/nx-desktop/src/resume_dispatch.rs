@@ -368,25 +368,6 @@ fn base_cli_command(plan: &OrcaCliCommand) -> Command {
     command
 }
 
-/// The Codex probe invokes Clap help only. No resume UUID, prompt, shell,
-/// credential override or provider invocation is part of this command.
-pub(crate) fn codex_resume_help(program: &Path) -> Option<String> {
-    if !program.is_absolute() || !program.is_file() {
-        return None;
-    }
-    let mut plan = plan_cli_command(
-        program,
-        &["exec", "resume", "--help"],
-        CLI_TIMEOUT_MS,
-        std::env::vars_os(),
-    );
-    plan.args.pop(); // Orca's JSON output switch is not a Codex help argument.
-    let (output, timed_out, _) = run_planned_command(&plan).ok()?;
-    (!timed_out)
-        .then(|| String::from_utf8(output).ok())
-        .flatten()
-}
-
 #[cfg(windows)]
 fn run_planned_command(
     plan: &OrcaCliCommand,
