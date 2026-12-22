@@ -388,7 +388,9 @@ impl Ledger {
         // Validate each historical fence independently. The canonical
         // projection is built after exact claims, revisions and releases replay.
         let mut active: HashMap<ClaimKey, HashMap<ClaimKey, String>> = HashMap::new();
-        let mut aliases: HashMap<(String, String), ClaimKey> = HashMap::new();
+        // Multiple live fences can share a provider alias. Keep their order so
+        // releasing the most recent owner exposes any earlier live owner.
+        let mut alias_owners: HashMap<(String, String), Vec<(ClaimKey, ClaimKey)>> = HashMap::new();
         let mut attempts: BTreeMap<String, Attempt> = BTreeMap::new();
         let mut dispatched_fallbacks = HashSet::new();
         for line in raw[..end].split(|byte| *byte == b'\n') {
@@ -441,13 +443,21 @@ impl Ledger {
             let raw_key = cut_key.unwrap_or_else(|| ClaimKey::pair(&thread, &turn));
             let key = ClaimKey::canonical(raw_key.0.clone());
             let alias = (thread, turn);
-            let previous_alias = aliases.get(&alias).filter(|key| active.contains_key(*key));
+            let previous_alias = alias_owners
+                .get(&alias)
+                .and_then(|owners| owners.last())
+                .map(|(canonical, _)| canonical);
             let group = active.entry(key.clone()).or_default();
+            let owner_fence;
             if cause == "nx_attempt_v1" {
                 let mut attempt = event
                     .get("attempt")
                     .and_then(Attempt::from_document)
                     .ok_or_else(|| ContinuationError::store("invalid continuation attempt"))?;
+                let previous = attempts.get(&claim);
+                let existing_fence = previous.and_then(|_| {
+                    Self::matching_claim(group, (raw_key != key).then_some(&raw_key), &claim)
+                });
                 if attempt.request.operation != claim
                     || attempt.action.cut.key() != key
                     || alias
@@ -455,14 +465,9 @@ impl Ledger {
                             attempt.action.cut.target.provider_thread.clone(),
                             attempt.action.cut.old_turn.clone(),
                         )
-                    || match attempts.get(&claim) {
+                    || match previous {
                         Some(previous) => {
-                            Self::matching_claim(
-                                group,
-                                (raw_key != key).then_some(&raw_key),
-                                &claim,
-                            )
-                            .is_none()
+                            existing_fence.is_none()
                                 || previous.action.cut != attempt.action.cut
                                 || previous.revision.checked_add(1) != Some(attempt.revision)
                         }
@@ -480,7 +485,8 @@ impl Ledger {
                         "continuation attempt identity mismatch",
                     ));
                 }
-                if let Some(previous) = attempts.get(&claim) {
+                owner_fence = existing_fence.cloned().unwrap_or_else(|| raw_key.clone());
+                if let Some(previous) = previous {
                     if previous.state == State::Reconciling
                         && previous.request != attempt.request
                         && matches!(
@@ -521,9 +527,9 @@ impl Ledger {
                     return Err(ContinuationError::store("ledger claim mismatch"));
                 };
                 group.remove(&matched);
+                Self::remove_alias_owner(&mut alias_owners, &matched);
                 if group.is_empty() {
                     active.remove(&key);
-                    aliases.retain(|_, saved| saved != &key);
                 }
                 continue;
             } else {
@@ -542,9 +548,15 @@ impl Ledger {
                 {
                     return Err(ContinuationError::store("continuation attempt overwritten"));
                 }
+                if group.get(&raw_key).is_some_and(|saved| saved != &claim) {
+                    Self::remove_alias_owner(&mut alias_owners, &raw_key);
+                }
+                owner_fence = raw_key.clone();
                 group.insert(raw_key, claim);
             }
-            aliases.insert(alias, key);
+            let owners = alias_owners.entry(alias).or_default();
+            owners.retain(|(_, fence)| fence != &owner_fence);
+            owners.push((key, owner_fence));
         }
         let mut claims = HashMap::new();
         let mut collisions = HashSet::new();
@@ -562,12 +574,25 @@ impl Ledger {
         }
         Ok(Self {
             claims,
-            aliases,
+            aliases: alias_owners
+                .into_iter()
+                .filter_map(|(alias, mut owners)| owners.pop().map(|(key, _)| (alias, key)))
+                .collect(),
             attempts,
             collisions,
             dispatched_fallbacks,
             end,
         })
+    }
+
+    fn remove_alias_owner(
+        alias_owners: &mut HashMap<(String, String), Vec<(ClaimKey, ClaimKey)>>,
+        released_fence: &ClaimKey,
+    ) {
+        alias_owners.retain(|_, owners| {
+            owners.retain(|(_, fence)| fence != released_fence);
+            !owners.is_empty()
+        });
     }
 
     fn matching_claim<'a>(

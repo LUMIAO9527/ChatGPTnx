@@ -802,6 +802,74 @@ fn replay_of_a_legacy_release_leaves_the_other_fenced_claim_occupied() {
 }
 
 #[test]
+fn replay_allows_reusing_the_alias_of_a_released_fence() {
+    let fixture = Fixture::new();
+    let ledger = fixture.open().ledger_path;
+    let mut first = snapshot();
+    first.cut.target.execution_host = "remote".into();
+    let mut second = first.clone();
+    second.cut.target.provider_thread = "second-provider-thread".into();
+    second.cut.host_item.as_mut().unwrap().1 += 1;
+    assert_eq!(first.cut.key(), second.cut.key());
+    let event = |cut: &Cut, claim, cause| {
+        Json::object([
+            ("thread_id", Json::from(&cut.target.provider_thread)),
+            ("failed_turn_id", Json::from(&cut.old_turn)),
+            ("cut_key", fenced_key(cut)),
+            ("claim", Json::from(claim)),
+            ("cause", Json::from(cause)),
+        ])
+    };
+    let mut reused = first.clone();
+    reused.cut.target.session = "another-session".into();
+    let source = Fixture::new();
+    let mut source_store = source.open();
+    let reserved = source_store
+        .reserve_attempt(
+            &reused,
+            action(&reused, Strategy::SendMessage),
+            "runtime",
+            104.0,
+        )
+        .unwrap()
+        .unwrap();
+    let reservation = ledger_events(&source_store.ledger_path).pop().unwrap();
+    append_events(
+        &ledger,
+        &[
+            event(&first.cut, "first-token", "usage_limit"),
+            event(&second.cut, "second-token", "usage_limit"),
+            event(&first.cut, "first-token", "pre_send_abort"),
+            reservation,
+        ],
+    );
+
+    let mut store = fixture.open();
+    let second_alias = Json::object([
+        ("thread_id", Json::from(&second.cut.target.provider_thread)),
+        ("turn_id", Json::from(&second.cut.old_turn)),
+        ("claim", Json::from("second-token")),
+    ]);
+    assert_eq!(
+        ContinuationStore::exact_ledger_claim(&ledger, &second_alias)
+            .unwrap()
+            .as_deref(),
+        Some("second-token")
+    );
+    assert_eq!(store.attempt(&reused.cut), Some(&reserved));
+    assert!(store
+        .update_attempt(&reserved.request().operation, 0, 105.0, Attempt::begin)
+        .unwrap()
+        .is_some());
+    let reopened = fixture.open();
+    assert_eq!(
+        reopened.attempt(&reused.cut).unwrap().state(),
+        State::Dispatching
+    );
+    assert!(reopened.has_claim(&second_alias));
+}
+
+#[test]
 fn legacy_unresolved_blocks_cut_aliases_and_new_epochs_without_relying_on_thread() {
     for identity in [
         "cut",
