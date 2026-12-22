@@ -61,6 +61,8 @@ def run(browser,case):
             emit=ws.send
             def reply(raw):
                 m=json.loads(raw)
+                if case=='lost' and m['type']=='acquired':
+                    m.update(windowId='fixture',epoch='demo',generation=1,protection=0,state='CONTROLLING')
                 if m['type']=='acquired' and case in ('current','legacy','pending'):
                     if case=='pending':return
                     m={'type':'focus'}
@@ -106,6 +108,19 @@ def run(browser,case):
                 assert p.is_visible('#retryFocus') and p.is_disabled('#keyboard') and '激活' in p.inner_text('#notice')
                 return
             p.wait_for_selector('#keyboard:enabled')
+            if case=='lost':
+                lost=dict(type='rejected',error='focus_lost',windowId='fixture',epoch='demo',
+                          generation=1,protection=0,state='VIEWING',confirm=True)
+                p.evaluate('m=>inject(m)',dict(lost,leaseId='old'))
+                assert p.is_enabled('#keyboard')
+                p.evaluate('m=>inject(m)',dict(lost,leaseId='demo'))
+                p.wait_for_timeout(450)
+                assert p.is_visible('#plane canvas') and p.is_disabled('#keyboard')
+                assert len([m for m in host.messages if m['type']=='acquire'])==1
+                p.tap('#retryFocus')
+                p.wait_for_selector('#keyboard:enabled')
+                assert not p.is_visible('#retryFocus')
+                return
             if case in ('late','bare'):
                 p.tap('#pick')
                 p.tap('.fs-card[data-target=second]')
@@ -166,7 +181,7 @@ def run(browser,case):
 if __name__=='__main__':
     with browser_session(Path(os.environ['NX_BROWSER'])) as browser:
         failed=[]
-        for case in sys.argv[1:] or ('uncertain','stalled','async','late','bare','pending','current','legacy','server','oldFollow'):
+        for case in sys.argv[1:] or ('lost','uncertain','stalled','async','late','bare','pending','current','legacy','server','oldFollow'):
             try:
                 run(browser,case)
                 print(case,'PASS')
