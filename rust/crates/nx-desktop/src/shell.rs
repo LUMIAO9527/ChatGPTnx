@@ -1799,7 +1799,7 @@ pub(crate) mod win32 {
         Ok(())
     }
 
-    fn registry_string(key: &str, name: &str) -> Result<Option<String>, RegistryError> {
+    pub(crate) fn registry_string(key: &str, name: &str) -> Result<Option<String>, RegistryError> {
         let key = wide_null(key);
         let name = wide_null(name);
         let mut buffer = vec![0u16; 32768];
