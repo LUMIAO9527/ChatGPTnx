@@ -1118,7 +1118,7 @@ impl OrcaRead {
         })
     }
 
-    pub(crate) fn shadow_confirmation_schema(&self) -> bool {
+    pub(crate) fn shadow_receipt_columns_present(&self) -> bool {
         self.probe_domain_schema().is_ok_and(|schema| {
             schema.attempts_payload_json
                 && schema.cards_payload_json

@@ -5,7 +5,7 @@
 //! no writable fallback. Every connection is opened with
 //! `SQLITE_OPEN_READONLY | SQLITE_OPEN_URI`, a 250 ms busy timeout, and
 //! `PRAGMA query_only = ON`, verified through `sqlite3_db_readonly("main")`.
-//! Live WAL reads use read-only shared memory. A database without sidecars
+//! Live WAL reads use an existing read-only shared memory file. A database without sidecars
 //! can be read with `immutable` while a Windows file handle excludes writers.
 
 use std::cell::Cell;
@@ -738,10 +738,12 @@ mod platform {
     struct NoWriteVfs {
         vfs: Vfs,
         open_original: VfsOpen,
+        allow_shm: bool,
     }
 
     type IoClose = unsafe extern "C" fn(*mut c_void) -> i32;
     type ShmMap = unsafe extern "C" fn(*mut c_void, i32, i32, i32, *mut *mut c_void) -> i32;
+    type ShmUnmap = unsafe extern "C" fn(*mut c_void, i32) -> i32;
 
     #[repr(C)]
     struct IoMethods {
@@ -749,7 +751,8 @@ mod platform {
         close: IoClose,
         methods: [Option<unsafe extern "C" fn()>; 11],
         shm_map: Option<ShmMap>,
-        shm_methods: [Option<unsafe extern "C" fn()>; 3],
+        shm_methods: [Option<unsafe extern "C" fn()>; 2],
+        shm_unmap: Option<ShmUnmap>,
         mmap_methods: [Option<unsafe extern "C" fn()>; 2],
     }
 
@@ -758,6 +761,7 @@ mod platform {
         methods: IoMethods,
         original: *const IoMethods,
         shm_map: ShmMap,
+        allow_shm: bool,
     }
 
     unsafe extern "C" fn map_shm_read_only(
@@ -769,6 +773,10 @@ mod platform {
     ) -> i32 {
         // SAFETY: the main database file holds our ReadOnlyIo at pMethods.
         let io = unsafe { &**file.cast::<*const ReadOnlyIo>() };
+        if !io.allow_shm {
+            unsafe { mapping.write(null_mut()) };
+            return SQLITE_IOERR;
+        }
         let result = unsafe { (io.shm_map)(file, page, size, 0, mapping) };
         // Windows SQLite can reuse a writable SHM mapping already opened in
         // this process. Tell the WAL reader to use existing read marks only.
@@ -776,6 +784,15 @@ mod platform {
             SQLITE_READONLY
         } else {
             result
+        }
+    }
+
+    unsafe extern "C" fn unmap_shm_read_only(file: *mut c_void, _: i32) -> i32 {
+        // SAFETY: pMethods belongs to ReadOnlyIo until the main database closes.
+        let io = unsafe { &**file.cast::<*const ReadOnlyIo>() };
+        match unsafe { (*io.original).shm_unmap } {
+            Some(unmap) => unsafe { unmap(file, 0) },
+            None => SQLITE_OK,
         }
     }
 
@@ -804,8 +821,9 @@ mod platform {
         // SQLite requests CREATE and READWRITE for its WAL even when main is read-only.
         let flags = (flags & !(SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)) | SQLITE_OPEN_READONLY;
         // SAFETY: the callback is registered only on the Vfs at offset zero of NoWriteVfs.
-        let original = unsafe { (*vfs.cast::<NoWriteVfs>()).open_original };
-        let result = unsafe { original(vfs, name, file, flags, out) };
+        let readonly_vfs = vfs.cast::<NoWriteVfs>();
+        let open_original = unsafe { (*readonly_vfs).open_original };
+        let result = unsafe { open_original(vfs, name, file, flags, out) };
         if result == SQLITE_OK && flags & SQLITE_OPEN_MAIN_DB != 0 {
             let methods = file.cast::<*const IoMethods>();
             // SAFETY: a successful xOpen installed the native sqlite3_file methods.
@@ -820,6 +838,7 @@ mod platform {
                             methods: unsafe { (*original).methods },
                             shm_map: Some(map_shm_read_only),
                             shm_methods: unsafe { (*original).shm_methods },
+                            shm_unmap: Some(unmap_shm_read_only),
                             mmap_methods: if version >= 3 {
                                 unsafe { (*original).mmap_methods }
                             } else {
@@ -828,6 +847,7 @@ mod platform {
                         },
                         original,
                         shm_map,
+                        allow_shm: unsafe { (*readonly_vfs).allow_shm },
                     });
                     unsafe { methods.write(Box::into_raw(io).cast()) };
                 }
@@ -847,7 +867,7 @@ mod platform {
     }
 
     impl RegisteredVfs {
-        fn new(api: &Api) -> Result<Self, SqliteError> {
+        fn new(api: &Api, allow_shm: bool) -> Result<Self, SqliteError> {
             use std::sync::atomic::{AtomicUsize, Ordering};
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let name = CString::new(format!(
@@ -883,6 +903,7 @@ mod platform {
                     }
                 },
                 open_original,
+                allow_shm,
             });
             // SAFETY: the boxed VFS and its name remain live until unregistration.
             if unsafe { (api.vfs_register)(&mut inner.vfs, 0) } != SQLITE_OK {
@@ -1096,6 +1117,7 @@ mod platform {
         pub readonly: i32,
         path: PathBuf,
         _immutable_guard: Option<fs::File>,
+        _shm_guard: Option<fs::File>,
     }
 
     impl Connection {
@@ -1130,10 +1152,23 @@ mod platform {
             } else {
                 "&readonly_shm=1"
             });
+            let shm_guard = if immutable_guard.is_none() {
+                let mut shm = path.as_os_str().to_os_string();
+                shm.push("-shm");
+                // Pin an existing SHM file until SQLite closes. Allow the
+                // writer's normal reads/writes, but exclude removal/replacement.
+                fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(3)
+                    .open(shm)
+                    .ok()
+            } else {
+                None
+            };
             let c_uri = CString::new(uri.as_bytes()).map_err(|_| {
                 SqliteError::InvalidPath("SQLite URI contains a NUL byte".to_owned())
             })?;
-            let vfs = RegisteredVfs::new(&library.api)?;
+            let vfs = RegisteredVfs::new(&library.api, shm_guard.is_some())?;
             let mut db = null_mut();
             // SAFETY: c_uri is a live NUL-terminated string and `db` is valid
             // writable storage for the sqlite3* output pointer.
@@ -1166,6 +1201,7 @@ mod platform {
                 readonly: -1,
                 path: path.to_path_buf(),
                 _immutable_guard: immutable_guard,
+                _shm_guard: shm_guard,
             };
             // SAFETY: db is a live SQLite connection and 250 is a bounded
             // integer busy timeout.

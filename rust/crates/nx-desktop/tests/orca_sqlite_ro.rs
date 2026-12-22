@@ -477,7 +477,14 @@ fn unified_shadow_scans_exact_same_name_hosts_and_orca_roles_without_writes() {
                     let entry = |name, args: &[&str]| {
                         Json::object([
                             ("command", Json::from(name)),
-                            ("flags", Json::Array(vec![Json::from("json")])),
+                            (
+                                "flags",
+                                Json::Array(if name == "agent send" {
+                                    vec![Json::from("json"), Json::from("retry-request")]
+                                } else {
+                                    vec![Json::from("json")]
+                                }),
+                            ),
                             (
                                 "positionalArgs",
                                 Json::Array(args.iter().copied().map(Json::from).collect()),
@@ -711,7 +718,7 @@ fn unified_shadow_scans_exact_same_name_hosts_and_orca_roles_without_writes() {
     assert!(!cap().eligible());
     assert!(cap().command && cap().parameters && cap().reachable);
     let surface = inspect_orca().orca_receipt_surface.unwrap();
-    assert!(surface.wait_command && surface.journal_columns);
+    assert!(surface.wait_command && surface.retry_request_option && surface.journal_columns);
     assert!(!cap().attributable_confirmation && !cap().lookup_original);
     cli.send.set(false);
     assert!(!cap().command && cap().reachable && !cap().attributable_confirmation);
@@ -1175,6 +1182,29 @@ fn idle_wal_read_leaves_directory_unchanged_without_sidecars() {
     assert_eq!(directory(), before);
     drop(connection);
     assert_eq!(directory(), before);
+}
+
+#[test]
+fn wal_without_shared_memory_fails_closed_without_creating_a_sidecar() {
+    let source = TempDir::new("wal-with-shm");
+    let live = source.path().join("live.db");
+    let writer = TestDb::open(&live);
+    writer.exec("PRAGMA journal_mode=WAL; CREATE TABLE a(value); INSERT INTO a VALUES (42);");
+    let replica = TempDir::new("wal-without-shm");
+    let database = replica.path().join("live.db");
+    fs::copy(&live, &database).unwrap();
+    fs::copy(
+        source.path().join("live.db-wal"),
+        replica.path().join("live.db-wal"),
+    )
+    .unwrap();
+    let before = snapshot_tree(replica.path());
+    assert_eq!(before.len(), 2);
+    let result = ReadOnlyConnection::open(&database)
+        .and_then(|connection| connection.query("SELECT value FROM a", &[]));
+    assert!(result.unwrap_err().is_unknown());
+    assert_tree_unchanged(&before, &snapshot_tree(replica.path()));
+    assert!(!replica.path().join("live.db-shm").exists());
 }
 
 #[test]

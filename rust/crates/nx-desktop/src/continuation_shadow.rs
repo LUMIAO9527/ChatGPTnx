@@ -453,7 +453,7 @@ impl Watcher<'_> {
                     let (capability, advertised) = orca_capability(
                         runner,
                         &snapshot.cut.target,
-                        self.orca.shadow_confirmation_schema(),
+                        self.orca.shadow_receipt_columns_present(),
                     );
                     surface = Some(advertised);
                     capability
@@ -560,7 +560,7 @@ fn blocked(reason: Ineligible) -> Assessment {
 fn orca_capability(
     runner: &dyn OrcaCliRunner,
     target: &Target,
-    schema: bool,
+    journal_columns: bool,
 ) -> (ChannelCapability, OrcaReceiptSurface) {
     let catalog = execute_cli(runner, &["agent-context"]).ok();
     let commands = catalog
@@ -601,7 +601,7 @@ fn orca_capability(
         OrcaReceiptSurface {
             wait_command: wait,
             retry_request_option,
-            journal_columns: schema,
+            journal_columns,
         },
     )
 }

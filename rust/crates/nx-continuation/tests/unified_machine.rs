@@ -166,6 +166,14 @@ fn journal_replays_after_fsync_and_blocks_a_new_epoch_until_reconciled() {
         Some("Reconciling")
     );
     assert!(reopened.data.get_path(&["attempts", operation]).is_some());
+    for admission in [Admission::NotInvoked, Admission::RejectedBeforeAdmission] {
+        assert!(reopened
+            .update_attempt(operation, dispatch.revision(), 102.0, |a| {
+                a.record_admission(admission)
+            })
+            .unwrap()
+            .is_none());
+    }
     assert!(reopened
         .update_attempt(operation, 0, 102.0, Attempt::begin)
         .unwrap()
@@ -428,7 +436,14 @@ fn remote_cut_survives_fence_changes_and_replays_fenced_keys() {
 
 #[test]
 fn legacy_unresolved_blocks_cut_aliases_and_new_epochs_without_relying_on_thread() {
-    for identity in ["cut", "alias", "receipt"] {
+    for identity in [
+        "cut",
+        "alias",
+        "receipt",
+        "retired",
+        "prior_owner",
+        "remote_fenced_cut",
+    ] {
         let fixture = Fixture::new();
         let mut store = fixture.open();
         let mut next = snapshot();
@@ -439,7 +454,14 @@ fn legacy_unresolved_blocks_cut_aliases_and_new_epochs_without_relying_on_thread
             ("failure_kind", Json::from("usage_limit")),
             ("unresolved", Json::Bool(true)),
         ]);
-        if identity == "receipt" {
+        if identity == "retired" {
+            old.set("retired_orca_session", Json::from(&next.cut.target.session));
+        } else if identity == "prior_owner" {
+            old.set(
+                "prior_orca_owner",
+                Json::object([("session", Json::from(&next.cut.target.session))]),
+            );
+        } else if identity == "receipt" {
             old.set(
                 "receipt",
                 Json::object([(
@@ -448,10 +470,14 @@ fn legacy_unresolved_blocks_cut_aliases_and_new_epochs_without_relying_on_thread
                 )]),
             );
         } else {
-            old.set(
-                "cut_key",
-                Json::Array(next.cut.key().0.iter().map(Json::from).collect()),
-            );
+            if identity == "remote_fenced_cut" {
+                next.cut.target.execution_host = "remote".into();
+            }
+            let mut key = next.cut.key().0;
+            if identity == "remote_fenced_cut" {
+                key.push("4".into());
+            }
+            old.set("cut_key", Json::Array(key.iter().map(Json::from).collect()));
             if identity == "alias" {
                 assert!(store.append(&mut old, AppendMode::Claim, 98.0).unwrap());
                 old.remove("cut_key");

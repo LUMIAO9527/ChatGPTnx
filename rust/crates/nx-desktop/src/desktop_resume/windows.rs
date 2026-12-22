@@ -62,6 +62,7 @@ fn local_process(pid: u32) -> Option<(PathBuf, i64)> {
 }
 
 fn local_process_handle(pid: u32) -> Option<crate::maintenance::PlatformProcess> {
+    let process = crate::maintenance::PlatformProcess::open(pid).ok()?;
     // SAFETY: each native out pointer is live for the call.
     unsafe {
         let (mut local, mut remote) = (0, 0);
@@ -71,8 +72,8 @@ fn local_process_handle(pid: u32) -> Option<crate::maintenance::PlatformProcess>
         {
             return None;
         }
-        crate::maintenance::PlatformProcess::open(pid).ok()
     }
+    Some(process)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -163,6 +164,11 @@ fn standalone_cli_requires_known_shell_images_and_one_logon() {
     assert!(!check(vec![shell()]));
     assert!(!check(vec![
         shell(),
+        row(r"C:\Orca\Orca.exe", 150, logon),
+        explorer()
+    ]));
+    assert!(!check(vec![
+        shell(),
         row(r"C:\tools\explorer.exe", 100, logon)
     ]));
     assert!(!check(vec![
@@ -197,14 +203,20 @@ pub(super) fn shadow_process(
     if desktop_runtime(pid, started) {
         return Some(ProcessOwner::Desktop { birth });
     }
-    if image
-        .components()
-        .any(|part| part.as_os_str() == "windowsapps")
-    {
+    let (process, cli_birth) = standalone_cli(pid, started)?;
+    if cli_birth != birth {
         return None;
     }
+    Some(ProcessOwner::Cli {
+        birth,
+        image: process.image,
+    })
+}
+
+fn standalone_cli(pid: u32, started: i64) -> Option<(CliProcess, i64)> {
     let process = cli_process(pid)?;
-    if process.birth / 10_000 - 11_644_473_600_000 != birth
+    let birth = process.birth / 10_000 - 11_644_473_600_000;
+    if birth >= started.checked_mul(1000)?
         || !process.image.file_name()?.eq_ignore_ascii_case("codex.exe")
         || process
             .image
@@ -224,10 +236,7 @@ pub(super) fn shadow_process(
     {
         return None;
     }
-    Some(ProcessOwner::Cli {
-        birth,
-        image: process.image,
-    })
+    Some((process, birth))
 }
 pub(crate) fn desktop_runtime(pid: u32, started: i64) -> bool {
     let Some((path, born)) = process(pid) else {
@@ -261,19 +270,7 @@ pub(crate) fn desktop_since() -> Option<i64> {
 }
 
 pub(super) fn independent_cli(pid: u32, started: i64) -> bool {
-    let Ok(handle) = crate::maintenance::PlatformProcess::open(pid) else {
-        return false;
-    };
-    let Ok((path, start)) = handle.identity() else {
-        return false;
-    };
-    let Some(image) = path.to_str().map(str::to_ascii_lowercase) else {
-        return false;
-    };
-    image.ends_with("\\codex.exe")
-        && !image.contains("\\windowsapps\\")
-        && start / 10_000_000 - 11_644_473_600 <= started
-        && matches!(handle.exited(Duration::ZERO), Ok(false))
+    standalone_cli(pid, started).is_some()
 }
 impl Pipe {
     pub(super) fn connect(commit: i64) -> Option<Self> {

@@ -226,7 +226,7 @@ fn ledger_active_claims(ledger_path: &Path) -> Result<ActiveClaims, String> {
                         .ok_or_else(|| "ledger cut_key must hold strings".to_owned())?;
                     values.push(text.to_owned());
                 }
-                Some(ClaimKey(values))
+                Some(ClaimKey::canonical(values))
             }
             Some(_) => {
                 return Err("ledger cut_key must be an array or null".to_owned());

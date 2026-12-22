@@ -1,6 +1,6 @@
 //! Process-serialized continuation store. The append-only `send_once.jsonl`
 //! ledger wins over the `continuation.json` projection.
-use crate::machine::{Attempt, Cut, PreparedAction, Request, Snapshot, State};
+use crate::machine::{Admission, Attempt, Cut, PreparedAction, Request, Snapshot, State};
 use crate::model::{stamp_json, turn_digest};
 use crate::policy::ContinuationError;
 use nx_vault::atomic::{atomic_replace, exclusive_file_lock, preserve_recovery};
@@ -100,7 +100,8 @@ impl ClaimKey {
         Ok(Self::pair(thread_id, turn_id))
     }
 
-    fn canonical(mut values: Vec<String>) -> Self {
+    /// Normalizes persisted cut keys from before the owner fence was removed.
+    pub fn canonical(mut values: Vec<String>) -> Self {
         if let [version, host, _, _, _, _, _, fence] = values.as_slice() {
             if version == "nx-cut-v1"
                 && matches!(host.as_str(), "ChatGptDesktop" | "CodexCli" | "Orca")
@@ -180,6 +181,7 @@ pub struct ContinuationStore {
     claims: HashMap<ClaimKey, String>,
     aliases: HashMap<(String, String), ClaimKey>,
     attempts: BTreeMap<String, Attempt>,
+    live_dispatches: HashMap<String, u64>,
     end: usize,
     depth: usize,
 }
@@ -253,6 +255,7 @@ impl ContinuationStore {
             claims: HashMap::new(),
             aliases: HashMap::new(),
             attempts: BTreeMap::new(),
+            live_dispatches: HashMap::new(),
             end: 0,
             depth: 1,
         };
@@ -741,6 +744,8 @@ impl ContinuationStore {
 
     /// Compare and swap a single state-machine transition. A caller must
     /// successfully commit Dispatching here before calling an external writer.
+    /// Only the store instance that began the dispatch can record a synchronous,
+    /// unbound rejection. Recovery needs proof bound to the original request.
     pub fn update_attempt(
         &mut self,
         operation: &str,
@@ -748,12 +753,22 @@ impl ContinuationStore {
         now: f64,
         transition: impl FnOnce(&mut Attempt) -> bool,
     ) -> Result<Option<Attempt>, ContinuationError> {
-        self.transaction(now, |store| {
+        let updated = self.transaction(now, |store| {
             store.read_ledger()?;
             let Some(mut attempt) = store.attempts.get(operation).cloned() else {
                 return Ok(None);
             };
+            let previous_state = attempt.state;
             if attempt.revision != expected_revision || !transition(&mut attempt) {
+                return Ok(None);
+            }
+            if previous_state == State::Dispatching
+                && matches!(
+                    attempt.admission,
+                    Some(Admission::NotInvoked | Admission::RejectedBeforeAdmission)
+                )
+                && store.live_dispatches.get(operation) != Some(&expected_revision)
+            {
                 return Ok(None);
             }
             if attempt.revision != expected_revision + 1 || attempt.request.operation != operation {
@@ -764,7 +779,16 @@ impl ContinuationStore {
             attempt.updated_at = now as i64;
             store.write_attempt(&attempt, now)?;
             Ok(Some(attempt))
-        })
+        })?;
+        if let Some(attempt) = &updated {
+            if attempt.state == State::Dispatching {
+                self.live_dispatches
+                    .insert(operation.to_owned(), attempt.revision);
+            } else {
+                self.live_dispatches.remove(operation);
+            }
+        }
+        Ok(updated)
     }
 
     pub fn attempt(&self, cut: &Cut) -> Option<&Attempt> {
@@ -822,11 +846,20 @@ impl ContinuationStore {
             || ClaimKey::from_row(row)
                 .ok()
                 .into_iter()
-                .chain(self.claimed_identity(row))
+                .chain(
+                    row.str_at("thread_id")
+                        .zip(row.str_at("turn_id"))
+                        .and_then(|(thread, turn)| self.aliases.get(&(thread.into(), turn.into())))
+                        .cloned(),
+                )
                 .any(|key| key == cut_key || key.matches_session(target))
             || (target.host == crate::machine::Host::Orca
                 && target.execution_host == "local"
                 && (row.str_at("retired_orca_session") == Some(target.session.as_str())
+                    || row
+                        .get("prior_orca_owner")
+                        .and_then(|owner| owner.str_at("session"))
+                        == Some(target.session.as_str())
                     || row
                         .get_path(&["receipt", "binding"])
                         .is_some_and(|binding| {
