@@ -44,7 +44,7 @@ impl ChannelLease {
 }
 
 pub trait CapturePipeline {
-    fn jpeg(&mut self, _proof: Proof, _now: u64, _tier: Tier) -> io::Result<Frame> {
+    fn jpeg(&mut self, _proof: Proof, _now: u64, _tier: Tier) -> io::Result<(Frame, [i64; 2])> {
         Err(ErrorKind::Unsupported.into())
     }
     fn annex(
@@ -1182,7 +1182,7 @@ impl MediaBackend for Native {
 
 #[cfg(windows)]
 impl CapturePipeline for NativePipeline {
-    fn jpeg(&mut self, proof: Proof, _now: u64, tier: Tier) -> io::Result<Frame> {
+    fn jpeg(&mut self, proof: Proof, _now: u64, tier: Tier) -> io::Result<(Frame, [i64; 2])> {
         use nx_win::CaptureSource;
         let edge = match tier {
             Tier::Low => 720,
@@ -1207,13 +1207,16 @@ impl CapturePipeline for NativePipeline {
                 result => break result?,
             }
         };
-        Ok(Frame {
-            proof,
-            sample_qpc_us: surface.sample_us,
-            config_rev: 1,
-            is_keyframe: true,
-            payload,
-        })
+        Ok((
+            Frame {
+                proof,
+                sample_qpc_us: surface.sample_us,
+                config_rev: 1,
+                is_keyframe: true,
+                payload,
+            },
+            [surface.width as i64, surface.height as i64],
+        ))
     }
 
     fn annex(
