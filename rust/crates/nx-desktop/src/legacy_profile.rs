@@ -667,10 +667,15 @@ pub fn import(root: &Path, candidates: &[Candidate]) -> io::Result<bool> {
             .to_bytes()
             .map_err(io::Error::other)?;
             paths::write_new(&temp.join(COMPLETE), &record, None)?;
-            drop(_temp);
-            publish(&temp, &pending, true)?;
             Ok(true)
-        })();
+        })()
+        .and_then(|prepared| {
+            // Staging handles must all be closed before renaming the tree.
+            if prepared {
+                publish(&temp, &pending, true)?;
+            }
+            Ok(prepared)
+        });
         match result {
             Ok(true) => {}
             other => {
