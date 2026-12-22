@@ -39,7 +39,7 @@ window.NXDemo = (() => {
     });
     const bucket=(window,remaining_fraction,offset)=>({window,remaining_fraction,reset_time:offset?new Date(end+offset*3600000).toISOString():null});
     rows[0].quota={updated_at:Math.floor(end/60000)*60,groups:[
-      {name:'Gemini',buckets:[bucket('5h',.84,2),bucket('weekly',.17,71)]},
+      {name:'Gemini',buckets:[bucket('5h',.84,2),bucket('weekly',.07,71)]},
       {name:'Claude & GPT',buckets:[bucket('5h',1,0),bucket('weekly',.62,84)]},
     ]};
     const device_usage=rows.shift();

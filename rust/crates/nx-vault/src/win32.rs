@@ -7,7 +7,9 @@ use std::path::Path;
 mod platform {
     use super::*;
     use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
+    use std::fs::{File, OpenOptions};
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -17,6 +19,12 @@ mod platform {
     const SE_FILE_OBJECT: u32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 4;
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
 
     #[repr(C)]
@@ -101,8 +109,8 @@ mod platform {
             dacl: *mut *mut c_void,
             defaulted: *mut i32,
         ) -> i32;
-        fn SetNamedSecurityInfoW(
-            name: *mut u16,
+        fn SetSecurityInfo(
+            handle: *mut c_void,
             object_type: u32,
             security_info: u32,
             owner: *mut c_void,
@@ -246,9 +254,21 @@ mod platform {
     }
 
     pub fn secure_path(path: &Path) -> Result<()> {
+        // OpenOptions handles ordinary and extended Windows paths. Apply the ACL
+        // to that handle so a second path lookup cannot select another object.
+        let file = OpenOptions::new()
+            .access_mode(WRITE_DAC | READ_CONTROL | FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|_| Error::credential("Cannot restrict credential permissions"))?;
+        let metadata = file.metadata()?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(Error::credential(
+                "Credential path contains a link or reparse point",
+            ));
+        }
         let sid = current_sid()?;
-        let directory = path.is_dir();
-        let inherit = if directory { "OICI" } else { "" };
+        let inherit = if metadata.is_dir() { "OICI" } else { "" };
         let sddl = format!("D:P(A;{inherit};FA;;;{sid})(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA)");
         let sddl_wide = wide(&sddl);
         let mut descriptor = null_mut();
@@ -282,12 +302,10 @@ mod platform {
                 "Cannot prepare private credential permissions",
             ));
         }
-        let mut path_wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        path_wide.push(0);
-        // SAFETY: path_wide is NUL-terminated; descriptor owns the DACL passed in.
+        // SAFETY: the file handle is live and descriptor owns the DACL passed in.
         let status = unsafe {
-            SetNamedSecurityInfoW(
-                path_wide.as_mut_ptr(),
+            SetSecurityInfo(
+                file.as_raw_handle(),
                 SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                 null_mut(),
@@ -309,18 +327,18 @@ mod platform {
     /// Exclusive, share-none handle used for the credential store and the
     /// continuation ledger. Closing the handle releases the lock.
     pub struct FileLock {
-        _file: std::fs::File,
+        _file: File,
     }
 
     impl FileLock {
         pub fn acquire(path: &Path) -> Result<Self> {
-            use std::os::windows::fs::OpenOptionsExt;
-            let file = std::fs::OpenOptions::new()
+            let file = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
+                .truncate(false)
                 .share_mode(0)
-                .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(path)
                 .map_err(|_| {
                     Error::credential(
@@ -359,8 +377,7 @@ mod platform {
         Ok(())
     }
 
-    pub fn hard_link_count(file: &std::fs::File) -> std::io::Result<u32> {
-        use std::os::windows::io::AsRawHandle;
+    pub fn hard_link_count(file: &File) -> std::io::Result<u32> {
         // SAFETY: fully zeroed POD structure matching BY_HANDLE_FILE_INFORMATION.
         let mut information: ByHandleFileInformation = unsafe { std::mem::zeroed() };
         // SAFETY: handle is live and information points to writable storage.

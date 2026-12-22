@@ -8,6 +8,7 @@ members = [
     "crates/nx-remote",
     "crates/nx-transport",
     "crates/nx-vault",
+    "crates/nx-providers",
     "crates/nx-continuation",
     "crates/nx-relay",
     "crates/nx-desktop",

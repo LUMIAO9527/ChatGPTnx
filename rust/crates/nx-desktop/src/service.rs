@@ -4014,6 +4014,9 @@ fn project_quota(value: &Json) -> Option<Json> {
         out.push(("groups".to_owned(), Json::Array(projected)));
     }
     push_scalar_fields(&mut out, entries, &["updated_at", "stale"]);
+    if matches!(value.str_at("source"), Some("agy" | "orca")) {
+        push_scalar(&mut out, entries, "source");
+    }
     Some(Json::Object(out))
 }
 
