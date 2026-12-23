@@ -20,7 +20,7 @@ window.NXPreferences = (() => {
           const [key,entry]=next,{value,revision:version}=entry;entry.status='writing';
           try {
             const result=await write(key,value);
-            if(result?.ok===false)throw new Error(result.error||result.err||'设置未保存');
+            if(result?.ok===false)throw result;
             const latest=entries.get(key);
             if(!latest)continue;
             latest.confirmed=value;

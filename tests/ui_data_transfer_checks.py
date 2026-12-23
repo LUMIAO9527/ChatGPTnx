@@ -130,7 +130,7 @@ async def main(browser,output,screenshots=None):
             await page.locator('#backup-unlock').fill('incorrect-password')
             before=calls.count('backup_unlock')
             await page.locator('[data-action="import-unlock"]').evaluate('(b)=>{b.click();b.click();}')
-            await page.wait_for_function("document.querySelector('#transfer-error')?.textContent.includes('密码不正确')")
+            await page.wait_for_function("document.querySelector('#transfer-error')?.textContent==='密码错误或备份损坏'")
             checks.append({'name':'wrong-password-stays-on-unlock','ok':await page.locator('#backup-unlock').is_visible() and not second.accounts.all()})
             checks.append({'name':'repeated-unlock-uses-one-operation','ok':calls.count('backup_unlock')==before+1})
             await page.locator('.sheet-head [data-action="back"]').click()

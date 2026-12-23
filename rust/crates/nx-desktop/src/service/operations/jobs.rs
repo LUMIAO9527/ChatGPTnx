@@ -24,6 +24,27 @@ struct Recovery {
     target: String,
     until: i64,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_contention_distinguishes_query_from_other_operations() {
+        let mut service = Service::new();
+        assert_eq!(service.query_conflict(), None);
+        let (_tx, rx) = mpsc::channel();
+        service.extra.operation = Some(Json::object([("kind", Json::from("refresh"))]));
+        service.extra.jobs.rx = Some(rx);
+        assert_eq!(service.query_conflict(), Some("refresh_in_progress"));
+        service.extra.jobs.background = true;
+        assert_eq!(service.query_conflict(), Some("refresh_in_progress"));
+        service.begin_operation("switch", None);
+        assert_eq!(service.query_conflict(), Some("busy"));
+        service.stop_queries();
+        assert_eq!(service.query_conflict(), Some("busy"));
+    }
+}
 #[derive(Default)]
 pub(in crate::service) struct Worker {
     rx: Option<mpsc::Receiver<Reply>>,
@@ -86,6 +107,18 @@ impl Service {
         self.extra.jobs.background = false;
         self.extra.operation = None
     }
+
+    fn query_conflict(&self) -> Option<&'static str> {
+        let active = self.active_operations();
+        match (self.login_flow.is_some(), active) {
+            (false, 0) => None,
+            (false, 1) if self.extra.operation.is_some() && self.extra.jobs.rx.is_some() => {
+                Some("refresh_in_progress")
+            }
+            _ => Some("busy"),
+        }
+    }
+
     pub(super) fn start_queries(
         &mut self,
         s: &Store,
@@ -94,8 +127,8 @@ impl Service {
         force: bool,
         full_refresh: bool,
     ) -> Result<Json> {
-        if self.active_operations() != 0 || self.login_flow.is_some() {
-            return Err("busy");
+        if let Some(code) = self.query_conflict() {
+            return Err(code);
         }
         let now = self.ports.clock.now_unix();
         if m == "get_usage_all" && !force {

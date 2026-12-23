@@ -3,6 +3,11 @@
 (() => {
   const config = window.NX_CONFIG;
   const math = window.NXMath;
+  const {failure, progress: progressText, tone: failureTone} = window.NXNotifications;
+  function notifyFailure(error, fallback) {
+    const text=failure(error,fallback);
+    notify(text,{tone:failureTone(text)});
+  }
   const {readEpoch, coalescedRefresh, focusKey, restoreFocus, captureScroll, restoreScroll, patchHTML} = window.NXRuntime;
   const navigation = readEpoch();
   const poll = coalescedRefresh(performPoll);
@@ -89,7 +94,7 @@
     read:key=>settingValue(key),project:projectSetting,
     write:(key,value)=>key.startsWith('anchor:')?api('set_early_anchor_account',key.slice(7),value):key.startsWith('account:')?api('set_auto_relay_account',key.slice(8),value):api('set_preferences',{[key]:value}),
     changed:()=>{applyAppearance(data.settings.appearance);render();},
-    failed:error=>notify(error.message||'设置未保存，已恢复原状态',{tone:'error'}),
+    failed:error=>notifyFailure(error,'设置未保存'),
     settled:()=>poll(true)
   });
   // Inert metadata carries workflow-specific status; visible feedback exists
@@ -106,7 +111,7 @@
     if(surface===home&&surface.querySelector('.refresh-status')&&
        (op?.kind==='refresh'||controlOperation?.method==='refresh'))return null;
     if(op?.kind==='refresh'&&!op.background)
-      return {key:'operation:'+op.id,bar:statusBar({text:op.phase==='准备中'?'准备中…':op.phase||'正在刷新账号状态…',tone:'progress'})};
+      return {key:'operation:'+op.id,bar:statusBar({text:op.phase==='准备中'?'准备中…':progressText(op.phase,'正在刷新'),tone:'progress'})};
     if(controlOperation&&!controlOperation.id)return {key:controlOperation.key,bar:statusBar({text:controlOperation.text,tone:'progress'})};
     if(notification)return {key:notification.key,temporary:true,bar:statusBar({...notification,action:'feedback-details'})};
     const contextual=surface.querySelector('template.status-source')?.dataset.default;
@@ -161,7 +166,7 @@
   const resetTitle=ts=>Number.isFinite(ts)?`重置时间 ${dateTime(ts)}`:'';
   const recordedDate=value=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value)?value.replaceAll('-','/'):null;
   const dateTime=ts=>new Date(ts*1000).toLocaleString('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
-  function failure(a) {
+  function quotaFailure(a) {
     const code=a?.error_code;
     if(code==='query_policy_unavailable')return {title:'查询保护暂不可用',detail:'检查目录权限后，点击恢复查询',action:'retry-query',label:'恢复查询'};
     if(code==='reauth_required'||code===401)return {title:'登录需要恢复',detail:'重新登录后更新额度',action:'reauth',label:'重新登录'};
@@ -172,11 +177,11 @@
     if(code===-32601||code==='-32601')return {title:'暂不支持额度查询',detail:'请检查桌面端版本'};
     if(code==='timeout')return {title:'查询超时',detail:'请稍后重试',action:'refresh-one',label:'重试'};
     if(code==='missing_snapshot')return {title:'登录快照缺失',detail:'重新登录以恢复凭据',action:'reauth',label:'重新登录'};
-    return {title:'额度暂不可用',detail:a?.err||'请稍后重试',action:'refresh-one',label:'重试'};
+    return {title:'额度暂不可用',detail:failure(a,'额度查询失败'),action:'refresh-one',label:'重试'};
   }
   function bars(a,retry=false) {
     if (!displayWindows(a).length) {
-      const state=failure(a);
+      const state=quotaFailure(a);
       return `<div class="quota-failure quota-slot" role="group" aria-label="${esc(state.title)}">${icon('info')}<span class="quota-failure-copy"><strong>${esc(state.title)}</strong><small title="${esc(state.detail)}">${esc(state.detail)}</small></span>${retry&&state.action?`<button class="control control--large secondary" data-action="${state.action}" data-email="${esc(a.email)}" ${disabled()}>${esc(state.label)}</button>`:''}</div>`;
     }
     const duo=displayWindows(a).length>1;
@@ -227,13 +232,13 @@
   }
   function notice() {
     const entry=(key,bar)=>({key,bar});
-    if(data.login)return entry('login:'+data.login.id,statusBar({text:data.login_progress?.message||'等待登录',action:data.login.kind,symbol:'user',attrs:`data-email="${esc(data.login.email||'')}"`}));
-    if(data.reauth)return entry('reauth:'+(data.reauth.id??data.reauth.email),statusBar({text:data.login_progress?.message||'等待重新登录',action:'reauth',symbol:'user',attrs:`data-email="${esc(data.reauth.email)}"`}));
+    if(data.login)return entry('login:'+data.login.id,statusBar({text:progressText(data.login_progress?.message,'等待登录'),action:data.login.kind,symbol:'user',attrs:`data-email="${esc(data.login.email||'')}"`}));
+    if(data.reauth)return entry('reauth:'+(data.reauth.id??data.reauth.email),statusBar({text:progressText(data.login_progress?.message,'等待重新登录'),action:'reauth',symbol:'user',attrs:`data-email="${esc(data.reauth.email)}"`}));
     if(data.adding)return entry('adding',statusBar({text:'正在添加账号，返回完成',action:'add',symbol:'user'}));
-    if(data.operation&&data.operation.kind!=='refresh')return entry('operation:'+data.operation.id,statusBar({text:data.operation.phase,tone:'progress'}));
+    if(data.operation&&data.operation.kind!=='refresh')return entry('operation:'+data.operation.id,statusBar({text:progressText(data.operation.phase,'操作进行中'),tone:'progress'}));
     if(data.monitor_health?.state==='degraded')return entry('monitor',statusBar({text:'任务监控暂不可用 · 正在延迟重试',tone:'warning'}));
     const resume=resumeNotice();if(resume)return entry(resumeKey(),resume);
-    if(data.last_error)return entry('error:'+data.last_error.id,statusBar({text:data.last_error.message||'上次操作未完成',tone:'error'}));
+    if(data.last_error)return entry('error:'+data.last_error.id,statusBar({text:failure(data.last_error),tone:'error'}));
     if(data.relay_wait&&!(ui.page==='detail'&&ui.email===data.relay_wait.email)){
       const waiting=data.accounts.find(a=>a.email===data.relay_wait.email);
       if(waiting)return entry('wait:'+(data.relay_wait.id??waiting.email),statusBar({text:`${name(waiting)} · 等待额度恢复后接力`,action:'detail',symbol:'clock',attrs:`data-email="${esc(waiting.email)}"`}));
@@ -280,10 +285,10 @@
       if(config.demo)await navigator.clipboard.writeText(value);
       else {
         const result=await api('copy_text',value);
-        if(!result?.ok)throw new Error(result?.error||'复制失败');
+        if(!result?.ok)throw result;
       }
       feedback.finish(token,{text:label,duration});
-    }catch(error){feedback.finish(token,{text:error.message||'复制失败',tone:'error'});}
+    }catch(error){feedback.finish(token,{text:failure(error,'复制失败'),tone:'error'});}
   }
   function fieldError(field,message) {
     const input=$(field),label=$('#form-error');if(!input||!label)return false;
@@ -389,9 +394,9 @@
         return;
       }
       if(result?.cancelled)return;
-      if(!result?.ok){binding.error=result?.error||'二维码读取未完成';return;}
+      if(!result?.ok){binding.error=failure(result,'二维码读取失败');return;}
       binding.pending=result;
-    }catch(error){binding.error=error.message||'二维码读取未完成';}
+    }catch(error){binding.error=failure(error,'二维码读取失败');}
     finally{
       binding.busy=false;
       if(ui.binding===binding){
@@ -649,7 +654,7 @@
         // Orca user gets a silent credential swap, so never promise a restart.
         const desktopOpen=data.chatgpt_running!==false;
         const scope=desktopOpen?'将重启 ChatGPT 桌面端。':'桌面端未运行；只替换账号凭据，不打开 ChatGPT。';
-        title=ui.switchKind==='relay'?'账号接力':'切换账号';body=`<div class="confirm-mark">${icon('baton')}</div><h3 class="confirm-title">${ui.switchKind==='relay'?'下一棒，交给':'切换到'}<br>${esc(name(a))}</h3><p class="note">${esc(scope)}</p><button class="confirm-account" data-action="detail" ${attr} aria-label="查看 ${esc(name(a))} 的账号详情">${avatar(a)}<span class="confirm-account-copy"><span class="identity-title"><strong title="${esc(name(a))}">${esc(name(a))}</strong><span class="badge">${esc(plan(a?.plan))}</span></span><span class="confirm-account-quota">${quota}</span></span><span class="confirm-account-more">详情 ${icon('chevron')}</span></button>${data.operation?statusRegion(statusBar({text:data.operation.phase,tone:'progress',className:'operation-notice'})):''}`;
+        title=ui.switchKind==='relay'?'账号接力':'切换账号';body=`<div class="confirm-mark">${icon('baton')}</div><h3 class="confirm-title">${ui.switchKind==='relay'?'下一棒，交给':'切换到'}<br>${esc(name(a))}</h3><p class="note">${esc(scope)}</p><button class="confirm-account" data-action="detail" ${attr} aria-label="查看 ${esc(name(a))} 的账号详情">${avatar(a)}<span class="confirm-account-copy"><span class="identity-title"><strong title="${esc(name(a))}">${esc(name(a))}</strong><span class="badge">${esc(plan(a?.plan))}</span></span><span class="confirm-account-quota">${quota}</span></span><span class="confirm-account-more">详情 ${icon('chevron')}</span></button>${data.operation?statusRegion(statusBar({text:progressText(data.operation.phase,'操作进行中'),tone:'progress',className:'operation-notice'})):''}`;
         foot=`<button class="control control--large secondary" data-action="back" ${data.switching?'disabled':''}>返回</button><button class="control control--large primary control--confirmation" data-action="execute-switch" ${attr} ${disabled()}>${ui.switchKind==='relay'?'开始接力':'确认切换'} ${icon('arrow')}</button>`;break;
       }
       case 'connection':
@@ -672,7 +677,7 @@
         const flow=data.login?.kind===ui.page?data.login:null;
         const progress=data.login_progress;
         const flowStatus=flow?statusRegion(statusBar({
-          text:progress?.message||'等待登录',tone:data.operation?'progress':'neutral',className:'flow-status'
+          text:progressText(progress?.message,'等待登录'),tone:data.operation?'progress':'neutral',className:'flow-status'
         })):'';
         const flowFooter=flow?`<button class="control control--large secondary" data-action="cancel-${flow.kind}" ${flow.phase==='starting'?'disabled':''}>取消登录</button><button class="control control--large primary" data-action="finish-${flow.kind}" ${busy()||progress?.status!=='retry'?'disabled':''}>重试验证</button>`:'';
         if(ui.page==='reauth'){
@@ -686,7 +691,7 @@
             symbol:'shield',title:identity,meta:entry?.has_password||entry?.has_secret?'登录资料已保存':'未保存登录资料',
             id:'reauth-fields',expanded,toggle:'toggle-vault',attrs:attr,
             details:expanded?window.NXVault.credentialDetails(viewContext(),a,manage):''
-          })+(flowStatus||statusRegion(started||data.operation?statusBar({text:data.operation?.phase||progress?.message||'等待登录',tone:data.operation?'progress':'neutral',className:'flow-status'}):''));
+          })+(flowStatus||statusRegion(started||data.operation?statusBar({text:progressText(data.operation?.phase??progress?.message,'等待登录'),tone:data.operation?'progress':'neutral',className:'flow-status'}):''));
           if(pending&&!started&&!flow)backAction='cancel-reauth';
           foot=flowFooter||(started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:openLoginButton('start-reauth',attr,busy()));break;
         }
@@ -705,7 +710,7 @@
         const locked=!!(flow||data.adding||ui.email||addPending||busy());
         const ready=data.add_login_status==='ready';
         const messages={existing:'这个账号已经在清单里',unchanged:'仍是原账号'};
-        const legacyProgress=data.operation?.phase||progress?.message||messages[data.add_login_status]||(ready?'正在验证账号':'等待桌面端登录');
+        const legacyProgress=progressText(data.operation?.phase??progress?.message,messages[data.add_login_status]||(ready?'正在验证账号':'等待桌面端登录'));
         const message=data.adding?legacyProgress:draft.problem||draft.message||'等待打开登录窗口';
         const email=ui.email||flow?.email||data.add_state?.target||'';
         const entry=window.NXVault.find(data,email);
@@ -774,7 +779,7 @@
     const write={};inlineWrites.set(key,write);const token=feedback.begin(source,'正在保存…');
     try {
       const result=await api(method,...args);
-      if(!result||result.ok!==true)throw new Error(result?.error||'保存未完成，请重试');
+      if(!result||result.ok!==true)throw result;
       commit(result);
       if(inlineWrites.get(key)===write)inlineWrites.delete(key);
       const unchanged=(ui.fieldRevisions.get(key)||0)===revision;
@@ -788,7 +793,7 @@
       await poll(true);
     } catch(error) {
       feedback.finish(token);
-      if(navigation.current(ticket))formError(error.message||'保存未完成，输入已保留',errorId);
+      if(navigation.current(ticket))formError(failure(error,'保存失败'),errorId);
     } finally {if(inlineWrites.get(key)===write)inlineWrites.delete(key);}
   }
   async function saveAccountField(source,email,field) {
@@ -824,20 +829,20 @@
     const token=usesDock?null:feedback.begin(source,actionLabels[method]||'处理中…');render();
     try {
       const result=await api(method,...args);
-      if(result?.ok===false)throw new Error(result.error||result.err||'操作未被接受');
+      if(result?.ok===false)throw result;
       if(usesDock&&result?.operation_id){
         operation.id=result.operation_id;
         if(dismissed.has(operation.key))dismiss('operation:'+operation.id);
         if(['refresh','refresh_one'].includes(method))refreshId=result.operation_id;
       }
       await poll(true);
-      feedback.finish(token,{text:method==='set_relay_pick'?result?.message||actionResults[method]:actionResults[method]||''});
+      feedback.finish(token,{text:actionResults[method]||''});
       return result;
     } catch(error) {
       feedback.finish(token);
       if(navigation.current(ticket)) {
-        if($('#form-error')&&['set_account_meta','set_preferences'].includes(method))formError(error.message||'保存失败，请重试');
-        else notify(error.message||'本地操作失败',{tone:'error'});
+        if($('#form-error')&&['set_account_meta','set_preferences'].includes(method))formError(failure(error,'保存失败'));
+        else notifyFailure(error);
       }
       return null;
     } finally {if(controlOperation===operation)controlOperation=null;acting=false;render();}
@@ -861,7 +866,7 @@
       if(result&&data.operation?.id!==refreshId){
         refreshId=null;
         if(!result.ok)dismiss('error:'+result.id);
-        notify(result.ok?'账号状态已刷新':data.last_error?.id===result.id?data.last_error.message:'刷新失败，请重试',
+        notify(result.ok?'账号状态已刷新':failure(data.last_error?.id===result.id?data.last_error:result,'刷新失败'),
           {key:'result:'+result.id,tone:result.ok?'success':'error',duration:4000});
       }
       applyAppearance(data.settings.appearance);
@@ -900,9 +905,9 @@
           addDraft.updated=data.login_result.updated;
           addDraft.completed=data.login_result.email;
           renderSheet();
-        }else if(ui.page==='add'&&addDraft&&data.login_result.kind==='adding'&&!data.adding){addDraft.completed=data.login_result.email||data.current||data.login_result.message;renderSheet();}
+        }else if(ui.page==='add'&&addDraft&&data.login_result.kind==='adding'&&!data.adding){addDraft.completed=data.login_result.email||data.current||'账号已保存';renderSheet();}
         else if(ui.page==='reauth')closeSheet();
-        notify(data.login_result.message,{tone:data.login_result.quota_ok?'success':'warning'});
+        notify(data.login_result.quota_ok?'登录完成':'额度待更新',{tone:data.login_result.quota_ok?'success':'warning'});
       }
       const terminal=ui.submitted&&((data.recent_results||[]).find(r=>r.id===ui.submitted)||(data.last_result?.id===ui.submitted?data.last_result:null));
       if(terminal){
@@ -911,14 +916,14 @@
         else if(!done.ok){
           if(data.reauth&&navigation.current(ui.submittedEpoch))show('reauth',data.reauth.email);
           dismiss('error:'+done.id);
-          notify(data.last_error?.id===done.id?data.last_error.message:'接力未完成',{key:'result:'+done.id,tone:'error'});
+          notify(failure(data.last_error?.id===done.id?data.last_error:done,'接力失败'),{key:'result:'+done.id,tone:'error'});
         }
       }
       const resetDone=resetSubmission&&((data.recent_results||[]).find(r=>r.id===resetSubmission)||(data.last_result?.id===resetSubmission?data.last_result:null));
-      if(resetDone){resetSubmission=null;if(resetDone.ok)notify(resetDone.message||'重置已完成',{tone:'success'});}
+      if(resetDone){resetSubmission=null;if(resetDone.ok)notify('重置完成',{tone:'success'});}
     }catch(e){
       if(!bridgeError)bridgeId++;
-      bridgeError=e.message||'连接中断';
+      bridgeError=failure(e,'本地连接中断');
       renderHome();
       if(ui.page)paintNotifications();
     }
@@ -944,7 +949,7 @@
         if(!ui.usage||ui.usage.period.days===period||ui.scope.startsWith('agent:'))renderSheet(true);
       }
     } catch(error) {
-      if(force&&navigation.current(ticket))notify(error.message||'本机用量读取失败');
+      if(force&&navigation.current(ticket))notifyFailure(error,'用量读取失败');
     }
   }
   async function loadUsage(animate=false) {
@@ -953,7 +958,7 @@
     try {
       const result=await api('read_usage_all',period);
       if(navigation.current(ticket)&&ui.page==='usage'&&period===ui.days){ui.usage=result;ui.usageRevision=Number(data.usage_revision||0);renderSheet(true,animate);}
-    } catch(error){if(navigation.current(ticket))notify(error.message||'用量读取失败');}
+    } catch(error){if(navigation.current(ticket))notifyFailure(error,'用量读取失败');}
   }
   async function openUsage(scope='all',force=false) {
     if(scope!=='all'&&!ui.agentUsage?.rows?.some(r=>'agent:'+r.id===scope)&&!data.accounts.some(a=>a.email===scope)&&!ui.usage?.rows?.some(r=>r.email===scope&&r.archived))scope='all';
@@ -978,7 +983,7 @@
         await local;
       } finally {ui.agentRefreshing=false;if(ui.page==='usage')renderSheet(true);}
     }
-    else if(['all','codex'].includes(platform)){try{await api(scope==='all'?'get_usage_all':'get_usage',...(scope==='all'?[false]:[scope,false]));}catch(error){if(navigation.current(ticket))notify(error.message);}}
+    else if(['all','codex'].includes(platform)){try{await api(scope==='all'?'get_usage_all':'get_usage',...(scope==='all'?[false]:[scope,false]));}catch(error){if(navigation.current(ticket))notifyFailure(error);}}
   }
   async function loadProviderSavings(account) {
     const ticket=navigation.ticket();
@@ -1003,8 +1008,7 @@
     try{
       const result=await api(method,...args);
       if(!result?.ok){
-        const errors={invalid_credential:'凭据格式有误',invalid_account:'账号信息有误',busy:'正在刷新其他账号，请稍后重试',account_limit:'已达绑定上限'};
-        notify(errors[result?.error]||'厂商账号操作失败',{tone:'error'});return false;
+        notifyFailure(result,'账号操作失败');return false;
       }
       return result;
     }catch{notify('厂商账号操作失败',{tone:'error'});return false;}
@@ -1060,7 +1064,7 @@
       body.scrollTop+=history.getBoundingClientRect().top-body.getBoundingClientRect().top-4;
       if(data.resume?.id) await api('mark_resume_seen',data.resume.id);
       await poll(true);
-    }catch(error){if(navigation.current(ticket))notify(error.message||'接续记录读取失败');}
+    }catch(error){if(navigation.current(ticket))notifyFailure(error,'接续记录读取失败');}
   }
   async function loadInline(key,force=false) {
     const spec={archives:['get_archives','archives'],'resume-history':['get_resume_details','resumeDetails']}[key];
@@ -1181,7 +1185,7 @@
         paintNotifications();
         if(data.resume&&activeStatusKey==='resume:'+data.resume.id){
           try{await api('mark_resume_seen',data.resume.id);await poll(true);}
-          catch(error){notify(error.message||'提示收起未保存，请稍后重试');}
+          catch(error){notifyFailure(error,'设置未保存');}
         }
         break;
       case 'dismiss-feedback':clearNotification();break;
@@ -1294,10 +1298,10 @@
         try{
           const result=await api('mfa_commit',{email:binding.email,token:binding.pending.token,confirmed:true});
           if(!navigation.current(ticket)||ui.binding!==binding)break;
-          if(!result?.ok){binding.error=result?.error||'保存未完成';break;}
+          if(!result?.ok){binding.error=failure(result,'保存未完成');break;}
           await poll(true);
           if(ui.binding===binding)disclose(()=>{ui.binding=null;renderSheet();});
-        }catch(error){binding.error=error.message||'保存未完成';}
+        }catch(error){binding.error=failure(error,'保存未完成');}
         finally{binding.busy=false;if(ui.binding===binding)renderSheet();}
         break;}
       case 'vault-edit':{
@@ -1319,7 +1323,7 @@
         try{
           const result=await api('vault_save',{email:editor.email,password:editor.password});
           if(!navigation.current(ticket)||ui.vaultEditor!==editor)break;
-          if(!result?.ok){formError(result?.error||'密码保存未完成','credential-error');break;}
+          if(!result?.ok){formError(failure(result,'密码保存失败'),'credential-error');break;}
           if(ui.vaultReveal?.email===editor.email)ui.vaultReveal.value=editor.password;
           await poll(true);
           if(ui.vaultEditor===editor){
@@ -1328,7 +1332,7 @@
             $('#announcer').textContent='密码已保存';
           }
         }catch(error){
-          if(ui.vaultEditor===editor)formError(error.message||'密码保存未完成','credential-error');
+          if(ui.vaultEditor===editor)formError(failure(error,'密码保存失败'),'credential-error');
         }finally{
           editor.saving=false;
           if(ui.vaultEditor===editor){
@@ -1342,7 +1346,7 @@
         if(ui.vaultReveal?.email===who){ui.vaultReveal=null;renderSheet();break;}
         const secret=await api('vault_secret',{email:who,field:'password'});
         if(!navigation.current(ticket)||ui.vaultEditor||!(ui.page==='add'?sheet.querySelector('#add-fields:not([hidden]) [data-action="vault-reveal"]')?.dataset.email===who:ui.vaultExpanded.has(who)))break;
-        if(!secret||secret.ok===false||!secret.value){notify(secret?.error||'没有保存这个账号的密码',{tone:'error'});break;}
+        if(!secret||secret.ok===false||!secret.value){notifyFailure(secret,'尚未保存密码');break;}
         ui.vaultReveal={email:who,value:secret.value};
         renderSheet();
         break;}
@@ -1356,7 +1360,7 @@
         await copyValue(b,copyText);break;}
       case 'vault-import':{
         const result=await api('vault_import',{text:ui.vaultDraft||''});
-        if(result?.ok===false){notify(result.error||'导入未完成',{tone:'error'});break;}
+        if(result?.ok===false){notifyFailure(result,'导入失败');break;}
         ui.vaultDraft='';const input=$('#vault-import');if(input)input.value='';await poll(true);renderSheet();notify(`已导入 ${result?.added??0} 个账号${result?.skipped?`，第 ${result.lines.join('、')} 行格式需修改`:''}`);break;}
       case 'toggle-add-fields':addDraft.expanded=b.getAttribute('aria-expanded')!=='true';ui.vaultReveal=null;renderSheet();break;
       case 'add-save':
@@ -1383,7 +1387,7 @@
             }
             const result=await api('vault_save',{...fields,email:fields.email.trim(),create_only:true});
             if(addPending!==request||!navigation.current(ticket))break;
-            if(!result?.ok&&!result?.existing){addDraft.expanded=true;addDraft.problem=result?.error||'导入未完成，请重试。';break;}
+            if(!result?.ok&&!result?.existing){addDraft.expanded=true;addDraft.problem=failure(result,'导入失败');break;}
             ui.email=fields.email.trim();
             fields.password='';fields.material='';addDraft.expanded=true;ui.vaultReveal=null;
             addDraft.original='';addDraft.problem='';
@@ -1483,7 +1487,7 @@
         try{
           const picked=await api('choose_program_folder');
           if(picked?.ok&&picked.path){ui.locationTarget=picked.path;render();}
-          else if(picked&&picked.ok===false)notify(picked.error||'无法选择文件夹',{tone:'error'});
+          else if(picked&&picked.ok===false)notifyFailure(picked,'文件夹选择失败');
         }finally{nativeDialog=false;}
         break;}
       case 'location-keep':await run('keep_current_location');break;
@@ -1492,9 +1496,9 @@
         const token=feedback.begin(b,'正在安装…');
         try{
           const result=await api('install_location',target);
-          if(result?.ok===false)throw new Error(result.error||'安装未完成');
+          if(result?.ok===false)throw result;
           if(config.demo)await poll(true);
-        }catch(error){notify(error.message||'安装未完成',{tone:'error'});}
+        }catch(error){notifyFailure(error,'安装失败');}
         finally{feedback.finish(token);}
         break;}
       case 'cancel-add':if(await run('add_cancel')&&navigation.current(ticket))closeSheet();break;
@@ -1512,7 +1516,7 @@
       case 'scenarios':show('scenarios');break;
       case 'scenario':window.NXDemo.scenario(val);ui.usage=null;closeSheet();await poll();break;
       case 'error':if(data.last_error?.id)await run('dismiss_error',data.last_error.id);else {clearNotification();render();}break;
-    }} catch(error){if(navigation.current(ticket))notify(error.message||'操作未完成，请重试',{tone:'error'});}
+    }} catch(error){if(navigation.current(ticket))notifyFailure(error);}
   });
   app.addEventListener('compositionstart',event=>{if(event.target.matches('.field'))composingField=event.target;});
   app.addEventListener('compositionend',()=>{composingField=null;if(deferredSheet){deferredSheet=false;renderSheet();}});

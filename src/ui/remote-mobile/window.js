@@ -152,7 +152,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
   const reasons={console_only:'此电脑缺少窗口采集组件，仅支持控台',
     readonly:'这台手机没有控制权限，请在电脑上重新允许',
     locked:'电脑已锁屏，解锁后会自动恢复',
-    busy:'电脑正在切换账号，稍后再试',
+    busy:'电脑切号中',
     stopped:'电脑已停止共享，请重新配对',
     empty:'电脑当前没有可控制的窗口',
     error:'读取窗口失败，点刷新重试',
@@ -714,7 +714,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
       }
       if(!choices.some(w=>w.id===selected))selected='';
       catalog.update(choices,selected);
-      finishList(!choices.length?(reasons[m.note]||reasons.empty):m.stopped?reasons.stopped:m.supported
+      finishList(!choices.length?(Object.hasOwn(reasons,m.note)?reasons[m.note]:reasons.empty):m.stopped?reasons.stopped:m.supported
         ?m.truncated?'列表过长，仅显示部分内容':'请选择窗口'
         :reasons.console_only);
       if(!lease)setLease(null);

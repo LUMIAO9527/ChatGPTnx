@@ -8,6 +8,7 @@ window.NXDataTransfer = (() => {
   const authenticatorKey='authenticator-import';
   let authenticator=null;
   const filename=()=>`ChatGPTnx-${new Date().toLocaleDateString('sv-SE')}.nxbackup`;
+  const {failure}=window.NXNotifications;
   function reset(c){
     ticket++;
     resetAuthenticator(c);
@@ -90,13 +91,13 @@ window.NXDataTransfer = (() => {
       const result=await c.api('authenticator_choose');
       if(flow!==authenticator){cancelAuthenticator(c,result);return;}
       if(result?.cancelled)return;
-      if(!result?.ok)throw new Error(result?.error||'二维码读取未完成');
+      if(!result?.ok)throw result;
       setAuthenticatorReview(c,flow,result);
       reviewed=true;
     }catch(error){
       if(flow!==authenticator)return;
       setAuthenticatorReview(c,flow,null);
-      flow.error=error.message;
+      flow.error=failure(error,'二维码读取失败');
     }finally{
       if(flow===authenticator){
         flow.working='';c.disclose(c.render);
@@ -111,10 +112,10 @@ window.NXDataTransfer = (() => {
       const selections=flow.review.rows.filter(row=>flow.selected.has(row.id)).map(({id,email})=>({id,email}));
       const result=await c.api('authenticator_commit',{token:flow.review.token,selections});
       if(flow!==authenticator)return;
-      if(!result?.ok)throw new Error(result?.error||'保存未完成');
+      if(!result?.ok)throw result;
       flow.saved=result.imported;flow.review.token=null;
       await c.refresh();
-    }catch(error){if(flow===authenticator)flow.error=error.message;}
+    }catch(error){if(flow===authenticator)flow.error=failure(error,'保存失败');}
     finally{if(flow===authenticator){flow.working='';c.disclose(c.render);}}
   }
   function option(c,title,note,key,checked,row=false,disabled=false){
@@ -244,11 +245,11 @@ window.NXDataTransfer = (() => {
       await credentialClear;
       const result=await c.api('credential_import_choose');
       if(flow!==state.credential)return;
-      if(!result?.ok)throw new Error(result?.error||'无法读取登录凭据');
+      if(!result?.ok)throw result;
       if(result.cancelled){cancelled=!flow.accounts;return;}
       flow.accounts=result.accounts;flow.issues=result.issues;
       c.ui.collectionPages['credential-accounts']=c.ui.collectionPages['credential-issues']=1;
-    }catch(error){if(flow===state.credential)flow.error=error.message;}
+    }catch(error){if(flow===state.credential)flow.error=failure(error,'凭据读取失败');}
     finally{
       if(flow===state.credential){
         flow.working='';
@@ -264,13 +265,13 @@ window.NXDataTransfer = (() => {
     try{
       const result=await c.api('credential_import_save');
       if(flow!==state.credential)return;
-      if(!result?.ok)throw new Error(result?.error||'凭据导入未完成');
+      if(!result?.ok)throw result;
       flow.added=result.added;flow.emails=result.emails||[];
       flow.issues=flow.issues.concat(result.issues);
       c.ui.collectionPages['credential-issues']=1;
       await c.refresh();
       saved=true;
-    }catch(error){if(flow===state.credential)flow.error=error.message;}
+    }catch(error){if(flow===state.credential)flow.error=failure(error,'导入失败');}
     finally{
       if(flow===state.credential){
         flow.working='';
@@ -288,7 +289,7 @@ window.NXDataTransfer = (() => {
       if(fill!==state.fill)return;
       if(!text)throw new Error('剪贴板里没有文字');
       fill.text=String(text).slice(0,65536);
-    }catch(error){if(fill===state.fill)fill.error=error.message||'剪贴板暂时无法读取';}
+    }catch(error){if(fill===state.fill)fill.error=failure(error,'剪贴板读取失败');}
     finally{if(fill===state.fill){fill.working='';c.render();}}
   }
   async function previewFill(c){
@@ -298,10 +299,10 @@ window.NXDataTransfer = (() => {
     try{
       const result=await c.api('vault_fill_preview',{text:fill.text,replace:!!fill.replace});
       if(fill!==state.fill)return;
-      if(!result?.ok)throw new Error(result?.error||'匹配未完成');
+      if(!result?.ok)throw result;
       fill.rows=result.rows||[];fill.errors=result.errors||[];fill.totals=result;fill.stage='review';
       for(const id of ['credential-fill-rows','credential-fill-invalid','credential-fill-skipped'])c.ui.collectionPages[id]=1;
-    }catch(error){if(fill===state.fill)fill.error=error.message||'匹配未完成';}
+    }catch(error){if(fill===state.fill)fill.error=failure(error,'匹配未完成');}
     finally{if(fill===state.fill){fill.working='';c.render();}}
   }
   async function applyFill(c){
@@ -311,10 +312,10 @@ window.NXDataTransfer = (() => {
     try{
       const result=await c.api('vault_fill_apply',{text:fill.text,replace:!!fill.replace});
       if(fill!==state.fill)return;
-      if(!result?.ok)throw new Error(result?.error||'补全未完成');
+      if(!result?.ok)throw result;
       fill.result=result;fill.stage='done';
       await c.refresh();
-    }catch(error){if(fill===state.fill)fill.error=error.message||'补全未完成';}
+    }catch(error){if(fill===state.fill)fill.error=failure(error,'补全未完成');}
     finally{if(fill===state.fill){fill.working='';c.render();}}
   }
   function credentialEntry(c,email){
@@ -468,9 +469,9 @@ window.NXDataTransfer = (() => {
       const result=await c.api(method,payload);
       if(accountDraft(c)!==draft)return;
       if(result?.cancelled)return;
-      if(!result?.ok)throw new Error(result?.error||'操作未完成，请重试');
+      if(!result?.ok)throw result;
       await done(result);
-    }catch(error){if(accountDraft(c)===draft)draft.error=error.message||'操作未完成，请重试';}
+    }catch(error){if(accountDraft(c)===draft)draft.error=failure(error,'操作失败');}
     finally{
       if(accountDraft(c)===draft){
         draft.working='';
@@ -487,7 +488,7 @@ window.NXDataTransfer = (() => {
       if(accountDraft(c)!==draft)return;
       if(!text)throw new Error('剪贴板里没有文字');
       draft.text=String(text).slice(0,8192);
-    }catch(error){if(accountDraft(c)===draft)draft.error=error.message||'剪贴板暂时无法读取';}
+    }catch(error){if(accountDraft(c)===draft)draft.error=failure(error,'剪贴板读取失败');}
     finally{if(accountDraft(c)===draft){draft.working='';c.render();}}
   }
   function uninstallView(c){
@@ -561,11 +562,11 @@ window.NXDataTransfer = (() => {
     try{
       const result=await c.api(method,...args);
       if(current!==ticket)return;
-      if(!result?.ok)throw new Error(result?.error||'操作未完成，请重试');
+      if(!result?.ok)throw result;
       if(result.cancelled){state[key]=previous;c.render();return;}
       done?.(result);state[key]='done';
       await c.refresh();
-    }catch(error){if(current!==ticket)return;state[key]=previous;state.error=error.message||'操作未完成，请重试';}
+    }catch(error){if(current!==ticket)return;state[key]=previous;state.error=failure(error,'操作失败');}
     if(c.ui.page===page)c.render();
   }
   async function choose(c){
@@ -573,10 +574,10 @@ window.NXDataTransfer = (() => {
     try{
       const result=await c.api('backup_choose');
       if(current!==ticket)return;
-      if(!result?.ok)throw new Error(result?.error||'无法选择备份');
+      if(!result?.ok)throw result;
       if(result.cancelled)return;
       state.file=result.filename;state.unlock='';state.importStage='unlock';state.loadedAccounts=null;
-    }catch(error){if(current===ticket)state.error=error.message;}
+    }catch(error){if(current===ticket)state.error=failure(error,'备份选择失败');}
     finally{if(current===ticket){state.pending=false;c.render();}}
   }
   async function unlock(c){
@@ -584,10 +585,10 @@ window.NXDataTransfer = (() => {
     try{
       const result=await c.api('backup_unlock',state.unlock);
       if(current!==ticket)return;
-      if(!result?.ok)throw new Error(result?.error||'无法解锁备份');
+      if(!result?.ok)throw result;
       state.loadedAccounts=result.accounts;state.importSelected=new Set(result.accounts.map(a=>a.email));
       state.attachments={usage:!!result.usage,preferences:!!result.preferences};state.usage=result.usage;state.preferences=result.preferences;state.importStage='review';state.unlock='';
-    }catch(error){if(current===ticket)state.error=error.message;}
+    }catch(error){if(current===ticket)state.error=failure(error,'备份解锁失败');}
     finally{if(current===ticket){state.pending=false;c.render();}}
   }
   async function loadExportArchives(c){
@@ -595,13 +596,13 @@ window.NXDataTransfer = (() => {
     try{
       const result=await c.api('backup_info');
       if(current!==ticket||c.ui.page!=='data-export')return;
-      if(!result?.ok)throw new Error(result?.error||'未能读取归档账号');
+      if(!result?.ok)throw result;
       state.archivedAccounts=result.archived_accounts||[];
       if(!state.archivedAccounts.length)state.exportScope='all';
     }catch(error){
       if(current!==ticket||c.ui.page!=='data-export')return;
       state.archivedAccounts=[];state.exportScope='all';
-      state.error=error.message;
+      state.error=failure(error,'归档读取失败');
     }
     c.render();
   }

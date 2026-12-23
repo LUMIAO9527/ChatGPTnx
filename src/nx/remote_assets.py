@@ -1,10 +1,10 @@
 import hashlib
 
-FILES = ('index.html','tokens.css','mobile.css','app.js','relay.js','control.js','window.js','rtc.js','viewport.js','surface.js','keyboard.js')
+FILES = ('index.html','tokens.css','mobile.css','app.js','relay.js','control.js','window.js','rtc.js','viewport.js','surface.js','keyboard.js','notifications.js')
 
 # Reviewed source pin shared with tools/nx-relay/server.mjs. The delivery
 # version and SRI are derived later and cannot detect truncated source files.
-SOURCE_SHA256 = '32070b638efe037bbf481f86931d39171b51c16305de4dd085df4df2f8eeec12'
+SOURCE_SHA256 = '0c488b29fb19f755007db40987e6e0078543aa8272777e0f176fdee3d6f393c0'
 
 
 def source_digest(files):

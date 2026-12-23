@@ -46,9 +46,7 @@ export function keyboard(send,can,note,refreshKeys){
       current.onerror=e=>{
         if(current!==recognition)return;
         cancelVoice();
-        note(({'not-allowed':'请允许使用麦克风','service-not-allowed':'语音服务不可用',
-          'no-speech':'未听到语音','aborted':'已取消语音输入','audio-capture':'麦克风不可用'})[e.error]
-          ||'语音已中断');
+        note(globalThis.NXNotifications.failure(e.error,'语音中断'));
       };
       current.onend=()=>{
         if(current!==recognition)return;

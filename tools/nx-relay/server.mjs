@@ -21,6 +21,7 @@ const assets = new Map(
     'tokens.css',
     'control.js',
     'keyboard.js',
+    'notifications.js',
     'window.js',
     'rtc.js',
     'viewport.js',
@@ -38,7 +39,7 @@ for (const name of [...assets.keys()].sort()) {
   const bytes = assets.get(name).toString('latin1').replaceAll('\r\n', '\n');
   source.update(name + '\0').update(bytes, 'latin1').update('\0');
 }
-const complete = source.digest('hex') === '32070b638efe037bbf481f86931d39171b51c16305de4dd085df4df2f8eeec12';
+const complete = source.digest('hex') === '0c488b29fb19f755007db40987e6e0078543aa8272777e0f176fdee3d6f393c0';
 // One digest per asset generation. The page asks for `?v=` and gets its own
 // build injected here, so a phone cannot keep executing stale modules.
 const version = createHash('sha256')
