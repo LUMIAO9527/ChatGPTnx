@@ -12,7 +12,8 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +22,35 @@ pub enum PortError {
     Io(String),
     Invalid(String),
     Timeout,
+    Transport(TransportError),
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportError {
+    Dns,
+    Tls,
+    Certificate,
+    Refused,
+    Reset,
+    Closed,
+    Incomplete,
+    Protocol,
+}
+
+impl TransportError {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Dns => "dns",
+            Self::Tls => "tls",
+            Self::Certificate => "tls_certificate",
+            Self::Refused => "connection_refused",
+            Self::Reset => "connection_reset",
+            Self::Closed => "connection_closed",
+            Self::Incomplete => "incomplete_response",
+            Self::Protocol => "http_protocol",
+        }
+    }
 }
 
 impl fmt::Display for PortError {
@@ -29,6 +59,8 @@ impl fmt::Display for PortError {
             Self::Unavailable => formatter.write_str("port unavailable in this stage"),
             Self::Io(message) | Self::Invalid(message) => formatter.write_str(message),
             Self::Timeout => formatter.write_str("port operation timed out"),
+            Self::Transport(error) => formatter.write_str(error.code()),
+            Self::Cancelled => formatter.write_str("port operation cancelled"),
         }
     }
 }
@@ -39,6 +71,9 @@ impl std::error::Error for PortError {}
 pub trait Clock {
     fn now_unix(&self) -> i64;
     fn monotonic_ms(&self) -> u64;
+    fn wait_ms(&self, milliseconds: u64) {
+        std::thread::sleep(std::time::Duration::from_millis(milliseconds));
+    }
 }
 
 /// Default system clock; reads no user data.
@@ -61,38 +96,42 @@ impl Clock for SystemClock {
 /// Deterministic clock for unit tests.
 #[derive(Clone)]
 pub struct FakeClock {
-    unix: Rc<RefCell<i64>>,
-    monotonic: Rc<RefCell<u64>>,
+    unix: Arc<AtomicI64>,
+    monotonic: Arc<AtomicU64>,
 }
 
 impl FakeClock {
     pub fn new(unix: i64) -> Self {
         Self {
-            unix: Rc::new(RefCell::new(unix)),
-            monotonic: Rc::new(RefCell::new(0)),
+            unix: Arc::new(unix.into()),
+            monotonic: Arc::new(0.into()),
         }
     }
 
     pub fn set(&self, unix: i64) {
-        *self.unix.borrow_mut() = unix;
+        self.unix.store(unix, Relaxed);
     }
 
     pub fn advance(&self, seconds: i64) {
-        *self.unix.borrow_mut() += seconds;
+        self.unix.fetch_add(seconds, Relaxed);
     }
 
     pub fn set_monotonic(&self, milliseconds: u64) {
-        *self.monotonic.borrow_mut() = milliseconds;
+        self.monotonic.store(milliseconds, Relaxed);
     }
 }
 
 impl Clock for FakeClock {
     fn now_unix(&self) -> i64 {
-        *self.unix.borrow()
+        self.unix.load(Relaxed)
     }
 
     fn monotonic_ms(&self) -> u64 {
-        *self.monotonic.borrow()
+        self.monotonic.load(Relaxed)
+    }
+
+    fn wait_ms(&self, milliseconds: u64) {
+        self.monotonic.fetch_add(milliseconds, Relaxed);
     }
 }
 
@@ -186,7 +225,9 @@ impl Files for FakeFiles {
 /// these injected hooks to exercise a fake `app-server` without any live
 /// process; `NativeProcess` provides the real Windows implementation.
 pub trait ProcessPort {
-    fn desktop_started_at(&self)->Option<i64>{None}
+    fn desktop_started_at(&self) -> Option<i64> {
+        None
+    }
     fn desktop_turn_active(&self, _thread: &str, _turn: &str) -> bool {
         false
     }
@@ -606,7 +647,9 @@ mod dialogs;
 
 impl ProcessPort for NativeProcess {
     #[cfg(windows)]
-    fn desktop_started_at(&self)->Option<i64>{crate::desktop_resume::desktop_since()}
+    fn desktop_started_at(&self) -> Option<i64> {
+        crate::desktop_resume::desktop_since()
+    }
     #[cfg(windows)]
     fn desktop_turn_active(&self, thread: &str, turn: &str) -> bool {
         crate::desktop_resume::active(thread, turn)
@@ -1317,6 +1360,23 @@ pub trait HttpPort {
         let _ = timeout_ms;
         self.send(request)
     }
+
+    /// Report when the request reaches the transport's send call. The default
+    /// adapter can confirm a send only when it receives an HTTP response.
+    fn send_quota(
+        &self,
+        request: &HttpRequest,
+        timeout_ms: u64,
+        cancel: Option<&crate::login::CancelFlag>,
+        on_send: &mut dyn FnMut(),
+    ) -> Result<HttpResponse, PortError> {
+        if cancel.is_some_and(crate::login::CancelFlag::is_cancelled) {
+            return Err(PortError::Cancelled);
+        }
+        let response = self.send_with_timeout(request, timeout_ms)?;
+        on_send();
+        Ok(response)
+    }
 }
 
 /// Default unavailable HTTP implementation.
@@ -1332,7 +1392,7 @@ impl HttpPort for UnavailableHttp {
 #[derive(Clone, Default)]
 pub struct FakeHttp {
     requests: Rc<RefCell<Vec<HttpRequest>>>,
-    responses: Rc<RefCell<VecDeque<HttpResponse>>>,
+    responses: Rc<RefCell<VecDeque<Result<HttpResponse, PortError>>>>,
 }
 
 impl FakeHttp {
@@ -1341,7 +1401,11 @@ impl FakeHttp {
     }
 
     pub fn push_response(&self, response: HttpResponse) {
-        self.responses.borrow_mut().push_back(response);
+        self.responses.borrow_mut().push_back(Ok(response));
+    }
+
+    pub fn push_error(&self, error: PortError) {
+        self.responses.borrow_mut().push_back(Err(error));
     }
 
     pub fn requests(&self) -> Vec<HttpRequest> {
@@ -1350,6 +1414,20 @@ impl FakeHttp {
 }
 
 impl HttpPort for FakeHttp {
+    fn send_quota(
+        &self,
+        request: &HttpRequest,
+        _timeout_ms: u64,
+        cancel: Option<&crate::login::CancelFlag>,
+        on_send: &mut dyn FnMut(),
+    ) -> Result<HttpResponse, PortError> {
+        if cancel.is_some_and(crate::login::CancelFlag::is_cancelled) {
+            return Err(PortError::Cancelled);
+        }
+        on_send();
+        self.send(request)
+    }
+
     fn probe_relay(
         &self,
         origin: &str,
@@ -1379,7 +1457,7 @@ impl HttpPort for FakeHttp {
         self.responses
             .borrow_mut()
             .pop_front()
-            .ok_or(PortError::Unavailable)
+            .unwrap_or(Err(PortError::Unavailable))
     }
 }
 

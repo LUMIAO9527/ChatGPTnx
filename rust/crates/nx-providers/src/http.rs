@@ -43,7 +43,7 @@ impl Response {
     }
 }
 
-pub(crate) fn parse_retry_after(value: &str, now: SystemTime) -> Option<SystemTime> {
+pub fn parse_retry_after(value: &str, now: SystemTime) -> Option<SystemTime> {
     let value = value.trim();
     if let Ok(seconds) = value.parse::<u64>() {
         // Saturate unrepresentable delays instead of polling ahead of the server.

@@ -3,6 +3,7 @@
 const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
 const root=path.resolve(__dirname,'..'),output=process.argv[3]||path.join(root,'_wip','quota-ui');
+const build=process.env.NX_BUILD_ROOT||path.join(root,'_wip','build');
 fs.mkdirSync(output,{recursive:true});
 (async()=>{
   const browser=await chromium.launch({executablePath:process.argv[2],headless:true});
@@ -14,7 +15,7 @@ fs.mkdirSync(output,{recursive:true});
       const page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));
       for(const code of ['network','timeout',429,500,503,403,'reauth_required']){
         for(const used of [0,100]){
-          await page.setContent(fs.readFileSync(path.join(root,'_wip/build/resources/demo.html'),'utf8'));
+          await page.setContent(fs.readFileSync(path.join(build,'resources','demo.html'),'utf8'));
           await page.waitForFunction(()=>window.NX_CASE_READY===true);
           const fixture=await page.evaluate(async({code,used,appearance})=>{
             const data=NXDemo.state(),now=Date.now()/1000;

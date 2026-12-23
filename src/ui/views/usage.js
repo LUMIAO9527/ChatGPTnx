@@ -134,6 +134,7 @@ window.NXViews.usage = c => {
   const codexWindows=withCodex&&!all?window.NXComponents.displayWindows(account?.archived?{...account,ok:true}:account).filter(w=>[300,10080].includes(w.duration_mins)):[];
   const quota=withCodex?codexWindows.length?{updated_at:account.archived?account.quota_at:account.fetched_at,groups:[{name:'',buckets:codexWindows.map(w=>({
     window:w.duration_mins===300?'5h':'weekly',remaining_fraction:1-w.used/100,reset_time:new Date(w.resets_at*1000).toISOString(),
+    historical:window.NXComponents.historicalWindow(w),
   }))}]}:null:detail?.quota;
   const clockOptions={hour:'2-digit',minute:'2-digit',hour12:false};
   function resetLabel(w) {
@@ -142,13 +143,14 @@ window.NXViews.usage = c => {
     return when.toLocaleDateString()===today.toLocaleDateString()?when.toLocaleTimeString('zh-CN',clockOptions):
       when.toLocaleDateString('zh-CN',when-today<7*86400000?{weekday:'short'}:{month:'numeric',day:'numeric'});
   }
-  const inactive=(!detail?.grant_only&&detail?.active===false)||quota?.stale;
+  const quotaStatus=withCodex&&!all&&!account?.archived?window.NXComponents.quotaStatus(account):'';
+  const inactive=(!detail?.grant_only&&detail?.active===false)||quota?.stale||account?.quota_retained||codexWindows.some(window.NXComponents.historicalWindow);
   const quotaCard=!all&&!personalCard&&quota?.groups?.length?`<section class="agent-quota" aria-label="${account?.archived?'归档额度':inactive?'上次查询额度':'实时额度'}"><div class="agent-quota-groups">${quota.groups.map(g=>
     `<div class="agent-quota-group">${g.name?`<strong>${esc(g.name)}</strong>`:''}<div class="agent-quota-windows">${g.buckets.map(w=>{
       const pct=Math.min(100,Math.max(0,w.remaining_fraction*100));
       const label=account?.archived?'归档时':esc(resetLabel(w));
       const warning=platform==='antigravity'?(pct<=10?'low':''):(pct<=20?'low danger':'');
-      return `<div class="agent-quota-window ${warning}"><div class="quota-bar-head"><span class="quota-label">${w.window==='mcp'?'MCP':w.window==='5h'?'5h':'周'}剩余</span><span class="reset mono">${label}</span><b class="mono">${Number(pct.toFixed(1))}%</b></div><div class="track"><span style="width:${pct}%"></span></div></div>`;
+      return `<div class="agent-quota-window ${w.historical?'quota-history':warning}"><div class="quota-bar-head"><span class="quota-label">${w.window==='mcp'?'MCP':w.window==='5h'?'5h':'周'}${w.historical?'历史':'剩余'}</span><span class="reset mono">${label}</span><b class="mono">${Number(pct.toFixed(1))}%</b></div><div class="track"><span style="width:${pct}%"></span></div></div>`;
     }).join('')}</div></div>`).join('')}</div></section>`:'';
   function queryTime(timestamp, previous=false, archived=false) {
     if(!timestamp)return '';
@@ -162,7 +164,7 @@ window.NXViews.usage = c => {
   const quotaTime=account?.archived?account.fetched_at||quota?.updated_at:quota?.updated_at;
   const queryStatus=detail?.wallet_status==='reauth'?'需重新授权':detail?.wallet_status==='failed'?'查询失败':'';
   const previousQuota=platform==='zcode'&&detail?.wallet_status==='failed'&&quotaCard&&!quotaTime?'上次额度':'';
-  let subtitle=[sub,queryTime(quotaTime,inactive,account?.archived),platform==='zcode'&&queryStatus,previousQuota].filter(Boolean).join(' · ');
+  let subtitle=[sub,quotaStatus||queryTime(quotaTime,inactive,account?.archived),platform==='zcode'&&queryStatus,previousQuota].filter(Boolean).join(' · ');
   let balances='';
   if(!all&&platform==='dsh'&&detail){
     const wallets=detail.wallets||[];

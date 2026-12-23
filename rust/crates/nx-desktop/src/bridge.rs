@@ -186,7 +186,7 @@ pub const METHODS: &[MethodSpec] = &[
     },
     MethodSpec {
         name: "refresh_one",
-        params: &[req_str("email")],
+        params: &[req_str("email"), opt_bool("visible", false)],
     },
     MethodSpec {
         name: "switch",
