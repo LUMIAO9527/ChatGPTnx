@@ -200,6 +200,18 @@ impl HttpPort for LocalHttp {
     }
 }
 
+struct ScheduledResponses(Mutex<VecDeque<HttpResponse>>);
+
+impl HttpPort for ScheduledResponses {
+    fn send(&self, _: &HttpRequest) -> std::result::Result<HttpResponse, PortError> {
+        self.0
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or(PortError::Unavailable)
+    }
+}
+
 struct Fixture {
     root: PathBuf,
     bridge: Bridge,
@@ -441,6 +453,68 @@ fn quota_schedule_loopback_preserves_429_and_401_with_truncated_bodies() {
     f.call("refresh_one", vec![ACTIVE.into()]);
     f.until(|f| f.row(ACTIVE).str_at("error_code") == Some("reauth_required"));
     assert_eq!(f.server.sent("active"), 1);
+}
+
+#[test]
+fn quota_schedule_delivers_rotated_quota_and_relogin_after_grant_denial() {
+    for renews in [true, false] {
+        let mut fixture = Fixture::new(&[ACTIVE]);
+        let mut original = Json::parse_bytes(&fixture.store.read_live_raw().unwrap()).unwrap();
+        original
+            .get_mut("tokens")
+            .unwrap()
+            .set("refresh_token", "fixture-refresh".into());
+        let original = original.to_bytes().unwrap();
+        fixture.store.write_live_raw(&original).unwrap();
+        fixture.store.write_snapshot(ACTIVE, &original).unwrap();
+        let mut responses = VecDeque::from([HttpResponse {
+            status: 401,
+            headers: vec![],
+            body: b"{}".to_vec(),
+        }]);
+        if renews {
+            responses.push_back(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: br#"{"access_token":"fixture-renewed","refresh_token":"fixture-next-grant"}"#
+                    .to_vec(),
+            });
+            responses.push_back(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: response(ACTIVE, "active", fixture.clock.now_unix() + 600).into_bytes(),
+            });
+        } else {
+            responses.push_back(HttpResponse {
+                status: 400,
+                headers: vec![],
+                body: br#"{"error":"invalid_grant"}"#.to_vec(),
+            });
+        }
+        fixture
+            .bridge
+            .service_mut()
+            .extra
+            .quota_jobs
+            .as_mut()
+            .unwrap()
+            .http = Arc::new(ScheduledResponses(Mutex::new(responses)));
+        fixture.call("refresh_one", vec![ACTIVE.into()]);
+        if renews {
+            fixture.until(|fixture| fixture.row(ACTIVE).bool_at("ok") == Some(true));
+            assert_ne!(fixture.store.read_live_raw().unwrap(), original);
+            assert_eq!(
+                fixture.store.read_live_raw().unwrap(),
+                fixture.store.read_snapshot(ACTIVE).unwrap()
+            );
+        } else {
+            fixture.until(|fixture| {
+                fixture.row(ACTIVE).str_at("error_code") == Some("reauth_required")
+            });
+            assert_eq!(fixture.row(ACTIVE).bool_at("paused"), Some(true));
+            assert_eq!(fixture.store.read_live_raw().unwrap(), original);
+        }
+    }
 }
 
 #[test]

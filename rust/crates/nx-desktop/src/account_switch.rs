@@ -1102,6 +1102,18 @@ pub(crate) fn publish_credential_rotation(
     previous: &[u8],
     replacement: &[u8],
 ) -> Result<(), String> {
+    // The caller holds auth.lock for cooperative atomic writers; deny writes
+    // to the original file handle as well while it is compared and replaced.
+    #[cfg(windows)]
+    let _write_guard = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = assert_safe_path(path).map_err(|error| error.to_string())?;
+        OpenOptions::new()
+            .read(true)
+            .share_mode(5)
+            .open(path)
+            .map_err(|error| error.to_string())?
+    };
     let parent = path
         .parent()
         .ok_or_else(|| "Invalid credential path".to_owned())?;
@@ -1637,16 +1649,47 @@ pub(crate) fn recover_switch(store: &Store) -> Result<(), String> {
     };
     let origin_verified =
         hash("origin_auth") == Some(live_hash) && workspace_matches("workspace_before");
-    let reached_target = journal
-        .history
-        .iter()
-        .any(|(stage, _)| matches!(stage.as_str(), "committed" | "commit_pending"));
-    let target_verified = reached_target
+    let pending = journal.stage == "commit_pending"
+        || journal
+            .history
+            .iter()
+            .any(|(stage, _)| stage == "commit_pending");
+    let legacy_committed = !pending
+        && journal
+            .history
+            .iter()
+            .any(|(stage, _)| stage == "committed");
+    let target_verified = (pending || legacy_committed)
         && workspace_matches("workspace_after")
         && live.as_deref().is_some_and(|raw| {
             let Ok(identity) = credential_identity(raw) else {
                 return false;
             };
+            if pending {
+                // The pending marker is written before the continuation commit.
+                // Match its transaction and credential to the durable fact.
+                if hash("live_after") != Some(live_hash) {
+                    return false;
+                }
+                let Ok(FileRead::Present(data)) =
+                    io.read_raw(&store.data_dir().join("continuation.json"))
+                else {
+                    return false;
+                };
+                return Json::parse_bytes(&data).is_ok_and(|data| {
+                    data.int_at("version") == Some(1)
+                        && nx_continuation::SwitchFact::from_switches(&data)
+                            .last()
+                            .is_some_and(|fact| {
+                                hash("operation")
+                                    == Some(raw_digest(fact.operation_id.as_bytes()).as_str())
+                                    && hash("commit_origin") == Some(fact.origin_auth_sha.as_str())
+                                    && fact.target_auth_sha == live_hash
+                                    && fact.target.eq_ignore_ascii_case(&identity.email)
+                                    && fact.expected_account_key == identity.account_key
+                            })
+                });
+            }
             if hash("live_after") == Some(live_hash) {
                 return true;
             }
@@ -1731,12 +1774,15 @@ enum LiveState {
     },
 }
 
+type RotationVerifier<'a> = dyn Fn(&CredentialIdentity, &[u8]) -> bool + 'a;
+
 pub struct AccountSwitch<'a> {
     pub store: &'a Store,
     pub process: &'a dyn ProcessPort,
     pub clock: &'a dyn Clock,
     pub io: &'a dyn SwitchIo,
     progress: Option<&'a dyn Fn(SwitchStage)>,
+    verify_rotation: Option<&'a RotationVerifier<'a>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1764,6 +1810,7 @@ impl<'a> AccountSwitch<'a> {
             clock,
             io,
             progress: None,
+            verify_rotation: None,
         }
     }
 
@@ -2258,6 +2305,7 @@ impl<'a> AccountSwitch<'a> {
         let mut app_stopped = false;
         let mut auth_changed = false;
         let mut published_live: Option<Vec<u8>> = None;
+        let mut rejected_live: Option<Vec<u8>> = None;
         let mut workspace_new: Option<Vec<u8>> = None;
         let mut workspace_original_sha: Option<String> = None;
         let mut workspace_times: Option<(u64, u64)> = None;
@@ -2828,30 +2876,58 @@ impl<'a> AccountSwitch<'a> {
                 let Some(target) = target.as_ref() else {
                     unreachable!("non-park switch requires target");
                 };
+                let observed_live = if desktop_restarted {
+                    match self.io.read_raw(self.store.auth_path()) {
+                        Ok(FileRead::Present(raw)) => Some(raw),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let live_facts = match credential_facts(self.store.auth_path()) {
                     Some(facts) => facts,
                     None => {
+                        rejected_live = observed_live;
                         return Err(SwitchFailure::new(
                             "commit_failed",
                             "切换后未确认目标凭据".to_owned(),
-                        ))
+                        ));
                     }
                 };
                 if live_facts.content != target.content_sha {
-                    let rotated = match self.io.read_raw(self.store.auth_path()) {
-                        Ok(FileRead::Present(raw))
+                    let rotated = match observed_live {
+                        Some(raw)
                             if raw_digest(&raw) == live_facts.digest
-                                && desktop_restarted
                                 && credential_identity(&raw).is_ok_and(|actual| {
                                     switch_identity_hash(&actual)
                                         == switch_identity_hash(&target.identity)
                                 })
-                                && crate::vault_store::credential_document(&raw).is_ok() =>
+                                && (crate::vault_store::credential_fingerprint(&raw)
+                                    .ok()
+                                    .zip(
+                                        crate::vault_store::credential_fingerprint(
+                                            &target.plaintext,
+                                        )
+                                        .ok(),
+                                    )
+                                    .is_some_and(|(actual, expected)| actual == expected)
+                                    || self
+                                        .verify_rotation
+                                        .is_some_and(|verify| verify(&target.identity, &raw)))
+                                && self
+                                    .store
+                                    .raw_fingerprint(self.store.auth_path())
+                                    .as_deref()
+                                    == Some(live_facts.digest.as_str()) =>
                         {
                             raw
                         }
-                        _ => {
-                            return Err(SwitchFailure::new("commit_failed", "切换后未确认目标凭据"))
+                        rejected => {
+                            rejected_live = rejected;
+                            return Err(SwitchFailure::new(
+                                "commit_failed",
+                                "切换后未确认目标凭据",
+                            ));
                         }
                     };
                     // The desktop can refresh the target credentials as it starts.
@@ -2863,6 +2939,10 @@ impl<'a> AccountSwitch<'a> {
                     "target_identity".to_owned(),
                     switch_identity_hash(&target.identity),
                 );
+                journal.set_hash("operation", Some(operation_id.as_bytes()));
+                journal
+                    .hashes
+                    .insert("commit_origin".to_owned(), baseline_sha.clone());
                 let wanted_key = target.identity.account_key.clone();
                 let continuation_dir = request
                     .continuation_dir
@@ -3028,7 +3108,22 @@ impl<'a> AccountSwitch<'a> {
                 }
                 if auth_changed {
                     rollback_order.push("live");
-                    let expected = published_live.as_deref();
+                    let rejected_secured = rejected_live.as_deref().is_none_or(|raw| {
+                        let path = self
+                            .store
+                            .recovery_dir()
+                            .join(format!("auth-rejected-{}.json", nx_vault::random_hex(16)));
+                        self.verify_writers_stopped(desktop_was_running).is_ok()
+                            && matches!(self.io.read_raw(self.store.auth_path()),
+                                Ok(FileRead::Present(current)) if current == raw)
+                            && self.io.assert_safe(&path).is_ok()
+                            && self.io.write_recovery(self.store, &path, raw).is_ok()
+                            && self
+                                .io
+                                .read_recovery(self.store, &path)
+                                .is_ok_and(|saved| saved == raw)
+                    });
+                    let expected = rejected_live.as_deref().or(published_live.as_deref());
                     let backup_verified =
                         match (recovery_path.as_deref(), recovery_expected_sha.as_deref()) {
                             (Some(path), Some(expected_sha)) => self
@@ -3038,20 +3133,26 @@ impl<'a> AccountSwitch<'a> {
                                 .unwrap_or(false),
                             _ => false,
                         };
-                    let rollback_ok = match (had_auth, recovery_plain.as_ref()) {
-                        (true, Some(original)) => {
-                            backup_verified
-                                && self
-                                    .io
-                                    .restore_live(self.store, Some(original), expected, live_times)
-                                    .is_ok()
-                        }
-                        (true, None) => false,
-                        (false, _) => self
-                            .io
-                            .restore_live(self.store, None, expected, None)
-                            .is_ok(),
-                    };
+                    let rollback_ok = rejected_secured
+                        && match (had_auth, recovery_plain.as_ref()) {
+                            (true, Some(original)) => {
+                                backup_verified
+                                    && self
+                                        .io
+                                        .restore_live(
+                                            self.store,
+                                            Some(original),
+                                            expected,
+                                            live_times,
+                                        )
+                                        .is_ok()
+                            }
+                            (true, None) => false,
+                            (false, _) => self
+                                .io
+                                .restore_live(self.store, None, expected, None)
+                                .is_ok(),
+                        };
                     if !rollback_ok {
                         rollback_failed = true;
                         recovery_needed = true;
@@ -3153,9 +3254,11 @@ pub(crate) fn switch_account_with_progress(
     clock: &dyn Clock,
     request: &SwitchRequest,
     progress: &dyn Fn(SwitchStage),
+    verify_rotation: &RotationVerifier<'_>,
 ) -> Result<SwitchOutcome, SwitchFailure> {
     let mut switch = AccountSwitch::new(store, process, clock, &STORE_SWITCH_IO);
     switch.progress = Some(progress);
+    switch.verify_rotation = Some(verify_rotation);
     switch.execute(request)
 }
 

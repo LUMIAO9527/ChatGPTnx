@@ -10,7 +10,7 @@ use nx_desktop::account_switch::{
 use nx_desktop::orca_read::OrcaRead;
 use nx_desktop::ports::{
     resolve_session_processes, Clock, DesktopProcess, FakeClock, FakeFiles, FakeHttp, FakeOrcaRead,
-    FakeProcess, FakeUi, PortError, Ports, ProcessPort,
+    FakeProcess, FakeUi, HttpResponse, PortError, Ports, ProcessPort,
 };
 use nx_desktop::resume_dispatch::{
     plan_cli_command, CliFailure, CliFailureKind, DispatchStatus, NativeOrcaCli, OrcaCliRunner,
@@ -785,9 +785,16 @@ fn switch_accepts_same_account_rotation_at_desktop_ready_and_unpauses_control() 
     *process.on_ready.borrow_mut() = Some(Box::new(move || {
         store.write_live_raw(&rotated_on_start).unwrap();
     }));
+    let http = FakeHttp::new();
+    http.push_response(HttpResponse {
+        status: 200,
+        headers: vec![],
+        body: br#"{"email":"b@example.com","account_id":"ws-target","plan_type":"plus","rate_limit":{"allowed":true,"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_at":1736010000}}}"#.to_vec(),
+    });
     let mut service = Service::with_ports(Ports {
         process: Box::new(process),
         clock: Box::new(FakeClock::new(1_736_000_000)),
+        http: Box::new(http),
         ..Ports::headless()
     })
     .with_store(fixture.store.clone());
@@ -799,6 +806,111 @@ fn switch_accepts_same_account_rotation_at_desktop_ready_and_unpauses_control() 
     assert_eq!(journal_requires_recovery(&fixture.store), Ok(false));
     assert!(!service.remote_input_paused());
     assert!(!service.continuation_paused());
+}
+
+#[test]
+fn switch_rejects_different_identity_and_restores_origin_after_desktop_stops() {
+    for changed_identity in [true, false] {
+        let fixture = build_fixture("restart-unverified-credential", true, false);
+        let process = GateProbeProcess::new(true);
+        let wrong = if changed_identity {
+            make_auth(
+                "other@example.invalid",
+                "ws-other",
+                "sub-other",
+                "user-other",
+                "other",
+            )
+        } else {
+            let mut raw = Json::parse_bytes(&fixture.target_raw).unwrap();
+            raw.get_mut("tokens")
+                .unwrap()
+                .set("access_token", "different-fixture".into());
+            raw.to_bytes().unwrap()
+        };
+        let store = fixture.store.clone();
+        let unexpected = wrong.clone();
+        *process.on_ready.borrow_mut() = Some(Box::new(move || {
+            store.write_live_raw(&unexpected).unwrap();
+        }));
+        let http = FakeHttp::new();
+        http.push_response(HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: br#"{"email":"b@example.com","account_id":"ws-other"}"#.to_vec(),
+        });
+        let mut service = Service::with_ports(Ports {
+            process: Box::new(process),
+            http: Box::new(http),
+            clock: Box::new(FakeClock::new(1_736_000_000)),
+            ..Ports::headless()
+        })
+        .with_store(fixture.store.clone());
+        let result = service
+            .dispatch("switch", &["b@example.com".into()])
+            .unwrap();
+        assert_eq!(result.str_at("code"), Some("commit_failed"));
+        assert_eq!(result.bool_at("rollback_complete"), Some(true));
+        assert!(!service.remote_input_paused());
+        assert!(!service.continuation_paused());
+        assert_eq!(journal_requires_recovery(&fixture.store), Ok(false));
+        fixture.assert_original_intact();
+        let rejected = fs::read_dir(fixture.store.recovery_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("auth-rejected-")
+            })
+            .unwrap();
+        assert_eq!(
+            fixture.store.read_credential_file(&rejected).unwrap(),
+            wrong
+        );
+    }
+}
+
+#[test]
+fn pending_switch_recovery_requires_its_durable_fact() {
+    let fixture = build_fixture("pending-fact-recovery", false, false);
+    let io = HookIo::new();
+    io.fail_journal_stage("committed");
+    let error = AccountSwitch::new(
+        &fixture.store,
+        &FakeProcess::new(false),
+        &FakeClock::new(1_736_000_000),
+        &io,
+    )
+    .execute(&SwitchRequest::manual("b@example.com"))
+    .unwrap_err();
+    assert!(error.recovery_needed);
+    let journal = read_journal(&fixture.store).unwrap();
+    assert_eq!(journal.str_at("stage"), Some("commit_pending"));
+    let ledger = fixture.store.data_dir().join("continuation.json");
+    let parked = ledger.with_extension("fixture");
+    fs::rename(&ledger, &parked).unwrap();
+    let mut service = Service::with_ports(Ports::headless()).with_store(fixture.store.clone());
+    assert_eq!(
+        service
+            .dispatch("recover_switch", &[])
+            .unwrap()
+            .bool_at("ok"),
+        Some(false)
+    );
+    assert!(service.remote_input_paused());
+    assert_eq!(read_journal(&fixture.store), Some(journal));
+    fs::rename(parked, ledger).unwrap();
+    assert_eq!(
+        service
+            .dispatch("recover_switch", &[])
+            .unwrap()
+            .bool_at("ok"),
+        Some(true)
+    );
+    assert!(!service.remote_input_paused());
+    assert_eq!(journal_requires_recovery(&fixture.store), Ok(false));
 }
 
 #[test]

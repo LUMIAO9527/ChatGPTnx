@@ -12,7 +12,7 @@ use nx_vault::atomic;
 use nx_vault::json::Json;
 use nx_vault::settings;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -75,6 +75,7 @@ pub enum QueryMode {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FlightKey {
     credential: String,
+    path: PathBuf,
 }
 
 pub(crate) use nx_providers::refresh_schedule::Role as Tier;
@@ -109,6 +110,7 @@ struct FlightTable {
 struct SharedQueries {
     flights: Mutex<FlightTable>,
     available: Condvar,
+    spent_grants: Mutex<HashSet<String>>,
 }
 
 fn shared_queries(store: &Store) -> Arc<SharedQueries> {
@@ -527,16 +529,16 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         mode: QueryMode,
         cancel: Option<&CancelFlag>,
     ) -> Json {
-        self.query_with_rotation(email, current, mode, cancel, &mut None)
+        self.query_with_delivery(email, current, mode, cancel, &mut None)
     }
 
-    pub(crate) fn query_with_rotation(
+    pub(crate) fn query_with_delivery(
         &self,
         email: &str,
         current: bool,
         mode: QueryMode,
         cancel: Option<&CancelFlag>,
-        rotation: &mut Option<String>,
+        delivered_credential: &mut Option<String>,
     ) -> Json {
         let now_i = self.clock.now_unix();
         let now = now_i as f64;
@@ -566,6 +568,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                     .to_json(email, now_i, false)
             }
         };
+        *delivered_credential = Some(before.clone());
         let credential_fp = match credential_fingerprint(&raw_bytes) {
             Ok(value) => value,
             Err(_) => {
@@ -609,9 +612,11 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         let mut identity_verified = false;
         let mut quota_round = None;
         let mut quota_sent_at = None;
+        let mut delivered_policy_fp = credential_fp.clone();
         let outcome: Result<Json, Failure> = (|| {
             let flight_key = FlightKey {
                 credential: credential_fp.clone(),
+                path: path.clone(),
             };
             let slot = self.foreground_slot.unwrap_or_else(|| tier.index());
             let (raw, _shared) = self.run_flight(&flight_key, slot, deadline_ms, cancel, || {
@@ -660,36 +665,34 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                         round,
                     )
                 };
-                let mut delivery_fp = before.clone();
-                let mut policy_fp = credential_fp.clone();
                 let result = (|| {
                     if !legacy_reauth {
                         match query(&before, &document.access_token) {
                             Err(failure)
                                 if has_refresh
                                     && failure.code.as_str() == Some("reauth_required") => {}
-                            other => return other,
+                            Err(failure)
+                                if failure.code.as_str() == Some("identity_mismatch")
+                                    && refresh_token(&document.document).is_some_and(|token| {
+                                        store.raw_fingerprint(&path).as_deref()
+                                            != Some(before.as_str())
+                                            && self
+                                                .state
+                                                .shared
+                                                .spent_grants
+                                                .lock()
+                                                .unwrap_or_else(|error| error.into_inner())
+                                                .contains(&nx_vault::sha256::digest_hex(
+                                                    token.as_bytes(),
+                                                ))
+                                    }) => {}
+                            other => return other.map(|value| (value, before.clone())),
                         }
                     }
-                    let (renewed, fingerprint) =
-                        self.renew_credential(&path, &before, &raw_bytes, cancel, deadline_ms)?;
-                    delivery_fp = fingerprint;
-                    policy_fp = credential_fingerprint(&renewed).map_err(|_| {
-                        Failure::code_str("credential_unreadable").with_phase(RENEWAL_PHASE)
-                    })?;
-                    let renewed = credential_document(&renewed).map_err(|_| {
-                        Failure::code_str("credential_unreadable").with_phase(RENEWAL_PHASE)
-                    })?;
-                    query(&delivery_fp, &renewed.access_token).map_err(|failure| {
-                        if failure.code.as_str() == Some("reauth_required") {
-                            failure.with_phase(RENEWAL_PHASE)
-                        } else {
-                            failure
-                        }
-                    })
+                    self.renew_credential(&path, &before, &raw_bytes, cancel, deadline_ms, round)
                 })();
                 match result {
-                    Ok(mut value) => {
+                    Ok((mut value, delivery_fp)) => {
                         value.set("quota_round", round.into());
                         value.set("delivery_fingerprint", delivery_fp.into());
                         Ok(value)
@@ -707,7 +710,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                         };
                         Err(self.record_failure(
                             email,
-                            &policy_fp,
+                            &credential_fp,
                             &failure,
                             scope,
                             self.clock.now_unix() as f64,
@@ -727,15 +730,16 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 if fingerprint != delivery_fp {
                     return Err(Failure::code_str("identity_mismatch").with_phase(RENEWAL_PHASE));
                 }
+                *delivered_credential = Some(delivery_fp.to_owned());
                 renewed = credential_document(&bytes).map_err(|_| {
                     Failure::code_str("credential_unreadable").with_phase(RENEWAL_PHASE)
                 })?;
                 let fingerprint = credential_fingerprint(&bytes).map_err(|_| {
                     Failure::code_str("credential_unreadable").with_phase(RENEWAL_PHASE)
                 })?;
+                delivered_policy_fp.clone_from(&fingerprint);
                 policy_succeeded(self.state, email, &fingerprint)
                     .map_err(|_| Failure::policy_unavailable(false))?;
-                *rotation = Some(delivery_fp.to_owned());
                 (delivery_fp.to_owned(), &renewed, fingerprint)
             } else {
                 (before.clone(), &document, credential_fp.clone())
@@ -755,7 +759,13 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                             &document.account_id,
                             deadline_ms,
                         )
-                        .map_err(|failure| failure.with_phase("usage"))?;
+                        .map_err(|failure| {
+                            if renewal && failure.code.as_str() == Some("reauth_required") {
+                                failure.with_phase(RENEWAL_PHASE)
+                            } else {
+                                failure.with_phase("usage")
+                            }
+                        })?;
                     let payload =
                         usage_payload(&usage_raw).map_err(|failure| failure.with_phase("usage"))?;
                     let mut result = normalize_usage(&payload, now_i)?;
@@ -918,7 +928,12 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 let failure = if failure.recorded {
                     failure
                 } else {
-                    self.record_failure(email, &credential_fp, &failure, scope, now)
+                    let scope = if failure.code.as_str() == Some("reauth_required") {
+                        "account"
+                    } else {
+                        scope
+                    };
+                    self.record_failure(email, &delivered_policy_fp, &failure, scope, now)
                 };
                 let still_verified = identity_verified
                     && !matches!(
@@ -927,7 +942,8 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                     )
                     && failure.code != Json::Int(401)
                     && failure.code != Json::Int(403)
-                    && self.state.store.raw_fingerprint(&path).as_deref() == Some(before.as_str());
+                    && self.state.store.raw_fingerprint(&path).as_deref()
+                        == Some(delivered_credential.as_deref().unwrap_or(&before));
                 failure.to_json(email, now_i, still_verified)
             }
         }
@@ -963,6 +979,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn renew_credential(
         &self,
         path: &Path,
@@ -970,12 +987,19 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         raw: &[u8],
         cancel: Option<&CancelFlag>,
         deadline_ms: u64,
-    ) -> Result<(Vec<u8>, String), Failure> {
+        round: i64,
+    ) -> Result<(Json, String), Failure> {
         let failure = |code| Failure::code_str(code).with_phase(RENEWAL_PHASE);
         let store = &self.state.store;
         let document = credential_document(raw).map_err(|_| failure("credential_unreadable"))?;
         let identity = crate::account_switch::credential_identity(raw)
             .map_err(|_| failure("identity_mismatch"))?;
+        let mut spent = self
+            .state
+            .shared
+            .spent_grants
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let _lock = nx_vault::exclusive_store_lock(store.snapshots_dir())
             .map_err(|_| failure("deferred"))?;
         if crate::account_switch::journal_requires_recovery(store).unwrap_or(true) {
@@ -984,6 +1008,23 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         if cancel.is_some_and(CancelFlag::is_cancelled) {
             return Err(failure("cancelled"));
         }
+        // Use the same cross-process lock as the Codex auth store. This covers
+        // the last read, server verification and replace of a live grant.
+        let _auth_lock = if store.codex_home().is_dir() {
+            let path = atomic::assert_safe_path(&store.codex_home().join("auth.lock"))
+                .map_err(|_| failure("credential_unreadable"))?;
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .map_err(|_| failure("deferred"))?;
+            lock.try_lock().map_err(|_| failure("deferred"))?;
+            Some(lock)
+        } else {
+            None
+        };
         let previous =
             fs::read(atomic::assert_safe_path(path).map_err(|_| failure("credential_unreadable"))?)
                 .map_err(|_| failure("credential_unreadable"))?;
@@ -999,9 +1040,46 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             if current.access_token == document.access_token {
                 return Err(failure("deferred"));
             }
-            return Ok((decoded, fingerprint));
+            let quota = self.primary_work(
+                &document.email,
+                path,
+                &fingerprint,
+                &current.access_token,
+                &document.account_id,
+                cancel,
+                deadline_ms,
+                round,
+            );
+            return quota.map(|value| (value, fingerprint));
         }
         let token = refresh_token(&document.document).ok_or_else(|| failure("reauth_required"))?;
+        let grant = nx_vault::sha256::digest_hex(token.as_bytes());
+        if spent.contains(&grant) {
+            return Err(failure("reauth_required"));
+        }
+        // Active auth and the DPAPI snapshot may contain the same grant.
+        // Mirror just the rotation fields into that copy if it is still ours.
+        let snapshot = store
+            .snapshot_path(&document.email)
+            .map_err(|_| failure("credential_unreadable"))?;
+        let sibling = if path == store.auth_path() {
+            snapshot.as_path()
+        } else {
+            store.auth_path()
+        };
+        let sibling_before = atomic::assert_safe_path(sibling)
+            .ok()
+            .and_then(|path| fs::read(path).ok())
+            .and_then(|bytes| {
+                let sibling_identity = crate::account_switch::credential_identity(&bytes).ok()?;
+                if sibling_identity != identity {
+                    return None;
+                }
+                let sibling_plain = nx_vault::credential::decode_credential_bytes(&bytes).ok()?;
+                let sibling_document = credential_document(&sibling_plain).ok()?;
+                (refresh_token(&sibling_document.document) == Some(token))
+                    .then_some((bytes, sibling_document.document))
+            });
         let mut updated = document.document.clone();
         let tokens = updated.get_mut("tokens").ok_or_else(|| failure("schema"))?;
         let client_id = match tokens.get("oauth_provenance") {
@@ -1031,7 +1109,12 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
             body,
         };
-        let response = self.send_request(&request, RENEWAL_PHASE, deadline_ms)?;
+        // A failed or interrupted exchange may have consumed the old grant.
+        // Other paths may reuse it only after a verified exchange leaves it current.
+        spent.insert(grant.clone());
+        let response = self
+            .send_request(&request, RENEWAL_PHASE, deadline_ms)
+            .map_err(renewal_failure)?;
         if response.status == 400 && response.body.len() <= 16 * 1024 {
             let rejected = Json::parse_bytes(&response.body).ok().is_some_and(|body| {
                 let code = body
@@ -1051,11 +1134,15 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 return Err(failure("reauth_required"));
             }
         }
-        let issued = decode_json_response(response, RENEWAL_PHASE, self.clock.now_unix())?;
+        let issued = decode_json_response(response, RENEWAL_PHASE, self.clock.now_unix())
+            .map_err(renewal_failure)?;
+        let rotated_grant = issued
+            .str_at("refresh_token")
+            .is_some_and(|next| next != token && !next.trim().is_empty());
         let access = issued
             .str_at("access_token")
             .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic()))
-            .ok_or_else(|| failure("schema"))?;
+            .ok_or_else(|| failure("reauth_required"))?;
         tokens.set("access_token", access.into());
         for key in ["id_token", "refresh_token"] {
             if let Some(value) = issued.str_at(key).filter(|value| !value.trim().is_empty()) {
@@ -1081,17 +1168,68 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         {
             return Err(failure("identity_mismatch"));
         }
-        let replacement = if path == store.auth_path() {
-            plain.clone()
-        } else {
-            nx_vault::credential::encode_credential_bytes(&plain)
-                .map_err(|_| failure("credential_unreadable"))?
+        // The OAuth response can omit its ID token. Prove the new access
+        // token's account/workspace independently before any write.
+        let quota = self
+            .primary_work(
+                &document.email,
+                path,
+                before,
+                access,
+                &document.account_id,
+                None,
+                deadline_ms,
+                round,
+            )
+            .map_err(renewal_failure)?;
+        let publish = |path: &Path, previous: &[u8], plain: Vec<u8>| {
+            let replacement = if path == store.auth_path() {
+                plain
+            } else {
+                nx_vault::credential::encode_credential_bytes(&plain)
+                    .map_err(|_| failure("credential_unreadable"))?
+            };
+            crate::account_switch::publish_credential_rotation(path, previous, &replacement)
+                .map_err(|_| failure("credential_unreadable"))?;
+            Ok(nx_vault::sha256::digest_hex(&replacement))
         };
-        // Complete persistence even if the view was closed while the server
-        // was rotating the grant. The refresh token may already be spent.
-        crate::account_switch::publish_credential_rotation(path, &previous, &replacement)
-            .map_err(|_| failure("credential_unreadable"))?;
-        Ok((plain, nx_vault::sha256::digest_hex(&replacement)))
+        let fingerprint = publish(path, &previous, plain)?;
+        if let Some((previous, mut sibling_document)) = sibling_before {
+            let sibling_fp = credential_fingerprint(&previous).ok();
+            let mirror = (|| {
+                let tokens = sibling_document
+                    .get_mut("tokens")
+                    .ok_or_else(|| failure("schema"))?;
+                tokens.set("access_token", access.into());
+                for key in ["id_token", "refresh_token"] {
+                    if let Some(value) = issued.str_at(key).filter(|value| !value.trim().is_empty())
+                    {
+                        tokens.set(key, value.into());
+                    }
+                }
+                if let Some(refresh) = updated.get("last_refresh") {
+                    sibling_document.set("last_refresh", refresh.clone());
+                }
+                let plain = sibling_document.to_bytes().map_err(|_| failure("schema"))?;
+                publish(sibling, &previous, plain)
+            })();
+            if mirror.is_err() {
+                if let Some(sibling_fp) = sibling_fp {
+                    // Keep the stale copy paused even after a process restart.
+                    self.record_failure(
+                        &document.email,
+                        &sibling_fp,
+                        &failure("reauth_required"),
+                        "account",
+                        self.clock.now_unix() as f64,
+                    );
+                }
+            }
+        }
+        if !rotated_grant {
+            spent.remove(&grant);
+        }
+        Ok((quota, fingerprint))
     }
 
     fn primary_work(
@@ -2627,6 +2765,16 @@ fn refresh_token(document: &Json) -> Option<&str> {
         .get_path(&["tokens", "refresh_token"])
         .and_then(Json::as_str)
         .filter(|value| !value.trim().is_empty())
+}
+
+fn renewal_failure(mut failure: Failure) -> Failure {
+    if !matches!(
+        failure.code.as_str(),
+        Some("identity_mismatch" | "cancelled" | "deferred")
+    ) {
+        failure.code = "reauth_required".into();
+    }
+    failure.with_phase(RENEWAL_PHASE)
 }
 
 fn legacy_reauth(status: &PolicyStatus, credential: &[u8]) -> bool {

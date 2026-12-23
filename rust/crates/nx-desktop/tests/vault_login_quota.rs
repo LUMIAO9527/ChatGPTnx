@@ -2135,14 +2135,14 @@ fn quota_renews_expired_access_and_retries_with_the_rotated_grant() {
 }
 
 #[test]
-fn quota_distinguishes_oauth_denial_from_temporary_refresh_failure() {
+fn quota_refresh_denial_and_service_failure_both_deliver_a_relogin_prompt() {
     for (status, body, expected) in [
         (
             400,
             r#"{"error":"invalid_grant"}"#,
             Json::from("reauth_required"),
         ),
-        (503, "{}", Json::Int(503)),
+        (503, "{}", Json::from("reauth_required")),
     ] {
         let dir = TestDir::new("quota-rotation-error");
         let email = "quota@example.invalid";
@@ -2154,8 +2154,51 @@ fn quota_distinguishes_oauth_denial_from_temporary_refresh_failure() {
         let net = QuotaNet::new(&http, &clock, &state);
         let result = net.query(email, true, QueryMode::Preflight, None);
         assert_eq!(result.get("error_code"), Some(&expected));
+        assert_eq!(result.bool_at("paused"), Some(true));
         assert_eq!(store.read_live_raw().unwrap(), original);
         assert_eq!(http.count(), 2);
+    }
+}
+
+#[test]
+fn quota_rejected_renewal_keeps_both_credential_files_intact() {
+    for wrong_workspace in [false, true] {
+        let dir = TestDir::new("quota-rotation-unverified");
+        let email = "quota@example.invalid";
+        let (store, state, clock) = quota_setup(&dir, email, true);
+        let before = store.read_live_raw().unwrap();
+        let snapshot = store.snapshot_path(email).unwrap();
+        let saved_snapshot = fs::read(&snapshot).unwrap();
+        let http = ScriptedHttp::default();
+        http.push(response(401, b"{}"));
+        http.push_json(
+            200,
+            &Json::object([
+                ("access_token", "renewed-access-fixture".into()),
+                ("refresh_token", "renewed-refresh-fixture".into()),
+            ]),
+        );
+        if wrong_workspace {
+            http.push_json(
+                200,
+                &usage_body(email, "other-workspace", clock.now_unix(), 0.0, 20_000),
+            );
+        } else {
+            http.push(response(401, b"{}"));
+        }
+        let result =
+            QuotaNet::new(&http, &clock, &state).query(email, true, QueryMode::Preflight, None);
+        assert_eq!(
+            result.str_at("error_code"),
+            Some(if wrong_workspace {
+                "identity_mismatch"
+            } else {
+                "reauth_required"
+            })
+        );
+        assert_eq!(http.count(), 3);
+        assert_eq!(store.read_live_raw().unwrap(), before);
+        assert_eq!(fs::read(snapshot).unwrap(), saved_snapshot);
     }
 }
 
@@ -2341,10 +2384,10 @@ fn release_http(http: &BlockingHttp) {
 }
 
 #[test]
-fn quota_concurrent_queries_send_only_one_refresh_grant() {
+fn quota_concurrent_live_and_snapshot_queries_send_only_one_refresh_grant() {
     let dir = TestDir::new("quota-rotation-coalesced");
     let email = "quota@example.invalid";
-    let (_, state, _) = quota_setup(&dir, email, true);
+    let (store, state, _) = quota_setup(&dir, email, true);
     let clock = SyncClock::new(1_700_000_000);
     let renewal = Arc::new(blocking_http(response_json(
         200,
@@ -2369,9 +2412,10 @@ fn quota_concurrent_queries_send_only_one_refresh_grant() {
         }
     });
     std::thread::scope(|scope| {
-        let query =
-            || QuotaNet::new(&http, &clock, &state).query(email, true, QueryMode::Preflight, None);
-        let first = scope.spawn(query);
+        let query = |current| {
+            QuotaNet::new(&http, &clock, &state).query(email, current, QueryMode::Preflight, None)
+        };
+        let first = scope.spawn(move || query(true));
         let (lock, cond) = &*renewal.started;
         let guard = lock.lock().unwrap();
         let (guard, _) = cond
@@ -2379,12 +2423,16 @@ fn quota_concurrent_queries_send_only_one_refresh_grant() {
             .unwrap();
         assert!(*guard);
         drop(guard);
-        let second = scope.spawn(query);
+        let second = scope.spawn(move || query(false));
         release_http(&renewal);
         assert_eq!(first.join().unwrap().bool_at("ok"), Some(true));
         assert_eq!(second.join().unwrap().bool_at("ok"), Some(true));
     });
     assert_eq!(renewal.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        store.read_live_raw().unwrap(),
+        store.read_snapshot(email).unwrap()
+    );
 }
 
 #[test]

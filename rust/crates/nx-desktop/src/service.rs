@@ -3274,6 +3274,19 @@ impl Service {
             &*self.ports.clock,
             &request,
             &|stage| self.show_switch_notice(SwitchNotice::Stage(stage)),
+            &|identity, raw| {
+                self.quota_state.as_ref().is_some_and(|state| {
+                    crate::quota_net::QuotaNet::new(&*self.ports.http, &*self.ports.clock, state)
+                        .verify_candidate(
+                            &identity.email,
+                            &identity.account_id,
+                            raw,
+                            &crate::login::CancelFlag::new(),
+                        )
+                        .bool_at("identity_verified")
+                        == Some(true)
+                })
+            },
         );
         self.switching = false;
         drop(blur);
