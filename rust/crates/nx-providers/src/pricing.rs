@@ -177,6 +177,8 @@ pub struct Estimate {
     pub table_version: &'static str,
     pub api_equivalent: Option<Money>,
     pub coverage: Coverage,
+    /// Models with no matching price or a known nonzero token class without a rate.
+    pub unpriced_models: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +211,7 @@ fn estimate_records<'a>(
     };
     let mut amount = 0_i128;
     let mut complete_zero = false;
+    let mut unpriced_models = std::collections::BTreeSet::new();
     for record in usage {
         if record.currency != currency {
             return Err(EstimateError::CurrencyMismatch);
@@ -217,6 +220,7 @@ fn estimate_records<'a>(
         let matched = lookup(record);
         if matched.is_none() {
             coverage.unmatched_records += 1;
+            unpriced_models.insert(record.model.clone());
         }
         let rates = matched.map_or([None; 8], |rate| rate.per_million.values());
         complete_zero |= matched.is_some() && counts == [Some(0); 8];
@@ -232,6 +236,8 @@ fn estimate_records<'a>(
                     .checked_mul(i128::from(count))
                     .ok_or(EstimateError::Overflow)?;
                 amount = amount.checked_add(part).ok_or(EstimateError::Overflow)?;
+            } else if count > 0 {
+                unpriced_models.insert(record.model.clone());
             }
         }
     }
@@ -243,6 +249,7 @@ fn estimate_records<'a>(
             amount: Decimal(amount),
         }),
         coverage,
+        unpriced_models: unpriced_models.into_iter().collect(),
     })
 }
 

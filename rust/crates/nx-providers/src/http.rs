@@ -243,7 +243,7 @@ mod windows {
         get_at(route, token, route.host, 443, SECURE)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-loopback"))]
     pub(crate) fn get_loopback(route: &Route, token: &str, port: u16) -> Result<Response, Status> {
         get_at(route, token, "127.0.0.1", port, 0)
     }
@@ -373,5 +373,5 @@ mod windows {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(any(test, feature = "test-loopback"), windows))]
 pub(crate) use windows::get_loopback;

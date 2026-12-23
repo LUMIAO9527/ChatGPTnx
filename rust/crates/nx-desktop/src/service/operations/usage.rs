@@ -92,6 +92,7 @@ impl Service {
             return;
         }
         self.extra.last_discovery = Some(now);
+        self.poll_provider_billing();
         let (Some(store), Some(home)) = (self.store.as_ref(), self.ports.process.usage_home())
         else {
             return;

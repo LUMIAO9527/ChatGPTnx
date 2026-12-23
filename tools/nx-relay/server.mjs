@@ -38,7 +38,7 @@ for (const name of [...assets.keys()].sort()) {
   const bytes = assets.get(name).toString('latin1').replaceAll('\r\n', '\n');
   source.update(name + '\0').update(bytes, 'latin1').update('\0');
 }
-const complete = source.digest('hex') === 'fe29ecb4b978ba3d8f3a70a2c37ef698618123677cc5741f276e37bbe102e885';
+const complete = source.digest('hex') === '26681a393b3fb97e578a5cb25fa19e6839e73d543c7d18c0dad1fa47e9a85070';
 // One digest per asset generation. The page asks for `?v=` and gets its own
 // build injected here, so a phone cannot keep executing stale modules.
 const version = createHash('sha256')
@@ -368,7 +368,7 @@ async function request(req, res) {
     const post = req.method === 'POST';
     check(
       post
-        ? ['v2/pair', 'v2/accounts/switch', 'v2/resume/toggle'].includes(path)
+        ? ['v2/pair', 'v2/accounts/switch', 'v2/resume/toggle', 'v2/providers/refresh'].includes(path)
         : req.method === 'GET' && ['v2/session', 'v2/status'].includes(path),
     );
     let box = req.headers['x-nx-box'];

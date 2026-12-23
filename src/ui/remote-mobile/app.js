@@ -34,7 +34,7 @@ function note(message,persistent=false){
 }
 const theme=matchMedia('(prefers-color-scheme: dark)');
 (theme.onchange=()=>document.documentElement.dataset.appearance=theme.matches?'dark':'light')();
-let session,ws,online=false,writing=false,switching=false,retry,ping,last;
+let session,ws,online=false,writing=false,switching=false,retry,ping,last,billingTimer;
 async function api(path,data){
   const epoch=generation;
   try{return await fetchApi(path,data)}
@@ -72,6 +72,9 @@ function status(s){
   win.suspend(switching||s.switching.active);
   last=s;
   render(s,online&&session.write&&!writing,post,refreshStatus);
+  clearTimeout(billingTimer);
+  if(online&&s.provider_accounts?.some(row=>row.refreshing))
+    billingTimer=setTimeout(refreshStatus,1500);
 }
 function route(){return directLabel()||{relay:'云中继',tailscale:'私网',wifi:'局域网'}[session?.route]}
 async function refreshStatus(){
@@ -89,7 +92,9 @@ async function post(path,data){
   try{
     const r=await api(path,data);
     if(epoch!==generation)throw Error('操作结果待核实');
-    note(r.error||(!r.ok?'操作未完成':data.id?r.alreadyCurrent?'已是当前账号':'已受理切换':'接续设置已更新'));
+    if(path==='providers/refresh'){
+      if(!r.ok)note(r.error==='busy'?'正在刷新其他账号，请稍后重试':'刷新未完成');
+    }else note(r.error||(!r.ok?'操作未完成':data.id?r.alreadyCurrent?'已是当前账号':'已受理切换':'接续设置已更新'));
   }catch(e){if(epoch===generation)note(relay?'操作结果待核实，请在电脑上确认':e.message)}
   switching=writing=false;
   if(epoch!==generation){if(last&&session)status(last);return}
