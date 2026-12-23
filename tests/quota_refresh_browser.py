@@ -71,6 +71,125 @@ def check(browser, theme, output):
         page.close()
 
 
+def check_full_refresh_and_switch(browser, theme, output):
+    page = browser.new_page(viewport={'width': 500, 'height': 760},
+                            color_scheme=theme, reduced_motion='reduce')
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    try:
+        html = panel(demo=True).replace('<head>', '''<head><script>
+          window.chrome ??= {};
+          window.chrome.webview = new EventTarget();
+        </script>''', 1)
+        page.set_content(html)
+        page.evaluate('NXPreviewReady')
+        page.evaluate('''async theme=>{
+          const call=NXDemo.call;
+          const clock=Math.floor(Date.now()/1000);
+          window.fixture={completed:0,refreshes:0,operation:null,ready:false,switches:0,seen:[]};
+          window.stages=['正在核验目标账号凭据…','正在停止客户端…','正在保存当前账号凭据…',
+            '正在更换账号凭据…','正在核验新账号凭据…','正在重启客户端…','账号已切换'];
+          window.sendStage=(text,{start=false,active=true,tone='progress'}={})=>
+            chrome.webview.dispatchEvent(new MessageEvent('message',{
+              data:{event:'switch_notice',text,start,active,tone}
+            }));
+          new MutationObserver(()=>{
+            const node=document.querySelector('.status-notification .status-text');
+            if(node&&fixture.seen.at(-1)!==node.textContent)
+              fixture.seen.push(node.textContent);
+          }).observe(document.querySelector('#app'),{subtree:true,childList:true,characterData:true});
+          NXDemo.call=async(method,...args)=>{
+            if(method==='refresh'){
+              fixture.refreshes++;
+              fixture.operation='refresh-1';
+              return {ok:true,operation_id:'refresh-1'};
+            }
+            if(method==='switch'){
+              fixture.switches++;
+              sendStage('正在准备切换账号…',{start:true});
+              await new Promise(resolve=>fixture.completeSwitch=resolve);
+              return {ok:true};
+            }
+            const value=await call(method,...args);
+            if(method!=='get_data')return value;
+            const {completed,operation,ready}=fixture;
+            return {...value,
+              operation:operation?{id:operation,kind:'refresh',phase:`正在刷新额度 ${completed}/5`,completed,total:5}:null,
+              last_result:ready?{id:'refresh-1',kind:'refresh',ok:true,completed:5,failed:0}:null,
+              accounts:value.accounts.map((a,i)=>ready||i<2?{...a,ok:true,error_code:null}:
+                {...a,ok:false,plan:'unknown',windows:[],fetched_at:null,
+                 error_code:i===2?'network':null,quota_pending:!!operation})
+            };
+          };
+          await NXPreview.appearance(theme);
+          await NXPreview.refresh();
+        }''', theme)
+        roster = page.locator('.account-list')
+        assert roster.get_by_text('—', exact=True).count() >= 2
+        expect(roster.get_by_text('额度暂不可用')).to_have_count(0)
+        page.get_by_role('button', name='查看全部账号额度').click()
+        rows = page.locator('.quota-overview-row')
+        expect(rows).to_have_count(5)
+        expect(rows.get_by_text('—', exact=True)).to_have_count(3)
+        expect(rows.get_by_text('额度暂不可用')).to_have_count(0)
+        page.locator('.sheet [data-action="back"]').click()
+        page.get_by_role('button', name='刷新全部额度').click()
+        expect(page.locator('.refresh-status')).to_contain_text('0/5')
+        page.evaluate('async()=>{fixture.completed=3;await NXPreview.refresh()}')
+        expect(page.locator('.refresh-status')).to_contain_text('3/5')
+        assert page.evaluate('fixture.refreshes') == 1
+        expect(roster.get_by_text('刷新中…', exact=True)).to_have_count(3)
+        page.evaluate('''async()=>{
+          Object.assign(fixture,{completed:5,operation:null,ready:true});
+          await NXPreview.refresh();
+          await NXPreview.open(new URLSearchParams('open=quota-overview'));
+        }''')
+        expect(rows).to_have_count(5)
+        expect(rows.locator('.quota-overview-window strong')).to_have_count(9)
+        expect(rows.get_by_text('刷新中…', exact=True)).to_have_count(0)
+        expect(page.locator('.refresh-status')).not_to_contain_text('刷新中')
+
+        page.evaluate('''()=>{
+          fixture.seen=[];
+          sendStage('正在准备自动接力…',{start:true});
+          sendStage(stages[0]);
+          sendStage(stages[1]);
+          sendStage(stages[2]);
+        }''')
+        status = page.locator('.status-notification .status-text')
+        expect(status).to_have_text('正在保存当前账号凭据…')
+        page.locator('#app').screenshot(path=output / f'accounts-switch-{theme}.png')
+        page.evaluate('''()=>{
+          for(const text of stages.slice(3,-1))sendStage(text);
+          sendStage(stages.at(-1),{active:false,tone:'success'});
+          sendStage('账号已切换，正在接续任务…',{active:false});
+          sendStage('任务已接续',{active:false,tone:'success'});
+        }''')
+        page.wait_for_function("fixture.seen.includes('任务已接续')", timeout=12000)
+        assert page.evaluate('fixture.seen') == page.evaluate(
+            "['正在准备自动接力…',...stages,'账号已切换，正在接续任务…','任务已接续']")
+
+        page.evaluate("NXPreview.open(new URLSearchParams('open=confirm'))")
+        page.get_by_role('button', name='确认切换').click()
+        expect(status).to_have_text('正在准备切换账号…')
+        expect(page.get_by_role('button', name='确认切换')).to_be_disabled()
+        page.evaluate('''()=>{
+          fixture.seen=['正在准备切换账号…'];
+          for(const text of stages.slice(0,-1))sendStage(text);
+        }''')
+        expect(status).to_have_text('正在重启客户端…', timeout=5000)
+        page.locator('#app').screenshot(path=output / f'manual-switch-{theme}.png')
+        page.evaluate("""()=>{
+          sendStage(stages.at(-1),{active:false,tone:'success'});fixture.completeSwitch();
+        }""")
+        expect(status).to_have_text('账号已切换')
+        assert page.evaluate('fixture.seen') == page.evaluate("['正在准备切换账号…',...stages]")
+        assert page.evaluate('fixture.switches') == 1
+        assert not errors, errors
+    finally:
+        page.close()
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--browser', type=Path, required=True)
@@ -81,3 +200,5 @@ if __name__ == '__main__':
         for appearance in ('light', 'dark'):
             check(browser, appearance, args.output)
             print(f'{appearance} quota refresh checks passed')
+            check_full_refresh_and_switch(browser, appearance, args.output)
+            print(f'{appearance} full refresh and switch stage checks passed')

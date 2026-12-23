@@ -69,6 +69,8 @@
     return [...bytes].map(b=>b.toString(16).padStart(2,'0')).join('').replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/,'$1-$2-$3-$4-$5');
   }
   let notification=null,notificationTimer=null,activeStatusKey='',lastAnnouncedStatus='';
+  let switchNotice=null,switchNoticeTimer=null,switchInProgress=false;
+  const pendingSwitchNotices=[];
   let sequence=0,bridgeId=0,refreshId=null;
   const dismissed=new Set();
   function dismiss(key){
@@ -107,6 +109,7 @@
   }
   function selectStatus(surface){
     if(bridgeError)return {key:'bridge:'+bridgeId,bar:statusBar({text:'本地连接中断 · 点击重新连接',tone:'warning',action:'refresh-state'})};
+    if(switchNotice)return {key:switchNotice.key,bar:statusBar(switchNotice)};
     const op=data.operation;
     if(surface===home&&surface.querySelector('.refresh-status')&&
        (op?.kind==='refresh'||controlOperation?.method==='refresh'))return null;
@@ -118,6 +121,35 @@
     if(contextual)return {key:op?'operation:'+op.id:'flow:'+(data.login?.id||navigation.ticket()+':'+(data.login_progress?.status||data.add_login_status||data.pending||'')),bar:contextual};
     if(!['error','resume'].includes(ui.page))return notice();
   }
+
+  function advanceSwitchNotice() {
+    switchNoticeTimer=null;
+    const next=pendingSwitchNotices.shift();
+    if(next){
+      switchNotice=next;
+      switchNoticeTimer=setTimeout(advanceSwitchNotice,next.active?350:pendingSwitchNotices.length?650:3000);
+    }else if(!switchNotice?.active){
+      switchNotice=null;
+    }
+    paintNotifications();
+  }
+
+  window.chrome?.webview?.addEventListener('message',({data:event})=>{
+    if(event?.event!=='switch_notice'||typeof event.text!=='string'||
+       !['progress','success','warning'].includes(event.tone))return;
+    switchInProgress=event.active===true;
+    if(event.start){
+      clearTimeout(switchNoticeTimer);
+      switchNoticeTimer=null;
+      pendingSwitchNotices.length=0;
+    }else if(switchNotice&&!switchNotice.active&&!pendingSwitchNotices.length){
+      clearTimeout(switchNoticeTimer);
+      switchNoticeTimer=null;
+    }
+    pendingSwitchNotices.push({key:'switch-notice:'+(++sequence),text:event.text,tone:event.tone,active:switchInProgress});
+    if(switchNoticeTimer===null)advanceSwitchNotice();
+    render();
+  });
   function paintNotifications() {
     const surface=ui.page&&!sheet.hidden?sheet:home;
     const event=selectStatus(surface);
@@ -138,7 +170,7 @@
   const current = () => data.accounts.find(a=>a.email===data.current);
   const hotkey = raw => data.hotkeys?.find(item=>item.email===raw) || {};
   const hotkeyLabel = value => value ? value.split('+').map(part=>part==='ctrl'?'Ctrl':part[0].toUpperCase()+part.slice(1)).join(' + ') : '设置快捷键';
-  const busy = () => acting || !!data.operation || !!data.switching;
+  const busy = () => acting || switchInProgress || !!data.operation || !!data.switching;
   const disabled = () => busy() ? 'disabled' : '';
   const valid = a => displayWindows(a).length>0 && Number.isFinite(a.fetched_at) && a.fetched_at>=0 && a.fetched_at<=now()+60 && displayWindows(a).every(w=>w.resets_at>now());
   const duration = w => w.duration_mins || ({'5h':300,'周':10080}[w.label] || w.label);
@@ -168,18 +200,18 @@
   const dateTime=ts=>new Date(ts*1000).toLocaleString('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
   function quotaFailure(a) {
     const code=a?.error_code;
+    if(a?.quota_pending)return {title:'刷新中…',detail:''};
     if(code==='query_policy_unavailable')return {title:'查询保护暂不可用',detail:'检查目录权限后，点击恢复查询',action:'retry-query',label:'恢复查询'};
     if(code==='reauth_required'||code===401)return {title:'登录需要恢复',detail:'重新登录后更新额度',action:'reauth',label:'重新登录'};
     if(code==='tls_certificate')return {title:'服务器证书校验失败',detail:'请检查系统时间和网络',action:'refresh-one',label:'重试'};
     if(a?.quota_failures!=null)return {title:quotaStatus(a)||'等待更新',detail:a.quota_failures>=3?'请稍后重新查询':'等待下一次查询',action:'refresh-one',label:'重试'};
     if(code===403)return {title:'查询已暂停',detail:'服务拒绝访问；确认权限恢复后再试',action:'retry-query',label:'恢复查询'};
     if(code==='schema')return {title:'额度数据格式无法识别',detail:a.retry_at>now()?`下次查询：${dateTime(a.retry_at)}`:'请重新查询额度'};
-    if(a?.retry_at>now())return {title:code===429?'请求过频，已暂停':'连接异常，稍后再试',detail:`下次查询：${dateTime(a.retry_at)}`};
+    if(code===429&&a.retry_at>now())return {title:'请求过频，已暂停',detail:`下次查询：${dateTime(a.retry_at)}`};
     if(code===-32603||code==='-32603')return {title:'查询暂未完成',detail:'查询服务暂时不可用',action:'refresh-one',label:'重试'};
     if(code===-32601||code==='-32601')return {title:'暂不支持额度查询',detail:'请检查桌面端版本'};
-    if(code==='timeout')return {title:'查询超时',detail:'请稍后重试',action:'refresh-one',label:'重试'};
     if(code==='missing_snapshot')return {title:'登录快照缺失',detail:'重新登录以恢复凭据',action:'reauth',label:'重新登录'};
-    return {title:'额度暂不可用',detail:failure(a,'额度查询失败'),action:'refresh-one',label:'重试'};
+    return {title:'—',detail:'',action:'refresh-one',label:'刷新'};
   }
   function bars(a,retry=false) {
     const windows=displayWindows(a);
@@ -215,7 +247,7 @@
   }
   function footer() {
     const refreshing=data.operation?.kind==='refresh'||controlOperation?.method==='refresh';
-    const progress=data.operation?.phase==='准备中'?'准备中…':'刷新中…';
+    const progress=data.operation?.total?esc(data.operation.phase):data.operation?.phase==='准备中'?'准备中…':'刷新中…';
     return `<footer data-action-rail class="footer slim">${actionButton({content:icon('refresh',refreshing?'spinner':'')+`<span aria-live="polite">${refreshing?progress:age(data.updated)}</span>`,action:'refresh',label:'刷新全部额度',className:'refresh-status',attrs:disabled()})}${actionButton({content:icon('plus')+'添加账号',action:'add',className:'add',attrs:disabled()})}</footer>`;
   }
   const quotaValue=(a,minutes)=>remainingFor(a,minutes) ?? -1;
@@ -869,8 +901,9 @@
       if(result&&data.operation?.id!==refreshId){
         refreshId=null;
         if(!result.ok)dismiss('error:'+result.id);
-        if(!result.quota_waiting)notify(result.ok?'账号状态已刷新':failure(data.last_error?.id===result.id?data.last_error:result,'刷新失败'),
-          {key:'result:'+result.id,tone:result.ok?'success':'error',duration:4000});
+        if(!result.quota_waiting)notify(result.failed&&result.completed?`刷新完成 · ${result.failed}/${result.completed} 个账号未更新`:
+          result.ok?'账号状态已刷新':failure(data.last_error?.id===result.id?data.last_error:result,'刷新失败'),
+          {key:'result:'+result.id,tone:result.failed&&result.ok?'warning':result.ok?'success':'error',duration:4000});
       }
       applyAppearance(data.settings.appearance);
       let extraChanged=false;

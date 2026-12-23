@@ -35,6 +35,7 @@ enum Reply {
     Status(u16, &'static str),
     TruncatedStatus(u16, &'static str),
     Block,
+    Wait(Arc<std::sync::atomic::AtomicBool>),
 }
 
 type Script = HashMap<String, VecDeque<Reply>>;
@@ -146,6 +147,12 @@ fn serve(
         .get_mut(&key)
         .and_then(VecDeque::pop_front)
         .unwrap_or(Reply::Quota);
+    if let Reply::Wait(ready) = &action {
+        let deadline = at + Duration::from_secs(5);
+        while !ready.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     let (status, extra, body) = match action {
         Reply::Drop => return,
         Reply::Block => {
@@ -157,7 +164,7 @@ fn serve(
             let _ = write!(socket, "HTTP/1.1 {code} Fixture\r\n{headers}Connection: close\r\nContent-Length: 50\r\n\r\n{{");
             return;
         }
-        Reply::Quota => (
+        Reply::Quota | Reply::Wait(_) => (
             200,
             "",
             response(&format!("{key}@example.invalid"), &key, reset),
@@ -502,6 +509,158 @@ fn quota_schedule_low_budget_and_errors_leave_promoted_accounts_eligible() {
     f.clock.set_monotonic(600_000);
     http.push_response(success);
     assert_eq!(query(Tier::Pool).bool_at("ok"), Some(true));
+}
+
+#[test]
+fn quota_schedule_manual_refresh_tracks_every_account_with_exhausted_pool_budget() {
+    let accounts = [
+        ACTIVE,
+        NEXT,
+        POOL,
+        OTHER,
+        "five@example.invalid",
+        "six@example.invalid",
+        "seven@example.invalid",
+        "eight@example.invalid",
+    ];
+    let mut f = Fixture::new(&accounts);
+    let now = f.clock.now_unix();
+    for email in accounts {
+        cache_pool(&mut f, email, now + 600);
+    }
+    let state = f.bridge.service().quota_state.as_ref().unwrap();
+    let http = FakeHttp::new();
+    let low = QuotaNet::new(&http, &f.clock, state).scheduled(RefreshContext {
+        tier: Tier::Pool,
+        trigger: "test",
+        recovering: false,
+    });
+    for _ in 0..5 {
+        http.push_response(HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: response(ACTIVE, "active", now + 600).into_bytes(),
+        });
+        assert_eq!(
+            low.query(ACTIVE, true, QueryMode::Preflight, None)
+                .bool_at("ok"),
+            Some(true)
+        );
+    }
+    assert!(state.low_ready_at(0) > 0);
+    let finish_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    f.server.set("active", [Reply::Wait(finish_active.clone())]);
+    let response = f.call("refresh", vec![]);
+    let id = response
+        .get_path(&["result", "operation_id"])
+        .and_then(Json::as_str)
+        .unwrap_or_else(|| panic!("{response:?}"));
+    assert_eq!(
+        f.bridge
+            .service()
+            .extra
+            .operation
+            .as_ref()
+            .unwrap()
+            .int_at("total"),
+        Some(8)
+    );
+    assert_eq!(f.row(OTHER).bool_at("quota_pending"), Some(true));
+    f.until(|f| {
+        f.bridge
+            .service()
+            .extra
+            .operation
+            .as_ref()
+            .and_then(|op| op.int_at("completed"))
+            == Some(7)
+    });
+    assert_eq!(f.server.sent("active"), 1);
+    assert_eq!(f.row(ACTIVE).bool_at("quota_pending"), Some(true));
+    assert_eq!(f.row(OTHER).bool_at("quota_pending"), None);
+    let repeated = f.call("refresh", vec![]);
+    assert_eq!(
+        repeated
+            .get_path(&["result", "operation_id"])
+            .and_then(Json::as_str),
+        Some(id)
+    );
+    finish_active.store(true, std::sync::atomic::Ordering::Release);
+    f.until(|f| f.bridge.service().extra.operation.is_none());
+    for email in accounts {
+        assert_eq!(f.row(email).bool_at("ok"), Some(true), "{email}");
+        assert_eq!(f.server.sent(email.split_once('@').unwrap().0), 1);
+    }
+    let result = f.bridge.service().extra.result.as_ref().unwrap();
+    assert_eq!(result.str_at("id"), Some(id));
+    assert_eq!(result.int_at("completed"), Some(8));
+    assert_eq!(result.int_at("failed"), Some(0));
+    assert!(
+        f.bridge
+            .service()
+            .quota_state
+            .as_ref()
+            .unwrap()
+            .low_ready_at(8_000)
+            > 8_000
+    );
+}
+
+#[test]
+fn quota_schedule_reads_legacy_cache_after_restart_and_replaces_it_only_with_real_quota() {
+    let mut f = Fixture::new(&[ACTIVE, POOL, OTHER]);
+    let now = f.clock.now_unix();
+    let mut legacy = state_row(POOL, now - 30, now + 600);
+    legacy.set("email", POOL.to_uppercase().into());
+    legacy.set("fetched_at", Json::Float(now as f64 - 30.5));
+    legacy.set("ok", true.into());
+    legacy.set("plan", "plus".into());
+    legacy.set("quota_credential", "legacy-unverified".into());
+    let mut mismatch = legacy.clone();
+    mismatch.set("email", OTHER.into());
+    mismatch.set("identity_key", "different-account".into());
+    super::super::update_state(&f.store, |state| {
+        state.set(
+            "cache",
+            Json::object([("accounts", Json::Array(vec![legacy.clone(), mismatch]))]),
+        );
+        Ok(())
+    })
+    .unwrap();
+    let check_display = |row: Json| {
+        assert_eq!(row.bool_at("quota_legacy"), Some(true));
+        assert_eq!(row.bool_at("ok"), Some(false));
+        assert_eq!(row.get("windows"), legacy.get("windows"));
+        assert_eq!(row.get("quota_credential"), None);
+        assert!(!AccountQuota::from_json(&row)
+            .unwrap()
+            .paid_target(now as f64));
+    };
+    check_display(f.row(POOL));
+    assert_eq!(
+        f.row(OTHER)
+            .get("windows")
+            .and_then(Json::as_array)
+            .unwrap()
+            .len(),
+        0
+    );
+    let failure = Json::object([
+        ("email", POOL.into()),
+        ("attempted_at", now.into()),
+        ("ok", false.into()),
+        ("error_code", "network".into()),
+        ("request_sent", true.into()),
+    ]);
+    f.bridge.service_mut().record_quota(&f.store, POOL, failure);
+    check_display(f.row(POOL));
+    f.bridge.service_mut().quota_results.clear();
+    check_display(f.row(POOL));
+    cache_pool(&mut f, POOL, now + 700);
+    let updated = f.row(POOL);
+    assert_eq!(updated.bool_at("quota_legacy"), None);
+    assert_eq!(updated.bool_at("ok"), Some(true));
+    assert_ne!(updated.get("windows"), legacy.get("windows"));
 }
 
 #[test]

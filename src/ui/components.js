@@ -168,7 +168,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     const label=accountName(account);
     return `${avatar(account)}<span class="account-choice-copy"><span class="account-title"><strong title="${esc(label)}">${esc(label)}</strong>${showCurrent&&account.email===currentEmail?'<span class="current-chip">当前</span>':''}</span><span class="account-secondary"><span class="account-plan">${esc(planLabel(account.plan))}</span><span class="choice-quotas">${quotaSummary(account)}</span></span></span>`;
   }
-  const readableQuota = account => account?.ok === true ||
+  const readableQuota = account => account?.ok === true || account?.quota_legacy === true ||
     ['network','timeout','cancelled','schema','response_too_large',429,408,'-32603',-32603,'query_policy_unavailable'].includes(account?.error_code) ||
     (Number.isInteger(account?.error_code) && account.error_code>=500 && account.error_code<=599);
   const displayWindows = account => readableQuota(account) && Array.isArray(account?.windows) &&
@@ -182,12 +182,16 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     const stamp=account?.fetched_at;
     const last=(account?.quota_retained||expired)&&Number.isFinite(stamp)&&stamp>0
       ?`上次更新 ${new Date(stamp*1000).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hourCycle:'h23'})}`:'';
-    return [failures>=3?'额度更新连续失败':failures!=null&&!account.quota_retained?'等待更新':'',last].filter(Boolean).join(' · ');
+    const state=account?.quota_pending?'刷新中…':failures>=3?'额度更新连续失败':
+      failures>0&&!account.quota_retained?'等待更新':account?.quota_legacy?'缓存额度':'';
+    return [state,last].filter(Boolean).join(' · ');
   };
+  const quotaPlaceholder = account => quotaStatus(account) ||
+    (['reauth_required','missing_snapshot',401].includes(account?.error_code)?'需要重新登录':'—');
   const quotaSummary = account => {
     const windows=displayWindows(account);
     return windows.length ? windows.slice(0,2).map(w=>`<span class="${historicalWindow(w)?'muted':remaining(w)<=10?'danger':''}"><em>${esc(w.label)}${historicalWindow(w)?'历史':''}</em><strong class="mono">${remaining(w)}%</strong></span>`).join('')
-      : `<span class="unavailable">${esc(quotaStatus(account)||'额度暂不可用')}</span>`;
+      : `<span class="unavailable">${esc(quotaPlaceholder(account))}</span>`;
   };
   function quotaColumns(account) {
     const windows=displayWindows(account);
@@ -195,8 +199,8 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       return `<span class="roster-quota ${historicalWindow(w)?'muted':remaining(w)<=10?'danger':''}"><em>${esc(w.label)}${historicalWindow(w)?'历史':''}</em><strong class="mono">${remaining(w)}%</strong></span>`;
     }).join('');
     const status=quotaStatus(account);
-    return `<span class="roster-quotas" style="--quota-count:${Math.max(1,windows.length)}" aria-label="${esc(status|| (windows.length?'剩余额度':'额度暂不可用'))}" ${status?`title="${esc(status)}"`:''}>${cells||`<span class="unavailable">${esc(status||'额度暂不可用')}</span>`}</span>`;
+    return `<span class="roster-quotas" style="--quota-count:${Math.max(1,windows.length)}" aria-label="${esc(status||(windows.length?'剩余额度':quotaPlaceholder(account)))}" ${status?`title="${esc(status)}"`:''}>${cells||`<span class="unavailable">${esc(quotaPlaceholder(account))}</span>`}</span>`;
   }
   return {esc, icon, tool, link, settingsGroup, actionButton, pagination, pagedList, listPageSize, selectionButton, switchButton, segmented, systemSettings, autoRelaySetting, taskContinuationSetting,
-          notificationSettings, quotaSummary, quotaColumns, remaining, displayWindows, historicalWindow, quotaStatus, readableQuota, planLabel, accountName, accountChoice, creditValue, brandMark, avatar, accountIdentity};
+          notificationSettings, quotaSummary, quotaColumns, remaining, displayWindows, historicalWindow, quotaStatus, quotaPlaceholder, readableQuota, planLabel, accountName, accountChoice, creditValue, brandMark, avatar, accountIdentity};
 })();

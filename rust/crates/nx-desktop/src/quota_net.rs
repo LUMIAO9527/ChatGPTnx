@@ -382,6 +382,7 @@ pub struct QuotaNet<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> {
     clock: &'a C,
     state: &'a QuotaState,
     context: Option<RefreshContext>,
+    foreground_slot: Option<usize>,
 }
 
 impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
@@ -391,11 +392,17 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             clock,
             state,
             context: None,
+            foreground_slot: None,
         }
     }
 
     pub(crate) fn scheduled(mut self, context: RefreshContext) -> Self {
         self.context = Some(context);
+        self
+    }
+
+    pub(crate) fn foreground(mut self, slot: usize) -> Self {
+        self.foreground_slot = Some(slot);
         self
     }
 
@@ -580,6 +587,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 ctx.tier
             });
         let scope = match self.context.map(|ctx| ctx.tier) {
+            _ if self.foreground_slot.is_some() => "quota_manual",
             Some(Tier::Pool) => "quota_low",
             Some(_) => "quota_high",
             None => "account",
@@ -596,11 +604,13 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             let flight_key = FlightKey {
                 credential: credential_fp.clone(),
             };
-            let (raw, _shared) = self.run_flight(&flight_key, tier, deadline_ms, cancel, || {
+            let slot = self.foreground_slot.unwrap_or_else(|| tier.index());
+            let (raw, _shared) = self.run_flight(&flight_key, slot, deadline_ms, cancel, || {
                 let round = next_round();
                 let protection_scope = if self
                     .context
                     .is_some_and(|context| context.recovering && context.tier == Tier::Active)
+                    && self.foreground_slot.is_none()
                 {
                     "quota_probe"
                 } else {
@@ -908,7 +918,8 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             check_delivery(&self.state.store, path, before, cancel)?;
             check_deadline(self.clock, deadline_ms)?;
             let start = self.clock.monotonic_ms();
-            if self.context.is_some_and(|ctx| ctx.tier == Tier::Pool)
+            if self.foreground_slot.is_none()
+                && self.context.is_some_and(|ctx| ctx.tier == Tier::Pool)
                 && !self.state.reserve_low_send(start)
             {
                 return Err(first_failure.unwrap_or_else(|| Failure::code_str("deferred")));
@@ -1001,7 +1012,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
     fn run_flight<F>(
         &self,
         key: &FlightKey,
-        tier: Tier,
+        slot: usize,
         deadline_ms: u64,
         cancel: Option<&CancelFlag>,
         work: F,
@@ -1022,7 +1033,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(entry) = table.requests.get(key) {
                     (entry.clone(), false)
-                } else if table.occupied[tier.index()] {
+                } else if table.occupied[slot] {
                     if cancel.is_some_and(CancelFlag::is_cancelled) {
                         return Err(Failure::code_str("cancelled").with_phase("policy"));
                     }
@@ -1039,7 +1050,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                     continue;
                 } else {
                     let entry = Arc::new(Flight::new());
-                    table.occupied[tier.index()] = true;
+                    table.occupied[slot] = true;
                     table.requests.insert(key.clone(), entry.clone());
                     (entry, true)
                 }
@@ -1068,7 +1079,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                     {
                         table.requests.remove(key);
                     }
-                    table.occupied[tier.index()] = false;
+                    table.occupied[slot] = false;
                 }
                 self.state.shared.available.notify_all();
                 entry.condvar.notify_all();
@@ -1792,6 +1803,7 @@ fn account_key(email: &str, scope: &str) -> String {
         "reset_credits" => "query:reset_credits:",
         "quota_high" | "quota_probe" => "query:quota_high:",
         "quota_low" => "query:quota_low:",
+        "quota_manual" => "query:quota_manual:",
         _ => "query:",
     };
     nx_vault::sha256::digest_hex(format!("{prefix}{}", email.to_lowercase()).as_bytes())
@@ -2037,7 +2049,12 @@ fn policy_status_from_data(
                     || entry.error_code == Some(Json::Int(429)) && entry.retry_at > now)
         });
     let entry = universal
-        .filter(|_| matches!(scope, "quota_high" | "quota_low" | "quota_probe"))
+        .filter(|_| {
+            matches!(
+                scope,
+                "quota_high" | "quota_low" | "quota_probe" | "quota_manual"
+            )
+        })
         .or_else(|| {
             data.accounts
                 .get(&key)
@@ -2339,6 +2356,7 @@ pub fn resume_policy_at(state: &QuotaState, email: &str, now: f64) -> Result<boo
     data.accounts.remove(&account_key(email, "reset_credits"));
     data.accounts.remove(&account_key(email, "quota_high"));
     data.accounts.remove(&account_key(email, "quota_low"));
+    data.accounts.remove(&account_key(email, "quota_manual"));
     if data.network.retry_at > now {
         state
             .probes

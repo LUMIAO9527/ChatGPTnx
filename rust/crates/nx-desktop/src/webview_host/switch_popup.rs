@@ -21,7 +21,7 @@ const CLASS: &str = "ChatGPTnxSwitchStatus";
 const NO_ACTIVATE: u32 = 0x0010;
 const SHOW: u32 = 0x0040;
 const TOPMOST: Ptr = -1isize as Ptr;
-const MIN_SWITCH: Duration = Duration::from_millis(650);
+const MIN_SWITCH: Duration = Duration::from_millis(350);
 const MIN_RESULT: Duration = Duration::from_millis(1150);
 const RESULT: Duration = Duration::from_secs(3);
 
@@ -192,9 +192,9 @@ fn paint(hwnd: Ptr, dc: Ptr, content: Content) {
     } else {
         (0xf9fafc, 0xbcc7d4, 0x182333)
     };
-    let accent = match content.notice {
-        SwitchNotice::Switched | SwitchNotice::Resumed | SwitchNotice::AlreadyCurrent => 0x269474,
-        SwitchNotice::Failed(_) | SwitchNotice::ResumeNeedsReview => 0xd07831,
+    let accent = match content.notice.tone() {
+        "success" => 0x269474,
+        "warning" => 0xd07831,
         _ => 0x578ce9,
     };
     // SAFETY: the paint DC is live. Restore selected objects before freeing them.
@@ -403,10 +403,7 @@ fn display(hwnd: Ptr, tray: isize, rx: mpsc::Receiver<Command>) {
     while window::messages() {
         match rx.recv_timeout(Duration::from_millis(15)) {
             Ok(Command::Show(content)) => {
-                if matches!(
-                    content.notice,
-                    SwitchNotice::Switching | SwitchNotice::Relaying
-                ) {
+                if content.notice.begins() {
                     queue.clear();
                     next = Instant::now();
                     position = anchor(tray);
@@ -423,10 +420,7 @@ fn display(hwnd: Ptr, tray: isize, rx: mpsc::Receiver<Command>) {
                 if let Some(at) = at {
                     show(hwnd, at, content);
                 }
-                let switching = matches!(
-                    content.notice,
-                    SwitchNotice::Switching | SwitchNotice::Relaying
-                );
+                let switching = content.notice.in_progress();
                 next = now + if switching { MIN_SWITCH } else { MIN_RESULT };
                 hide = (!switching).then_some(now + RESULT);
             }
@@ -538,6 +532,7 @@ mod tests {
     #[test]
     #[ignore = "opens a real status window in the interactive Windows session"]
     fn native_switch_status_light_dark() {
+        use crate::account_switch::SwitchStage;
         let path =
             std::env::var_os("NX_SWITCH_STATUS_EVIDENCE").expect("set the evidence directory");
         let path = Path::new(&path);
@@ -545,33 +540,46 @@ mod tests {
         let foreground = unsafe { GetForegroundWindow() };
         let popup = Popup::start(0).unwrap();
         let send = popup.sink();
-        for (notice, theme, color) in [
-            (SwitchNotice::Relaying, "light", 0xf9fafc),
-            (SwitchNotice::Resuming, "dark", 0x252a33),
+        for (begin, theme, color) in [
+            (SwitchNotice::Switching, "light", 0xf9fafc),
+            (SwitchNotice::Relaying, "dark", 0x252a33),
         ] {
-            send(notice, theme);
-            let deadline = Instant::now() + Duration::from_secs(2);
-            let hwnd = loop {
-                let hwnd =
-                    unsafe { FindWindowW(wide(CLASS).as_ptr(), wide(notice.text()).as_ptr()) };
-                if !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) } != 0 {
-                    break hwnd;
+            for notice in [
+                begin,
+                SwitchNotice::Stage(SwitchStage::CheckingTarget),
+                SwitchNotice::Stage(SwitchStage::StoppingDesktop),
+                SwitchNotice::Stage(SwitchStage::SavingCredential),
+                SwitchNotice::Stage(SwitchStage::ReplacingCredential),
+                SwitchNotice::Stage(SwitchStage::VerifyingCredential),
+                SwitchNotice::Stage(SwitchStage::RestartingDesktop),
+                SwitchNotice::Switched,
+            ] {
+                send(notice, theme);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let hwnd = loop {
+                    let hwnd =
+                        unsafe { FindWindowW(wide(CLASS).as_ptr(), wide(notice.text()).as_ptr()) };
+                    if !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) } != 0 {
+                        break hwnd;
+                    }
+                    assert!(Instant::now() < deadline, "status did not show: {notice:?}");
+                    thread::sleep(Duration::from_millis(25));
+                };
+                let mut pid = 0;
+                unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+                assert_eq!(pid, std::process::id());
+                assert_ne!(unsafe { GetWindowLongW(hwnd, -20) } & 0x08000000, 0);
+                assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+                if notice == SwitchNotice::Stage(SwitchStage::ReplacingCredential) {
+                    thread::sleep(Duration::from_millis(100));
+                    screenshot(
+                        hwnd,
+                        window_rect(hwnd),
+                        color,
+                        &path.join(format!("switch-status-{theme}.bmp")),
+                    );
                 }
-                assert!(Instant::now() < deadline, "status did not show");
-                thread::sleep(Duration::from_millis(25));
-            };
-            let mut pid = 0;
-            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-            assert_eq!(pid, std::process::id());
-            assert_ne!(unsafe { GetWindowLongW(hwnd, -20) } & 0x08000000, 0);
-            assert_eq!(unsafe { GetForegroundWindow() }, foreground);
-            thread::sleep(Duration::from_millis(100));
-            screenshot(
-                hwnd,
-                window_rect(hwnd),
-                color,
-                &path.join(format!("switch-status-{theme}.bmp")),
-            );
+            }
         }
         let deadline = Instant::now() + RESULT + Duration::from_secs(1);
         loop {

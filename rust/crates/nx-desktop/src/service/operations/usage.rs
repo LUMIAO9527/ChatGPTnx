@@ -8,6 +8,72 @@ pub(super) fn transient(value: &Json) -> bool {
             .is_some_and(|code| (502..=504).contains(&code))
 }
 
+// Python stored quota by roster email, with no identity key in the cache.
+// Reuse its numbers for display only, never as fresh proof for a switch.
+pub(in crate::service) fn cached_quota(
+    rows: &[Json],
+    live: Option<&Json>,
+    email: &str,
+    identity: &str,
+) -> Option<Json> {
+    let matching = || {
+        rows.iter().filter(|row| {
+            row.str_at("email")
+                .is_some_and(|name| name.eq_ignore_ascii_case(email))
+        })
+    };
+    let bound = |row: &&Json| row.str_at("identity_key") == Some(identity);
+    let mut current = live
+        .filter(bound)
+        .or_else(|| matching().find(bound))
+        .cloned()
+        .map(project_quota);
+    let has_windows = |row: &Json| {
+        row.get("windows")
+            .and_then(Json::as_array)
+            .is_some_and(|windows| {
+                !windows.is_empty()
+                    && windows.iter().all(|w| {
+                        w.number_at("used")
+                            .is_some_and(|n| (0.0..=100.0).contains(&n))
+                            && w.number_at("resets_at")
+                                .is_some_and(|n| n > 0.0 && n < 253_402_300_800.0)
+                    })
+            })
+    };
+    if current.as_ref().is_some_and(has_windows)
+        || matching().any(|row| row.str_at("identity_key").is_some_and(|id| id != identity))
+        || current.as_ref().is_some_and(|row| {
+            row.str_at("error_code") == Some("reauth_required")
+                || row.int_at("error_code") == Some(401)
+        })
+    {
+        return current;
+    }
+    let legacy = matching()
+        .filter(|row| row.get("identity_key").is_none_or(Json::is_null) && has_windows(row))
+        .filter_map(|row| {
+            row.number_at("fetched_at")
+                .filter(|&stamp| stamp > 0.0)
+                .map(|stamp| (stamp, row))
+        })
+        .max_by(|(a, _), (b, _)| a.total_cmp(b));
+    if let Some((_, legacy)) = legacy {
+        let row = current.get_or_insert_with(|| Json::Object(vec![]));
+        for field in ["plan", "fetched_at", "windows"] {
+            if let Some(value) = legacy.get(field) {
+                row.set(field, value.clone());
+            }
+        }
+        row.set("ok", false.into());
+        row.set("identity_verified", false.into());
+        row.set("quota_retained", true.into());
+        row.set("quota_legacy", true.into());
+        row.remove("quota_credential");
+    }
+    current
+}
+
 fn merge_quota(previous: Option<&Json>, email: &str, identity: &str, value: &Json) -> Option<Json> {
     let last = previous.map(|row| row.get("quota_attempt").unwrap_or(row));
     let stamp = value
@@ -692,14 +758,26 @@ impl Service {
                 .and_then(Json::as_array)
                 .unwrap_or_default()
                 .to_vec();
-            let previous = rows.iter().find(|row| {
-                row.str_at("email") == Some(email) && row.str_at("identity_key") == Some(&identity)
+            let same_email = |row: &Json| {
+                row.str_at("email")
+                    .is_some_and(|name| name.eq_ignore_ascii_case(email))
+            };
+            let previous = rows
+                .iter()
+                .find(|row| same_email(row) && row.str_at("identity_key") == Some(&identity));
+            let replaced_identity = rows.iter().any(|row| {
+                same_email(row) && row.str_at("identity_key").is_some_and(|id| id != identity)
             });
             let Some(row) = merge_quota(previous, email, &identity, &value) else {
                 return Ok(());
             };
-            rows.retain(|row| row.str_at("email") != Some(email));
-            rows.push(row.clone());
+            rows.retain(|row| {
+                !same_email(row)
+                    || !replaced_identity
+                        && value.bool_at("ok") != Some(true)
+                        && row.get("identity_key").is_none_or(Json::is_null)
+            });
+            rows.insert(0, row.clone());
             cache.set("accounts", Json::Array(rows));
             if let Some(ts) = value.get("fetched_at") {
                 cache.set("updated", ts.clone());

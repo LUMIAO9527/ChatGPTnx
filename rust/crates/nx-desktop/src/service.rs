@@ -3159,11 +3159,12 @@ impl Service {
         self.cancel_bot_poll();
         self.pauses.begin_switch();
         self.switching = true;
-        let result = account_switch::switch_account(
+        let result = account_switch::switch_account_with_progress(
             &store,
             &*self.ports.process,
             &*self.ports.clock,
             &request,
+            &|stage| self.show_switch_notice(SwitchNotice::Stage(stage)),
         );
         self.switching = false;
         self.pauses.set_remote_input_paused(false);
@@ -3623,17 +3624,13 @@ impl Service {
             emails
                 .iter()
                 .map(|email| {
-                    let source = self.quota_results.get(email).cloned().or_else(|| {
-                        cached_rows.iter().find_map(|row| {
-                            if row
-                                .str_at("email")
-                                .is_some_and(|value| value.eq_ignore_ascii_case(email))
-                            {
-                                Some(row.clone())
-                            } else {
-                                None
-                            }
-                        })
+                    let source = operations::usage::key(store, email).and_then(|identity| {
+                        operations::usage::cached_quota(
+                            &cached_rows,
+                            self.quota_results.get(email),
+                            email,
+                            &identity,
+                        )
                     });
                     let mut row = Json::object([
                         ("email", Json::from(email)),
@@ -3642,14 +3639,10 @@ impl Service {
                         ("windows", Json::Array(Vec::new())),
                         ("plan", Json::from("unknown")),
                     ]);
-                    if let Some(source) = source
-                        .filter(|v| {
-                            v.str_at("identity_key").is_some_and(|id| {
-                                operations::usage::key(store, email).as_deref() == Some(id)
-                            })
-                        })
-                        .map(operations::usage::project_quota)
-                    {
+                    if self.quota_pending(email) {
+                        row.set("quota_pending", true.into());
+                    }
+                    if let Some(source) = source {
                         for key in [
                             "ok",
                             "err",
@@ -3675,6 +3668,7 @@ impl Service {
                             "quota_credential",
                             "quota_retained",
                             "quota_failures",
+                            "quota_legacy",
                         ] {
                             if let Some(value) = source.get(key) {
                                 if matches!(

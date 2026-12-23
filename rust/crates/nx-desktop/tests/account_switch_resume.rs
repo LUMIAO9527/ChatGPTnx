@@ -1749,6 +1749,7 @@ fn service_switch_wiring_pauses_flags_and_blocks_after_failure() {
 
 #[test]
 fn switch_notice_and_panel_result_use_the_same_transaction() {
+    use nx_desktop::account_switch::SwitchStage;
     use nx_desktop::service::{SwitchNotice, SwitchNoticeSink};
     use nx_desktop::webview_host::{
         DocumentKind, HostedDocument, IncomingWebMessage, WebViewConfig, WebViewError, WebViewHost,
@@ -1824,7 +1825,16 @@ fn switch_notice_and_panel_result_use_the_same_transaction() {
     );
     assert_eq!(
         *notices.lock().unwrap(),
-        [SwitchNotice::Switching, SwitchNotice::Switched]
+        [
+            SwitchNotice::Switching,
+            SwitchNotice::Stage(SwitchStage::CheckingTarget),
+            SwitchNotice::Stage(SwitchStage::StoppingDesktop),
+            SwitchNotice::Stage(SwitchStage::SavingCredential),
+            SwitchNotice::Stage(SwitchStage::ReplacingCredential),
+            SwitchNotice::Stage(SwitchStage::VerifyingCredential),
+            SwitchNotice::Stage(SwitchStage::RestartingDesktop),
+            SwitchNotice::Switched,
+        ]
     );
 
     let repeated = request("switch", vec!["b@example.com".into()]);
@@ -1836,6 +1846,10 @@ fn switch_notice_and_panel_result_use_the_same_transaction() {
     let failed = request("switch", vec!["a@example.com".into()]);
     assert_eq!(failed.bool_at("ok"), Some(false));
     let failure = *notices.lock().unwrap().last().unwrap();
+    assert!(notices
+        .lock()
+        .unwrap()
+        .contains(&SwitchNotice::Stage(SwitchStage::RollingBack)));
     assert!(matches!(failure, SwitchNotice::Failed(_)));
     assert_eq!(failed.str_at("error"), Some(failure.text()));
     assert!(failure.text().chars().all(|c| !c.is_ascii_alphabetic()));

@@ -230,7 +230,7 @@ const patch=(root,next,options)=>{dom.next=next;context.window.NXRuntime.patchHT
   await check('quota/non-finite-and-out-of-range-stay-unknown',()=>{
     for(const used of [null,undefined,true,'20',-1,101,Infinity,NaN]){
       assert.equal(components.displayWindows({ok:true,windows:[{used}]}).length,0);
-      assert.ok(components.quotaSummary({ok:true,windows:[{used}]}).includes('额度暂不可用'));
+      assert.ok(components.quotaSummary({ok:true,windows:[{used}]}).includes('—'));
     }
   });
   await check('quota/rounding-is-stable-and-labels-escaped',()=>{

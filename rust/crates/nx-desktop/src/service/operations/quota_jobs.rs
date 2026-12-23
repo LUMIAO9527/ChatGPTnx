@@ -70,6 +70,39 @@ struct Foreground {
     waiting: HashSet<String>,
     failed: usize,
     updated: usize,
+    completed: usize,
+    all: bool,
+}
+
+impl Foreground {
+    fn finish(&mut self, email: &str, success: bool, failed: bool) {
+        if self.waiting.remove(email) {
+            self.completed += 1;
+            self.updated += usize::from(success);
+            self.failed += usize::from(failed);
+        }
+    }
+
+    fn status(&self) -> Json {
+        Json::object([
+            ("id", self.id.as_str().into()),
+            ("kind", "refresh".into()),
+            ("completed", Json::Int(self.completed as i64)),
+            (
+                "total",
+                Json::Int((self.completed + self.waiting.len()) as i64),
+            ),
+            (
+                "phase",
+                format!(
+                    "正在刷新额度 {}/{}",
+                    self.completed,
+                    self.completed + self.waiting.len()
+                )
+                .into(),
+            ),
+        ])
+    }
 }
 
 pub(in crate::service) struct QuotaJobs {
@@ -278,10 +311,17 @@ impl QuotaJobs {
             self.observe_current(row, email, now, unix);
         }
         for job in self.running.iter().flatten() {
-            if self.queue[job.context.tier.index()]
-                .get(&job.email)
-                .is_none_or(|item| item.identity != job.identity)
-            {
+            let same_identity = |item: &PendingQuota| item.identity == job.identity;
+            let valid = if job.context.trigger == "manual_all" {
+                self.queue
+                    .iter()
+                    .any(|queue| queue.get(&job.email).is_some_and(same_identity))
+            } else {
+                self.queue[job.context.tier.index()]
+                    .get(&job.email)
+                    .is_some_and(same_identity)
+            };
+            if !valid {
                 job.cancel.cancel();
             }
         }
@@ -381,10 +421,14 @@ impl QuotaJobs {
         }
     }
 
-    fn foreground(&mut self, names: Vec<String>, now: u64, detail: bool) -> Result<Json> {
+    fn foreground(&mut self, names: Vec<String>, now: u64, all: bool) -> Result<Json> {
         let mut out = ok();
         out.set("accepted", (!names.is_empty()).into());
         if names.is_empty() {
+            return Ok(out);
+        }
+        if let Some(batch) = self.foreground.as_ref().filter(|batch| batch.all) {
+            out.set("operation_id", batch.id.as_str().into());
             return Ok(out);
         }
         let id = if let Some(job) = &self.foreground {
@@ -392,18 +436,24 @@ impl QuotaJobs {
         } else {
             token()?
         };
-        for name in &names {
-            self.raise(name, now, "manual", detail);
+        if all {
+            // Free the background slots for the explicit batch.
+            self.cancel();
+        } else {
+            for name in &names {
+                self.raise(name, now, "manual", true);
+            }
         }
-        self.foreground
-            .get_or_insert_with(|| Foreground {
-                id: id.clone(),
-                waiting: HashSet::new(),
-                failed: 0,
-                updated: 0,
-            })
-            .waiting
-            .extend(names);
+        let job = self.foreground.get_or_insert_with(|| Foreground {
+            id: id.clone(),
+            waiting: HashSet::new(),
+            failed: 0,
+            updated: 0,
+            completed: 0,
+            all,
+        });
+        job.all |= all;
+        job.waiting.extend(names);
         out.set("operation_id", id.into());
         Ok(out)
     }
@@ -450,7 +500,7 @@ impl QuotaJobs {
             trigger,
             recovering: self.wake.is_some(),
         };
-        let job = self.spawn(service, store, email.clone(), tier, context, false);
+        let job = self.spawn(service, store, email.clone(), context, false, None);
         self.running[index] = job;
         let item = self.queue[index].get_mut(&email).unwrap();
         if self.running[index].is_none() {
@@ -491,14 +541,62 @@ impl QuotaJobs {
         }
     }
 
+    fn launch_foreground(&mut self, service: &Service, store: &Store, now: u64) {
+        if self.suspended {
+            return;
+        }
+        for slot in 0..self.running.len() {
+            if self.running[slot].is_some() {
+                continue;
+            }
+            let Some(batch) = &self.foreground else {
+                return;
+            };
+            let Some((tier, email)) = Tier::ALL.iter().find_map(|&tier| {
+                self.queue[tier.index()]
+                    .iter()
+                    .filter(|(email, _)| {
+                        batch.waiting.contains(*email)
+                            && !self
+                                .running
+                                .iter()
+                                .flatten()
+                                .any(|job| &job.email == *email)
+                    })
+                    .min_by_key(|(email, item)| (item.success_at, *email))
+                    .map(|(email, _)| (tier, email.clone()))
+            }) else {
+                break;
+            };
+            let context = RefreshContext {
+                tier,
+                trigger: "manual_all",
+                recovering: false,
+            };
+            self.running[slot] =
+                self.spawn(service, store, email.clone(), context, false, Some(slot));
+            if self.running[slot].is_some() {
+                let item = self.queue[tier.index()].get_mut(&email).unwrap();
+                item.sampled = Some(now);
+                item.due = if tier == Tier::Active && item.near {
+                    now + NEAR_LIMIT_CADENCE_MS
+                } else {
+                    tier.cadence().map_or(NEVER, |ms| now + ms)
+                };
+            } else if let Some(batch) = &mut self.foreground {
+                batch.finish(&email, false, true);
+            }
+        }
+    }
+
     fn spawn(
         &self,
         service: &Service,
         store: &Store,
         email: String,
-        tier: Tier,
         context: RefreshContext,
         details: bool,
+        foreground_slot: Option<usize>,
     ) -> Option<Running> {
         let current = store.current_account().as_deref() == Some(&email);
         let identity = usage::key(store, &email).unwrap_or_default();
@@ -516,9 +614,14 @@ impl QuotaJobs {
         let worker_email = email.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
-            .name(format!("nx-quota-{}", tier.index()))
+            .name(format!("nx-quota-{}", context.tier.index()))
             .spawn(move || {
                 let net = QuotaNet::new(&*http, &*clock, &state).scheduled(context);
+                let net = if let Some(slot) = foreground_slot {
+                    net.foreground(slot)
+                } else {
+                    net
+                };
                 let data = if details {
                     net.reset_details(&worker_email, current, &worker_cancel)
                 } else {
@@ -558,9 +661,8 @@ impl QuotaJobs {
             && usage::key(store, &job.email).as_deref().unwrap_or_default() == job.identity
     }
 
-    fn complete(&mut self, service: &mut Service, store: &Store, tier: Tier, now: u64, unix: i64) {
-        let index = tier.index();
-        let Some(job) = &self.running[index] else {
+    fn complete(&mut self, service: &mut Service, store: &Store, slot: usize, now: u64, unix: i64) {
+        let Some(job) = &self.running[slot] else {
             return;
         };
         let delivery = match job.rx.try_recv() {
@@ -568,11 +670,26 @@ impl QuotaJobs {
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => None,
         };
-        let job = self.running[index].take().unwrap();
+        let job = self.running[slot].take().unwrap();
+        let explicit = job.context.trigger == "manual_all";
+        let tier = if explicit {
+            Tier::ALL
+                .into_iter()
+                .find(|tier| self.queue[tier.index()].contains_key(&job.email))
+                .unwrap_or(job.context.tier)
+        } else {
+            job.context.tier
+        };
+        let index = tier.index();
         let Some(data) = delivery
             .filter(|delivery| self.accepted(store, &job, delivery))
             .map(|delivery| delivery.data)
         else {
+            if explicit && job.generation == self.generation && !job.cancel.is_cancelled() {
+                if let Some(batch) = &mut self.foreground {
+                    batch.finish(&job.email, false, true);
+                }
+            }
             if let Some(item) = self.queue[index]
                 .get_mut(&job.email)
                 .filter(|item| item.identity == job.identity)
@@ -592,7 +709,7 @@ impl QuotaJobs {
             if success {
                 item.success_at = data.int_at("fetched_at");
             }
-            if data.str_at("error_code") == Some("deferred") {
+            if data.str_at("error_code") == Some("deferred") && !explicit {
                 item.due = now + 1_000;
                 item.resets.defer_until(item.due);
                 return;
@@ -641,7 +758,11 @@ impl QuotaJobs {
                 ]),
             );
         }
-        if tier == Tier::Active && temporary && data.bool_at("request_sent") == Some(true) {
+        if !explicit
+            && tier == Tier::Active
+            && temporary
+            && data.bool_at("request_sent") == Some(true)
+        {
             if let Some(wake) = &mut self.wake {
                 let delay = NETWORK_PROBE[wake.probe];
                 wake.probe = (wake.probe + 1).min(NETWORK_PROBE.len() - 1);
@@ -655,10 +776,13 @@ impl QuotaJobs {
             }
         }
         if let Some(manual) = &mut self.foreground {
-            if manual.waiting.remove(&job.email) {
-                manual.updated += usize::from(success);
-                manual.failed += usize::from(
-                    !success && !temporary && data.bool_at("policy_shortcut") != Some(true),
+            if explicit || !manual.all {
+                manual.finish(
+                    &job.email,
+                    success,
+                    !success
+                        && (explicit
+                            || !temporary && data.bool_at("policy_shortcut") != Some(true)),
                 );
             }
         }
@@ -696,13 +820,13 @@ impl QuotaJobs {
                 service,
                 store,
                 email,
-                tier,
                 RefreshContext {
                     tier,
                     trigger: "details",
                     recovering: false,
                 },
                 true,
+                None,
             );
         }
     }
@@ -718,6 +842,19 @@ impl Service {
             .quota_jobs
             .as_ref()
             .is_some_and(QuotaJobs::active)
+    }
+
+    pub(in crate::service) fn quota_pending(&self, email: &str) -> bool {
+        self.extra.quota_jobs.as_ref().is_some_and(|jobs| {
+            jobs.foreground
+                .as_ref()
+                .is_some_and(|job| job.waiting.contains(email))
+                || jobs
+                    .running
+                    .iter()
+                    .flatten()
+                    .any(|job| job.email == email && !job.cancel.is_cancelled())
+        })
     }
 
     pub(in crate::service) fn quota_recovering(&self) -> bool {
@@ -837,38 +974,21 @@ impl Service {
             }
             let now = self.ports.clock.monotonic_ms();
             self.quota_roster(&mut jobs, now, self.ports.clock.now_unix());
-            let mut primary = Vec::new();
-            for email in accounts {
-                if !all
-                    || jobs.current.as_deref() == Some(&email)
-                    || jobs.next.as_deref() == Some(&email)
-                {
-                    primary.push(email);
-                } else {
-                    jobs.raise(&email, now, "manual_pool", false);
-                }
-            }
-            if all && primary.is_empty() {
-                primary.extend(
-                    jobs.queue[Tier::Pool.index()]
-                        .iter()
-                        .min_by_key(|(_, item)| item.success_at)
-                        .map(|(name, _)| name.clone()),
-                );
-            }
             if !foreground {
-                for name in primary {
-                    jobs.raise(&name, now, "manual", !all);
+                for name in accounts {
+                    let pool = all && jobs.queue[Tier::Pool.index()].contains_key(&name);
+                    jobs.raise(
+                        &name,
+                        now,
+                        if pool { "manual_pool" } else { "manual" },
+                        !all,
+                    );
                 }
                 return Ok(ok());
             }
-            let response = jobs.foreground(primary, now, !all)?;
+            let response = jobs.foreground(accounts, now, all)?;
             if let Some(job) = &jobs.foreground {
-                self.extra.operation = Some(Json::object([
-                    ("id", job.id.clone().into()),
-                    ("kind", "refresh".into()),
-                    ("phase", "正在刷新账号额度…".into()),
-                ]));
+                self.extra.operation = Some(job.status());
             }
             Ok(response)
         })();
@@ -909,28 +1029,44 @@ impl Service {
             self.quota_roster(&mut jobs, now, unix);
             jobs.next_roster = now + 250;
         }
-        for tier in Tier::ALL {
-            jobs.complete(self, &store, tier, now, unix);
+        for slot in 0..jobs.running.len() {
+            jobs.complete(self, &store, slot, now, unix);
         }
         if let Some(job) = &mut jobs.foreground {
-            job.waiting
-                .retain(|email| jobs.queue.iter().any(|queue| queue.contains_key(email)));
+            let missing: Vec<_> = job
+                .waiting
+                .iter()
+                .filter(|email| !jobs.queue.iter().any(|queue| queue.contains_key(*email)))
+                .cloned()
+                .collect();
+            for email in missing {
+                job.finish(&email, false, true);
+            }
+        }
+        let full_batch = jobs.foreground.as_ref().is_some_and(|job| job.all);
+        if full_batch && !blocked {
+            jobs.launch_foreground(self, &store, now);
+        }
+        if let Some(job) = &jobs.foreground {
             if job.waiting.is_empty() {
                 let job = jobs.foreground.take().unwrap();
                 self.extra.operation = None;
                 self.extra.result = Some(Json::object([
                     ("id", job.id.into()),
                     ("ok", (job.failed == 0 || job.updated > 0).into()),
-                    ("failed", job.failed.into()),
+                    ("failed", Json::Int(job.failed as i64)),
+                    ("completed", Json::Int(job.completed as i64)),
                     (
                         "quota_waiting",
                         (job.updated == 0 && job.failed == 0).into(),
                     ),
                 ]));
                 self.bump_revision();
+            } else {
+                self.extra.operation = Some(job.status());
             }
         }
-        if !blocked {
+        if !blocked && !full_batch {
             jobs.fallback(now);
             for tier in [Tier::Active, Tier::NextUp] {
                 if let Some(email) = jobs.selected(tier, now) {
@@ -973,7 +1109,7 @@ impl Service {
                 jobs.wake = None;
             }
         }
-        jobs.poll_details(self, &store, blocked);
+        jobs.poll_details(self, &store, blocked || full_batch);
         self.extra.quota_jobs = Some(jobs);
     }
 }

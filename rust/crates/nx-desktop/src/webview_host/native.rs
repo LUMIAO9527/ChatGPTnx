@@ -7,13 +7,17 @@ use super::{
     DocumentKind, HostedDocument, IncomingWebMessage, WebMessageReply, WebViewConfig,
     MAX_REQUEST_BYTES, SYNTHETIC_ORIGIN, SYNTHETIC_URL,
 };
-use crate::{service::Service, shell::PanelView};
+use crate::{
+    service::{Service, SwitchNotice},
+    shell::PanelView,
+};
+use nx_vault::json::Json;
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     path::Path,
     ptr::null_mut,
-    rc::Rc,
+    rc::{Rc, Weak},
     time::{Duration, Instant},
 };
 #[link(name = "shlwapi")]
@@ -96,8 +100,28 @@ fn environment(name: &str, dir: &Path) -> Result<(Loader, Com)> {
 }
 
 type Inbox = Rc<RefCell<VecDeque<IncomingWebMessage>>>;
+thread_local! {
+    // WebView2 must only be called on its owning UI thread.
+    static SWITCH_VIEW: RefCell<Weak<Com>> = const { RefCell::new(Weak::new()) };
+}
+
+fn post_switch_notice(notice: SwitchNotice) {
+    let view = SWITCH_VIEW.with(|view| view.borrow().upgrade());
+    let Some(view) = view else { return };
+    let message = Json::object([
+        ("event", "switch_notice".into()),
+        ("start", notice.begins().into()),
+        ("active", notice.in_progress().into()),
+        ("tone", notice.tone().into()),
+        ("text", notice.text().into()),
+    ]);
+    if let Ok(json) = message.to_compact() {
+        let _ = invoke!(view.0,32,i32,*const u16=>wide(&json).as_ptr());
+    }
+}
+
 pub(super) struct Panel {
-    view: Com,
+    view: Rc<Com>,
     controller: Com,
     appearance: Option<(bool, bool)>,
     env: Rc<Com>,
@@ -126,7 +150,7 @@ impl Panel {
             0x6c4819f3_c9b7_4260_8127_c9f5bde7f68c,
             |cb| invoke!(env10.0,21,i32,Ptr=>window.hwnd,Ptr=>options.0,Ptr=>cb),
         )?;
-        let view = controller.object(25)?;
+        let view = Rc::new(controller.object(25)?);
         let switch_popup = super::switch_popup::Popup::start(window.hwnd as isize);
         let mut panel = Self {
             view,
@@ -329,12 +353,14 @@ impl Panel {
         self.window.notify(message)
     }
     pub fn switch_notice_sink(&self) -> crate::service::SwitchNoticeSink {
+        SWITCH_VIEW.with(|view| *view.borrow_mut() = Rc::downgrade(&self.view));
         let popup = self
             .switch_popup
             .as_ref()
             .map(super::switch_popup::Popup::sink);
         std::sync::Arc::new(move |notice, theme| {
             super::window::on_switch_notice(notice);
+            post_switch_notice(notice);
             if let Some(popup) = &popup {
                 popup(notice, theme);
             }

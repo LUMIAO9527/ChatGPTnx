@@ -1,4 +1,4 @@
-use crate::account_switch::SwitchFailure;
+use crate::account_switch::{SwitchFailure, SwitchStage};
 use nx_continuation::{machine::State, store::ContinuationStore};
 use std::{collections::HashSet, sync::Arc};
 
@@ -6,6 +6,7 @@ use std::{collections::HashSet, sync::Arc};
 pub enum SwitchNotice {
     Switching,
     Relaying,
+    Stage(SwitchStage),
     Switched,
     AlreadyCurrent,
     Failed(&'static str),
@@ -17,10 +18,36 @@ pub enum SwitchNotice {
 pub type SwitchNoticeSink = Arc<dyn Fn(SwitchNotice, &str) + Send + Sync>;
 
 impl SwitchNotice {
+    pub(crate) fn begins(self) -> bool {
+        matches!(self, Self::Switching | Self::Relaying)
+    }
+
+    pub(crate) fn in_progress(self) -> bool {
+        self.begins() || matches!(self, Self::Stage(_))
+    }
+
+    pub(crate) fn tone(self) -> &'static str {
+        match self {
+            Self::Switched | Self::Resumed | Self::AlreadyCurrent => "success",
+            Self::Failed(_) | Self::ResumeNeedsReview => "warning",
+            _ => "progress",
+        }
+    }
+
     pub fn text(self) -> &'static str {
         match self {
-            Self::Switching => "正在切换账号…",
-            Self::Relaying => "额度已用完，正在切换账号…",
+            Self::Switching => "正在准备切换账号…",
+            Self::Relaying => "正在准备自动接力…",
+            Self::Stage(stage) => match stage {
+                SwitchStage::CheckingTarget => "正在核验目标账号凭据…",
+                SwitchStage::StoppingDesktop => "正在停止客户端…",
+                SwitchStage::SavingCredential => "正在保存当前账号凭据…",
+                SwitchStage::ReplacingCredential => "正在更换账号凭据…",
+                SwitchStage::VerifyingCredential => "正在核验新账号凭据…",
+                SwitchStage::RestoringProjects => "正在恢复本地项目…",
+                SwitchStage::RestartingDesktop => "正在重启客户端…",
+                SwitchStage::RollingBack => "正在恢复切换前的账号…",
+            },
             Self::Switched => "账号已切换",
             Self::AlreadyCurrent => "已是当前账号",
             Self::Failed(message) => message,
@@ -103,6 +130,58 @@ mod tests {
     use crate::continuation_exec::{self as exec, tests::Fixture};
     use nx_continuation::machine::{Attempt, Host};
     use nx_vault::json::Json;
+
+    #[test]
+    fn switch_notice_automatic_reports_credential_stages_and_restart_in_order() {
+        use crate::{
+            ports::{FakeClock, FakeProcess, Ports},
+            service::{Service, Store},
+        };
+        let root =
+            std::env::temp_dir().join(format!("nx-switch-stages-{}", nx_vault::random_hex(8)));
+        let store = Store::new(root.join("store"), root.join("codex")).unwrap();
+        store.ensure_layout().unwrap();
+        let from = "from@example.invalid";
+        let to = "to@example.invalid";
+        nx_vault::accounts::write_accounts(store.order_path(), &[from.into(), to.into()]).unwrap();
+        let auth = |email: &str, id: &str| {
+            let claims = format!(r#"{{"sub":"{id}","email":"{email}"}}"#);
+            let claims = nx_vault::base64::encode_url_nopad(claims.as_bytes());
+            format!(
+                r#"{{"tokens":{{"account_id":"{id}","access_token":"test","id_token":"e30.{claims}.fixture"}}}}"#
+            )
+        };
+        store.write_live_raw(auth(from, "from").as_bytes()).unwrap();
+        store.write_snapshot(to, auth(to, "to").as_bytes()).unwrap();
+        let live_hash = store.raw_fingerprint(store.auth_path()).unwrap();
+        let target_hash = store
+            .raw_fingerprint(&store.snapshot_path(to).unwrap())
+            .unwrap();
+        let mut ports = Ports::headless();
+        ports.clock = Box::new(FakeClock::new(1_736_000_000));
+        ports.process = Box::new(FakeProcess::new(true));
+        let mut service = Service::with_ports(ports).with_store(store);
+        let (send, receive) = std::sync::mpsc::channel();
+        service.set_switch_notice_sink(Some(Arc::new(move |notice, _| send.send(notice).unwrap())));
+        let result =
+            service.switch_automatic(from, to, &live_hash, &target_hash, 1_736_000_060, false);
+        assert_eq!(result.bool_at("committed"), Some(true), "{result:?}");
+        assert_eq!(
+            receive.try_iter().collect::<Vec<_>>(),
+            [
+                SwitchNotice::Relaying,
+                SwitchNotice::Stage(SwitchStage::CheckingTarget),
+                SwitchNotice::Stage(SwitchStage::StoppingDesktop),
+                SwitchNotice::Stage(SwitchStage::SavingCredential),
+                SwitchNotice::Stage(SwitchStage::ReplacingCredential),
+                SwitchNotice::Stage(SwitchStage::VerifyingCredential),
+                SwitchNotice::Stage(SwitchStage::RestartingDesktop),
+                SwitchNotice::Switched,
+            ]
+        );
+        drop(service);
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn switch_notice_accounts_for_all_work_before_reporting_completion() {

@@ -1640,6 +1640,19 @@ pub struct AccountSwitch<'a> {
     pub process: &'a dyn ProcessPort,
     pub clock: &'a dyn Clock,
     pub io: &'a dyn SwitchIo,
+    progress: Option<&'a dyn Fn(SwitchStage)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchStage {
+    CheckingTarget,
+    StoppingDesktop,
+    SavingCredential,
+    ReplacingCredential,
+    VerifyingCredential,
+    RestoringProjects,
+    RestartingDesktop,
+    RollingBack,
 }
 
 impl<'a> AccountSwitch<'a> {
@@ -1654,6 +1667,13 @@ impl<'a> AccountSwitch<'a> {
             process,
             clock,
             io,
+            progress: None,
+        }
+    }
+
+    fn report(&self, stage: SwitchStage) {
+        if let Some(progress) = self.progress {
+            progress(stage);
         }
     }
 
@@ -1743,6 +1763,9 @@ impl<'a> AccountSwitch<'a> {
                 }
             },
         };
+        if target_email.is_some() {
+            self.report(SwitchStage::CheckingTarget);
+        }
         let target_path = match &target_email {
             Some(email) => match self.store.snapshot_path(email) {
                 Ok(path) => {
@@ -2283,6 +2306,7 @@ impl<'a> AccountSwitch<'a> {
                         "桌面端出现新任务，已取消切换",
                     ));
                 }
+                self.report(SwitchStage::StoppingDesktop);
                 crate::desktop_resume::before_stop(self.store.codex_home(),&mut desktop_turns,self.clock.now_unix());
                 if let Err(error) = self.process.stop_desktop() {
                     recovery_needed = true;
@@ -2300,6 +2324,7 @@ impl<'a> AccountSwitch<'a> {
             // 3. Re-read after writers stopped and refresh the same recovery file.
             let mut previous_raw: Option<Vec<u8>> = initial_raw.clone();
             if had_auth {
+                self.report(SwitchStage::SavingCredential);
                 let path = self.store.auth_path();
                 let raw_now = match self.io.read_raw(path) {
                     Ok(FileRead::Present(raw)) => raw,
@@ -2414,6 +2439,7 @@ impl<'a> AccountSwitch<'a> {
                         .map_err(|error| SwitchFailure::new("journal_failed", error))?;
                 }
             } else if let Some(target) = target.as_ref() {
+                self.report(SwitchStage::ReplacingCredential);
                 // 5. Stage private temp in the same directory, re-check the
                 // previous bytes/preconditions, publish and verify identity.
                 let temp = match self.io.stage_temp(&live_parent, &target.plaintext, None) {
@@ -2516,6 +2542,7 @@ impl<'a> AccountSwitch<'a> {
                 update_journal(self.io, self.store, &mut journal, "live_replaced", false)
                     .map_err(|error| SwitchFailure::new("journal_failed", error))?;
 
+                self.report(SwitchStage::VerifyingCredential);
                 let readback = match self.io.read_live_readback(self.store) {
                     Ok(bytes) => bytes,
                     Err(error) => return Err(SwitchFailure::new("readback_failed", error)),
@@ -2556,6 +2583,7 @@ impl<'a> AccountSwitch<'a> {
                         }
                     };
                     if let Some((original, updated)) = computed {
+                        self.report(SwitchStage::RestoringProjects);
                         let backup_path = self.store.recovery_dir().join(WORKSPACE_RECOVERY_FILE);
                         if let Err(error) = self.io.assert_safe(&backup_path) {
                             return Err(SwitchFailure::new("reparse_point", error));
@@ -2635,6 +2663,7 @@ impl<'a> AccountSwitch<'a> {
 
             // 7. Restart the desktop only when it was already running.
             if desktop_was_running {
+                self.report(SwitchStage::RestartingDesktop);
                 launch_attempted = true;
                 update_journal(self.io, self.store, &mut journal, "desktop_restart", false)
                     .map_err(|error| SwitchFailure::new("journal_failed", error))?;
@@ -2809,6 +2838,7 @@ impl<'a> AccountSwitch<'a> {
         let mut rollback_failed = false;
         let touched = app_stopped || auth_changed || workspace_changed || launch_attempted;
         if touched {
+            self.report(SwitchStage::RollingBack);
             // Confirm desktop writers are stopped before touching either file.
             let mut writers_confirmed = true;
             match self.desktop_running() {
@@ -2969,6 +2999,18 @@ pub fn switch_account(
     request: &SwitchRequest,
 ) -> Result<SwitchOutcome, SwitchFailure> {
     AccountSwitch::new(store, process, clock, &STORE_SWITCH_IO).execute(request)
+}
+
+pub(crate) fn switch_account_with_progress(
+    store: &Store,
+    process: &dyn ProcessPort,
+    clock: &dyn Clock,
+    request: &SwitchRequest,
+    progress: &dyn Fn(SwitchStage),
+) -> Result<SwitchOutcome, SwitchFailure> {
+    let mut switch = AccountSwitch::new(store, process, clock, &STORE_SWITCH_IO);
+    switch.progress = Some(progress);
+    switch.execute(request)
 }
 
 /// Restore the local workspace layout for the *currently live* credential
