@@ -11,7 +11,7 @@ pub mod assets;
 pub mod bridge;
 pub mod continuation_shadow;
 mod desktop_resume;
-mod switch_timing;
+pub mod legacy_profile;
 pub mod lifecycle;
 pub mod login;
 pub mod orca_read;
@@ -21,6 +21,7 @@ pub mod resume_dispatch;
 pub mod service;
 pub mod shell;
 pub mod sqlite_ro;
+mod switch_timing;
 pub mod vault_store;
 pub mod webview_host;
 

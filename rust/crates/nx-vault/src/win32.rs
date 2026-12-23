@@ -345,10 +345,9 @@ mod platform {
                         "Credential store is busy; retry after the current operation finishes",
                     )
                 })?;
-            if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err(Error::credential(
-                    "Credential path contains a link or reparse point",
-                ));
+            let metadata = crate::atomic::checked_metadata(&file)?;
+            if !metadata.is_file() {
+                return Err(Error::credential("Credential lock is not a file"));
             }
             Ok(Self { _file: file })
         }
@@ -378,17 +377,13 @@ mod platform {
         Ok(())
     }
 
-    pub fn hard_link_count(path: &Path) -> Result<u32> {
-        let file = OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)?;
+    pub fn hard_link_count(file: &File) -> std::io::Result<u32> {
         // SAFETY: fully zeroed POD structure matching BY_HANDLE_FILE_INFORMATION.
         let mut information: ByHandleFileInformation = unsafe { std::mem::zeroed() };
         // SAFETY: handle is live and information points to writable storage.
         let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) };
         if ok == 0 {
-            return Err(Error::Io(std::io::Error::last_os_error()));
+            return Err(std::io::Error::last_os_error());
         }
         Ok(information.links)
     }
@@ -451,10 +446,6 @@ mod platform {
     pub fn random_bytes(buffer: &mut [u8]) -> Result<()> {
         fallback_seed(buffer);
         Ok(())
-    }
-
-    pub fn hard_link_count(_path: &Path) -> Result<u32> {
-        Ok(1)
     }
 
     static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);

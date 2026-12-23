@@ -92,6 +92,15 @@ fn release_requires_bounded_metadata_asset_and_matching_digest() {
     let binary = image(3);
     let hash = sha256::digest_hex(&binary);
     let cancel = AtomicBool::new(false);
+    let mut stale = metadata(binary.len(), &hash);
+    stale.body = String::from_utf8(stale.body)
+        .unwrap()
+        .replace(
+            "https://github.com/luirai/",
+            "https://github.com/former-owner/",
+        )
+        .into_bytes();
+    assert!(updater::check(&Source::new(vec![stale]), "3.0.0", &cancel).is_err());
     assert!(updater::check(
         &Source::new(vec![response(200, vec![0; METADATA_LIMIT + 1])]),
         "3.0.0",
@@ -272,7 +281,8 @@ fn maintenance_lock_uses_writable_temp_storage() {
     let lock = updater::lock(&fixture.install).unwrap();
     assert!(updater::lock(&fixture.install).is_err());
     assert_eq!(fs::read_dir(&fixture.home).unwrap().count(), 1);
-    let key = sha256::digest_hex(fixture.install.to_string_lossy().to_lowercase().as_bytes());
+    let root = std::path::absolute(&fixture.install).unwrap();
+    let key = sha256::digest_hex(root.to_string_lossy().to_lowercase().as_bytes());
     let path = std::env::temp_dir().join(format!("chatgptnx-maintenance-{key}.lock"));
     assert!(path.is_file());
     drop(lock);

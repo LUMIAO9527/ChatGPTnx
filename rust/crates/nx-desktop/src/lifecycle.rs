@@ -469,7 +469,7 @@ fn paths_equal(first: &Path, second: &Path) -> bool {
     }
 }
 
-fn same_folder(first: &Path, second: &Path, identity: &dyn FileIdentitySource) -> bool {
+pub(crate) fn same_folder(first: &Path, second: &Path, identity: &dyn FileIdentitySource) -> bool {
     if paths_equal(first, second) {
         return true;
     }

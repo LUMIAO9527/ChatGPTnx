@@ -2,7 +2,7 @@
 //! material protected by the same current-user DPAPI envelope as snapshots.
 //! A bare plaintext JSON vault is refused; secrets are never returned by the
 //! public roster projection.
-use crate::credential::{read_credential_bytes, write_credential_bytes};
+use crate::credential::{decode_credential_bytes, write_credential_bytes};
 use crate::error::{Error, Result};
 use crate::json::Json;
 use std::collections::BTreeMap;
@@ -241,22 +241,33 @@ pub struct Vault {
 
 impl Vault {
     pub fn open(path: &Path) -> Result<Self> {
+        let path = crate::atomic::assert_safe_path(path)?;
+        let raw = match fs::read(&path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    path: path.to_path_buf(),
+                    entries: BTreeMap::new(),
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Self::from_encrypted_bytes(&path, &raw)
+    }
+
+    pub fn from_encrypted_bytes(path: &Path, raw: &[u8]) -> Result<Self> {
         let mut vault = Self {
             path: path.to_path_buf(),
             entries: BTreeMap::new(),
         };
-        if !path.exists() {
-            return Ok(vault);
-        }
         // A vault is always written as a DPAPI envelope. Refusing bare JSON
         // prevents a plaintext downgrade from seeding credentials in the open.
-        let raw = fs::read(path)?;
-        let envelope = Json::parse_bytes(&raw)
+        let envelope = Json::parse_bytes(raw)
             .map_err(|_| Error::invalid("账号库内容无法识别，已保留原文件"))?;
         if envelope.get(crate::FORMAT_KEY).is_none() {
             return Err(Error::invalid("账号库未加密，已保留原文件"));
         }
-        let plain = read_credential_bytes(path)?;
+        let plain = decode_credential_bytes(raw)?;
         let document = Json::parse_bytes(&plain)
             .map_err(|_| Error::invalid("账号库内容无法识别，已保留原文件"))?;
         if document.str_at("schema") != Some(SCHEMA) || document.int_at("version") != Some(VERSION)

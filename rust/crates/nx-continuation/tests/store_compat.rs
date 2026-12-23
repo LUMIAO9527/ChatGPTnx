@@ -569,6 +569,37 @@ fn archive_hash_and_legacy_claims_are_verified() {
 }
 
 #[test]
+fn reopening_archive_validates_implicit_claims_and_malformed_guard_fields() {
+    let attempted =
+        r#"{"blocked":false,"sessions":[{"items":[{"turn_id":"old-turn","attempts":"0"}]}]}"#;
+    for (archive, claims, blocked) in [
+        (attempted, vec![], true),
+        (attempted, vec![turn_digest("old-turn")], false),
+        (r#"{"blocked":"false"}"#, vec![], true),
+        (r#"{"blocked":true}"#, vec![], true),
+        (r#"{"pending":[{"attempts":null}]}"#, vec![], true),
+        (r#"{"pending":[{"attempts":0}]}"#, vec![], false),
+    ] {
+        let temp = TempDir::new("archive-guards");
+        let folder = temp.path();
+        fs::write(folder.join("resume.legacy.json"), archive).unwrap();
+        fs::write(folder.join("send_once.jsonl"), b"").unwrap();
+        let mut saved = default_document();
+        saved.set("archive", digest_hex(archive.as_bytes()).into());
+        saved.set(
+            "legacy",
+            Json::Array(claims.iter().cloned().map(Json::from).collect()),
+        );
+        fs::write(folder.join("continuation.json"), saved.to_bytes().unwrap()).unwrap();
+        let reopened = ContinuationStore::open(folder, 500.0).unwrap();
+        assert_eq!(reopened.is_blocked(), blocked, "{archive}, {claims:?}");
+        if !blocked {
+            assert_eq!(reopened.legacy(), claims);
+        }
+    }
+}
+
+#[test]
 fn malformed_ledger_records_and_claim_release_mismatch_block() {
     for content in [
         "not json\n".to_owned(),

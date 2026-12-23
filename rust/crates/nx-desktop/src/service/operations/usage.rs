@@ -1,5 +1,6 @@
 use super::*;
 use crate::quota_net::{resume_policy_at, QueryMode};
+use crate::service::project_usage_report;
 use std::collections::{BTreeMap, HashSet};
 pub(super) fn day(timestamp: i64) -> String {
     // Proleptic Gregorian civil date, with the Unix epoch as day zero.
@@ -367,6 +368,21 @@ impl Service {
                     args.get(3) == Some(&Json::Bool(true)),
                     home,
                 );
+                if report
+                    .get("rows")
+                    .and_then(Json::as_array)
+                    .is_none_or(|rows| rows.is_empty())
+                {
+                    let period = if days == i64::MAX {
+                        "all".to_owned()
+                    } else {
+                        days.to_string()
+                    };
+                    if let Some(saved) = crate::legacy_profile::cached_usage(s.data_dir(), &period)
+                    {
+                        report = project_usage_report(&saved);
+                    }
+                }
                 logs::enrich(&mut report, s.data_dir());
             }
             let platform = args.get(1).and_then(Json::as_str).unwrap_or("all");

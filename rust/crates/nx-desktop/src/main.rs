@@ -191,10 +191,10 @@ fn run(args: &[String]) -> i32 {
     }
 
     let identity = lifecycle::SystemFileIdentity;
-    let location =
+    let mut location =
         lifecycle::resolve_startup_location(&options, &root, current_exe.as_deref(), &identity);
-    let route = lifecycle::startup_route(&options, &location, env.chatgptnx_show);
-    let mode = match &route {
+    let mut route = lifecycle::startup_route(&options, &location, env.chatgptnx_show);
+    let mut mode = match &route {
         StartupRoute::Redirect { executable } => return launch_redirect(executable, args),
         StartupRoute::SetupRequired { mode, .. } | StartupRoute::Launch { mode } => mode.clone(),
     };
@@ -218,6 +218,33 @@ fn run(args: &[String]) -> i32 {
             }
         }
         Ok(lifecycle::AcquireOutcome::Acquired { handle, .. }) => {
+            let may_import = matches!(mode, lifecycle::StartupMode::Desktop { .. })
+                || matches!(route, StartupRoute::SetupRequired { broken: false, .. });
+            if may_import && !options.uninstall && !options.is_internal_mode() {
+                let candidates = nx_desktop::legacy_profile::system_candidates(
+                    &root,
+                    current_exe.as_deref(),
+                    options.home.is_none(),
+                );
+                match nx_desktop::legacy_profile::import(&root, &candidates) {
+                    Ok(true) => {
+                        location = lifecycle::resolve_startup_location(
+                            &options,
+                            &root,
+                            current_exe.as_deref(),
+                            &identity,
+                        );
+                        route = lifecycle::startup_route(&options, &location, env.chatgptnx_show);
+                        mode = options.mode(env.chatgptnx_show);
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        eprintln!("ChatGPTnx 无法完成旧数据迁移：{error}");
+                        port.release(handle);
+                        return 1;
+                    }
+                }
+            }
             if matches!(route, StartupRoute::SetupRequired { .. }) {
                 let Some(exe) = current_exe.clone() else {
                     port.release(handle);
