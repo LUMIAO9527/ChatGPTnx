@@ -14,6 +14,8 @@ mod location;
 pub(super) mod logs;
 mod otp;
 mod pricing;
+#[cfg(windows)]
+mod quota_jobs;
 mod transfer;
 pub(super) mod usage;
 #[cfg(windows)]
@@ -23,6 +25,8 @@ type Result<T> = std::result::Result<T, &'static str>;
 pub(super) struct Pending {
     #[cfg(windows)]
     pub(super) jobs: jobs::Worker,
+    #[cfg(windows)]
+    pub(super) quota_jobs: Option<quota_jobs::QuotaJobs>,
     pub(super) operation: Option<Json>,
     pub(super) result: Option<Json>,
     logs: logs::Cache,

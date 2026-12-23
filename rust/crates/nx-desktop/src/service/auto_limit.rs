@@ -4,7 +4,7 @@ use crate::{
     desktop_resume,
     login::CancelFlag,
     ports::{Clock, NativeProcess, SystemClock},
-    quota_net::{QueryMode, WinHttpPort},
+    quota_net::{QueryMode, RefreshContext, Tier, WinHttpPort},
     switch_timing::{utc_ms, SwitchTiming},
 };
 use nx_vault::{
@@ -124,7 +124,6 @@ impl Watcher {
         self.plan = None;
         self.state.near = None;
         self.state.source_trace = None;
-        self.state.source_due = None;
     }
 }
 impl Drop for Watcher {
@@ -138,7 +137,6 @@ struct State {
     seen: HashMap<FailureKey, (Instant, SwitchTiming)>,
     near: Option<(String, AccountQuota)>,
     source_trace: Option<SwitchTiming>,
-    source_due: Option<Instant>,
 }
 
 #[derive(PartialEq, Eq, Hash, Clone)]
@@ -419,16 +417,18 @@ fn prepare_source(
     let cached_exhausted =
         event.is_none() && cached_source.is_some_and(|row| exhausted(row, from, now).is_some());
     let query_state = QuotaState::new(store.clone());
-    let net = QuotaNet::new(&WinHttpPort, &SystemClock, &query_state);
-    let warm = cached_source
-        .and_then(|v| source_quota(v, from, now))
-        .is_some_and(|q| near_limit(&q, now))
+    let net = QuotaNet::new(&WinHttpPort, &SystemClock, &query_state).scheduled(RefreshContext {
+        tier: Tier::Active,
+        trigger: "relay_preflight",
+        recovering: false,
+    });
+    let cached_quota = cached_source.and_then(|v| source_quota(v, from, now));
+    let warm = cached_quota.as_ref().is_some_and(|q| near_limit(q, now))
         || state
             .near
             .as_ref()
             .is_some_and(|(digest, quota)| digest == &before.digest && near_limit(quota, now));
-    let sample = event.is_none() && poll && state.source_due.is_none_or(|t| Instant::now() >= t);
-    if event.is_none() && !sample && !cached_exhausted && !(warm && poll) {
+    if event.is_none() && !cached_exhausted && !(warm && poll) {
         return None;
     }
 
@@ -460,7 +460,7 @@ fn prepare_source(
             true
         })();
     let mut source = None;
-    if sample || idle {
+    if idle {
         timing.mark("source_preflight_start");
         let data = net.query(from, true, QueryMode::Preflight, Some(cancel));
         timing.mark("source_preflight_end");
@@ -472,23 +472,12 @@ fn prepare_source(
         }
         let quota = source_quota(&data, from, read_at);
         let near = quota.as_ref().is_some_and(|q| near_limit(q, read_at));
-        if sample {
-            timing.mark(if near {
-                "near_limit_sample"
-            } else {
-                "source_sample"
-            });
-            let minutes = settings.int_at("poll_minutes").unwrap_or(10).max(1) as u64;
-            state.source_due = Some(Instant::now() + Duration::from_secs(minutes.min(1440) * 60));
-        }
         state.near = quota
             .filter(|_| near)
             .map(|quota| (before.digest.clone(), quota));
-        if idle {
-            source = exhausted(&data, from, read_at);
-            if source.is_none() {
-                timing.mark("source_exhaustion_unconfirmed");
-            }
+        source = exhausted(&data, from, read_at);
+        if source.is_none() {
+            timing.mark("source_exhaustion_unconfirmed");
         }
     }
     if event.is_none() && source.is_none() && !warm && state.near.is_none() {
@@ -509,7 +498,14 @@ fn prepare_source(
 
 fn cached_accounts(store: &Store) -> Option<Vec<Json>> {
     let doc = nx_vault::settings::read_state(&store.state_path()).ok()?;
-    Some(doc.get_path(&["cache", "accounts"])?.as_array()?.to_vec())
+    Some(
+        doc.get_path(&["cache", "accounts"])?
+            .as_array()?
+            .iter()
+            .cloned()
+            .map(super::operations::usage::project_quota)
+            .collect(),
+    )
 }
 
 fn prepare_candidates(
@@ -523,7 +519,11 @@ fn prepare_candidates(
     let now = SystemClock.now_unix();
     let timing = &work.timing;
     let state = QuotaState::new(store.clone());
-    let net = QuotaNet::new(&WinHttpPort, &SystemClock, &state);
+    let net = QuotaNet::new(&WinHttpPort, &SystemClock, &state).scheduled(RefreshContext {
+        tier: Tier::NextUp,
+        trigger: "relay_preflight",
+        recovering: false,
+    });
     let allowed = |email: &str, auth: &CredentialFacts| {
         store.snapshot_path(email).is_ok_and(|path| {
             credential_facts(&path).is_some_and(|facts| facts.digest == auth.digest)

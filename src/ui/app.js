@@ -14,7 +14,7 @@
   }
   const $ = (q, root = document) => root.querySelector(q);
   const {esc, icon, tool, link, settingsGroup, actionButton, selectionButton, switchButton, segmented, systemSettings, autoRelaySetting, taskContinuationSetting,
-         notificationSettings, quotaSummary, quotaColumns, remaining, displayWindows, readableQuota, planLabel, accountName, accountChoice, creditValue, brandMark, avatar, accountIdentity} = window.NXComponents;
+         notificationSettings, quotaSummary, quotaColumns, remaining, displayWindows, historicalWindow, quotaStatus, readableQuota, planLabel, accountName, accountChoice, creditValue, brandMark, avatar, accountIdentity} = window.NXComponents;
   const defaults = {appearance:'system', window_material:'glass', autostart:false,
     auto_relay:false, auto_relay_excluded:[], early_anchor:false, early_anchor_accounts:[], task_continuation:true, resume_message:'继续',
     notify_credential:true, notify_low:false, notify_reset_expiry:true, relay_pick:null};
@@ -165,6 +165,8 @@
     const code=a?.error_code;
     if(code==='query_policy_unavailable')return {title:'查询保护暂不可用',detail:'检查目录权限后，点击恢复查询',action:'retry-query',label:'恢复查询'};
     if(code==='reauth_required'||code===401)return {title:'登录需要恢复',detail:'重新登录后更新额度',action:'reauth',label:'重新登录'};
+    if(code==='tls_certificate')return {title:'服务器证书校验失败',detail:'请检查系统时间和网络',action:'refresh-one',label:'重试'};
+    if(a?.quota_failures!=null)return {title:quotaStatus(a)||'等待更新',detail:a.quota_failures>=3?'请稍后重新查询':'等待下一次查询',action:'refresh-one',label:'重试'};
     if(code===403)return {title:'查询已暂停',detail:'服务拒绝访问；确认权限恢复后再试',action:'retry-query',label:'恢复查询'};
     if(code==='schema')return {title:'额度数据格式无法识别',detail:a.retry_at>now()?`下次查询：${dateTime(a.retry_at)}`:'请重新查询额度'};
     if(a?.retry_at>now())return {title:code===429?'请求过频，已暂停':'连接异常，稍后再试',detail:`下次查询：${dateTime(a.retry_at)}`};
@@ -175,12 +177,13 @@
     return {title:'额度暂不可用',detail:a?.err||'请稍后重试',action:'refresh-one',label:'重试'};
   }
   function bars(a,retry=false) {
-    if (!displayWindows(a).length) {
+    const windows=displayWindows(a);
+    if (!windows.length) {
       const state=failure(a);
       return `<div class="quota-failure quota-slot" role="group" aria-label="${esc(state.title)}">${icon('info')}<span class="quota-failure-copy"><strong>${esc(state.title)}</strong><small title="${esc(state.detail)}">${esc(state.detail)}</small></span>${retry&&state.action?`<button class="control control--large secondary" data-action="${state.action}" data-email="${esc(a.email)}" ${disabled()}>${esc(state.label)}</button>`:''}</div>`;
     }
-    const duo=displayWindows(a).length>1;
-    return `<div class="quota-bars quota-slot ${duo?'duo':''}" aria-label="剩余额度">${displayWindows(a).slice(0,2).map(w=>`<div class="${100-w.used<=10?'low':''}"><div class="quota-bar-head"><span class="quota-label">${esc(w.label)}剩余</span><span class="reset mono" data-reset="${w.resets_at}" data-reset-compact title="${esc(resetTitle(w.resets_at))}">${compactReset(w.resets_at)}</span><b class="mono">${remaining(w)}%</b></div><div class="track"><span style="width:${remaining(w)}%"></span></div></div>`).join('')}</div>`;
+    const status=quotaStatus(a);
+    return `<div class="quota-bars quota-slot ${windows.length>1?'duo':''}" aria-label="账号额度">${windows.slice(0,2).map(w=>`<div class="${historicalWindow(w)?'quota-history':100-w.used<=10?'low':''}"><div class="quota-bar-head"><span class="quota-label">${esc(w.label)}${historicalWindow(w)?'历史':'剩余'}</span><span class="reset mono" data-reset="${w.resets_at}" data-reset-compact title="${esc(resetTitle(w.resets_at))}">${compactReset(w.resets_at)}</span><b class="mono">${remaining(w)}%</b></div><div class="track"><span style="width:${remaining(w)}%"></span></div></div>`).join('')}${status?`<small class="quota-update ${a.quota_failures>=3?'danger':'muted'}">${esc(status)}</small>`:''}</div>`;
   }
   const identity=accountIdentity;
   function accountCard(a, detail=false, note='') {
@@ -861,7 +864,7 @@
       if(result&&data.operation?.id!==refreshId){
         refreshId=null;
         if(!result.ok)dismiss('error:'+result.id);
-        notify(result.ok?'账号状态已刷新':data.last_error?.id===result.id?data.last_error.message:'刷新失败，请重试',
+        if(!result.quota_waiting)notify(result.ok?'账号状态已刷新':data.last_error?.id===result.id?data.last_error.message:'刷新失败，请重试',
           {key:'result:'+result.id,tone:result.ok?'success':'error',duration:4000});
       }
       applyAppearance(data.settings.appearance);
@@ -1257,7 +1260,12 @@
         break;
       case 'retry-resume-task':await run('retry_resume_task',b.dataset.revision,val);break;
       case 'home':closeSheet();break;
-      case 'detail':show('detail',target);break;
+      case 'detail':{
+        show('detail',target);
+        const account=data.accounts.find(a=>a.email===target);
+        if(!config.demo&&account&&(!valid(account)||now()-account.fetched_at>=60))void api('refresh_one',target,true).catch(()=>{});
+        break;
+      }
       case 'login-browser-menu':
         if(ui.loginBrowserMenuOpen)closeLoginBrowserMenu(true);
         else showLoginBrowserMenu();
@@ -1649,7 +1657,8 @@
     for(const el of app.querySelectorAll('[data-reset]')){
       const ts=Number(el.dataset.reset);el.textContent=el.hasAttribute('data-reset-compact')?compactReset(ts):reset(ts);
     }
-    const sig=data.accounts.map(a=>`${a.email}:${valid(a)}`).join('|');if(sig!==freshSignature){freshSignature=sig;renderHome();}
+    const sig=data.accounts.map(a=>`${a.email}:${valid(a)}:${displayWindows(a).map(historicalWindow)}`).join('|');
+    if(sig!==freshSignature){freshSignature=sig;renderHome();if(['detail','quota-overview','usage'].includes(ui.page))renderSheet();}
   },1000);
   function schedulePoll(delay=null){
     clearTimeout(pollTimer);pollTimer=null;

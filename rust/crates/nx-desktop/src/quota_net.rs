@@ -11,10 +11,11 @@ use crate::vault_store::{
 use nx_vault::atomic;
 use nx_vault::json::Json;
 use nx_vault::settings;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 pub const BASE_URL: &str = "https://chatgpt.com/backend-api";
 pub const PRIMARY_ENDPOINT: &str = "/wham/usage";
@@ -23,6 +24,7 @@ pub const RESET_DETAIL_ENDPOINT: &str = "/wham/rate-limit-reset-credits";
 pub const RESET_CONSUME_ENDPOINT: &str = "/wham/rate-limit-reset-credits/consume";
 pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_QUERY_TIMEOUT_SECONDS: u64 = 45;
+pub(crate) const QUOTA_BUDGET_MS: u64 = 15_000;
 pub const MAX_POLICY_BYTES: usize = 1024 * 1024;
 const NETWORK_RETRY_SECONDS: f64 = 60.0;
 const LOCAL_CODES: [&str; 12] = [
@@ -68,9 +70,16 @@ pub enum QueryMode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FlightKey {
-    path: String,
     credential: String,
-    quota: bool,
+}
+
+pub(crate) use nx_providers::refresh_schedule::Role as Tier;
+
+#[derive(Clone, Copy)]
+pub(crate) struct RefreshContext {
+    pub tier: Tier,
+    pub trigger: &'static str,
+    pub recovering: bool,
 }
 
 #[derive(Default)]
@@ -82,6 +91,36 @@ struct FlightState {
 struct Flight {
     state: Mutex<FlightState>,
     condvar: Condvar,
+}
+
+#[derive(Default)]
+struct FlightTable {
+    requests: HashMap<FlightKey, Arc<Flight>>,
+    occupied: [bool; 3],
+    low_sends: VecDeque<u64>,
+    accounts: HashMap<String, usize>,
+}
+
+#[derive(Default)]
+struct SharedQueries {
+    flights: Mutex<FlightTable>,
+    available: Condvar,
+}
+
+fn shared_queries(store: &Store) -> Arc<SharedQueries> {
+    static STORES: OnceLock<Mutex<HashMap<PathBuf, Weak<SharedQueries>>>> = OnceLock::new();
+    let mut stores = STORES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let path = store.data_dir().to_path_buf();
+    if let Some(shared) = stores.get(&path).and_then(Weak::upgrade) {
+        return shared;
+    }
+    stores.retain(|_, entry| entry.strong_count() > 0);
+    let shared = Arc::new(SharedQueries::default());
+    stores.insert(path, Arc::downgrade(&shared));
+    shared
 }
 
 impl Flight {
@@ -101,7 +140,7 @@ pub type ResetSyncHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct QuotaState {
     store: Store,
-    in_flight: Mutex<HashMap<FlightKey, Arc<Flight>>>,
+    shared: Arc<SharedQueries>,
     probes: Mutex<HashSet<String>>,
     reset_sync_hook: Mutex<Option<ResetSyncHook>>,
 }
@@ -109,10 +148,86 @@ pub struct QuotaState {
 impl QuotaState {
     pub fn new(store: Store) -> Self {
         Self {
+            shared: shared_queries(&store),
             store,
-            in_flight: Mutex::new(HashMap::new()),
             probes: Mutex::new(HashSet::new()),
             reset_sync_hook: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn low_ready_at(&self, now: u64) -> u64 {
+        let table = self
+            .shared
+            .flights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if table.low_sends.len() < 5 {
+            return now;
+        }
+        table
+            .low_sends
+            .front()
+            .map_or(now, |stamp| now.max(stamp.saturating_add(600_000)))
+    }
+
+    fn reserve_low_send(&self, now: u64) -> bool {
+        let mut table = self
+            .shared
+            .flights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        table
+            .low_sends
+            .retain(|stamp| now.saturating_sub(*stamp) < 600_000);
+        if table.low_sends.len() >= 5 {
+            return false;
+        }
+        table.low_sends.push_back(now);
+        true
+    }
+
+    pub(crate) fn diagnose(&self, email: &str, context: RefreshContext, mut row: Json) {
+        use std::io::Write;
+        static LOG: Mutex<()> = Mutex::new(());
+        let account = {
+            let mut table = self
+                .shared
+                .flights
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let next = table.accounts.len() + 1;
+            *table.accounts.entry(email.to_owned()).or_insert(next)
+        };
+        row.set("account", account.into());
+        row.set(
+            "tier",
+            match context.tier {
+                Tier::Active => "active",
+                Tier::NextUp => "next_up",
+                Tier::Pool => "pool",
+            }
+            .into(),
+        );
+        row.set("trigger", context.trigger.into());
+        row.set("recovering", context.recovering.into());
+        let Ok(line) = row.to_compact() else { return };
+        let _guard = LOG.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.store.data_dir().join("quota-refresh.jsonl");
+        if nx_vault::atomic::assert_safe_path(&path).is_err() {
+            return;
+        }
+        if fs::metadata(&path).is_ok_and(|info| info.len() >= 256 * 1024) {
+            let previous = path.with_extension("jsonl.1");
+            if nx_vault::atomic::assert_safe_path(&previous).is_err() {
+                return;
+            }
+            let _ = fs::remove_file(&previous);
+            if fs::rename(&path, previous).is_err() {
+                return;
+            }
+        }
+        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{line}");
         }
     }
 
@@ -138,6 +253,30 @@ impl QuotaState {
             hook(event);
         }
     }
+}
+
+fn next_round() -> i64 {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static FIRST: OnceLock<i64> = OnceLock::new();
+    static SEQUENCE: AtomicI64 = AtomicI64::new(0);
+    *FIRST.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_micros() as i64)
+    }) + SEQUENCE.fetch_add(1, Ordering::Relaxed)
+}
+
+fn retryable_primary(failure: &Failure) -> bool {
+    (matches!(failure.code.as_str(), Some("network" | "timeout"))
+        && !matches!(
+            failure.details.str_at("transport_error"),
+            Some("tls_certificate" | "http_protocol")
+        ))
+        || (failure
+            .code
+            .as_i64()
+            .is_some_and(|code| (502..=504).contains(&code))
+            && failure.details.bool_at("has_retry_after") != Some(true))
 }
 
 #[derive(Clone)]
@@ -220,6 +359,9 @@ impl Failure {
             "transport_error",
             "timeout_ms",
             "elapsed_ms",
+            "request_sent",
+            "quota_round",
+            "policy_shortcut",
         ] {
             if let Some(value) = self.details.get(key) {
                 if !value.is_null() {
@@ -238,11 +380,22 @@ pub struct QuotaNet<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> {
     http: &'a H,
     clock: &'a C,
     state: &'a QuotaState,
+    context: Option<RefreshContext>,
 }
 
 impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
     pub fn new(http: &'a H, clock: &'a C, state: &'a QuotaState) -> Self {
-        Self { http, clock, state }
+        Self {
+            http,
+            clock,
+            state,
+            context: None,
+        }
+    }
+
+    pub(crate) fn scheduled(mut self, context: RefreshContext) -> Self {
+        self.context = Some(context);
+        self
     }
 
     pub fn refresh(&self, email: &str, current: bool, cancel: Option<&CancelFlag>) -> Json {
@@ -251,6 +404,79 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
 
     pub fn query_usage(&self, email: &str, current: bool, cancel: Option<&CancelFlag>) -> Json {
         self.query(email, current, QueryMode::Usage, cancel)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn reset_details(&self, email: &str, current: bool, cancel: &CancelFlag) -> Json {
+        let now = self.clock.now_unix();
+        let store = &self.state.store;
+        let result = (|| {
+            let path = if current {
+                store.auth_path().to_path_buf()
+            } else {
+                store
+                    .snapshot_path(email)
+                    .map_err(|_| Failure::code_str("credential_unreadable"))?
+            };
+            let (raw, before) = store
+                .read_credential_file_with_fingerprint(&path)
+                .map_err(|_| Failure::code_str("credential_unreadable"))?;
+            let document = credential_document(&raw)
+                .map_err(|_| Failure::code_str("credential_unreadable"))?;
+            if !document.email.eq_ignore_ascii_case(email)
+                || document.workspace != document.account_id
+                || document.account_id.is_empty()
+            {
+                return Err(Failure::code_str("identity_mismatch"));
+            }
+            let credential = credential_fingerprint(&raw)
+                .map_err(|_| Failure::code_str("credential_unreadable"))?;
+            for scope in ["quota_high", "reset_credits"] {
+                let status =
+                    policy_status(self.state, now as f64, email, &credential, false, scope)
+                        .map_err(|_| Failure::policy_unavailable(true))?;
+                if !status.ready {
+                    return Err(Failure::code_str("deferred"));
+                }
+            }
+            check_delivery(store, &path, &before, Some(cancel))?;
+            let deadline = self.clock.monotonic_ms() + QUOTA_BUDGET_MS;
+            let request = HttpRequest {
+                method: "GET".into(),
+                url: format!("{BASE_URL}{RESET_DETAIL_ENDPOINT}"),
+                headers: quota_headers(&document.access_token, &document.account_id),
+                body: Vec::new(),
+            };
+            let detail = self
+                .send_with_cancel(&request, "reset_credits", deadline, Some(cancel), true)
+                .and_then(|response| {
+                    decode_json_response(response, "reset_credits", self.clock.now_unix())
+                });
+            check_delivery(store, &path, &before, Some(cancel))?;
+            let detail = detail.map_err(|failure| {
+                let scope = if failure.code.as_str() == Some("reauth_required") {
+                    "account"
+                } else {
+                    "reset_credits"
+                };
+                self.record_failure(
+                    email,
+                    &credential,
+                    &failure,
+                    scope,
+                    self.clock.now_unix() as f64,
+                )
+            })?;
+            Ok(Json::object([
+                ("ok", true.into()),
+                (
+                    "banked_resets",
+                    normalize_banked_resets(Some(&reset_payload(&detail))),
+                ),
+                ("reset_details_fetched_at", self.clock.now_unix().into()),
+            ]))
+        })();
+        result.unwrap_or_else(|failure: Failure| failure.to_json(email, now, false))
     }
 
     #[cfg(windows)]
@@ -267,7 +493,11 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             email,
             &credential,
             false,
-            "account",
+            if self.context.is_some() {
+                "quota_high"
+            } else {
+                "account"
+            },
         )
         .is_ok_and(|status| status.ready)
     }
@@ -337,39 +567,58 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 .record_failure(email, &credential_fp, &failure, "account", now)
                 .to_json(email, now_i, false);
         }
-        let status = match policy_status(self.state, now, email, &credential_fp, true, "account") {
-            Ok(status) => status,
-            Err(_) => {
-                return Failure::policy_unavailable(false).to_json(email, now_i, false);
-            }
+        let tier = self
+            .context
+            .map_or(if current { Tier::Active } else { Tier::NextUp }, |ctx| {
+                ctx.tier
+            });
+        let scope = match self.context.map(|ctx| ctx.tier) {
+            Some(Tier::Pool) => "quota_low",
+            Some(_) => "quota_high",
+            None => "account",
         };
-        if !status.ready {
-            let code = status
-                .error_code
-                .clone()
-                .unwrap_or_else(|| Json::from("unexpected"));
-            let failure = Failure {
-                code,
-                details: status.details_json(),
-                paused: status.paused,
-                retry_at: status.retry_at,
-                recorded: true,
-            };
-            return failure.to_json(email, now_i, false);
-        }
-        let timeout_seconds = query_timeout(store);
-        let deadline_ms = self
-            .clock
-            .monotonic_ms()
-            .saturating_add((timeout_seconds * 1000.0) as u64);
+        let timeout_ms = (query_timeout(store) * 1000.0) as u64;
+        let timeout_ms = self
+            .context
+            .map_or(timeout_ms, |_| timeout_ms.min(QUOTA_BUDGET_MS));
+        let deadline_ms = self.clock.monotonic_ms().saturating_add(timeout_ms);
         let mut identity_verified = false;
+        let mut quota_round = None;
         let outcome: Result<Json, Failure> = (|| {
             let flight_key = FlightKey {
-                path: path.to_string_lossy().into_owned(),
                 credential: credential_fp.clone(),
-                quota: true,
             };
-            let (raw, _shared) = self.run_flight(&flight_key, deadline_ms, cancel, || {
+            let (raw, _shared) = self.run_flight(&flight_key, tier, deadline_ms, cancel, || {
+                let round = next_round();
+                let protection_scope = if self
+                    .context
+                    .is_some_and(|context| context.recovering && context.tier == Tier::Active)
+                {
+                    "quota_probe"
+                } else {
+                    scope
+                };
+                let status = policy_status(
+                    self.state,
+                    self.clock.now_unix() as f64,
+                    email,
+                    &credential_fp,
+                    true,
+                    protection_scope,
+                )
+                .map_err(|_| Failure::policy_unavailable(true))?;
+                if !status.ready {
+                    let mut details = status.details_json();
+                    details.set("policy_shortcut", true.into());
+                    details.set("quota_round", round.into());
+                    return Err(Failure {
+                        code: status.error_code.unwrap_or_else(|| "unexpected".into()),
+                        details,
+                        paused: status.paused,
+                        retry_at: status.retry_at,
+                        recorded: true,
+                    });
+                }
                 let result = self.primary_work(
                     email,
                     &path,
@@ -378,14 +627,33 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                     &document.account_id,
                     cancel,
                     deadline_ms,
+                    round,
                 );
                 match result {
-                    Ok(value) => Ok(value),
-                    Err(failure) => {
-                        Err(self.record_failure(email, &credential_fp, &failure, "account", now))
+                    Ok(mut value) => {
+                        value.set("quota_round", round.into());
+                        Ok(value)
+                    }
+                    Err(mut failure) => {
+                        failure.details.set("quota_round", round.into());
+                        let scope = if failure.code == Json::Int(429)
+                            || failure.code.as_str() == Some("reauth_required")
+                        {
+                            "account"
+                        } else {
+                            scope
+                        };
+                        Err(self.record_failure(
+                            email,
+                            &credential_fp,
+                            &failure,
+                            scope,
+                            self.clock.now_unix() as f64,
+                        ))
                     }
                 }
             })?;
+            quota_round = raw.int_at("quota_round");
             let quota_read_at = self.clock.now_unix();
             identity_verified = true;
             match mode {
@@ -534,7 +802,9 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                         .get_path(&["query_warning", "scope"])
                         .and_then(Json::as_str);
                     if warning_scope.is_none_or(|scope| scope == "reset_credits") {
-                        if policy_succeeded(self.state, email, &credential_fp).is_err() {
+                        if policy_primary_succeeded(self.state, email, &credential_fp, scope)
+                            .is_err()
+                        {
                             return Err(Failure::policy_unavailable(false));
                         }
                         result.set("paused", Json::Bool(false));
@@ -546,12 +816,18 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             }
         })();
         match outcome {
-            Ok(result) => result,
+            Ok(mut result) => {
+                if let Some(round) = quota_round {
+                    result.set("quota_round", round.into());
+                    result.set("request_sent", true.into());
+                }
+                result
+            }
             Err(failure) => {
                 let failure = if failure.recorded {
                     failure
                 } else {
-                    self.record_failure(email, &credential_fp, &failure, "account", now)
+                    self.record_failure(email, &credential_fp, &failure, scope, now)
                 };
                 let still_verified = identity_verified
                     && !matches!(
@@ -574,6 +850,14 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         scope: &str,
         now: f64,
     ) -> Failure {
+        if matches!(
+            failure.code.as_str(),
+            Some("cancelled" | "identity_mismatch" | "deferred")
+        ) {
+            let mut failure = failure.clone();
+            failure.recorded = true;
+            return failure;
+        }
         match policy_failed(
             self.state,
             now,
@@ -591,28 +875,92 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
     #[allow(clippy::too_many_arguments)]
     fn primary_work(
         &self,
-        _email: &str,
+        email: &str,
         path: &Path,
         before: &str,
         token: &str,
         account_id: &str,
         cancel: Option<&CancelFlag>,
         deadline_ms: u64,
+        round: i64,
     ) -> Result<Json, Failure> {
-        check_delivery(&self.state.store, path, before, cancel)?;
-        check_deadline(self.clock, deadline_ms)?;
-        let raw = self.http_get_json(PRIMARY_ENDPOINT, token, account_id, deadline_ms)?;
-        let response_account = raw.get("account_id").and_then(Json::as_str);
-        let response_email = raw.get("email").and_then(Json::as_str).unwrap_or("");
-        if response_account != Some(account_id) || !response_email.eq_ignore_ascii_case(_email) {
-            return Err(Failure::code_str("identity_mismatch").with_phase("quota"));
+        let request = HttpRequest {
+            method: "GET".to_owned(),
+            url: format!("{BASE_URL}{PRIMARY_ENDPOINT}"),
+            headers: quota_headers(token, account_id),
+            body: Vec::new(),
+        };
+        let mut first_failure = None;
+        for attempt in 1..=if self.context.is_some() { 2 } else { 1 } {
+            check_delivery(&self.state.store, path, before, cancel)?;
+            check_deadline(self.clock, deadline_ms)?;
+            let start = self.clock.monotonic_ms();
+            if self.context.is_some_and(|ctx| ctx.tier == Tier::Pool)
+                && !self.state.reserve_low_send(start)
+            {
+                return Err(first_failure.unwrap_or_else(|| Failure::code_str("deferred")));
+            }
+            let attempt_deadline = if self.context.is_some() {
+                deadline_ms.min(start + if attempt == 1 { 6_000 } else { 7_000 })
+            } else {
+                deadline_ms
+            };
+            let response = self
+                .send_with_cancel(
+                    &request,
+                    "quota",
+                    attempt_deadline,
+                    cancel,
+                    self.context.is_some(),
+                )
+                .and_then(|response| decode_json_response(response, "quota", self.clock.now_unix()))
+                .and_then(|raw| {
+                    let response_email = raw.str_at("email").unwrap_or("");
+                    if raw.str_at("account_id") != Some(account_id)
+                        || !response_email.eq_ignore_ascii_case(email)
+                    {
+                        return Err(Failure::code_str("identity_mismatch").with_phase("quota"));
+                    }
+                    limits_payload(&raw).and_then(|payload| {
+                        normalize_limits(&payload, email, self.clock.now_unix())
+                    })?;
+                    Ok(raw)
+                });
+            check_delivery(&self.state.store, path, before, cancel)?;
+            let mut failure = match response {
+                Ok(raw) => {
+                    self.diagnose_attempt(email, round, attempt, start, None);
+                    return Ok(raw);
+                }
+                Err(failure) => failure,
+            };
+            failure.details.set("request_sent", true.into());
+            self.diagnose_attempt(email, round, attempt, start, Some(&failure));
+            let delay = 700 + nx_providers::refresh_schedule::spread(&round, 601);
+            if self.context.is_none()
+                || attempt == 2
+                || !retryable_primary(&failure)
+                || self.clock.monotonic_ms().saturating_add(delay + 1) >= deadline_ms
+            {
+                return Err(failure);
+            }
+            let until = self.clock.monotonic_ms().saturating_add(delay);
+            while self.clock.monotonic_ms() < until {
+                if cancel.is_some_and(CancelFlag::is_cancelled) {
+                    return Err(Failure::code_str("cancelled").with_phase("quota"));
+                }
+                self.clock
+                    .wait_ms(until.saturating_sub(self.clock.monotonic_ms()).min(25));
+            }
+            first_failure = Some(failure);
         }
-        Ok(raw)
+        unreachable!("primary query uses at most two attempts")
     }
 
     fn run_flight<F>(
         &self,
         key: &FlightKey,
+        tier: Tier,
         deadline_ms: u64,
         cancel: Option<&CancelFlag>,
         work: F,
@@ -625,16 +973,33 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         }
         loop {
             let (entry, leader) = {
-                let mut map = self
+                let mut table = self
                     .state
-                    .in_flight
+                    .shared
+                    .flights
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(entry) = map.get(key) {
+                if let Some(entry) = table.requests.get(key) {
                     (entry.clone(), false)
+                } else if table.occupied[tier.index()] {
+                    if cancel.is_some_and(CancelFlag::is_cancelled) {
+                        return Err(Failure::code_str("cancelled").with_phase("policy"));
+                    }
+                    if self.clock.monotonic_ms() >= deadline_ms {
+                        return Err(Failure::code_str("deferred").with_phase("policy"));
+                    }
+                    drop(
+                        self.state
+                            .shared
+                            .available
+                            .wait_timeout(table, Duration::from_millis(15))
+                            .unwrap_or_else(|e| e.into_inner()),
+                    );
+                    continue;
                 } else {
                     let entry = Arc::new(Flight::new());
-                    map.insert(key.clone(), entry.clone());
+                    table.occupied[tier.index()] = true;
+                    table.requests.insert(key.clone(), entry.clone());
                     (entry, true)
                 }
             };
@@ -649,18 +1014,22 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                     state.finished = true;
                 }
                 {
-                    let mut map = self
+                    let mut table = self
                         .state
-                        .in_flight
+                        .shared
+                        .flights
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if map
+                    if table
+                        .requests
                         .get(key)
                         .is_some_and(|existing| Arc::ptr_eq(existing, &entry))
                     {
-                        map.remove(key);
+                        table.requests.remove(key);
                     }
+                    table.occupied[tier.index()] = false;
                 }
+                self.state.shared.available.notify_all();
                 entry.condvar.notify_all();
                 return result.map(|value| (value, false));
             }
@@ -670,7 +1039,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 }
                 let now = self.clock.monotonic_ms();
                 if now >= deadline_ms {
-                    return Err(Failure::code_str("timeout").with_phase("quota"));
+                    return Err(Failure::code_str("deferred").with_phase("policy"));
                 }
                 let mut state = entry
                     .state
@@ -696,7 +1065,8 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             match result {
                 Ok(value) => return Ok((value, true)),
                 Err(failure)
-                    if failure.is_cancelled() && !cancel.is_some_and(CancelFlag::is_cancelled) =>
+                    if (failure.is_cancelled() || failure.code.as_str() == Some("deferred"))
+                        && !cancel.is_some_and(CancelFlag::is_cancelled) =>
                 {
                     continue;
                 }
@@ -735,43 +1105,90 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         phase: &str,
         deadline_ms: u64,
     ) -> Result<HttpResponse, Failure> {
+        self.send_with_cancel(request, phase, deadline_ms, None, false)
+    }
+
+    fn send_with_cancel(
+        &self,
+        request: &HttpRequest,
+        phase: &str,
+        deadline_ms: u64,
+        cancel: Option<&CancelFlag>,
+        quota: bool,
+    ) -> Result<HttpResponse, Failure> {
         let now = self.clock.monotonic_ms();
         if now >= deadline_ms {
             return Err(Failure::code_str("timeout").with_phase(phase));
         }
         let remaining_ms = deadline_ms.saturating_sub(now).max(1);
         let started = self.clock.monotonic_ms();
-        let response = self
-            .http
-            .send_with_timeout(request, remaining_ms)
-            .map_err(|error| {
-                let code = match error {
-                    PortError::Timeout => "timeout",
-                    PortError::Unavailable | PortError::Io(_) => "network",
-                    PortError::Invalid(_) => "schema",
-                };
-                let transport = if code == "timeout" {
-                    "timeout"
-                } else {
-                    "connection_error"
-                };
-                Failure::code_str(code).with_details(Json::object([
-                    ("phase", Json::from(phase)),
-                    ("transport_error", Json::from(transport)),
-                    (
-                        "timeout_ms",
-                        Json::Int(i64::try_from(remaining_ms).unwrap_or(i64::MAX)),
-                    ),
-                    (
-                        "elapsed_ms",
-                        Json::Int(self.clock.monotonic_ms().saturating_sub(started) as i64),
-                    ),
-                ]))
-            })?;
+        let response = if quota {
+            self.http.send_quota(request, remaining_ms, cancel)
+        } else {
+            self.http.send_with_timeout(request, remaining_ms)
+        }
+        .map_err(|error| {
+            let (code, transport) = match error {
+                PortError::Timeout => ("timeout", "timeout"),
+                PortError::Unavailable | PortError::Io(_) => ("network", "connection_error"),
+                PortError::Transport(crate::ports::TransportError::Certificate) => {
+                    ("tls_certificate", "tls_certificate")
+                }
+                PortError::Transport(error) => ("network", error.code()),
+                PortError::Invalid(_) => ("schema", "http_protocol"),
+                PortError::Cancelled => ("cancelled", "cancelled"),
+            };
+            Failure::code_str(code).with_details(Json::object([
+                ("phase", Json::from(phase)),
+                ("transport_error", Json::from(transport)),
+                (
+                    "timeout_ms",
+                    Json::Int(i64::try_from(remaining_ms).unwrap_or(i64::MAX)),
+                ),
+                (
+                    "elapsed_ms",
+                    Json::Int(self.clock.monotonic_ms().saturating_sub(started) as i64),
+                ),
+            ]))
+        })?;
         if self.clock.monotonic_ms() >= deadline_ms {
-            return Err(Failure::code_str("timeout").with_phase(phase));
+            let mut failure = Failure::code_str("timeout").with_phase(phase);
+            failure.details.set("transport_error", "timeout".into());
+            return Err(failure);
         }
         Ok(response)
+    }
+
+    fn diagnose_attempt(
+        &self,
+        email: &str,
+        round: i64,
+        attempt: i64,
+        start: u64,
+        failure: Option<&Failure>,
+    ) {
+        let Some(context) = self.context else { return };
+        let mut row = Json::object([
+            ("round", round.into()),
+            ("attempt", attempt.into()),
+            ("request_sent", true.into()),
+            (
+                "elapsed_ms",
+                (self.clock.monotonic_ms().saturating_sub(start) as i64).into(),
+            ),
+            ("phase", "quota".into()),
+            (
+                "result",
+                failure.map_or("ok".into(), |failure| failure.code.clone()),
+            ),
+        ]);
+        if let Some(transport) = failure
+            .and_then(|f| f.details.str_at("transport_error"))
+            .filter(|code| valid_transport_error(code))
+        {
+            row.set("transport_error", transport.into());
+        }
+        self.state.diagnose(email, context, row);
     }
 
     pub fn verify_candidate(
@@ -1280,6 +1697,7 @@ struct NetworkPolicy {
 struct PolicyData {
     accounts: BTreeMap<String, PolicyEntry>,
     network: NetworkPolicy,
+    service_retry_at: f64,
 }
 
 struct PolicyStatus {
@@ -1328,10 +1746,11 @@ fn is_hex64(value: &str) -> bool {
 }
 
 fn account_key(email: &str, scope: &str) -> String {
-    let prefix = if scope == "reset_credits" {
-        "query:reset_credits:"
-    } else {
-        "query:"
+    let prefix = match scope {
+        "reset_credits" => "query:reset_credits:",
+        "quota_high" | "quota_probe" => "query:quota_high:",
+        "quota_low" => "query:quota_low:",
+        _ => "query:",
     };
     nx_vault::sha256::digest_hex(format!("{prefix}{}", email.to_lowercase()).as_bytes())
 }
@@ -1448,6 +1867,7 @@ fn read_policy(store: &Store) -> Result<PolicyData, String> {
         raw_network.remove("recent");
     }
     data.network = network;
+    data.service_retry_at = number_or_zero(document.get("service_retry_at"));
     Ok(data)
 }
 
@@ -1537,6 +1957,7 @@ fn write_policy(store: &Store, data: &PolicyData) -> Result<(), String> {
         .collect::<Vec<_>>();
     let document = Json::object([
         ("version", Json::Int(1)),
+        ("service_retry_at", number_json(data.service_retry_at)),
         ("accounts", accounts),
         (
             "network",
@@ -1565,13 +1986,31 @@ fn policy_status_from_data(
     scope: &str,
 ) -> PolicyStatus {
     let key = account_key(email, scope);
-    let entry = data
+    let universal = data
         .accounts
-        .get(&key)
-        .filter(|entry| entry.credential == credential)
+        .get(&account_key(email, "account"))
+        .filter(|entry| {
+            entry.credential == credential
+                && (entry.paused
+                    || entry.error_code == Some(Json::Int(429)) && entry.retry_at > now)
+        });
+    let entry = universal
+        .filter(|_| matches!(scope, "quota_high" | "quota_low" | "quota_probe"))
+        .or_else(|| {
+            data.accounts
+                .get(&key)
+                .filter(|entry| entry.credential == credential)
+        })
         .cloned()
         .unwrap_or_default();
-    let mut ready = !entry.paused && entry.retry_at <= now;
+    let probe = scope == "quota_probe"
+        && entry.error_code.as_ref().is_some_and(|code| {
+            matches!(code.as_str(), Some("network" | "timeout"))
+                || code
+                    .as_i64()
+                    .is_some_and(|status| (502..=504).contains(&status))
+        });
+    let mut ready = !entry.paused && (entry.retry_at <= now || probe);
     let mut error_code = entry.error_code.clone();
     let mut retry_at = if entry.retry_at > 0.0 {
         Some(entry.retry_at)
@@ -1580,10 +2019,20 @@ fn policy_status_from_data(
     };
     let mut paused = entry.paused;
     let mut details = entry.clone();
-    let global_retry = if scope == "reset_credits" {
-        0.0
-    } else {
+    if data.service_retry_at > now && !paused {
+        details.phase = Some("policy".to_owned());
+        return PolicyStatus {
+            ready: false,
+            paused: false,
+            retry_at: Some(data.service_retry_at),
+            error_code: Some(429.into()),
+            details,
+        };
+    }
+    let global_retry = if scope == "account" {
         data.network.retry_at
+    } else {
+        0.0
     };
     if global_retry > now && ready {
         let mut probes = state
@@ -1747,6 +2196,9 @@ fn policy_failed(
             .filter(|value| (0..=600_000).contains(value)),
     };
     data.accounts.insert(key.clone(), entry);
+    if code == &Json::Int(429) {
+        data.service_retry_at = data.service_retry_at.max(retry_at);
+    }
     if scope == "account" && matches!(code.as_str(), Some("network" | "timeout")) {
         data.network
             .recent
@@ -1761,6 +2213,31 @@ fn policy_failed(
     Ok(policy_status_from_data(
         state, &data, now, email, credential, false, scope,
     ))
+}
+
+fn policy_primary_succeeded(
+    state: &QuotaState,
+    email: &str,
+    credential: &str,
+    scope: &str,
+) -> Result<(), String> {
+    if scope == "account" {
+        return policy_succeeded(state, email, credential);
+    }
+    let _guard = POLICY_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut data = read_policy(&state.store)?;
+    let key = account_key(email, scope);
+    if data
+        .accounts
+        .get(&key)
+        .is_some_and(|entry| entry.credential == credential)
+    {
+        data.accounts.remove(&key);
+        write_policy(&state.store, &data)?;
+    }
+    Ok(())
 }
 
 fn policy_succeeded(state: &QuotaState, email: &str, _credential: &str) -> Result<(), String> {
@@ -1818,6 +2295,8 @@ pub fn resume_policy_at(state: &QuotaState, email: &str, now: f64) -> Result<boo
     }
     data.accounts.remove(&key);
     data.accounts.remove(&account_key(email, "reset_credits"));
+    data.accounts.remove(&account_key(email, "quota_high"));
+    data.accounts.remove(&account_key(email, "quota_low"));
     if data.network.retry_at > now {
         state
             .probes
@@ -1922,6 +2401,7 @@ fn message_for(code: &Json) -> String {
             "reauth_required" => "登录已失效，请重新登录该账号",
             "network" => "查询连接失败或超时，等待冷却后重试",
             "timeout" => "查询超时，等待冷却后重试",
+            "tls_certificate" => "服务器证书校验失败",
             "schema" => "查询结构无法识别",
             "cancelled" => "后台查询已暂停",
             "response_too_large" => "查询响应超过读取上限",
@@ -2003,10 +2483,12 @@ fn http_diagnostics(response: &HttpResponse, now: i64, phase: &str) -> Json {
         }
     }
     if let Some(value) = header_value(&response.headers, "retry-after") {
-        if let Ok(seconds) = value.trim().parse::<f64>() {
-            if seconds.is_finite() && (0.0..=31_536_000.0).contains(&seconds) {
-                details.set("retry_after_at", number_json((now as f64 + seconds).ceil()));
-            }
+        details.set("has_retry_after", true.into());
+        let at = std::time::UNIX_EPOCH + Duration::from_secs(now.max(0) as u64);
+        if let Some(end) = nx_providers::parse_retry_after(value, at)
+            .and_then(|end| end.duration_since(std::time::UNIX_EPOCH).ok())
+        {
+            details.set("retry_after_at", number_json(end.as_secs_f64().ceil()));
         }
     }
     details
@@ -2916,6 +3398,15 @@ impl HttpPort for WinHttpPort {
     ) -> Result<HttpResponse, PortError> {
         winhttp_impl::send(request, timeout_ms)
     }
+
+    fn send_quota(
+        &self,
+        request: &HttpRequest,
+        timeout_ms: u64,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<HttpResponse, PortError> {
+        winhttp_impl::send_quota(request, timeout_ms, cancel)
+    }
 }
 
 #[cfg(windows)]
@@ -2926,6 +3417,9 @@ pub fn winhttp_probe_request_phase_timeouts(
     winhttp_impl::probe_request_phase_timeouts(timeout_ms)
 }
 
+#[cfg(all(test, windows))]
+pub(crate) use winhttp_impl::send_quota_loopback;
+
 #[cfg(windows)]
 mod winhttp_impl {
     use super::{HttpRequest, HttpResponse, MAX_RESPONSE_BYTES};
@@ -2934,6 +3428,13 @@ mod winhttp_impl {
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
+
+    mod quota {
+        include!("quota_net/winhttp_quota.rs");
+    }
+    pub(super) use quota::send_quota;
+    #[cfg(test)]
+    pub(crate) use quota::send_quota_loopback;
 
     const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
@@ -3024,7 +3525,9 @@ mod winhttp_impl {
             if !self.0.is_null() {
                 // SAFETY: this guard owns the WinHTTP handle and closes it once.
                 unsafe {
-                    WinHttpCloseHandle(self.0);
+                    if !self.0.is_null() {
+                        WinHttpCloseHandle(self.0);
+                    }
                 }
             }
         }
@@ -3485,6 +3988,81 @@ mod winhttp_impl {
     ) -> Result<HttpResponse, PortError> {
         send_to(request, timeout_ms, api, release, false)
     }
+    fn request_headers(request: &HttpRequest) -> Result<Vec<u16>, PortError> {
+        let mut header_text = String::new();
+        for (name, value) in &request.headers {
+            if name.eq_ignore_ascii_case("user-agent") {
+                continue;
+            }
+            if name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n']) {
+                return Err(invalid_request());
+            }
+            header_text.push_str(name);
+            header_text.push_str(": ");
+            header_text.push_str(value);
+            header_text.push_str("\r\n");
+        }
+        Ok(if header_text.is_empty() {
+            Vec::new()
+        } else {
+            wide(&header_text)
+        })
+    }
+
+    fn response_headers<A: WinHttpApi + ?Sized>(
+        api: &A,
+        handle: *mut c_void,
+    ) -> Result<(u32, Vec<(String, String)>), PortError> {
+        let mut status = 0u32;
+        let mut status_length = 4u32;
+        let status_ok = api.query_headers(
+            handle,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&mut status as *mut u32).cast(),
+            &mut status_length,
+            null_mut(),
+        );
+        if status_ok == 0 {
+            return Err(PortError::Io("winhttp status failed".to_owned()));
+        }
+        let mut header_bytes = 0u32;
+        api.query_headers(
+            handle,
+            WINHTTP_QUERY_RAW_HEADERS_CRLF,
+            null(),
+            null_mut(),
+            &mut header_bytes,
+            null_mut(),
+        );
+        let mut headers = Vec::new();
+        if header_bytes > 0 {
+            let mut buffer = vec![0u16; (header_bytes as usize).div_ceil(2) + 1];
+            let mut length = u32::try_from(buffer.len() * 2).unwrap_or(u32::MAX);
+            let ok = api.query_headers(
+                handle,
+                WINHTTP_QUERY_RAW_HEADERS_CRLF,
+                null(),
+                buffer.as_mut_ptr().cast(),
+                &mut length,
+                null_mut(),
+            );
+            if ok != 0 {
+                let decoded = String::from_utf16_lossy(&buffer);
+                for line in decoded.split("\r\n") {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        headers.push((name.trim().to_owned(), value.trim().to_owned()));
+                    }
+                }
+            }
+        }
+        Ok((status, headers))
+    }
+
     fn send_to<A: WinHttpApi + ?Sized>(
         request: &HttpRequest,
         timeout_ms: u64,
@@ -3582,24 +4160,7 @@ mod winhttp_impl {
         if disable_ok == 0 {
             return Err(failure("winhttp disable redirects failed", deadline));
         }
-        let mut header_text = String::new();
-        for (name, value) in &request.headers {
-            if name.eq_ignore_ascii_case("user-agent") {
-                continue;
-            }
-            if name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n']) {
-                return Err(invalid_request());
-            }
-            header_text.push_str(name);
-            header_text.push_str(": ");
-            header_text.push_str(value);
-            header_text.push_str("\r\n");
-        }
-        let headers_wide = if header_text.is_empty() {
-            Vec::new()
-        } else {
-            wide(&header_text)
-        };
+        let headers_wide = request_headers(request)?;
         let headers_ptr = if headers_wide.is_empty() {
             null()
         } else {
@@ -3632,53 +4193,7 @@ mod winhttp_impl {
         if received == 0 {
             return Err(failure("winhttp receive failed", deadline));
         }
-        let mut status = 0u32;
-        let mut status_length = 4u32;
-        let status_ok = api.query_headers(
-            request_handle.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            null(),
-            (&mut status as *mut u32).cast(),
-            &mut status_length,
-            null_mut(),
-        );
-        if status_ok == 0 {
-            return Err(PortError::Io("winhttp status failed".to_owned()));
-        }
-        let mut header_bytes = 0u32;
-        api.query_headers(
-            request_handle.0,
-            WINHTTP_QUERY_RAW_HEADERS_CRLF,
-            null(),
-            null_mut(),
-            &mut header_bytes,
-            null_mut(),
-        );
-        let mut headers = Vec::new();
-        if header_bytes > 0 {
-            let mut buffer = vec![0u16; (header_bytes as usize).div_ceil(2) + 1];
-            let mut length = u32::try_from(buffer.len() * 2).unwrap_or(u32::MAX);
-            let ok = api.query_headers(
-                request_handle.0,
-                WINHTTP_QUERY_RAW_HEADERS_CRLF,
-                null(),
-                buffer.as_mut_ptr().cast(),
-                &mut length,
-                null_mut(),
-            );
-            if ok != 0 {
-                let decoded = String::from_utf16_lossy(&buffer);
-                for line in decoded.split("\r\n") {
-                    let line = line.trim();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    if let Some((name, value)) = line.split_once(':') {
-                        headers.push((name.trim().to_owned(), value.trim().to_owned()));
-                    }
-                }
-            }
-        }
+        let (status, headers) = response_headers(api, request_handle.0)?;
         let mut response_body = Vec::new();
         let mut chunk = [0u8; 16 * 1024];
         let limit = if wallet {

@@ -45,6 +45,8 @@ fn desktop_service(root: &Path) -> Result<Service, String> {
         .unwrap_or_default();
     #[cfg(windows)]
     service.enable_hotkeys();
+    #[cfg(windows)]
+    service.enable_quota_schedule();
     service.enable_bot_poll(cli);
     Ok(service)
 }

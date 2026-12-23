@@ -1,5 +1,6 @@
 //! Only explicitly bound Coding Plan grants may be used online.
 use super::*;
+use nx_providers::refresh_schedule::Role;
 use nx_vault::credential::{
     decode_credential_bytes, encode_credential_bytes, is_lower_hex_64, FORMAT_KEY,
 };
@@ -34,7 +35,7 @@ impl Probe {
             pending.clone().flatten()
         };
         let force = force || pending.is_some();
-        if !force && self.last.is_some_and(|t| (0..300).contains(&(now - t))) {
+        if !force && Role::Active.fresh(now, self.last) {
             return;
         }
         self.last = Some(now);
@@ -178,7 +179,7 @@ fn update(
         if !is_lower_hex_64(hash) {
             continue;
         }
-        let active = current.as_ref() == Some(hash);
+        let active = Role::for_account(hash.as_str(), current.as_deref(), None) == Role::Active;
         row.set("active", active.into());
         if target.is_some_and(|t| t != format!("zcode:grant:{hash}")) || !force && !active {
             continue;

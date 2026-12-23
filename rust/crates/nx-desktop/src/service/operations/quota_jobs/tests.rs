@@ -1,0 +1,585 @@
+use super::*;
+use crate::bridge::Bridge;
+use crate::ports::{
+    Clock, FakeClock, FakeHttp, HttpRequest, HttpResponse, PortError, Ports, TransportError,
+};
+use crate::quota_net::{resume_policy_at, send_quota_loopback, PRIMARY_ENDPOINT};
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const ACTIVE: &str = "active@example.invalid";
+const NEXT: &str = "next@example.invalid";
+const POOL: &str = "pool@example.invalid";
+const OTHER: &str = "other@example.invalid";
+
+fn auth(email: &str, key: &str) -> Vec<u8> {
+    let claims = format!(r#"{{"sub":"{key}","email":"{email}"}}"#);
+    let claims = nx_vault::base64::encode_url_nopad(claims.as_bytes());
+    format!(r#"{{"tokens":{{"account_id":"{key}","access_token":"fixture-{key}","id_token":"e30.{claims}.fixture"}}}}"#).into_bytes()
+}
+
+fn response(email: &str, key: &str, reset: i64) -> String {
+    format!(
+        r#"{{"email":"{email}","account_id":"{key}","plan_type":"plus","rate_limit":{{"allowed":true,"primary_window":{{"used_percent":20,"limit_window_seconds":18000,"reset_at":{reset}}},"secondary_window":{{"used_percent":40,"limit_window_seconds":604800,"reset_at":{reset}}}}}}}"#
+    )
+}
+
+enum Reply {
+    Drop,
+    Quota,
+    Status(u16, &'static str),
+    Block,
+}
+
+type Script = HashMap<String, VecDeque<Reply>>;
+
+struct Loopback {
+    port: u16,
+    script: Arc<Mutex<Script>>,
+    arrivals: mpsc::Receiver<(String, Instant)>,
+    requests: Arc<Mutex<Vec<(String, Instant)>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Loopback {
+    fn start(reset: i64) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let script = Arc::new(Mutex::new(Script::new()));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let worker_requests = requests.clone();
+        let worker_script = script.clone();
+        let (tx, arrivals) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
+                if let Ok((socket, _)) = listener.accept() {
+                    let (tx, script, requests) =
+                        (tx.clone(), worker_script.clone(), worker_requests.clone());
+                    std::thread::spawn(move || serve(socket, script, requests, tx, reset));
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        Self {
+            port,
+            script,
+            arrivals,
+            requests,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn set(&self, key: &str, steps: impl IntoIterator<Item = Reply>) {
+        self.script
+            .lock()
+            .unwrap()
+            .insert(key.into(), steps.into_iter().collect());
+    }
+
+    fn sent(&self, key: &str) -> usize {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == key)
+            .count()
+    }
+}
+
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+fn serve(
+    mut socket: TcpStream,
+    script: Arc<Mutex<Script>>,
+    requests: Arc<Mutex<Vec<(String, Instant)>>>,
+    tx: mpsc::Sender<(String, Instant)>,
+    reset: i64,
+) {
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut lines = BufReader::new(&mut socket);
+    let mut line = String::new();
+    if lines.read_line(&mut line).unwrap_or(0) == 0 {
+        return;
+    }
+    if !line.contains(PRIMARY_ENDPOINT) {
+        let _ = socket
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    let mut key = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("ChatGPT-Account-Id") {
+                key = value.trim().into();
+            }
+        }
+    }
+    let at = Instant::now();
+    requests.lock().unwrap().push((key.clone(), at));
+    let _ = tx.send((key.clone(), at));
+    let action = script
+        .lock()
+        .unwrap()
+        .get_mut(&key)
+        .and_then(VecDeque::pop_front)
+        .unwrap_or(Reply::Quota);
+    let (status, extra, body) = match action {
+        Reply::Drop => return,
+        Reply::Block => {
+            std::thread::sleep(Duration::from_secs(15));
+            return;
+        }
+        Reply::Status(code, header) => (code, header, "{}".into()),
+        Reply::Quota => (
+            200,
+            "",
+            response(&format!("{key}@example.invalid"), &key, reset),
+        ),
+    };
+    let _ = write!(
+        socket,
+        "HTTP/1.1 {status} Fixture\r\n{extra}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+struct LocalHttp(u16);
+impl HttpPort for LocalHttp {
+    fn send(&self, _: &HttpRequest) -> std::result::Result<HttpResponse, PortError> {
+        Err(PortError::Unavailable)
+    }
+
+    fn send_quota(
+        &self,
+        request: &HttpRequest,
+        timeout: u64,
+        cancel: Option<&CancelFlag>,
+    ) -> std::result::Result<HttpResponse, PortError> {
+        send_quota_loopback(request, self.0, timeout, cancel)
+    }
+}
+
+struct Fixture {
+    root: PathBuf,
+    bridge: Bridge,
+    clock: FakeClock,
+    store: Store,
+    server: Loopback,
+}
+
+impl Fixture {
+    fn new(names: &[&str]) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("nx-quota-schedule-{}", nx_vault::random_hex(12)));
+        let store = Store::new(root.join("store"), root.join("codex")).unwrap();
+        store.ensure_layout().unwrap();
+        let paths: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        nx_vault::accounts::write_accounts(store.order_path(), &paths).unwrap();
+        for name in names {
+            store
+                .write_snapshot(name, &auth(name, name.split_once('@').unwrap().0))
+                .unwrap();
+        }
+        store
+            .write_live_raw(&auth(names[0], names[0].split_once('@').unwrap().0))
+            .unwrap();
+        let clock = FakeClock::new(SystemClock.now_unix());
+        let server = Loopback::start(clock.now_unix() + 600);
+        let mut ports = Ports::headless();
+        ports.clock = Box::new(clock.clone());
+        let mut service = Service::with_ports(ports).with_store(store.clone());
+        service.enable_quota_schedule();
+        let jobs = service.extra.quota_jobs.as_mut().unwrap();
+        jobs.http = Arc::new(LocalHttp(server.port));
+        jobs.clock = Arc::new(clock.clone());
+        Self {
+            root,
+            bridge: Bridge::new(service),
+            clock,
+            store,
+            server,
+        }
+    }
+
+    fn call(&mut self, method: &str, args: Vec<Json>) -> Json {
+        self.bridge.dispatch_value(
+            1,
+            &Json::object([
+                ("id", 1.into()),
+                ("method", method.into()),
+                ("args", Json::Array(args)),
+            ]),
+        )
+    }
+
+    fn row(&mut self, email: &str) -> Json {
+        let data = self.call("get_data", vec![]);
+        data.get_path(&["result", "accounts"])
+            .and_then(Json::as_array)
+            .unwrap_or_else(|| panic!("{data:?}"))
+            .iter()
+            .find(|row| row.str_at("email") == Some(email))
+            .unwrap()
+            .clone()
+    }
+
+    fn pump(&mut self) {
+        self.bridge.service_mut().poll_quota_schedule(|| true);
+    }
+
+    fn advance(&mut self, seconds: i64) {
+        assert!((0..30).contains(&seconds));
+        self.clock.advance(seconds);
+        self.clock
+            .set_monotonic(self.clock.monotonic_ms() + seconds as u64 * 1_000);
+        self.pump();
+    }
+
+    fn switch_fixture(&mut self, active: &str, next: &str) {
+        self.store
+            .write_live_raw(&self.store.read_snapshot(active).unwrap())
+            .unwrap();
+        self.bridge
+            .service_mut()
+            .settings
+            .set("relay_pick", next.into());
+        self.advance(1);
+    }
+
+    fn until(&mut self, ready: impl Fn(&mut Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready(self) {
+            if Instant::now() >= deadline {
+                let log =
+                    std::fs::read_to_string(self.store.data_dir().join("quota-refresh.jsonl"));
+                panic!(
+                    "fixture did not reach expected state; log {log:?}; state {:?}",
+                    self.call("get_data", vec![])
+                        .get_path(&["result", "accounts"])
+                );
+            }
+            self.pump();
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.bridge.service_mut().stop_quota_schedule();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn quota_schedule_loopback_retry_retains_snapshot_counts_rounds_and_reopens() {
+    let mut fixture = Fixture::new(&[ACTIVE]);
+    fixture.server.set("active", [Reply::Drop, Reply::Quota]);
+    assert_eq!(
+        fixture
+            .call("refresh", vec![])
+            .get_path(&["result", "accepted"]),
+        Some(&true.into())
+    );
+    fixture.until(|f| f.row(ACTIVE).bool_at("ok") == Some(true));
+    assert_eq!(fixture.server.sent("active"), 2);
+    let fetched = fixture.row(ACTIVE).int_at("fetched_at").unwrap();
+    for failures in 1..=3 {
+        fixture
+            .server
+            .set("active", [Reply::Status(503, ""), Reply::Status(503, "")]);
+        assert!(resume_policy_at(
+            fixture.bridge.service().quota_state.as_ref().unwrap(),
+            ACTIVE,
+            SystemClock.now_unix() as f64
+        )
+        .unwrap());
+        assert_eq!(
+            fixture
+                .call("refresh_one", vec![ACTIVE.into()])
+                .get_path(&["result", "accepted"]),
+            Some(&true.into())
+        );
+        fixture.until(|f| f.row(ACTIVE).int_at("quota_failures") == Some(failures));
+        let row = fixture.row(ACTIVE);
+        assert_eq!(row.int_at("fetched_at"), Some(fetched));
+        assert_eq!(
+            row.get("windows").and_then(Json::as_array).unwrap().len(),
+            2
+        );
+        assert_eq!(fixture.server.sent("active"), 2 + failures as usize * 2);
+        if failures == 1 {
+            fixture.call("refresh_one", vec![ACTIVE.into()]);
+            fixture.until(|f| f.bridge.service().extra.operation.is_none());
+            assert_eq!(fixture.row(ACTIVE).int_at("quota_failures"), Some(1));
+            assert_eq!(fixture.server.sent("active"), 4);
+        }
+    }
+    let restart = Service::new()
+        .with_store(fixture.store.clone())
+        .public_accounts();
+    let restored = &restart.as_array().unwrap()[0];
+    assert_eq!(restored.int_at("quota_failures"), Some(3));
+    assert_eq!(restored.int_at("fetched_at"), Some(fetched));
+    let retained = AccountQuota::from_json(restored).unwrap();
+    assert!(!retained.usable_windows((fetched + 601) as f64, true));
+    assert!(!retained.paid_target(fetched as f64));
+    let log =
+        std::fs::read_to_string(fixture.store.data_dir().join("quota-refresh.jsonl")).unwrap();
+    assert!(log.contains("\"retained_snapshot\":true"));
+    assert!(
+        !log.contains(ACTIVE) && !log.contains("fixture-active") && !log.contains("Authorization")
+    );
+}
+
+#[test]
+fn quota_schedule_loopback_service_429_then_401() {
+    let mut f = Fixture::new(&[ACTIVE, POOL]);
+    f.server
+        .set("active", [Reply::Status(429, "Retry-After: 180\r\n")]);
+    f.call("refresh_one", vec![ACTIVE.into()]);
+    f.until(|f| f.row(ACTIVE).int_at("error_code") == Some(429));
+    assert_eq!(f.server.sent("active"), 1);
+    assert!(f.row(ACTIVE).int_at("retry_at").unwrap() >= SystemClock.now_unix() + 178);
+    f.call("refresh_one", vec![POOL.into()]);
+    f.until(|f| f.bridge.service().extra.operation.is_none());
+    assert_eq!(f.server.sent("pool"), 0);
+
+    let mut f = Fixture::new(&[ACTIVE]);
+    f.server.set("active", [Reply::Status(401, "")]);
+    f.call("refresh_one", vec![ACTIVE.into()]);
+    f.until(|f| f.row(ACTIVE).str_at("error_code") == Some("reauth_required"));
+    assert_eq!(f.server.sent("active"), 1);
+}
+
+#[test]
+fn quota_schedule_fake_timeout_retries_and_certificate_does_not() {
+    let f = Fixture::new(&[ACTIVE]);
+    let http = FakeHttp::new();
+    let state = f.bridge.service().quota_state.as_ref().unwrap();
+    let net = QuotaNet::new(&http, &f.clock, state).scheduled(RefreshContext {
+        tier: Tier::Active,
+        trigger: "test",
+        recovering: false,
+    });
+    http.push_error(PortError::Timeout);
+    http.push_response(HttpResponse {
+        status: 200,
+        headers: vec![],
+        body: response(ACTIVE, "active", f.clock.now_unix() + 600).into_bytes(),
+    });
+    assert_eq!(
+        net.query(ACTIVE, true, QueryMode::Preflight, None)
+            .bool_at("ok"),
+        Some(true)
+    );
+    assert_eq!(http.requests().len(), 2);
+    assert!((700..=1_300).contains(&f.clock.monotonic_ms()));
+    http.push_error(PortError::Transport(TransportError::Certificate));
+    let result = net.query(ACTIVE, true, QueryMode::Preflight, None);
+    assert_eq!(result.str_at("error_code"), Some("tls_certificate"));
+    assert_eq!(http.requests().len(), 3);
+}
+
+#[test]
+fn quota_schedule_low_budget_and_errors_leave_promoted_accounts_eligible() {
+    let f = Fixture::new(&[ACTIVE]);
+    let state = f.bridge.service().quota_state.as_ref().unwrap();
+    let http = FakeHttp::new();
+    let net = |tier| {
+        QuotaNet::new(&http, &f.clock, state).scheduled(RefreshContext {
+            tier,
+            trigger: "test",
+            recovering: false,
+        })
+    };
+    let query = |tier| net(tier).query(ACTIVE, true, QueryMode::Preflight, None);
+    http.push_response(HttpResponse {
+        status: 403,
+        headers: vec![],
+        body: b"{}".to_vec(),
+    });
+    assert_eq!(query(Tier::Pool).int_at("error_code"), Some(403));
+    let success = HttpResponse {
+        status: 200,
+        headers: vec![],
+        body: response(ACTIVE, "active", f.clock.now_unix() + 1_200).into_bytes(),
+    };
+    http.push_response(success.clone());
+    assert_eq!(query(Tier::Active).bool_at("ok"), Some(true));
+    assert!(resume_policy_at(state, ACTIVE, f.clock.now_unix() as f64).unwrap());
+    for _ in 0..2 {
+        http.push_error(PortError::Transport(TransportError::Reset));
+        http.push_response(success.clone());
+        assert_eq!(query(Tier::Pool).bool_at("ok"), Some(true));
+    }
+    assert_eq!(query(Tier::Pool).str_at("error_code"), Some("deferred"));
+    assert_eq!(http.requests().len(), 6);
+    http.push_response(success.clone());
+    assert_eq!(query(Tier::NextUp).bool_at("ok"), Some(true));
+    f.clock.set_monotonic(600_000);
+    http.push_response(success);
+    assert_eq!(query(Tier::Pool).bool_at("ok"), Some(true));
+}
+
+#[test]
+fn quota_schedule_loopback_blocked_pool_does_not_delay_high_slots() {
+    let mut f = Fixture::new(&[ACTIVE, NEXT, POOL]);
+    f.server.set("pool", [Reply::Block]);
+    let service = f.bridge.service_mut();
+    let mut jobs = service.extra.quota_jobs.take().unwrap();
+    let now = f.clock.monotonic_ms();
+    let unix = f.clock.now_unix();
+    jobs.reconcile(
+        &service.public_accounts(),
+        Some(ACTIVE),
+        Some(NEXT),
+        now,
+        unix,
+    );
+    jobs.launch(service, &f.store, Tier::Pool, POOL.into(), now, unix);
+    assert_eq!(
+        f.server
+            .arrivals
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .0,
+        "pool"
+    );
+    jobs.launch(service, &f.store, Tier::Active, ACTIVE.into(), now, unix);
+    let dispatched = Instant::now();
+    jobs.launch(service, &f.store, Tier::NextUp, NEXT.into(), now, unix);
+    for _ in 0..2 {
+        let (account, at) = f
+            .server
+            .arrivals
+            .recv_timeout(Duration::from_millis(250))
+            .unwrap();
+        assert_ne!(account, "pool");
+        assert!(at.saturating_duration_since(dispatched) <= Duration::from_millis(250));
+    }
+    jobs.cancel();
+    service.extra.quota_jobs = Some(jobs);
+}
+
+fn state_row(email: &str, fetched: i64, reset: i64) -> Json {
+    Json::object([
+        ("email", email.into()),
+        ("fetched_at", fetched.into()),
+        (
+            "windows",
+            Json::Array(vec![Json::object([
+                ("used", 20.into()),
+                ("resets_at", reset.into()),
+            ])]),
+        ),
+    ])
+}
+
+#[test]
+fn quota_schedule_loopback_switch_refreshes_stale_pool_and_reset_targets_one_account() {
+    let mut f = Fixture::new(&[ACTIVE, NEXT, POOL, OTHER]);
+    f.bridge
+        .service_mut()
+        .settings
+        .set("relay_pick", NEXT.into());
+    f.pump();
+    f.until(|f| f.row(ACTIVE).bool_at("ok") == Some(true));
+    f.advance(5);
+    f.until(|f| f.row(NEXT).bool_at("ok") == Some(true));
+    assert_eq!(f.server.sent("pool") + f.server.sent("other"), 0);
+
+    f.switch_fixture(NEXT, ACTIVE);
+    f.until(|f| f.server.sent("next") == 2 && f.server.sent("active") == 2);
+    f.advance(16);
+    f.advance(16);
+    f.until(|f| {
+        f.row(POOL).bool_at("ok") == Some(true) && f.row(OTHER).bool_at("ok") == Some(true)
+    });
+    assert_eq!(f.server.sent("pool"), 1);
+    assert_eq!(f.server.sent("other"), 1);
+
+    f.switch_fixture(ACTIVE, NEXT);
+    f.until(|f| f.server.sent("next") == 3 && f.server.sent("active") == 3);
+    f.advance(17);
+    f.advance(17);
+    assert_eq!(f.server.sent("pool") + f.server.sent("other"), 2);
+
+    let reset = f.clock.now_unix() + 5;
+    let stamp = f.clock.now_unix();
+    let mut row = state_row(POOL, stamp, reset);
+    row.set("ok", true.into());
+    row.set("plan", "plus".into());
+    f.bridge.service_mut().record_quota(&f.store, POOL, row);
+    f.advance(1);
+    f.advance(3);
+    assert_eq!(f.server.sent("pool"), 1);
+    f.advance(18);
+    f.advance(18);
+    f.until(|f| {
+        f.row(POOL)
+            .int_at("fetched_at")
+            .is_some_and(|at| at > stamp)
+    });
+    assert_eq!(f.server.sent("pool"), 2);
+    assert_eq!(f.server.sent("other"), 1);
+    let log = std::fs::read_to_string(f.store.data_dir().join("quota-refresh.jsonl")).unwrap();
+    assert!(log.contains("\"trigger\":\"switch_pool\""));
+    assert!(log.contains("\"trigger\":\"window_reset\""));
+}
+
+#[test]
+fn quota_schedule_switch_debounce_precise_window_and_wake_generation() {
+    let now = 12_000;
+    let unix = 2_000;
+    let rows = Json::Array(vec![
+        state_row(ACTIVE, unix - 30, unix + 600),
+        state_row(NEXT, unix - 30, unix + 700),
+        state_row(POOL, unix - 400, unix + 30),
+    ]);
+    let mut jobs = QuotaJobs::default();
+    jobs.reconcile(&rows, Some(ACTIVE), Some(NEXT), now, unix);
+    assert_eq!(jobs.queue[Tier::Pool.index()][POOL].due, NEVER);
+    let reset = jobs.queue[Tier::Pool.index()][POOL].resets.due().unwrap();
+    assert_eq!(jobs.selected(Tier::Pool, reset - 1), None);
+    assert_eq!(jobs.selected(Tier::Pool, reset).as_deref(), Some(POOL));
+
+    jobs.reconcile(&rows, Some(NEXT), Some(ACTIVE), now + 100, unix);
+    let pool_due = jobs.queue[Tier::Pool.index()][POOL].due;
+    assert!((now + 3_100..=now + 30_100).contains(&pool_due));
+    jobs.reconcile(&rows, Some(ACTIVE), Some(NEXT), now + 1_000, unix + 1);
+    assert_eq!(jobs.queue[Tier::Pool.index()][POOL].due, pool_due);
+    jobs.restore(now + 80_000, unix + 80);
+    assert_eq!(jobs.queue[Tier::Pool.index()][POOL].resets.due(), None);
+    assert_eq!(jobs.selected(Tier::Pool, pool_due + 80_000), None);
+    jobs.observe_network(now + 80_000, || false);
+    jobs.observe_network(now + 85_000, || true);
+    assert_eq!(jobs.selected(Tier::Active, now + 86_999), None);
+    assert_eq!(
+        jobs.selected(Tier::Active, now + 87_000).as_deref(),
+        Some(ACTIVE)
+    );
+    assert_eq!(jobs.selected(Tier::NextUp, now + 87_000), None);
+    assert_eq!(jobs.generation, 1);
+}

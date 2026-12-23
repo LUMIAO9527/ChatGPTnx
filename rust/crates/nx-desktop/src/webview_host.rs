@@ -517,6 +517,16 @@ impl<H: WebViewHost> WebViewRuntime<H> {
     pub fn poll_background(&mut self) {
         if !self.destroyed {
             #[cfg(windows)]
+            {
+                let (power, opened) = window::quota_environment();
+                let changed = crate::service::take_network_change();
+                if power.is_some() || changed || opened {
+                    self.bridge
+                        .service_mut()
+                        .quota_environment(power, changed, opened);
+                }
+            }
+            #[cfg(windows)]
             if let Some(id) = window::take_hotkey() {
                 self.bridge.service_mut().handle_hotkey(id)
             }

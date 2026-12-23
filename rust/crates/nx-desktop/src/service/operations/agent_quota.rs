@@ -1,6 +1,7 @@
 //! Read-only quota probes, independent of the slower local transcript scan.
 use super::*;
 use crate::resume_dispatch::run_local_tool;
+use nx_providers::refresh_schedule::{Queues, Role};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::mpsc;
 
@@ -214,8 +215,7 @@ fn fresh(reading: Option<&Json>, now: i64) -> bool {
     reading.is_some_and(|q| {
         q.str_at("source") != Some("orca")
             && q.bool_at("stale") != Some(true)
-            && q.int_at("updated_at")
-                .is_some_and(|t| (0..300).contains(&now.saturating_sub(t)))
+            && Role::Active.fresh(now, q.int_at("updated_at"))
     })
 }
 
@@ -279,7 +279,8 @@ impl Roster {
                 roster.aliases.insert(account.id.clone(), id.clone());
                 roster.usage_ids.insert(account.id.clone(), id.clone());
             }
-            let active = Some(uid) == active_id;
+            let role = Role::for_account(uid, active_id, None);
+            let active = role == Role::Active;
             if active {
                 // agy login --status reports only an email. For an ambiguous
                 // email, use only Orca readings keyed by the exact account ID.
@@ -341,11 +342,35 @@ impl Roster {
                 keep_latest(&mut snapshots, id, reading);
             }
         }
-        if let Some((id, email_id)) = self.active.as_ref().filter(|(id, _)| {
-            self.local
-                && target.is_none_or(|t| t == id || self.aliases.get(t) == Some(id))
-                && (force || !fresh(snapshots.get(id), now))
-        }) {
+        let mut queues = Queues::default();
+        let active = self.active.as_ref().map(|(id, _)| id.as_str());
+        for row in &accounts {
+            let Some(id) = row.str_at("id") else { continue };
+            let role = Role::for_account(id, active, None);
+            let reading = snapshots.get(id);
+            if force || !fresh(reading, now) {
+                queues[role.index()]
+                    .insert(id, (0, reading.and_then(|q| q.int_at("updated_at")), None));
+            }
+        }
+        // Orca publishes Pool readings in its roster. Only the current local
+        // login can be queried through agy; cached identities cannot authorize it.
+        let selected = queues.select(
+            Role::Active,
+            0,
+            |entry| *entry,
+            |id| {
+                self.local
+                    && target.is_none_or(|t| {
+                        t == *id || self.aliases.get(t).is_some_and(|a| a.as_str() == *id)
+                    })
+            },
+        );
+        if let Some((id, email_id)) = self
+            .active
+            .as_ref()
+            .filter(|(id, _)| selected == Some(id.as_str()))
+        {
             let status = ["login", "--status"];
             let before = run(&status).and_then(|s| identity(&s));
             if before.as_ref().is_some_and(|a| &a.id == email_id) {
