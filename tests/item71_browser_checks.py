@@ -90,6 +90,9 @@ def check(browser, theme):
           row.wallets=[];
           row.costs=[{currency:'USD',amount:'1234.56',unpriced_models:[]},
                      {currency:'CNY',amount:'9876.54',amount_min:'4321.09',unpriced_models:['unknown']}];
+          const zcode=result.rows.find(r=>r.platform==='zcode');
+          zcode.wallet_status='failed';
+          zcode.quota=window.zcodeWithoutCache?null:{...zcode.quota,updated_at:null,stale:true};
         }
         return result;
       };
@@ -103,8 +106,19 @@ def check(browser, theme):
         verify('mixed-dsh-'+name, False)
         cost = page.locator('.usage-cost').inner_text()
         assert all(part in cost for part in ('$1234.56', '¥4321.09–¥9876.54', '含未定价')), cost
+    click('.sheet-head [data-action=back]')
+    click('[data-action=usage-platform][data-value=zcode]')
+    click('.usage-account')
+    subtitle = page.locator('.usage-context .identity-copy small')
+    assert subtitle.inner_text() == 'ZCode · 查询失败 · 上次额度'
+    assert subtitle.evaluate('e=>getComputedStyle(e).whiteSpace==="nowrap" && e.scrollWidth<=e.clientWidth+1')
+    assert page.locator('.usage-context .usage-top + .agent-quota[aria-label="上次查询额度"]').count() == 1
+    page.evaluate('window.zcodeWithoutCache=true')
+    click('[data-action=usage-refresh]')
+    assert subtitle.inner_text() == 'ZCode · 查询失败'
+    assert page.locator('.usage-context .agent-quota').count() == 0
     page.close()
-    print(theme, '9 headers and 5 details passed')
+    print(theme, '9 headers, 5 details and ZCode failed-query states passed')
 
 
 if __name__ == '__main__':

@@ -159,7 +159,8 @@ window.NXViews.usage = c => {
   }
   const quotaTime=account?.archived?account.fetched_at||quota?.updated_at:quota?.updated_at;
   const queryStatus=detail?.wallet_status==='reauth'?'需重新授权':detail?.wallet_status==='failed'?'查询失败':'';
-  let subtitle=[sub,queryTime(quotaTime,inactive,account?.archived),platform==='zcode'&&queryStatus].filter(Boolean).join(' · ');
+  const previousQuota=platform==='zcode'&&detail?.wallet_status==='failed'&&quotaCard&&!quotaTime?'上次额度':'';
+  let subtitle=[sub,queryTime(quotaTime,inactive,account?.archived),platform==='zcode'&&queryStatus,previousQuota].filter(Boolean).join(' · ');
   let balances='';
   if(!all&&platform==='dsh'&&detail){
     const wallets=detail.wallets||[];
