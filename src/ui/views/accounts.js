@@ -39,7 +39,7 @@ window.NXViews.providerAccounts = ({data,ui,esc},manage=false) => {
     const time=captured?.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
     const prior=billing&&billing.current_period!==true?(billing.start?billing.start.slice(0,7)+' 账单':'上次账单'):'';
     const state=row.refreshing?'正在刷新':status[row.status]||'';
-    const detail=prior||state||(snapshot?.available_for_api===false?'API 不可用':snapshot?.stale?'上次记录':time?time+' 更新':'');
+    const detail=[prior,state].filter(Boolean).join(' · ')||(snapshot?.available_for_api===false?'API 不可用':snapshot?.stale?'上次记录':time?time+' 更新':'');
     const title=[billing?.start&&billing?.end?`${billing.start}–${billing.end}（不含）`:snapshot&&!billing?'可用余额':'',
       captured?.toLocaleString('zh-CN'),snapshot?.delayed?'账务延迟':'',state].filter(Boolean).join(' · ');
     return `<div class="provider-row"><div class="identity-copy"><strong>${esc(titles[row.provider]||row.provider)}</strong><small>${esc(row.account)}${row.provider==='moonshot'?(row.region==='cn'?' · 中国':' · 国际'):''}</small></div>
@@ -68,14 +68,14 @@ function savingsCaption(s) {
   if(!s?.start)return '暂无账期数据';
   const short=date=>date.slice(5).replace('-','/');
   const range=short(s.start)+'–'+short(s.end);
-  if(s.status==='unavailable')return range+' · 暂无可定价用量';
-  if(s.status!=='partial')return range;
-  const observed=BigInt(s.observed_tokens??'0');
-  const share=s.unattributed_tokens!=null&&observed>0n?BigInt(s.priced_tokens)*100n/observed:null;
-  const coverage=share===null?'部分估值':share===100n?'100% 已知量定价':share+'% 已定价估值';
+  if(s.status!=='partial'&&s.status!=='unavailable')return range;
   const unattributed=BigInt(s.unattributed_tokens??'0');
   const compact=new Intl.NumberFormat('zh-CN',{notation:'compact',maximumFractionDigits:1});
   const unknown=unattributed>0n?' · '+compact.format(unattributed)+' 归属未知':s.unattributed_records?' · 归属待确认':'';
+  if(s.status==='unavailable')return range+' · 暂无可定价用量'+unknown;
+  const observed=BigInt(s.observed_tokens??'0');
+  const share=s.unattributed_tokens!=null&&observed>0n?BigInt(s.priced_tokens)*100n/observed:null;
+  const coverage=share===null?'部分估值':share===100n?'100% 已知量定价':share+'% 已定价估值';
   return range+' · '+coverage+unknown;
 }
 

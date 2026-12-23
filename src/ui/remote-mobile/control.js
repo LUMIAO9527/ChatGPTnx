@@ -45,7 +45,7 @@ function providerAccounts(rows,write,post){
     const time=captured?.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
     const prior=billing&&billing.current_period!==true?(billing.start?billing.start.slice(0,7)+' 账单':'上次账单'):'';
     const state=item.refreshing?'正在刷新':statuses[item.status];
-    const hint=prior||state||(s?.available_for_api===false?'API 不可用':s?.stale?'上次记录':time?time+' 更新':'');
+    const hint=[prior,state].filter(Boolean).join(' · ')||(s?.available_for_api===false?'API 不可用':s?.stale?'上次记录':time?time+' 更新':'');
     const values=el('pool-bars billing-values');
     (amounts.length?amounts:['—']).forEach((amount,i)=>{
       if(i)values.append(' · ');
@@ -86,7 +86,7 @@ function subscriptionCard(summary){
   const compact=new Intl.NumberFormat('zh-CN',{notation:'compact',maximumFractionDigits:1});
   const unknown=unattributed>0n?' · '+compact.format(unattributed)+' 归属未知':summary.unattributed_records?' · 归属待确认':'';
   const caption=el('target-sub billing-coverage',range+(summary.status==='partial'?' · '+coverage+unknown:
-    summary.status==='unavailable'?' · 暂无可定价用量':''),'small');
+    summary.status==='unavailable'?' · 暂无可定价用量'+unknown:''),'small');
   caption.title=[summary.start+'–'+summary.end+'（不含）',
     summary.status==='partial'&&summary.unattributed_tokens!=null?'分母含订阅覆盖及归属未知的已知 Token':'',
     summary.sampled?'账期样本':'',summary.unknown_token_fields?'有 Token 计数缺失':'',
