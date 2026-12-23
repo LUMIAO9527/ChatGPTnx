@@ -179,17 +179,17 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   const historicalWindow = w => w.resets_at<=Date.now()/1000;
   const quotaStatus = account => {
     if(account?.error_code===403)return '查询已暂停';
-    const failures=account?.quota_failures;
     const expired=displayWindows(account).some(historicalWindow);
     const stamp=account?.fetched_at;
     const last=(account?.quota_retained||expired)&&Number.isFinite(stamp)&&stamp>0
       ?`上次更新 ${new Date(stamp*1000).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hourCycle:'h23'})}`:'';
-    const state=account?.quota_pending?'刷新中…':failures>=3?'额度更新连续失败':
-      failures>0&&!account.quota_retained?'等待更新':account?.quota_legacy?'缓存额度':'';
-    return [state,last].filter(Boolean).join(' · ');
+    return [account?.quota_legacy?'缓存额度':'',last].filter(Boolean).join(' · ');
   };
-  const quotaPlaceholder = account => quotaStatus(account) ||
-    (['reauth_required','missing_snapshot',401].includes(account?.error_code)?'需要重新登录':'—');
+  const quotaPlaceholder = account => {
+    if(account?.error_code===403)return '查询已暂停';
+    if(['reauth_required','missing_snapshot',401].includes(account?.error_code))return '需要重新登录';
+    return account?.quota_failures>0?'等待更新':'—';
+  };
   const quotaSummary = account => {
     const windows=displayWindows(account);
     return windows.length ? windows.slice(0,2).map(w=>`<span class="${historicalWindow(w)?'muted':remaining(w)<=10?'danger':''}"><em>${esc(w.label)}${historicalWindow(w)?'历史':''}</em><strong class="mono">${remaining(w)}%</strong></span>`).join('')

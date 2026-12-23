@@ -75,15 +75,17 @@ def check(browser, theme, output):
         page.evaluate('''async theme=>{
           const call=NXDemo.call;
           const clock=Math.floor(Date.now()/1000);
-          window.quotaCase={failures:1,expired:false,reauth:false,empty:false};
+          window.quotaCase={failures:0,pending:false,expired:false,reauth:false,empty:false};
           NXDemo.call=async(method,...args)=>{
             const value=await call(method,...args);
             if(method!=='get_data')return value;
             const state=window.quotaCase;
-            return {...value,accounts:value.accounts.map(account=>account.email!==value.current?account:{
-              ...account,ok:false,error_code:state.reauth?'reauth_required':state.denied?403:'network',
+            return {...value,background_refreshing:state.pending,accounts:value.accounts.map(account=>account.email!==value.current?account:{
+              ...account,ok:!state.failures&&!state.reauth&&!state.denied,
+              error_code:state.reauth?'reauth_required':state.denied?403:state.failures?'network':null,
               quota_legacy:!!state.denied,
-              quota_failures:state.reauth?null:state.failures,quota_retained:!state.empty&&!state.reauth,
+              quota_pending:state.pending,quota_failures:state.reauth?null:state.failures,
+              quota_retained:!!state.failures&&!state.empty&&!state.reauth,
               fetched_at:state.empty?null:clock-90,
               windows:state.empty?[]:account.windows.map((w,i)=>({...w,resets_at:clock+(state.expired&&i===0?-1:3600)})),
             })};
@@ -92,21 +94,71 @@ def check(browser, theme, output):
           await NXPreview.refresh();
         }''', theme)
 
-        current = page.locator('.current-card').first
-        expect(current.locator('.quota-update')).to_have_text(re.compile(r'^上次更新 \d\d:\d\d$'))
-        expect(current.locator('.quota-bar-head b').first).to_have_text(re.compile(r'\d+%'))
-        expect(current.get_by_text('额度更新连续失败')).to_have_count(0)
-
-        page.evaluate('async()=>{quotaCase.failures=3;quotaCase.expired=true;await NXPreview.refresh();}')
-        expect(current.locator('.quota-update')).to_have_text(re.compile(r'^额度更新连续失败 · 上次更新 \d\d:\d\d$'))
+        current = page.locator('#home .current-card')
+        dock = page.locator('.status-dock')
+        state = lambda **changes: page.evaluate('async changes=>{Object.assign(quotaCase,changes);await NXPreview.refresh()}', changes)
+        geometry = '''node=>{
+          const box=n=>{const {top,height}=n.getBoundingClientRect();return [top,height]};
+          const children=[...node.querySelectorAll('.current-identity,.quota-bars,.track')];
+          if(node.closest('#home'))children.push(document.querySelector('#home .relay'),document.querySelector('#home .roster'));
+          return [box(node),...children.map(box)];
+        }'''
+        expect(current.locator('.quota-bar-head b')).to_have_count(2)
+        normal = current.evaluate(geometry)
+        assert normal[0][1] > 0
+        state(pending=True)
+        refreshing = current.evaluate(geometry)
+        state(pending=False, failures=1)
+        expect(dock.get_by_text('额度更新连续失败', exact=False)).to_have_count(0)
+        state(failures=3, expired=True)
+        failed = current.evaluate(geometry)
+        differences = (refreshing[0][1] - normal[0][1], failed[0][1] - normal[0][1])
+        assert differences == (0, 0), (theme, normal[0], refreshing[0], failed[0])
+        assert normal == refreshing == failed, (theme, normal, refreshing, failed)
+        expect(current.locator('.quota-bars > *')).to_have_count(2)
+        expect(current.locator('.quota-bars')).to_have_attribute('title', re.compile(r'^上次更新 \d\d:\d\d$'))
         expect(current.locator('.quota-history')).to_have_count(1)
-        assert current.locator('.quota-update').evaluate('node=>node.getBoundingClientRect().bottom<=node.closest(".current-card").getBoundingClientRect().bottom')
-        assert current.locator('.quota-update').evaluate('''node=>node.getBoundingClientRect().top -
-          Math.max(...[...node.parentElement.querySelectorAll('.track')].map(track=>track.getBoundingClientRect().bottom))>=6''')
+        expect(dock.locator('.status-bar.warning .status-text')).to_contain_text('额度更新连续失败')
+        dock.get_by_role('button', name='收起状态提示').click()
+        state(failures=4)
+        expect(dock).to_be_hidden()
+        state(failures=0, expired=False, pending=True)
+        expect(dock.locator('.status-text')).to_contain_text('正在刷新')
+        expect(dock.locator('.status-bar .spinner')).to_be_visible()
+        expect(page.locator('#home .refresh-status .spinner')).to_be_visible()
+        assert dock.evaluate('node=>node.getBoundingClientRect().bottom<=document.querySelector("#home footer").getBoundingClientRect().top')
+        page.emulate_media(reduced_motion='no-preference')
+        page.wait_for_function('document.documentElement.dataset.motion === "on"')
+        for spinner in (dock.locator('.spinner'), page.locator('#home .refresh-status .spinner')):
+            assert spinner.evaluate('node=>getComputedStyle(node).animationName') == 'spin'
         page.locator('#app').screenshot(path=output / f'quota-refresh-{theme}.png')
+        page.emulate_media(reduced_motion='reduce')
+        page.wait_for_function('document.documentElement.dataset.motion === "off"')
+        state(pending=False)
+        expect(dock).to_be_hidden()
+
+        page.evaluate('NXPreview.open(new URLSearchParams("open=detail"))')
+        detail = page.locator('.detail-overview')
+        detail_normal = detail.evaluate(geometry)
+        state(pending=True)
+        assert detail.evaluate(geometry) == detail_normal
+        expect(dock.locator('.status-text')).to_contain_text('正在刷新')
+        state(failures=3, expired=True, pending=False)
+        assert detail.evaluate(geometry) == detail_normal
+        expect(detail.locator('.quota-bars > *')).to_have_count(2)
+        expect(dock.locator('.status-text')).to_contain_text('额度更新连续失败')
 
         page.evaluate('NXPreview.open(new URLSearchParams("open=quota-overview"))')
-        expect(page.locator('.quota-overview-row').filter(has=page.locator('.current-chip')).locator('.quota-update')).to_contain_text('额度更新连续失败')
+        overview = page.locator('.quota-overview-row').filter(has=page.locator('.current-chip'))
+        expect(overview.locator('.quota-overview-windows > *')).to_have_count(2)
+        expect(dock.locator('.status-text')).to_contain_text('额度更新连续失败')
+        height = lambda: overview.evaluate('node=>node.getBoundingClientRect().height')
+        overview_failed = height()
+        state(failures=0, expired=False)
+        overview_normal = height()
+        state(pending=True)
+        assert height() == overview_normal == overview_failed
+        state(pending=False)
         page.evaluate('''async()=>{
           quotaCase.reauth=true;
           await NXPreview.open(new URLSearchParams('open=detail'));
@@ -115,7 +167,7 @@ def check(browser, theme, output):
         expect(page.locator('.detail-overview .quota-history')).to_have_count(0)
 
         page.evaluate('''async()=>{
-          Object.assign(quotaCase,{reauth:false,denied:true});
+          Object.assign(quotaCase,{reauth:false,denied:true,empty:true});
           await NXPreview.refresh();
         }''')
         expect(current.locator('.quota-failure-copy strong')).to_have_text('查询已暂停')
@@ -132,6 +184,7 @@ def check(browser, theme, output):
         }''')
         expect(page.locator('.detail-overview .quota-failure-copy strong')).to_have_text('等待更新')
         assert not errors, errors
+        print(f'{theme} current card {normal[0][1]:g}px, refreshing delta {differences[0]:g}px, failed delta {differences[1]:g}px')
     finally:
         page.close()
 
@@ -199,11 +252,12 @@ def check_full_refresh_and_switch(browser, theme, output):
         expect(rows.get_by_text('额度暂不可用')).to_have_count(0)
         page.locator('.sheet [data-action="back"]').click()
         page.get_by_role('button', name='刷新全部额度').click()
-        expect(page.locator('.refresh-status')).to_contain_text('0/5')
+        expect(page.locator('.status-dock .status-text')).to_have_text('正在刷新额度 0/5')
+        expect(page.locator('.refresh-status .spinner')).to_be_visible()
         page.evaluate('async()=>{fixture.completed=3;await NXPreview.refresh()}')
-        expect(page.locator('.refresh-status')).to_contain_text('3/5')
+        expect(page.locator('.status-dock .status-text')).to_have_text('正在刷新额度 3/5')
         assert page.evaluate('fixture.refreshes') == 1
-        expect(roster.get_by_text('刷新中…', exact=True)).to_have_count(3)
+        expect(roster.get_by_text('刷新中…', exact=True)).to_have_count(0)
         page.evaluate('''async()=>{
           Object.assign(fixture,{completed:5,operation:null,ready:true});
           await NXPreview.refresh();
@@ -212,7 +266,7 @@ def check_full_refresh_and_switch(browser, theme, output):
         expect(rows).to_have_count(5)
         expect(rows.locator('.quota-overview-window strong')).to_have_count(9)
         expect(rows.get_by_text('刷新中…', exact=True)).to_have_count(0)
-        expect(page.locator('.refresh-status')).not_to_contain_text('刷新中')
+        expect(page.locator('.refresh-status .spinner')).to_have_count(0)
 
         page.evaluate('''()=>{
           fixture.seen=[];

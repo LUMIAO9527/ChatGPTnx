@@ -459,10 +459,6 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .current-card .avatar { width: var(--avatar-size); height: var(--avatar-size); }
 .current-card .quota-slot { height:var(--quota-slot-height); min-height:var(--quota-slot-height); margin-top:var(--quota-slot-gap); }
 .current-card .quota-bars { gap:8px; }
-.current-card:has(.quota-update) .current-identity { height:40px; min-height:40px; }
-.current-card .quota-bars:has(.quota-update) { height:auto; row-gap:2px; }
-.quota-bars > .quota-update.danger { margin-top:6px; }
-.quota-update { grid-column:1 / -1; font-size:var(--font-body); line-height:1.15; }
 .quota-history { color:var(--muted); }
 .quota-history .track { opacity:.55; }
 .roster { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; margin-bottom: -4px; overflow:visible; }
@@ -837,7 +833,6 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
   width: calc(100% + 14px); margin: 0 -7px;
 }
 #home .current-card > .current-identity { --identity-row-height:calc(var(--avatar-size) + 20px); height:var(--identity-row-height); min-height:var(--identity-row-height); border-radius:calc(var(--identity-row-height) * var(--control-radius-ratio)); margin-block:-5px; padding-block:10px; }
-#home .current-card:has(.quota-update) > .current-identity { --identity-row-height:calc(var(--avatar-size) + 8px); padding-block:4px; }
 .roster ~ .footer.slim { margin-top: 3px; }
 .footer.slim { min-height: 29px; padding: 0 1px; gap: 4px; }
 #home[inert] { visibility: hidden; }

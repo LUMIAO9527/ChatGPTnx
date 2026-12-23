@@ -77,6 +77,7 @@
   let switchNotice=null,switchNoticeTimer=null,switchInProgress=false;
   const pendingSwitchNotices=[];
   let sequence=0,bridgeId=0,refreshId=null;
+  let backgroundRefreshKey=null,quotaFailureKeys=new Map();
   const dismissed=new Set();
   function dismiss(key){
     dismissed.add(key);
@@ -112,18 +113,22 @@
   function wrapStatus(html,action='dismiss-status') {
     return `<div class="status-notification">${html}${actionButton({content:icon('close'),action,size:'small',iconOnly:true,className:'status-dismiss',label:'收起状态提示',title:'收起状态提示'})}</div>`;
   }
+  const quotaRefreshOperation=()=>data.operation?.kind==='refresh'?data.operation:null;
+  const quotaRefreshRequested=()=>['refresh','refresh_one'].includes(controlOperation?.method);
   function selectStatus(surface){
     if(bridgeError)return {key:'bridge:'+bridgeId,bar:statusBar({text:'本地连接中断 · 点击重新连接',tone:'warning',action:'refresh-state'})};
     if(switchNotice)return {key:switchNotice.key,bar:statusBar(switchNotice)};
     const op=data.operation;
-    if(surface===home&&surface.querySelector('.refresh-status')&&
-       (op?.kind==='refresh'||controlOperation?.method==='refresh'))return null;
-    if(op?.kind==='refresh'&&!op.background)
-      return {key:'operation:'+op.id,bar:statusBar({text:op.phase==='准备中'?'准备中…':progressText(op.phase,'正在刷新'),tone:'progress'})};
+    if(quotaRefreshOperation()){
+      const text=op.phase==='准备中'?'正在刷新 · 准备中':Number.isInteger(op.completed)&&op.total>0
+        ?`正在刷新额度 ${op.completed}/${op.total}`:'正在刷新…';
+      return {key:'operation:'+op.id,bar:statusBar({text,tone:'progress'})};
+    }
     if(controlOperation&&!controlOperation.id)return {key:controlOperation.key,bar:statusBar({text:controlOperation.text,tone:'progress'})};
     if(notification)return {key:notification.key,temporary:true,bar:statusBar({...notification,action:'feedback-details'})};
     const contextual=surface.querySelector('template.status-source')?.dataset.default;
     if(contextual)return {key:op?'operation:'+op.id:'flow:'+(data.login?.id||navigation.ticket()+':'+(data.login_progress?.status||data.add_login_status||data.pending||'')),bar:contextual};
+    if(backgroundRefreshKey&&!op)return {key:backgroundRefreshKey,bar:statusBar({text:'正在刷新…',tone:'progress'})};
     if(!['error','resume'].includes(ui.page))return notice();
   }
 
@@ -218,11 +223,10 @@
   function quotaFailure(a) {
     const code=a?.error_code;
     if(code===403)return {title:quotaStatus(a),detail:'服务拒绝访问；确认权限恢复后再试',action:'retry-query',label:'恢复查询'};
-    if(a?.quota_pending)return {title:'刷新中…',detail:''};
     if(code==='query_policy_unavailable')return {title:'查询保护暂不可用',detail:'检查目录权限后，点击恢复查询',action:'retry-query',label:'恢复查询'};
     if(code==='reauth_required'||code===401)return {title:'登录需要恢复',detail:'重新登录后更新额度',action:'reauth',label:'重新登录'};
     if(code==='tls_certificate')return {title:'服务器证书校验失败',detail:'请检查系统时间和网络',action:'refresh-one',label:'重试'};
-    if(a?.quota_failures!=null)return {title:quotaStatus(a)||'等待更新',detail:a.quota_failures>=3?'请稍后重新查询':'等待下一次查询',action:'refresh-one',label:'重试'};
+    if(a?.quota_failures!=null)return {title:'等待更新',detail:'等待下一次查询',action:'refresh-one',label:'重试'};
     if(code==='schema')return {title:'额度数据格式无法识别',detail:a.retry_at>now()?`下次查询：${dateTime(a.retry_at)}`:'请重新查询额度'};
     if(code===429&&a.retry_at>now())return {title:'请求过频，已暂停',detail:`下次查询：${dateTime(a.retry_at)}`};
     if(code===-32603||code==='-32603')return {title:'查询暂未完成',detail:'查询服务暂时不可用',action:'refresh-one',label:'重试'};
@@ -237,7 +241,7 @@
       return `<div class="quota-failure quota-slot" role="group" aria-label="${esc(state.title)}">${icon('info')}<span class="quota-failure-copy"><strong>${esc(state.title)}</strong><small title="${esc(state.detail)}">${esc(state.detail)}</small></span>${retry&&state.action?`<button class="control control--large secondary" data-action="${state.action}" data-email="${esc(a.email)}" ${disabled()}>${esc(state.label)}</button>`:''}</div>`;
     }
     const status=quotaStatus(a);
-    return `<div class="quota-bars quota-slot ${windows.length>1?'duo':''}" aria-label="账号额度">${windows.slice(0,2).map(w=>`<div class="${historicalWindow(w)?'quota-history':100-w.used<=10?'low':''}"><div class="quota-bar-head"><span class="quota-label">${esc(w.label)}${historicalWindow(w)?'历史':'剩余'}</span><span class="reset mono" data-reset="${w.resets_at}" data-reset-compact title="${esc(resetTitle(w.resets_at))}">${compactReset(w.resets_at)}</span><b class="mono">${remaining(w)}%</b></div><div class="track"><span style="width:${remaining(w)}%"></span></div></div>`).join('')}${status?`<small class="quota-update ${a.quota_failures>=3?'danger':'muted'}">${esc(status)}</small>`:''}</div>`;
+    return `<div class="quota-bars quota-slot ${windows.length>1?'duo':''}" aria-label="账号额度" ${status?`title="${esc(status)}"`:''}>${windows.slice(0,2).map(w=>`<div class="${historicalWindow(w)?'quota-history':100-w.used<=10?'low':''}"><div class="quota-bar-head"><span class="quota-label">${esc(w.label)}${historicalWindow(w)?'历史':'剩余'}</span><span class="reset mono" data-reset="${w.resets_at}" data-reset-compact title="${esc(resetTitle(w.resets_at))}">${compactReset(w.resets_at)}</span><b class="mono">${remaining(w)}%</b></div><div class="track"><span style="width:${remaining(w)}%"></span></div></div>`).join('')}</div>`;
   }
   const identity=accountIdentity;
   function accountCard(a, detail=false, note='') {
@@ -263,9 +267,8 @@
     return `<button class="row" data-action="detail" data-email="${esc(a.email)}">${avatar(a)}<span class="meta"><strong class="account-name" title="${esc(name(a))}">${esc(name(a))}</strong><small>${esc(plan(a.plan))}</small></span>${quotaColumns(a)}</button>`;
   }
   function footer() {
-    const refreshing=data.operation?.kind==='refresh'||controlOperation?.method==='refresh';
-    const progress=data.operation?.total?esc(data.operation.phase):data.operation?.phase==='准备中'?'准备中…':'刷新中…';
-    return `<footer data-action-rail class="footer slim">${actionButton({content:icon('refresh',refreshing?'spinner':'')+`<span aria-live="polite">${refreshing?progress:age(data.updated)}</span>`,action:'refresh',label:'刷新全部额度',className:'refresh-status',attrs:disabled()})}${actionButton({content:icon('plus')+'添加账号',action:'add',className:'add',attrs:disabled()})}</footer>`;
+    const refreshing=quotaRefreshOperation()||quotaRefreshRequested()||backgroundRefreshKey;
+    return `<footer data-action-rail class="footer slim">${actionButton({content:icon('refresh',refreshing?'spinner':'')+`<span>${age(data.updated)}</span>`,action:'refresh',label:'刷新全部额度',className:'refresh-status',attrs:disabled()})}${actionButton({content:icon('plus')+'添加账号',action:'add',className:'add',attrs:disabled()})}</footer>`;
   }
   const quotaValue=(a,minutes)=>remainingFor(a,minutes) ?? -1;
   const resetValue=(a,minutes)=>displayWindows(a).find(w=>duration(w)===minutes)?.resets_at ?? Number.MAX_SAFE_INTEGER;
@@ -296,6 +299,12 @@
       if(waiting)return entry('wait:'+(data.relay_wait.id??waiting.email),statusBar({text:`${name(waiting)} · 等待额度恢复后接力`,action:'detail',symbol:'clock',attrs:`data-email="${esc(waiting.email)}"`}));
     }
     const c=current();
+    const candidates=ui.page==='detail'?data.accounts.filter(a=>a.email===ui.email):[c,...data.accounts];
+    const failed=candidates.find(a=>quotaFailureKeys.has(a?.email)&&!dismissed.has(quotaFailureKeys.get(a.email)));
+    if(failed){
+      const text=[failed===c||ui.page==='detail'?'':name(failed),'额度更新连续失败',quotaStatus(failed)].filter(Boolean).join(' · ');
+      return entry(quotaFailureKeys.get(failed.email),statusBar({text,tone:'warning'}));
+    }
     if(!data.settings.auto_relay&&valid(c)&&c.windows.some(w=>w.used>=100))
       return entry('quota:'+c.email,statusBar({text:'额度已耗尽 · 自动接力未开启',action:'settings',symbol:'info'}));
     if(data.update?.available&&!['downloading','installing'].includes(data.update.status)&&ui.page!=='update')
@@ -955,6 +964,10 @@
       }
       const previousAddStatus=data.add_login_status,revealAdd=workflowResume,recovered=!!bridgeError;
       const prev=JSON.stringify(data);data={...value,settings:{...defaults,...value.settings}};preferences.reconcile(data,settingsTicket);connected=true;bridgeError='';workflowResume=false;
+      backgroundRefreshKey=data.background_refreshing||(!quotaRefreshOperation()&&data.accounts.some(a=>a.quota_pending))
+        ?backgroundRefreshKey??'background-refresh:'+(++sequence):null;
+      quotaFailureKeys=new Map(data.accounts.filter(a=>!a.archived&&a.quota_failures>=3)
+        .map(a=>[a.email,quotaFailureKeys.get(a.email)??'quota-failure:'+(++sequence)]));
       // Background polls also populate recent_results. Claim only observed or submitted refreshes.
       if(data.operation?.kind==='refresh'&&!data.operation.background)refreshId=data.operation.id;
       const result=refreshId&&[data.last_result,...(data.recent_results||[])].find(r=>r?.id===refreshId);
@@ -1379,7 +1392,7 @@
       case 'detail':{
         show('detail',target);
         const account=data.accounts.find(a=>a.email===target);
-        if(!config.demo&&account&&(!valid(account)||now()-account.fetched_at>=60))void api('refresh_one',target,true).catch(()=>{});
+        if(!config.demo&&account&&(!valid(account)||now()-account.fetched_at>=60))void api('refresh_one',target,true).then(()=>poll(true)).catch(()=>{});
         break;
       }
       case 'login-browser-menu':
@@ -1784,7 +1797,7 @@
   function schedulePoll(delay=null){
     clearTimeout(pollTimer);pollTimer=null;
     if(!panelVisible && !config.demo) return;
-    const wait=delay ?? ((ui.vaultExpanded.size)?1000:(busy()||ui.submitted||data.login||data.adding||data.reauth||['checking','downloading','installing'].includes(data.update?.status))?800:5000);
+    const wait=delay ?? ((ui.vaultExpanded.size)?1000:(busy()||backgroundRefreshKey||ui.submitted||data.login||data.adding||data.reauth||['checking','downloading','installing'].includes(data.update?.status))?800:5000);
     pollTimer=setTimeout(()=>poll(),wait);
   }
   applyAppearance(data.settings.appearance);
