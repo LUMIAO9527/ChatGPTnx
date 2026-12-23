@@ -938,8 +938,12 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .quota-overview-main .identity-title strong { font-size: var(--font-title); }
 .quota-overview-windows { margin-top: 3px; }
 .sheet-body.quota-overview-body { display:flex; flex-direction:column; overflow:hidden; }
+.sheet:has(> .status-dock:not([hidden])) > .quota-overview-body {
+  padding-bottom:calc(var(--toast-bottom-overlay) + var(--status-height) + var(--toast-gap-above-actions));
+}
 .quota-overview-list { flex:1; min-height:0; overflow-y:auto; overflow-x:hidden; align-content:start; scrollbar-width:none; margin-inline:calc(-1 * var(--panel-edge)); padding:6px var(--panel-edge) 12px; }
 .quota-overview-list::-webkit-scrollbar { width:0; height:0; }
+.quota-overview-list > .provider-section { margin-block-start:var(--space-6); }
 
 #home.is-onboarding { padding: 0; gap: 0; }
 

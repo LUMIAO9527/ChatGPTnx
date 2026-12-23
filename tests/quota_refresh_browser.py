@@ -158,7 +158,21 @@ def check_full_refresh_and_switch(browser, theme, output):
         }''')
         status = page.locator('.status-notification .status-text')
         expect(status).to_have_text('正在保存当前账号凭据…')
+        roster_scroll = page.locator('.quota-overview-list')
+        list_bottom, dock_top, last_account_bottom, providers_top = roster_scroll.evaluate('''list=>{
+          const dock=list.closest('.sheet').querySelector('.status-dock').getBoundingClientRect();
+          const bottom=list.getBoundingClientRect().bottom;
+          const last=list.querySelector('.quota-overview-row:last-of-type').getBoundingClientRect();
+          const providers=list.querySelector('.provider-section').getBoundingClientRect();
+          return [bottom,dock.top,last.bottom,providers.top];
+        }''')
+        assert last_account_bottom <= list_bottom < dock_top, (last_account_bottom, list_bottom, dock_top)
+        assert providers_top >= list_bottom, (providers_top, list_bottom)
         page.locator('#app').screenshot(path=output / f'accounts-switch-{theme}.png')
+        bind_provider = roster_scroll.get_by_role('button', name='绑定账号', exact=True)
+        bind_provider.scroll_into_view_if_needed()
+        assert bind_provider.evaluate('''button=>button.getBoundingClientRect().bottom<=
+          button.closest('.sheet').querySelector('.status-dock').getBoundingClientRect().top''')
         page.evaluate('''()=>{
           for(const text of stages.slice(3,-1))sendStage(text);
           sendStage(stages.at(-1),{active:false,tone:'success'});
