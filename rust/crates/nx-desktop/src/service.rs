@@ -3571,6 +3571,7 @@ impl Service {
                             "other_buckets",
                             "fetched_at",
                             "attempted_at",
+                            "quota_sent_at",
                             "paused",
                             "retry_at",
                             "identity_verified",

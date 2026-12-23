@@ -360,6 +360,7 @@ impl Failure {
             "timeout_ms",
             "elapsed_ms",
             "request_sent",
+            "quota_sent_at",
             "quota_round",
             "policy_shortcut",
         ] {
@@ -584,6 +585,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         let deadline_ms = self.clock.monotonic_ms().saturating_add(timeout_ms);
         let mut identity_verified = false;
         let mut quota_round = None;
+        let mut quota_sent_at = None;
         let outcome: Result<Json, Failure> = (|| {
             let flight_key = FlightKey {
                 credential: credential_fp.clone(),
@@ -654,6 +656,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 }
             })?;
             quota_round = raw.int_at("quota_round");
+            quota_sent_at = raw.int_at("quota_sent_at");
             let quota_read_at = self.clock.now_unix();
             identity_verified = true;
             match mode {
@@ -821,6 +824,9 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                     result.set("quota_round", round.into());
                     result.set("request_sent", true.into());
                 }
+                if let Some(sent_at) = quota_sent_at {
+                    result.set("quota_sent_at", sent_at.into());
+                }
                 result
             }
             Err(failure) => {
@@ -905,6 +911,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             } else {
                 deadline_ms
             };
+            let sent_at = self.clock.now_unix();
             let response = self
                 .send_with_cancel(
                     &request,
@@ -928,13 +935,15 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 });
             check_delivery(&self.state.store, path, before, cancel)?;
             let mut failure = match response {
-                Ok(raw) => {
+                Ok(mut raw) => {
+                    raw.set("quota_sent_at", sent_at.into());
                     self.diagnose_attempt(email, round, attempt, start, None);
                     return Ok(raw);
                 }
                 Err(failure) => failure,
             };
             failure.details.set("request_sent", true.into());
+            failure.details.set("quota_sent_at", sent_at.into());
             self.diagnose_attempt(email, round, attempt, start, Some(&failure));
             let delay = 700 + nx_providers::refresh_schedule::spread(&round, 601);
             if self.context.is_none()
@@ -1151,7 +1160,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 ),
             ]))
         })?;
-        if self.clock.monotonic_ms() >= deadline_ms {
+        if self.clock.monotonic_ms() >= deadline_ms && !matches!(response.status, 401 | 429) {
             let mut failure = Failure::code_str("timeout").with_phase(phase);
             failure.details.set("transport_error", "timeout".into());
             return Err(failure);

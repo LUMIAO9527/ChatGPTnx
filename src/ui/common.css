@@ -459,6 +459,7 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .current-card .quota-bars { gap:8px; }
 .current-card:has(.quota-update) .current-identity { height:40px; min-height:40px; }
 .current-card .quota-bars:has(.quota-update) { height:auto; row-gap:2px; }
+.quota-bars > .quota-update.danger { margin-top:6px; }
 .quota-update { grid-column:1 / -1; font-size:var(--font-body); line-height:1.15; }
 .quota-history { color:var(--muted); }
 .quota-history .track { opacity:.55; }

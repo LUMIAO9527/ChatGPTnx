@@ -39,6 +39,12 @@ fn merge_quota(previous: Option<&Json>, email: &str, identity: &str, value: &Jso
         ("transient", temporary.into()),
         ("consecutive_failures", failures.into()),
     ]);
+    if let Some(stamp) = value
+        .get("quota_sent_at")
+        .or_else(|| last.and_then(|last| last.get("quota_sent_at")))
+    {
+        attempt.set("quota_sent_at", stamp.clone());
+    }
     for field in [
         "error_code",
         "paused",
@@ -66,7 +72,12 @@ fn merge_quota(previous: Option<&Json>, email: &str, identity: &str, value: &Jso
                 }
             }
         }
-        for field in ["quota_round", "request_sent", "policy_shortcut"] {
+        for field in [
+            "quota_round",
+            "request_sent",
+            "policy_shortcut",
+            "quota_sent_at",
+        ] {
             row.remove(field);
         }
         row
@@ -86,6 +97,9 @@ pub(in crate::service) fn project_quota(mut row: Json) -> Json {
     if let Some(attempt) = row.remove("quota_attempt") {
         if let Some(value) = attempt.get("attempted_at") {
             row.set("attempted_at", value.clone());
+        }
+        if let Some(value) = attempt.get("quota_sent_at") {
+            row.set("quota_sent_at", value.clone());
         }
         if attempt.bool_at("ok") == Some(false) {
             let has_snapshot = row.bool_at("ok") == Some(true);

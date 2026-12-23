@@ -32,6 +32,7 @@ enum Reply {
     Drop,
     Quota,
     Status(u16, &'static str),
+    TruncatedStatus(u16, &'static str),
     Block,
 }
 
@@ -151,6 +152,10 @@ fn serve(
             return;
         }
         Reply::Status(code, header) => (code, header, "{}".into()),
+        Reply::TruncatedStatus(code, headers) => {
+            let _ = write!(socket, "HTTP/1.1 {code} Fixture\r\n{headers}Connection: close\r\nContent-Length: 50\r\n\r\n{{");
+            return;
+        }
         Reply::Quota => (
             200,
             "",
@@ -354,10 +359,12 @@ fn quota_schedule_loopback_retry_retains_snapshot_counts_rounds_and_reopens() {
 }
 
 #[test]
-fn quota_schedule_loopback_service_429_then_401() {
+fn quota_schedule_loopback_preserves_429_and_401_with_truncated_bodies() {
     let mut f = Fixture::new(&[ACTIVE, POOL]);
-    f.server
-        .set("active", [Reply::Status(429, "Retry-After: 180\r\n")]);
+    f.server.set(
+        "active",
+        [Reply::TruncatedStatus(429, "Retry-After: 180\r\n")],
+    );
     f.call("refresh_one", vec![ACTIVE.into()]);
     f.until(|f| f.row(ACTIVE).int_at("error_code") == Some(429));
     assert_eq!(f.server.sent("active"), 1);
@@ -367,7 +374,7 @@ fn quota_schedule_loopback_service_429_then_401() {
     assert_eq!(f.server.sent("pool"), 0);
 
     let mut f = Fixture::new(&[ACTIVE]);
-    f.server.set("active", [Reply::Status(401, "")]);
+    f.server.set("active", [Reply::TruncatedStatus(401, "")]);
     f.call("refresh_one", vec![ACTIVE.into()]);
     f.until(|f| f.row(ACTIVE).str_at("error_code") == Some("reauth_required"));
     assert_eq!(f.server.sent("active"), 1);
@@ -458,7 +465,7 @@ fn quota_schedule_loopback_blocked_pool_does_not_delay_high_slots() {
         now,
         unix,
     );
-    jobs.launch(service, &f.store, Tier::Pool, POOL.into(), now, unix);
+    jobs.launch(service, &f.store, Tier::Pool, POOL.into(), now);
     assert_eq!(
         f.server
             .arrivals
@@ -467,9 +474,9 @@ fn quota_schedule_loopback_blocked_pool_does_not_delay_high_slots() {
             .0,
         "pool"
     );
-    jobs.launch(service, &f.store, Tier::Active, ACTIVE.into(), now, unix);
+    jobs.launch(service, &f.store, Tier::Active, ACTIVE.into(), now);
     let dispatched = Instant::now();
-    jobs.launch(service, &f.store, Tier::NextUp, NEXT.into(), now, unix);
+    jobs.launch(service, &f.store, Tier::NextUp, NEXT.into(), now);
     for _ in 0..2 {
         let (account, at) = f
             .server
@@ -495,6 +502,110 @@ fn state_row(email: &str, fetched: i64, reset: i64) -> Json {
             ])]),
         ),
     ])
+}
+
+fn cache_pool(f: &mut Fixture, email: &str, reset: i64) {
+    let mut row = state_row(email, f.clock.now_unix(), reset);
+    row.set("ok", true.into());
+    row.set("plan", "plus".into());
+    f.bridge.service_mut().record_quota(&f.store, email, row);
+}
+
+#[test]
+fn quota_schedule_wake_retries_fresh_pool_manual_waiter_and_finishes_operation() {
+    let mut f = Fixture::new(&[ACTIVE, POOL, OTHER]);
+    f.bridge.service_mut().settings.set(
+        "auto_relay_excluded",
+        Json::Array(vec![POOL.into(), OTHER.into()]),
+    );
+    let reset = f.clock.now_unix() + 600;
+    cache_pool(&mut f, POOL, reset);
+    cache_pool(&mut f, OTHER, reset);
+    f.pump();
+    f.until(|f| f.row(ACTIVE).bool_at("ok") == Some(true));
+    f.server.set("pool", [Reply::Block, Reply::Quota]);
+    let operation = f.call("refresh_one", vec![POOL.into()]);
+    let id = operation
+        .get_path(&["result", "operation_id"])
+        .and_then(Json::as_str)
+        .unwrap();
+    f.until(|f| f.server.sent("pool") == 1);
+    let service = f.bridge.service_mut();
+    service.quota_environment(Some(false), false, false);
+    service.quota_environment(Some(true), false, false);
+    f.pump();
+    f.advance(3);
+    let active_wake_at = f.clock.now_unix();
+    f.until(|f| f.row(ACTIVE).int_at("fetched_at") == Some(active_wake_at));
+    assert_eq!(f.server.sent("active"), 2);
+    f.advance(25);
+    f.advance(25);
+    assert_eq!(f.server.sent("pool"), 1);
+    for _ in 0..3 {
+        f.advance(20);
+    }
+    f.until(|f| f.bridge.service().extra.operation.is_none());
+    assert_eq!(f.server.sent("pool"), 2);
+    assert_eq!(f.server.sent("other"), 0);
+    let result = f.bridge.service().extra.result.as_ref().unwrap();
+    assert_eq!(result.str_at("id"), Some(id));
+    assert_eq!(result.bool_at("ok"), Some(true));
+    assert_eq!(result.bool_at("quota_waiting"), Some(false));
+}
+
+#[test]
+fn quota_schedule_reset_survives_worker_start_failure_and_policy_shortcut() {
+    let mut f = Fixture::new(&[ACTIVE, POOL]);
+    f.bridge
+        .service_mut()
+        .settings
+        .set("auto_relay_excluded", Json::Array(vec![POOL.into()]));
+    let reset = f.clock.now_unix() + 5;
+    cache_pool(&mut f, POOL, reset);
+    f.pump();
+    f.until(|f| f.row(ACTIVE).bool_at("ok") == Some(true));
+    let mut jobs = f.bridge.service_mut().extra.quota_jobs.take().unwrap();
+    let due = jobs.queue[Tier::Pool.index()][POOL].resets.due().unwrap();
+    let unix = f.clock.now_unix() + (due as i64 + 999) / 1_000;
+    let service = f.bridge.service_mut();
+    let state = service.quota_state.take().unwrap();
+    jobs.launch(service, &f.store, Tier::Pool, POOL.into(), due);
+    assert!(jobs.running[Tier::Pool.index()].is_none());
+    assert_eq!(
+        jobs.queue[Tier::Pool.index()][POOL].resets.due(),
+        Some(due + 1_000)
+    );
+    assert_eq!(f.server.sent("pool"), 0);
+
+    f.clock.set(unix + 1);
+    f.clock.set_monotonic(due + 1_000);
+    let http = FakeHttp::new();
+    http.push_response(HttpResponse {
+        status: 429,
+        headers: vec![("Retry-After".into(), "61".into())],
+        body: Vec::new(),
+    });
+    let limited =
+        QuotaNet::new(&http, &f.clock, &state).query(ACTIVE, true, QueryMode::Preflight, None);
+    assert_eq!(limited.int_at("error_code"), Some(429));
+    service.quota_state = Some(state);
+    jobs.last_tick = Some((f.clock.monotonic_ms(), f.clock.now_unix()));
+    service.extra.quota_jobs = Some(jobs);
+    f.pump();
+    f.until(|f| {
+        let jobs = f.bridge.service().extra.quota_jobs.as_ref().unwrap();
+        jobs.queue[Tier::Pool.index()][POOL].resets.due() == Some(due + 62_000)
+    });
+    assert_eq!(f.server.sent("pool"), 0);
+    for seconds in [24, 24, 14] {
+        f.advance(seconds);
+    }
+    f.until(|f| f.server.sent("pool") == 1 && f.row(POOL).int_at("quota_sent_at").is_some());
+    let jobs = f.bridge.service().extra.quota_jobs.as_ref().unwrap();
+    assert!(jobs.queue[Tier::Pool.index()][POOL]
+        .resets
+        .due()
+        .is_none_or(|next| next > f.clock.monotonic_ms()));
 }
 
 #[test]

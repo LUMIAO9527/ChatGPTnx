@@ -129,13 +129,14 @@ impl PoolEvent {
     }
 }
 
-/// One trigger per observed window. Refreshing another window never rearms an
-/// already handled reset. Call `dispatched` when starting an ordinary query as
-/// well, since that query can already observe any reset that has come due.
+/// One trigger per observed window. A completed request covers resets up to
+/// its dispatch time. Skipped attempts may defer a reset without consuming it.
 #[derive(Clone, Default)]
 pub struct WindowResets {
     known: Vec<(i64, u64)>,
-    dispatched_through: Option<i64>,
+    settled_through: Option<i64>,
+    skip_through: Option<i64>,
+    not_before: u64,
 }
 
 impl WindowResets {
@@ -144,13 +145,18 @@ impl WindowResets {
         key: &impl Hash,
         now: u64,
         unix: i64,
-        success_at: Option<i64>,
+        covered_through: Option<i64>,
         resets: impl IntoIterator<Item = i64>,
     ) {
-        let Some(success_at) = success_at else { return };
+        let Some(covered_through) = covered_through else {
+            return;
+        };
         let mut known = Vec::new();
         for reset in resets {
-            if reset <= success_at || self.dispatched_through.is_some_and(|stamp| reset <= stamp) {
+            if reset <= covered_through
+                || self.settled_through.is_some_and(|stamp| reset <= stamp)
+                || self.skip_through.is_some_and(|stamp| reset <= stamp)
+            {
                 continue;
             }
             let due = self
@@ -172,17 +178,27 @@ impl WindowResets {
     }
 
     pub fn due(&self) -> Option<u64> {
-        self.known.iter().map(|(_, due)| *due).min()
+        self.known
+            .iter()
+            .map(|(_, due)| *due)
+            .min()
+            .map(|due| due.max(self.not_before))
     }
 
-    pub fn dispatched(&mut self, unix: i64) {
-        self.dispatched_through = Some(self.dispatched_through.map_or(unix, |old| old.max(unix)));
+    pub fn settled(&mut self, unix: i64) {
+        self.settled_through = Some(self.settled_through.map_or(unix, |old| old.max(unix)));
         self.known.retain(|(stamp, _)| *stamp > unix);
+        self.not_before = 0;
+    }
+
+    pub fn defer_until(&mut self, due: u64) {
+        self.not_before = due;
     }
 
     pub fn recover(&mut self, unix: i64) {
-        self.dispatched(unix);
+        self.skip_through = Some(self.skip_through.map_or(unix, |old| old.max(unix)));
         self.known.clear();
+        self.not_before = 0;
     }
 }
 
@@ -227,6 +243,13 @@ mod tests {
         assert!(PoolEvent::Panel
             .due(&"newer", 30, 2_000, Some(998))
             .is_none());
+        assert_eq!(
+            queues.select(Role::Pool, 30, |entry| *entry, |key| *key != "older"),
+            Some("newer")
+        );
+        assert!(PoolEvent::Panel
+            .due(&"newer", 30, 2_798, Some(998))
+            .is_some());
     }
 
     #[test]
@@ -240,7 +263,14 @@ mod tests {
         assert!(second.due().unwrap() >= 405_000);
         first.observe(&"first", 4_000, 104, Some(90), [110, 130]);
         assert_eq!(first.due(), Some(due));
-        first.dispatched(140);
+        first.defer_until(due + 45_000);
+        first.observe(&"first", due + 1_000, 125, Some(90), [110, 130]);
+        assert_eq!(first.due(), Some(due + 45_000));
+        first.settled(109);
+        assert_eq!(first.due(), Some(due));
+        first.settled(110);
+        assert!(first.due().unwrap() >= 35_000);
+        first.settled(140);
         first.observe(&"first", 41_000, 141, Some(90), [110, 130]);
         assert_eq!(first.due(), None);
         second.recover(510);

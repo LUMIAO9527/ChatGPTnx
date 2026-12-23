@@ -297,32 +297,42 @@ fn send_to(
             return Err(PortError::Transport(TransportError::Protocol));
         }
         let (status, headers) = response_headers(&RealWinHttp, handle.0)?;
-        let mut body = Vec::new();
-        loop {
-            if cancel.is_some_and(CancelFlag::is_cancelled) {
-                return Err(PortError::Cancelled);
+        let read_body = || -> Result<Vec<u8>, PortError> {
+            let mut body = Vec::new();
+            loop {
+                if cancel.is_some_and(CancelFlag::is_cancelled) {
+                    return Err(PortError::Cancelled);
+                }
+                let buffer = context
+                    .read
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_mut_ptr();
+                initiated(
+                    WinHttpReadData(handle.0, buffer.cast(), CHUNK as u32, null_mut()),
+                    &context,
+                )?;
+                let Event::Read(chunk) = wait(&rx, &context, deadline, cancel)? else {
+                    return Err(PortError::Transport(TransportError::Protocol));
+                };
+                if chunk.is_empty() {
+                    break;
+                }
+                body.extend_from_slice(&chunk);
+                if body.len() > MAX_RESPONSE_BYTES {
+                    body.truncate(MAX_RESPONSE_BYTES + 1);
+                    break;
+                }
             }
-            let buffer = context
-                .read
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_mut_ptr();
-            initiated(
-                WinHttpReadData(handle.0, buffer.cast(), CHUNK as u32, null_mut()),
-                &context,
-            )?;
-            let Event::Read(chunk) = wait(&rx, &context, deadline, cancel)? else {
-                return Err(PortError::Transport(TransportError::Protocol));
-            };
-            if chunk.is_empty() {
-                break;
+            Ok(body)
+        };
+        let body = match read_body() {
+            Err(error) if !matches!(status, 401 | 429) || error == PortError::Cancelled => {
+                return Err(error);
             }
-            body.extend_from_slice(&chunk);
-            if body.len() > MAX_RESPONSE_BYTES {
-                body.truncate(MAX_RESPONSE_BYTES + 1);
-                break;
-            }
-        }
+            Err(_) => Vec::new(),
+            Ok(body) => body,
+        };
         Ok(HttpResponse {
             status: u16::try_from(status).unwrap_or(599),
             headers,

@@ -152,13 +152,19 @@ impl QuotaJobs {
         });
         self.next_floor = 0;
         self.fallback_due = Some(now + POOL_FALLBACK_MS);
+        let waiting = self.foreground.as_ref().map(|job| &job.waiting);
         for tier in Tier::ALL {
-            for item in self.queue[tier.index()].values_mut() {
+            for (email, item) in &mut self.queue[tier.index()] {
                 item.sampled = None;
                 item.resets.recover(unix);
                 item.due = if tier == Tier::Pool {
+                    let success_at = if waiting.is_some_and(|names| names.contains(email)) {
+                        None
+                    } else {
+                        item.success_at
+                    };
                     PoolEvent::Recover
-                        .due(&item.identity, now, unix, item.success_at)
+                        .due(&item.identity, now, unix, success_at)
                         .unwrap_or(NEVER)
                 } else {
                     now
@@ -200,6 +206,9 @@ impl QuotaJobs {
             let tier = Tier::for_account(email, current, next);
             let index = tier.index();
             let old = previous.take(&email.to_owned());
+            let reassigned = old
+                .as_ref()
+                .is_none_or(|(former, item)| *former != tier || item.identity != identity);
             let mut item = if let Some((former, mut item)) =
                 old.filter(|(_, item)| item.identity == identity)
             {
@@ -244,11 +253,19 @@ impl QuotaJobs {
                 .and_then(Json::as_array)
                 .unwrap_or_default()
                 .iter()
-                .filter_map(|w| w.int_at("resets_at"))
-                .filter(|at| row.int_at("attempted_at").is_none_or(|stamp| stamp < *at));
+                .filter_map(|w| w.int_at("resets_at"));
+            let covered_through = row.int_at("quota_sent_at").or(item.success_at);
             item.resets
-                .observe(&item.identity, now, unix, item.success_at, resets);
+                .observe(&item.identity, now, unix, covered_through, resets);
             self.queue[index].insert(email.to_owned(), item);
+            if reassigned
+                && self
+                    .foreground
+                    .as_ref()
+                    .is_some_and(|job| job.waiting.contains(email))
+            {
+                self.raise(email, now, "manual", false);
+            }
         }
         if let Some((email, row)) = current.and_then(|email| {
             accounts
@@ -347,10 +364,9 @@ impl QuotaJobs {
             let Some(item) = self.queue[index].get_mut(email) else {
                 continue;
             };
-            if self.running[index]
-                .as_ref()
-                .is_none_or(|job| job.email != email || job.cancel.is_cancelled())
-            {
+            if self.running[index].as_ref().is_none_or(|job| {
+                job.email != email || job.identity != item.identity || job.cancel.is_cancelled()
+            }) {
                 let due = if tier == Tier::Pool {
                     self.wake.as_ref().map_or(now, |wake| {
                         wake.other_after + spread(&item.identity, 30_001)
@@ -417,21 +433,13 @@ impl QuotaJobs {
         )
     }
 
-    fn launch(
-        &mut self,
-        service: &Service,
-        store: &Store,
-        tier: Tier,
-        email: String,
-        now: u64,
-        unix: i64,
-    ) {
+    fn launch(&mut self, service: &Service, store: &Store, tier: Tier, email: String, now: u64) {
         let index = tier.index();
         let item = self.queue[index].get_mut(&email).unwrap();
         let trigger = if item
             .resets
             .due()
-            .is_some_and(|due| due <= now && due < item.due)
+            .is_some_and(|due| due <= now && due <= item.due)
         {
             "window_reset"
         } else {
@@ -445,13 +453,13 @@ impl QuotaJobs {
         let job = self.spawn(service, store, email.clone(), tier, context, false);
         self.running[index] = job;
         let item = self.queue[index].get_mut(&email).unwrap();
+        if self.running[index].is_none() {
+            item.due = item.due.max(now + 1_000);
+            item.resets.defer_until(now + 1_000);
+            return;
+        }
         item.sampled = Some(now);
-        item.resets.dispatched(unix);
-        item.due = if self.running[index].is_none() {
-            now + 1_000
-        } else {
-            tier.cadence().map_or(NEVER, |ms| now + ms)
-        };
+        item.due = tier.cadence().map_or(NEVER, |ms| now + ms);
         if tier == Tier::Pool {
             self.fallback_due = Some(now + POOL_FALLBACK_MS);
         }
@@ -567,6 +575,7 @@ impl QuotaJobs {
             {
                 if job.generation == self.generation {
                     item.due = item.due.min(now + 1_000);
+                    item.resets.defer_until(now + 1_000);
                 }
             }
             return;
@@ -581,10 +590,19 @@ impl QuotaJobs {
             }
             if data.str_at("error_code") == Some("deferred") {
                 item.due = now + 1_000;
+                item.resets.defer_until(item.due);
                 return;
             }
-            if let Some(retry) = data.int_at("retry_at").filter(|&retry| retry > unix) {
-                let due = now + (retry - unix) as u64 * 1_000;
+            let retry_due = data
+                .int_at("retry_at")
+                .filter(|&retry| retry > unix)
+                .map(|retry| now + (retry - unix) as u64 * 1_000);
+            if let Some(sent_at) = data.int_at("quota_sent_at") {
+                item.resets.settled(sent_at);
+            } else {
+                item.resets.defer_until(retry_due.unwrap_or(now + 60_000));
+            }
+            if let Some(due) = retry_due {
                 if data.bool_at("policy_shortcut") == Some(true) {
                     item.due = due.max(now + 1_000);
                 } else if tier != Tier::Pool {
@@ -915,7 +933,7 @@ impl Service {
                     if let Some(low) = &jobs.running[Tier::Pool.index()] {
                         low.cancel.cancel();
                     }
-                    jobs.launch(self, &store, tier, email, now, unix);
+                    jobs.launch(self, &store, tier, email, now);
                 }
             }
             let busy_high = jobs.running[..Tier::Pool.index()]
@@ -939,7 +957,7 @@ impl Service {
             }
             if !busy_high && low_allowed && !automatic_busy {
                 if let Some(email) = jobs.selected(Tier::Pool, now) {
-                    jobs.launch(self, &store, Tier::Pool, email, now, unix);
+                    jobs.launch(self, &store, Tier::Pool, email, now);
                 }
             }
             if !busy_high

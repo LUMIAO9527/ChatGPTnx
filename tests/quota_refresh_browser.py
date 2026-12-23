@@ -48,6 +48,8 @@ def check(browser, theme, output):
         expect(current.locator('.quota-update')).to_have_text(re.compile(r'^额度更新连续失败 · 上次更新 \d\d:\d\d$'))
         expect(current.locator('.quota-history')).to_have_count(1)
         assert current.locator('.quota-update').evaluate('node=>node.getBoundingClientRect().bottom<=node.closest(".current-card").getBoundingClientRect().bottom')
+        assert current.locator('.quota-update').evaluate('''node=>node.getBoundingClientRect().top -
+          Math.max(...[...node.parentElement.querySelectorAll('.track')].map(track=>track.getBoundingClientRect().bottom))>=6''')
         page.locator('#app').screenshot(path=output / f'quota-refresh-{theme}.png')
 
         page.evaluate('NXPreview.open(new URLSearchParams("open=quota-overview"))')
