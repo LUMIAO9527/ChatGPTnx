@@ -11,7 +11,7 @@
 
 use crate::assets;
 use crate::bridge::{self, Bridge, BRIDGE_ADAPTER_MARKER, MAX_REQUEST_BYTES};
-use crate::service::Service;
+use crate::service::{Service, SwitchNoticeSink};
 use nx_vault::json::Json;
 use std::fmt;
 use std::path::PathBuf;
@@ -26,7 +26,14 @@ mod material;
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
+mod switch_popup;
+#[cfg(windows)]
 mod window;
+
+#[cfg(windows)]
+pub(crate) fn wait_for_desktop(interval: std::time::Duration) {
+    window::wait_for_desktop(interval);
+}
 
 pub const SYNTHETIC_ORIGIN: &str = "https://panel.invalid";
 pub const SYNTHETIC_URL: &str = "https://panel.invalid/";
@@ -149,6 +156,10 @@ pub struct HostedDocument {
 /// Native WebView host boundary. Real Win32/WebView2 COM work lives behind
 /// this trait; tests and policy checks use a recording host.
 pub trait WebViewHost {
+    fn switch_notice_sink(&self) -> Option<SwitchNoticeSink> {
+        None
+    }
+
     fn notify(&mut self, _message: &str) -> bool {
         false
     }
@@ -546,6 +557,9 @@ impl<H: WebViewHost> WebViewRuntime<H> {
         }
         validate_webview_config(config)?;
         self.host.create(config)?;
+        self.bridge
+            .service_mut()
+            .set_switch_notice_sink(self.host.switch_notice_sink());
         self.created_config = Some(config.clone());
         self.host_created = true;
         Ok(())
@@ -820,6 +834,11 @@ impl DynamicWebView2Host {
 }
 
 impl WebViewHost for DynamicWebView2Host {
+    #[cfg(windows)]
+    fn switch_notice_sink(&self) -> Option<SwitchNoticeSink> {
+        self.panel.as_ref().map(|panel| panel.switch_notice_sink())
+    }
+
     fn create(&mut self, config: &WebViewConfig) -> Result<(), WebViewError> {
         validate_webview_config(config)?;
         self.probe = self.loader.probe();

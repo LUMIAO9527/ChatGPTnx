@@ -1613,7 +1613,7 @@
     if(e.key==='Escape'){e.preventDefault();if(ui.page)back();else api('hide').catch(()=>{});}
     if(e.key==='Tab'&&ui.page&&sheet.getAttribute('aria-modal')==='true'){const items=[...sheet.querySelectorAll('button:not(:disabled),input,textarea,summary,[tabindex="0"]')].filter(n=>n.offsetParent!==null&&!n.closest('[inert]'));if(!items.length)return;const first=items[0],last=items.at(-1);if(e.shiftKey&&(document.activeElement===first||document.activeElement.id==='sheet-title')){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}
   });
-  window.addEventListener('blur',()=>{if(!config.demo&&ui.page!=='add'&&!remoteOpen&&!credentialsExpanded&&!nativeDialog&&!data.login&&!data.adding&&!data.reauth&&!data.operation&&!document.hasFocus())api('hide','blur').catch(()=>{});});
+  window.addEventListener('blur',()=>{if(!config.demo&&!acting&&ui.page!=='add'&&!remoteOpen&&!credentialsExpanded&&!nativeDialog&&!data.login&&!data.adding&&!data.reauth&&!data.operation&&!document.hasFocus())api('hide','blur').catch(()=>{});});
   function refreshVerifierCountdown() {
     if(panelVisible&&!window.NXVault.updateCountdown(sheet))poll(true);
   }

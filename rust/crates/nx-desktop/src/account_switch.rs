@@ -2177,8 +2177,28 @@ impl<'a> AccountSwitch<'a> {
             // 2. Stop desktop writers only when the desktop was already running.
             // Prove the current runtime before stopping it. Thread creation
             // metadata survives transfers between Orca and the desktop.
+            #[cfg(windows)]
+            let limit_trigger = if request.kind == SwitchKind::AutoLimit {
+                request
+                    .events
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|row| {
+                        row.str_at("desktop_proof") == Some("submission_process_v1")
+                            || row.str_at("orca_proof") == Some("live_system_v1")
+                            || crate::codex_cli_resume::is_limit_proof(row)
+                    })
+            } else {
+                None
+            };
+            #[cfg(not(windows))]
+            let limit_trigger: Option<&Json> = None;
+            let desktop_trigger =
+                limit_trigger.is_some_and(|row| row.str_at("route") == Some("desktop"));
+            let cli_trigger = limit_trigger.is_some_and(|row| row.str_at("route") == Some("cli"));
             let mut desktop_turns = if desktop_was_running
-                && request.task_continuation
+                && (request.task_continuation || desktop_trigger)
                 && request.kind != SwitchKind::Park
             {
                 crate::desktop_resume::capture_for_switch(
@@ -2191,61 +2211,56 @@ impl<'a> AccountSwitch<'a> {
             } else {
                 Vec::new()
             };
-            let cli_turns = if request.task_continuation && request.kind != SwitchKind::Park {
+            let cli_turns = if (request.task_continuation || cli_trigger)
+                && request.kind != SwitchKind::Park
+            {
                 crate::codex_cli_resume::capture(self.store, self.clock.now_unix(), &baseline_sha)
             } else {
                 Vec::new()
             };
             #[cfg(windows)]
-            if request.kind == SwitchKind::AutoLimit {
-                if let Some(trigger) =
-                    request
-                        .events
-                        .as_deref()
-                        .unwrap_or_default()
-                        .iter()
-                        .find(|r| {
-                            r.str_at("desktop_proof") == Some("submission_process_v1")
-                                || r.str_at("bot_proof") == Some("live_system_v1")
-                        })
-                {
-                    let now = self.clock.now_unix();
-                    let ledger = ContinuationStore::open(self.store.data_dir(), now as f64)
-                        .map_err(|_| {
-                            SwitchFailure::new("continuation_store_failed", "无法确认接续记录")
-                        })?;
-                    if ledger.blocked
-                        || ledger.consumed(trigger)
-                        || !(if trigger.str_at("bot_proof") == Some("live_system_v1") {
-                            crate::OrcaRead::system()
-                                .with_store_dir(self.store.data_dir())
-                                .bot_limit_trigger(
-                                    self.store.codex_home(),
-                                    &ledger,
-                                    now,
-                                    &baseline_sha,
-                                    trigger.str_at("session"),
-                                )
-                                .as_ref()
-                                == Some(trigger)
-                        } else {
-                            desktop_turns.iter().any(|r| {
-                                r.str_at("thread_id") == trigger.str_at("thread_id")
-                                    && r.str_at("turn_id") == trigger.str_at("turn_id")
+            if let Some(trigger) = limit_trigger {
+                let now = self.clock.now_unix();
+                let ledger =
+                    ContinuationStore::open(self.store.data_dir(), now as f64).map_err(|_| {
+                        SwitchFailure::new("continuation_store_failed", "无法确认接续记录")
+                    })?;
+                if ledger.blocked
+                    || ledger.consumed(trigger)
+                    || !(if trigger.str_at("orca_proof") == Some("live_system_v1") {
+                        crate::OrcaRead::system()
+                            .with_store_dir(self.store.data_dir())
+                            .orca_limit_trigger(
+                                self.store.codex_home(),
+                                &ledger,
+                                now,
+                                &baseline_sha,
+                                trigger.str_at("session"),
+                            )
+                            .as_ref()
+                            == Some(trigger)
+                    } else if crate::codex_cli_resume::is_limit_proof(trigger) {
+                        cli_turns.contains(trigger)
+                    } else {
+                        desktop_turns.iter().any(|row| {
+                            row.as_object().is_some_and(|fields| {
+                                fields.iter().all(|(key, value)| {
+                                    key == "detected_at" || trigger.get(key) == Some(value)
+                                })
                             })
                         })
-                        || !crate::desktop_resume::switch_idle(
-                            self.store.codex_home(),
-                            now,
-                            self.process,
-                            trigger,
-                        )
-                    {
-                        return Err(SwitchFailure::new(
-                            "trigger_changed",
-                            "原轮次已变化或仍有任务运行",
-                        ));
-                    }
+                    })
+                    || !crate::desktop_resume::switch_idle(
+                        self.store.codex_home(),
+                        now,
+                        self.process,
+                        trigger,
+                    )
+                {
+                    return Err(SwitchFailure::new(
+                        "trigger_changed",
+                        "原轮次已变化或仍有任务运行",
+                    ));
                 }
             }
             if desktop_was_running {

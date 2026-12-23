@@ -25,6 +25,11 @@ use std::{
 const WINDOW: i64 = 300;
 const CLI_PROOF: &str = "standalone_submission_v1";
 
+#[cfg(windows)]
+pub(crate) fn is_limit_proof(row: &Json) -> bool {
+    row.str_at("route") == Some("cli") && row.str_at("cli_proof") == Some(CLI_PROOF)
+}
+
 pub(crate) fn capture(store: &Store, now: i64, origin: &str) -> Vec<Json> {
     let Some(auth) = credential_facts(store.auth_path()).filter(|a| a.digest == origin) else {
         return vec![];

@@ -1747,6 +1747,100 @@ fn service_switch_wiring_pauses_flags_and_blocks_after_failure() {
     assert_eq!(retry.str_at("code"), Some("account_operation_busy"));
 }
 
+#[test]
+fn switch_notice_and_panel_result_use_the_same_transaction() {
+    use nx_desktop::service::{SwitchNotice, SwitchNoticeSink};
+    use nx_desktop::webview_host::{
+        DocumentKind, HostedDocument, IncomingWebMessage, WebViewConfig, WebViewError, WebViewHost,
+        WebViewRuntime, SYNTHETIC_ORIGIN,
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingHost(Arc<Mutex<Vec<SwitchNotice>>>);
+    impl WebViewHost for RecordingHost {
+        fn switch_notice_sink(&self) -> Option<SwitchNoticeSink> {
+            let notices = self.0.clone();
+            Some(Arc::new(move |notice, _| {
+                notices.lock().unwrap().push(notice)
+            }))
+        }
+        fn create(&mut self, _: &WebViewConfig) -> Result<(), WebViewError> {
+            Ok(())
+        }
+        fn load(&mut self, _: u64, _: &HostedDocument) -> Result<(), WebViewError> {
+            Ok(())
+        }
+        fn run_script(&mut self, _: &str) -> Result<(), WebViewError> {
+            Ok(())
+        }
+        fn destroy(&mut self) -> Result<(), WebViewError> {
+            Ok(())
+        }
+    }
+
+    let fixture = build_fixture("switch-notice", false, false);
+    let process = FakeProcess::new(true);
+    let service = Service::with_ports(Ports {
+        clock: Box::new(FakeClock::new(1_736_000_000)),
+        process: Box::new(process.clone()),
+        ..Ports::headless()
+    })
+    .with_store(fixture.store.clone());
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let mut runtime = WebViewRuntime::new(RecordingHost(notices.clone()), service);
+    runtime.create(&WebViewConfig::default()).unwrap();
+    runtime.navigate_desktop(None).unwrap();
+    let mut request = |method, args: Vec<Json>| {
+        let payload = Json::object([
+            ("id", "status-test".into()),
+            ("method", Json::from(method)),
+            ("args", Json::Array(args)),
+        ])
+        .to_compact()
+        .unwrap()
+        .into_bytes();
+        runtime
+            .dispatch_web_message(&IncomingWebMessage {
+                origin: SYNTHETIC_ORIGIN.into(),
+                is_main_frame: true,
+                document_kind: DocumentKind::Desktop,
+                navigation_generation: runtime.generation(),
+                payload,
+            })
+            .json()
+            .unwrap()
+            .get("result")
+            .cloned()
+            .expect("bridge result")
+    };
+    let result = request("switch", vec!["b@example.com".into()]);
+    assert_eq!(result.bool_at("committed"), Some(true), "{result:?}");
+    assert_eq!(
+        request("get_data", vec![false.into()])
+            .get("last_result")
+            .unwrap()
+            .str_at("id"),
+        result.str_at("operation_id")
+    );
+    assert_eq!(
+        *notices.lock().unwrap(),
+        [SwitchNotice::Switching, SwitchNotice::Switched]
+    );
+
+    let repeated = request("switch", vec!["b@example.com".into()]);
+    assert_eq!(repeated.bool_at("already_current"), Some(true));
+    assert_eq!(process.stop_calls(), 1);
+    assert_eq!(process.start_calls(), 1);
+
+    process.push_start_result(false);
+    let failed = request("switch", vec!["a@example.com".into()]);
+    assert_eq!(failed.bool_at("ok"), Some(false));
+    let failure = *notices.lock().unwrap().last().unwrap();
+    assert!(matches!(failure, SwitchNotice::Failed(_)));
+    assert_eq!(failed.str_at("error"), Some(failure.text()));
+    assert!(failure.text().chars().all(|c| !c.is_ascii_alphabetic()));
+}
+
 // ---- synthetic Orca databases for resume dispatch ----------------------
 
 type FarProc = Option<unsafe extern "system" fn() -> isize>;
@@ -5455,7 +5549,7 @@ fn bot_only_limit_needs_recent_current_unclaimed_system_turn() {
     let reader = f.reader();
     let mut ledger = ContinuationStore::open(&f.continuation_dir, now as f64).unwrap();
     let probe = |store: &ContinuationStore, time| {
-        reader.bot_limit_trigger(&f.codex_home, store, time, &f.target_auth_sha, None)
+        reader.orca_limit_trigger(&f.codex_home, store, time, &f.target_auth_sha, None)
     };
     f.db.exec(&format!("UPDATE journal_submission_attempts SET submitted_at={};UPDATE agent_session_records SET record_json=json_set(record_json,'$.lease.ownerProcess.processStartTimeMs',{});UPDATE journal_items SET payload_json=json_set(payload_json,'$.body.failure.usageLimit.resetsAt',{}) WHERE item_id='status1'",commit+2000,commit+1000,commit+600000));
     assert!(probe(&ledger, now).is_none());
@@ -5468,7 +5562,7 @@ fn bot_only_limit_needs_recent_current_unclaimed_system_turn() {
     );
     assert!(probe(&ledger, now + 301).is_none());
     assert!(reader
-        .bot_limit_trigger(&f.codex_home, &ledger, now, "wrong", None)
+        .orca_limit_trigger(&f.codex_home, &ledger, now, "wrong", None)
         .is_none());
     for change in [
         "'$.stagedTargetSelection.agent','antigravity'",
@@ -5484,7 +5578,7 @@ fn bot_only_limit_needs_recent_current_unclaimed_system_turn() {
         assert_eq!(probe(&ledger, now), Some(event.clone()));
     }
     assert!(reader
-        .bot_limit_trigger(
+        .orca_limit_trigger(
             &f.codex_home,
             &ledger,
             now,
@@ -5498,4 +5592,49 @@ fn bot_only_limit_needs_recent_current_unclaimed_system_turn() {
     let profile = TestDb::open(&f.orca_root.join("profiles/alpha/profile-state.db"));
     profile.exec("UPDATE profile_state_documents SET payload=json_set(payload,'$[0].paused',json('true')) WHERE domain='bots'");
     assert!(probe(&ledger, now).is_none());
+}
+
+#[test]
+fn orca_quota_signal_covers_chat_background_and_managed_worker() {
+    let f = ResumeFixture::new("orca-quota-roles", false);
+    let commit = f.switched_bot(true);
+    let now = commit / 1000 + 5;
+    let reader = f.reader();
+    let mut ledger = ContinuationStore::open(&f.continuation_dir, now as f64).unwrap();
+    ledger.data.set("work", Json::Object(vec![]));
+    let probe = || reader.orca_limit_trigger(&f.codex_home, &ledger, now, &f.target_auth_sha, None);
+    f.db.exec(&format!(
+        "UPDATE journal_submission_attempts SET submitted_at={}; \
+         UPDATE agent_session_records SET record_json=json_set(record_json,'$.lease.ownerProcess.processStartTimeMs',{}); \
+         UPDATE journal_items SET payload_json=json_set(payload_json,'$.body.failure.usageLimit.resetsAt',{}) WHERE item_id='status1'",
+        commit + 2000, commit + 1000, commit + 600_000,
+    ));
+    assert_eq!(probe().unwrap().str_at("orca_role"), Some("local_bot_home"));
+
+    let profile = TestDb::open(&f.orca_root.join("profiles/alpha/profile-state.db"));
+    profile.exec("UPDATE profile_state_documents SET payload='[]' WHERE domain='bots'");
+    assert_eq!(probe().unwrap().str_at("orca_role"), Some("ordinary_chat"));
+
+    f.db.exec(&format!(
+        "DELETE FROM agent_session_tabs; INSERT INTO agent_session_background VALUES ({})",
+        sql_text(&f.session_id),
+    ));
+    assert_eq!(probe().unwrap().str_at("orca_role"), Some("ordinary_chat"));
+
+    write_orchestration(&f.orca_root, &f.session_id, "dispatched", None);
+    f.db.exec(
+        "UPDATE agent_session_records SET record_json=json_set(record_json,
+        '$.usageLimitContinue.state','waiting','$.usageLimitContinue.turnItemId','turn1')",
+    );
+    let event = probe().unwrap();
+    assert_eq!(event.str_at("orca_role"), Some("structworker"));
+    assert_eq!(
+        event.str_at("origin_auth_sha"),
+        Some(f.target_auth_sha.as_str())
+    );
+    f.db.exec("UPDATE agent_session_records SET record_json=json_set(record_json,'$.launchedAccount.route','isolated')");
+    assert!(probe().is_none());
+    f.db.exec("UPDATE agent_session_records SET record_json=json_set(record_json,'$.launchedAccount.route','system',
+        '$.launchedAccount.accountHome.path','C:/unrelated-codex-home')");
+    assert!(probe().is_none());
 }

@@ -48,6 +48,7 @@ extern "system" {
     ) -> i32;
     fn DestroyMenu(menu: Ptr) -> i32;
     fn PostMessageW(hwnd: Ptr, msg: u32, w: usize, l: isize) -> i32;
+    fn PostQuitMessage(exit_code: i32);
     fn RegisterClassW(c: *const Class) -> u16;
     fn UnregisterClassW(name: *const u16, module: Ptr) -> i32;
     fn RegisterWindowMessageW(name: *const u16) -> u32;
@@ -89,6 +90,7 @@ extern "system" {
 thread_local! {
  static ACTION:Cell<u32>=const{Cell::new(0)};
  static RESTART:Cell<u32>=const{Cell::new(0)};
+ static SWITCH_WAIT:Cell<bool>=const{Cell::new(false)};
 }
 const TOGGLE: u32 = 1;
 const OPEN: u32 = 2;
@@ -124,6 +126,40 @@ thread_local! {static HOTKEY:std::cell::Cell<Option<i32>>=const{std::cell::Cell:
 pub(super) fn take_hotkey() -> Option<i32> {
     HOTKEY.take()
 }
+
+pub(super) fn on_switch_notice(notice: crate::service::SwitchNotice) {
+    use crate::service::SwitchNotice;
+    match notice {
+        SwitchNotice::Switching | SwitchNotice::Relaying => SWITCH_WAIT.set(true),
+        SwitchNotice::Failed(_) => {
+            if SWITCH_WAIT.replace(false) {
+                // The rollback can launch ChatGPT while the tray panel is
+                // still showing the failed switch. Drop its transient blur.
+                ACTION.set(ACTION.get() & !BLUR);
+            }
+        }
+        SwitchNotice::Switched | SwitchNotice::AlreadyCurrent => SWITCH_WAIT.set(false),
+        _ => {}
+    }
+}
+
+pub(super) fn wait_for_desktop(interval: Duration) {
+    if !SWITCH_WAIT.get() {
+        std::thread::sleep(interval);
+        return;
+    }
+    // Dispatch native painting and WebView callbacks. The controller's inbox
+    // is drained by the outer loop after the credential transaction returns.
+    let deadline = Instant::now() + interval;
+    while Instant::now() < deadline {
+        if !messages() {
+            unsafe { PostQuitMessage(0) };
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            return;
+        }
+    }
+}
+
 pub(super) fn messages() -> bool {
     // SAFETY: MSG is filled by PeekMessageW before use; we dispatch only
     // messages removed from this thread's queue.

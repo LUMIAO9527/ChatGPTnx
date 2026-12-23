@@ -80,7 +80,9 @@ pub(crate) fn switch_idle(
     process: &dyn ProcessPort,
     trigger: &Json,
 ) -> bool {
-    if trigger.str_at("bot_proof") == Some("live_system_v1") {
+    if trigger.str_at("orca_proof") == Some("live_system_v1")
+        || crate::codex_cli_resume::is_limit_proof(trigger)
+    {
         match process.desktop_processes() {
             Ok(list) if list.is_empty() => return true,
             Err(_) => return false,
@@ -1297,7 +1299,7 @@ mod tests {
     #[test]
     fn only_bot_may_switch_when_desktop_is_confirmed_absent() {
         use crate::ports::{FakeProcess, UnavailableProcess};
-        let bot = Json::object([("bot_proof", "live_system_v1".into())]);
+        let bot = Json::object([("orca_proof", "live_system_v1".into())]);
         let absent = FakeProcess::new(false);
         let home = Path::new("missing-test-home");
         assert!(switch_idle(home, 1, &absent, &bot));

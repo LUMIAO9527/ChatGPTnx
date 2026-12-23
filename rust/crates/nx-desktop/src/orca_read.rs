@@ -975,12 +975,6 @@ impl OrcaRead {
     /// Inspect only the current accepted turn of local bot homes. Never scan
     /// historical prompts or treat managed child dispatches as home chats.
     pub(crate) fn bot_heads(&self) -> Result<Vec<(String, String, String)>, OrcaReadError> {
-        self.filtered_bot_heads(None)
-    }
-    fn filtered_bot_heads(
-        &self,
-        only: Option<&str>,
-    ) -> Result<Vec<(String, String, String)>, OrcaReadError> {
         let profile = self.read_profile_state()?;
         if profile.self_managed() {
             return Err(OrcaReadError::SelfManaged);
@@ -999,9 +993,6 @@ impl OrcaRead {
                 let Some(id) = bot.str_at("chatSessionId") else {
                     continue;
                 };
-                if only.is_some_and(|v| v != id) {
-                    continue;
-                }
                 let rows = self.query_in(session, HEAD, &[SqlValue::Text(id.to_owned())])?;
                 if let Some(row) = rows
                     .first()
@@ -1013,6 +1004,55 @@ impl OrcaRead {
                 }
             }
             Ok(heads)
+        })
+    }
+
+    fn quota_failure_heads(
+        &self,
+        after: i64,
+        now: i64,
+        only: Option<&str>,
+    ) -> Result<Vec<(String, String, String)>, OrcaReadError> {
+        let db = self.root()?.join("agent-session-domain.db");
+        self.with_session(&db, |session| {
+            let items = self.require_table_in(session, "journal_items", &[
+                "session_id", "epoch", "item_id", "kind", "provider_turn_id",
+                "lifecycle_state", "root", "hidden", "payload_json",
+            ])?;
+            let (completed, recent_turn) = if items.contains("turn_completed_at") {
+                ("COALESCE(t.turn_completed_at,a.submitted_at)",
+                    "AND (t.turn_completed_at BETWEEN ?1 AND ?2 OR t.turn_completed_at IS NULL)")
+            } else {
+                ("a.submitted_at", "")
+            };
+            let turn_key = if items.contains("turn_item_id") {
+                "s.turn_item_id"
+            } else {
+                "CASE WHEN json_valid(s.payload_json) THEN json_extract(s.payload_json,'$.turnScope.turnItemId') END"
+            };
+            let sql = format!(
+                "SELECT DISTINCT a.session_id AS id, a.codex_thread_id AS thread, \
+                   a.codex_turn_id AS turn, {completed} AS completed \
+                 FROM journal_items s \
+                 JOIN journal_items t USING(session_id,epoch) \
+                 JOIN journal_submission_attempts a USING(session_id,epoch) \
+                 JOIN journal_chat_state USING(session_id,epoch) \
+                 WHERE t.kind='turn' AND t.lifecycle_state='completed' AND t.root=1 AND t.hidden=0 \
+                   {recent_turn} \
+                   AND s.kind='status' AND s.root=1 AND s.hidden=0 AND {turn_key}=t.item_id \
+                   AND (CASE WHEN json_valid(s.payload_json) THEN \
+                       json_extract(s.payload_json,'$.body.failure.kind') END)='usageLimitReached' \
+                   AND a.current=1 AND a.dispatch_state='accepted' AND a.codex_turn_id=t.provider_turn_id \
+                   AND (?3 IS NULL OR a.session_id=?3) AND {completed} BETWEEN ?1 AND ?2 \
+                 ORDER BY completed DESC, id, thread, turn"
+            );
+            Ok(self.query_in(session, &sql, &[
+                SqlValue::Integer(after), SqlValue::Integer(now),
+                only.map_or(SqlValue::Null, |id| SqlValue::Text(id.to_owned())),
+            ])?.iter().filter_map(|row| Some((
+                row.str("id")?.to_owned(), row.str("thread")?.to_owned(),
+                row.str("turn")?.to_owned(),
+            ))).collect())
         })
     }
 
@@ -2068,7 +2108,7 @@ impl OrcaRead {
 
     /// Only a fresh failure from a system Bot launched under the current
     /// credentials can initiate an account change. Never send from this probe.
-    pub fn bot_limit_trigger(
+    pub fn orca_limit_trigger(
         &self,
         home: &Path,
         ledger: &ContinuationStore,
@@ -2083,8 +2123,10 @@ impl OrcaRead {
         if auth.digest != digest {
             return None;
         }
-        let ms = now.checked_mul(1000)?;
-        self.filtered_bot_heads(only)
+        // The scheduler's wall clock is in seconds, while the host records
+        // commits in milliseconds. Include the already-visible current second.
+        let ms = now.checked_mul(1000)?.checked_add(999)?;
+        self.quota_failure_heads(ms.saturating_sub(300_000), ms, only)
             .ok()?
             .into_iter()
             .find_map(|(id, thread, turn)| {
@@ -2099,7 +2141,7 @@ impl OrcaRead {
                 let start = b.owner_start_ms?;
                 let submitted = b.submitted_ms?;
                 if b.session_id != id
-                    || b.role != "local_bot_home"
+                    || !(is_nx_orca_role(Some(&b.role)) || b.role == "structworker")
                     || !b.latest_submission
                     || !b.system_route
                     || b.provider_change_pending
@@ -2122,7 +2164,8 @@ impl OrcaRead {
                 let completed = cut.completed_ms.unwrap_or(submitted);
                 if completed < submitted
                     || !(ms.saturating_sub(300_000)..=ms).contains(&completed)
-                    || (b.native_continue_pending
+                    || (b.role != "structworker"
+                        && b.native_continue_pending
                         && b.native_turn
                             .as_deref()
                             .is_none_or(|t| t == cut.turn_item_id))
@@ -2137,7 +2180,7 @@ impl OrcaRead {
                     ("failure_kind", "usage_limit".into()),
                     ("route", "orca".into()),
                     ("orca_role", Json::from(&b.role)),
-                    ("bot_proof", "live_system_v1".into()),
+                    ("orca_proof", "live_system_v1".into()),
                     ("session", id.as_str().into()),
                     ("epoch", b.epoch.as_str().into()),
                     ("owner_start", start.into()),

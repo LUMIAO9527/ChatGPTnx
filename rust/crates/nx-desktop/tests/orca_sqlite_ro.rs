@@ -2053,7 +2053,7 @@ fn switch_watch_observes_sqlite_commits_and_wal_recreation() {
         .expect("watcher thread");
         let mut schedule = Schedule {
             due: Instant::now() + Duration::from_secs(20),
-            cooldown: Instant::now(),
+            scan_due: Instant::now() + Duration::from_secs(2),
             retry: None,
         };
 
@@ -2136,20 +2136,21 @@ fn switch_watch_observes_sqlite_commits_and_wal_recreation() {
         assert_eq!(count(), Some(expected + 2));
 
         // Advance to the real scheduled deadline to exercise a dropped notification.
-        assert!(schedule
-            .next(schedule.due - Duration::from_millis(1), &signal)
-            .is_none());
+        assert!(matches!(
+            schedule.next(schedule.due - Duration::from_millis(1), &signal),
+            Some(Wake::Scan)
+        ));
         assert!(matches!(
             schedule.next(schedule.due, &signal),
             Some(Wake::Poll)
         ));
         assert_eq!(count(), Some(expected + 2));
-        eprintln!("{name} commit_to_observation_ms={samples:?} fallback_interval_ms=20000");
+        eprintln!("{name} commit_to_observation_ms={samples:?} fallback_interval_ms=2000");
     }
 }
 
 #[test]
-fn switch_watch_measures_poll_only_after_lost_notification() {
+fn switch_watch_scans_history_after_a_lost_notification() {
     use db_watch::{Schedule, Signal, Wake};
     let temp = TempDir::new("switch-poll");
     let path = temp.path().join("thread_history_1.sqlite");
@@ -2159,7 +2160,7 @@ fn switch_watch_measures_poll_only_after_lost_notification() {
     let committed = Instant::now();
     let mut schedule = Schedule {
         due: committed,
-        cooldown: committed,
+        scan_due: committed,
         retry: None,
     };
     assert!(matches!(
@@ -2168,19 +2169,19 @@ fn switch_watch_measures_poll_only_after_lost_notification() {
     ));
     writer.exec("INSERT INTO fixture VALUES (42);");
     loop {
-        if matches!(schedule.next(Instant::now(), &signal), Some(Wake::Poll)) {
+        if matches!(schedule.next(Instant::now(), &signal), Some(Wake::Scan)) {
             let row = ReadOnlyConnection::open(&path)
                 .unwrap()
                 .query("SELECT seq FROM fixture", &[])
                 .unwrap();
             assert_eq!(row[0].int("seq"), Some(42));
             eprintln!(
-                "poll_only_commit_to_observation_ms={}",
+                "fallback_scan_commit_to_observation_ms={}",
                 committed.elapsed().as_millis()
             );
             break;
         }
-        assert!(committed.elapsed() < Duration::from_secs(25));
+        assert!(committed.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(10));
     }
 }

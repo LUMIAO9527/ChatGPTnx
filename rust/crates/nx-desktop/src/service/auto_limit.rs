@@ -15,7 +15,7 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        mpsc, Arc,
     },
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime},
@@ -33,6 +33,7 @@ pub(super) struct Watcher {
     stop: Arc<AtomicBool>,
     listeners: Vec<JoinHandle<()>>,
     source_job: Option<JoinHandle<(State, Option<CandidateWork>)>>,
+    source_warmup: Option<mpsc::Receiver<CandidateWork>>,
     candidate_job: Option<JoinHandle<(Candidates, Option<Plan>)>>,
     queued: Option<CandidateWork>,
     candidates: Candidates,
@@ -73,13 +74,14 @@ impl Watcher {
             home,
             schedule: Schedule {
                 due: now,
-                cooldown: now,
+                scan_due: now,
                 retry: None,
             },
             signal,
             stop,
             listeners,
             source_job: None,
+            source_warmup: None,
             candidate_job: None,
             queued: None,
             candidates: Candidates::new(),
@@ -120,6 +122,7 @@ impl Watcher {
     pub(super) fn cancel(&mut self) {
         self.cancelled.cancel();
         self.candidates.clear();
+        self.source_warmup = None;
         self.queued = None;
         self.plan = None;
         self.state.near = None;
@@ -175,6 +178,7 @@ impl Candidate {
 
 type Candidates = HashMap<String, Candidate>;
 
+#[derive(Clone)]
 struct CandidateWork {
     before: CredentialFacts,
     list: Vec<String>,
@@ -217,13 +221,6 @@ fn exhausted(value: &Json, email: &str, now: i64) -> Option<AccountQuota> {
         && !q.relay_exhaustion().is_empty())
     .then_some(q)
 }
-fn bot_trigger(store: &Store, now: i64, digest: &str) -> Option<Json> {
-    let ledger =
-        nx_continuation::store::ContinuationStore::open(store.data_dir(), now as f64).ok()?;
-    crate::OrcaRead::system()
-        .with_store_dir(store.data_dir())
-        .bot_limit_trigger(store.codex_home(), &ledger, now, digest, None)
-}
 fn source_quota(value: &Json, email: &str, now: i64) -> Option<AccountQuota> {
     let quota = AccountQuota::from_json(value)?;
     (value.bool_at("identity_verified") == Some(true)
@@ -240,22 +237,51 @@ fn near_limit(quota: &AccountQuota, now: i64) -> bool {
         return [300.0, 10080.0].into_iter().any(|duration| {
             quota
                 .quota_window(duration)
-                .is_some_and(|window| window.remaining() <= 10.0)
+                .is_some_and(|window| window.remaining() <= 20.0)
         });
     }
     quota
         .windows
         .iter()
-        .any(|window| window.remaining() <= 10.0)
+        .any(|window| window.remaining() <= 20.0)
 }
 
-fn locate_trigger(store: &Store, now: i64, digest: &str) -> Option<Json> {
-    let ledger = nx_continuation::store::ContinuationStore::open(store.data_dir(), now as f64).ok();
-    desktop_resume::capture(store, &NativeProcess, now, digest)
+fn locate_trigger(
+    store: &Store,
+    now: i64,
+    digest: &str,
+    dispatched: &HashMap<FailureKey, Instant>,
+) -> Option<Json> {
+    let ledger =
+        nx_continuation::store::ContinuationStore::open(store.data_dir(), now as f64).ok()?;
+    if ledger.blocked {
+        return None;
+    }
+    let pending = |row: &Json| {
+        !ledger.consumed(row)
+            && FailureKey::new(row, digest).is_some_and(|key| !dispatched.contains_key(&key))
+    };
+    let orca = || {
+        crate::OrcaRead::system()
+            .with_store_dir(store.data_dir())
+            .orca_limit_trigger(store.codex_home(), &ledger, now, digest, None)
+            .filter(pending)
+    };
+    let local = || {
+        desktop_resume::capture(store, &NativeProcess, now, digest)
+            .into_iter()
+            .chain(crate::codex_cli_resume::capture(store, now, digest))
+            .filter(pending)
+            .max_by_key(|row| row.int_at("completed_at"))
+    };
+    let (local, orca) = std::thread::scope(|scope| {
+        let job = scope.spawn(orca);
+        (local(), job.join().ok().flatten())
+    });
+    local
         .into_iter()
-        .rev()
-        .find(|row| !ledger.as_ref().is_some_and(|l| l.consumed(row)))
-        .or_else(|| bot_trigger(store, now, digest))
+        .chain(orca)
+        .max_by_key(|row| client_time(row).map(|(_, ms)| ms))
 }
 
 fn observe(state: &mut State, store: &Store, event: &Json, digest: &str) -> Option<SwitchTiming> {
@@ -279,7 +305,7 @@ fn observe(state: &mut State, store: &Store, event: &Json, digest: &str) -> Opti
 
 fn client_time(event: &Json) -> Option<(&'static str, u128)> {
     match event.str_at("route")? {
-        "desktop" => Some((
+        "desktop" | "cli" => Some((
             "client_rejection_seconds",
             u128::try_from(event.int_at("completed_at")?)
                 .ok()?
@@ -385,6 +411,7 @@ fn prepare_source(
     cancel: &CancelFlag,
     wake: Wake,
     dispatched: &HashMap<FailureKey, Instant>,
+    warming: &mpsc::Sender<CandidateWork>,
 ) -> Option<CandidateWork> {
     let now = SystemClock.now_unix();
     let settings = policy(store)?;
@@ -402,12 +429,7 @@ fn prepare_source(
         return None;
     }
 
-    let event = (settings.bool_at("task_continuation") == Some(true))
-        .then(|| locate_trigger(store, now, &before.digest))
-        .flatten()
-        .filter(|event| {
-            FailureKey::new(event, &before.digest).is_some_and(|key| !dispatched.contains_key(&key))
-        });
+    let event = locate_trigger(store, now, &before.digest, dispatched);
     let poll = matches!(wake, Wake::Poll);
     let cached = poll.then(|| cached_accounts(store)).flatten();
     let cached_source = cached.as_ref().and_then(|rows| {
@@ -427,8 +449,9 @@ fn prepare_source(
             .near
             .as_ref()
             .is_some_and(|(digest, quota)| digest == &before.digest && near_limit(quota, now));
-    let sample = event.is_none() && poll && state.source_due.is_none_or(|t| Instant::now() >= t);
-    if event.is_none() && !sample && !cached_exhausted && !(warm && poll) {
+    let sample =
+        event.is_none() && poll && (warm || state.source_due.is_none_or(|t| Instant::now() >= t));
+    if event.is_none() && !sample && !cached_exhausted {
         return None;
     }
 
@@ -440,30 +463,43 @@ fn prepare_source(
             .get_or_insert_with(|| SwitchTiming::new(store.data_dir()))
             .clone()
     };
-    let idle = (event.is_some() || cached_exhausted)
-        && (|| {
-            timing.mark("idle_check_start");
-            if !desktop_resume::switch_idle(
-                store.codex_home(),
-                now,
-                &NativeProcess,
-                event.as_ref().unwrap_or(&Json::Null),
-            ) {
-                timing.mark("waiting_for_idle_or_unreadable");
-                return false;
-            }
-            if crate::account_switch::journal_requires_recovery(store).unwrap_or(true) {
-                timing.mark("waiting_for_recovery");
-                return false;
-            }
-            timing.mark("idle_ready");
-            true
-        })();
-    let mut source = None;
+    let check_idle = |timing: &SwitchTiming, trigger: Option<&Json>| {
+        timing.mark("idle_check_start");
+        if !desktop_resume::switch_idle(
+            store.codex_home(),
+            now,
+            &NativeProcess,
+            trigger.unwrap_or(&Json::Null),
+        ) {
+            timing.mark("waiting_for_idle_or_unreadable");
+            return false;
+        }
+        if crate::account_switch::journal_requires_recovery(store).unwrap_or(true) {
+            timing.mark("waiting_for_recovery");
+            return false;
+        }
+        timing.mark("idle_ready");
+        true
+    };
+    let idle = (event.is_some() || cached_exhausted) && check_idle(&timing, event.as_ref());
+    let mut work = CandidateWork {
+        before: before.clone(),
+        list,
+        excluded,
+        settings,
+        trigger: event,
+        source: None,
+        timing,
+        started: now,
+    };
+    if idle || warm {
+        // Target validation can start while the source HTTP confirmation is pending.
+        let _ = warming.send(work.clone());
+    }
     if sample || idle {
-        timing.mark("source_preflight_start");
+        work.timing.mark("source_preflight_start");
         let data = net.query(from, true, QueryMode::Preflight, Some(cancel));
-        timing.mark("source_preflight_end");
+        work.timing.mark("source_preflight_end");
         let read_at = SystemClock.now_unix();
         if credential_facts(store.auth_path()).is_none_or(|facts| facts.digest != before.digest)
             || cancel.is_cancelled()
@@ -473,38 +509,32 @@ fn prepare_source(
         let quota = source_quota(&data, from, read_at);
         let near = quota.as_ref().is_some_and(|q| near_limit(q, read_at));
         if sample {
-            timing.mark(if near {
+            work.timing.mark(if near {
                 "near_limit_sample"
             } else {
                 "source_sample"
             });
-            let minutes = settings.int_at("poll_minutes").unwrap_or(10).max(1) as u64;
+            let minutes = work.settings.int_at("poll_minutes").unwrap_or(10).max(1) as u64;
             state.source_due = Some(Instant::now() + Duration::from_secs(minutes.min(1440) * 60));
         }
         state.near = quota
             .filter(|_| near)
             .map(|quota| (before.digest.clone(), quota));
-        if idle {
-            source = exhausted(&data, from, read_at);
-            if source.is_none() {
-                timing.mark("source_exhaustion_unconfirmed");
+        if idle
+            || (sample
+                && exhausted(&data, from, read_at).is_some()
+                && check_idle(&work.timing, work.trigger.as_ref()))
+        {
+            work.source = exhausted(&data, from, read_at);
+            if work.source.is_none() {
+                work.timing.mark("source_exhaustion_unconfirmed");
             }
         }
     }
-    if event.is_none() && source.is_none() && !warm && state.near.is_none() {
+    if work.source.is_none() && !warm && state.near.is_none() {
         state.source_trace = None;
-        return None;
     }
-    Some(CandidateWork {
-        before,
-        list,
-        excluded,
-        settings,
-        trigger: event,
-        source,
-        timing,
-        started: now,
-    })
+    (work.source.is_some() || (!idle && !warm && state.near.is_some())).then_some(work)
 }
 
 fn cached_accounts(store: &Store) -> Option<Vec<Json>> {
@@ -709,7 +739,13 @@ impl Service {
         let w = self.auto_limit.as_mut().expect("watcher initialized");
         // Source and candidate probes have separate workers. Finishing or
         // waiting on a candidate batch cannot hold the next source admission.
+        if let Some(work) = w.source_warmup.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            if w.queued.is_none() {
+                w.queued = Some(work);
+            }
+        }
         if w.source_job.as_ref().is_some_and(|j| j.is_finished()) {
+            w.source_warmup = None;
             if let Ok((state, work)) = w.source_job.take().unwrap().join() {
                 if !w.cancelled.is_cancelled() {
                     w.state = state;
@@ -738,19 +774,12 @@ impl Service {
                     .trigger
                     .as_ref()
                     .and_then(|event| FailureKey::new(event, &p.before));
-                let idle = match &p.trigger {
-                    None => desktop_resume::idle(store.codex_home(), now),
-                    Some(event) if event.str_at("bot_proof") == Some("live_system_v1") => true,
-                    Some(event) => {
-                        desktop_resume::idle(store.codex_home(), now)
-                            && desktop_resume::capture(&store, &*self.ports.process, now, &p.before)
-                                .iter()
-                                .any(|r| {
-                                    r.str_at("thread_id") == event.str_at("thread_id")
-                                        && r.str_at("turn_id") == event.str_at("turn_id")
-                                })
-                    }
-                };
+                let idle = desktop_resume::switch_idle(
+                    store.codex_home(),
+                    now,
+                    &*self.ports.process,
+                    p.trigger.as_ref().unwrap_or(&Json::Null),
+                );
                 if now < p.until
                     && Instant::now() < p.candidate_expiry
                     && failure_key
@@ -767,10 +796,6 @@ impl Service {
                             .candidate_policy_allows(&p.to, &path)
                     })
                 {
-                    if let Some(key) = failure_key {
-                        w.dispatched.insert(key, Instant::now());
-                    }
-                    w.schedule.cooldown = Instant::now() + Duration::from_secs(60);
                     let make_request = if p.trigger.is_some() {
                         crate::account_switch::SwitchRequest::auto_limit
                     } else {
@@ -785,7 +810,14 @@ impl Service {
                     request.events = p.trigger.map(|event| vec![event]);
                     request.timing = Some(p.timing);
                     request.preflight_expiry = Some(p.candidate_expiry);
-                    self.execute_switch_operation(request, label);
+                    let result = self.execute_switch_operation(request, label);
+                    if result.bool_at("committed") == Some(true) {
+                        if let Some(key) = failure_key {
+                            if let Some(w) = &mut self.auto_limit {
+                                w.dispatched.insert(key, Instant::now());
+                            }
+                        }
+                    }
                     return true;
                 }
                 p.timing.mark("plan_recheck_deferred");
@@ -801,21 +833,20 @@ impl Service {
             w.dispatched
                 .retain(|_, at| at.elapsed() < Duration::from_secs(360));
             let dispatched = w.dispatched.clone();
+            let (warm, rx) = mpsc::channel();
+            w.source_warmup = Some(rx);
             let priority = Priority::enter(self.extra.jobs.source_priority.clone());
             w.source_job = std::thread::Builder::new()
                 .name("nx-limit-source".into())
                 .spawn(move || {
                     let _priority = priority;
-                    let work = prepare_source(&store, &mut state, &cancel, wake, &dispatched);
+                    let work =
+                        prepare_source(&store, &mut state, &cancel, wake, &dispatched, &warm);
                     (state, work)
                 })
                 .ok();
         }
-        if !w.cancelled.is_cancelled()
-            && w.source_job.is_none()
-            && w.candidate_job.is_none()
-            && w.plan.is_none()
-        {
+        if !w.cancelled.is_cancelled() && w.candidate_job.is_none() && w.plan.is_none() {
             if let Some(work) = w.queued.take() {
                 let cancel = w.cancelled.clone();
                 let mut cache = std::mem::take(&mut w.candidates);
@@ -846,6 +877,22 @@ mod tests {
         v.set("allowed", Json::Bool(false));
         v.set("identity_verified", Json::Bool(false));
         assert!(exhausted(&v, "a", 1001).is_none());
+    }
+
+    #[test]
+    fn eighty_percent_warms_the_source_without_authorizing_a_switch() {
+        for (used, want_near) in [(79, false), (80, true), (100, true)] {
+            let value = Json::parse(&format!(
+                r#"{{"email":"a","ok":true,"identity_verified":true,
+                "allowed":false,"plan":"plus","fetched_at":1000,
+                "windows":[{{"used":{used},"duration_mins":300,"resets_at":3000}}]}}"#
+            ))
+            .unwrap();
+            let quota = source_quota(&value, "a", 1001).unwrap();
+            assert_eq!(near_limit(&quota, 1001), want_near);
+            assert_eq!(exhausted(&value, "a", 1001).is_some(), used == 100);
+            assert!(source_quota(&value, "other", 1001).is_none());
+        }
     }
 
     #[test]

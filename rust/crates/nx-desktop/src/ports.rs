@@ -825,7 +825,8 @@ pub(crate) mod win_desktop {
 
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
     const PROCESS_TERMINATE: u32 = 0x0001;
-    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const GW_OWNER: u32 = 4;
     const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
     const DESKTOP_AUMID_FALLBACK: &str = "OpenAI.Codex_2p2nqsd0c76g0!App";
 
@@ -851,6 +852,7 @@ pub(crate) mod win_desktop {
         fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
         fn CloseHandle(handle: *mut c_void) -> i32;
         fn GetCurrentProcessId() -> u32;
+        fn GetApplicationUserModelId(process: *mut c_void, length: *mut u32, id: *mut u16) -> i32;
         fn ProcessIdToSessionId(process_id: u32, session_id: *mut u32) -> i32;
         fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> *mut c_void;
         fn TerminateProcess(handle: *mut c_void, code: u32) -> i32;
@@ -867,6 +869,8 @@ pub(crate) mod win_desktop {
         ) -> i32;
         fn GetWindowThreadProcessId(window: *mut c_void, process_id: *mut u32) -> u32;
         fn IsWindowVisible(window: *mut c_void) -> i32;
+        fn IsHungAppWindow(window: *mut c_void) -> i32;
+        fn GetWindow(window: *mut c_void, relationship: u32) -> *mut c_void;
     }
 
     struct OwnedHandle(*mut c_void);
@@ -1032,25 +1036,33 @@ pub(crate) mod win_desktop {
     }
 
     pub fn stop_desktop() -> Result<(), PortError> {
+        let deadline =
+            Instant::now() + Duration::from_millis(crate::account_switch::DEFAULT_DESKTOP_STOP_MS);
         let processes = desktop_processes()?;
+        if !processes.is_empty() {
+            let ids: std::collections::BTreeSet<_> = processes
+                .iter()
+                .filter_map(|process| process_app_id(process.pid))
+                .collect();
+            RESTART_APP_ID.with(|saved| {
+                *saved.borrow_mut() = if ids.len() == 1 {
+                    ids.into_iter().next()
+                } else {
+                    None
+                };
+            });
+        }
         for process in processes {
             // SAFETY: process_id came from a live process enumeration; access
             // requests only terminate/synchronize and a null handle is checked.
-            let handle = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, process.pid) };
+            let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, process.pid) };
             if handle.is_null() {
                 continue;
             }
             let handle = OwnedHandle(handle);
             // SAFETY: handle is a live process handle opened for terminate.
-            let terminated = unsafe { TerminateProcess(handle.0, 1) };
-            if terminated != 0 {
-                // SAFETY: handle is live and wait is bounded to keep shutdown prompt.
-                unsafe {
-                    WaitForSingleObject(handle.0, 5_000);
-                }
-            }
+            unsafe { TerminateProcess(handle.0, 1) };
         }
-        let deadline = Instant::now() + Duration::from_millis(12_000);
         loop {
             if desktop_processes()?.is_empty() {
                 return Ok(());
@@ -1058,8 +1070,27 @@ pub(crate) mod win_desktop {
             if Instant::now() >= deadline {
                 return Err(PortError::Timeout);
             }
-            std::thread::sleep(Duration::from_millis(150));
+            crate::webview_host::wait_for_desktop(Duration::from_millis(150));
         }
+    }
+
+    thread_local! {
+        static RESTART_APP_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    }
+
+    fn process_app_id(pid: u32) -> Option<String> {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let handle = OwnedHandle(handle);
+        let mut app = [0u16; 512];
+        let mut len = app.len() as u32;
+        if unsafe { GetApplicationUserModelId(handle.0, &mut len, app.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let id = String::from_utf16(&app[..app.iter().position(|&c| c == 0)?]).ok()?;
+        id.contains('!').then_some(id)
     }
 
     pub fn start_desktop() -> Result<(), PortError> {
@@ -1067,6 +1098,7 @@ pub(crate) mod win_desktop {
         let aumid = std::env::var("CHATGPTNX_DESKTOP_AUMID")
             .ok()
             .filter(|value| !value.is_empty())
+            .or_else(|| RESTART_APP_ID.with(|saved| saved.borrow().clone()))
             .unwrap_or_else(|| DESKTOP_AUMID_FALLBACK.to_owned());
         let neutral_dir = std::env::var_os("WINDIR")
             .or_else(|| std::env::var_os("SystemRoot"))
@@ -1101,7 +1133,13 @@ pub(crate) mod win_desktop {
         // duration of EnumWindows.
         let search = unsafe { &mut *search };
         // SAFETY: window is supplied by EnumWindows.
-        if search.pids.contains(&pid) && unsafe { IsWindowVisible(window) } != 0 {
+        if search.pids.contains(&pid)
+            && unsafe {
+                IsWindowVisible(window) != 0
+                    && GetWindow(window, GW_OWNER).is_null()
+                    && IsHungAppWindow(window) == 0
+            }
+        {
             search.found = true;
             return 0;
         }
@@ -1133,7 +1171,7 @@ pub(crate) mod win_desktop {
             if Instant::now() >= deadline {
                 return Ok(false);
             }
-            std::thread::sleep(Duration::from_millis(200));
+            crate::webview_host::wait_for_desktop(Duration::from_millis(200));
         }
     }
 }

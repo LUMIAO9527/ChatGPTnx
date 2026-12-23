@@ -283,19 +283,22 @@ impl Service {
         if !options.enabled {
             return watching;
         }
-        let (Some(task), Some(store)) = (&mut self.bot_resume, &self.store) else {
-            return false;
+        let (Some(task), Some(store)) = (&mut self.bot_resume, self.store.clone()) else {
+            return watching;
         };
         if task.running.as_ref().is_some_and(|job| !job.is_finished()) {
             return true;
         }
         if let Some(done) = task.running.take() {
+            let was_cancelled = task.cancelled.load(Ordering::Acquire);
             let (pending, deadline) = done.join().unwrap_or((true, task.watch_until));
-            if !task.cancelled.load(Ordering::Acquire) {
+            if !was_cancelled {
                 task.pending = pending;
                 task.watch_until = deadline;
+                self.update_switch_resume_notice();
             }
         }
+        let task = self.bot_resume.as_mut().unwrap();
         let now = Instant::now();
         let Some(mode) = task.review_mode(now, SystemClock.now_unix()) else {
             return watching || task.pending;
@@ -304,7 +307,6 @@ impl Service {
         task.cancelled = Arc::new(AtomicBool::new(false));
         let cancelled = task.cancelled.clone();
         let cli = task.cli.clone();
-        let store = store.clone();
         let mut deadline = task.watch_until;
         task.running = std::thread::Builder::new()
             .name("nx-bot-review".into())

@@ -185,21 +185,20 @@ fn watch(path: &[u16], db: Database, signal: &Signal, stop: &AtomicBool) {
 }
 
 const POLL: Duration = Duration::from_secs(20);
+const SCAN: Duration = Duration::from_secs(2);
 const MERGE: Duration = Duration::from_millis(150);
 pub(super) const RETRY: Duration = Duration::from_millis(500);
 
 pub(super) struct Schedule {
     pub(super) due: Instant,
-    pub(super) cooldown: Instant,
+    pub(super) scan_due: Instant,
     pub(super) retry: Option<Instant>,
 }
 impl Schedule {
     pub(super) fn next(&mut self, now: Instant, change: &Signal) -> Option<Wake> {
-        if now < self.cooldown {
-            return None;
-        }
         if now >= self.due {
             self.due = now + POLL;
+            self.scan_due = now + SCAN;
             return Some(Wake::Poll);
         }
         if self.retry.is_some_and(|retry| now >= retry) {
@@ -210,7 +209,12 @@ impl Schedule {
         if change.is_some_and(|c| now >= c + MERGE) {
             *change = None;
             self.retry.get_or_insert(now + RETRY);
+            self.scan_due = now + SCAN;
             return Some(Wake::Event);
+        }
+        if now >= self.scan_due {
+            self.scan_due = now + SCAN;
+            return Some(Wake::Scan);
         }
         None
     }
@@ -221,6 +225,7 @@ pub(super) enum Wake {
     Event,
     Poll,
     Retry,
+    Scan,
 }
 
 #[cfg(test)]
@@ -228,12 +233,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn next_failure_wakes_watcher_without_a_global_switch_delay() {
+        let start = Instant::now();
+        let signal = Signal::default();
+        let mut schedule = Schedule {
+            due: start + POLL,
+            scan_due: start + SCAN,
+            retry: None,
+        };
+        for offset in [1, 10, 12] {
+            let now = start + Duration::from_secs(offset);
+            *signal.lock().unwrap() = Some(now - MERGE);
+            if matches!(schedule.next(now, &signal), Some(Wake::Retry)) {
+                assert!(matches!(schedule.next(now, &signal), Some(Wake::Event)));
+            }
+            assert!(signal.lock().unwrap().is_none());
+        }
+    }
+
+    #[test]
     fn continuous_changes_cannot_starve_poll_or_retry() {
         let start = Instant::now();
         let signal = Signal::default();
         let mut schedule = Schedule {
             due: start + POLL,
-            cooldown: start,
+            scan_due: start + SCAN,
             retry: None,
         };
         for step in 1..100 {

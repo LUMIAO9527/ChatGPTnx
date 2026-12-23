@@ -30,6 +30,8 @@ use std::sync::Arc;
 mod auto_limit;
 pub(crate) mod bot_resume;
 mod notices;
+mod switch_notice;
+pub use switch_notice::{SwitchNotice, SwitchNoticeSink};
 mod operations;
 mod preferences;
 mod provider_billing;
@@ -445,6 +447,9 @@ pub struct Service {
     login_progress: Option<Json>,
     quota_state: Option<QuotaState>,
     notices: notices::Notices,
+    switch_notice_sink: Option<SwitchNoticeSink>,
+    switch_notice_resume: Option<(String, SwitchNotice)>,
+    switch_result: Option<Json>,
     quota_results: HashMap<String, Json>,
     usage_results: HashMap<String, Json>,
     provider_billing: Option<provider_billing::Billing>,
@@ -660,6 +665,9 @@ impl Service {
             login_progress: None,
             quota_state: None,
             notices: Default::default(),
+            switch_notice_sink: None,
+            switch_notice_resume: None,
+            switch_result: None,
             quota_results: HashMap::new(),
             usage_results: HashMap::new(),
             provider_billing: None,
@@ -885,6 +893,19 @@ impl Service {
         (&self.appearance, &self.material)
     }
 
+    pub(crate) fn set_switch_notice_sink(&mut self, sink: Option<SwitchNoticeSink>) {
+        self.switch_notice_sink = sink;
+    }
+
+    fn show_switch_notice(&self, notice: SwitchNotice) {
+        if let Some(sink) = &self.switch_notice_sink {
+            sink(
+                notice,
+                self.settings.str_at("appearance").unwrap_or("system"),
+            );
+        }
+    }
+
     pub fn focus_guard(&self) -> FocusGuard {
         self.focus_guard
     }
@@ -970,7 +991,7 @@ impl Service {
                     self.extra.operation.clone().unwrap_or(Json::Null)
                 },
             ),
-            ("switching", Json::Null),
+            ("switching", self.switching.into()),
             ("refreshing", Json::Bool(refreshing)),
             ("background_refreshing", Json::Bool(background)),
             (
@@ -1006,7 +1027,10 @@ impl Service {
                 "last_result",
                 self.extra.result.clone().unwrap_or(Json::Null),
             ),
-            ("recent_results", Json::Array(Vec::new())),
+            (
+                "recent_results",
+                Json::Array(self.switch_result.iter().cloned().collect()),
+            ),
             ("hotkeys", self.hotkey_rows()),
             ("settings", self.settings.clone()),
             ("relay_wait", self.relay_wait()),
@@ -3061,6 +3085,7 @@ impl Service {
             return Self::login_unavailable();
         };
         if self.switching || self.login_flow.is_some() {
+            self.show_switch_notice(SwitchNotice::Failed("账号正在使用，请稍后重试"));
             return Json::object([
                 ("ok", Json::Bool(false)),
                 ("error", Json::from("账号操作尚未完成，请稍后重试")),
@@ -3069,6 +3094,7 @@ impl Service {
         }
         if self.recovery_needed || account_switch::journal_requires_recovery(&store).unwrap_or(true)
         {
+            self.show_switch_notice(SwitchNotice::Failed("切换未完成，请先恢复账号"));
             self.recovery_needed = true;
             self.pauses.set_continuation_paused(true);
             self.pauses.set_remote_input_paused(true);
@@ -3092,7 +3118,14 @@ impl Service {
             .and_then(Json::as_bool)
             .unwrap_or(true);
         request.continuation_dir = Some(store.data_dir().to_path_buf());
+        let target = request.target.clone();
 
+        self.switch_notice_resume = None;
+        self.show_switch_notice(if request.kind.is_automatic() {
+            SwitchNotice::Relaying
+        } else {
+            SwitchNotice::Switching
+        });
         // Pause continuation and remote input for the whole switch window.
         self.revoke_for_identity_change();
         self.cancel_bot_poll();
@@ -3109,6 +3142,12 @@ impl Service {
         let result_json = match result {
             Ok(outcome) => {
                 if outcome.committed {
+                    self.show_switch_notice(SwitchNotice::Switched);
+                    if request.task_continuation && self.switch_notice_sink.is_some() {
+                        self.switch_notice_resume =
+                            Some((operation_id.clone(), SwitchNotice::Switched));
+                        self.update_switch_resume_notice();
+                    }
                     if let Some(target) = outcome
                         .target
                         .as_deref()
@@ -3122,12 +3161,19 @@ impl Service {
                         });
                         self.settings.set("relay_pick", Json::Null);
                     }
+                } else if outcome.already_current {
+                    self.show_switch_notice(SwitchNotice::AlreadyCurrent);
+                } else {
+                    self.show_switch_notice(SwitchNotice::Failed("状态已变化，切换已取消"));
                 }
                 self.recovery_needed = false;
                 self.pauses.set_continuation_paused(false);
                 Self::switch_outcome_json(&outcome, &operation_id)
             }
             Err(failure) => {
+                self.show_switch_notice(SwitchNotice::Failed(switch_notice::failure_message(
+                    &failure,
+                )));
                 let recovery = failure.recovery_needed;
                 if recovery {
                     self.recovery_needed = true;
@@ -3141,6 +3187,32 @@ impl Service {
                 value
             }
         };
+        let committed = result_json.bool_at("committed") == Some(true)
+            || result_json.bool_at("already_current") == Some(true);
+        let result = Json::object([
+            ("id", operation_id.as_str().into()),
+            ("kind", "switch".into()),
+            ("source", operation_source.into()),
+            ("target", target.map_or(Json::Null, Json::from)),
+            ("ok", committed.into()),
+        ]);
+        if let Some(message) = result_json.str_at("error") {
+            self.extra.error = Some(Json::object([
+                ("id", operation_id.as_str().into()),
+                ("kind", "switch".into()),
+                ("message", message.into()),
+            ]));
+        } else if self
+            .extra
+            .error
+            .as_ref()
+            .and_then(|error| error.str_at("kind"))
+            == Some("switch")
+        {
+            self.extra.error = None;
+        }
+        self.extra.result = Some(result.clone());
+        self.switch_result = Some(result);
         match self.complete_operation(&operation_id, start_revision, result_json.clone()) {
             Ok(value) => value,
             Err(_) => result_json,
@@ -3149,6 +3221,7 @@ impl Service {
 
     fn switch_failure_json(failure: &SwitchFailure) -> Json {
         let mut value = failure.to_json();
+        value.set("error", switch_notice::failure_message(failure).into());
         value.set(
             "recovery_evidence_kept",
             Json::Bool(
@@ -3156,6 +3229,25 @@ impl Service {
             ),
         );
         value
+    }
+
+    fn update_switch_resume_notice(&mut self) {
+        let (Some((id, previous)), Some(store)) = (&self.switch_notice_resume, &self.store) else {
+            return;
+        };
+        let Ok(ledger) = nx_continuation::store::ContinuationStore::open(
+            store.data_dir(),
+            self.ports.clock.now_unix() as f64,
+        ) else {
+            return;
+        };
+        let Some(next) = switch_notice::continuation_notice(&ledger, id) else {
+            return;
+        };
+        if next != *previous {
+            self.show_switch_notice(next);
+            self.switch_notice_resume = Some((id.clone(), next));
+        }
     }
 
     pub fn switch_method(&mut self, args: &[Json]) -> Json {
