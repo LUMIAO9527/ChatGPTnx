@@ -1797,7 +1797,9 @@ impl<'a> ResumeDispatcher<'a> {
                 ) || attempt.state() == State::Reconciling && attempt.host_request().is_some()
                 {
                     let until = attempt.dispatched_at().saturating_add(ORCA_START_TIMEOUT);
-                    if until > now {
+                    // An attempt can expire between its review and this scan.
+                    // Keep the elapsed deadline until local reconciliation is durable.
+                    if until > now || attempt.state() == State::AwaitingStart {
                         deadline = Some(until.max(deadline.unwrap_or(0)));
                     }
                 }
