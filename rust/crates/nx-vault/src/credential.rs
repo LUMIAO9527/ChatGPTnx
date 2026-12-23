@@ -23,6 +23,7 @@ pub struct CredentialFacts {
     pub content: String,
     pub email: Option<String>,
     pub subject: Option<String>,
+    pub chatgpt_user_id: Option<String>,
     pub workspace: Option<String>,
     pub account_key: Option<String>,
     pub mtime_ns: u64,
@@ -169,6 +170,10 @@ pub fn parse_credential(raw: &[u8]) -> Option<CredentialFacts> {
     let payload = token_claims(&data);
     let email = nonempty_str(payload.as_ref().and_then(|value| value.get("email")));
     let subject = nonempty_str(payload.as_ref().and_then(|value| value.get("sub")));
+    let chatgpt_user_id = payload.as_ref().and_then(|claims| {
+        let auth = claims.get("https://api.openai.com/auth")?;
+        nonempty_str(auth.get("chatgpt_user_id")).or_else(|| nonempty_str(auth.get("user_id")))
+    });
     let workspace = workspace_of(&data, payload.as_ref());
     let account_key = email
         .as_deref()
@@ -178,6 +183,7 @@ pub fn parse_credential(raw: &[u8]) -> Option<CredentialFacts> {
         content: sha256::digest_hex(&document),
         email,
         subject,
+        chatgpt_user_id,
         workspace,
         account_key,
         mtime_ns: 0,

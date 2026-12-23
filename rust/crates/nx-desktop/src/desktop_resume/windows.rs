@@ -85,6 +85,10 @@ struct CliProcess {
 
 fn cli_process(pid: u32) -> Option<CliProcess> {
     let handle = local_process_handle(pid)?;
+    cli_identity(&handle)
+}
+
+fn cli_identity(handle: &crate::maintenance::PlatformProcess) -> Option<CliProcess> {
     let (image, birth) = handle.identity().ok()?;
     let image = image.canonicalize().ok()?;
     let logon = handle.logon_id().ok()?;
@@ -214,10 +218,46 @@ pub(super) fn shadow_process(
 }
 
 fn standalone_cli(pid: u32, started: i64) -> Option<(CliProcess, i64)> {
-    let process = cli_process(pid)?;
-    let birth = process.birth / 10_000 - 11_644_473_600_000;
-    if birth >= started.checked_mul(1000)?
-        || !process.image.file_name()?.eq_ignore_ascii_case("codex.exe")
+    let pinned = pin_standalone_cli(pid)?;
+    let birth = pinned.identity.birth / 10_000 - 11_644_473_600_000;
+    (birth < started.checked_mul(1000)?).then_some((pinned.identity, birth))
+}
+
+#[derive(Debug)]
+pub(crate) struct PinnedCli {
+    handle: crate::maintenance::PlatformProcess,
+    identity: CliProcess,
+}
+
+impl PinnedCli {
+    pub(crate) fn image(&self) -> &Path {
+        &self.identity.image
+    }
+
+    pub(crate) fn lifetime_ns(&self) -> Option<(u64, Option<u64>)> {
+        let unix_ns = |stamp: i64| {
+            u64::try_from(stamp.checked_sub(116_444_736_000_000_000)?)
+                .ok()?
+                .checked_mul(100)
+        };
+        let (birth, exit) = self.handle.lifetime().ok()?;
+        if birth != self.identity.birth {
+            return None;
+        }
+        Some((
+            unix_ns(birth)?,
+            match exit {
+                Some(exit) => Some(unix_ns(exit)?),
+                None => None,
+            },
+        ))
+    }
+}
+
+pub(crate) fn pin_standalone_cli(pid: u32) -> Option<PinnedCli> {
+    let handle = local_process_handle(pid)?;
+    let process = cli_identity(&handle)?;
+    if !process.image.file_name()?.eq_ignore_ascii_case("codex.exe")
         || process
             .image
             .components()
@@ -231,12 +271,13 @@ fn standalone_cli(pid: u32, started: i64) -> Option<(CliProcess, i64)> {
         child = crate::ports::win_desktop::parent_pid(child)?;
         cli_process(child)
     });
-    if !standalone_cli_tree(&process, logon, &windows_directory()?, parents)
-        || cli_process(pid)? != process
-    {
+    if !standalone_cli_tree(&process, logon, &windows_directory()?, parents) {
         return None;
     }
-    Some((process, birth))
+    Some(PinnedCli {
+        handle,
+        identity: process,
+    })
 }
 pub(crate) fn desktop_runtime(pid: u32, started: i64) -> bool {
     let Some((path, born)) = process(pid) else {

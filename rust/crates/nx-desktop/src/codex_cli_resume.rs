@@ -1,7 +1,7 @@
 //! A dedicated CLI child with its own JSON stream. Its stdout is never logged.
 use crate::{
     continuation_exec as exec,
-    desktop_resume::{database, latest, no_orca, shadow_process, text},
+    desktop_resume::{database, latest, no_orca, text},
     orca_read::OrcaRead,
     ports::{Clock, SystemClock},
     resume_dispatch::valid_thread_id,
@@ -13,7 +13,10 @@ use nx_continuation::{
     store::ContinuationStore,
     SwitchFact,
 };
-use nx_vault::{credential::credential_facts, json::Json};
+use nx_vault::{
+    credential::{credential_facts, CredentialFacts},
+    json::Json,
+};
 use std::{
     io::{BufRead, BufReader},
     path::Path,
@@ -23,14 +26,59 @@ use std::{
 };
 
 const WINDOW: i64 = 300;
-const CLI_PROOF: &str = "standalone_submission_v1";
+const CLI_PROOF: &str = "standalone_submission_v2";
+
+#[cfg(windows)]
+mod processes;
+#[cfg(windows)]
+pub(crate) use processes::CliProcesses;
+#[cfg(not(windows))]
+#[derive(Debug)]
+pub(crate) struct CliProcesses;
+
+#[derive(Clone, Debug)]
+struct ProcessEvidence {
+    birth_ns: u64,
+    exit_ns: Option<u64>,
+    program: String,
+}
 
 #[cfg(windows)]
 pub(crate) fn is_limit_proof(row: &Json) -> bool {
     row.str_at("route") == Some("cli") && row.str_at("cli_proof") == Some(CLI_PROOF)
 }
 
-pub(crate) fn capture(store: &Store, now: i64, origin: &str) -> Vec<Json> {
+#[cfg(not(windows))]
+pub(crate) fn capture(_: &Store, _: i64, _: &str, _: Option<&CliProcesses>) -> Vec<Json> {
+    vec![]
+}
+
+#[cfg(windows)]
+pub(crate) fn capture(
+    store: &Store,
+    now: i64,
+    origin: &str,
+    tracked: Option<&CliProcesses>,
+) -> Vec<Json> {
+    capture_owned(
+        store,
+        now,
+        origin,
+        &OrcaRead::system(),
+        |pid| match tracked {
+            Some(tracked) => tracked.evidence(pid),
+            None => processes::live_evidence(pid),
+        },
+    )
+}
+
+fn capture_owned(
+    store: &Store,
+    now: i64,
+    origin: &str,
+    reader: &OrcaRead,
+    owner: impl Fn(u32) -> Option<ProcessEvidence>,
+) -> Vec<Json> {
     let Some(auth) = credential_facts(store.auth_path()).filter(|a| a.digest == origin) else {
         return vec![];
     };
@@ -38,7 +86,6 @@ pub(crate) fn capture(store: &Store, now: i64, origin: &str) -> Vec<Json> {
     let Some(history) = database(home, "thread_history_") else {
         return vec![];
     };
-    let reader = OrcaRead::system().with_store_dir(store.data_dir());
     let rows = Winsqlite3::system().query(&history,
         "SELECT DISTINCT thread_id FROM thread_turns WHERE status='failed' AND completed_at BETWEEN ?1 AND ?2",
         &[SqlValue::Integer(now - WINDOW), SqlValue::Integer(now)]).unwrap_or_default();
@@ -51,28 +98,25 @@ pub(crate) fn capture(store: &Store, now: i64, origin: &str) -> Vec<Json> {
                 || !quota
                 || start > end
                 || !(now - WINDOW..=now).contains(&end)
-                || start < auth.mtime_ms() / 1000
-                || !no_orca(&reader, thread, &turn)
-                || !standalone_thread(home, thread)
+                || !no_orca(reader, thread, &turn)
             {
                 return None;
             }
-            let writers = exec::exact_writers(home, thread, &turn, start, end)?;
-            let [writer] = writers.as_slice() else {
-                return None;
-            };
+            let (writer, submitted) = exact_cli_writer(home, thread, &turn, start, end)?;
             let (pid, token) = writer.strip_prefix("pid:")?.split_once(':')?;
-            let pid = pid.parse().ok()?;
+            let pid = pid.parse::<u32>().ok().filter(|pid| *pid > 0)?;
             if !valid_thread_id(token) {
                 return None;
             }
-            let crate::continuation_shadow::ProcessOwner::Cli { birth, image } =
-                shadow_process(pid, start)?
-            else {
+            let created_ms = owned_cli_thread(home, thread, &auth)?;
+            let process = owner(pid)?;
+            if !matches_generation(&auth, &process, created_ms, submitted) {
                 return None;
-            };
+            }
             let (cwd, rollout) = exec::thread_location(home, thread)?;
-            let program = image.to_str()?;
+            let generation = i64::try_from(auth.mtime_ns).ok()?;
+            let birth = i64::try_from(process.birth_ns).ok()?;
+            let submitted = i64::try_from(submitted).ok()?;
             Some(Json::object([
                 ("thread_id", thread.into()),
                 ("turn_id", turn.into()),
@@ -81,16 +125,88 @@ pub(crate) fn capture(store: &Store, now: i64, origin: &str) -> Vec<Json> {
                 ("channel", "cli".into()),
                 ("failure_kind", "usage_limit".into()),
                 ("cli_proof", CLI_PROOF.into()),
-                ("cli_program", program.into()),
+                ("cli_program", process.program.into()),
                 ("cli_cwd", cwd.into()),
                 ("cli_rollout", rollout.into()),
                 ("cli_owner", format!("{pid}:{birth}:{token}").into()),
                 ("started_at", Json::Int(start)),
                 ("completed_at", Json::Int(end)),
+                ("submission_ns", Json::Int(submitted)),
+                ("origin_auth_mtime_ns", Json::Int(generation)),
                 ("origin_auth_sha", origin.into()),
             ]))
         })
         .collect()
+}
+
+fn owned_cli_thread(home: &Path, thread: &str, auth: &CredentialFacts) -> Option<u64> {
+    let rows = Winsqlite3::system().query(
+        &database(home, "state_")?,
+        "SELECT creator_user_id,creator_account_id,created_at_ms FROM threads
+         WHERE id=?1 AND archived=0 AND thread_source='user' AND model_provider='openai'
+           AND ((source='cli' AND originator='codex_cli_rs') OR (source='exec' AND originator='codex_exec'))
+           AND attached_thread_parent_id IS NULL AND agent_role IS NULL AND agent_nickname IS NULL LIMIT 2",
+        &[text(thread)],
+    ).ok()?;
+    let [row] = rows.as_slice() else { return None };
+    let (Some(user), Some(account), Some(_)) =
+        (&auth.chatgpt_user_id, &auth.workspace, &auth.account_key)
+    else {
+        return None;
+    };
+    if row.str("creator_user_id") != Some(user) || row.str("creator_account_id") != Some(account) {
+        return None;
+    }
+    u64::try_from(row.int("created_at_ms")?).ok()
+}
+
+fn exact_cli_writer(
+    home: &Path,
+    thread: &str,
+    turn: &str,
+    start: i64,
+    end: i64,
+) -> Option<(String, u64)> {
+    let rows = Winsqlite3::system()
+        .query(
+            &database(home, "logs_")?,
+            "SELECT process_uuid, MIN(CASE WHEN ts_nanos BETWEEN 0 AND 999999999
+                 THEN ts*1000000000+ts_nanos END) AS submitted FROM logs
+         WHERE thread_id=?1 AND ts BETWEEN ?2 AND ?3
+           AND target='codex_core::session::turn' AND instr(feedback_log_body,?4)>0
+         GROUP BY process_uuid LIMIT 2",
+            &[
+                text(thread),
+                SqlValue::Integer(start),
+                SqlValue::Integer(end),
+                text(&format!("submission.id=\"{turn}\"")),
+            ],
+        )
+        .ok()?;
+    let [row] = rows.as_slice() else { return None };
+    Some((
+        row.str("process_uuid")?.to_owned(),
+        u64::try_from(row.int("submitted")?).ok()?,
+    ))
+}
+
+fn matches_generation(
+    auth: &CredentialFacts,
+    process: &ProcessEvidence,
+    created_ms: u64,
+    submitted: u64,
+) -> bool {
+    // The thread creator can survive a resume under another account. Require
+    // both the creator match and a process born after this exact auth write.
+    // The submission belongs to that process only inside its OS lifetime.
+    created_ms.checked_mul(1_000_000).is_some_and(|created| {
+        auth.mtime_ns != 0
+            && process.birth_ns > auth.mtime_ns
+            && created > auth.mtime_ns
+            && created <= submitted
+            && process.birth_ns < submitted
+            && process.exit_ns.is_none_or(|exit| submitted <= exit)
+    })
 }
 
 fn standalone_thread(home: &Path, thread: &str) -> bool {
@@ -743,3 +859,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, windows))]
+mod quota_proof_tests;

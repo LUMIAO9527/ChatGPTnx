@@ -1,6 +1,7 @@
 //! Require opt-in and confirmed exhaustion. Only a proven failed turn may be replayed.
 use super::{Json, QuotaNet, QuotaState, Service, Store};
 use crate::{
+    codex_cli_resume::CliProcesses,
     desktop_resume,
     login::CancelFlag,
     ports::{Clock, NativeProcess, SystemClock},
@@ -28,6 +29,7 @@ const HOT: Duration = Duration::from_secs(30);
 
 pub(super) struct Watcher {
     home: std::path::PathBuf,
+    pub(super) cli_processes: Arc<CliProcesses>,
     schedule: Schedule,
     signal: Signal,
     stop: Arc<AtomicBool>,
@@ -44,10 +46,14 @@ pub(super) struct Watcher {
 }
 impl Watcher {
     pub(super) fn new(store: &Store) -> Self {
-        Self::with_roots(
+        let mut watcher = Self::with_roots(
             store.codex_home().to_path_buf(),
             crate::orca_read::resolve_orca_root(None).ok(),
-        )
+        );
+        watcher
+            .listeners
+            .extend(watcher.cli_processes.observe(watcher.stop.clone()));
+        watcher
     }
 
     fn with_roots(home: std::path::PathBuf, orca: Option<std::path::PathBuf>) -> Self {
@@ -72,6 +78,7 @@ impl Watcher {
         }
         Self {
             home,
+            cli_processes: Arc::default(),
             schedule: Schedule {
                 due: now,
                 scan_due: now,
@@ -246,6 +253,7 @@ fn locate_trigger(
     now: i64,
     digest: &str,
     dispatched: &HashMap<FailureKey, Instant>,
+    cli_processes: &CliProcesses,
 ) -> Option<Json> {
     let ledger =
         nx_continuation::store::ContinuationStore::open(store.data_dir(), now as f64).ok()?;
@@ -265,7 +273,12 @@ fn locate_trigger(
     let local = || {
         desktop_resume::capture(store, &NativeProcess, now, digest)
             .into_iter()
-            .chain(crate::codex_cli_resume::capture(store, now, digest))
+            .chain(crate::codex_cli_resume::capture(
+                store,
+                now,
+                digest,
+                Some(cli_processes),
+            ))
             .filter(pending)
             .max_by_key(|row| row.int_at("completed_at"))
     };
@@ -408,6 +421,7 @@ fn prepare_source(
     dispatched: &HashMap<FailureKey, Instant>,
     warming: &mpsc::Sender<CandidateWork>,
     source_priority: Arc<AtomicUsize>,
+    cli_processes: &CliProcesses,
 ) -> Option<CandidateWork> {
     let now = SystemClock.now_unix();
     let settings = policy(store)?;
@@ -425,7 +439,7 @@ fn prepare_source(
         return None;
     }
 
-    let event = locate_trigger(store, now, &before.digest, dispatched);
+    let event = locate_trigger(store, now, &before.digest, dispatched, cli_processes);
     let poll = matches!(wake, Wake::Poll);
     let cached = poll.then(|| cached_accounts(store)).flatten();
     let cached_source = cached.as_ref().and_then(|rows| {
@@ -831,11 +845,19 @@ impl Service {
             let (warm, rx) = mpsc::channel();
             w.source_warmup = Some(rx);
             let priority = self.extra.jobs.source_priority.clone();
+            let cli_processes = w.cli_processes.clone();
             w.source_job = std::thread::Builder::new()
                 .name("nx-limit-source".into())
                 .spawn(move || {
                     let work = prepare_source(
-                        &store, &mut state, &cancel, wake, &dispatched, &warm, priority,
+                        &store,
+                        &mut state,
+                        &cancel,
+                        wake,
+                        &dispatched,
+                        &warm,
+                        priority,
+                        &cli_processes,
                     );
                     (state, work)
                 })
@@ -904,6 +926,7 @@ mod tests {
             content: String::new(),
             email: None,
             subject: None,
+            chatgpt_user_id: None,
             workspace: None,
             account_key: None,
             mtime_ns: 0,

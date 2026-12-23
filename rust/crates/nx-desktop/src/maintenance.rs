@@ -226,14 +226,18 @@ pub fn stop(child: &mut Child) -> Result<()> {
 }
 
 #[cfg(windows)]
-pub struct PlatformProcess(*mut std::ffi::c_void);
+#[derive(Debug)]
+pub struct PlatformProcess(std::os::windows::io::OwnedHandle);
 
 #[cfg(windows)]
 mod process {
     use super::*;
     use std::{
         ffi::{c_void, OsString},
-        os::windows::ffi::OsStringExt,
+        os::windows::{
+            ffi::OsStringExt,
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        },
     };
     #[repr(C)]
     struct FileTime {
@@ -281,7 +285,6 @@ mod process {
             length: *mut u32,
         ) -> i32;
         fn WaitForSingleObject(handle: *mut c_void, timeout: u32) -> u32;
-        fn CloseHandle(handle: *mut c_void) -> i32;
     }
     impl PlatformProcess {
         pub fn open(pid: u32) -> Result<Self> {
@@ -290,35 +293,40 @@ mod process {
             if handle.is_null() {
                 return Err(std::io::Error::last_os_error());
             }
-            Ok(Self(handle))
+            Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
         }
-        pub fn identity(&self) -> Result<(PathBuf, i64)> {
+        pub(crate) fn lifetime(&self) -> Result<(i64, Option<i64>)> {
+            // GetProcessTimes leaves the exit output undefined for a running process.
+            let exited = self.exited(Duration::ZERO)?;
             let mut times = [const { FileTime { low: 0, high: 0 } }; 4];
             let [created, exit, kernel, user] = &mut times;
-            let mut buf = vec![0; 32768];
-            let mut length = buf.len() as u32;
-            // SAFETY: The owned handle permits queries and the four output references
-            // point to distinct writable FILETIME values.
-            if unsafe { GetProcessTimes(self.0, created, exit, kernel, user) } == 0 {
+            // SAFETY: the handle is owned and all four output pointers are writable.
+            if unsafe { GetProcessTimes(self.0.as_raw_handle(), created, exit, kernel, user) } == 0
+            {
                 return Err(std::io::Error::last_os_error());
             }
+            let decode = |time: &FileTime| (i64::from(time.high) << 32) | i64::from(time.low);
+            Ok((decode(created), exited.then(|| decode(exit))))
+        }
+        pub fn identity(&self) -> Result<(PathBuf, i64)> {
+            let (created, _) = self.lifetime()?;
+            let mut buf = vec![0; 32768];
+            let mut length = buf.len() as u32;
             // SAFETY: The handle permits queries and length initially describes the
             // writable UTF-16 buffer capacity in code units.
-            if unsafe { QueryFullProcessImageNameW(self.0, 0, buf.as_mut_ptr(), &mut length) } == 0
+            if unsafe {
+                QueryFullProcessImageNameW(self.0.as_raw_handle(), 0, buf.as_mut_ptr(), &mut length)
+            } == 0
             {
                 return Err(std::io::Error::last_os_error());
             }
             let path = OsString::from_wide(&buf[..length as usize]);
-            Ok((
-                PathBuf::from(path),
-                (i64::from(created.high) << 32) | i64::from(created.low),
-            ))
+            Ok((PathBuf::from(path), created))
         }
         pub(crate) fn logon_id(&self) -> Result<[u32; 2]> {
-            use std::os::windows::io::{FromRawHandle, OwnedHandle};
             let mut raw = std::ptr::null_mut();
             // SAFETY: the process handle is live and `raw` is writable; the token is owned on success.
-            if unsafe { OpenProcessToken(self.0, 0x0008, &mut raw) } == 0 {
+            if unsafe { OpenProcessToken(self.0.as_raw_handle(), 0x0008, &mut raw) } == 0 {
                 return Err(std::io::Error::last_os_error());
             }
             let _token = unsafe { OwnedHandle::from_raw_handle(raw) };
@@ -340,18 +348,15 @@ mod process {
         pub fn exited(&self, timeout: Duration) -> Result<bool> {
             // SAFETY: The owned process handle has SYNCHRONIZE access and stays open during the wait.
             match unsafe {
-                WaitForSingleObject(self.0, timeout.as_millis().min(u32::MAX as u128 - 1) as u32)
+                WaitForSingleObject(
+                    self.0.as_raw_handle(),
+                    timeout.as_millis().min(u32::MAX as u128 - 1) as u32,
+                )
             } {
                 0 => Ok(true),
                 258 => Ok(false),
                 _ => Err(std::io::Error::last_os_error()),
             }
-        }
-    }
-    impl Drop for PlatformProcess {
-        fn drop(&mut self) {
-            // SAFETY: This is the non-null handle uniquely owned by this wrapper.
-            unsafe { CloseHandle(self.0) };
         }
     }
 }

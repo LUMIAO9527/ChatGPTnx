@@ -3142,6 +3142,10 @@ impl Service {
             .and_then(Json::as_bool)
             .unwrap_or(true);
         request.continuation_dir = Some(store.data_dir().to_path_buf());
+        #[cfg(windows)]
+        if let Some(watcher) = &self.auto_limit {
+            request.cli_processes = Some(watcher.cli_processes.clone());
+        }
         let target = request.target.clone();
 
         self.switch_notice_resume = None;

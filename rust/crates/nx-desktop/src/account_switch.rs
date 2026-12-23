@@ -87,6 +87,7 @@ pub struct SwitchRequest {
     pub continuation_dir: Option<PathBuf>,
     pub(crate) preflight_expiry: Option<std::time::Instant>,
     pub(crate) timing: Option<crate::switch_timing::SwitchTiming>,
+    pub(crate) cli_processes: Option<std::sync::Arc<crate::codex_cli_resume::CliProcesses>>,
 }
 
 impl SwitchRequest {
@@ -109,6 +110,7 @@ impl SwitchRequest {
             desktop_wait_ms: DEFAULT_DESKTOP_WAIT_MS,
             continuation_dir: None,
             timing: None,
+            cli_processes: None,
             preflight_expiry: None,
         }
     }
@@ -144,6 +146,7 @@ impl SwitchRequest {
             desktop_wait_ms: DEFAULT_DESKTOP_WAIT_MS,
             continuation_dir: None,
             timing: None,
+            cli_processes: None,
             preflight_expiry: None,
         }
     }
@@ -195,6 +198,7 @@ impl SwitchRequest {
             desktop_wait_ms: DEFAULT_DESKTOP_WAIT_MS,
             continuation_dir: None,
             timing: None,
+            cli_processes: None,
             preflight_expiry: None,
         }
     }
@@ -2187,7 +2191,7 @@ impl<'a> AccountSwitch<'a> {
                     .find(|row| {
                         row.str_at("desktop_proof") == Some("submission_process_v1")
                             || row.str_at("orca_proof") == Some("live_system_v1")
-                            || crate::codex_cli_resume::is_limit_proof(row)
+                            || row.str_at("route") == Some("cli")
                     })
             } else {
                 None
@@ -2211,13 +2215,17 @@ impl<'a> AccountSwitch<'a> {
             } else {
                 Vec::new()
             };
-            let cli_turns = if (request.task_continuation || cli_trigger)
-                && request.kind != SwitchKind::Park
-            {
-                crate::codex_cli_resume::capture(self.store, self.clock.now_unix(), &baseline_sha)
-            } else {
-                Vec::new()
-            };
+            let cli_turns =
+                if (request.task_continuation || cli_trigger) && request.kind != SwitchKind::Park {
+                    crate::codex_cli_resume::capture(
+                        self.store,
+                        self.clock.now_unix(),
+                        &baseline_sha,
+                        request.cli_processes.as_deref(),
+                    )
+                } else {
+                    Vec::new()
+                };
             #[cfg(windows)]
             if let Some(trigger) = limit_trigger {
                 let now = self.clock.now_unix();
@@ -2239,8 +2247,9 @@ impl<'a> AccountSwitch<'a> {
                             )
                             .as_ref()
                             == Some(trigger)
-                    } else if crate::codex_cli_resume::is_limit_proof(trigger) {
-                        cli_turns.contains(trigger)
+                    } else if cli_trigger {
+                        crate::codex_cli_resume::is_limit_proof(trigger)
+                            && cli_turns.contains(trigger)
                     } else {
                         desktop_turns.iter().any(|row| {
                             row.as_object().is_some_and(|fields| {
@@ -2413,6 +2422,18 @@ impl<'a> AccountSwitch<'a> {
                 };
                 let mut before_publish = || -> Result<(), String> {
                     self.verify_writers_stopped(desktop_was_running)?;
+                    if cli_trigger {
+                        let generation = limit_trigger
+                            .and_then(|row| row.int_at("origin_auth_mtime_ns"))
+                            .and_then(|stamp| u64::try_from(stamp).ok());
+                        if !credential_facts(self.store.auth_path()).is_some_and(|auth| {
+                            auth.digest == baseline_sha && Some(auth.mtime_ns) == generation
+                        }) {
+                            return Err(
+                                "Active credential changed during account switch".to_owned()
+                            );
+                        }
+                    }
                     match self.io.read_raw(self.store.auth_path())? {
                         FileRead::Present(raw) => {
                             if previous_raw.is_none() {

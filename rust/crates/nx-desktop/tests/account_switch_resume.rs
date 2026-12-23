@@ -2075,6 +2075,32 @@ fn automatic_desktop_trigger_must_still_exist_before_stopping_writers() {
     assert_eq!(process.stop_calls(), 0);
     fixture.assert_original_intact();
 }
+
+#[test]
+fn automatic_switch_refuses_a_cli_trigger_without_generation_proof() {
+    let fixture = build_fixture("old-cli-generation", false, false);
+    let process = FakeProcess::new(false);
+    let clock = FakeClock::new(1_735_690_000);
+    let mut request = SwitchRequest::auto_limit(
+        "a@example.com",
+        "b@example.com",
+        &fixture.source_sha,
+        &fixture.target_file_sha,
+        clock.now_unix() + 60,
+    );
+    request.events = Some(vec![Json::object([
+        ("route", "cli".into()),
+        ("cli_proof", "standalone_submission_v1".into()),
+    ])]);
+    request.task_continuation = false;
+    let failure = AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
+        .execute(&request)
+        .unwrap_err();
+    assert_eq!(failure.code, "trigger_changed");
+    assert_eq!(process.stop_calls(), 0);
+    assert_eq!(process.start_calls(), 0);
+    fixture.assert_original_intact();
+}
 struct TestDb {
     module: *mut c_void,
     db: *mut c_void,

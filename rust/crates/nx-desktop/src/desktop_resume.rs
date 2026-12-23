@@ -26,7 +26,7 @@ use std::{
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{desktop_runtime, desktop_since};
+pub(crate) use windows::{desktop_runtime, desktop_since, pin_standalone_cli, PinnedCli};
 #[cfg(not(windows))]
 pub(crate) fn desktop_runtime(_: u32, _: i64) -> bool {
     false

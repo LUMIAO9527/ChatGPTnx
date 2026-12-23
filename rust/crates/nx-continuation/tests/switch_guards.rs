@@ -53,6 +53,7 @@ fn base_facts(mtime_ns: u64) -> CredentialFacts {
         content: TARGET_CONTENT.to_owned(),
         email: Some("b@example.com".to_owned()),
         subject: Some("subject-b".to_owned()),
+        chatgpt_user_id: None,
         workspace: Some("workspace-b".to_owned()),
         account_key: Some(TARGET_KEY.to_owned()),
         mtime_ns,

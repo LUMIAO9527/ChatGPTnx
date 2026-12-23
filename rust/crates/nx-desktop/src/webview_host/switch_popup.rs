@@ -482,7 +482,7 @@ mod tests {
         ) -> i32;
     }
 
-    fn screenshot(rect: Rect, expected: u32, path: &Path) {
+    fn screenshot(hwnd: Ptr, rect: Rect, expected: u32, path: &Path) {
         let (width, height) = (rect.width(), rect.height());
         let mut pixels = vec![0u8; (width * height * 4) as usize];
         let mut info = [0i32; 10];
@@ -491,13 +491,16 @@ mod tests {
         info[2] = -height;
         info[3] = (32 << 16) | 1; // planes=1, depth=32
         unsafe {
-            let screen = GetDC(null_mut());
+            // Capture the popup's own rendered surface so the check exercises
+            // the real Win32 paint output without depending on desktop
+            // composition being active (for example on a locked console).
+            let screen = GetDC(hwnd);
             assert!(!screen.is_null());
             let image = CreateCompatibleDC(screen);
             let bitmap = CreateCompatibleBitmap(screen, width, height);
             let original = SelectObject(image, bitmap);
             assert_ne!(
-                BitBlt(image, 0, 0, width, height, screen, rect.left, rect.top, 0x40cc0020),
+                BitBlt(image, 0, 0, width, height, screen, 0, 0, 0x40cc0020),
                 0
             );
             SelectObject(image, original);
@@ -515,7 +518,7 @@ mod tests {
             );
             DeleteObject(bitmap);
             DeleteDC(image);
-            ReleaseDC(null_mut(), screen);
+            ReleaseDC(hwnd, screen);
         }
         let sample = ((height / 2 * width + 10) * 4) as usize;
         assert_eq!(
@@ -564,6 +567,7 @@ mod tests {
             assert_eq!(unsafe { GetForegroundWindow() }, foreground);
             thread::sleep(Duration::from_millis(100));
             screenshot(
+                hwnd,
                 window_rect(hwnd),
                 color,
                 &path.join(format!("switch-status-{theme}.bmp")),
