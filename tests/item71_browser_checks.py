@@ -25,7 +25,7 @@ def check(browser, theme):
     def verify(name, capture):
         assert panel.evaluate('e=>[e.offsetWidth,e.offsetHeight]') == [312, 458]
         assert page.evaluate("""()=>[...document.querySelectorAll(
-          '.sheet-body,.usage-scope-line>*,.usage-cost,.usage-headline,.metric,.usage-source-note'
+          '.sheet-body,.usage-scope-line>*,.usage-cost,.usage-headline,.metric,.usage-wallet'
         )].every(e=>e.scrollWidth<=e.clientWidth+1)"""), name
         if 'dsh' in name:
             cost = page.locator('.usage-cost').inner_text()
@@ -35,6 +35,13 @@ def check(browser, theme):
 
     click('[data-action=usage-all]')
     base = None
+    quota_geometry = None
+    def geometry_of(selector):
+        return page.locator(selector).evaluate("""e=>{
+          const style=getComputedStyle(e), box=e.getBoundingClientRect();
+          return [box.x,box.width,style.borderRadius,style.boxShadow,style.backgroundColor];
+        }""")
+    card_geometry = geometry_of('.usage-context')
     for key, label in LABELS.items():
         if key != 'all':
             click(f'[data-action=usage-platform][data-value={key}]')
@@ -55,8 +62,24 @@ def check(browser, theme):
         assert base == geometry, (key, base, geometry)
         verify('overview-'+key, key == 'dsh' or theme == 'light' and key in ('zcode', 'antigravity'))
         if key in ('codex', 'antigravity', 'dsh', 'zcode', 'claude'):
-            click('.usage-account')
-            verify('detail-'+key, (theme, key) in [('light', 'dsh'), ('dark', 'zcode')])
+            click('.usage-account:has-text("当前")' if key == 'antigravity' else '.usage-account')
+            assert geometry_of('.usage-context') == card_geometry
+            if key in ('codex', 'antigravity', 'zcode'):
+                subtitle = page.locator('.usage-context .identity-copy small')
+                assert subtitle.inner_text().endswith(' 更新'), subtitle.inner_text()
+                assert subtitle.evaluate('e=>e.scrollWidth<=e.clientWidth+1')
+                positions = page.locator('.usage-context').evaluate("""card=>{
+                  const identity=card.querySelector('.usage-top').getBoundingClientRect();
+                  const subtitle=card.querySelector('small'), sub=subtitle.getBoundingClientRect();
+                  const quota=card.querySelector('.agent-quota').getBoundingClientRect();
+                  return [sub.x,sub.y-identity.y,quota.y-identity.bottom,getComputedStyle(subtitle).fontSize];
+                }""")
+                quota_geometry = quota_geometry or positions
+                assert positions == quota_geometry, (key, positions, quota_geometry)
+            if key == 'antigravity':
+                assert '暂无可归属' not in page.locator('.usage-context').inner_text()
+                assert '暂无可归属' in page.locator('.usage-chart-empty').inner_text()
+            verify('detail-'+key, True)
             click('.sheet-head [data-action=back]')
     page.evaluate("""()=>{
       const read=NXDemo.call;

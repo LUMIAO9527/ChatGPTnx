@@ -106,12 +106,15 @@ def check(browser, output, theme):
     page.wait_for_selector('#sheet',state='hidden')
     for account in (1, 0):
         page.evaluate("""i=>NXPreview.open(new URLSearchParams('open=usage&email=agent:antigravity:'+i))""",account)
-        page.wait_for_selector('.personal-usage .usage-source-note')
+        page.wait_for_selector('.personal-usage .usage-context .identity-copy small')
         if account:
-            assert '非当前活跃账号' in page.inner_text('.usage-source-note')
+            assert page.inner_text('.usage-context .identity-copy small') == '本机订阅账号'
+            assert not page.locator('.agent-quota').count()
+        else:
+            assert page.inner_text('.usage-context .identity-copy small').endswith(' 更新')
         assert page.evaluate("""()=>{
             const rect=s=>document.querySelector(s).getBoundingClientRect();
-            const hero=rect('.usage-context'), note=rect('.usage-source-note');
+            const hero=rect('.usage-context'), note=rect('.usage-context .identity-copy small');
             return note.top>=hero.top && note.bottom<=hero.bottom && hero.bottom<=rect('.usage-filter').top-8;
         }""")
         if account:

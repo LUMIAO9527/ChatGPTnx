@@ -148,34 +148,38 @@ window.NXViews.usage = c => {
       const warning=platform==='antigravity'?(pct<=10?'low':''):(pct<=20?'low danger':'');
       return `<div class="agent-quota-window ${warning}"><div class="quota-bar-head"><span class="quota-label">${w.window==='mcp'?'MCP':w.window==='5h'?'5h':'周'}剩余</span><span class="reset mono">${label}</span><b class="mono">${Number(pct.toFixed(1))}%</b></div><div class="track"><span style="width:${pct}%"></span></div></div>`;
     }).join('')}</div></div>`).join('')}</div></section>`:'';
-  const updated=platform==='antigravity'?'':quota?.stale?' · 上次查询'+(quota.updated_at?' '+new Date(quota.updated_at*1000).toLocaleString('zh-CN',{...clockOptions,month:'numeric',day:'numeric'}):''):inactive||device?'':account?.archived&&account.fetched_at?` · ${new Date(account.fetched_at*1000).toLocaleDateString('zh-CN',{month:'numeric',day:'numeric'})} 查询`:quotaCard&&quota.updated_at?` · ${new Date(quota.updated_at*1000).toLocaleTimeString('zh-CN',clockOptions)} 更新`:'';
-  const identityText=`<div class="identity-copy"><span class="identity-title"><strong>${esc(title)}</strong></span><small>${esc(platform==='dsh'&&detail?.route?'默认推理 · '+({tsinghua:'清华',official:'DeepSeek 官方',custom:'自定义'}[detail?.route]||'未知'):sub+updated)}</small></div>`;
-  let note='';
-  if(!all&&platform==='antigravity'&&detail?.active!=null){
-    const queried=quota?.updated_at&&new Date(quota.updated_at*1000).toLocaleString('zh-CN',{...clockOptions,month:'numeric',day:'numeric'});
-    const saved=queried?'上次查询 '+queried+(quota.source==='orca'?' · Orca':''):'';
-    note=detail.active===false?(saved?saved+' · ':'')+'实时查询仅限当前登录账号':
-      inactive?saved||'等待读取实时额度':queried?'已查询 '+queried:'等待读取实时额度';
-  }else if(platform==='dsh'&&!all&&(detail?.grant_only||detail?.wallets||detail?.route||detail?.balances)){
-    const time=t=>t?new Date(t*1000).toLocaleTimeString('zh-CN',clockOptions):'';
-    const wallet=detail?.wallets||[],failed=detail?.wallet_status==='failed',cachedWallet=detail?.stale===true;
-    const status=detail?.wallet_status==='reauth'?'需要重新授权':failed?'读取失败':detail?.wallet_status==='signed-out'?'未登录':'读取中';
-    note=`<span class="wallet-line">DeepSeek 账号余额<span>${wallet.length?(detail.wallet_status==='reauth'?'需授权 · 上次 ':failed?'读取失败 · 上次 ':cachedWallet?'上次查询 ':'')+time(detail.wallet_at)+(failed||cachedWallet?'':' 更新'):status}</span></span>`;
-    for(const currency of new Set(wallet.map(w=>w.currency))){
-      const values=wallet.filter(w=>w.currency===currency).map(w=>
+  function queryTime(timestamp, previous=false, archived=false) {
+    if(!timestamp)return '';
+    const when=new Date(timestamp*1000);
+    const date={month:'numeric',day:'numeric'};
+    if(archived)return when.toLocaleDateString('zh-CN',date)+' 查询';
+    const time=when.toLocaleDateString()===today.toLocaleDateString()?when.toLocaleTimeString('zh-CN',clockOptions):
+      when.toLocaleString('zh-CN',{...date,...clockOptions});
+    return previous?'上次查询 '+time:time+' 更新';
+  }
+  const quotaTime=account?.archived?account.fetched_at||quota?.updated_at:quota?.updated_at;
+  const queryStatus=detail?.wallet_status==='reauth'?'需重新授权':detail?.wallet_status==='failed'?'查询失败':'';
+  let subtitle=[sub,queryTime(quotaTime,inactive,account?.archived),platform==='zcode'&&queryStatus].filter(Boolean).join(' · ');
+  let balances='';
+  if(!all&&platform==='dsh'&&detail){
+    const wallets=detail.wallets||[];
+    const status=queryStatus||(detail.wallet_status==='signed-out'?'未登录':'');
+    const walletTime=queryTime(wallets.length?detail.wallet_at:null,detail.stale||!!status);
+    const routeLabel={tsinghua:'清华',official:'DeepSeek 官方',custom:'自定义'}[detail.route];
+    subtitle=[routeLabel?'默认推理 · '+routeLabel:sub,walletTime||status].filter(Boolean).join(' · ');
+    if(wallets.length&&status)balances=`<span class="wallet-line">DeepSeek 账号余额<span>${status}</span></span>`;
+    for(const currency of new Set(wallets.map(w=>w.currency))){
+      const values=wallets.filter(w=>w.currency===currency).map(w=>
         `<span>${w.kind==='bonus'?'赠金':'充值'} <b>${esc(w.currency)} ${esc(w.amount)}</b></span>`);
-      note+=`<span class="wallet-line">${values.join('')}</span>`;
+      balances+=`<span class="wallet-line">${values.join('')}</span>`;
     }
-    if(detail?.balances?.length)note+='<span class="wallet-line">API Key 余额 <span>'+detail.balances.map(v=>
+    if(detail.balances?.length)balances+='<span class="wallet-line">API Key 余额 <span>'+detail.balances.map(v=>
       `<b>${esc(v.currency)} ${esc(v.amount)}</b>`).join(' / ')+'</span></span>';
   }
-  if(!all&&platform==='zcode'&&detail?.wallet_status)note=detail.wallet_status==='reauth'?'套餐授权已失效':detail.wallet_status==='failed'?(quota?'查询失败，显示上次额度':'套餐查询失败，请重试'):detail.wallet_status==='cached'?'本机套餐快照':'按套餐授权查询';
-  if(!all&&platform==='dsh'&&detail?.grant_only)note+='<br>按授权查询余额，Token 仅统计到本机';
-  if(!all&&!withCodex&&detail&&!detail.device_total&&!detail.grant_only&&detail.tokens==null)
-    note+=(note?'<br>':'')+'暂无可归属到此账号的用量';
-  const sourceNote=note?`<p class="usage-source-note">${note}</p>`:'';
+  const identityText=`<div class="identity-copy"><span class="identity-title"><strong>${esc(title)}</strong></span><small title="${esc(subtitle)}">${esc(subtitle)}</small></div>`;
+  const walletDetails=balances?`<div class="usage-wallet" aria-label="账户余额">${balances}</div>`:'';
   const profile=all?`<div class="usage-platform-line usage-platforms" role="group" aria-label="用量平台">${tabs}${refresh}</div><div class="usage-scope-line"><strong>${esc(title)}</strong><small>${esc(sub)}</small></div>`:
-    `<div class="current-identity detail-profile usage-top"><div class="identity usage-source">${badge(platform,'usage-platform-mark')}${identityText}</div>${refresh}</div>${sourceNote}${quotaCard}`;
+    `<div class="current-identity detail-profile usage-top"><div class="identity usage-source">${badge(platform,'usage-platform-mark')}${identityText}</div>${refresh}</div>${quotaCard}${walletDetails}`;
   const header=personalCard?accountCard(account,true,account.email===data.current?'正在使用':'')
     .replace('data-action="refresh-one"','data-action="usage-refresh"').replace('aria-label="刷新此账号额度"','aria-label="刷新个人用量"'):
     `<section class="card current-card detail-overview usage-context ${all?'usage-hero':''}" data-motion-surface="account-context" data-motion-identity="${esc(ui.scope)}">${profile}</section>`;

@@ -87,7 +87,8 @@ def check(browser, quota):
     assert '本机合计' in page.locator('.usage-headline').inner_text()
     snap('light-overview-antigravity-multi')
     click('.usage-account')
-    assert origin() == header
+    detail_origin = origin()
+    assert detail_origin[:3] == header[:3] and '6px' in detail_origin[3] and '8px' in detail_origin[3], detail_origin
     assert page.locator('.agent-quota-window').count() == 4
     if quota:
         expected = [round(b['remaining_fraction'] * 100, 1) for g in quota['groups'] for b in g['buckets']]
@@ -97,25 +98,26 @@ def check(browser, quota):
     click(back)
     rows.last.click()
     page.mouse.move(1, 1)
-    expect(page.locator('.usage-source-note')).to_contain_text('实时查询仅限当前登录账号')
-    expect(page.locator('.usage-source-note')).not_to_contain_text('上次查询')
+    expect(page.locator('.usage-context .identity-copy small')).to_have_text('本机订阅账号')
+    expect(page.locator('.usage-chart-empty')).to_have_text('暂无用量记录')
     assert page.locator('.usage-total').get_attribute('data-count-value') == ''
     assert page.locator('[data-action=usage-refresh]').get_attribute('aria-label') == '刷新用量与已保存额度'
     assert not page.locator('.agent-quota-window').count()
     page.evaluate('window.hasHistory=true')
     click('[data-action=usage-refresh]')
-    expect(page.locator('.usage-source-note')).to_contain_text('上次查询')
-    expect(page.locator('.usage-source-note')).to_contain_text('Orca')
+    expect(page.locator('.usage-context .identity-copy small')).to_contain_text('上次查询')
+    expect(page.locator('.usage-context')).not_to_contain_text('Orca')
+    expect(page.locator('.usage-context')).not_to_contain_text('暂无可归属')
     expect(page.locator('.agent-quota-window')).to_have_count(4)
     click(back)
     click('[data-action=usage-platform][data-value=dsh]')
     click('.usage-account')
     assert '默认推理 · 清华' in page.locator('.usage-context').inner_text()
-    assert '充值 CNY 12.80' in page.locator('.usage-source-note').inner_text()
+    assert '充值 CNY 12.80' in page.locator('.usage-wallet').inner_text()
     snap('light-detail-dsh-balance')
     page.evaluate('window.official=true')
     click('[data-action=usage-refresh]')
-    assert 'CNY 12.00 / USD 2.00' in page.locator('.usage-source-note').inner_text()
+    assert 'CNY 12.00 / USD 2.00' in page.locator('.usage-wallet').inner_text()
 
     for theme in ('light', 'dark'):
         show('remote', theme)
