@@ -17,6 +17,8 @@ use nx_continuation::{
 };
 use nx_vault::{credential::credential_facts, json::Json};
 use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -660,6 +662,126 @@ fn send(
         .then(|| next.to_owned())
 }
 
+/// Durable checkpoint for the input log before the bridge could send.
+struct DesktopCursor<'a> {
+    ordinal: i64,
+    offset: u64,
+    message_sha: &'a str,
+}
+
+impl<'a> DesktopCursor<'a> {
+    fn parse(value: &'a str) -> Option<Self> {
+        let (ordinal, rest) = value.split_once(':')?;
+        let (offset, message_sha) = rest.split_once(':')?;
+        Some(Self {
+            ordinal: ordinal.parse().ok()?,
+            offset: offset.parse().ok()?,
+            message_sha,
+        })
+    }
+
+    fn input(&self, path: &Path, turn: &str) -> Option<bool> {
+        const LIMIT: u64 = 8 * 1024 * 1024;
+        let mut file = File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        let delta = len.checked_sub(self.offset)?;
+        if delta > LIMIT || !rollout_boundary(&mut file, self.offset) {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        (&mut file).take(delta + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 != delta || file.metadata().ok()?.len() != len {
+            return None;
+        }
+        self.exclusive_input(&bytes, turn)
+    }
+
+    fn exclusive_input(&self, bytes: &[u8], turn: &str) -> Option<bool> {
+        if !bytes.ends_with(b"\n") {
+            return None;
+        }
+        let mut started = false;
+        let mut submitted = false;
+        for line in bytes[..bytes.len() - 1].split(|byte| *byte == b'\n') {
+            let record = Json::parse_bytes(line).ok()?;
+            let payload = record.get("payload")?;
+            match record.str_at("type") {
+                Some("event_msg")
+                    if matches!(
+                        payload.str_at("type"),
+                        Some("task_started" | "turn_started")
+                    ) =>
+                {
+                    if started || payload.str_at("turn_id")? != turn {
+                        return Some(false);
+                    }
+                    started = true;
+                }
+                Some("response_item") if payload.str_at("role") == Some("user") => {
+                    let metadata = payload.get("internal_chat_message_metadata_passthrough")?;
+                    let kinds = metadata.get("content_item_kinds")?.as_array()?;
+                    if !kinds.is_empty()
+                        && kinds.iter().all(|kind| {
+                            matches!(
+                                kind.as_str(),
+                                Some("agents_md.instructions" | "environments.environment_context")
+                            )
+                        })
+                    {
+                        continue;
+                    }
+                    if !started || submitted || metadata.str_at("turn_id")? != turn {
+                        return Some(false);
+                    }
+                    let [kind] = kinds else { return Some(false) };
+                    let [item] = payload.get("content")?.as_array()? else {
+                        return Some(false);
+                    };
+                    if kind.as_str() != Some("user.text")
+                        || item.str_at("type") != Some("input_text")
+                        || message_sha(item.str_at("text")?) != self.message_sha
+                    {
+                        return Some(false);
+                    }
+                    submitted = true;
+                }
+                _ => {}
+            }
+        }
+        submitted.then_some(true)
+    }
+}
+
+fn message_sha(message: &str) -> String {
+    nx_vault::sha256::hex(&nx_vault::sha256::sha256(message.as_bytes()))
+}
+
+fn rollout_boundary(file: &mut File, offset: u64) -> bool {
+    offset.checked_sub(1).is_some_and(|end| {
+        let mut byte = [0];
+        file.seek(SeekFrom::Start(end)).is_ok()
+            && file.read_exact(&mut byte).is_ok()
+            && byte == [b'\n']
+    })
+}
+
+fn confirm_desktop_start(
+    ledger: &mut ContinuationStore,
+    attempt: &Attempt,
+    now: i64,
+    turn: &str,
+    start: &exec::StartedTurn,
+    input: Option<bool>,
+) -> Option<Attempt> {
+    match input {
+        Some(true) => exec::confirm(ledger, attempt, now, turn, start)
+            .ok()
+            .flatten(),
+        Some(false) => exec::supersede(ledger, attempt, now),
+        None => None,
+    }
+}
+
 fn caller(
     home: &Path,
     settings: &Json,
@@ -826,7 +948,13 @@ impl Review<'_> {
         {
             return None;
         }
-        let cursor = exec::turn_ordinal(home, id, turn)?;
+        let ordinal = exec::turn_ordinal(home, id, turn)?;
+        let mut rollout = File::open(&epoch).ok()?;
+        let offset = rollout.metadata().ok()?.len();
+        if !rollout_boundary(&mut rollout, offset) {
+            return None;
+        }
+        let cursor = format!("{ordinal}:{offset}:{}", message_sha(message));
         let cut = Cut {
             target: Target {
                 host: Host::ChatGptDesktop,
@@ -850,7 +978,7 @@ impl Review<'_> {
                 TurnCondition::UsageLimit
             },
             runtime,
-            &cursor.to_string(),
+            &cursor,
             &fact.expected_account_key,
             runtime,
             now,
@@ -861,6 +989,8 @@ impl Review<'_> {
         if !guard(store, fact, settings, cancelled)
             || !same_target(home, id, row)
             || !verify_state(pipe, &source, id, turn, check())
+            || exec::single_successor(home, &reserved.action().cut, ordinal)
+                != Some(exec::Successor::Pending)
         {
             exec::change(ledger, &reserved, now, |a| {
                 a.stop_before_dispatch(State::Superseded)
@@ -1088,31 +1218,59 @@ fn review_attempt(
         turn,
         attempt.dispatched_at().max(fact.commit_fence / 1000),
     );
+    let cursor = DesktopCursor::parse(&attempt.action().expected.cursor);
+    let history = cursor
+        .as_ref()
+        .and_then(|cursor| exec::single_successor(home, cut, cursor.ordinal));
+    if attempt.successor().is_none()
+        && (history == Some(exec::Successor::Conflict)
+            || matches!(&history, Some(exec::Successor::Only(next)) if next != turn))
+    {
+        let _ = exec::supersede(ledger, attempt, now);
+        return 0;
+    }
     if let Some(start) = start.filter(|start| start.started_at <= now) {
-        let first = attempt
-            .action()
-            .expected
-            .cursor
-            .parse()
-            .ok()
-            .and_then(|ordinal| exec::first_successor(home, thread, ordinal));
-        if first.as_deref() == Some(turn)
-            && no_orca(reader, thread, turn)
+        if no_orca(reader, thread, turn)
             && exec::thread_location(home, thread).as_ref()
                 == Some(&(cut.target.workspace.clone(), cut.target.epoch.clone()))
-            && (attempt.successor() == Some(turn)
-                || credential_facts(store.auth_path()).is_some_and(|a| {
-                    a.digest == fact.target_auth_sha && a.mtime_ms() == fact.commit_fence
-                }) && exec::exact_writers(home, thread, turn, start.started_at, now)
-                    .is_some_and(|writers| {
-                        owner(&writers, start.started_at, |pid, timestamp| {
-                            windows::desktop_after_commit(pid, timestamp, fact.commit_fence)
-                        })
-                    }))
         {
-            let _ = exec::confirm(ledger, attempt, now, turn, &start);
-            if start.finished.is_some() {
-                return 0;
+            let input = if attempt.successor() == Some(turn) {
+                Some(true)
+            } else if history == Some(exec::Successor::Only(turn.to_owned()))
+                && credential_facts(store.auth_path()).is_some_and(|a| {
+                    a.digest == fact.target_auth_sha && a.mtime_ms() == fact.commit_fence
+                })
+                && exec::exact_writers(home, thread, turn, start.started_at, now).is_some_and(
+                    |writers| {
+                        owner(&writers, start.started_at, |pid, timestamp| {
+                            windows::bridge_writer(
+                                pid,
+                                timestamp,
+                                fact.commit_fence,
+                                attempt.runtime_generation(),
+                            )
+                        })
+                    },
+                )
+            {
+                cursor.and_then(|cursor| {
+                    if exec::competing_submission(home, cut, turn, attempt.dispatched_at(), now)? {
+                        return Some(false);
+                    }
+                    if exec::single_successor(home, cut, cursor.ordinal) != history {
+                        return None;
+                    }
+                    cursor.input(Path::new(&cut.target.epoch), turn)
+                })
+            } else {
+                None
+            };
+            if let Some(current) = confirm_desktop_start(ledger, attempt, now, turn, &start, input) {
+                return if current.state() == State::Started {
+                    now.saturating_add(60)
+                } else {
+                    0
+                };
             }
         }
     }
@@ -1121,8 +1279,10 @@ fn review_attempt(
     }
     if attempt.state() == State::Started {
         now.saturating_add(60)
+    } else if attempt.state() == State::AwaitingStart && now < until {
+        until.saturating_add(30)
     } else {
-        until
+        0
     }
 }
 #[cfg(not(windows))]
@@ -1387,11 +1547,79 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            let observed = exec::confirm(&mut restarted, &saved, 13, next, &start).unwrap();
+            let observed =
+                confirm_desktop_start(&mut restarted, &saved, 13, next, &start, Some(true));
             assert_eq!(
                 observed.map(|a| a.state()),
                 (!lost).then_some(State::Started)
             );
+        }
+    }
+
+    #[test]
+    fn desktop_manual_input_racing_bridge_ack_never_confirms_start() {
+        use crate::continuation_exec::tests::Fixture;
+        let next = "cccccccc-1111-2222-3333-444444444444";
+        let human = "dddddddd-1111-2222-3333-444444444444";
+        let start_line = |turn: &str| {
+            format!(
+                r#"{{"type":"event_msg","payload":{{"type":"task_started","turn_id":"{turn}"}}}}"#
+            ) + "\n"
+        };
+        let input_line = |turn: &str, message: &str| {
+            format!(
+                r#"{{"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"{message}"}}],"internal_chat_message_metadata_passthrough":{{"turn_id":"{turn}","content_item_kinds":["user.text"]}}}}}}"#
+            ) + "\n"
+        };
+        let expected_sha = message_sha("continue");
+        let cursor = DesktopCursor {
+            ordinal: 1,
+            offset: 1,
+            message_sha: &expected_sha,
+        };
+        let automatic = start_line(next) + &input_line(next, "continue");
+        for (rollout, expected) in [
+            (
+                start_line(human) + &input_line(human, "manual") + &automatic,
+                State::Superseded,
+            ),
+            (
+                start_line(next) + &input_line(next, "manual") + &input_line(next, "continue"),
+                State::Superseded,
+            ),
+            (start_line(next), State::AwaitingStart),
+            (automatic, State::Started),
+        ] {
+            let fixture = Fixture::new(Host::ChatGptDesktop);
+            let mut ledger = fixture.open();
+            let reserved = fixture.reserve(&mut ledger).unwrap();
+            let target = &reserved.action().cut.target.provider_thread;
+            let mut bridge = Reply(Some(Json::object([
+                ("threadId", target.into()),
+                ("turnId", next.into()),
+            ])));
+            let receipt = dispatch_reserved(
+                &mut ledger,
+                &reserved,
+                &mut bridge,
+                "source",
+                "continue",
+                12,
+            )
+            .unwrap();
+            let start = exec::StartedTurn {
+                started_at: 13,
+                ordinal: 2,
+                finished: None,
+            };
+            let input = cursor.exclusive_input(rollout.as_bytes(), next);
+            let observed = confirm_desktop_start(&mut ledger, &receipt, 13, next, &start, input);
+            assert_eq!(observed.as_ref().unwrap_or(&receipt).state(), expected);
+            assert_eq!(
+                observed.as_ref().and_then(Attempt::successor),
+                (expected == State::Started).then_some(next)
+            );
+            assert!(fixture.reserve(&mut fixture.open()).is_none());
         }
     }
     #[test]

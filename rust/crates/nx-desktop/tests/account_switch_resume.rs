@@ -4455,6 +4455,8 @@ fn unified_orca_waits_for_exclusive_start_and_replays_only_the_original_request(
         (true, "shared"),
         (true, "withdrawn"),
         (true, "lost"),
+        (true, "missing_receipt"),
+        (true, "missing_history"),
     ] {
         let f = ResumeFixture::new("unified-orca", false);
         let commit = f.switched_bot(true);
@@ -4522,6 +4524,27 @@ fn unified_orca_waits_for_exclusive_start_and_replays_only_the_original_request(
         dispatcher().poll_switched_bots("continue", &opts).unwrap();
         assert_eq!(state(), State::AwaitingStart);
 
+        let expire_with_own = || {
+            *cli.wait_turn.borrow_mut() = Some(("own", "success"));
+            let end = now + 5 * 3600;
+            clock.set(end - 1);
+            assert!(dispatcher()
+                .poll_switched_bots("continue", &opts)
+                .unwrap()
+                .is_empty());
+            assert_eq!(state(), State::AwaitingStart);
+            clock.set(end);
+            assert!(dispatcher().pending_bot_deadline().unwrap().unwrap() > end);
+            assert!(dispatcher()
+                .poll_switched_bots("continue", &opts)
+                .unwrap()
+                .is_empty());
+            assert_eq!(state(), State::Reconciling);
+            assert_eq!(cli.send_calls().len(), 1);
+        };
+        if disposition == "missing_receipt" {
+            expire_with_own();
+        }
         let next = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
         let expected = if disposition == "withdrawn" {
             insert_card(
@@ -4554,6 +4577,9 @@ fn unified_orca_waits_for_exclusive_start_and_replays_only_the_original_request(
             );
             f.db.exec(&format!(
                 "UPDATE agent_session_records SET record_json=json_set(record_json,'$.lease.claimStatus','live','$.lease.runtimeFence',12,'$.launchedAccount.fence',12,'$.lease.ownerProcess',json_object('hostId','local','processStartTimeMs',{}))", commit + 1));
+            if disposition == "missing_history" {
+                expire_with_own();
+            }
             let history = TestDb::open(&f.codex_home.join("thread_history_1.sqlite"));
             history.exec(&format!(
                 "CREATE TABLE thread_turns(thread_id,turn_id,started_at,completed_at,error_json,status,rollout_ordinal,root_turn_id);

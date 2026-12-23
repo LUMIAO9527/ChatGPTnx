@@ -1034,6 +1034,21 @@ impl<'a> ResumeDispatcher<'a> {
             exec::change(store, attempt, now, Attempt::reconcile).map_err(machine_error)?;
             return Ok(None);
         }
+        // Persist expiry before any evidence read can return early. An exact
+        // late receipt can still resolve the occupied cut from Reconciling.
+        let reconciled;
+        let attempt = if attempt.state() == State::AwaitingStart
+            && now >= attempt.dispatched_at().saturating_add(5 * 3600)
+        {
+            reconciled =
+                exec::change(store, attempt, now, Attempt::reconcile).map_err(machine_error)?;
+            let Some(current) = reconciled.as_ref() else {
+                return Ok(None);
+            };
+            current
+        } else {
+            attempt
+        };
         if !matches!(
             attempt.state(),
             State::AwaitingStart | State::Reconciling | State::Started
@@ -1118,9 +1133,6 @@ impl<'a> ResumeDispatcher<'a> {
         let Some(wait) =
             wait.filter(|w| w.str_at("status") == Some("done") && w.str_at("turn") == Some("own"))
         else {
-            if now >= attempt.dispatched_at().saturating_add(5 * 3600) {
-                exec::change(store, attempt, now, Attempt::reconcile).map_err(machine_error)?;
-            }
             return Ok(None);
         };
         let (Some(turn), Some(fence)) = (proof.turn_id, proof.fence) else {
@@ -1754,7 +1766,11 @@ impl<'a> ResumeDispatcher<'a> {
                     State::Reserved | State::Dispatching | State::AwaitingStart | State::Started
                 ) || attempt.state() == State::Reconciling && attempt.host_request().is_some()
                 {
-                    let until = attempt.dispatched_at().saturating_add(5 * 3600);
+                    let mut until = attempt.dispatched_at().saturating_add(5 * 3600);
+                    if attempt.state() == State::AwaitingStart {
+                        // Keep the poller alive across the expiry boundary.
+                        until = until.saturating_add(30);
+                    }
                     if until > now {
                         deadline = Some(until.max(deadline.unwrap_or(0)));
                     }

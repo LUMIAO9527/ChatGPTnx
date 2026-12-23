@@ -97,19 +97,21 @@ fn standalone_thread(home: &Path, thread: &str) -> bool {
     })
 }
 
-fn no_cli_writers(now: i64) -> bool {
+fn no_cli_writers(now: i64, child: Option<u32>) -> Option<bool> {
     #[cfg(windows)]
     {
-        crate::ports::win_desktop::codex_processes().is_ok_and(|processes| {
-            processes
-                .into_iter()
-                .all(|pid| crate::desktop_resume::desktop_runtime(pid, now))
-        })
+        crate::ports::win_desktop::codex_processes()
+            .ok()
+            .map(|processes| {
+                processes.into_iter().all(|pid| {
+                    Some(pid) == child || crate::desktop_resume::desktop_runtime(pid, now)
+                })
+            })
     }
     #[cfg(not(windows))]
     {
-        let _ = now;
-        false
+        let _ = (now, child);
+        None
     }
 }
 
@@ -210,9 +212,10 @@ fn dispatch(
     let _settings =
         nx_vault::exclusive_file_lock(&store.state_path().with_extension("mobile-settings.lock"))
             .ok()?;
+    #[cfg(windows)]
+    let _session = crate::ports::win_desktop::try_codex_session_lock(thread)?;
     let eligible = || {
         crate::desktop_resume::guard(store, fact, settings, cancelled)
-            && no_cli_writers(SystemClock.now_unix())
             && no_orca(reader, thread, turn)
             && standalone_thread(home, thread)
             && latest(home, thread).is_some_and(|(last, status, start, end, quota)| {
@@ -223,7 +226,7 @@ fn dispatch(
                     && row.int_at("completed_at") == Some(end)
             })
     };
-    if !eligible() {
+    if !eligible() || no_cli_writers(SystemClock.now_unix(), None) != Some(true) {
         return None;
     }
     let ordinal = exec::turn_ordinal(home, thread, turn)?;
@@ -264,16 +267,27 @@ fn dispatch(
     let pending = exec::change(ledger, &reserved, now, Attempt::begin)
         .ok()
         .flatten()?;
-    let child = match plan(program, home, Path::new(&cwd), thread, prompt).spawn() {
-        Ok(child) => child,
-        Err(_) => {
+    let mut command = plan(program, home, Path::new(&cwd), thread, prompt);
+    // Journal persistence can take time. Re-read the cut and process list
+    // under the session mutex after that write, immediately before spawning.
+    let still_eligible = eligible()
+        && exec::single_successor(home, &pending.action().cut, ordinal)
+            == Some(exec::Successor::Pending)
+        && no_cli_writers(SystemClock.now_unix(), None) == Some(true);
+    let child = match still_eligible.then(|| command.spawn()) {
+        Some(Ok(child)) => child,
+        result => {
             let ready = exec::change(ledger, &pending, now, |a| {
                 a.record_admission(nx_continuation::machine::Admission::NotInvoked)
             })
             .ok()
             .flatten()?;
             exec::change(ledger, &ready, now, |a| {
-                a.stop_before_dispatch(State::Blocked)
+                a.stop_before_dispatch(if result.is_none() {
+                    State::Superseded
+                } else {
+                    State::Blocked
+                })
             })
             .ok()?;
             return None;
@@ -369,6 +383,27 @@ fn read_event_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Res
     }
 }
 
+fn child_successor(
+    history: Option<exec::Successor>,
+    stream: Option<&(bool, Option<String>, Option<bool>)>,
+    no_other_process: Option<bool>,
+) -> Option<exec::Successor> {
+    use exec::Successor;
+    if no_other_process == Some(false)
+        || history == Some(Successor::Conflict)
+        || stream.is_some_and(|(invalid, _, _)| *invalid)
+    {
+        return Some(Successor::Conflict);
+    }
+    let (Some(Successor::Only(turn)), Some((_, observed, _))) = (history, stream) else {
+        return None;
+    };
+    if observed.as_ref().is_some_and(|observed| observed != &turn) {
+        return Some(Successor::Conflict);
+    }
+    (no_other_process == Some(true)).then_some(Successor::Only(turn))
+}
+
 fn follow(mut child: Child, store: Store, mut attempt: Attempt, digest: String, commit: i64) {
     let pid = child.id();
     let thread = attempt.action().cut.target.provider_thread.clone();
@@ -408,6 +443,7 @@ fn follow(mut child: Child, store: Store, mut attempt: Attempt, digest: String, 
     let mut seen = None;
     let mut exit = None;
     let mut disconnected = false;
+    let mut conflict = false;
     loop {
         if disconnected {
             std::thread::sleep(Duration::from_millis(250));
@@ -437,35 +473,63 @@ fn follow(mut child: Child, store: Store, mut attempt: Attempt, digest: String, 
             attempt = saved.clone();
         }
         let home = store.codex_home();
-        let turn = attempt.successor().map(str::to_owned).or_else(|| {
-            let (false, observed, _) = seen.as_ref()? else {
-                return None;
-            };
-            let first = exec::first_successor(home, &thread, ordinal?)?;
-            if observed.as_ref().is_some_and(|turn| turn != &first) {
-                return None;
+        let cut = &attempt.action().cut;
+        let turn = if conflict {
+            None
+        } else if let Some(turn) = attempt.successor() {
+            Some(turn.to_owned())
+        } else if matches!(attempt.state(), State::AwaitingStart | State::Reconciling) {
+            match child_successor(
+                ordinal.and_then(|ordinal| exec::single_successor(home, cut, ordinal)),
+                seen.as_ref(),
+                no_cli_writers(now, Some(pid)),
+            ) {
+                Some(exec::Successor::Only(turn)) => Some(turn),
+                other => {
+                    conflict = other == Some(exec::Successor::Conflict);
+                    None
+                }
             }
-            Some(first)
-        });
+        } else {
+            None
+        };
         if let Some(turn) = turn {
             if let Some(mut start) =
                 exec::history_start(home, &thread, &turn, attempt.dispatched_at())
             {
-                let owns_turn =
-                    seen.as_ref().is_some_and(|(invalid, exact, _)| {
-                        !*invalid && exact.as_deref() == Some(turn.as_str())
-                    }) || exec::exact_writers(home, &thread, &turn, start.started_at, now)
-                        .is_some_and(|writers| {
-                            crate::desktop_resume::owner(&writers, start.started_at, |writer, _| {
-                                writer == pid
-                            })
-                        });
-                if attempt.successor() == Some(&turn)
-                    || (start.started_at <= now
-                        && owns_turn
+                let owns_turn = if attempt.successor() == Some(&turn) {
+                    true
+                } else {
+                    let writers = exec::exact_writers(home, &thread, &turn, start.started_at, now);
+                    let owns_turn = writers.as_ref().is_some_and(|writers| {
+                        crate::desktop_resume::owner(writers, start.started_at, |writer, _| {
+                            writer == pid
+                        })
+                    });
+                    let other =
+                        exec::competing_submission(home, cut, &turn, attempt.dispatched_at(), now);
+                    conflict = other == Some(true)
+                        || writers.is_some_and(|writers| !writers.is_empty() && !owns_turn);
+                    let candidate = owns_turn
+                        && other == Some(false)
+                        && start.started_at <= now
+                        && exec::thread_location(home, &thread).as_ref()
+                            == Some(&(cut.target.workspace.clone(), cut.target.epoch.clone()))
                         && credential_facts(store.auth_path())
-                            .is_some_and(|a| a.digest == digest && a.mtime_ms() == commit))
-                {
+                            .is_some_and(|a| a.digest == digest && a.mtime_ms() == commit);
+                    if candidate {
+                        let history = ordinal.and_then(|n| exec::single_successor(home, cut, n));
+                        let processes = no_cli_writers(now, Some(pid));
+                        conflict = processes == Some(false)
+                            || history == Some(exec::Successor::Conflict)
+                            || matches!(&history, Some(exec::Successor::Only(next)) if next != &turn);
+                        matches!(&history, Some(exec::Successor::Only(next)) if next == &turn)
+                            && processes == Some(true)
+                    } else {
+                        false
+                    }
+                };
+                if owns_turn {
                     if let Some((false, _, Some(failed))) = seen.as_ref() {
                         start.finished = start.finished.or(Some(*failed));
                     } else if expired && exit.is_some_and(|(success, _)| !success) {
@@ -479,7 +543,17 @@ fn follow(mut child: Child, store: Store, mut attempt: Attempt, digest: String, 
                 }
             }
         }
-        if exit.is_some() && matches!(attempt.state(), State::Finished | State::TurnFailed) {
+        if conflict {
+            if let Some(closed) = exec::supersede(&mut ledger, &attempt, now) {
+                attempt = closed;
+            }
+        }
+        if exit.is_some()
+            && matches!(
+                attempt.state(),
+                State::Finished | State::TurnFailed | State::Superseded
+            )
+        {
             break;
         }
         if expired {
@@ -522,7 +596,7 @@ fn review(ledger: &mut ContinuationStore, home: &Path, attempt: &Attempt, now: i
         attempt.state(),
         State::Reserved | State::Dispatching | State::AwaitingStart
     ) {
-        until
+        until.saturating_add(30)
     } else {
         0
     }
@@ -584,6 +658,69 @@ mod tests {
                 assert_eq!(stream.finished, Some(true));
             }
         }
+    }
+
+    #[test]
+    fn cli_start_rejects_concurrent_process_or_inserted_turn() {
+        use crate::continuation_exec::{tests::Fixture, Successor};
+        let automatic = "cccccccc-1111-2222-3333-444444444444";
+        let human = "dddddddd-1111-2222-3333-444444444444";
+        let stream = (false, Some(automatic.to_owned()), None);
+        for (history, processes) in [
+            (Successor::Only(automatic.into()), Some(false)),
+            (Successor::Only(human.into()), Some(true)),
+            (Successor::Conflict, Some(true)),
+        ] {
+            let fixture = Fixture::new(Host::CodexCli);
+            let mut ledger = fixture.open();
+            let reserved = fixture.reserve(&mut ledger).unwrap();
+            let pending = exec::change(&mut ledger, &reserved, 12, Attempt::begin)
+                .unwrap()
+                .unwrap();
+            let accepted = exec::admission(&mut ledger, &pending, 12, Some("child"), None, false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                child_successor(Some(history), Some(&stream), processes),
+                Some(Successor::Conflict)
+            );
+            let closed = exec::supersede(&mut ledger, &accepted, 13).unwrap();
+            assert_eq!(closed.state(), State::Superseded);
+            assert!(closed.successor().is_none());
+            assert!(fixture.reserve(&mut fixture.open()).is_none());
+        }
+        assert_eq!(
+            child_successor(Some(Successor::Only(automatic.into())), Some(&stream), None),
+            None
+        );
+        assert_eq!(
+            child_successor(
+                Some(Successor::Only(automatic.into())),
+                Some(&stream),
+                Some(true)
+            ),
+            Some(Successor::Only(automatic.into()))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cli_session_mutex_blocks_only_the_same_session() {
+        use crate::ports::win_desktop::try_codex_session_lock;
+        let thread = nx_vault::random_hex(16);
+        let other = nx_vault::random_hex(16);
+        let guard = try_codex_session_lock(&thread).unwrap();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    assert!(try_codex_session_lock(&thread).is_none());
+                    assert!(try_codex_session_lock(&other).is_some());
+                })
+                .join()
+                .unwrap();
+        });
+        drop(guard);
+        assert!(try_codex_session_lock(&thread).is_some());
     }
 
     #[test]

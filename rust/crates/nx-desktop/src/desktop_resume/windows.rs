@@ -255,8 +255,21 @@ pub(crate) fn desktop_runtime(pid: u32, started: i64) -> bool {
 
 pub(super) struct Pipe(File, i64, u32, i64);
 
-pub(crate) fn desktop_after_commit(pid: u32, started: i64, commit: i64) -> bool {
-    process(pid).is_some_and(|(_, birth)| birth >= commit) && desktop_runtime(pid, started)
+pub(super) fn bridge_writer(pid: u32, started: i64, commit: i64, generation: &str) -> bool {
+    let Some((_, birth)) = process(pid) else {
+        return false;
+    };
+    if birth < commit || !desktop_runtime(pid, started) {
+        return false;
+    }
+    if generation == format!("{pid}:{birth}") {
+        return true;
+    }
+    crate::ports::win_desktop::parent_pid(pid).is_some_and(|parent| {
+        process(parent).is_some_and(|(image, birth)| {
+            image.ends_with("chatgpt.exe") && generation == format!("{parent}:{birth}")
+        })
+    })
 }
 
 // Only a live packaged desktop in our session can be stopped by this handoff.

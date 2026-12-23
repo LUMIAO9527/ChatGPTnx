@@ -1,6 +1,6 @@
 //! Product adapters use the same journal reservation and revision checks.
 use crate::desktop_resume::{database, text};
-use crate::sqlite_ro::{SqlValue, SqliteRead, Winsqlite3};
+use crate::sqlite_ro::{SqlRow, SqlValue, SqliteRead, Winsqlite3};
 use nx_continuation::{
     machine::{
         Admission, Attempt, Cut, Evidence, EvidenceSource, HostEvent, PreparedAction, Revision,
@@ -168,19 +168,51 @@ pub(crate) fn turn_ordinal(home: &Path, thread: &str, turn: &str) -> Option<i64>
     row.int("rollout_ordinal")
 }
 
-pub(crate) fn first_successor(home: &Path, thread: &str, ordinal: i64) -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Successor {
+    Pending,
+    Only(String),
+    Conflict,
+}
+
+pub(crate) fn single_successor(home: &Path, cut: &Cut, ordinal: i64) -> Option<Successor> {
     let rows = Winsqlite3::system().query(&database(home, "thread_history_")?,
-        "SELECT turn_id,rollout_ordinal FROM thread_turns WHERE thread_id=?1 AND rollout_ordinal>?2
-         ORDER BY rollout_ordinal LIMIT 2",
-        &[text(thread), SqlValue::Integer(ordinal)]).ok()?;
-    let first = rows.first()?;
-    if rows
-        .get(1)
-        .is_some_and(|next| next.int("rollout_ordinal") == first.int("rollout_ordinal"))
-    {
+        "SELECT turn_id,rollout_ordinal FROM thread_turns WHERE thread_id=?1
+         AND (rollout_ordinal>=?2 OR rollout_ordinal IS NULL)
+         ORDER BY rollout_ordinal LIMIT 3",
+        &[text(&cut.target.provider_thread), SqlValue::Integer(ordinal)]).ok()?;
+    adjacent_successor(&rows, &cut.old_turn, ordinal)
+}
+
+fn adjacent_successor(rows: &[SqlRow], old_turn: &str, ordinal: i64) -> Option<Successor> {
+    let [old, tail @ ..] = rows else { return None };
+    if old.str("turn_id") != Some(old_turn) || old.int("rollout_ordinal") != Some(ordinal) {
         return None;
     }
-    Some(first.str("turn_id")?.into())
+    match tail {
+        [] => Some(Successor::Pending),
+        [next] if next.int("rollout_ordinal") == ordinal.checked_add(1) => {
+            let turn = next.str("turn_id")?;
+            (turn != old_turn && crate::resume_dispatch::valid_thread_id(turn))
+                .then(|| Successor::Only(turn.into()))
+        }
+        _ => Some(Successor::Conflict),
+    }
+}
+
+pub(crate) fn supersede(
+    ledger: &mut ContinuationStore,
+    attempt: &Attempt,
+    now: i64,
+) -> Option<Attempt> {
+    let Some(Admission::Accepted { operation, .. }) = attempt.admission() else {
+        return None;
+    };
+    change(ledger, attempt, now, |a| {
+        a.close_admitted(operation, State::Superseded)
+    })
+    .ok()
+    .flatten()
 }
 
 pub(crate) fn confirm(
@@ -371,6 +403,37 @@ pub(super) mod tests {
         assert_eq!(terminal.successor(), Some("exact-child-turn"));
         assert!(fixture.reserve(&mut fixture.open()).is_none());
     }
+
+    #[test]
+    fn a_single_successor_must_follow_the_exact_old_turn_without_a_gap() {
+        let old = "bbbbbbbb-1111-2222-3333-444444444444";
+        let human = "dddddddd-1111-2222-3333-444444444444";
+        let automatic = "cccccccc-1111-2222-3333-444444444444";
+        let row = |turn, ordinal| SqlRow {
+            columns: vec!["turn_id".into(), "rollout_ordinal".into()],
+            values: vec![text(turn), SqlValue::Integer(ordinal)],
+        };
+        assert_eq!(
+            adjacent_successor(&[row(old, 1)], old, 1),
+            Some(Successor::Pending)
+        );
+        assert_eq!(
+            adjacent_successor(&[row(old, 1), row(automatic, 2)], old, 1),
+            Some(Successor::Only(automatic.into()))
+        );
+        for ordinals in [[1, 2, 3], [1, 2, 2], [1, 1, 2]] {
+            let [a, b, c] = ordinals;
+            assert_eq!(
+                adjacent_successor(&[row(old, a), row(human, b), row(automatic, c)], old, 1),
+                Some(Successor::Conflict)
+            );
+        }
+        assert_eq!(
+            adjacent_successor(&[row(old, 1), row(automatic, 3)], old, 1),
+            Some(Successor::Conflict)
+        );
+        assert_eq!(adjacent_successor(&[row(automatic, 2)], old, 1), None);
+    }
 }
 
 pub(crate) fn exact_writers(
@@ -397,4 +460,29 @@ pub(crate) fn exact_writers(
         .iter()
         .map(|row| row.str("process_uuid").map(str::to_owned))
         .collect()
+}
+
+pub(crate) fn competing_submission(
+    home: &Path,
+    cut: &Cut,
+    turn: &str,
+    since: i64,
+    now: i64,
+) -> Option<bool> {
+    let rows = Winsqlite3::system()
+        .query(
+            &database(home, "logs_")?,
+            "SELECT 1 FROM logs WHERE thread_id=?1 AND ts BETWEEN ?2 AND ?3
+          AND target='codex_core::session::turn' AND instr(feedback_log_body,'submission.id=\"')>0
+          AND instr(feedback_log_body,?4)=0 AND instr(feedback_log_body,?5)=0 LIMIT 1",
+            &[
+                text(&cut.target.provider_thread),
+                SqlValue::Integer(since),
+                SqlValue::Integer(now),
+                text(&format!("submission.id=\"{}\"", cut.old_turn)),
+                text(&format!("submission.id=\"{turn}\"")),
+            ],
+        )
+        .ok()?;
+    Some(!rows.is_empty())
 }
