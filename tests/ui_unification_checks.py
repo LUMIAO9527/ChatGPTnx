@@ -17,6 +17,14 @@ add('usage/loading-retains-cached-platforms-and-trend','open=usage&scenario=usag
 add('usage/no-token-caption-bigger-chart','open=usage',"return !$('.usage-caption,.coverage')&&rect('.trend').height===54&&$('.usage-hero').children.length===2;")
 add('usage/section-heading-aligned-to-card-text','open=usage',"const title=$('.usage-accounts .section-title'),hero=rect('.usage-summary .usage-hero');return Math.abs(rect(title.querySelector('h3')).left-hero.left)<1&&Math.abs(rect(title).right-parseFloat(getComputedStyle(title).paddingRight)-hero.right)<1;")
 add('usage/statistics-progressive-no-extra-card','open=usage&email=work-01@example.com',"const y=rect('.usage-summary').toJSON();await NXPreview.refresh();return same(y,rect('.usage-summary'))&&!!$('.usage-account-details .metrics-row')&&document.querySelectorAll('.usage-body > .card').length===1;")
+add('usage/detail-cost-fits-beside-total','open=usage&email=work-01@example.com',"""
+const body=$('.personal-usage'), line=$('.usage-total-line');
+const total=line?.querySelector('.usage-total'), cost=line?.querySelector('.usage-cost');
+return !!total&&!!cost&&rect('#app').width===312&&cost.textContent.includes('API 折合 $')&&
+  body.scrollWidth===body.clientWidth&&cost.scrollWidth===cost.clientWidth&&
+  getComputedStyle(line).alignItems==='baseline'&&rect(total).right<rect(cost).left&&
+  rect(cost).top<rect(total).bottom&&Math.abs(rect(cost).right-rect(line).right)<1;
+""")
 add('settings/all-collapsed-rows-42','open=settings',"return [...document.querySelectorAll('.settings-list > *')].every(n=>rect(n).height===42)&&$('.sheet-body').scrollWidth===$('.sheet-body').clientWidth;")
 add('settings/appearance-and-material-each-fit-one-line','open=settings',"const n=$('[data-disclosure=appearance]');if(n.open)return false;n.querySelector('summary').click();await sleep(10);return ['appearance','window_material'].every((key,i)=>{const options=[...n.querySelectorAll('[data-key='+key+']')];return options.length===3-i&&options.every(b=>rect(b).height>0&&rect(b).height<=30)&&new Set(options.map(b=>rect(b).top)).size===1;});")
 add('settings/appearance-save-does-not-collapse','open=settings',"$('[data-disclosure=appearance] > summary').click();$('[data-key=appearance][data-value=dark]').click();await sleep(60);await NXPreview.refresh();return document.documentElement.dataset.appearance==='dark'&&$('[data-disclosure=appearance]').open&&$('[data-key=appearance][data-value=dark]').getAttribute('aria-pressed')==='true';")

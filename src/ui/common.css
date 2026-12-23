@@ -1198,6 +1198,12 @@ button.login-material-identity, .login-material-toggle { background:transparent;
 .usage-cost { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-height: 16px; }
 .usage-cost > span { white-space: nowrap; }
 .usage-cost { row-gap: 2px; }
+.usage-total-line { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.usage-total-line .usage-cost {
+  display: block; min-width: 0; min-height: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.usage-total-line .usage-cost > span + span { margin-inline-start: 5px; }
 .usage-unpriced { border: 1px solid var(--line); border-radius: 4px; padding: 0 3px; }
 .usage-breakdown { flex: none; margin-inline: 12px; border-top: 1px solid var(--line); }
 .usage-breakdown .metrics-row { margin: 0; padding: 9px 0 5px; background: transparent; }
