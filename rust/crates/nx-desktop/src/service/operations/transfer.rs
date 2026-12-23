@@ -1,4 +1,5 @@
 use super::*;
+use crate::panel_focus::BlurReason;
 use nx_vault::vault::{looks_like_secret, PutInput};
 fn parse(doc: &Json) -> Result<(String, Vec<u8>)> {
     if doc.get("auth_mode").is_some() && doc.str_at("auth_mode") != Some("chatgpt") {
@@ -147,6 +148,7 @@ impl Service {
         let mut out = ok();
         let mut accounts = s.read_accounts().map_err(|_| "accounts_unavailable")?;
         let choose = |kind: &str, name: &str| {
+            let _blur = self.blur_leases.acquire(BlurReason::NativeDialog);
             self.ports
                 .process
                 .choose_paths(kind, name)

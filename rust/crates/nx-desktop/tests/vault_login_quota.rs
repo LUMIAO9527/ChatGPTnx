@@ -1785,6 +1785,7 @@ fn login_retryable_status_codes_match_spec() {
 
 #[test]
 fn service_login_finish_records_result_and_projects_login_result() {
+    use nx_desktop::panel_focus::BlurReason;
     let dir = TestDir::new("service-login");
     let store = dir.store();
     store.ensure_layout().unwrap();
@@ -1805,6 +1806,7 @@ fn service_login_finish_records_result_and_projects_login_result() {
     let mut service = Service::with_ports(ports).with_store(store.clone());
     let started = service.add_start(&[Json::Null, Json::Bool(false)]);
     assert_eq!(started.bool_at("accepted"), Some(true));
+    assert!(service.blur_leases().holds(BlurReason::Login));
     let home = service.login_flow().unwrap().home().to_path_buf();
     fs::write(
         home.join("auth.json"),
@@ -1813,6 +1815,7 @@ fn service_login_finish_records_result_and_projects_login_result() {
     .unwrap();
     let result = service.add_finish();
     assert_eq!(result.str_at("email"), Some("service@example.com"));
+    assert!(!service.blur_leases().holds(BlurReason::Login));
     assert_eq!(result.bool_at("quota_ok"), Some(true));
     assert_eq!(result.bool_at("created"), Some(true));
     let data = service.get_data(false);

@@ -11,6 +11,7 @@
 
 use crate::assets;
 use crate::bridge::{self, Bridge, BRIDGE_ADAPTER_MARKER, MAX_REQUEST_BYTES};
+use crate::panel_focus::BlurLeases;
 use crate::service::{Service, SwitchNoticeSink};
 use nx_vault::json::Json;
 use std::fmt;
@@ -154,6 +155,12 @@ pub struct HostedDocument {
 /// Native WebView host boundary. Real Win32/WebView2 COM work lives behind
 /// this trait; tests and policy checks use a recording host.
 pub trait WebViewHost {
+    fn set_blur_leases(&mut self, _leases: BlurLeases) {}
+
+    fn panel_visible(&self) -> Option<bool> {
+        None
+    }
+
     fn switch_notice_sink(&self) -> Option<SwitchNoticeSink> {
         None
     }
@@ -435,6 +442,9 @@ pub struct WebViewRuntime<H: WebViewHost> {
 impl<H: WebViewHost> WebViewRuntime<H> {
     fn deliver(&mut self) -> Result<(), WebViewError> {
         for _ in 0..32 {
+            if let Some(visible) = self.host.panel_visible() {
+                self.bridge.service_mut().set_panel_focus_visible(visible);
+            }
             let Some(request) = self.host.take_message() else {
                 break;
             };
@@ -564,6 +574,8 @@ impl<H: WebViewHost> WebViewRuntime<H> {
             ));
         }
         validate_webview_config(config)?;
+        self.host
+            .set_blur_leases(self.bridge.service().blur_leases().clone());
         self.host.create(config)?;
         self.bridge
             .service_mut()
@@ -794,6 +806,7 @@ pub struct DynamicWebView2Host {
     #[cfg(windows)]
     panel: Option<native::Panel>,
     profile: Option<PathBuf>,
+    blur_leases: BlurLeases,
 }
 
 impl Default for DynamicWebView2Host {
@@ -810,6 +823,7 @@ impl DynamicWebView2Host {
             loader,
             probe,
             profile: None,
+            blur_leases: BlurLeases::default(),
             #[cfg(windows)]
             panel: None,
         }
@@ -822,6 +836,7 @@ impl DynamicWebView2Host {
             loader,
             probe,
             profile: None,
+            blur_leases: BlurLeases::default(),
             #[cfg(windows)]
             panel: None,
         }
@@ -842,6 +857,15 @@ impl DynamicWebView2Host {
 }
 
 impl WebViewHost for DynamicWebView2Host {
+    fn set_blur_leases(&mut self, leases: BlurLeases) {
+        self.blur_leases = leases;
+    }
+
+    #[cfg(windows)]
+    fn panel_visible(&self) -> Option<bool> {
+        self.panel.as_ref().map(native::Panel::visible)
+    }
+
     #[cfg(windows)]
     fn switch_notice_sink(&self) -> Option<SwitchNoticeSink> {
         self.panel.as_ref().map(|panel| panel.switch_notice_sink())
@@ -862,7 +886,12 @@ impl WebViewHost for DynamicWebView2Host {
             let dir = self.profile.as_deref().ok_or_else(|| {
                 WebViewError::webview2_unavailable("Missing private panel directory")
             })?;
-            self.panel = Some(native::Panel::new(self.loader_name(), dir, config)?);
+            self.panel = Some(native::Panel::new(
+                self.loader_name(),
+                dir,
+                config,
+                self.blur_leases.clone(),
+            )?);
             Ok(())
         }
         #[cfg(not(windows))]

@@ -17,6 +17,7 @@ pub mod legacy_profile;
 pub mod lifecycle;
 pub mod login;
 pub mod orca_read;
+pub mod panel_focus;
 pub mod ports;
 pub mod quota_net;
 pub mod resume_dispatch;

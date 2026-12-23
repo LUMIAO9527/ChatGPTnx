@@ -8,6 +8,7 @@ use super::{
     MAX_REQUEST_BYTES, SYNTHETIC_ORIGIN, SYNTHETIC_URL,
 };
 use crate::{
+    panel_focus::BlurLeases,
     service::{Service, SwitchNotice},
     shell::PanelView,
 };
@@ -137,10 +138,17 @@ pub(super) struct Panel {
     _sta: Apartment,
 }
 impl Panel {
-    pub fn new(name: &str, dir: &Path, config: &WebViewConfig) -> Result<Self> {
+    pub fn new(
+        name: &str,
+        dir: &Path,
+        config: &WebViewConfig,
+        blur_leases: BlurLeases,
+    ) -> Result<Self> {
         let sta = Apartment::new()?;
-        let mut window = Window::new()?;
-        window.visible = !config.hidden;
+        let mut window = Window::new(blur_leases)?;
+        if !config.hidden {
+            window.show();
+        }
         let (module, env) = environment(name, dir)?;
         let env10 = env.query(iid(0xee0eb9df_6f12_46ce_b53f_3f47b9c928e0))?;
         let options = env10.object(20)?;
@@ -315,7 +323,10 @@ impl Panel {
         if method == "get_data" && result.get("accounts").and_then(|a| a.as_array()).is_some() {
             self.delivered = true
         }
-        if method == "hide" && result.bool_at("ok") == Some(true) {
+        if method == "hide"
+            && result.bool_at("ok") == Some(true)
+            && result.bool_at("applied") != Some(false)
+        {
             self.window.hide();
             self.notify_visibility(false)?;
         }
@@ -324,9 +335,6 @@ impl Panel {
             self.appearance = Some((theme == "dark", material == "glass"));
             self.bounds()?;
         }
-        let guard = service.focus_guard();
-        self.window.pinned =
-            guard.add_account_open || guard.credentials_expanded || guard.remote_open;
         if let Some(view) = PanelView::parse(service.view()) {
             if view != self.window.view {
                 self.window.view = view;
@@ -346,15 +354,15 @@ impl Panel {
         }
         Ok(())
     }
+    pub fn visible(&self) -> bool {
+        self.visible
+    }
     pub fn notify(&mut self, message: &str) -> bool {
         self.window.notify(message)
     }
     pub fn switch_notice_sink(&self) -> crate::service::SwitchNoticeSink {
         SWITCH_VIEW.with(|view| *view.borrow_mut() = Rc::downgrade(&self.view));
-        std::sync::Arc::new(|notice| {
-            super::window::on_switch_notice(notice);
-            post_switch_notice(notice);
-        })
+        std::sync::Arc::new(post_switch_notice)
     }
     pub fn pump(&mut self) -> Result<bool> {
         if !self.window.update() {

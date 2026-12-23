@@ -30,8 +30,9 @@
     useExistingBrowser:false,
     loginBrowserMenuOpen:false,
     binding:null};
-  let connected = false, bridgeError = '', acting = false, nativeDialog = false, previousFocus = null, previousFocusKey = null, freshSignature = '', pollTimer = null, panelVisible = !!config.demo;
-  let addAccountOpen = false, credentialsExpanded = false, remoteOpen = false, focusGuardRevision = 0;
+  let connected = false, bridgeError = '', acting = false, previousFocus = null, previousFocusKey = null, freshSignature = '', pollTimer = null, panelVisible = !!config.demo;
+  let focusFlags=[], focusGuardRevision=0, statementDialog=null, folderPickerPending=false, activeEditor=null;
+  const browserDialogs=new Set();
   const app = $('#app');
   app.innerHTML = '<main id="home"></main><section id="sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden></section><div id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>';
   const home = $('#home'), sheet = $('#sheet');
@@ -130,7 +131,6 @@
       switchNoticeTimer=setTimeout(advanceSwitchNotice,next.active?350:pendingSwitchNotices.length?650:3000);
     }else if(!switchNotice?.active){
       switchNotice=null;
-      if(panelVisible)hideOnBlur();
     }
     paintNotifications();
   }
@@ -291,10 +291,7 @@
     if (config.demo) return window.NXDemo.call(method,...args);
     const bridge=window.pywebview?.api;
     if (typeof bridge?.[method]!=='function') throw new Error('本地接口尚未就绪或版本不匹配');
-    const opensDialog=['backup_choose','backup_export','authenticator_choose','mfa_choose','credential_import_choose',
-      'account_export_credential','account_save_login','account_import_credential'].includes(method);
-    if(opensDialog)nativeDialog=true;
-    try{return await bridge[method](...args);}finally{if(opensDialog)nativeDialog=false;}
+    return bridge[method](...args);
   }
   function setSize(view) {
     const size=config.sizes[view] || config.sizes.home;
@@ -390,18 +387,58 @@
     if(binding?.pending)api('mfa_cancel',{email:binding.email,token:binding.pending.token}).catch(()=>{});
   }
   function syncPanelFocusGuard() {
+    if(statementDialog&&!statementDialog.input.isConnected){
+      browserDialogs.delete(statementDialog.token);
+      statementDialog=null;
+    }
     const details=sheet.querySelector('#vault-details');
     const sheetVisible=panelVisible&&!sheet.hidden;
     const addOpen=sheetVisible&&ui.page==='add';
     const expanded=sheetVisible&&!!details&&!details.closest('[hidden]');
     const remote=sheetVisible&&['remote','connection'].includes(ui.page);
-    if(addOpen===addAccountOpen&&expanded===credentialsExpanded&&remote===remoteOpen)return;
-    const newlyExpanded=expanded&&!credentialsExpanded;
-    addAccountOpen=addOpen;
-    credentialsExpanded=expanded;
-    remoteOpen=remote;
-    if(!config.demo)api('set_panel_focus_guard',addOpen,expanded,++focusGuardRevision,remote).catch(()=>{});
+    const modal=sheetVisible&&(['confirm','remove','reauth','data-export','data-import','account-transfer',
+      'account-fill','credential-import','credential-fill','uninstall'].includes(ui.page)||!!(ui.providerForm||ui.providerConfirm||ui.binding||ui.resumeClearConfirm||resetConfirmation)||
+      Boolean(activeEditor?.isConnected&&!activeEditor.closest('[hidden]')));
+    const flags=[addOpen,expanded,remote,modal,panelVisible&&browserDialogs.size>0];
+    if(flags.every((value,index)=>value===focusFlags[index]))return;
+    const newlyExpanded=expanded&&!focusFlags[1];
+    focusFlags=flags;
+    const revision=++focusGuardRevision;
     if(newlyExpanded)poll(true);
+    if(!config.demo){
+      return api('set_panel_focus_guard',addOpen,expanded,revision,remote,modal,flags[4]).then(result=>{
+        if(result?.ok===false)throw result;
+      }).catch(error=>{
+        if(focusGuardRevision===revision)focusFlags=[];
+        throw error;
+      });
+    }
+  }
+  const publishPanelFocus=()=>syncPanelFocusGuard()?.catch(()=>{});
+  app.addEventListener('focusin',event=>{
+    activeEditor=event.target.matches('input:not([type=checkbox],[type=radio],[type=file]),textarea,select,[contenteditable=true]')?event.target:null;
+    publishPanelFocus();
+  });
+  function closeStatementDialog(){
+    if(!statementDialog)return;
+    browserDialogs.delete(statementDialog.token);
+    statementDialog=null;
+    publishPanelFocus();
+  }
+
+  async function confirmInPanel(text){
+    const token=Symbol();
+    browserDialogs.add(token);
+    try{
+      await syncPanelFocusGuard();
+      return window.confirm(text);
+    }catch(error){
+      notifyFailure(error,'无法打开确认窗口');
+      return false;
+    }finally{
+      browserDialogs.delete(token);
+      publishPanelFocus();
+    }
   }
   function revealCredentialActions(selector,isActive) {
     const reveal=()=>{
@@ -504,7 +541,7 @@
     resetConfirmation=null;ui.resumeClearConfirm=false;
     feedback.clear();clearNotification();navigation.invalidate();ui.recording=null;
     ui.vaultExpanded.clear();ui.vaultDraft='';ui.page=null;ui.email=null;ui.history=[];sheet.hidden=true;home.inert=false;
-    syncPanelFocusGuard();
+    publishPanelFocus();
     setSize('home');renderHome();
     restoreFocus(home,previousFocusKey);
     if(!home.contains(document.activeElement))home.querySelector('button')?.focus({preventScroll:true});
@@ -793,7 +830,7 @@
     if (outgoing?.isConnected && outgoing.dataset.active==='false')
       window.NXRemote.fadeOut(outgoing,content);
 
-    syncPanelFocusGuard();
+    publishPanelFocus();
     if(window.NXDataTransfer?.busy(ui.page))sheet.querySelector('.sheet-head [data-action="back"]').disabled=true;
     if(!preserve){const body=sheet.querySelector('.sheet-body');if(body)body.scrollTop=0;}
     if(preserve)for(const saved of oldFields){const node=document.getElementById(saved.id);if(node&&sheet.contains(node)){if(node!==saved.node)node.replaceWith(saved.node);const live=saved.node;live.value=saved.value;if(saved.invalid)live.setAttribute('aria-invalid',saved.invalid);if(saved.focused){live.focus({preventScroll:true});try{live.setSelectionRange(saved.start,saved.end);}catch{}}}}
@@ -1070,7 +1107,7 @@
   app.addEventListener('change',async event=>{
     if(event.target.id==='provider-choice'){updateProviderFields(event.target.form);return;}
     if(!event.target.matches('[data-provider-statement]'))return;
-    nativeDialog=false;
+    closeStatementDialog();
     const file=event.target.files[0],account=ui.scope,ticket=navigation.ticket();
     event.target.value='';
     if(!file)return;
@@ -1083,11 +1120,24 @@
       if(navigation.current(ticket)){ui.providerSavings={account,result};renderSheet(true);}
     }catch{if(navigation.current(ticket))notify('无法导入账期，请检查 JSON 文件',{tone:'error'});}
   });
-  app.addEventListener('click',event=>{
-    if(event.target.matches('[data-provider-statement]'))nativeDialog=true;
+  app.addEventListener('click',async event=>{
+    const input=event.target;
+    if(config.demo||!input.matches('[data-provider-statement]'))return;
+    event.preventDefault();
+    if(statementDialog)return;
+    const token=Symbol();
+    statementDialog={input,token};
+    browserDialogs.add(token);
+    try{
+      await syncPanelFocusGuard();
+      if(statementDialog?.token===token&&input.isConnected)input.showPicker();
+    }catch{
+      if(statementDialog?.token===token)closeStatementDialog();
+      notify('无法打开文件选择器',{tone:'error'});
+    }
   });
   app.addEventListener('cancel',event=>{
-    if(event.target.matches('[data-provider-statement]'))nativeDialog=false;
+    if(event.target.matches('[data-provider-statement]'))closeStatementDialog();
   },true);
   async function openResumeDetails() {
     let ticket=navigation.ticket();
@@ -1170,7 +1220,7 @@
   function paintResumeClearControl() {
     for(const slot of sheet.querySelectorAll('.resume-inline-clear-slot'))
       patchHTML(slot,window.NXSettingsContent.resumeClearControl(viewContext()));
-    feedback.paint();
+    feedback.paint();publishPanelFocus();
   }
   function cancelResumeClear() {
     if(!ui.resumeClearConfirm)return false;
@@ -1293,7 +1343,7 @@
         disclose(()=>{const set=ui.resumeExpanded;if(set.has(val))set.clear();else {set.clear();set.add(val);}renderSheet();});break;}
       case 'open-resume-task':await run('open_resume_task',val);break;
       case 'ack-resume-task':
-        if(window.confirm('请先核对原任务和排队消息。确认这条接续从未发送？确认将记入日志，之后仍需手动重试。'))
+        if(await confirmInPanel('请先核对原任务和排队消息。确认这条接续从未发送？确认将记入日志，之后仍需手动重试。'))
           await run('retry_resume_task',b.dataset.revision,val,true);
         break;
       case 'retry-resume-task':await run('retry_resume_task',b.dataset.revision,val);break;
@@ -1524,13 +1574,13 @@
       case 'add':show('add');break;
       case 'adopt':await run('adopt_current');break;
       case 'location-browse':{
-        if(nativeDialog)break;
-        nativeDialog=true;
+        if(folderPickerPending)break;
+        folderPickerPending=true;
         try{
           const picked=await api('choose_program_folder');
           if(picked?.ok&&picked.path){ui.locationTarget=picked.path;render();}
           else if(picked&&picked.ok===false)notifyFailure(picked,'文件夹选择失败');
-        }finally{nativeDialog=false;}
+        }finally{folderPickerPending=false;}
         break;}
       case 'location-keep':await run('keep_current_location');break;
       case 'location-install':{
@@ -1659,10 +1709,6 @@
     if(e.key==='Escape'){e.preventDefault();if(ui.page)back();else api('hide').catch(()=>{});}
     if(e.key==='Tab'&&ui.page&&sheet.getAttribute('aria-modal')==='true'){const items=[...sheet.querySelectorAll('button:not(:disabled),input,textarea,summary,[tabindex="0"]')].filter(n=>n.offsetParent!==null&&!n.closest('[inert]'));if(!items.length)return;const first=items[0],last=items.at(-1);if(e.shiftKey&&(document.activeElement===first||document.activeElement.id==='sheet-title')){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}
   });
-  function hideOnBlur(){
-    if(!config.demo&&!acting&&!switchNotice&&ui.page!=='add'&&!remoteOpen&&!credentialsExpanded&&!nativeDialog&&!data.login&&!data.adding&&!data.reauth&&!data.operation&&!document.hasFocus())api('hide','blur').catch(()=>{});
-  }
-  window.addEventListener('blur',hideOnBlur);
   function refreshVerifierCountdown() {
     if(panelVisible&&!window.NXVault.updateCountdown(sheet))poll(true);
   }
@@ -1688,7 +1734,7 @@
   window.nxOpenUninstall=()=>{panelVisible=true;window.NXDataTransfer.handle({dataset:{action:"uninstall-open"}},{...viewContext(),show,back,render:()=>renderSheet()});poll();};
   window.nxOpenUpdate=()=>{panelVisible=true;show('update');poll();};
   window.nxShown=()=>{panelVisible=true;workflowResume=true;closeSheet(false);setSize('home');poll();};
-  window.nxHidden=()=>{clearCredentialForms();resetLoginBrowser();ui.vaultReveal=null;ui.vaultDraft='';window.NXDataTransfer?.hidden(ui.page,{api});if(ui.page==='remote')window.NXRemote.leave(api);window.NXMotion?.stop();panelVisible=false;syncPanelFocusGuard();resetConfirmation=null;ui.resumeClearConfirm=false;clearTimeout(pollTimer);pollTimer=null;};
+  window.nxHidden=()=>{clearCredentialForms();resetLoginBrowser();ui.vaultReveal=null;ui.vaultDraft='';window.NXDataTransfer?.hidden(ui.page,{api});if(ui.page==='remote')window.NXRemote.leave(api);window.NXMotion?.stop();panelVisible=false;closeStatementDialog();publishPanelFocus();resetConfirmation=null;ui.resumeClearConfirm=false;clearTimeout(pollTimer);pollTimer=null;};
   window.addEventListener('pywebviewready',poll);
   window.addEventListener('resize',()=>{window.NXMotion?.stop();if(config.demo)setSize(ui.page?'workspace':'home');});
   setInterval(()=>{

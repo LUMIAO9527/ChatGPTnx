@@ -1,9 +1,13 @@
 //! Win32 messages are collected first. WebView and service calls happen
 //! outside the window procedure so nested COM message loops cannot reenter them.
 use super::com::*;
-use crate::shell::{self, PanelView, TrayController, Win32TrayPort};
+use crate::panel_focus::{BlurLeases, BlurReason};
+use crate::shell::{
+    self, FocusGuardController, GuardObservation, HideReason, PanelView, TrayController,
+    Win32TrayPort,
+};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ptr::null_mut,
     time::{Duration, Instant},
 };
@@ -90,7 +94,8 @@ extern "system" {
 thread_local! {
  static ACTION:Cell<u32>=const{Cell::new(0)};
  static RESTART:Cell<u32>=const{Cell::new(0)};
- static SWITCH_WAIT:Cell<bool>=const{Cell::new(false)};
+ static PANEL_BLUR:RefCell<BlurLeases>=RefCell::new(BlurLeases::default());
+ static BLUR_REVISION:Cell<u64>=const{Cell::new(0)};
  static POWER:Cell<Option<bool>>=const{Cell::new(None)};
  static PANEL_OPENED:Cell<bool>=const{Cell::new(false)};
 }
@@ -129,44 +134,46 @@ extern "system" fn procedure(h: Ptr, m: u32, w: usize, l: isize) -> isize {
             ACTION.set(ACTION.get() | RESTYLE);
             return unsafe { DefWindowProcW(h, m, w, l) };
         }
-        0x06 if w & 0xffff == 0 => BLUR,
+        0x06 if w & 0xffff == 0 => PANEL_BLUR.with(|leases| {
+            let leases = leases.borrow();
+            if leases.suppressed() {
+                0
+            } else {
+                BLUR_REVISION.set(leases.revision());
+                BLUR
+            }
+        }),
         _ if m != 0 && m == RESTART.get() => READD,
         _ => return unsafe { DefWindowProcW(h, m, w, l) },
     };
     ACTION.set(ACTION.get() | action);
     0
 }
+
+#[test]
+fn blur_leases_gate_native_activation_events() {
+    let leases = BlurLeases::default();
+    PANEL_BLUR.with(|panel| *panel.borrow_mut() = leases.clone());
+    let remote = leases.acquire(BlurReason::Remote);
+    let switch = leases.acquire(BlurReason::Switch);
+    procedure(null_mut(), 0x06, 0, 0);
+    assert_eq!(ACTION.replace(0), 0);
+    drop(switch);
+    procedure(null_mut(), 0x06, 0, 0);
+    assert_eq!(ACTION.replace(0), 0);
+    drop(remote);
+    procedure(null_mut(), 0x06, 0, 0);
+    assert_eq!(ACTION.replace(0), BLUR);
+    assert_eq!(BLUR_REVISION.get(), leases.revision());
+    PANEL_BLUR.with(|panel| *panel.borrow_mut() = BlurLeases::default());
+}
 thread_local! {static HOTKEY:std::cell::Cell<Option<i32>>=const{std::cell::Cell::new(None)};}
 pub(super) fn take_hotkey() -> Option<i32> {
     HOTKEY.take()
 }
 
-pub(super) fn on_switch_notice(notice: crate::service::SwitchNotice) {
-    use crate::service::SwitchNotice;
-    match notice {
-        SwitchNotice::Switching | SwitchNotice::Relaying => SWITCH_WAIT.set(true),
-        SwitchNotice::Switched | SwitchNotice::AlreadyCurrent | SwitchNotice::Failed(_) => {
-            if SWITCH_WAIT.replace(false) {
-                // Restarting ChatGPT can move focus before the panel shows the result.
-                ACTION.set(ACTION.get() & !BLUR);
-            }
-        }
-        _ => {}
-    }
-}
-
-#[test]
-fn switch_notice_keeps_the_panel_through_client_restart_blur() {
-    use crate::service::SwitchNotice;
-    on_switch_notice(SwitchNotice::Relaying);
-    ACTION.set(BLUR | CLOSE);
-    on_switch_notice(SwitchNotice::Switched);
-    assert_eq!(ACTION.replace(0), CLOSE);
-    assert!(!SWITCH_WAIT.get());
-}
-
 pub(super) fn wait_for_desktop(interval: Duration) {
-    if !SWITCH_WAIT.get() {
+    if !PANEL_BLUR.with(|leases| leases.borrow().holds(BlurReason::Switch)) {
         std::thread::sleep(interval);
         return;
     }
@@ -213,14 +220,15 @@ pub(super) struct Window {
     retry: Instant,
     fallback_shown: bool,
     pub view: PanelView,
-    pub pinned: bool,
+    blur_leases: BlurLeases,
+    focus: FocusGuardController,
     pub visible: bool,
     pub restyle: bool,
     edges: super::corners::Edges,
     _network_changes: Option<crate::service::NetworkChanges>,
 }
 impl Window {
-    pub fn new() -> Result<Self> {
+    pub fn new(blur_leases: BlurLeases) -> Result<Self> {
         let name = wide(if cfg!(test) {
             "ChatGPTnxIsolatedTestPanel"
         } else {
@@ -266,6 +274,7 @@ impl Window {
                 return Err(error("Cannot create panel"));
             }
             let tray = TrayController::new(Win32TrayPort, hwnd as isize, 1, "ChatGPTnx");
+            PANEL_BLUR.with(|panel| *panel.borrow_mut() = blur_leases.clone());
             Ok(Self {
                 hwnd,
                 module,
@@ -274,7 +283,8 @@ impl Window {
                 retry: Instant::now(),
                 fallback_shown: false,
                 view: PanelView::Home,
-                pinned: false,
+                focus: FocusGuardController::with_blur_leases(blur_leases.clone()),
+                blur_leases,
                 visible: false,
                 restyle: false,
                 edges: Default::default(),
@@ -333,16 +343,30 @@ impl Window {
         self.edges.check(visible);
     }
     pub fn hide(&mut self) {
+        self.focus.hide(HideReason::User);
         self.edges.visible(false);
         self.visible = false;
         unsafe {
             ShowWindow(self.hwnd, 0);
         }
     }
+
+    pub fn show(&mut self) {
+        self.focus.show(shell::observation_now_ms());
+        self.visible = true;
+    }
     fn tray_menu(&self) -> u32 {
+        let pinned = [
+            BlurReason::AddAccount,
+            BlurReason::Credentials,
+            BlurReason::Remote,
+        ]
+        .into_iter()
+        .any(|reason| self.blur_leases.holds(reason));
         let Some(point) = shell::win32::cursor_pos() else {
             return OPEN;
         };
+        let _blur = self.blur_leases.acquire(BlurReason::NativeDialog);
         // TrackPopupMenu runs a nested message loop, outside the window procedure.
         // Return a command instead of invoking the service reentrantly.
         unsafe {
@@ -353,7 +377,7 @@ impl Window {
             let ok = AppendMenuW(menu, 0, 1, wide("打开 ChatGPTnx").as_ptr()) != 0
                 && AppendMenuW(
                     menu,
-                    if self.pinned { 1 } else { 0 },
+                    if pinned { 1 } else { 0 },
                     2,
                     wide("退出 ChatGPTnx").as_ptr(),
                 ) != 0;
@@ -367,7 +391,7 @@ impl Window {
             PostMessageW(self.hwnd, 0, 0, 0);
             match id {
                 1 => OPEN,
-                2 if !self.pinned => STOP,
+                2 if !pinned => STOP,
                 _ => 0,
             }
         }
@@ -404,15 +428,22 @@ impl Window {
         let fallback = !self.tray.registered() && !self.fallback_shown;
         self.fallback_shown |= fallback;
         if actions & OPEN != 0 || toggle && !showing || fallback && !showing {
-            self.visible = true;
-        } else if actions & CLOSE != 0
-            || toggle
-            || actions & BLUR != 0
-                && !self.pinned
-                && shell::win32::foreground_window() != self.hwnd
-                && !shell::observe_tray(self.hwnd as isize, 1).is_some_and(|o| o.cursor_over_tray)
-        {
+            self.show();
+        } else if actions & CLOSE != 0 || toggle {
             self.hide();
+        } else if actions & BLUR != 0 || self.focus.pending_hide().is_some() {
+            let observation =
+                shell::observe_tray(self.hwnd as isize, 1).unwrap_or_else(|| GuardObservation {
+                    now_ms: shell::observation_now_ms(),
+                    foreground_is_ours: shell::win32::foreground_window() == self.hwnd,
+                    ..Default::default()
+                });
+            if actions & BLUR != 0 && BLUR_REVISION.get() == self.blur_leases.revision() {
+                self.focus.arm_blur(&observation);
+            }
+            if self.focus.confirm_hide(&observation) {
+                self.hide();
+            }
         }
         true
     }
@@ -429,6 +460,7 @@ impl Window {
 }
 impl Drop for Window {
     fn drop(&mut self) {
+        PANEL_BLUR.with(|panel| *panel.borrow_mut() = BlurLeases::default());
         if self.tray.registered() {
             self.tray.destroy();
         }

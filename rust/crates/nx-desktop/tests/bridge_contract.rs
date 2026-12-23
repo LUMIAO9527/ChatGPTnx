@@ -880,6 +880,11 @@ fn window_commands_validate_enums_and_focus_guard_is_monotonic() {
 
     let hidden = call_result(&mut bridge, "hide", vec![Json::from("blur")]);
     assert_eq!(hidden.get("ok").and_then(Json::as_bool), Some(true));
+    assert_eq!(hidden.bool_at("applied"), Some(false));
+    assert_eq!(bridge.service().hidden_reason(), None);
+    bridge.begin_navigation();
+    let hidden = call_result(&mut bridge, "hide", vec![Json::from("blur")]);
+    assert_eq!(hidden.get("ok").and_then(Json::as_bool), Some(true));
     assert_eq!(bridge.service().hidden_reason(), Some("blur"));
     let quit = call_result(&mut bridge, "quit", vec![]);
     assert_eq!(quit.get("ok").and_then(Json::as_bool), Some(true));

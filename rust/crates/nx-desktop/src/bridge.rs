@@ -525,6 +525,8 @@ pub const METHODS: &[MethodSpec] = &[
             req_bool("credentials_expanded"),
             req_int("revision"),
             opt_bool("remote_open", false),
+            opt_bool("modal_open", false),
+            opt_bool("browser_dialog", false),
         ],
     },
     MethodSpec {
@@ -876,6 +878,7 @@ impl Bridge {
     /// Advance the navigation generation; all older in-flight documents are
     /// rejected from this point on.
     pub fn begin_navigation(&mut self) -> u64 {
+        self.service.reset_panel_focus();
         self.navigation_generation = self.navigation_generation.wrapping_add(1);
         self.navigation_generation
     }

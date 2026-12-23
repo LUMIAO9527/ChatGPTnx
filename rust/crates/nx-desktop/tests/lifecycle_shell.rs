@@ -8,6 +8,7 @@ use nx_desktop::lifecycle::{
     self, AcquireOutcome, CliOptions, DuplicateAction, Environment, FileId, FileIdentitySource,
     LocationDecision, LocationIssue, LockAttempt, OnceStatus, RetryClock, SingleInstancePort,
 };
+use nx_desktop::panel_focus::{BlurLeases, BlurReason};
 use nx_desktop::service::Service;
 use nx_desktop::shell::{
     self, Appearance, AppearanceError, CloseAction, FocusGuardController, GuardObservation,
@@ -1043,7 +1044,8 @@ fn tray_registration_taskbar_readd_menu_and_callbacks() {
 
 #[test]
 fn focus_guard_150ms_race_and_protection() {
-    let mut guard = FocusGuardController::new();
+    let leases = BlurLeases::default();
+    let mut guard = FocusGuardController::with_blur_leases(leases.clone());
     assert!(!guard.visible());
     guard.show(0);
     assert!(guard.visible());
@@ -1097,21 +1099,24 @@ fn focus_guard_150ms_race_and_protection() {
     assert!(guard.visible());
 
     // Switching, login, dialog and setup are protected at arm and confirm.
-    for mutate in [
-        |observation: &mut GuardObservation| observation.switching = true,
-        |observation: &mut GuardObservation| observation.login_active = true,
-        |observation: &mut GuardObservation| observation.dialog_open = true,
-        |observation: &mut GuardObservation| observation.setup_active = true,
+    for reason in [
+        BlurReason::Switch,
+        BlurReason::Login,
+        BlurReason::NativeDialog,
+        BlurReason::Setup,
     ] {
         guard.show(5_000);
-        let mut protected = obs(5_000);
-        mutate(&mut protected);
-        assert!(!guard.arm_blur(&protected));
+        let lease = leases.acquire(reason);
+        assert!(!guard.arm_blur(&obs(5_000)));
         assert!(guard.pending_hide().is_none());
+        drop(lease);
         assert!(guard.arm_blur(&obs(5_000)));
-        let mut confirm = obs(5_200);
-        mutate(&mut confirm);
-        assert!(!guard.confirm_hide(&confirm));
+        let lease = leases.acquire(reason);
+        assert!(!guard.confirm_hide(&obs(5_200)));
+        drop(lease);
+        assert!(guard.arm_blur(&obs(5_300)));
+        drop(leases.acquire(reason));
+        assert!(!guard.confirm_hide(&obs(5_500)));
         assert!(guard.visible());
     }
 
@@ -1151,12 +1156,12 @@ fn focus_guard_150ms_race_and_protection() {
 
     // Setup ignores automatic hides; explicit user hide also defers to close guard.
     guard.show(8_000);
-    let mut setup = obs(8_000);
-    setup.setup_active = true;
-    assert!(!guard.request_hide(HideReason::Blur, &setup));
-    assert!(!guard.request_hide(HideReason::User, &setup));
+    let setup = leases.acquire(BlurReason::Setup);
+    assert!(!guard.request_hide(HideReason::Blur));
+    assert!(!guard.request_hide(HideReason::User));
     assert!(guard.visible());
-    assert!(guard.request_hide(HideReason::User, &obs(8_000)));
+    drop(setup);
+    assert!(guard.request_hide(HideReason::User));
     assert!(!guard.visible());
     // Tray left-click toggles visibility.
     assert!(guard.toggle(&obs(9_000)));

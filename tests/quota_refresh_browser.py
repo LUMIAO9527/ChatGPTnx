@@ -12,6 +12,43 @@ from browser_session import browser_session
 from build import panel
 
 
+def check_focus_reasons(browser):
+    page = browser.new_page(viewport={'width': 480, 'height': 650}, reduced_motion='reduce')
+    errors = []
+    page.on('pageerror', lambda error: errors.append(error.stack))
+    try:
+        html = panel(demo=False).replace('<head>', '''<head><script>
+          window.focusCalls=[];
+          const account={email:'work@example.invalid',plan:'plus',windows:[],ok:true};
+          window.pywebview={api:new Proxy({}, {get:(_,method)=>async(...args)=>{
+            if(method==='get_data')return {accounts:[account],current:account.email,settings:{appearance:'light'}};
+            if(method==='remote_connection')return {enabled:false,devices:[],pair:null};
+            if(method==='set_panel_focus_guard')focusCalls.push(args);
+            return {ok:true};
+          }})};
+        </script>''', 1)
+        page.set_content(html)
+        page.evaluate('nxShown()')
+        page.locator('#home [data-action=remote]').click()
+        page.wait_for_function('focusCalls.at(-1)?.[3]===true')
+        page.keyboard.press('Escape')
+        page.wait_for_function('focusCalls.at(-1)?.[3]===false')
+        page.get_by_role('button', name='查看全部账号额度').click()
+        page.locator('[data-action=provider-form]').click()
+        page.wait_for_function('focusCalls.at(-1)?.[4]===true')
+        page.locator('#provider-account').focus()
+        page.locator('[data-action=provider-form]').click()
+        page.wait_for_function('focusCalls.at(-1)?.[4]===false')
+        page.keyboard.press('Escape')
+        page.locator('#home [data-action=add]').click()
+        page.wait_for_function('focusCalls.at(-1)?.[0]===true')
+        page.evaluate('nxHidden()')
+        page.wait_for_function('focusCalls.at(-1)?.every((value,index)=>index===2||value===false)')
+        assert not errors, errors
+    finally:
+        page.close()
+
+
 def check(browser, theme, output):
     page = browser.new_page(viewport={'width': 480, 'height': 650},
                             color_scheme=theme, reduced_motion='reduce')
@@ -214,6 +251,8 @@ if __name__ == '__main__':
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     with browser_session(args.browser) as browser:
+        check_focus_reasons(browser)
+        print('panel focus reasons passed')
         for appearance in ('light', 'dark'):
             check(browser, appearance, args.output)
             print(f'{appearance} quota refresh checks passed')

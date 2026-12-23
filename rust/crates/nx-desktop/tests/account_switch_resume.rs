@@ -1750,6 +1750,7 @@ fn service_switch_wiring_pauses_flags_and_blocks_after_failure() {
 #[test]
 fn switch_notice_and_panel_result_use_the_same_transaction() {
     use nx_desktop::account_switch::SwitchStage;
+    use nx_desktop::panel_focus::BlurReason;
     use nx_desktop::service::{SwitchNotice, SwitchNoticeSink};
     use nx_desktop::webview_host::{
         DocumentKind, HostedDocument, IncomingWebMessage, WebViewConfig, WebViewError, WebViewHost,
@@ -1785,6 +1786,7 @@ fn switch_notice_and_panel_result_use_the_same_transaction() {
         ..Ports::headless()
     })
     .with_store(fixture.store.clone());
+    let blur_leases = service.blur_leases().clone();
     let notices = Arc::new(Mutex::new(Vec::new()));
     let mut runtime = WebViewRuntime::new(RecordingHost(notices.clone()), service);
     runtime.create(&WebViewConfig::default()).unwrap();
@@ -1812,8 +1814,15 @@ fn switch_notice_and_panel_result_use_the_same_transaction() {
             .cloned()
             .expect("bridge result")
     };
+    request(
+        "set_panel_focus_guard",
+        vec![false.into(), false.into(), 1.into(), true.into()],
+    );
+    assert!(blur_leases.holds(BlurReason::Remote));
     let result = request("switch", vec!["b@example.com".into()]);
     assert_eq!(result.bool_at("committed"), Some(true), "{result:?}");
+    assert!(!blur_leases.holds(BlurReason::Switch));
+    assert!(blur_leases.suppressed());
     assert_eq!(
         request("get_data", vec![false.into()])
             .get("last_result")
@@ -1843,6 +1852,13 @@ fn switch_notice_and_panel_result_use_the_same_transaction() {
     process.push_start_result(false);
     let failed = request("switch", vec!["a@example.com".into()]);
     assert_eq!(failed.bool_at("ok"), Some(false));
+    assert!(!blur_leases.holds(BlurReason::Switch));
+    assert!(blur_leases.holds(BlurReason::Remote));
+    request(
+        "set_panel_focus_guard",
+        vec![false.into(), false.into(), 2.into(), false.into()],
+    );
+    assert!(!blur_leases.suppressed());
     let failure = *notices.lock().unwrap().last().unwrap();
     assert!(notices
         .lock()

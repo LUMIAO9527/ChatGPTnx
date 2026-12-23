@@ -7,7 +7,10 @@
 //! implementations live at the bottom behind the same small traits.
 
 use crate::ports::{Clock, SystemClock};
-use crate::service::FocusGuard;
+use crate::{
+    panel_focus::{BlurLease, BlurLeases, BlurReason},
+    service::FocusGuard,
+};
 use std::fmt;
 use std::path::Path;
 
@@ -729,6 +732,7 @@ pub struct PendingHide {
     pub revision: i64,
     pub display_generation: u64,
     pub due_ms: u64,
+    lease_revision: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -736,10 +740,6 @@ pub struct GuardObservation {
     pub now_ms: u64,
     pub cursor_over_tray: bool,
     pub foreground_is_ours: bool,
-    pub switching: bool,
-    pub login_active: bool,
-    pub setup_active: bool,
-    pub dialog_open: bool,
 }
 
 /// Focus guard state machine. A blur arms a hide 150 ms in the future; the
@@ -751,6 +751,8 @@ pub struct FocusGuardController {
     display_generation: u64,
     hide_token: u64,
     guard: FocusGuard,
+    blur_leases: BlurLeases,
+    view_leases: [Option<BlurLease>; 3],
     pending: Option<PendingHide>,
     last_hide_reason: Option<HideReason>,
     hide_count: u64,
@@ -766,11 +768,17 @@ impl Default for FocusGuardController {
 
 impl FocusGuardController {
     pub fn new() -> Self {
+        Self::with_blur_leases(BlurLeases::default())
+    }
+
+    pub fn with_blur_leases(blur_leases: BlurLeases) -> Self {
         Self {
             visible: false,
             display_generation: 0,
             hide_token: 0,
             guard: FocusGuard::default(),
+            blur_leases,
+            view_leases: Default::default(),
             pending: None,
             last_hide_reason: None,
             hide_count: 0,
@@ -837,6 +845,7 @@ impl FocusGuardController {
         self.guard.add_account_open = false;
         self.guard.credentials_expanded = false;
         self.guard.remote_open = false;
+        self.view_leases = Default::default();
         self.topmost_requested = false;
         self.last_hide_reason = Some(reason);
         self.hide_count = self.hide_count.saturating_add(1);
@@ -861,27 +870,28 @@ impl FocusGuardController {
         self.guard.add_account_open = visible && add_account_open;
         self.guard.credentials_expanded = visible && credentials_expanded;
         self.guard.remote_open = visible && remote_open;
+        for (slot, (reason, active)) in self.view_leases.iter_mut().zip([
+            (BlurReason::AddAccount, self.guard.add_account_open),
+            (BlurReason::Credentials, self.guard.credentials_expanded),
+            (BlurReason::Remote, self.guard.remote_open),
+        ]) {
+            self.blur_leases.sync(slot, reason, active);
+        }
         if self.guard.credentials_expanded {
             self.topmost_requested = true;
         }
         true
     }
 
-    pub fn is_protected(&self, observation: &GuardObservation) -> bool {
-        observation.setup_active
-            || observation.dialog_open
-            || observation.switching
-            || observation.login_active
-            || self.guard.add_account_open
-            || self.guard.credentials_expanded
-            || self.guard.remote_open
+    pub fn is_protected(&self) -> bool {
+        self.blur_leases.suppressed()
     }
 
     /// Arm the delayed blur hide. Returns false when the panel is hidden or
     /// already protected (switching, login, setup, dialog, add-account,
     /// credentials-expanded or remote-open).
     pub fn arm_blur(&mut self, observation: &GuardObservation) -> bool {
-        if !self.visible || self.is_protected(observation) {
+        if !self.visible || self.is_protected() {
             return false;
         }
         self.pending = Some(PendingHide {
@@ -889,6 +899,7 @@ impl FocusGuardController {
             revision: self.guard.revision,
             display_generation: self.display_generation,
             due_ms: observation.now_ms.saturating_add(FOCUS_HIDE_DELAY_MS),
+            lease_revision: self.blur_leases.revision(),
         });
         true
     }
@@ -910,24 +921,22 @@ impl FocusGuardController {
         if pending.token != self.hide_token
             || pending.revision != self.guard.revision
             || pending.display_generation != self.display_generation
+            || pending.lease_revision != self.blur_leases.revision()
         {
             return false;
         }
-        if self.is_protected(observation)
-            || observation.cursor_over_tray
-            || observation.foreground_is_ours
-        {
+        if self.is_protected() || observation.cursor_over_tray || observation.foreground_is_ours {
             return false;
         }
         self.hide(HideReason::Outside)
     }
 
     /// Apply an explicit hide request with the production protection rules.
-    pub fn request_hide(&mut self, reason: HideReason, observation: &GuardObservation) -> bool {
-        if reason.is_automatic() && self.is_protected(observation) {
+    pub fn request_hide(&mut self, reason: HideReason) -> bool {
+        if reason.is_automatic() && self.is_protected() {
             return false;
         }
-        if observation.setup_active {
+        if self.blur_leases.holds(BlurReason::Setup) {
             // Only an explicit close ends the setup panel; it is handled by
             // the close guard, never by a focus/style hide.
             return false;
@@ -1302,7 +1311,6 @@ pub fn tray_observation(
         now_ms,
         cursor_over_tray: rect.contains(cursor),
         foreground_is_ours: foreground == hwnd && hwnd != 0,
-        ..GuardObservation::default()
     }
 }
 

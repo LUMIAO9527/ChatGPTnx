@@ -1,11 +1,13 @@
 use super::*;
 use crate::lifecycle::LOCATION_MARKER;
+use crate::panel_focus::{BlurLease, BlurReason};
 use std::io::Write;
 pub(super) struct Setup {
     root: PathBuf,
     exe: PathBuf,
     recommended: PathBuf,
     restart: Option<PathBuf>,
+    _blur: BlurLease,
 }
 impl Service {
     pub fn for_setup(root: PathBuf, exe: PathBuf) -> Self {
@@ -18,6 +20,7 @@ impl Service {
             exe,
             recommended,
             restart: None,
+            _blur: service.blur_leases.acquire(BlurReason::Setup),
         });
         service
     }
@@ -42,6 +45,7 @@ impl Service {
         }
         let mut out = ok();
         if m == "choose_program_folder" {
+            let _blur = self.blur_leases.acquire(BlurReason::NativeDialog);
             let selected = self
                 .ports
                 .process

@@ -11,6 +11,7 @@ use crate::account_switch::{self, SwitchFailure, SwitchOutcome, SwitchRequest};
 use crate::assets::PRODUCT_VERSION;
 use crate::bridge;
 use crate::login::{LoginEngine, LoginFlow, LoginKind};
+use crate::panel_focus::{BlurLease, BlurLeases, BlurReason};
 use crate::ports::{empty_agent_usage_report, Ports};
 use crate::quota_net::{QuotaNet, QuotaState};
 use crate::resume_dispatch::{
@@ -438,6 +439,9 @@ pub struct Service {
     appearance: String,
     material: String,
     focus_guard: FocusGuard,
+    blur_leases: BlurLeases,
+    panel_blur: [Option<BlurLease>; 5],
+    panel_focus_visible: bool,
     hidden_reason: Option<String>,
     quitting: bool,
     shutdown_result: Option<bool>,
@@ -447,6 +451,7 @@ pub struct Service {
     store: Option<Store>,
     backup: BackupSession,
     login_flow: Option<LoginFlow>,
+    login_blur: Option<BlurLease>,
     login_result: Option<Json>,
     login_progress: Option<Json>,
     quota_state: Option<std::sync::Arc<QuotaState>>,
@@ -659,6 +664,9 @@ impl Service {
             appearance: "light".to_owned(),
             material: "glass".to_owned(),
             focus_guard: FocusGuard::default(),
+            blur_leases: BlurLeases::default(),
+            panel_blur: Default::default(),
+            panel_focus_visible: true,
             hidden_reason: None,
             quitting: false,
             shutdown_result: None,
@@ -668,6 +676,7 @@ impl Service {
             store: None,
             backup: BackupSession::default(),
             login_flow: None,
+            login_blur: None,
             login_result: None,
             login_progress: None,
             quota_state: None,
@@ -912,6 +921,30 @@ impl Service {
 
     pub fn focus_guard(&self) -> FocusGuard {
         self.focus_guard
+    }
+
+    pub fn blur_leases(&self) -> &BlurLeases {
+        &self.blur_leases
+    }
+
+    pub(crate) fn reset_panel_focus(&mut self) {
+        self.focus_guard = FocusGuard::default();
+        self.panel_blur = Default::default();
+    }
+
+    pub(crate) fn set_panel_focus_visible(&mut self, visible: bool) {
+        if self.panel_focus_visible && !visible {
+            self.clear_panel_focus();
+        }
+        self.panel_focus_visible = visible;
+    }
+
+    fn clear_panel_focus(&mut self) {
+        self.panel_blur = Default::default();
+        self.focus_guard = FocusGuard {
+            revision: self.focus_guard.revision,
+            ..Default::default()
+        };
     }
 
     pub fn hidden_reason(&self) -> Option<&str> {
@@ -1231,10 +1264,10 @@ impl Service {
     }
 
     fn set_panel_focus_guard(&mut self, args: &[Json]) -> Result<Json, CommandError> {
-        if args.len() < 3 || args.len() > 4 {
+        if !(3..=6).contains(&args.len()) {
             return Err(CommandError::new(
                 "invalid_arguments",
-                "expected three or four arguments",
+                "expected three to six arguments",
             ));
         }
         let add_account_open = match &args[0] {
@@ -1274,6 +1307,16 @@ impl Service {
                 ))
             }
         };
+        let optional_flag = |index| match args.get(index) {
+            Some(Json::Bool(value)) => Ok(*value),
+            None => Ok(false),
+            _ => Err(CommandError::new(
+                "invalid_arguments",
+                "expected a focus flag",
+            )),
+        };
+        let modal_open = optional_flag(4)?;
+        let browser_dialog = optional_flag(5)?;
         if revision <= self.focus_guard.revision {
             return Ok(Json::object([
                 ("ok", Json::Bool(true)),
@@ -1281,6 +1324,14 @@ impl Service {
                 ("revision", Json::Int(self.focus_guard.revision)),
             ]));
         }
+        let [add_account_open, credentials_expanded, remote_open, modal_open, browser_dialog] = [
+            add_account_open,
+            credentials_expanded,
+            remote_open,
+            modal_open,
+            browser_dialog,
+        ]
+        .map(|active| self.panel_focus_visible && active);
         if self
             .ports
             .ui
@@ -1300,6 +1351,15 @@ impl Service {
             remote_open,
             revision,
         };
+        for (slot, (reason, active)) in self.panel_blur.iter_mut().zip([
+            (BlurReason::AddAccount, add_account_open),
+            (BlurReason::Credentials, credentials_expanded),
+            (BlurReason::Remote, remote_open),
+            (BlurReason::Modal, modal_open),
+            (BlurReason::BrowserDialog, browser_dialog),
+        ]) {
+            self.blur_leases.sync(slot, reason, active);
+        }
         self.bump_revision();
         Ok(Json::object([
             ("ok", Json::Bool(true)),
@@ -1319,9 +1379,16 @@ impl Service {
                 ))
             }
         };
+        if matches!(reason, "blur" | "focus" | "outside") && self.blur_leases.suppressed() {
+            return Ok(Json::object([
+                ("ok", true.into()),
+                ("applied", false.into()),
+            ]));
+        }
         if self.ports.ui.hide(reason).is_err() {
             return Ok(error_result("ui_unavailable"));
         }
+        self.clear_panel_focus();
         self.hidden_reason = Some(reason.to_owned());
         self.bump_revision();
         Ok(Json::object([("ok", Json::Bool(true))]))
@@ -1355,6 +1422,8 @@ impl Service {
         }
         let deadline = std::time::Instant::now() + budget;
         self.quitting = true;
+        self.reset_panel_focus();
+        self.login_blur = None;
         #[cfg(windows)]
         self.close_hotkeys();
         #[cfg(windows)]
@@ -2776,6 +2845,7 @@ impl Service {
         let Some((store, ports)) = self.login_engine_parts() else {
             return Self::login_unavailable();
         };
+        let blur = self.blur_leases.acquire(BlurReason::Login);
         let engine = LoginEngine::new(&store, &*ports.process, &*ports.clock);
         match engine.start_add(email.as_deref(), use_existing) {
             Ok(flow) => {
@@ -2787,6 +2857,7 @@ impl Service {
                     ("message", Json::from("等待登录")),
                 ]));
                 self.login_flow = Some(flow);
+                self.login_blur = Some(blur);
                 self.bump_revision();
                 Json::object([
                     ("ok", Json::Bool(true)),
@@ -2818,6 +2889,7 @@ impl Service {
         let Some((store, ports)) = self.login_engine_parts() else {
             return Self::login_unavailable();
         };
+        let blur = self.blur_leases.acquire(BlurReason::Login);
         let engine = LoginEngine::new(&store, &*ports.process, &*ports.clock);
         match engine.start_reauth(email, use_existing) {
             Ok(flow) => {
@@ -2829,6 +2901,7 @@ impl Service {
                     ("message", Json::from("等待登录")),
                 ]));
                 self.login_flow = Some(flow);
+                self.login_blur = Some(blur);
                 self.bump_revision();
                 Json::object([
                     ("ok", Json::Bool(true)),
@@ -2862,6 +2935,7 @@ impl Service {
         if flow.kind() != kind {
             return Json::object([("ok", Json::Bool(false)), ("error", Json::from(missing))]);
         }
+        let _attempt_blur = self.blur_leases.acquire(BlurReason::Login);
         let engine = LoginEngine::new(&store, &*self.ports.process, &*self.ports.clock);
         let result = match self.quota_state.as_ref() {
             Some(state) => {
@@ -2882,10 +2956,12 @@ impl Service {
             self.login_result = Some(result.clone());
             self.login_progress = None;
             self.login_flow = None;
+            self.login_blur = None;
             self.bump_revision();
             return result;
         }
         if result.bool_at("retryable") == Some(true) {
+            self.login_blur = None;
             self.login_progress = Some(Json::object([
                 ("kind", Json::from(kind.as_str())),
                 ("status", Json::from("retry")),
@@ -2896,6 +2972,7 @@ impl Service {
         }
         self.login_progress = None;
         self.login_flow = None;
+        self.login_blur = None;
         self.bump_revision();
         result
     }
@@ -2922,6 +2999,7 @@ impl Service {
         let result = engine.cancel(flow);
         if result.bool_at("accepted") == Some(true) {
             self.login_flow = None;
+            self.login_blur = None;
             self.login_progress = None;
             self.bump_revision();
         }
@@ -3130,6 +3208,7 @@ impl Service {
             ]);
         }
         let accepted = self.begin_operation("switch", Some(operation_source));
+        let blur = self.blur_leases.acquire(BlurReason::Switch);
         let operation_id = accepted.str_at("operation_id").unwrap_or("").to_owned();
         let start_revision = self.revision();
         request.operation_id = Some(operation_id.clone());
@@ -3164,6 +3243,7 @@ impl Service {
             &|stage| self.show_switch_notice(SwitchNotice::Stage(stage)),
         );
         self.switching = false;
+        drop(blur);
         self.pauses.set_remote_input_paused(false);
         let result_json = match result {
             Ok(outcome) => {
