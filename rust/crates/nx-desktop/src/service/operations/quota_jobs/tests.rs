@@ -180,8 +180,9 @@ impl HttpPort for LocalHttp {
         request: &HttpRequest,
         timeout: u64,
         cancel: Option<&CancelFlag>,
+        on_send: &mut dyn FnMut(),
     ) -> std::result::Result<HttpResponse, PortError> {
-        send_quota_loopback(request, self.0, timeout, cancel)
+        send_quota_loopback(request, self.0, timeout, cancel, on_send)
     }
 }
 
@@ -606,6 +607,45 @@ fn quota_schedule_reset_survives_worker_start_failure_and_policy_shortcut() {
         .resets
         .due()
         .is_none_or(|next| next > f.clock.monotonic_ms()));
+}
+
+#[test]
+fn quota_schedule_reset_stays_pending_when_transport_fails_before_send() {
+    let mut f = Fixture::new(&[ACTIVE, POOL]);
+    f.bridge
+        .service_mut()
+        .settings
+        .set("auto_relay_excluded", Json::Array(vec![POOL.into()]));
+    let malformed_auth = String::from_utf8(auth(POOL, "pool"))
+        .unwrap()
+        .replace("fixture-pool", r"fixture\r\npool");
+    f.store
+        .write_snapshot(POOL, malformed_auth.as_bytes())
+        .unwrap();
+    let reset = f.clock.now_unix() + 5;
+    cache_pool(&mut f, POOL, reset);
+    f.pump();
+    f.until(|f| f.row(ACTIVE).bool_at("ok") == Some(true));
+
+    let jobs = f.bridge.service_mut().extra.quota_jobs.as_mut().unwrap();
+    let due = jobs.queue[Tier::Pool.index()][POOL].resets.due().unwrap();
+    f.clock.set(f.clock.now_unix() + (due as i64 + 999) / 1_000);
+    f.clock.set_monotonic(due);
+    jobs.last_tick = Some((due, f.clock.now_unix()));
+    f.pump();
+    f.until(|f| f.row(POOL).str_at("error_code") == Some("schema"));
+
+    assert_eq!(f.server.sent("pool"), 0);
+    assert_eq!(f.row(POOL).int_at("quota_sent_at"), None);
+    let jobs = f.bridge.service().extra.quota_jobs.as_ref().unwrap();
+    assert_eq!(
+        jobs.queue[Tier::Pool.index()][POOL].resets.due(),
+        Some(due + 60_000)
+    );
+    assert_eq!(
+        jobs.selected(Tier::Pool, due + 60_000).as_deref(),
+        Some(POOL)
+    );
 }
 
 #[test]

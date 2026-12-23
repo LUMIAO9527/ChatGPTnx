@@ -165,6 +165,7 @@ pub(in crate::quota_net) fn send_quota(
     request: &HttpRequest,
     budget: u64,
     cancel: Option<&CancelFlag>,
+    on_send: &mut dyn FnMut(),
 ) -> Result<HttpResponse, PortError> {
     let Some(path) = request.url.strip_prefix("https://chatgpt.com") else {
         return Err(invalid_request());
@@ -178,7 +179,16 @@ pub(in crate::quota_net) fn send_quota(
     {
         return Err(invalid_request());
     }
-    send_to(request, "chatgpt.com", 443, path, true, budget, cancel)
+    send_to(
+        request,
+        "chatgpt.com",
+        443,
+        path,
+        true,
+        budget,
+        cancel,
+        on_send,
+    )
 }
 
 #[cfg(test)]
@@ -187,14 +197,25 @@ pub(crate) fn send_quota_loopback(
     port: u16,
     budget: u64,
     cancel: Option<&CancelFlag>,
+    on_send: &mut dyn FnMut(),
 ) -> Result<HttpResponse, PortError> {
     let path = request
         .url
         .strip_prefix("https://chatgpt.com")
         .ok_or_else(invalid_request)?;
-    send_to(request, "127.0.0.1", port, path, false, budget, cancel)
+    send_to(
+        request,
+        "127.0.0.1",
+        port,
+        path,
+        false,
+        budget,
+        cancel,
+        on_send,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_to(
     request: &HttpRequest,
     host: &str,
@@ -203,6 +224,7 @@ fn send_to(
     secure: bool,
     budget: u64,
     cancel: Option<&CancelFlag>,
+    on_send: &mut dyn FnMut(),
 ) -> Result<HttpResponse, PortError> {
     if cancel.is_some_and(CancelFlag::is_cancelled) {
         return Err(PortError::Cancelled);
@@ -285,6 +307,7 @@ fn send_to(
         } else {
             (context.headers.as_ptr(), u32::MAX)
         };
+        on_send();
         initiated(
             WinHttpSendRequest(handle.0, headers, len, null_mut(), 0, 0, reference),
             &context,

@@ -1361,16 +1361,21 @@ pub trait HttpPort {
         self.send(request)
     }
 
+    /// Report when the request reaches the transport's send call. The default
+    /// adapter can confirm a send only when it receives an HTTP response.
     fn send_quota(
         &self,
         request: &HttpRequest,
         timeout_ms: u64,
         cancel: Option<&crate::login::CancelFlag>,
+        on_send: &mut dyn FnMut(),
     ) -> Result<HttpResponse, PortError> {
         if cancel.is_some_and(crate::login::CancelFlag::is_cancelled) {
             return Err(PortError::Cancelled);
         }
-        self.send_with_timeout(request, timeout_ms)
+        let response = self.send_with_timeout(request, timeout_ms)?;
+        on_send();
+        Ok(response)
     }
 }
 
@@ -1409,6 +1414,20 @@ impl FakeHttp {
 }
 
 impl HttpPort for FakeHttp {
+    fn send_quota(
+        &self,
+        request: &HttpRequest,
+        _timeout_ms: u64,
+        cancel: Option<&crate::login::CancelFlag>,
+        on_send: &mut dyn FnMut(),
+    ) -> Result<HttpResponse, PortError> {
+        if cancel.is_some_and(crate::login::CancelFlag::is_cancelled) {
+            return Err(PortError::Cancelled);
+        }
+        on_send();
+        self.send(request)
+    }
+
     fn probe_relay(
         &self,
         origin: &str,

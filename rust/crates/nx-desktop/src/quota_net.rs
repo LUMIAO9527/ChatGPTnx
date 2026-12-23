@@ -449,7 +449,13 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 body: Vec::new(),
             };
             let detail = self
-                .send_with_cancel(&request, "reset_credits", deadline, Some(cancel), true)
+                .send_with_cancel(
+                    &request,
+                    "reset_credits",
+                    deadline,
+                    Some(cancel),
+                    Some(&mut || {}),
+                )
                 .and_then(|response| {
                     decode_json_response(response, "reset_credits", self.clock.now_unix())
                 });
@@ -822,7 +828,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             Ok(mut result) => {
                 if let Some(round) = quota_round {
                     result.set("quota_round", round.into());
-                    result.set("request_sent", true.into());
+                    result.set("request_sent", quota_sent_at.is_some().into());
                 }
                 if let Some(sent_at) = quota_sent_at {
                     result.set("quota_sent_at", sent_at.into());
@@ -897,6 +903,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             body: Vec::new(),
         };
         let mut first_failure = None;
+        let mut last_sent_at = None;
         for attempt in 1..=if self.context.is_some() { 2 } else { 1 } {
             check_delivery(&self.state.store, path, before, cancel)?;
             check_deadline(self.clock, deadline_ms)?;
@@ -911,15 +918,27 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             } else {
                 deadline_ms
             };
-            let sent_at = self.clock.now_unix();
-            let response = self
-                .send_with_cancel(
+            let mut sent_at = None;
+            let response = if self.context.is_some() {
+                self.send_with_cancel(
                     &request,
                     "quota",
                     attempt_deadline,
                     cancel,
-                    self.context.is_some(),
+                    Some(&mut || {
+                        sent_at = Some(self.clock.now_unix());
+                    }),
                 )
+            } else {
+                let started_at = self.clock.now_unix();
+                let response = self.send_request(&request, "quota", attempt_deadline);
+                if response.is_ok() {
+                    sent_at = Some(started_at);
+                }
+                response
+            };
+            last_sent_at = sent_at.or(last_sent_at);
+            let response = response
                 .and_then(|response| decode_json_response(response, "quota", self.clock.now_unix()))
                 .and_then(|raw| {
                     let response_email = raw.str_at("email").unwrap_or("");
@@ -936,15 +955,28 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             check_delivery(&self.state.store, path, before, cancel)?;
             let mut failure = match response {
                 Ok(mut raw) => {
-                    raw.set("quota_sent_at", sent_at.into());
-                    self.diagnose_attempt(email, round, attempt, start, None);
+                    if let Some(stamp) = last_sent_at {
+                        raw.set("quota_sent_at", stamp.into());
+                    }
+                    self.diagnose_attempt(email, round, attempt, start, sent_at.is_some(), None);
                     return Ok(raw);
                 }
                 Err(failure) => failure,
             };
-            failure.details.set("request_sent", true.into());
-            failure.details.set("quota_sent_at", sent_at.into());
-            self.diagnose_attempt(email, round, attempt, start, Some(&failure));
+            failure
+                .details
+                .set("request_sent", last_sent_at.is_some().into());
+            if let Some(stamp) = last_sent_at {
+                failure.details.set("quota_sent_at", stamp.into());
+            }
+            self.diagnose_attempt(
+                email,
+                round,
+                attempt,
+                start,
+                sent_at.is_some(),
+                Some(&failure),
+            );
             let delay = 700 + nx_providers::refresh_schedule::spread(&round, 601);
             if self.context.is_none()
                 || attempt == 2
@@ -1114,7 +1146,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         phase: &str,
         deadline_ms: u64,
     ) -> Result<HttpResponse, Failure> {
-        self.send_with_cancel(request, phase, deadline_ms, None, false)
+        self.send_with_cancel(request, phase, deadline_ms, None, None)
     }
 
     fn send_with_cancel(
@@ -1123,7 +1155,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         phase: &str,
         deadline_ms: u64,
         cancel: Option<&CancelFlag>,
-        quota: bool,
+        on_send: Option<&mut dyn FnMut()>,
     ) -> Result<HttpResponse, Failure> {
         let now = self.clock.monotonic_ms();
         if now >= deadline_ms {
@@ -1131,8 +1163,8 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         }
         let remaining_ms = deadline_ms.saturating_sub(now).max(1);
         let started = self.clock.monotonic_ms();
-        let response = if quota {
-            self.http.send_quota(request, remaining_ms, cancel)
+        let response = if let Some(on_send) = on_send {
+            self.http.send_quota(request, remaining_ms, cancel, on_send)
         } else {
             self.http.send_with_timeout(request, remaining_ms)
         }
@@ -1174,13 +1206,14 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         round: i64,
         attempt: i64,
         start: u64,
+        request_sent: bool,
         failure: Option<&Failure>,
     ) {
         let Some(context) = self.context else { return };
         let mut row = Json::object([
             ("round", round.into()),
             ("attempt", attempt.into()),
-            ("request_sent", true.into()),
+            ("request_sent", request_sent.into()),
             (
                 "elapsed_ms",
                 (self.clock.monotonic_ms().saturating_sub(start) as i64).into(),
@@ -3413,8 +3446,9 @@ impl HttpPort for WinHttpPort {
         request: &HttpRequest,
         timeout_ms: u64,
         cancel: Option<&CancelFlag>,
+        on_send: &mut dyn FnMut(),
     ) -> Result<HttpResponse, PortError> {
-        winhttp_impl::send_quota(request, timeout_ms, cancel)
+        winhttp_impl::send_quota(request, timeout_ms, cancel, on_send)
     }
 }
 
