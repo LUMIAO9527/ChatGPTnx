@@ -706,6 +706,7 @@ struct GateProbeProcess {
     inner: FakeProcess,
     pause_holder: Rc<RefCell<Option<PauseHandle>>>,
     on_stop: Rc<RefCell<Option<GateCallback>>>,
+    on_ready: Rc<RefCell<Option<Box<dyn FnOnce()>>>>,
 }
 
 impl GateProbeProcess {
@@ -714,6 +715,7 @@ impl GateProbeProcess {
             inner: FakeProcess::new(chatgpt_running),
             pause_holder: Rc::new(RefCell::new(None)),
             on_stop: Rc::new(RefCell::new(None)),
+            on_ready: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -757,12 +759,99 @@ impl ProcessPort for GateProbeProcess {
     }
 
     fn wait_desktop_window(&self, timeout_ms: u64) -> Result<bool, PortError> {
+        if let Some(callback) = self.on_ready.borrow_mut().take() {
+            callback();
+        }
         self.inner.wait_desktop_window(timeout_ms)
     }
 
     fn open_desktop_task(&self, thread_id: &str) -> Result<bool, PortError> {
         self.inner.open_desktop_task(thread_id)
     }
+}
+
+#[test]
+fn switch_accepts_same_account_rotation_at_desktop_ready_and_unpauses_control() {
+    let fixture = build_fixture("restart-credential-rotation", false, false);
+    let process = GateProbeProcess::new(true);
+    let store = fixture.store.clone();
+    let mut rotated = Json::parse_bytes(&fixture.target_raw).unwrap();
+    rotated
+        .get_mut("tokens")
+        .unwrap()
+        .set("access_token", "rotated-fixture".into());
+    let rotated = rotated.to_bytes().unwrap();
+    let rotated_on_start = rotated.clone();
+    *process.on_ready.borrow_mut() = Some(Box::new(move || {
+        store.write_live_raw(&rotated_on_start).unwrap();
+    }));
+    let mut service = Service::with_ports(Ports {
+        process: Box::new(process),
+        clock: Box::new(FakeClock::new(1_736_000_000)),
+        ..Ports::headless()
+    })
+    .with_store(fixture.store.clone());
+    let result = service
+        .dispatch("switch", &["b@example.com".into()])
+        .unwrap();
+    assert_eq!(result.bool_at("committed"), Some(true));
+    assert_eq!(fixture.store.read_live_raw().unwrap(), rotated);
+    assert_eq!(journal_requires_recovery(&fixture.store), Ok(false));
+    assert!(!service.remote_input_paused());
+    assert!(!service.continuation_paused());
+}
+
+#[test]
+fn switch_recovers_a_legacy_committed_journal_with_rotated_live_credentials() {
+    let fixture = build_fixture("legacy-switch-recovery", false, false);
+    let target = fixture.store.snapshot_path("b@example.com").unwrap();
+    let target_file = digest_hex(digest_hex(&fs::read(target).unwrap()).as_bytes());
+    let journal = Json::object([
+        ("version", 1.into()),
+        ("stage", "recovery_needed".into()),
+        ("recovery_needed", true.into()),
+        (
+            "hashes",
+            Json::object([
+                ("target_file", target_file.clone().into()),
+                ("live_after", digest_hex(&fixture.target_raw).into()),
+            ]),
+        ),
+        (
+            "history",
+            Json::Array(vec![Json::object([
+                ("stage", "committed".into()),
+                ("hash", target_file.into()),
+            ])]),
+        ),
+    ]);
+    let mut rotated = Json::parse_bytes(&fixture.target_raw).unwrap();
+    rotated
+        .get_mut("tokens")
+        .unwrap()
+        .set("access_token", "rotated-fixture".into());
+    let rotated = rotated.to_bytes().unwrap();
+    fixture.store.write_live_raw(&rotated).unwrap();
+    fixture
+        .store
+        .write_raw_private(
+            &fixture.store.data_dir().join(SWITCH_JOURNAL_FILE),
+            &journal.to_bytes().unwrap(),
+        )
+        .unwrap();
+    let mut service = Service::with_ports(Ports::headless()).with_store(fixture.store.clone());
+    assert!(service.remote_input_paused());
+    assert_eq!(
+        service
+            .dispatch("recover_switch", &[])
+            .unwrap()
+            .bool_at("ok"),
+        Some(true)
+    );
+    assert!(!service.remote_input_paused());
+    assert!(!service.continuation_paused());
+    assert_eq!(journal_requires_recovery(&fixture.store), Ok(false));
+    assert_eq!(fixture.store.read_live_raw().unwrap(), rotated);
 }
 
 #[test]
@@ -1599,6 +1688,7 @@ fn crash_journal_has_only_stage_and_hashes_and_blocks_blind_replay() {
         "workspace_backed_up",
         "workspace_replaced",
         "desktop_restart",
+        "commit_pending",
         "committed",
         "rolled_back",
         "recovery_needed",
@@ -3301,12 +3391,12 @@ fn service_resume_controls_respect_seen_history_confirmation_and_open_only() {
 }
 
 #[test]
-fn journal_committed_failure_rolls_back_and_emits_no_switch_fact() {
+fn journal_commit_pending_failure_rolls_back_and_emits_no_switch_fact() {
     let fixture = build_fixture("journal-committed-failure", true, false);
     let process = FakeProcess::new(true);
     let clock = FakeClock::new(1_700_000_000);
     let io = HookIo::new();
-    io.fail_journal_stage("committed");
+    io.fail_journal_stage("commit_pending");
     let error = AccountSwitch::new(&fixture.store, &process, &clock, &io)
         .execute(&SwitchRequest::manual("b@example.com"))
         .expect_err("committed journal write must fail the switch");

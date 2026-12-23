@@ -193,6 +193,10 @@ pub const METHODS: &[MethodSpec] = &[
         params: &[req_str("email")],
     },
     MethodSpec {
+        name: "recover_switch",
+        params: &[],
+    },
+    MethodSpec {
         name: "relay",
         params: &[opt_null_str("email")],
     },

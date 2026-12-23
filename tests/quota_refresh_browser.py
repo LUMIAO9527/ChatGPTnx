@@ -272,6 +272,83 @@ def check_full_refresh_and_switch(browser, theme, output):
         page.close()
 
 
+def check_switch_recovery(browser, theme, output):
+    page = browser.new_page(viewport={'width': 312, 'height': 640},
+                            color_scheme=theme, reduced_motion='reduce')
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    bridge = '''
+    <script>
+      const target='synthetic_long_name+with_extra_characters@example.invalid';
+      const origin='origin@example.invalid';
+      const now=Math.floor(Date.now()/1000);
+      const records=[origin,target].map(email=>({email,plan:'plus',ok:true,fetched_at:now,
+        windows:[{label:'5h',duration_mins:300,used:0,resets_at:now+3600},
+                 {label:'周',duration_mins:10080,used:53,resets_at:now+50000}]}));
+      window.fixture={current:origin,recovery:false,outcome:'rollback',calls:0};
+      window.chrome.webview=new EventTarget();
+      window.pywebview={api:new Proxy({}, {get:(_,method)=>async(...args)=>{
+        if(method==='get_data')return {accounts:records,current:fixture.current,switching:false,
+          switch_recovery_needed:fixture.recovery,settings:{appearance:THEME}};
+        if(method==='switch'){
+          fixture.calls++;
+          chrome.webview.dispatchEvent(new MessageEvent('message',{data:{event:'switch_notice',
+            text:'正在重启客户端…',tone:'progress',active:true,start:true}}));
+          if(fixture.outcome==='success'){
+            fixture.current=args[0];
+            return {ok:true,committed:true,operation_id:'switch-1'};
+          }
+          fixture.recovery=fixture.outcome==='recover';
+          return {ok:false,error:fixture.recovery?'切换未完成，请先恢复账号':'账号切换失败'};
+        }
+        if(method==='recover_switch')fixture.recovery=false;
+        return {ok:true};
+      }})};
+    </script>
+    '''
+    try:
+        html = panel(demo=False).replace('<head>', '<head>' + bridge.replace('THEME', repr(theme)), 1)
+        page.set_content(html)
+        page.evaluate('nxShown()')
+        page.locator('#home .account-list [data-action="detail"]').first.click()
+        page.locator('#sheet [data-action="switch"]').click()
+        root = page.locator('#app')
+        badge = page.locator('.confirm-account .identity-title .badge')
+        expect(badge).to_have_text('Plus')
+        assert badge.evaluate('''badge=>{
+          const label=badge.previousElementSibling, style=getComputedStyle(label);
+          return label.getBoundingClientRect().right<=badge.getBoundingClientRect().left&&
+            label.scrollWidth>label.clientWidth&&style.textOverflow==='ellipsis'&&
+            getComputedStyle(badge).flexShrink==='0'&&document.documentElement.clientWidth===312;
+        }''')
+        root.screenshot(path=output / f'confirm-312-{theme}.png')
+
+        confirm = page.locator('#sheet [data-action="execute-switch"]')
+        confirm.click()
+        expect(confirm).to_be_enabled()
+        expect(page.locator('.status-text').filter(has_text='正在重启客户端')).to_have_count(0)
+        page.evaluate("fixture.outcome='recover'")
+        confirm.click()
+        recovery = page.locator('#sheet [data-action="recover-switch"]')
+        expect(recovery).to_be_enabled()
+        recovery.click()
+        expect(page.locator('#sheet')).to_be_hidden()
+        expect(page.locator('#home [data-action="recover-switch"]')).to_have_count(0)
+
+        page.locator('#home .account-list [data-action="detail"]').first.click()
+        page.locator('#sheet [data-action="switch"]').click()
+        page.evaluate("fixture.outcome='success'")
+        confirm.click()
+        expect(page.locator('#sheet')).to_be_hidden()
+        expect(page.locator('#home .current-card')).to_contain_text('synthetic_long_name')
+        expect(page.locator('.status-text').filter(has_text='正在重启客户端')).to_have_count(0)
+        root.screenshot(path=output / f'switch-complete-312-{theme}.png')
+        assert page.evaluate('fixture.calls') == 3
+        assert not errors, errors
+    finally:
+        page.close()
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--browser', type=Path, required=True)
@@ -282,6 +359,8 @@ if __name__ == '__main__':
         check_focus_reasons(browser)
         print('panel focus reasons passed')
         for appearance in ('light', 'dark'):
+            check_switch_recovery(browser, appearance, args.output)
+            print(f'{appearance} narrow switch and recovery checks passed')
             check(browser, appearance, args.output)
             print(f'{appearance} quota refresh checks passed')
             check_full_refresh_and_switch(browser, appearance, args.output)

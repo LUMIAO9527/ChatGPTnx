@@ -622,17 +622,22 @@ impl QuotaJobs {
                 } else {
                     net
                 };
+                let mut rotation = None;
                 let data = if details {
                     net.reset_details(&worker_email, current, &worker_cancel)
                 } else {
-                    net.query(
+                    net.query_with_rotation(
                         &worker_email,
                         current,
                         QueryMode::Preflight,
                         Some(&worker_cancel),
+                        &mut rotation,
                     )
                 };
-                let _ = tx.send(Delivery { credential, data });
+                let _ = tx.send(Delivery {
+                    credential: rotation.or(credential),
+                    data,
+                });
             })
             .ok()?;
         Some(Running {

@@ -425,6 +425,8 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .confirm-account .avatar { width: var(--avatar-size); height: var(--avatar-size); }
 .confirm-account-copy { min-width: 0; flex: 1; }
 .confirm-account-copy .identity-title { font-size: var(--font-title); }
+.confirm-account-copy .identity-title strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.confirm-account-copy .identity-title .badge { flex-shrink: 0; }
 .confirm-account-quota { display: flex; align-items: center; gap: 12px; margin-top: 5px; font-size: var(--font-small); }
 .confirm-account-quota > span { display: flex; align-items: baseline; gap: 4px; }
 .confirm-account-quota em { color: var(--muted); font-style: normal; }

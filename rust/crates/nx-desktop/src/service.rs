@@ -34,6 +34,7 @@ mod notices;
 mod switch_notice;
 pub use switch_notice::{SwitchNotice, SwitchNoticeSink};
 mod operations;
+pub(crate) use operations::usage::day as utc_day;
 #[cfg(windows)]
 mod quota_network;
 #[cfg(windows)]
@@ -124,6 +125,7 @@ pub const IMPLEMENTED_METHODS: &[&str] = &[
     "get_usage",
     "refresh_one",
     "switch",
+    "recover_switch",
     "relay",
     "retry_resume_task",
     "open_resume_task",
@@ -1025,6 +1027,7 @@ impl Service {
                 self.extra.operation.clone().unwrap_or(Json::Null),
             ),
             ("switching", self.switching.into()),
+            ("switch_recovery_needed", self.recovery_needed.into()),
             ("refreshing", Json::Bool(refreshing)),
             ("background_refreshing", Json::Bool(background)),
             (
@@ -1614,6 +1617,7 @@ impl Service {
             }
             "refresh_one" => Ok(self.refresh_one(args)),
             "switch" => Ok(self.switch_method(args)),
+            "recover_switch" => Ok(self.recover_switch_method()),
             "relay" => Ok(self.relay_method(args)),
             "retry_resume_task" => Ok(self.retry_resume_task_method(args)),
             "open_resume_task" => Ok(self.open_resume_task_method(args)),
@@ -3175,6 +3179,37 @@ impl Service {
         result
     }
 
+    fn set_switch_recovery(&mut self, needed: bool) {
+        self.recovery_needed = needed;
+        self.pauses.set_continuation_paused(needed);
+        self.pauses.set_remote_input_paused(needed);
+    }
+
+    fn recover_switch_method(&mut self) -> Json {
+        let Some(store) = self.store.clone() else {
+            return Self::login_unavailable();
+        };
+        if self.switching || self.login_flow.is_some() {
+            return error_result("account_operation_busy");
+        }
+        match account_switch::recover_switch(&store) {
+            Ok(()) => {
+                self.set_switch_recovery(false);
+                if self
+                    .extra
+                    .error
+                    .as_ref()
+                    .and_then(|error| error.str_at("kind"))
+                    == Some("switch")
+                {
+                    self.extra.error = None;
+                }
+                Json::object([("ok", true.into())])
+            }
+            Err(message) => Json::object([("ok", false.into()), ("error", message.into())]),
+        }
+    }
+
     fn execute_switch_operation(
         &mut self,
         mut request: SwitchRequest,
@@ -3194,9 +3229,7 @@ impl Service {
         if self.recovery_needed || account_switch::journal_requires_recovery(&store).unwrap_or(true)
         {
             self.show_switch_notice(SwitchNotice::Failed("切换未完成，请先恢复账号"));
-            self.recovery_needed = true;
-            self.pauses.set_continuation_paused(true);
-            self.pauses.set_remote_input_paused(true);
+            self.set_switch_recovery(true);
             return Json::object([
                 ("ok", Json::Bool(false)),
                 (
@@ -3244,7 +3277,11 @@ impl Service {
         );
         self.switching = false;
         drop(blur);
-        self.pauses.set_remote_input_paused(false);
+        self.set_switch_recovery(
+            result
+                .as_ref()
+                .is_err_and(|failure| failure.recovery_needed),
+        );
         let result_json = match result {
             Ok(outcome) => {
                 if outcome.committed {
@@ -3272,22 +3309,12 @@ impl Service {
                 } else {
                     self.show_switch_notice(SwitchNotice::Failed("状态已变化，切换已取消"));
                 }
-                self.recovery_needed = false;
-                self.pauses.set_continuation_paused(false);
                 Self::switch_outcome_json(&outcome, &operation_id)
             }
             Err(failure) => {
                 self.show_switch_notice(SwitchNotice::Failed(switch_notice::failure_message(
                     &failure,
                 )));
-                let recovery = failure.recovery_needed;
-                if recovery {
-                    self.recovery_needed = true;
-                    self.pauses.set_continuation_paused(true);
-                    self.pauses.set_remote_input_paused(true);
-                } else {
-                    self.pauses.set_continuation_paused(false);
-                }
                 let mut value = Self::switch_failure_json(&failure);
                 value.set("operation_id", Json::from(operation_id.clone()));
                 value

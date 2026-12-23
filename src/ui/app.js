@@ -15,7 +15,10 @@
     const c=current()||(data.adding?data.accounts.find(a=>a.email===data.add_state?.previous):null);
     const accounts=data.accounts.filter(a=>a.email!==c?.email);
     const main=c?accountCard(c,false,data.adding?'添加前账号':'正在使用'):'';
-    return header()+main+(data.adding?'':relayButton())+`<section class="roster"><button class="section-head control section-link" data-action="quota-overview" aria-label="查看全部账号额度"><span>全部账号</span><span>${data.accounts.length} 个 · 查看全部 ${icon('chevron')}</span></button><div class="account-list">${accounts.map(accountRow).join('')||'<div class="roster-empty" role="status"><span>没有其他账号</span></div>'}</div></section>`+footer();
+    return header()+main+(data.switch_recovery_needed?recoveryButton():data.adding?'':relayButton())+`<section class="roster"><button class="section-head control section-link" data-action="quota-overview" aria-label="查看全部账号额度"><span>全部账号</span><span>${data.accounts.length} 个 · 查看全部 ${icon('chevron')}</span></button><div class="account-list">${accounts.map(accountRow).join('')||'<div class="roster-empty" role="status"><span>没有其他账号</span></div>'}</div></section>`+footer();
+  }
+  function recoveryButton() {
+    return `<button class="control control--large primary" data-action="recover-switch" ${disabled()}>恢复账号</button>`;
   }
   const $ = (q, root = document) => root.querySelector(q);
   const {esc, icon, tool, link, settingsGroup, actionButton, selectionButton, switchButton, segmented, systemSettings, autoRelaySetting, taskContinuationSetting,
@@ -134,6 +137,18 @@
       switchNotice=null;
     }
     paintNotifications();
+  }
+
+  function clearSwitchProgress() {
+    switchInProgress=false;
+    if(!switchNotice?.active&&!pendingSwitchNotices.some(notice=>notice.active))return;
+    clearTimeout(switchNoticeTimer);
+    switchNoticeTimer=null;
+    if(switchNotice?.active)switchNotice=null;
+    for(let i=pendingSwitchNotices.length-1;i>=0;i--) {
+      if(pendingSwitchNotices[i].active)pendingSwitchNotices.splice(i,1);
+    }
+    if(pendingSwitchNotices.length)advanceSwitchNotice();
   }
 
   window.chrome?.webview?.addEventListener('message',({data:event})=>{
@@ -726,7 +741,7 @@
         const desktopOpen=data.chatgpt_running!==false;
         const scope=desktopOpen?'将重启 ChatGPT 桌面端。':'桌面端未运行；只替换账号凭据，不打开 ChatGPT。';
         title=ui.switchKind==='relay'?'账号接力':'切换账号';body=`<div class="confirm-mark">${icon('baton')}</div><h3 class="confirm-title">${ui.switchKind==='relay'?'下一棒，交给':'切换到'}<br>${esc(name(a))}</h3><p class="note">${esc(scope)}</p><button class="confirm-account" data-action="detail" ${attr} aria-label="查看 ${esc(name(a))} 的账号详情">${avatar(a)}<span class="confirm-account-copy"><span class="identity-title"><strong title="${esc(name(a))}">${esc(name(a))}</strong><span class="badge">${esc(plan(a?.plan))}</span></span><span class="confirm-account-quota">${quota}</span></span><span class="confirm-account-more">详情 ${icon('chevron')}</span></button>${data.operation?statusRegion(statusBar({text:progressText(data.operation.phase,'操作进行中'),tone:'progress',className:'operation-notice'})):''}`;
-        foot=`<button class="control control--large secondary" data-action="back" ${data.switching?'disabled':''}>返回</button><button class="control control--large primary control--confirmation" data-action="execute-switch" ${attr} ${disabled()}>${ui.switchKind==='relay'?'开始接力':'确认切换'} ${icon('arrow')}</button>`;break;
+        foot=`<button class="control control--large secondary" data-action="back" ${data.switching?'disabled':''}>返回</button>${data.switch_recovery_needed?recoveryButton():`<button class="control control--large primary control--confirmation" data-action="execute-switch" ${attr} ${disabled()}>${ui.switchKind==='relay'?'开始接力':'确认切换'} ${icon('arrow')}</button>`}`;break;
       }
       case 'connection':
         ({title,body,foot}=NXConnection.view(esc,segmented,icon));break;
@@ -885,13 +900,14 @@
     set_relay_pick:'正在设置…',cancel_relay_pick:'正在取消…',consume_reset:'正在重置…',set_account_hotkey:'正在保存…',adopt_current:'正在保存…',
     add_start:'正在打开登录窗口',add_finish:'正在验证…',add_cancel:'正在恢复…',
     reauth_start:'正在打开登录窗口',reauth_finish:'正在验证…',reauth_cancel:'正在恢复…',
-    switch:'正在切换…',relay:'正在接力…',remove:'正在归档…',restore:'正在恢复…',
+    switch:'正在切换…',relay:'正在接力…',recover_switch:'正在恢复账号…',remove:'正在归档…',restore:'正在恢复…',
     clear_resume_history:'正在清理…',open_resume_task:'正在定位…',retry_resume_task:'正在排队…',copy_text:'正在复制…'
   };
   const actionResults={launch_chatgpt:'已请求打开',set_preferences:'已保存',set_auto_relay_account:'已保存',set_relay_pick:'已设置',cancel_relay_pick:'已取消',copy_text:'已复制'};
   async function actionFrom(source,method,...args) {
     if(acting)return null;
     const ticket=navigation.ticket();
+    const switchingAccount=method==='switch'||method==='relay';
     if(['set_preferences','set_account_meta'].includes(method)){const error=$('#form-error');if(error)error.textContent='';}
     acting=true;
     const dockAction=new Set(['refresh','refresh_one','launch_chatgpt','adopt_current','add_start','add_finish','add_cancel','reauth_start','reauth_finish','reauth_cancel','switch','relay','consume_reset','remove','restore','open_resume_task']);
@@ -910,13 +926,21 @@
       feedback.finish(token,{text:actionResults[method]||''});
       return result;
     } catch(error) {
+      if(switchingAccount){
+        await poll(true);
+        if(!data.switching&&data.operation?.kind!=='switch')clearSwitchProgress();
+      }
       feedback.finish(token);
       if(navigation.current(ticket)) {
         if($('#form-error')&&['set_account_meta','set_preferences'].includes(method))formError(failure(error,'保存失败'));
         else notifyFailure(error);
       }
       return null;
-    } finally {if(controlOperation===operation)controlOperation=null;acting=false;render();}
+    } finally {
+      if(switchingAccount&&switchInProgress&&!data.switching&&data.operation?.kind!=='switch')clearSwitchProgress();
+      if(controlOperation===operation)controlOperation=null;
+      acting=false;render();
+    }
   }
   const action=(method,...args)=>actionFrom(null,method,...args);
   let panelRendered=false;
@@ -984,11 +1008,11 @@
       const terminal=ui.submitted&&((data.recent_results||[]).find(r=>r.id===ui.submitted)||(data.last_result?.id===ui.submitted?data.last_result:null));
       if(terminal){
         const done=terminal;ui.submitted=null;
+        if(switchInProgress)clearSwitchProgress();
         if(done.ok && data.current===done.target){if(navigation.current(ui.submittedEpoch))closeSheet();notify('已切换到 '+name(current()),{tone:'success'});}
         else if(!done.ok){
-          if(data.reauth&&navigation.current(ui.submittedEpoch))show('reauth',data.reauth.email);
           dismiss('error:'+done.id);
-          notify(failure(data.last_error?.id===done.id?data.last_error:done,'接力失败'),{key:'result:'+done.id,tone:'error'});
+          notify(failure(data.last_error?.id===done.id?data.last_error:done,'账号切换失败'),{key:'result:'+done.id,tone:'error'});
         }
       }
       const resetDone=resetSubmission&&((data.recent_results||[]).find(r=>r.id===resetSubmission)||(data.last_result?.id===resetSubmission?data.last_result:null));
@@ -1212,7 +1236,12 @@
     if(ui.page!=='confirm'&&ui.page!=='add')show('confirm',target);
     ui.submittedEpoch=navigation.ticket();
     const r=await actionFrom(source,ui.switchKind==='relay'?'relay':'switch',target);
-    if(r?.already_current){closeSheet();return;}
+    if(r?.already_current||r?.committed){
+      clearSwitchProgress();
+      if(navigation.current(ui.submittedEpoch))closeSheet();
+      if(r.committed)notify('已切换到 '+name(current()),{tone:'success'});
+      return;
+    }
     if(r?.operation_id){ui.submitted=r.operation_id;await poll();}
   }
   function paintResumeClearControl() {
@@ -1511,6 +1540,12 @@
       case 'launch-chatgpt':await run('launch_chatgpt');break;
       case 'switch':await requestSwitch(target);break;
       case 'execute-switch':await executeSwitch(target,b);break;
+      case 'recover-switch':
+        if((await run('recover_switch'))?.ok&&navigation.current(ticket)){
+          if(ui.page==='confirm')closeSheet();
+          notify('账号已恢复',{tone:'success'});
+        }
+        break;
       case 'toggle':preferences.set(b.dataset.key,!data.settings[b.dataset.key]);break;
       case 'auto-relay-account':preferences.set('account:'+target,b.getAttribute('aria-checked')!=='true');break;
       case 'early-anchor-account':preferences.set('anchor:'+target,b.getAttribute('aria-checked')!=='true');break;

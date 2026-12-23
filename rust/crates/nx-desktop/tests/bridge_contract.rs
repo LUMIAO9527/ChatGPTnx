@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SPEC_METHODS: [&str; 92] = [
+const SPEC_METHODS: [&str; 93] = [
     "get_data",
     "get_diagnostics",
     "retry_query",
@@ -27,6 +27,7 @@ const SPEC_METHODS: [&str; 92] = [
     "refresh",
     "refresh_one",
     "switch",
+    "recover_switch",
     "relay",
     "remove",
     "add_start",

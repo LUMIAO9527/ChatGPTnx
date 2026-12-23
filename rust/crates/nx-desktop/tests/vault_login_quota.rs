@@ -6,7 +6,7 @@ use nx_desktop::ports::{
     FakeHttp, FakeOrcaRead, FakeUi, HttpPort, HttpRequest, HttpResponse, PortError, Ports,
     ProcessPort,
 };
-use nx_desktop::quota_net::{resume_policy_at, QuotaNet, QuotaState};
+use nx_desktop::quota_net::{resume_policy_at, QueryMode, QuotaNet, QuotaState};
 use nx_desktop::service::Service;
 use nx_desktop::vault_store::{
     parse_line, seal_document, seal_document_with, strict_login_identity, unseal_document, Store,
@@ -2080,6 +2080,86 @@ fn quota_setup(dir: &TestDir, email: &str, current: bool) -> (Store, QuotaState,
 }
 
 #[test]
+fn quota_renews_expired_access_and_retries_with_the_rotated_grant() {
+    for current in [true, false] {
+        let dir = TestDir::new("quota-rotation");
+        let email = "quota@example.invalid";
+        let (store, state, clock) = quota_setup(&dir, email, current);
+        let auth_path = if current {
+            store.auth_path().to_path_buf()
+        } else {
+            store.snapshot_path(email).unwrap()
+        };
+        let http = ScriptedHttp::default();
+        http.push(response(401, b"{}"));
+        http.push_json(
+            200,
+            &Json::object([
+                ("access_token", "renewed-access-fixture".into()),
+                ("refresh_token", "renewed-refresh-fixture".into()),
+            ]),
+        );
+        http.push_json(
+            200,
+            &usage_body(email, "acct-1", clock.now_unix(), 0.0, 20_000),
+        );
+        let net = QuotaNet::new(&http, &clock, &state);
+        let result = net.query(email, current, QueryMode::Preflight, None);
+        assert_eq!(result.bool_at("ok"), Some(true), "{result:?}");
+        assert_eq!(result.get("error_code"), Some(&Json::Null));
+        let requests = http.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[1].url, "https://auth.openai.com/oauth/token");
+        assert!(requests[1]
+            .headers
+            .iter()
+            .all(|(k, _)| k != "Authorization"));
+        assert!(requests[2]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("Authorization")
+                && v == "Bearer renewed-access-fixture"));
+        let saved = store.read_credential_file(&auth_path).unwrap();
+        assert_eq!(
+            Json::parse_bytes(&saved)
+                .unwrap()
+                .get_path(&["tokens", "refresh_token"])
+                .and_then(Json::as_str),
+            Some("renewed-refresh-fixture")
+        );
+        if !current {
+            assert_ne!(fs::read(auth_path).unwrap(), saved);
+        }
+    }
+}
+
+#[test]
+fn quota_distinguishes_oauth_denial_from_temporary_refresh_failure() {
+    for (status, body, expected) in [
+        (
+            400,
+            r#"{"error":"invalid_grant"}"#,
+            Json::from("reauth_required"),
+        ),
+        (503, "{}", Json::Int(503)),
+    ] {
+        let dir = TestDir::new("quota-rotation-error");
+        let email = "quota@example.invalid";
+        let (store, state, clock) = quota_setup(&dir, email, true);
+        let original = store.read_live_raw().unwrap();
+        let http = ScriptedHttp::default();
+        http.push(response(401, b"{}"));
+        http.push(response(status, body.as_bytes()));
+        let net = QuotaNet::new(&http, &clock, &state);
+        let result = net.query(email, true, QueryMode::Preflight, None);
+        assert_eq!(result.get("error_code"), Some(&expected));
+        assert_eq!(store.read_live_raw().unwrap(), original);
+        assert_eq!(http.count(), 2);
+    }
+}
+
+#[test]
 fn quota_handles_401_403_429_5xx_and_cooldowns() {
     let now = 1_700_000_000i64;
     for (status, expected_code, paused, should_cooldown) in [
@@ -2094,6 +2174,16 @@ fn quota_handles_401_403_429_5xx_and_cooldowns() {
         let dir = TestDir::new(&format!("quota-{status}"));
         let email = "quota@example.com";
         let (store, state, clock) = quota_setup(&dir, email, true);
+        if status == 401 {
+            let mut credential = Json::parse_bytes(&store.read_live_raw().unwrap()).unwrap();
+            credential
+                .get_mut("tokens")
+                .unwrap()
+                .remove("refresh_token");
+            store
+                .write_live_raw(&credential.to_bytes().unwrap())
+                .unwrap();
+        }
         let http = ScriptedHttp::default();
         http.push(response(status, b"{}".to_vec()));
         let net = QuotaNet::new(&http, &clock, &state);
@@ -2248,6 +2338,53 @@ fn release_http(http: &BlockingHttp) {
     let (lock, cond) = &*http.release;
     *lock.lock().unwrap() = true;
     cond.notify_all();
+}
+
+#[test]
+fn quota_concurrent_queries_send_only_one_refresh_grant() {
+    let dir = TestDir::new("quota-rotation-coalesced");
+    let email = "quota@example.invalid";
+    let (_, state, _) = quota_setup(&dir, email, true);
+    let clock = SyncClock::new(1_700_000_000);
+    let renewal = Arc::new(blocking_http(response_json(
+        200,
+        &Json::object([
+            ("access_token", "renewed-access-fixture".into()),
+            ("refresh_token", "renewed-refresh-fixture".into()),
+        ]),
+    )));
+    let blocked = renewal.clone();
+    let http = HandlerHttp::new(move |request| {
+        if request.method == "POST" {
+            blocked.send(request).unwrap()
+        } else if request.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("Authorization") && v == "Bearer renewed-access-fixture"
+        }) {
+            response_json(
+                200,
+                &usage_body(email, "acct-1", 1_700_000_000, 0.0, 20_000),
+            )
+        } else {
+            response(401, b"{}")
+        }
+    });
+    std::thread::scope(|scope| {
+        let query =
+            || QuotaNet::new(&http, &clock, &state).query(email, true, QueryMode::Preflight, None);
+        let first = scope.spawn(query);
+        let (lock, cond) = &*renewal.started;
+        let guard = lock.lock().unwrap();
+        let (guard, _) = cond
+            .wait_timeout_while(guard, Duration::from_secs(5), |started| !*started)
+            .unwrap();
+        assert!(*guard);
+        drop(guard);
+        let second = scope.spawn(query);
+        release_http(&renewal);
+        assert_eq!(first.join().unwrap().bool_at("ok"), Some(true));
+        assert_eq!(second.join().unwrap().bool_at("ok"), Some(true));
+    });
+    assert_eq!(renewal.requests.lock().unwrap().len(), 1);
 }
 
 #[test]
