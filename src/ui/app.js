@@ -441,6 +441,8 @@
     if (previous) ui.history.push(previous);
     navigation.invalidate();ui.recording=null;
     ui.page=page;ui.email=target;
+    if(page!=='quota-overview'){ui.providerForm=false;ui.providerConfirm=null;}
+    if(page==='usage'&&ui.scope!=='all')void loadProviderSavings(ui.scope);
     if(page==='connection')NXConnection.enter(api,target,()=>{if(ui.page==='connection')renderSheet();});
     home.inert=true;sheet.hidden=false;
     setSize('workspace');renderSheet(false);
@@ -746,6 +748,7 @@
     const outgoing = ui.page==='remote' && sheet.querySelector('.remote-qr-overlay[data-active="true"]');
     const content = outgoing && [...outgoing.childNodes];
     patchHTML(sheet,markup,{preserveFields:preserve});
+    if(ui.providerForm)updateProviderFields($('#provider-bind-form'));
     if (outgoing?.isConnected && outgoing.dataset.active==='false')
       window.NXRemote.fadeOut(outgoing,content);
 
@@ -977,6 +980,74 @@
     }
     else if(['all','codex'].includes(platform)){try{await api(scope==='all'?'get_usage_all':'get_usage',...(scope==='all'?[false]:[scope,false]));}catch(error){if(navigation.current(ticket))notify(error.message);}}
   }
+  async function loadProviderSavings(account) {
+    const ticket=navigation.ticket();
+    try{
+      const result=await api('provider_savings',{account});
+      if(navigation.current(ticket)&&ui.page==='usage'&&ui.scope===account){
+        ui.providerSavings={account,result};renderSheet(true);
+      }
+    }catch{/* Older bridges may have no billing data. */}
+  }
+  function updateProviderFields(form) {
+    if(!form)return;
+    const provider=form.elements.provider.value;
+    form.querySelector('[data-provider-region]').hidden=provider!=='moonshot';
+    form.querySelector('[data-provider-account]').textContent=provider==='copilot'?'GitHub 用户名':'账号名称';
+    form.querySelector('[data-provider-credential]').textContent=provider==='copilot'?'Fine-grained PAT（Plan 读取）':'API Key';
+  }
+  let providerPending=false;
+  async function providerAction(method,...args) {
+    if(providerPending)return false;
+    providerPending=true;
+    try{
+      const result=await api(method,...args);
+      if(!result?.ok){
+        const errors={invalid_credential:'凭据格式有误',invalid_account:'账号信息有误',busy:'正在刷新其他账号，请稍后重试',account_limit:'已达绑定上限'};
+        notify(errors[result?.error]||'厂商账号操作失败',{tone:'error'});return false;
+      }
+      return result;
+    }catch{notify('厂商账号操作失败',{tone:'error'});return false;}
+    finally{providerPending=false;}
+  }
+  app.addEventListener('submit',async event=>{
+    const form=event.target;
+    if(form.id!=='provider-bind-form')return;
+    event.preventDefault();
+    if(providerPending)return;
+    const {provider,region,account,credential}=form.elements;
+    const binding={provider:provider.value,region:region.value,account:account.value.trim(),credential:credential.value.trim()};
+    credential.value='';
+    const ticket=navigation.ticket();
+    const bound=await providerAction('provider_bind',binding);
+    if(bound){
+      if(navigation.current(ticket)){ui.providerForm=false;renderSheet();}
+      await providerAction('provider_refresh',bound.id);
+      await poll(true);
+    }
+  });
+  app.addEventListener('change',async event=>{
+    if(event.target.id==='provider-choice'){updateProviderFields(event.target.form);return;}
+    if(!event.target.matches('[data-provider-statement]'))return;
+    nativeDialog=false;
+    const file=event.target.files[0],account=ui.scope,ticket=navigation.ticket();
+    event.target.value='';
+    if(!file)return;
+    try{
+      if(file.size>60*1024)throw Error();
+      const statement=JSON.parse(await file.text());
+      if(!Array.isArray(statement?.usage)||!navigation.current(ticket))throw Error();
+      const result=await api('provider_savings',{...statement,account,save:true});
+      if(!result?.ok)throw Error();
+      if(navigation.current(ticket)){ui.providerSavings={account,result};renderSheet(true);}
+    }catch{if(navigation.current(ticket))notify('无法导入账期，请检查 JSON 文件',{tone:'error'});}
+  });
+  app.addEventListener('click',event=>{
+    if(event.target.matches('[data-provider-statement]'))nativeDialog=true;
+  });
+  app.addEventListener('cancel',event=>{
+    if(event.target.matches('[data-provider-statement]'))nativeDialog=false;
+  },true);
   async function openResumeDetails() {
     let ticket=navigation.ticket();
     try {
@@ -1374,6 +1445,12 @@
       case 'record-hotkey':ui.recording=target;renderSheet();break;
       case 'pick':{const clearing=data.settings.relay_pick===target||data.relay_wait?.email===target;await run(clearing?'cancel_relay_pick':'set_relay_pick',target);break;}
       case 'quota-overview':show('quota-overview');break;
+      case 'provider-form':ui.providerForm=!ui.providerForm;renderSheet();break;
+      case 'provider-refresh':if(await providerAction('provider_refresh',target))await poll(true);break;
+      case 'provider-unbind':ui.providerConfirm=ui.providerConfirm===target?null:target;renderSheet();break;
+      case 'provider-unbind-confirm':
+        if(await providerAction('provider_unbind',target)){ui.providerConfirm=null;await poll(true);}
+        break;
       case 'quota-metric':window.NXMotion?.settlePage();ui.quotaMetric=val;if(val==='time'&&ui.quotaScope==='relay')ui.quotaScope='five';renderSheet();break;
       case 'quota-scope':window.NXMotion?.settlePage();ui.quotaScope=val;if(val==='relay')ui.quotaMetric='quota';renderSheet();break;
       case 'usage-all':{

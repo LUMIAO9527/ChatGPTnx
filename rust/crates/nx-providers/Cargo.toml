@@ -4,5 +4,8 @@ edition.workspace = true
 version.workspace = true
 publish = false
 
+[features]
+test-loopback = []
+
 [dependencies]
 nx-vault = { workspace = true }

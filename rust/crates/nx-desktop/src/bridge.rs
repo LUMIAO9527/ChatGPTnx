@@ -493,6 +493,22 @@ pub const METHODS: &[MethodSpec] = &[
         name: "get_subscription",
         params: &[req_str("email"), opt_bool("force", false)],
     },
+    MethodSpec {
+        name: "provider_bind",
+        params: &[req_obj("binding")],
+    },
+    MethodSpec {
+        name: "provider_unbind",
+        params: &[req_str("id")],
+    },
+    MethodSpec {
+        name: "provider_refresh",
+        params: &[opt_null_str("id")],
+    },
+    MethodSpec {
+        name: "provider_savings",
+        params: &[req_obj("statement")],
+    },
     // Window
     MethodSpec {
         name: "resize_panel",

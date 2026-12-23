@@ -546,6 +546,9 @@ html,body,:root[data-appearance="dark"] body {background:var(--bg)}
 .q-fill,.m-fill {background:var(--contrast)}
 .usage-summary {display:grid;grid-template-columns:repeat(3,1fr);text-align:center;gap:6px;font-size:12px}
 .usage-summary strong {display:block;font-size:16px;margin-top:6px;overflow-wrap:anywhere}
+.usage-summary.billing-summary {grid-template-columns:minmax(0,1fr) minmax(0,1.3fr) minmax(0,1fr)}
+.usage-summary .billing-coverage {grid-column:1/-1;text-align:left}
+.billing-values > span {display:inline-block;white-space:nowrap}
 .console-shell {padding:0 12px 12px;--deck:min(calc(218px + 10px),32cqh)}
 
 

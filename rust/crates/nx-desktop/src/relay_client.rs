@@ -1137,7 +1137,7 @@ impl<C: Counters> Client<C> {
         let path = format!("/{}", path.as_str().ok_or(Rejected)?);
         let post = matches!(
             path.as_str(),
-            "/v2/pair" | "/v2/accounts/switch" | "/v2/resume/toggle"
+            "/v2/pair" | "/v2/accounts/switch" | "/v2/resume/toggle" | "/v2/providers/refresh"
         );
         if !post && !matches!(path.as_str(), "/v2/status" | "/v2/session") {
             return Err(Rejected);

@@ -14,6 +14,7 @@ struct FixtureDesktop {
     writes: usize,
     resume: bool,
     mismatch: bool,
+    provider_refreshes: usize,
 }
 impl Desktop for FixtureDesktop {
     fn snapshot(&mut self) -> Json {
@@ -26,6 +27,11 @@ impl Desktop for FixtureDesktop {
         assert_eq!(email, "beta@example.invalid");
         self.writes += 1;
         Json::parse(r#"{"ok":true,"accepted":true}"#).unwrap()
+    }
+    fn refresh_provider(&mut self, id: &str) -> Json {
+        assert_eq!(id, "0123456789abcdef0123456789abcdef");
+        self.provider_refreshes += 1;
+        Json::object([("ok", true.into())])
     }
     fn set_resume(&mut self, enabled: bool) -> Option<bool> {
         if !self.mismatch {
@@ -614,7 +620,9 @@ fn http_pair_status_revision_and_write_routes() {
     let printable = std::str::from_utf8(&first.body).unwrap();
     assert!(!printable.contains("example.invalid"));
     let status = data(&first);
-    assert_eq!(status.as_object().unwrap().len(), 14);
+    assert_eq!(status.as_object().unwrap().len(), 16);
+    assert_eq!(status.get("provider_accounts"), Some(&Json::Array(vec![])));
+    assert_eq!(status.get("provider_savings"), Some(&Json::Null));
     let revision = status.int_at("revision").unwrap();
     assert_eq!(
         data(&request(&mut state, &mut desktop, &route, 110)).int_at("revision"),
@@ -624,6 +632,16 @@ fn http_pair_status_revision_and_write_routes() {
     let id = accounts[1].str_at("id").unwrap();
     assert_eq!(id.len(), 16);
     let auth = format!("{cookie}X-NX-CSRF: {csrf}\r\n");
+    let refresh_path = "/v2/providers/refresh";
+    let refresh_body = r#"{"providerId":"0123456789abcdef0123456789abcdef"}"#;
+    let unauthorized = post(refresh_path, &cookie, refresh_body);
+    assert_eq!(request(&mut state, &mut desktop, &unauthorized, 110).code, 403);
+    let invalid = post(refresh_path, &auth, r#"{"providerId":"wrong"}"#);
+    assert_eq!(request(&mut state, &mut desktop, &invalid, 110).code, 400);
+    assert_eq!(desktop.provider_refreshes, 0);
+    let refresh = post(refresh_path, &auth, refresh_body);
+    assert_eq!(data(&request(&mut state, &mut desktop, &refresh, 110)).bool_at("ok"), Some(true));
+    assert_eq!(desktop.provider_refreshes, 1);
     let switch = |revision, request_id| {
         post(
             "/v2/accounts/switch",

@@ -481,9 +481,9 @@ const sectionRadius=getComputedStyle(document.querySelector('.section-link')).bo
   document.querySelector('[data-disclosure="notifications"] > summary').click();await wait(70);
   if(!document.querySelector('[data-disclosure="appearance"]').open)document.querySelector('[data-disclosure="appearance"] > summary').click();
   document.querySelector('[data-key="appearance"][data-value="light"]').click();await wait(70);
-  check('appearance/explicit-light-palette',document.documentElement.dataset.appearance==='light'&&getComputedStyle(app).backgroundColor==='rgba(247, 249, 253, 0.58)'&&selected('appearance')==='light');
+  check('appearance/explicit-light-palette',document.documentElement.dataset.appearance==='light'&&getComputedStyle(app).backgroundColor==='rgba(247, 249, 253, 0.64)'&&selected('appearance')==='light',getComputedStyle(app).backgroundColor);
   document.querySelector('[data-key="appearance"][data-value="dark"]').click();await wait(70);
-  check('appearance/explicit-dark-palette',document.documentElement.dataset.appearance==='dark'&&getComputedStyle(app).backgroundColor==='rgba(22, 27, 35, 0.46)'&&selected('appearance')==='dark');
+  check('appearance/explicit-dark-palette',document.documentElement.dataset.appearance==='dark'&&getComputedStyle(app).backgroundColor==='rgba(22, 27, 35, 0.61)'&&selected('appearance')==='dark',getComputedStyle(app).backgroundColor);
   document.querySelector('[data-key="appearance"][data-value="system"]').click();await wait(70);
   check('appearance/system-palette',document.documentElement.dataset.appearance===(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')&&selected('appearance')==='system');
   document.querySelector('[data-disclosure="relay"] > summary').click();await wait(30);

@@ -522,6 +522,28 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .account-usage-row { display: flex; width: 100%; align-items: center; gap: 12px; min-height: 56px; padding: 8px; text-align: left; }
 .account-usage-row .usage-number { margin-left: auto; text-align: right; font-size: var(--font-subtitle); font-weight: 550; white-space: nowrap; }
 .account-usage-row small { display: block; margin-top: 3px; color: var(--muted); font-size: var(--font-small); font-weight: 400; }
+.provider-section { margin-block: 12px; }
+.provider-section .section-title { height: auto; min-height: 28px; justify-content: space-between; }
+.provider-section .account-usage-list,.provider-form { gap: 0; border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--surface); }
+.provider-row,.provider-estimate { padding: 10px 12px; }
+.provider-row { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.2fr); gap: 6px 8px; align-items: start; }
+.provider-row + .provider-row { border-top: 1px solid var(--line); }
+.provider-row .identity-copy { min-width: 0; overflow-wrap: anywhere; }
+.provider-value { text-align: right; overflow-wrap: anywhere; }
+.provider-value > span { display: inline-block; white-space: nowrap; }
+.provider-value small,.provider-estimate small { display: block; color: var(--muted); font-size: var(--font-small); }
+.provider-actions { grid-column: 1 / -1; display: flex; justify-content: flex-end; gap: 6px; }
+.provider-form { margin-top: 8px; padding: 10px 12px; display: grid; gap: 8px; }
+.provider-form .field { min-height: 32px; padding: 5px 8px; border-radius: 8px; }
+.provider-form label { display: grid; gap: 3px; }
+.provider-form label[hidden] { display: none; }
+.provider-form button { justify-self: end; }
+.provider-estimate > div { display: flex; justify-content: space-between; gap: 8px; padding-block: 3px; }
+.provider-estimate > div > strong { text-align: right; overflow-wrap: anywhere; }
+.provider-estimate small { margin-top: 5px; }
+.provider-import { position: relative; cursor: pointer; }
+.provider-import input { position: absolute; inset: 0; opacity: 0; width: 100%; cursor: pointer; }
+.provider-import:focus-within { outline: 2px solid var(--ink); }
 
 .detail-body { padding: 4px 16px 6px; display: flex; flex-direction: column; gap: 3px; overflow-y: auto; overscroll-behavior: contain; }
 .detail-body > * { flex: 0 0 auto; }

@@ -762,6 +762,7 @@ dependencies = [
  "nx-continuation",
  "nx-media",
  "nx-proto",
+ "nx-providers",
  "nx-relay",
  "nx-remote",
  "nx-transport",

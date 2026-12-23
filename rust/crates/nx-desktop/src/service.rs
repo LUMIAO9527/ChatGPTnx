@@ -32,6 +32,7 @@ pub(crate) mod bot_resume;
 mod notices;
 mod operations;
 mod preferences;
+mod provider_billing;
 
 pub const IMPLEMENTED_METHODS: &[&str] = &[
     "retry_query",
@@ -71,6 +72,10 @@ pub const IMPLEMENTED_METHODS: &[&str] = &[
     "read_agent_usage",
     "refresh_usage_scope",
     "get_subscription",
+    "provider_bind",
+    "provider_unbind",
+    "provider_refresh",
+    "provider_savings",
     "set_account_meta",
     "update_account_meta",
     "read_account_clipboard",
@@ -442,6 +447,7 @@ pub struct Service {
     notices: notices::Notices,
     quota_results: HashMap<String, Json>,
     usage_results: HashMap<String, Json>,
+    provider_billing: Option<provider_billing::Billing>,
     recovery_needed: bool,
     pauses: PauseHandle,
     switching: bool,
@@ -544,13 +550,18 @@ fn relay_identity_in(
 
 impl crate::mobile_http::Desktop for Service {
     fn snapshot(&mut self) -> Json {
+        self.drain_provider_billing();
         let current = self
             .store
             .as_ref()
             .and_then(Store::current_account)
             .map_or(Json::Null, Json::from);
+        let provider_accounts = self.billing_accounts();
+        let provider_savings = current.as_str().map(|account| self.billing_savings(account)).unwrap_or(Json::Null);
         Json::object([
             ("accounts", self.public_accounts()),
+            ("provider_accounts", provider_accounts),
+            ("provider_savings", provider_savings),
             ("current", current),
             ("settings", self.settings.clone()),
             ("switching", Json::Bool(self.switching)),
@@ -563,6 +574,13 @@ impl crate::mobile_http::Desktop for Service {
                 ),
             ),
         ])
+    }
+
+    fn refresh_provider(&mut self, id: &str) -> Json {
+        if self.quitting {
+            return error_result("maintenance_in_progress");
+        }
+        self.provider_operation("provider_refresh", &[id.into()])
     }
 
     fn switch(&mut self, email: &str) -> Json {
@@ -644,6 +662,7 @@ impl Service {
             notices: Default::default(),
             quota_results: HashMap::new(),
             usage_results: HashMap::new(),
+            provider_billing: None,
             recovery_needed: false,
             pauses: PauseHandle::default(),
             switching: false,
@@ -661,6 +680,7 @@ impl Service {
             );
         }
         self.quota_state = Some(QuotaState::new(store.clone()));
+        self.provider_billing = provider_billing::Billing::open(&store).ok();
         self.recovery_needed = account_switch::journal_requires_recovery(&store).unwrap_or(true);
         self.pauses.set_continuation_paused(self.recovery_needed);
         self.pauses.set_remote_input_paused(self.recovery_needed);
@@ -1019,6 +1039,7 @@ impl Service {
                 ]),
             ),
         ]);
+        data.set("provider_accounts", self.billing_accounts());
         if initial {
             let mut report = self.cached_agent_usage();
             if report
@@ -1424,6 +1445,7 @@ impl Service {
             | "uninstall_app" => Ok(self.maintenance_action(method, args)),
             "remote_connection" => Ok(self.remote_connection(args)),
             "get_data" => {
+                self.drain_provider_billing();
                 let initial = match args.first() {
                     None => false,
                     Some(Json::Bool(value)) => *value,
@@ -1491,6 +1513,9 @@ impl Service {
             "reauth_finish" => Ok(self.reauth_finish()),
             "consume_reset" => Ok(self.consume_reset(args)),
             "get_usage" => Ok(self.get_usage(args)),
+            "provider_bind" | "provider_unbind" | "provider_refresh" | "provider_savings" => {
+                Ok(self.provider_operation(method, args))
+            }
             "refresh_one" => Ok(self.refresh_one(args)),
             "switch" => Ok(self.switch_method(args)),
             "relay" => Ok(self.relay_method(args)),

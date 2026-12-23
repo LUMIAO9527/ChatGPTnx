@@ -2,7 +2,7 @@ use super::*;
 use crate::quota_net::{resume_policy_at, QueryMode};
 use crate::service::project_usage_report;
 use std::collections::{BTreeMap, HashSet};
-pub(super) fn day(timestamp: i64) -> String {
+pub(in crate::service) fn day(timestamp: i64) -> String {
     // Proleptic Gregorian civil date, with the Unix epoch as day zero.
     let z = timestamp.div_euclid(86400) + 719468;
     let era = z.div_euclid(146097);
@@ -92,6 +92,7 @@ impl Service {
             return;
         }
         self.extra.last_discovery = Some(now);
+        self.poll_provider_billing();
         let (Some(store), Some(home)) = (self.store.as_ref(), self.ports.process.usage_home())
         else {
             return;
