@@ -266,7 +266,7 @@ impl Billing {
         if let Some(entry) = entry {
             if entry.job.is_none() && entry.attempted.is_none_or(|t| t.elapsed() >= MIN_INTERVAL) {
                 if running == MAX_RUNNING {
-                    return Err("busy");
+                    return Err("refresh_in_progress");
                 }
                 let client = self.client.clone();
                 let connection = entry.connection.clone();

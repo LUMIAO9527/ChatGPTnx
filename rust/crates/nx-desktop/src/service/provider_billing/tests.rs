@@ -62,6 +62,50 @@ fn statement() -> Json {
 }
 
 #[test]
+fn provider_refresh_reports_refresh_in_progress_at_concurrency_limit() {
+    let root = Temp::new();
+    let store = root.store();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let client = ProviderClient::loopback(store.data_dir(), listener.local_addr().unwrap().port());
+    let mut billing = Billing::load(&store, client).unwrap();
+    let bound = billing
+        .bind(
+            &store,
+            &Json::object([
+                ("provider", "deepseek".into()),
+                ("account", "wallet A".into()),
+                ("credential", KEY.into()),
+            ]),
+        )
+        .unwrap();
+    let finish: Vec<_> = (0..MAX_RUNNING)
+        .map(|_| {
+            let (sender, receiver) = std::sync::mpsc::channel::<()>();
+            billing.retired.push(std::thread::spawn(move || {
+                let _ = receiver.recv();
+                Refresh {
+                    status: Status::Network,
+                    snapshot: None,
+                }
+            }));
+            sender
+        })
+        .collect();
+
+    let mut service = Service::new().with_store(store);
+    service.provider_billing = Some(billing);
+    let mut bridge = Bridge::new(service);
+    let result = call(
+        &mut bridge,
+        "provider_refresh",
+        vec![bound.str_at("id").unwrap().into()],
+    );
+    assert_eq!(result.bool_at("ok"), Some(false));
+    assert_eq!(result.str_at("error"), Some("refresh_in_progress"));
+    drop(finish);
+}
+
+#[test]
 fn provider_bridge_loopback_bind_refresh_unbind_and_savings() {
     let root = Temp::new();
     let store = root.store();
