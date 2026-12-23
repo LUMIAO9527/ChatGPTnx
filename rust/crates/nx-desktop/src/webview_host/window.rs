@@ -91,6 +91,12 @@ thread_local! {
  static ACTION:Cell<u32>=const{Cell::new(0)};
  static RESTART:Cell<u32>=const{Cell::new(0)};
  static SWITCH_WAIT:Cell<bool>=const{Cell::new(false)};
+ static POWER:Cell<Option<bool>>=const{Cell::new(None)};
+ static PANEL_OPENED:Cell<bool>=const{Cell::new(false)};
+}
+
+pub(super) fn quota_environment() -> (Option<bool>, bool) {
+    (POWER.take(), PANEL_OPENED.take())
 }
 const TOGGLE: u32 = 1;
 const OPEN: u32 = 2;
@@ -111,7 +117,15 @@ extern "system" fn procedure(h: Ptr, m: u32, w: usize, l: isize) -> isize {
         shell::WM_TRAY_SHOW => OPEN,
         shell::WM_STOP => STOP,
         0x10 => CLOSE,
-        0x1a | 0x31a | 0x31e | 0x218 | 0x2e0 => {
+        0x218 => {
+            match w {
+                4 => POWER.set(Some(false)),
+                18 => POWER.set(Some(true)),
+                _ => {}
+            }
+            return unsafe { DefWindowProcW(h, m, w, l) };
+        }
+        0x1a | 0x31a | 0x31e | 0x2e0 => {
             ACTION.set(ACTION.get() | RESTYLE);
             return unsafe { DefWindowProcW(h, m, w, l) };
         }
@@ -195,6 +209,7 @@ pub(super) struct Window {
     pub visible: bool,
     pub restyle: bool,
     edges: super::corners::Edges,
+    _network_changes: Option<crate::service::NetworkChanges>,
 }
 impl Window {
     pub fn new() -> Result<Self> {
@@ -255,6 +270,7 @@ impl Window {
                 visible: false,
                 restyle: false,
                 edges: Default::default(),
+                _network_changes: (!cfg!(test)).then(crate::service::NetworkChanges::register),
             })
         }
     }
@@ -394,6 +410,7 @@ impl Window {
     }
     pub fn reveal(&self) {
         if self.visible && unsafe { IsWindowVisible(self.hwnd) } == 0 {
+            PANEL_OPENED.set(true);
             unsafe {
                 ShowWindow(self.hwnd, 5);
                 self.edges.visible(true);

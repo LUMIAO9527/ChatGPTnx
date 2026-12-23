@@ -13,7 +13,7 @@ window.NXViews.onboarding = ({data,ui,config,esc,icon,tool,busy,statusBar,status
       ?`<footer data-action-rail class="onboarding-foot"><button class="control control--large secondary" data-action="location-keep" ${busy?'disabled':''} title="当前：${esc(data.location.current)}">继续使用当前位置</button><button class="control control--large primary" data-action="location-install" ${busy?'disabled':''}>${changed?'安装到所选位置':'安装到推荐位置'} ${icon('arrow')}</button></footer>`
       :`<footer data-action-rail class="onboarding-foot single"><button class="control control--large primary" data-action="location-keep" ${busy?'disabled':''}>继续使用当前位置 ${icon('arrow')}</button></footer>`;
     return `${header(false)}
-    <div class="onboarding-main"><span class="eyebrow">首次设置</span><div class="flow-symbol">${icon('folder')}</div><h1>${installing?'正在安装…':'选择程序文件夹'}</h1><p class="flow-subtitle">${installing?(data.operation.phase||'正在准备…'):'程序和账号数据都会保存在这里。'}</p>
+    <div class="onboarding-main"><span class="eyebrow">首次设置</span><div class="flow-symbol">${icon('folder')}</div><h1>${installing?'正在安装…':'选择程序文件夹'}</h1><p class="flow-subtitle">${installing?window.NXNotifications.progress(data.operation.phase,'正在安装'):'程序和账号数据都会保存在这里。'}</p>
     <button class="location-row" data-action="location-browse" title="${esc(target)}" ${busy||!ready?'disabled':''}><span class="location-mark">${icon('folder')}</span><span class="location-copy"><strong class="location-path">${esc(target)}</strong><span class="location-label">${!ready?'正在连接本地应用…':changed?'所选位置':'推荐位置'}</span></span>${icon('chevron')}</button>
     </div>
     ${ready?footer:''}`;
@@ -30,7 +30,7 @@ window.NXViews.onboarding = ({data,ui,config,esc,icon,tool,busy,statusBar,status
     :{sub:'保存时遇到意外问题。',steps:['重启程序后再试','仍失败请在“设置 → 关于”联系支持']};
   const title=!connected?'从这里，开始接力。':saving?'正在保存账号':failure?'保存未完成':ready?'账号已就绪':running?'等待你完成登录':'从这里，开始接力。';
   const subtitle=!connected?'连接本地应用后，继续设置你的第一个账号。':saving?'保存完成后进入首页。':failure?failCopy.sub:ready?'确认后加入你的账号列表。':running?'在 ChatGPT 桌面端登录，完成后回到这里。':'先连接你的第一个 ChatGPT 账号。';
-  const status=!connected?'正在连接本地应用…':saving?data.operation.phase:failure?'保存未完成':ready?'已检测到桌面端登录账号':running?'正在等待登录':'ChatGPT 桌面端未运行';
+  const status=!connected?'正在连接本地应用…':saving?window.NXNotifications.progress(data.operation.phase,'正在保存'):failure?'保存未完成':ready?'已检测到桌面端登录账号':running?'正在等待登录':'ChatGPT 桌面端未运行';
   const flow=failed
     ?`<ol class="flow-steps flow-steps--advice" aria-label="处理提示">${failCopy.steps.map((step,index)=>`<li><span>${index+1}</span>${esc(step)}</li>`).join('')}</ol>`
     :`<ol class="flow-steps" aria-label="设置进度"><li class="${ready?'done':'active'}"><span>${ready?icon('check'):'1'}</span>登录桌面端</li><li class="${ready?'active':''}"><span>2</span>保存账号</li></ol>`;

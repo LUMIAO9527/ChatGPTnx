@@ -3,7 +3,7 @@
 Pure standard-library helper; it never starts a browser, relay server or GUI.
 Default mode rewrites the reviewed pins for the Python loader and both relay
 implementations when the source digest changes. --check verifies them
-without writing. --public copies the 11 reviewed source files byte-for-byte to
+without writing. --public copies the reviewed source files byte-for-byte to
 a relay public directory and verifies the delivery copy matches the source.
 """
 from pathlib import Path

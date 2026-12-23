@@ -472,19 +472,19 @@ window.NXRemote = (() => {
       // The device list keeps this warning visible across polls until a save succeeds.
       const inline = action==='stop' && next.stopSave==='pending' ||
         action==='pair' && mode==='relay' && next.relayDeviceLimit;
-      error=inline ? '' : message||'';
+      error=inline || !message ? '' : window.NXNotifications.failure(result,'远程操作失败');
       if (!error) {
         editing=removing=null;
         if (action==='revoke'||action==='rename')
           ctx.notify(action==='revoke'?'已解除设备配对':'设备名称已更新',{tone:'success'});
       }
     } catch {
-      if (epoch===generation) error='操作未完成，请重试';
+      if (epoch===generation) error='远程操作失败';
     } finally {
       if (running===request) running=null;
     }
     if (epoch!==generation || !ctx.active()) return;
-    if (error) ctx.notify(error,{tone:'error'});
+    if (error) ctx.notify(error,{tone:window.NXNotifications.tone(error)});
     if (!error && reconnectRelay) return perform(ctx,'pair',{mode:'relay',automatic:action==='enter'});
     // Only initial setup may fall back. Keep an explicit route choice on errors.
     if (!error && waitingForRoute && canPair() && !state.issuing && !currentPair()) return perform(ctx,'pair',{mode,automatic:true});

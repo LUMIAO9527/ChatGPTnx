@@ -1,3 +1,4 @@
+import './notifications.js?v=__NXV__';
 import {surface} from './surface.js?v=__NXV__';
 import {render} from './control.js?v=__NXV__';
 import {windows} from './window.js?v=__NXV__';
@@ -14,19 +15,17 @@ if(relay && !ticket && !scan.has('k')){
 }
 history.replaceState(null,'',location.pathname);
 const $=s=>document.querySelector(s);
+const {failure}=globalThis.NXNotifications;
 let noticeTimer;
 function note(message,persistent=false){
   const toast=$('#notice');
-  let text=String(message?.message??message??'').trim();
-  if(/fail(?:ed)? (?:to )?fetch|load failed|network ?error|network request failed/i.test(text))
-    text='网络连接失败，请稍后重试';
-  else if(text&&!/[\u3400-\u9fff]/.test(text))text='操作未完成，请稍后重试';
+  const text=message;
   clearTimeout(noticeTimer);
   const card=$('#stateCard');
   if(persistent||!online){
     card.hidden=false;
     $('#stateText').textContent=text||'正在连接电脑…';
-    $('#retry').hidden=text!=='网络连接失败，请稍后重试';
+    $('#retry').hidden=!['网络异常','请求超时'].includes(text);
     $('#refresh').hidden=true;
   }
   toast.textContent=persistent||!online||(!card.hidden&&$('#stateText').textContent===text)?'':text;
@@ -44,7 +43,7 @@ async function api(path,data){
     if(e.terminal&&epoch===generation&&online){
       disconnect(ws,false);
       session=null;sessionWanted=false;
-      note(e,true);
+      note(failure(e),true);
     }
     throw e;
   }
@@ -62,10 +61,10 @@ async function fetchApi(path,data){
   }
   const r=await fetch('/v2/'+path,{redirect:'error',cache:'no-store',method:data?'POST':'GET',
     headers:data?{'Content-Type':'application/json','X-NX-CSRF':session?.csrf||''}:{},body:data?JSON.stringify(data):undefined});
-  if(r.status===503)throw Error('电脑暂时不可用，正在重连…');
+  if(r.status===503)throw Error('电脑离线');
   if(r.status===403)throw Object.assign(Error('连接已失效，请重新扫码'),{terminal:true});
-  if(r.headers.get('X-NX')!=='2')throw Error('疑似网络登录门户，请检查 Wi-Fi');
-  if(!r.ok)throw Error(r.status===409?'状态已变化，请刷新':'连接已失效或被拒绝，请重新扫码');
+  if(r.headers.get('X-NX')!=='2')throw Error('network');
+  if(!r.ok)throw Error(r.status===409?'conflict':'请求未完成');
   return r.json();
 }
 function status(s){
@@ -81,7 +80,7 @@ async function refreshStatus(){
   if(!online)return;
   const epoch=generation;
   try{const next=await api('status');if(epoch===generation)status(next)}
-  catch(e){if(epoch===generation)note(e)}
+  catch(e){if(epoch===generation)note(failure(e))}
 }
 async function post(path,data){
   if(writing||!online||!session.write)return;
@@ -93,9 +92,9 @@ async function post(path,data){
     const r=await api(path,data);
     if(epoch!==generation)throw Error('操作结果待核实');
     if(path==='providers/refresh'){
-      if(!r.ok)note(r.error==='busy'?'正在刷新其他账号，请稍后重试':'刷新未完成');
-    }else note(r.error||(!r.ok?'操作未完成':data.id?r.alreadyCurrent?'已是当前账号':'已受理切换':'接续设置已更新'));
-  }catch(e){if(epoch===generation)note(relay?'操作结果待核实，请在电脑上确认':e.message)}
+      if(!r.ok)note(failure(r,'刷新失败'));
+    }else note(r.error||!r.ok?failure(r):data.id?r.alreadyCurrent?'已是当前账号':'已受理切换':'接续设置已更新');
+  }catch(e){if(epoch===generation)note(failure(e,relay?'请确认操作结果':'操作失败'))}
   switching=writing=false;
   if(epoch!==generation){if(last&&session)status(last);return}
   try{const next=await api('status');if(epoch===generation)status(next)}
@@ -313,7 +312,7 @@ async function recover(){
     session=next;connect();
   }catch(e){
     if(epoch!==generation)return;
-    note(e,!!e.terminal);
+    note(failure(e),!!e.terminal);
     if(!e.terminal)retry=setTimeout(recover,1500);
     else {session=null;sessionWanted=false;$('#link span:last-child').textContent='离线'}
   }
@@ -321,7 +320,7 @@ async function recover(){
 $('#retry').onclick=()=>{
   clearTimeout(retry);
   if(sessionWanted)recover();
-  else start().catch(e=>note(e,true));
+  else start().catch(e=>note(failure(e),true));
 };
 function hide(event){
   if(event?.type!=='pagehide'&&ws&&directLabel()){
@@ -390,5 +389,5 @@ if(/^[0-9a-f]{12}$/.test(revision) && ['app.js','mobile.css','tokens.css'].every
    ['--bg','--ink'].every(key=>styles.getPropertyValue(key).trim())){
   $('#startup').remove();
   $('#screen').hidden=false;
-  start().catch(e=>{note(e,true);$('#link span:last-child').textContent='离线'});
+  start().catch(e=>{note(failure(e),true);$('#link span:last-child').textContent='离线'});
 }

@@ -1669,7 +1669,7 @@ fn embedded_desktop_html_and_mobile_digest_table_are_complete() {
     let pin = parse_string_constant(&remote_source, "SOURCE_SHA256");
     let manifest = assets::mobile_assets();
     assert_eq!(manifest.len(), files.len());
-    assert_eq!(manifest.len(), 11);
+    assert_eq!(manifest.len(), 12);
     assert_eq!(assets::MOBILE_SOURCE_PIN, pin);
     assert_eq!(assets::MOBILE_SOURCE_DIGEST, pin);
     assert_eq!(

@@ -810,6 +810,8 @@ impl<'a> LoginEngine<'a> {
                     PortError::Unavailable => "登录进程不可用".to_owned(),
                     PortError::Io(message) | PortError::Invalid(message) => message,
                     PortError::Timeout => "登录进程超时".to_owned(),
+                    PortError::Transport(_) => "登录进程连接失败".to_owned(),
+                    PortError::Cancelled => "登录已取消".to_owned(),
                 },
                 false,
             )

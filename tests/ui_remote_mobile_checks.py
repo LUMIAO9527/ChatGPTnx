@@ -370,9 +370,9 @@ def mobile(browser,theme,out):
             for error in ('Failed to fetch','TypeError: Failed to fetch','Load failed'):
                 page.add_init_script("window.fetch=async()=>{throw Error("+repr(error)+")}")
                 page.reload()
-                page.wait_for_selector('#stateCard:has-text("网络连接失败，请稍后重试")')
+                page.wait_for_selector('#stateCard:has-text("网络异常")')
                 assert not page.inner_text('#notice')
-                assert page.inner_text('body').count('网络连接失败，请稍后重试')==1
+                assert page.inner_text('body').count('网络异常')==1
             assert not errors,errors
         except Exception:
             print(errors,page.locator('body').inner_text()[:250])

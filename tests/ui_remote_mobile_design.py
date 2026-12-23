@@ -266,7 +266,7 @@ def run_theme(browser, theme, out):
             page.evaluate("mic.result('过期结果')")
             page.click('#voice')
             page.evaluate("mic.onerror({error:'not-allowed'})")
-            page.wait_for_selector('#notice:has-text("请允许使用麦克风")')
+            page.wait_for_selector('#notice:has-text("请允许麦克风")')
             assert page.text_content('#voice span')=='语音' and transcripts()[-3:]==['请','继续','执行回归测试']
             page.wait_for_selector('#notice',state='hidden')
             page.click('#voice')
@@ -287,9 +287,9 @@ def run_theme(browser, theme, out):
             page.click('#home')
             page.wait_for_selector('#panel')
             page.evaluate('''()=>{window.savedFetch=fetch;window.fetch=async()=>{throw Error("Failed to fetch")};testCtl.close()}''')
-            page.wait_for_selector('#stateCard:has-text("网络连接失败，请稍后重试")')
+            page.wait_for_selector('#stateCard:has-text("网络异常")')
             assert not page.inner_text('#notice')
-            assert page.inner_text('body').count('网络连接失败，请稍后重试')==1
+            assert page.inner_text('body').count('网络异常')==1
             assert page.is_visible('#stateCard #retry') and not page.is_visible('#refresh')
             page.click('#view')
             if theme=='light':

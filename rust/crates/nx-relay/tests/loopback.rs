@@ -12,13 +12,14 @@ use std::time::Duration;
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 const ORIGIN: &str = "https://relay.example.com";
 const ORIGIN_HOST: &str = "relay.example.com";
-const ASSET_FILES: [&str; 11] = [
+const ASSET_FILES: [&str; 12] = [
     "index.html",
     "app.js",
     "relay.js",
     "tokens.css",
     "control.js",
     "keyboard.js",
+    "notifications.js",
     "window.js",
     "rtc.js",
     "viewport.js",

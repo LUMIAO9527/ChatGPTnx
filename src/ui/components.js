@@ -175,18 +175,28 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     account.windows.every(w => w && Number.isFinite(w.used) && w.used>=0 && w.used<=100 &&
       Number.isFinite(w.resets_at) && w.resets_at>0 && w.resets_at<253402300800) ? account.windows : [];
   const remaining = window => Math.round((100-window.used)*10)/10;
+  const historicalWindow = w => w.resets_at<=Date.now()/1000;
+  const quotaStatus = account => {
+    const failures=account?.quota_failures;
+    const expired=displayWindows(account).some(historicalWindow);
+    const stamp=account?.fetched_at;
+    const last=(account?.quota_retained||expired)&&Number.isFinite(stamp)&&stamp>0
+      ?`上次更新 ${new Date(stamp*1000).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hourCycle:'h23'})}`:'';
+    return [failures>=3?'额度更新连续失败':failures!=null&&!account.quota_retained?'等待更新':'',last].filter(Boolean).join(' · ');
+  };
   const quotaSummary = account => {
     const windows=displayWindows(account);
-    return windows.length ? windows.slice(0,2).map(w=>`<span class="${remaining(w)<=10?'danger':''}"><em>${esc(w.label)}</em><strong class="mono">${remaining(w)}%</strong></span>`).join('')
-      : '<span class="unavailable">额度暂不可用</span>';
+    return windows.length ? windows.slice(0,2).map(w=>`<span class="${historicalWindow(w)?'muted':remaining(w)<=10?'danger':''}"><em>${esc(w.label)}${historicalWindow(w)?'历史':''}</em><strong class="mono">${remaining(w)}%</strong></span>`).join('')
+      : `<span class="unavailable">${esc(quotaStatus(account)||'额度暂不可用')}</span>`;
   };
   function quotaColumns(account) {
     const windows=displayWindows(account);
     const cells=windows.map(w=>{
-      return `<span class="roster-quota ${remaining(w)<=10?'danger':''}"><em>${esc(w.label)}</em><strong class="mono">${remaining(w)}%</strong></span>`;
+      return `<span class="roster-quota ${historicalWindow(w)?'muted':remaining(w)<=10?'danger':''}"><em>${esc(w.label)}${historicalWindow(w)?'历史':''}</em><strong class="mono">${remaining(w)}%</strong></span>`;
     }).join('');
-    return `<span class="roster-quotas" style="--quota-count:${Math.max(1,windows.length)}" aria-label="${esc(windows.length?'剩余额度':'额度暂不可用')}">${cells||'<span class="unavailable">额度暂不可用</span>'}</span>`;
+    const status=quotaStatus(account);
+    return `<span class="roster-quotas" style="--quota-count:${Math.max(1,windows.length)}" aria-label="${esc(status|| (windows.length?'剩余额度':'额度暂不可用'))}" ${status?`title="${esc(status)}"`:''}>${cells||`<span class="unavailable">${esc(status||'额度暂不可用')}</span>`}</span>`;
   }
   return {esc, icon, tool, link, settingsGroup, actionButton, pagination, pagedList, listPageSize, selectionButton, switchButton, segmented, systemSettings, autoRelaySetting, taskContinuationSetting,
-          notificationSettings, quotaSummary, quotaColumns, remaining, displayWindows, readableQuota, planLabel, accountName, accountChoice, creditValue, brandMark, avatar, accountIdentity};
+          notificationSettings, quotaSummary, quotaColumns, remaining, displayWindows, historicalWindow, quotaStatus, readableQuota, planLabel, accountName, accountChoice, creditValue, brandMark, avatar, accountIdentity};
 })();

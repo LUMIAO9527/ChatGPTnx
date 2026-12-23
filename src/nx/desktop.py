@@ -396,7 +396,10 @@ class Bridge:
         finally:
             self._service.desktop_gate.release()
     def refresh(self): return self._service.refresh()
-    def refresh_one(self, email): return self._service.refresh(email)
+    def refresh_one(self, email, visible=False):
+        if visible:
+            return {'ok': True, 'accepted': False}
+        return self._service.refresh(email)
     def switch(self, email): return self._service.switch(email)
     def relay(self, email=None): return self._service.relay(email)
     def remove(self, email): return self._service.remove(email)

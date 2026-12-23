@@ -33,6 +33,10 @@ mod notices;
 mod switch_notice;
 pub use switch_notice::{SwitchNotice, SwitchNoticeSink};
 mod operations;
+#[cfg(windows)]
+mod quota_network;
+#[cfg(windows)]
+pub(crate) use quota_network::{quota_network_online, take_network_change, NetworkChanges};
 mod preferences;
 mod provider_billing;
 
@@ -445,7 +449,7 @@ pub struct Service {
     login_flow: Option<LoginFlow>,
     login_result: Option<Json>,
     login_progress: Option<Json>,
-    quota_state: Option<QuotaState>,
+    quota_state: Option<std::sync::Arc<QuotaState>>,
     notices: notices::Notices,
     switch_notice_sink: Option<SwitchNoticeSink>,
     switch_notice_resume: Option<(String, SwitchNotice)>,
@@ -562,7 +566,10 @@ impl crate::mobile_http::Desktop for Service {
             .and_then(Store::current_account)
             .map_or(Json::Null, Json::from);
         let provider_accounts = self.billing_accounts();
-        let provider_savings = current.as_str().map(|account| self.billing_savings(account)).unwrap_or(Json::Null);
+        let provider_savings = current
+            .as_str()
+            .map(|account| self.billing_savings(account))
+            .unwrap_or(Json::Null);
         Json::object([
             ("accounts", self.public_accounts()),
             ("provider_accounts", provider_accounts),
@@ -687,7 +694,7 @@ impl Service {
                 state.get("relay_pick").cloned().unwrap_or(Json::Null),
             );
         }
-        self.quota_state = Some(QuotaState::new(store.clone()));
+        self.quota_state = Some(std::sync::Arc::new(QuotaState::new(store.clone())));
         self.provider_billing = provider_billing::Billing::open(&store).ok();
         self.recovery_needed = account_switch::journal_requires_recovery(&store).unwrap_or(true);
         self.pauses.set_continuation_paused(self.recovery_needed);
@@ -965,11 +972,11 @@ impl Service {
             .map_or(Json::Null, Json::from);
         let (recommended, automatic, order, updated) = self.relay_view(&accounts, current.as_str());
         #[cfg(windows)]
-        let background = self.extra.jobs.background;
+        let background = self.quota_refreshing();
         #[cfg(not(windows))]
         let background = false;
-        let refreshing = !background
-            && self.extra.operation.as_ref().and_then(|o| o.str_at("kind")) == Some("refresh");
+        let refreshing =
+            self.extra.operation.as_ref().and_then(|o| o.str_at("kind")) == Some("refresh");
         let flow_json = self.login_flow.as_ref().map_or(Json::Null, login_flow_json);
         let flow_kind = self.login_flow.as_ref().map(LoginFlow::kind);
         let retrying = self.login_flow.as_ref().is_some_and(LoginFlow::is_retrying);
@@ -985,11 +992,7 @@ impl Service {
             ("current", current),
             (
                 "operation",
-                if background {
-                    Json::Null
-                } else {
-                    self.extra.operation.clone().unwrap_or(Json::Null)
-                },
+                self.extra.operation.clone().unwrap_or(Json::Null),
             ),
             ("switching", self.switching.into()),
             ("refreshing", Json::Bool(refreshing)),
@@ -1360,7 +1363,10 @@ impl Service {
         #[cfg(windows)]
         self.stop_queries();
         #[cfg(windows)]
-        let listeners_clean = self.auto_limit.take().is_none_or(|mut watcher| watcher.shutdown());
+        let listeners_clean = self
+            .auto_limit
+            .take()
+            .is_none_or(|mut watcher| watcher.shutdown());
         #[cfg(not(windows))]
         let listeners_clean = true;
         self.bot_resume.take();
@@ -2994,6 +3000,24 @@ impl Service {
                 ("error", Json::from("账号不存在")),
             ]);
         };
+        #[cfg(windows)]
+        if self.extra.quota_jobs.is_some() {
+            if !store
+                .read_accounts()
+                .is_ok_and(|rows| rows.iter().any(|name| name == email))
+            {
+                return Json::object([("ok", false.into()), ("error", "账号不存在".into())]);
+            }
+            return self
+                .enqueue_quota(
+                    vec![email.to_owned()],
+                    false,
+                    args.get(1).and_then(Json::as_bool) != Some(true),
+                )
+                .unwrap_or_else(|error| {
+                    Json::object([("ok", false.into()), ("error", error.into())])
+                });
+        }
         let current = store
             .current_account()
             .is_some_and(|value| value.eq_ignore_ascii_case(email));
@@ -3614,11 +3638,14 @@ impl Service {
                         ("windows", Json::Array(Vec::new())),
                         ("plan", Json::from("unknown")),
                     ]);
-                    if let Some(source) = source.filter(|v| {
-                        v.str_at("identity_key").is_some_and(|id| {
-                            operations::usage::key(store, email).as_deref() == Some(id)
+                    if let Some(source) = source
+                        .filter(|v| {
+                            v.str_at("identity_key").is_some_and(|id| {
+                                operations::usage::key(store, email).as_deref() == Some(id)
+                            })
                         })
-                    }) {
+                        .map(operations::usage::project_quota)
+                    {
                         for key in [
                             "ok",
                             "err",
@@ -3636,11 +3663,14 @@ impl Service {
                             "other_buckets",
                             "fetched_at",
                             "attempted_at",
+                            "quota_sent_at",
                             "paused",
                             "retry_at",
                             "identity_verified",
                             "identity_key",
                             "quota_credential",
+                            "quota_retained",
+                            "quota_failures",
                         ] {
                             if let Some(value) = source.get(key) {
                                 if matches!(

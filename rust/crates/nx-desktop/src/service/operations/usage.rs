@@ -1,4 +1,124 @@
 use super::*;
+
+pub(super) fn transient(value: &Json) -> bool {
+    matches!(value.str_at("error_code"), Some("network" | "timeout"))
+        && value.str_at("transport_error") != Some("tls_certificate")
+        || value
+            .int_at("error_code")
+            .is_some_and(|code| (502..=504).contains(&code))
+}
+
+fn merge_quota(previous: Option<&Json>, email: &str, identity: &str, value: &Json) -> Option<Json> {
+    let last = previous.map(|row| row.get("quota_attempt").unwrap_or(row));
+    let stamp = value
+        .int_at("attempted_at")
+        .or_else(|| value.int_at("fetched_at"));
+    if last.is_some_and(|last| {
+        last.int_at("attempted_at")
+            .or_else(|| last.int_at("fetched_at"))
+            > stamp
+    }) || value
+        .int_at("quota_round")
+        .is_some_and(|round| last.and_then(|last| last.int_at("quota_round")) == Some(round))
+    {
+        return None;
+    }
+    let success = value.bool_at("ok") == Some(true);
+    let temporary = transient(value);
+    let failures = if temporary && value.bool_at("request_sent") == Some(true) {
+        last.and_then(|last| last.int_at("consecutive_failures"))
+            .unwrap_or(0)
+            .clamp(0, 3)
+            + 1
+    } else {
+        0
+    };
+    let mut attempt = Json::object([
+        ("ok", success.into()),
+        ("attempted_at", stamp.map_or(Json::Null, Json::Int)),
+        ("transient", temporary.into()),
+        ("consecutive_failures", failures.into()),
+    ]);
+    if let Some(stamp) = value
+        .get("quota_sent_at")
+        .or_else(|| last.and_then(|last| last.get("quota_sent_at")))
+    {
+        attempt.set("quota_sent_at", stamp.clone());
+    }
+    for field in [
+        "error_code",
+        "paused",
+        "retry_at",
+        "http_status",
+        "transport_error",
+        "phase",
+        "quota_round",
+    ] {
+        if let Some(item) = value.get(field) {
+            attempt.set(field, item.clone());
+        }
+    }
+    // Keep the successful snapshot at the old schema's location for migration and reset updates.
+    let mut row = if success {
+        let mut row = value.clone();
+        if row.int_at("reset_details_fetched_at").is_none() {
+            if let Some(previous) =
+                previous.filter(|row| row.int_at("reset_details_fetched_at").is_some())
+            {
+                for field in ["banked_resets", "reset_details_fetched_at"] {
+                    if let Some(item) = previous.get(field) {
+                        row.set(field, item.clone());
+                    }
+                }
+            }
+        }
+        for field in [
+            "quota_round",
+            "request_sent",
+            "policy_shortcut",
+            "quota_sent_at",
+        ] {
+            row.remove(field);
+        }
+        row
+    } else {
+        previous
+            .filter(|row| row.bool_at("ok") == Some(true))
+            .cloned()
+            .unwrap_or_else(|| Json::object([("ok", false.into())]))
+    };
+    row.set("email", email.into());
+    row.set("identity_key", identity.into());
+    row.set("quota_attempt", attempt);
+    Some(row)
+}
+
+pub(in crate::service) fn project_quota(mut row: Json) -> Json {
+    if let Some(attempt) = row.remove("quota_attempt") {
+        if let Some(value) = attempt.get("attempted_at") {
+            row.set("attempted_at", value.clone());
+        }
+        if let Some(value) = attempt.get("quota_sent_at") {
+            row.set("quota_sent_at", value.clone());
+        }
+        if attempt.bool_at("ok") == Some(false) {
+            let has_snapshot = row.bool_at("ok") == Some(true);
+            row.set("ok", false.into());
+            row.set("identity_verified", false.into());
+            for field in ["error_code", "paused", "retry_at"] {
+                row.set(field, attempt.get(field).cloned().unwrap_or(Json::Null));
+            }
+            if attempt.bool_at("transient") == Some(true) {
+                row.set("quota_retained", has_snapshot.into());
+                row.set(
+                    "quota_failures",
+                    attempt.int_at("consecutive_failures").unwrap_or(0).into(),
+                );
+            }
+        }
+    }
+    row
+}
 use crate::quota_net::{resume_policy_at, QueryMode};
 use crate::service::project_usage_report;
 use std::collections::{BTreeMap, HashSet};
@@ -500,14 +620,19 @@ impl Service {
             return Ok(out);
         }
         #[cfg(windows)]
-        if self.bot_resume.is_some() {
-            return self.start_queries(
-                s,
-                m,
-                accounts,
-                args.first() == Some(&Json::Bool(true)),
-                email.is_empty(),
-            );
+        if self.extra.quota_jobs.is_some() {
+            if m == "get_usage_all" || m == "refresh_usage_scope" {
+                let result = self.start_usage_queries(
+                    s,
+                    accounts.clone(),
+                    m == "refresh_usage_scope" || args.first() == Some(&Json::Bool(true)),
+                )?;
+                if m == "refresh_usage_scope" {
+                    self.enqueue_quota(accounts, email.is_empty(), false)?;
+                }
+                return Ok(result);
+            }
+            return self.enqueue_quota(accounts, email.is_empty(), true);
         }
         let mut failed = 0usize;
         let count = accounts.len() * if m == "refresh_usage_scope" { 2 } else { 1 };
@@ -521,7 +646,7 @@ impl Service {
             }
             if m != "get_usage_all" {
                 let result = self.refresh_one(&[Json::from(&name)]);
-                if result.bool_at("ok") == Some(false) {
+                if result.bool_at("ok") == Some(false) && !transient(&result) {
                     failed += 1;
                     self.extra.error = Some(Json::object([
                         ("id", token()?.into()),
@@ -538,62 +663,60 @@ impl Service {
         out.set("failed", failed.into());
         Ok(out)
     }
-    pub(in crate::service) fn record_quota(&mut self, s: &Store, email: &str, mut value: Json) {
-        if let Some(identity) = key(s, email) {
-            if value.str_at("email").is_some_and(|name| name != email) {
-                return;
-            }
-            value.set("identity_key", identity.into());
-            value.set("email", email.into());
-            let saved = if value.bool_at("ok") == Some(true) {
-                value.clone()
-            } else {
-                let mut failed = Json::object([
-                    ("email", email.into()),
-                    ("ok", false.into()),
-                    ("windows", Json::Array(vec![])),
-                ]);
-                for k in [
-                    "identity_key",
-                    "error_code",
-                    "attempted_at",
-                    "paused",
-                    "retry_at",
-                ] {
-                    if let Some(v) = value.get(k) {
-                        failed.set(k, v.clone())
-                    }
-                }
-                failed
-            };
-            if update_state(s, |state| {
-                let mut cache = state
-                    .get("cache")
-                    .filter(|x| x.as_object().is_some())
-                    .cloned()
-                    .unwrap_or(Json::Object(vec![]));
-                let mut rows = cache
-                    .get("accounts")
-                    .and_then(Json::as_array)
-                    .unwrap_or_default()
-                    .to_vec();
-                rows.retain(|row| row.str_at("email") != Some(email));
-                rows.push(saved.clone());
-                cache.set("accounts", Json::Array(rows));
-                if let Some(ts) = value.get("fetched_at") {
-                    cache.set("updated", ts.clone())
-                }
-                state.set("cache", cache);
-                Ok(())
-            })
-            .is_err()
-            {
-                self.extra.error = Some(Json::object([
-                    ("id", "quota-cache".into()),
-                    ("message", "本次额度未能保存，重启后请重新刷新".into()),
-                ]));
-            }
+    pub(in crate::service) fn record_quota(&mut self, s: &Store, email: &str, value: Json) -> bool {
+        let Some(identity) = key(s, email) else {
+            return false;
+        };
+        if value.str_at("email") != Some(email)
+            || matches!(
+                value.str_at("error_code"),
+                Some("cancelled" | "identity_mismatch" | "deferred")
+            )
+            || value.bool_at("policy_shortcut") == Some(true)
+                && value.str_at("error_code") != Some("reauth_required")
+        {
+            return false;
         }
+        let mut saved = None;
+        if update_state(s, |state| {
+            if key(s, email).as_deref() != Some(&identity) {
+                return Ok(());
+            }
+            let mut cache = state
+                .get("cache")
+                .filter(|x| x.as_object().is_some())
+                .cloned()
+                .unwrap_or(Json::Object(vec![]));
+            let mut rows = cache
+                .get("accounts")
+                .and_then(Json::as_array)
+                .unwrap_or_default()
+                .to_vec();
+            let previous = rows.iter().find(|row| {
+                row.str_at("email") == Some(email) && row.str_at("identity_key") == Some(&identity)
+            });
+            let Some(row) = merge_quota(previous, email, &identity, &value) else {
+                return Ok(());
+            };
+            rows.retain(|row| row.str_at("email") != Some(email));
+            rows.push(row.clone());
+            cache.set("accounts", Json::Array(rows));
+            if let Some(ts) = value.get("fetched_at") {
+                cache.set("updated", ts.clone());
+            }
+            state.set("cache", cache);
+            saved = Some(row);
+            Ok(())
+        })
+        .is_err()
+        {
+            self.extra.error = Some(Json::object([
+                ("id", "quota-cache".into()),
+                ("message", "本次额度未能保存，重启后请重新刷新".into()),
+            ]));
+            return false;
+        }
+        let Some(row) = saved else { return false };
         self.notices.record(
             &self.settings,
             email,
@@ -601,7 +724,9 @@ impl Service {
             &value,
             self.ports.clock.now_unix(),
         );
-        self.quota_results.insert(email.to_owned(), value);
+        let retained = value.bool_at("ok") == Some(false) && row.bool_at("ok") == Some(true);
+        self.quota_results.insert(email.to_owned(), row);
+        retained
     }
     pub(in crate::service) fn record_usage(&mut self, s: &Store, email: &str, mut value: Json) {
         if value.bool_at("ok") != Some(true) {
@@ -617,5 +742,48 @@ impl Service {
         });
         self.usage_results.insert(email.to_owned(), value);
         self.extra.usage_revision += 1;
+    }
+
+    #[cfg(windows)]
+    pub(super) fn record_quota_details(&mut self, s: &Store, email: &str, value: &Json) -> bool {
+        let Some(identity) = key(s, email) else {
+            return false;
+        };
+        let mut saved = None;
+        let result = update_state(s, |state| {
+            let Some(Json::Array(rows)) = state
+                .get_mut("cache")
+                .and_then(|cache| cache.get_mut("accounts"))
+            else {
+                return Ok(());
+            };
+            let Some(row) = rows.iter_mut().find(|row| {
+                row.str_at("email") == Some(email)
+                    && row.str_at("identity_key") == Some(&identity)
+                    && row.bool_at("ok") == Some(true)
+            }) else {
+                return Ok(());
+            };
+            if value.bool_at("ok") == Some(true) {
+                for field in ["banked_resets", "reset_details_fetched_at"] {
+                    if let Some(item) = value.get(field) {
+                        row.set(field, item.clone());
+                    }
+                }
+            } else if value.str_at("error_code") == Some("reauth_required") {
+                if let Some(failed) = merge_quota(Some(row), email, &identity, value) {
+                    *row = failed;
+                }
+            } else {
+                return Ok(());
+            }
+            saved = Some(row.clone());
+            Ok(())
+        });
+        if let (Ok(()), Some(row)) = (result, saved) {
+            self.quota_results.insert(email.to_owned(), row);
+            return true;
+        }
+        false
     }
 }

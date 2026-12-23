@@ -186,7 +186,7 @@ pub const METHODS: &[MethodSpec] = &[
     },
     MethodSpec {
         name: "refresh_one",
-        params: &[req_str("email")],
+        params: &[req_str("email"), opt_bool("visible", false)],
     },
     MethodSpec {
         name: "switch",
@@ -1120,7 +1120,10 @@ pub fn bridge_adapter_js() -> String {
       pending.delete(data.id);
       if (Object.prototype.hasOwnProperty.call(data, 'error')) {{
         const error = data.error;
-        entry.reject(new Error(String((error && error.message) || error || 'bridge_error')));
+        entry.reject(Object.assign(
+          new Error(String((error && error.message) || error || 'bridge_error')),
+          {{code: error?.code}}
+        ));
       }} else {{
         entry.resolve(data.result);
       }}

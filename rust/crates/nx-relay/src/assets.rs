@@ -3,13 +3,14 @@ use crate::crypto::{self, Sha256};
 use std::fs;
 use std::path::Path;
 
-pub const NAMES: [&str; 11] = [
+pub const NAMES: [&str; 12] = [
     "index.html",
     "app.js",
     "relay.js",
     "tokens.css",
     "control.js",
     "keyboard.js",
+    "notifications.js",
     "window.js",
     "rtc.js",
     "viewport.js",
@@ -19,7 +20,7 @@ pub const NAMES: [&str; 11] = [
 
 /// Reviewed source pin shared with the desktop asset loader. It is never
 /// refreshed from deployment files at startup.
-pub const SOURCE_SHA256: &str = "32070b638efe037bbf481f86931d39171b51c16305de4dd085df4df2f8eeec12";
+pub const SOURCE_SHA256: &str = "5ec473f3e76a4edbbc217e0257fbbb8b03678a88db68e46df4f1e73f86b638e0";
 
 fn sorted_names() -> Vec<&'static str> {
     let mut names = NAMES.to_vec();

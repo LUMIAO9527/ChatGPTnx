@@ -2,20 +2,16 @@ use super::*;
 use crate::{
     login::CancelFlag,
     ports::SystemClock,
-    quota_net::{QueryMode, QuotaNet, QuotaState, WinHttpPort},
+    quota_net::{QueryMode, QuotaNet, QuotaState, RefreshContext, Tier, WinHttpPort},
 };
 use nx_vault::{credential::credential_facts, quota::AccountQuota};
 use std::{
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        mpsc, Arc,
-    },
+    sync::{atomic::AtomicUsize, mpsc, Arc},
     time::{Duration, Instant},
 };
 struct Reply {
     name: String,
     key: String,
-    usage: bool,
     data: Json,
 }
 struct Recovery {
@@ -24,19 +20,34 @@ struct Recovery {
     target: String,
     until: i64,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_contention_distinguishes_query_from_other_operations() {
+        let mut service = Service::new();
+        assert_eq!(service.query_conflict(), None);
+        let (_tx, rx) = mpsc::channel();
+        service.extra.operation = Some(Json::object([("kind", Json::from("refresh"))]));
+        service.extra.jobs.rx = Some(rx);
+        assert_eq!(service.query_conflict(), Some("refresh_in_progress"));
+        service.begin_operation("switch", None);
+        assert_eq!(service.query_conflict(), Some("busy"));
+        service.stop_queries();
+        assert_eq!(service.query_conflict(), Some("busy"));
+    }
+}
 #[derive(Default)]
 pub(in crate::service) struct Worker {
     rx: Option<mpsc::Receiver<Reply>>,
     cancel: CancelFlag,
-    full_refresh: bool,
     pub(in crate::service) source_priority: Arc<AtomicUsize>,
     failed: usize,
     completed: usize,
     recovery: Option<std::thread::JoinHandle<Option<Recovery>>>,
     due: Option<Instant>,
-    refresh_due: Option<Instant>,
-    scheduled: Vec<String>,
-    pub(in crate::service) background: bool,
 }
 fn verify(s: Store, request: Json, cancel: CancelFlag) -> Option<Recovery> {
     let origin = request.str_at("origin")?;
@@ -51,7 +62,11 @@ fn verify(s: Store, request: Json, cancel: CancelFlag) -> Option<Recovery> {
         return None;
     }
     let state = QuotaState::new(s);
-    let net = QuotaNet::new(&WinHttpPort, &SystemClock, &state);
+    let net = QuotaNet::new(&WinHttpPort, &SystemClock, &state).scheduled(RefreshContext {
+        tier: Tier::NextUp,
+        trigger: "relay_preflight",
+        recovering: false,
+    });
     let data = net.query(name, false, QueryMode::Preflight, Some(&cancel));
     let quota = AccountQuota::from_json(&data)?;
     use crate::ports::Clock;
@@ -77,28 +92,42 @@ fn verify(s: Store, request: Json, cancel: CancelFlag) -> Option<Recovery> {
 }
 impl Service {
     pub(in crate::service) fn full_refresh_running(&self) -> bool {
-        (self.extra.jobs.full_refresh || self.extra.jobs.background) && self.extra.jobs.rx.is_some()
+        self.extra
+            .operation
+            .as_ref()
+            .and_then(|operation| operation.str_at("kind"))
+            == Some("refresh")
     }
 
     pub(in crate::service) fn stop_queries(&mut self) {
         self.extra.jobs.cancel.cancel();
         self.extra.jobs.rx = None;
-        self.extra.jobs.background = false;
-        self.extra.operation = None
+        self.stop_quota_schedule();
+        self.extra.operation = None;
     }
-    pub(super) fn start_queries(
+
+    fn query_conflict(&self) -> Option<&'static str> {
+        let active = self.active_operations();
+        match (self.login_flow.is_some(), active) {
+            (false, 0) => None,
+            (false, 1) if self.extra.operation.is_some() && self.extra.jobs.rx.is_some() => {
+                Some("refresh_in_progress")
+            }
+            _ => Some("busy"),
+        }
+    }
+
+    pub(super) fn start_usage_queries(
         &mut self,
         s: &Store,
-        m: &str,
         mut accounts: Vec<String>,
         force: bool,
-        full_refresh: bool,
     ) -> Result<Json> {
-        if self.active_operations() != 0 || self.login_flow.is_some() {
-            return Err("busy");
+        if let Some(code) = self.query_conflict() {
+            return Err(code);
         }
         let now = self.ports.clock.now_unix();
-        if m == "get_usage_all" && !force {
+        if !force {
             accounts.retain(|email| {
                 !self.usage_results.get(email).is_some_and(|v| {
                     v.int_at("fetched_at")
@@ -112,11 +141,8 @@ impl Service {
         if accounts.is_empty() {
             return Ok(out);
         }
-        let priority = self.extra.jobs.source_priority.clone();
         let id = token()?;
         out.set("operation_id", Json::from(&id));
-        let usage = matches!(m, "refresh_usage_scope" | "get_usage_all");
-        let quota = m != "get_usage_all";
         let store = s.clone();
         let cancel = self.extra.jobs.cancel.clone();
         let (tx, rx) = mpsc::channel();
@@ -126,106 +152,36 @@ impl Service {
                 let state = QuotaState::new(store.clone());
                 let net = QuotaNet::new(&WinHttpPort, &SystemClock, &state);
                 for name in accounts {
-                    for is_usage in [true, false] {
-                        while full_refresh && priority.load(Ordering::Acquire) != 0 {
-                            if cancel.is_cancelled() {
-                                return;
-                            }
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
-                        if cancel.is_cancelled() {
-                            return;
-                        }
-                        if if is_usage { !usage } else { !quota } {
-                            continue;
-                        }
-                        let key = usage::key(&store, &name).unwrap_or_default();
-                        let current = store.current_account().as_deref() == Some(&name);
-                        let data = if is_usage {
-                            net.query_usage(&name, current, Some(&cancel))
-                        } else {
-                            net.refresh(&name, current, Some(&cancel))
-                        };
-                        if tx
-                            .send(Reply {
-                                name: name.clone(),
-                                key,
-                                usage: is_usage,
-                                data,
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    let key = usage::key(&store, &name).unwrap_or_default();
+                    let current = store.current_account().as_deref() == Some(&name);
+                    let data = net.query_usage(&name, current, Some(&cancel));
+                    if tx.send(Reply { name, key, data }).is_err() {
+                        return;
                     }
                 }
             })
             .map_err(|_| "worker_failed")?;
         self.extra.operation = Some(Json::object([
             ("id", id.into()),
-            ("kind", if usage { "usage" } else { "refresh" }.into()),
-            (
-                "phase",
-                match (usage, quota) {
-                    (true, true) => "正在刷新用量和额度…",
-                    (true, false) => "正在刷新用量…",
-                    _ => "正在刷新账号状态…",
-                }
-                .into(),
-            ),
+            ("kind", "usage".into()),
+            ("phase", "正在刷新用量…".into()),
         ]));
         self.extra.jobs.rx = Some(rx);
-        self.extra.jobs.full_refresh = full_refresh;
         self.extra.jobs.failed = 0;
         self.extra.jobs.completed = 0;
         Ok(out)
     }
     pub(in crate::service) fn poll_queries(&mut self) -> bool {
-        if self.quitting || self.bot_resume.is_none() {
+        self.poll_quota_schedule(crate::service::quota_network_online);
+        if self.quitting {
             return false;
         }
         let Some(s) = self.store.clone() else {
             return false;
         };
-        if self.extra.jobs.rx.is_none()
-            && self.extra.operation.is_none()
-            && self.login_flow.is_none()
-            && !self.switching()
-            && self.active_operations() == 0
-            && self.updates.is_some()
-        {
-            let now = Instant::now();
-            let due = self
-                .extra
-                .jobs
-                .refresh_due
-                .get_or_insert(now + Duration::from_secs(10));
-            if now >= *due && self.extra.jobs.scheduled.is_empty() {
-                *due = now
-                    + Duration::from_secs(
-                        self.settings
-                            .int_at("poll_minutes")
-                            .unwrap_or(10)
-                            .clamp(1, 1440) as u64
-                            * 60,
-                    );
-                let mut names = s.read_accounts().unwrap_or_default();
-                let current = s.current_account();
-                names.sort_by_key(|e| Some(e) == current.as_ref());
-                self.extra.jobs.scheduled = names;
-            }
-            if !self.auto_limit.as_ref().is_some_and(|watch| watch.busy()) {
-                if let Some(name) = self.extra.jobs.scheduled.pop() {
-                    if s.read_accounts().is_ok_and(|a| a.contains(&name))
-                        && self
-                            .start_queries(&s, "refresh_all", vec![name], false, true)
-                            .is_ok()
-                    {
-                        self.extra.jobs.background = true;
-                    }
-                }
-            }
-        }
         if let Some(rx) = self.extra.jobs.rx.as_ref() {
             match rx.try_recv() {
                 Ok(v) => {
@@ -237,11 +193,7 @@ impl Service {
                         if v.data.bool_at("ok") != Some(true) {
                             self.extra.jobs.failed += 1
                         }
-                        if v.usage {
-                            self.record_usage(&s, &v.name, v.data)
-                        } else {
-                            self.record_quota(&s, &v.name, v.data);
-                        }
+                        self.record_usage(&s, &v.name, v.data);
                     } else {
                         self.extra.jobs.failed += 1
                     }
@@ -249,11 +201,6 @@ impl Service {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.extra.jobs.rx = None;
-                    if std::mem::take(&mut self.extra.jobs.background) {
-                        self.extra.operation = None;
-                        self.bump_revision();
-                        return true;
-                    }
                     let id = self
                         .extra
                         .operation
@@ -278,7 +225,12 @@ impl Service {
             }
             return true;
         }
-        if self.login_flow.is_some() || self.active_operations() != 0 || self.switching() {
+        if self.bot_resume.is_none()
+            || self.quota_recovering()
+            || self.login_flow.is_some()
+            || self.active_operations() != 0
+            || self.switching()
+        {
             return false;
         }
         if let Some(job) = self.extra.jobs.recovery.as_ref() {

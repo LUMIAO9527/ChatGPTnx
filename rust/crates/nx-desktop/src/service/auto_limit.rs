@@ -4,7 +4,7 @@ use crate::{
     desktop_resume,
     login::CancelFlag,
     ports::{Clock, NativeProcess, SystemClock},
-    quota_net::{QueryMode, WinHttpPort},
+    quota_net::{QueryMode, RefreshContext, Tier, WinHttpPort},
     switch_timing::{utc_ms, SwitchTiming},
 };
 use nx_vault::{
@@ -92,10 +92,7 @@ impl Watcher {
         }
     }
     pub(super) fn busy(&self) -> bool {
-        (self.source_job.is_some()
-            || self.candidate_job.is_some()
-            || self.queued.is_some()
-            || self.plan.is_some())
+        (self.candidate_job.is_some() || self.queued.is_some() || self.plan.is_some())
             && !self.cancelled.is_cancelled()
     }
 
@@ -127,7 +124,6 @@ impl Watcher {
         self.plan = None;
         self.state.near = None;
         self.state.source_trace = None;
-        self.state.source_due = None;
     }
 }
 impl Drop for Watcher {
@@ -141,7 +137,6 @@ struct State {
     seen: HashMap<FailureKey, (Instant, SwitchTiming)>,
     near: Option<(String, AccountQuota)>,
     source_trace: Option<SwitchTiming>,
-    source_due: Option<Instant>,
 }
 
 #[derive(PartialEq, Eq, Hash, Clone)]
@@ -229,7 +224,7 @@ fn source_quota(value: &Json, email: &str, now: i64) -> Option<AccountQuota> {
     .then_some(quota)
 }
 
-fn near_limit(quota: &AccountQuota, now: i64) -> bool {
+pub(super) fn near_limit(quota: &AccountQuota, now: i64) -> bool {
     if !quota.fresh_windows(now as f64, true) || quota.credits_available() {
         return false;
     }
@@ -412,6 +407,7 @@ fn prepare_source(
     wake: Wake,
     dispatched: &HashMap<FailureKey, Instant>,
     warming: &mpsc::Sender<CandidateWork>,
+    source_priority: Arc<AtomicUsize>,
 ) -> Option<CandidateWork> {
     let now = SystemClock.now_unix();
     let settings = policy(store)?;
@@ -441,17 +437,18 @@ fn prepare_source(
     let cached_exhausted =
         event.is_none() && cached_source.is_some_and(|row| exhausted(row, from, now).is_some());
     let query_state = QuotaState::new(store.clone());
-    let net = QuotaNet::new(&WinHttpPort, &SystemClock, &query_state);
-    let warm = cached_source
-        .and_then(|v| source_quota(v, from, now))
-        .is_some_and(|q| near_limit(&q, now))
+    let net = QuotaNet::new(&WinHttpPort, &SystemClock, &query_state).scheduled(RefreshContext {
+        tier: Tier::Active,
+        trigger: "relay_preflight",
+        recovering: false,
+    });
+    let cached_quota = cached_source.and_then(|v| source_quota(v, from, now));
+    let warm = cached_quota.as_ref().is_some_and(|q| near_limit(q, now))
         || state
             .near
             .as_ref()
             .is_some_and(|(digest, quota)| digest == &before.digest && near_limit(quota, now));
-    let sample =
-        event.is_none() && poll && (warm || state.source_due.is_none_or(|t| Instant::now() >= t));
-    if event.is_none() && !sample && !cached_exhausted {
+    if event.is_none() && !cached_exhausted && !(warm && poll) {
         return None;
     }
 
@@ -463,13 +460,13 @@ fn prepare_source(
             .get_or_insert_with(|| SwitchTiming::new(store.data_dir()))
             .clone()
     };
-    let check_idle = |timing: &SwitchTiming, trigger: Option<&Json>| {
+    let check_idle = || {
         timing.mark("idle_check_start");
         if !desktop_resume::switch_idle(
             store.codex_home(),
             now,
             &NativeProcess,
-            trigger.unwrap_or(&Json::Null),
+            event.as_ref().unwrap_or(&Json::Null),
         ) {
             timing.mark("waiting_for_idle_or_unreadable");
             return false;
@@ -481,7 +478,7 @@ fn prepare_source(
         timing.mark("idle_ready");
         true
     };
-    let idle = (event.is_some() || cached_exhausted) && check_idle(&timing, event.as_ref());
+    let idle = (event.is_some() || cached_exhausted) && check_idle();
     let mut work = CandidateWork {
         before: before.clone(),
         list,
@@ -492,11 +489,13 @@ fn prepare_source(
         timing,
         started: now,
     };
-    if idle || warm {
+    if idle || warm && poll {
         // Target validation can start while the source HTTP confirmation is pending.
         let _ = warming.send(work.clone());
     }
-    if sample || idle {
+    if idle {
+        // Local observation does not preempt an account-pool request.
+        let _priority = Priority::enter(source_priority);
         work.timing.mark("source_preflight_start");
         let data = net.query(from, true, QueryMode::Preflight, Some(cancel));
         work.timing.mark("source_preflight_end");
@@ -508,38 +507,30 @@ fn prepare_source(
         }
         let quota = source_quota(&data, from, read_at);
         let near = quota.as_ref().is_some_and(|q| near_limit(q, read_at));
-        if sample {
-            work.timing.mark(if near {
-                "near_limit_sample"
-            } else {
-                "source_sample"
-            });
-            let minutes = work.settings.int_at("poll_minutes").unwrap_or(10).max(1) as u64;
-            state.source_due = Some(Instant::now() + Duration::from_secs(minutes.min(1440) * 60));
-        }
         state.near = quota
             .filter(|_| near)
             .map(|quota| (before.digest.clone(), quota));
-        if idle
-            || (sample
-                && exhausted(&data, from, read_at).is_some()
-                && check_idle(&work.timing, work.trigger.as_ref()))
-        {
-            work.source = exhausted(&data, from, read_at);
-            if work.source.is_none() {
-                work.timing.mark("source_exhaustion_unconfirmed");
-            }
+        work.source = exhausted(&data, from, read_at);
+        if work.source.is_none() {
+            work.timing.mark("source_exhaustion_unconfirmed");
         }
     }
     if work.source.is_none() && !warm && state.near.is_none() {
         state.source_trace = None;
     }
-    (work.source.is_some() || (!idle && !warm && state.near.is_some())).then_some(work)
+    work.source.is_some().then_some(work)
 }
 
 fn cached_accounts(store: &Store) -> Option<Vec<Json>> {
     let doc = nx_vault::settings::read_state(&store.state_path()).ok()?;
-    Some(doc.get_path(&["cache", "accounts"])?.as_array()?.to_vec())
+    Some(
+        doc.get_path(&["cache", "accounts"])?
+            .as_array()?
+            .iter()
+            .cloned()
+            .map(super::operations::usage::project_quota)
+            .collect(),
+    )
 }
 
 fn prepare_candidates(
@@ -553,7 +544,11 @@ fn prepare_candidates(
     let now = SystemClock.now_unix();
     let timing = &work.timing;
     let state = QuotaState::new(store.clone());
-    let net = QuotaNet::new(&WinHttpPort, &SystemClock, &state);
+    let net = QuotaNet::new(&WinHttpPort, &SystemClock, &state).scheduled(RefreshContext {
+        tier: Tier::NextUp,
+        trigger: "relay_preflight",
+        recovering: false,
+    });
     let allowed = |email: &str, auth: &CredentialFacts| {
         store.snapshot_path(email).is_ok_and(|path| {
             credential_facts(&path).is_some_and(|facts| facts.digest == auth.digest)
@@ -835,13 +830,13 @@ impl Service {
             let dispatched = w.dispatched.clone();
             let (warm, rx) = mpsc::channel();
             w.source_warmup = Some(rx);
-            let priority = Priority::enter(self.extra.jobs.source_priority.clone());
+            let priority = self.extra.jobs.source_priority.clone();
             w.source_job = std::thread::Builder::new()
                 .name("nx-limit-source".into())
                 .spawn(move || {
-                    let _priority = priority;
-                    let work =
-                        prepare_source(&store, &mut state, &cancel, wake, &dispatched, &warm);
+                    let work = prepare_source(
+                        &store, &mut state, &cancel, wake, &dispatched, &warm, priority,
+                    );
                     (state, work)
                 })
                 .ok();
@@ -999,6 +994,20 @@ mod tests {
         assert!(!watcher.candidate_job.as_ref().unwrap().is_finished());
         resume.send(()).unwrap();
         assert!(watcher.candidate_job.take().unwrap().join().is_ok());
+    }
+
+    #[test]
+    fn watching_local_events_does_not_preempt_the_account_pool() {
+        let root = std::env::temp_dir().join("nx-test-missing-history");
+        let mut watcher = Watcher::with_roots(root, None);
+        let (resume, blocked) = mpsc::channel();
+        watcher.source_job = Some(std::thread::spawn(move || {
+            blocked.recv().unwrap();
+            (State::default(), None)
+        }));
+        assert!(!watcher.busy());
+        resume.send(()).unwrap();
+        assert!(watcher.source_job.take().unwrap().join().is_ok());
     }
 
     #[test]
