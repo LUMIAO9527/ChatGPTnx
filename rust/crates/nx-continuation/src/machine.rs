@@ -483,6 +483,8 @@ pub struct Attempt {
     pub(crate) successor: Option<String>,
     pub(crate) resumed_generation: Option<String>,
     pub(crate) evidence_cursor: Option<String>,
+    pub(crate) host_request: Option<String>,
+    pub(crate) dispatched_at: Option<i64>,
     pub(crate) updated_at: i64,
 }
 
@@ -518,6 +520,18 @@ impl Attempt {
     pub fn updated_at(&self) -> i64 {
         self.updated_at
     }
+    pub fn host_request(&self) -> Option<&str> {
+        self.host_request.as_deref()
+    }
+    pub fn account_route(&self) -> &str {
+        &self.account_route
+    }
+    pub fn runtime_generation(&self) -> &str {
+        &self.runtime_generation
+    }
+    pub fn dispatched_at(&self) -> i64 {
+        self.dispatched_at.unwrap_or(self.updated_at)
+    }
 
     pub(crate) fn holds_session(&self) -> bool {
         matches!(
@@ -551,6 +565,14 @@ impl Attempt {
     }
 
     pub fn record_admission(&mut self, admission: Admission) -> bool {
+        self.record_host_admission(admission, None)
+    }
+
+    pub fn record_host_admission(
+        &mut self,
+        admission: Admission,
+        host_request: Option<String>,
+    ) -> bool {
         if !matches!(self.state, State::Dispatching | State::Reconciling) {
             return false;
         }
@@ -570,6 +592,7 @@ impl Attempt {
             Admission::Unknown { .. } => State::Reconciling,
             _ => return false,
         };
+        self.host_request = host_request.or_else(|| self.host_request.clone());
         self.admission = Some(admission);
         self.move_to(next);
         true
@@ -590,6 +613,7 @@ impl Attempt {
         self.request.attempt += 1;
         self.request.request = request;
         self.admission = None;
+        self.host_request = None;
         self.move_to(State::Reserved);
         true
     }
@@ -599,6 +623,21 @@ impl Attempt {
             return false;
         }
         self.move_to(State::Reconciling);
+        true
+    }
+
+    /// A host disposition is valid only for the accepted operation. The
+    /// canonical cut stays occupied even when the input joined another turn
+    /// or the user withdrew the queued message.
+    pub fn close_admitted(&mut self, host_operation: &str, disposition: State) -> bool {
+        if !matches!(self.state, State::AwaitingStart | State::Reconciling)
+            || !matches!(disposition, State::Superseded | State::Cancelled)
+            || !matches!(&self.admission, Some(Admission::Accepted { operation, .. })
+                if operation == host_operation)
+        {
+            return false;
+        }
+        self.move_to(disposition);
         true
     }
 
@@ -683,9 +722,10 @@ impl Attempt {
                     Some(Admission::Accepted { request, operation, .. })
                         if request == &previous.request.request && !operation.is_empty())
                         }
-                        State::Started | State::SameTurnResumed => {
-                            accepted && self.admission == previous.admission
-                        }
+                        State::Started
+                        | State::SameTurnResumed
+                        | State::Superseded
+                        | State::Cancelled => accepted && self.admission == previous.admission,
                         _ => false,
                     }
             }
@@ -794,6 +834,11 @@ impl Attempt {
                 optional_text(&self.resumed_generation),
             ),
             ("evidence_cursor", optional_text(&self.evidence_cursor)),
+            ("host_request", optional_text(&self.host_request)),
+            (
+                "dispatched_at",
+                self.dispatched_at.map_or(Json::Null, Json::Int),
+            ),
             ("account_route", Json::from(&self.account_route)),
             ("runtime", Json::from(&self.runtime_generation)),
             ("updated_at", Json::Int(self.updated_at)),
@@ -875,6 +920,8 @@ impl Attempt {
             successor: string("successor"),
             resumed_generation: string("resumed_generation"),
             evidence_cursor: string("evidence_cursor"),
+            host_request: string("host_request"),
+            dispatched_at: value.int_at("dispatched_at"),
             account_route: string("account_route")?,
             runtime_generation: string("runtime")?,
             updated_at: value.int_at("updated_at")?,

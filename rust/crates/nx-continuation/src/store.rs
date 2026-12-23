@@ -326,7 +326,9 @@ impl ContinuationStore {
                 key = canonical;
             }
             let state = row.str_at("state").unwrap_or("");
-            if state == "sending" || (state == "queued" && self.ledger.claims.contains_key(&key)) {
+            let claim = self.ledger.claims.get(&key);
+            let machine_owned = claim.is_some_and(|claim| self.ledger.attempts.contains_key(claim));
+            if !machine_owned && (state == "sending" || (state == "queued" && claim.is_some())) {
                 let claim = if self.ledger.collisions.contains(&key) {
                     Json::Null
                 } else {
@@ -886,6 +888,11 @@ impl ContinuationStore {
                     (old.bool_at("unresolved") == Some(true)
                         || matches!(old.str_at("state"), Some("sending" | "sent")))
                         && store.legacy_row_matches(old, &action.cut)
+                        && store
+                            .ledger
+                            .claimed_identity(old)
+                            .and_then(|key| store.ledger.claims.get(&key))
+                            .is_none_or(|claim| !store.ledger.attempts.contains_key(claim))
                 })
             {
                 return Ok(None);
@@ -905,6 +912,8 @@ impl ContinuationStore {
                 successor: None,
                 resumed_generation: None,
                 evidence_cursor: None,
+                host_request: None,
+                dispatched_at: None,
                 updated_at: now as i64,
             };
             store.write_attempt(&attempt, now)?;
@@ -955,6 +964,9 @@ impl ContinuationStore {
                 ));
             }
             attempt.updated_at = now as i64;
+            if attempt.state == State::Dispatching {
+                attempt.dispatched_at = Some(now as i64);
+            }
             store.write_attempt(&attempt, now)?;
             Ok(Some(attempt))
         })?;
@@ -979,12 +991,15 @@ impl ContinuationStore {
     }
 
     pub fn visible_attempts(&self) -> impl Iterator<Item = &Attempt> {
-        self.attempts().filter(|attempt| {
-            !self
-                .data
-                .get("hidden_attempts")
-                .is_some_and(|hidden| hidden.bool_at(&attempt.request.operation) == Some(true))
-        })
+        self.attempts()
+            .filter(|attempt| self.attempt_is_visible(attempt))
+    }
+
+    pub fn attempt_is_visible(&self, attempt: &Attempt) -> bool {
+        !self
+            .data
+            .get("hidden_attempts")
+            .is_some_and(|hidden| hidden.bool_at(&attempt.request.operation) == Some(true))
     }
 
     /// Presentation only. An unresolved attempt remains visible and every

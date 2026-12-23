@@ -2469,6 +2469,7 @@ struct FakeCli {
     account_list_hook: AccountListHook,
     session_id: String,
     epoch: String,
+    wait_turn: Rc<RefCell<Option<(&'static str, &'static str)>>>,
 }
 
 impl FakeCli {
@@ -2481,6 +2482,7 @@ impl FakeCli {
             account_list_hook: Rc::new(RefCell::new(None)),
             session_id: session_id.to_owned(),
             epoch: epoch.to_owned(),
+            wait_turn: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -2568,8 +2570,22 @@ impl OrcaCliRunner for FakeCli {
                     command("agent list", &["json"], &[]),
                     command("agent show", &["json"], &["id"]),
                     command("agent send", &["retry-request", "json"], &["id", "text"]),
+                    command("agent wait", &["timeout", "json"], &["request-id"]),
                 ]),
             )])));
+        }
+        if args.starts_with(&["agent", "wait"]) {
+            let mut reply = Json::object([
+                ("requestId", args[2].into()),
+                ("orcaSessionId", Json::from(&self.session_id)),
+                ("status", "timed_out".into()),
+            ]);
+            if let Some((turn, outcome)) = *self.wait_turn.borrow() {
+                reply.set("status", "done".into());
+                reply.set("turn", turn.into());
+                reply.set("outcome", outcome.into());
+            }
+            return Ok(Self::success_envelope(reply));
         }
         if args == ["account", "list", "--agent", "codex"] {
             let call_index = {
@@ -4429,6 +4445,137 @@ fn switched_bot_tracks_queued_receipt_without_resending() {
 fn switched_bot_preserves_historical_turn_after_owner_changed() {
     check_delayed_receipt(true, true);
 }
+
+#[test]
+fn unified_orca_waits_for_exclusive_start_and_replays_only_the_original_request() {
+    use nx_continuation::machine::State;
+    for (ordinary, disposition) in [
+        (false, "own"),
+        (true, "own"),
+        (true, "shared"),
+        (true, "withdrawn"),
+        (true, "lost"),
+    ] {
+        let f = ResumeFixture::new("unified-orca", false);
+        let commit = f.switched_bot(true);
+        let now = commit / 1000 + 2;
+        f.db.exec(&format!(
+            "UPDATE journal_submission_attempts SET submitted_at={}",
+            commit - 2000
+        ));
+        f.retire_bot(10);
+        if ordinary {
+            let db = TestDb::open(&f.orca_root.join("profiles/alpha/profile-state.db"));
+            db.exec("UPDATE profile_state_documents SET payload='[]' WHERE domain='bots'");
+        }
+        f.db.exec("UPDATE agent_session_records SET record_json=json_set(record_json,'$.location.worktreeId','worktree-fixture')");
+        let mut ledger = ContinuationStore::open(&f.continuation_dir, now as f64).unwrap();
+        ledger
+            .transaction(now as f64, |s| {
+                s.data.set("work", Json::Object(vec![]));
+                Ok(())
+            })
+            .unwrap();
+        let reader = f.reader();
+        let cli = FakeCli::new(&f.session_id, &f.epoch);
+        let clock = FakeClock::new(now);
+        let dispatcher = || {
+            ResumeDispatcher::new(&reader, &cli, &clock, &f.continuation_dir, &f.codex_home)
+                .with_unified_execution()
+        };
+        let opts = ResumeDispatchOptions::default();
+        if disposition == "lost" {
+            cli.push_send(Err(CliFailure {
+                kind: CliFailureKind::AmbiguousAdmission,
+                message: "isolated lost reply".into(),
+                reply: Json::Null,
+                timed_out: true,
+                request_id: Some("req-unified".into()),
+            }));
+        }
+        cli.push_send(Ok(cli.receipt_reply(
+            "op-unified",
+            "req-unified",
+            "admitted_queued",
+        )));
+        assert_eq!(
+            dispatcher().discover_switched_bots(&opts).unwrap(),
+            1,
+            "{ordinary}/{disposition}"
+        );
+        let outcomes = dispatcher().poll_switched_bots("continue", &opts).unwrap();
+        assert_eq!(cli.send_calls().len(), 1, "{disposition}: {outcomes:?}");
+        let state = || {
+            ContinuationStore::open(&f.continuation_dir, now as f64)
+                .unwrap()
+                .attempts()
+                .next()
+                .unwrap()
+                .state()
+        };
+        if disposition == "lost" {
+            assert_eq!(state(), State::Reconciling);
+            dispatcher().poll_switched_bots("continue", &opts).unwrap();
+            assert_eq!(cli.send_calls()[1][4..], ["--retry-request", "req-unified"]);
+        }
+        assert_eq!(state(), State::AwaitingStart);
+        dispatcher().poll_switched_bots("continue", &opts).unwrap();
+        assert_eq!(state(), State::AwaitingStart);
+
+        let next = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let expected = if disposition == "withdrawn" {
+            insert_card(
+                &f.db,
+                &f.session_id,
+                &f.epoch,
+                "op-unified",
+                "withdrawn",
+                "{}",
+            );
+            State::Cancelled
+        } else {
+            insert_attempt(
+                &f.db,
+                &f.session_id,
+                &f.epoch,
+                &f.thread_id,
+                next,
+                "queued-result",
+                12,
+            );
+            f.db.exec(&format!("UPDATE journal_submission_attempts SET submitted_at={}, payload_json=json_object('queuedMessageId','op-unified') WHERE message_id='queued-result'", now * 1000));
+            insert_card(
+                &f.db,
+                &f.session_id,
+                &f.epoch,
+                "op-unified",
+                "dispatched",
+                r#"{"consumedAs":"queued-result"}"#,
+            );
+            f.db.exec(&format!(
+                "UPDATE agent_session_records SET record_json=json_set(record_json,'$.lease.claimStatus','live','$.lease.runtimeFence',12,'$.launchedAccount.fence',12,'$.lease.ownerProcess',json_object('hostId','local','processStartTimeMs',{}))", commit + 1));
+            let history = TestDb::open(&f.codex_home.join("thread_history_1.sqlite"));
+            history.exec(&format!(
+                "CREATE TABLE thread_turns(thread_id,turn_id,started_at,completed_at,error_json,status,rollout_ordinal,root_turn_id);
+                INSERT INTO thread_turns VALUES ('{}','{next}',{now},{now},NULL,'completed',2,NULL);", f.thread_id));
+            let shared = disposition == "shared";
+            *cli.wait_turn.borrow_mut() = Some((if shared { "shared" } else { "own" }, "success"));
+            if shared {
+                State::Superseded
+            } else {
+                State::Finished
+            }
+        };
+        dispatcher().poll_switched_bots("continue", &opts).unwrap();
+        assert_eq!(state(), expected, "{ordinary}/{disposition}");
+        let _ = dispatcher().poll_switched_bots("continue", &opts);
+        assert_eq!(
+            cli.send_calls().len(),
+            1 + usize::from(disposition == "lost")
+        );
+    }
+}
+
 fn check_delayed_receipt(queued: bool, restarted: bool) {
     let f = ResumeFixture::new("bot-discover", false);
     f.switched_bot(true);
@@ -4653,7 +4800,10 @@ fn native_import_review_and_commit() {
         .unwrap();
     let path = f.store.root().join("test.json");
     let account = make_auth("c@example.com", "ws-c", "sub-c", "user-c", "sample");
-    let legacy = Json::object([("accounts", Json::Array(vec![Json::parse_bytes(&account).unwrap()]))]);
+    let legacy = Json::object([(
+        "accounts",
+        Json::Array(vec![Json::parse_bytes(&account).unwrap()]),
+    )]);
     fs::write(&path, legacy.to_bytes().unwrap()).unwrap();
     let mut ports = Ports::headless();
     ports.process = Box::new(FileChoice(path));
@@ -4685,7 +4835,11 @@ fn native_import_accepts_same_user_protected_snapshot() {
     assert!(!review.to_compact().unwrap().contains("refresh-sample"));
     let save = rpc(&mut service, "credential_import_save", &[]);
     assert_eq!(save.int_at("added"), Some(1));
-    assert!(f.store.read_accounts().unwrap().contains(&"c@example.com".into()));
+    assert!(f
+        .store
+        .read_accounts()
+        .unwrap()
+        .contains(&"c@example.com".into()));
     let snapshot = f.store.read_snapshot("c@example.com").unwrap();
     assert_eq!(
         Json::parse_bytes(&snapshot).unwrap().str_at("last_refresh"),

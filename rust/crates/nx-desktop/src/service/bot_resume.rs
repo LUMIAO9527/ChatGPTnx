@@ -121,7 +121,9 @@ fn review(store: Store, cli: PathBuf, cancelled: Arc<AtomicBool>, deadline: &mut
         return false;
     };
     let reader = OrcaRead::system().with_store_dir(store.data_dir());
-    let desktop = crate::desktop_resume::poll(&store, &reader, &settings, &cancelled);
+    let desktop = crate::desktop_resume::poll(&store, &reader, &settings, &cancelled).max(
+        crate::codex_cli_resume::poll(&store, &reader, &settings, &cancelled),
+    );
     if !cli.is_absolute() || !cli.is_file() {
         *deadline = desktop;
         return desktop > 0;
@@ -139,7 +141,8 @@ fn review(store: Store, cli: PathBuf, cancelled: Arc<AtomicBool>, deadline: &mut
         &SystemClock,
         store.data_dir(),
         store.codex_home(),
-    );
+    )
+    .with_unified_execution();
     let options = ResumeDispatchOptions::default();
     if !cancelled.load(Ordering::Acquire) && dispatcher.discover_switched_bots(&options).is_err() {
         // A busy journal can prevent discovery before the first row exists.

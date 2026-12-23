@@ -5,8 +5,10 @@
 //! row revision and claim. Unknown admission outcomes only record the original
 //! request id: a second send is never created.
 
+use crate::continuation_exec as exec;
 use crate::orca_read::{OrcaRead, OrcaReadError, SubmissionBinding};
 use crate::ports::Clock;
+use nx_continuation::machine::{Admission, Attempt, Cut, Host, State, Target, TurnCondition};
 use nx_continuation::model::{delegated_changes, note, stamp_json, Ownership};
 use nx_continuation::ownership::classify_ownership;
 use nx_continuation::policy::ContinuationError;
@@ -415,6 +417,16 @@ fn verify_capabilities_schema(runner: &dyn OrcaCliRunner) -> Result<(), ResumeEr
     Ok(())
 }
 
+fn wait_result(runner: &dyn OrcaCliRunner, request: &str, session: &str) -> Option<Json> {
+    // Nonzero wait outcomes still carry a structured result.
+    let reply = runner
+        .run(&["agent", "wait", request, "--timeout", "1"])
+        .ok()?;
+    let result = reply.get("result").unwrap_or(&reply);
+    (result.str_at("requestId") == Some(request) && result.str_at("orcaSessionId") == Some(session))
+        .then(|| result.clone())
+}
+
 fn verify_host_account_list(
     runner: &dyn OrcaCliRunner,
     expected: Option<&nx_vault::credential::CredentialFacts>,
@@ -522,7 +534,7 @@ pub struct Placement {
     pub agent: String,
 }
 
-fn eligible_place(place: &Json, session_id: &str) -> bool {
+fn eligible_place(place: &Json, session_id: &str, allow_background: bool) -> bool {
     if place.str_at("orcaSessionId") != Some(session_id)
         || place.str_at("hostId") != Some("local")
         || place.str_at("kind") != Some("chat")
@@ -534,7 +546,6 @@ fn eligible_place(place: &Json, session_id: &str) -> bool {
     for key in [
         "botId",
         "isBot",
-        "background",
         "worker",
         "subagent",
         "subagents",
@@ -545,12 +556,20 @@ fn eligible_place(place: &Json, session_id: &str) -> bool {
             return false;
         }
     }
-    true
+    allow_background || !place.get("background").is_some_and(Json::truthy)
 }
 
 pub fn verify_placement(
     runner: &dyn OrcaCliRunner,
     binding: &SubmissionBinding,
+) -> Result<Placement, ResumeError> {
+    verify_chat_placement(runner, binding, false)
+}
+
+fn verify_chat_placement(
+    runner: &dyn OrcaCliRunner,
+    binding: &SubmissionBinding,
+    allow_background: bool,
 ) -> Result<Placement, ResumeError> {
     let listing = execute_cli(runner, &["agent", "list"]).map_err(map_cli_error)?;
     if !matches!(listing, Json::Object(_)) || listing.bool_at("truncated") != Some(false) {
@@ -567,7 +586,7 @@ pub fn verify_placement(
         .iter()
         .filter(|place| place.str_at("orcaSessionId") == Some(binding.session_id.as_str()))
         .collect();
-    if matches.len() != 1 || !eligible_place(matches[0], &binding.session_id) {
+    if matches.len() != 1 || !eligible_place(matches[0], &binding.session_id, allow_background) {
         return Err(ResumeError::new(
             "orca_ambiguous_place",
             "Orca session placement is ambiguous",
@@ -600,7 +619,7 @@ pub fn verify_placement(
         .and_then(Json::as_array)
         .ok_or_else(|| ResumeError::new("orca_schema_drift", "Orca agent show places missing"))?;
     if places.len() != 1
-        || !eligible_place(&places[0], &binding.session_id)
+        || !eligible_place(&places[0], &binding.session_id, allow_background)
         || places[0].str_at("paneKey") != Some(pane_key.as_str())
     {
         return Err(ResumeError::new(
@@ -642,6 +661,10 @@ fn map_cli_error(failure: CliFailure) -> ResumeError {
             }
         }
     }
+}
+
+fn machine_error(error: ContinuationError) -> ResumeError {
+    ResumeError::new("continuation_store", error.to_string())
 }
 
 fn map_read_error(error: OrcaReadError) -> ResumeError {
@@ -760,6 +783,7 @@ pub struct ResumeDispatcher<'a> {
     pub clock: &'a dyn Clock,
     pub store_dir: PathBuf,
     pub codex_home: PathBuf,
+    unified: bool,
 }
 
 impl<'a> ResumeDispatcher<'a> {
@@ -776,7 +800,396 @@ impl<'a> ResumeDispatcher<'a> {
             clock,
             store_dir: store_dir.into(),
             codex_home: codex_home.into(),
+            unified: false,
         }
+    }
+
+    pub fn with_unified_execution(mut self) -> Self {
+        self.unified = true;
+        self
+    }
+
+    fn attempt_profile(&self) -> Option<String> {
+        let root = self.reader.root().ok()?.canonicalize().ok()?;
+        let root = root.to_str()?;
+        let root = root.strip_prefix(r"\\?\").unwrap_or(root);
+        Some(format!(
+            "{}/{}",
+            root.to_lowercase(),
+            self.reader.active_profile_id().ok()?
+        ))
+    }
+
+    fn dispatch_unified(
+        &self,
+        store: &mut ContinuationStore,
+        row: &Json,
+        binding: &SubmissionBinding,
+        message: &str,
+    ) -> Result<DispatchOutcome, ResumeError> {
+        let thread = row.str_at("thread_id").unwrap_or_default();
+        let turn = row.str_at("turn_id").unwrap_or_default();
+        let unsupported = |reason: &str| {
+            Ok(DispatchOutcome::new(DispatchStatus::Blocked {
+                reason: reason.into(),
+            }))
+        };
+        let Some(profile) = self.attempt_profile() else {
+            return unsupported("source_changed");
+        };
+        let commands = execute_cli(self.runner, &["agent-context"]).map_err(map_cli_error)?;
+        if !commands
+            .get("commands")
+            .and_then(Json::as_array)
+            .is_some_and(|commands| {
+                command_supports(
+                    commands,
+                    "agent wait",
+                    &["json", "timeout"],
+                    &["request-id"],
+                )
+            })
+            || !self.reader.shadow_receipt_columns_present()
+        {
+            return unsupported("orca_schema_drift");
+        }
+        let (_, record) = self
+            .reader
+            .shadow_binding(thread, turn)
+            .map_err(map_read_error)?;
+        let Some(location) = record.get("location") else {
+            return unsupported("source_changed");
+        };
+        if location.str_at("executionHostId") != Some("local")
+            || location.str_at("wslDistro").is_some_and(|s| !s.is_empty())
+            || binding.native_continue_pending
+            || !binding.system_route
+        {
+            return unsupported("source_changed");
+        }
+        let workspace = location
+            .str_at("worktreeId")
+            .filter(|v| !v.is_empty())
+            .or_else(|| location.str_at("workspaceId").filter(|v| !v.is_empty()))
+            .map(str::to_owned)
+            .or_else(|| exec::thread_location(&self.codex_home, thread).map(|location| location.0));
+        let Some(workspace) = workspace else {
+            return unsupported("source_changed");
+        };
+        let limit = self
+            .reader
+            .usage_limit_cut(
+                &binding.session_id,
+                &binding.epoch,
+                thread,
+                turn,
+                Some(binding.fence),
+            )
+            .map_err(|error| ResumeError::new(error.reason_code(), "无法确认原始限额轮次"))?;
+        let Some(account) = row.str_at("expected_account_key").filter(|s| !s.is_empty()) else {
+            return unsupported("credentials_changed");
+        };
+        if let Err(error) = self
+            .check_guard(row, store, binding)
+            .and_then(|_| self.after_claim_recheck(row, binding))
+        {
+            return unsupported(&error.code);
+        }
+        let cut = Cut {
+            target: Target {
+                host: Host::Orca,
+                execution_host: "local".into(),
+                profile,
+                session: binding.session_id.clone(),
+                epoch: binding.epoch.clone(),
+                provider_thread: thread.into(),
+                workspace,
+            },
+            old_turn: turn.into(),
+            host_item: Some((limit.turn_item_id, limit.owner_fence)),
+        };
+        let now = self.clock.now_unix();
+        let runtime = binding.fence.to_string();
+        let Some(reserved) = exec::reserve(
+            store,
+            row,
+            cut,
+            TurnCondition::UsageLimit,
+            &runtime,
+            &binding.ordinal.to_string(),
+            account,
+            &runtime,
+            now,
+        )
+        .map_err(machine_error)?
+        else {
+            return Ok(DispatchOutcome::new(DispatchStatus::AlreadyClaimed));
+        };
+        if self.attempt_profile().as_ref() != Some(&reserved.action().cut.target.profile) {
+            exec::change(store, &reserved, now, |a| {
+                a.stop_before_dispatch(State::Superseded)
+            })
+            .map_err(machine_error)?;
+            return unsupported("source_changed");
+        }
+        if let Err(error) = self.final_binding_check(row, binding) {
+            exec::change(store, &reserved, now, |a| {
+                a.stop_before_dispatch(State::Superseded)
+            })
+            .map_err(machine_error)?;
+            return unsupported(&error.code);
+        }
+        let Some(pending) =
+            exec::change(store, &reserved, now, Attempt::begin).map_err(machine_error)?
+        else {
+            return Ok(DispatchOutcome::new(DispatchStatus::AlreadyClaimed));
+        };
+        let session = format!("orca_session_id:{}", binding.session_id);
+        let send = execute_cli(self.runner, &["agent", "send", &session, message]);
+        match send {
+            Ok(value) => match Self::parse_send_receipt(&value, binding, None) {
+                Ok(receipt) => self.accept_unified(store, &pending, receipt),
+                Err(_) => {
+                    self.unknown_unified(store, &pending, extract_request_id(&value).as_deref())
+                }
+            },
+            Err(error) if error.kind == CliFailureKind::NotSubmitted => {
+                if let Some(ready) = exec::change(store, &pending, now, |a| {
+                    a.record_admission(Admission::NotInvoked)
+                })
+                .map_err(machine_error)?
+                {
+                    exec::change(store, &ready, now, |a| {
+                        a.stop_before_dispatch(State::Blocked)
+                    })
+                    .map_err(machine_error)?;
+                }
+                unsupported("orca_account_pending")
+            }
+            Err(error) => self.unknown_unified(store, &pending, error.request_id.as_deref()),
+        }
+    }
+
+    fn accept_unified(
+        &self,
+        store: &mut ContinuationStore,
+        attempt: &Attempt,
+        receipt: Json,
+    ) -> Result<DispatchOutcome, ResumeError> {
+        let queued = receipt.bool_at("queued") == Some(true);
+        let request = receipt.str_at("request");
+        exec::admission(
+            store,
+            attempt,
+            self.clock.now_unix(),
+            receipt.str_at("operation"),
+            request,
+            queued,
+        )
+        .map_err(machine_error)?;
+        let mut outcome = DispatchOutcome::new(DispatchStatus::Sent { queued });
+        outcome.request_id = request.map(str::to_owned);
+        outcome.receipt = Some(receipt);
+        Ok(outcome)
+    }
+
+    fn unknown_unified(
+        &self,
+        store: &mut ContinuationStore,
+        attempt: &Attempt,
+        request: Option<&str>,
+    ) -> Result<DispatchOutcome, ResumeError> {
+        exec::admission(store, attempt, self.clock.now_unix(), None, request, false)
+            .map_err(machine_error)?;
+        let mut outcome = DispatchOutcome::new(match request {
+            Some(request) => DispatchStatus::UnknownAdmission {
+                request_id: request.into(),
+            },
+            None => DispatchStatus::Failed {
+                reason: "orca_unconfirmed".into(),
+            },
+        });
+        outcome.request_id = request.map(str::to_owned);
+        Ok(outcome)
+    }
+
+    fn review_unified(
+        &self,
+        store: &mut ContinuationStore,
+        attempt: &Attempt,
+        fact: &nx_continuation::SwitchFact,
+        message: &str,
+    ) -> Result<Option<DispatchOutcome>, ResumeError> {
+        let now = self.clock.now_unix();
+        if attempt.state() == State::Reserved && now >= attempt.updated_at().saturating_add(30) {
+            exec::change(store, attempt, now, |a| {
+                a.stop_before_dispatch(State::Cancelled)
+            })
+            .map_err(machine_error)?;
+            return Ok(None);
+        }
+        if attempt.state() == State::Dispatching
+            && now >= attempt.dispatched_at().saturating_add(30)
+        {
+            exec::change(store, attempt, now, Attempt::reconcile).map_err(machine_error)?;
+            return Ok(None);
+        }
+        if !matches!(
+            attempt.state(),
+            State::AwaitingStart | State::Reconciling | State::Started
+        ) {
+            return Ok(None);
+        }
+        let cut = &attempt.action().cut;
+        let target = &cut.target;
+        let Some(request) = attempt.host_request() else {
+            return Ok(None);
+        };
+        if self.attempt_profile().as_ref() != Some(&target.profile) {
+            return Ok(None);
+        }
+        let thread = &target.provider_thread;
+        let session = &target.session;
+        let epoch = &target.epoch;
+        let Some(Admission::Accepted {
+            operation, queued, ..
+        }) = attempt.admission()
+        else {
+            let Ok((binding, _)) = self.reader.shadow_binding(thread, &cut.old_turn) else {
+                return Ok(None);
+            };
+            if binding.session_id != *session
+                || binding.epoch != *epoch
+                || cut
+                    .host_item
+                    .as_ref()
+                    .is_none_or(|(_, fence)| binding.fence != *fence)
+            {
+                return Ok(None);
+            }
+            // Replay addresses only the old request in the same host receipt store.
+            let address = format!("orca_session_id:{session}");
+            return match execute_cli(
+                self.runner,
+                &[
+                    "agent",
+                    "send",
+                    &address,
+                    message,
+                    "--retry-request",
+                    request,
+                ],
+            ) {
+                Ok(value) => match Self::parse_send_receipt(&value, &binding, Some(request)) {
+                    Ok(receipt) => self.accept_unified(store, attempt, receipt).map(Some),
+                    Err(_) => Ok(None),
+                },
+                Err(_) => Ok(None),
+            };
+        };
+        let proof = self
+            .reader
+            .receipt_evidence(session, epoch, thread, operation, *queued)
+            .map_err(map_read_error)?;
+        let wait = wait_result(self.runner, request, session);
+        let wait = wait.as_ref();
+        let shared = wait.is_some_and(|w| {
+            w.str_at("status") == Some("done") && w.str_at("turn") == Some("shared")
+        });
+        let fenced = wait.is_some_and(|w| w.str_at("status") == Some("fenced"));
+        if proof.withdrawn || proof.other_provider || shared || fenced {
+            let (state, reason) = if proof.withdrawn {
+                (State::Cancelled, "orca_cancelled")
+            } else if shared {
+                (State::Superseded, "orca_shared_turn")
+            } else if fenced {
+                (State::Superseded, "source_changed")
+            } else {
+                (State::Superseded, "orca_provider_changed")
+            };
+            exec::change(store, attempt, now, |a| a.close_admitted(operation, state))
+                .map_err(machine_error)?;
+            return Ok(Some(DispatchOutcome::new(DispatchStatus::Blocked {
+                reason: reason.into(),
+            })));
+        }
+        // Running/queued wait responses do not distinguish an exclusive turn
+        // from a shared one. Require 'own' before counting an automatic start.
+        let Some(wait) =
+            wait.filter(|w| w.str_at("status") == Some("done") && w.str_at("turn") == Some("own"))
+        else {
+            if now >= attempt.dispatched_at().saturating_add(5 * 3600) {
+                exec::change(store, attempt, now, Attempt::reconcile).map_err(machine_error)?;
+            }
+            return Ok(None);
+        };
+        let (Some(turn), Some(fence)) = (proof.turn_id, proof.fence) else {
+            return Ok(None);
+        };
+        if !valid_thread_id(&turn)
+            || turn == cut.old_turn
+            || cut.host_item.as_ref().is_none_or(|(_, old)| fence <= *old)
+            || attempt.action().expected.switch_operation.as_ref() != Some(&fact.operation_id)
+            || attempt.account_route() != fact.expected_account_key
+            || self
+                .check_credential(&Json::object([
+                    ("target", Json::from(&fact.target)),
+                    ("target_auth_sha", Json::from(&fact.target_auth_sha)),
+                ]))
+                .is_err()
+        {
+            return Ok(None);
+        }
+        let b = self
+            .reader
+            .submission_binding(thread, &turn, None, Some(&self.codex_home))
+            .map_err(map_read_error)?;
+        if b.session_id != *session
+            || b.epoch != *epoch
+            || b.fence != fence
+            || !b.system_route
+            || b.unreconciled != Some(false)
+            || b.launched_fence != Some(fence)
+            || !((b.claim_status.as_deref() == Some("live") && b.runtime_fence == Some(fence))
+                || (b.claim_status.as_deref() == Some("released")
+                    && b.retired_owner == Some(fence)))
+            || b.owner_start_ms
+                .is_none_or(|start| start <= fact.commit_fence)
+            || b.submitted_ms
+                .is_none_or(|stamp| stamp <= fact.commit_fence)
+        {
+            return Ok(None);
+        }
+        let Some(mut start) = exec::history_start(
+            &self.codex_home,
+            thread,
+            &turn,
+            attempt.dispatched_at().max(fact.commit_fence / 1000),
+        ) else {
+            return Ok(None);
+        };
+        let failed = match wait.str_at("outcome") {
+            Some("success") => false,
+            Some("failure" | "cancellation") => true,
+            _ => return Ok(None),
+        };
+        if start.started_at > now || start.finished.is_some_and(|history| history != failed) {
+            return Ok(None);
+        }
+        start.finished = Some(failed);
+        if exec::confirm(store, attempt, now, &turn, &start)
+            .map_err(machine_error)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(DispatchOutcome::new(if failed {
+            DispatchStatus::Failed {
+                reason: "orca_turn_failed".into(),
+            }
+        } else {
+            DispatchStatus::Done { linked_turn: turn }
+        })))
     }
 
     // 2.3 stored the session and runtime under different keys and could
@@ -900,7 +1313,23 @@ impl<'a> ResumeDispatcher<'a> {
                 && !old.get("unresolved").is_some_and(Json::truthy)
         };
         let mut added = 0;
-        for (id, thread, turn) in self.reader.bot_heads().map_err(map_read_error)? {
+        let home_heads = self.reader.bot_heads().map_err(map_read_error)?;
+        let mut candidates = home_heads.clone();
+        if self.unified {
+            let since = fact.commit_fence.saturating_sub(5 * 3_600_000);
+            for (thread, turn) in self
+                .reader
+                .shadow_submissions_since(since)
+                .map_err(map_read_error)?
+            {
+                if let Ok(session) = self.reader.submission_session(&thread, &turn) {
+                    candidates.push((session, thread, turn));
+                }
+            }
+            candidates.sort();
+            candidates.dedup();
+        }
+        for (id, thread, turn) in candidates {
             if !valid_thread_id(&thread) || !valid_thread_id(&turn) {
                 continue;
             }
@@ -914,7 +1343,11 @@ impl<'a> ResumeDispatcher<'a> {
                 || !b.latest_submission
                 || b.provider_change_pending
                 || !b.system_route
-                || b.role != "local_bot_home"
+                || !(b.role == "local_bot_home"
+                    && home_heads
+                        .iter()
+                        .any(|head| head.0 == id && head.1 == thread && head.2 == turn)
+                    || self.unified && matches!(b.role.as_str(), "bot_thread" | "ordinary_chat"))
                 || b.asleep
             {
                 continue;
@@ -941,7 +1374,18 @@ impl<'a> ResumeDispatcher<'a> {
                 {
                     continue;
                 }
-                if !replaceable(old, &turn) {
+                let machine_finished = store.attempts().any(|attempt| {
+                    attempt.action().cut.target.provider_thread == thread
+                        && Some(attempt.action().cut.old_turn.as_str()) == old.str_at("turn_id")
+                        && matches!(
+                            attempt.state(),
+                            State::Finished
+                                | State::TurnFailed
+                                | State::Cancelled
+                                | State::Superseded
+                        )
+                });
+                if !replaceable(old, &turn) && !machine_finished {
                     linked = self.prior_admission(&store, old, &b);
                     if linked.is_none() {
                         continue;
@@ -958,6 +1402,9 @@ impl<'a> ResumeDispatcher<'a> {
                 ("orca_reset_ms", Json::Int(cut.resets_at_ms)),
                 ("orca_turn_item", Json::from(cut.turn_item_id)),
             ]);
+            if self.unified {
+                row.set("unified_orca", Json::Bool(true));
+            }
             nx_continuation::switch::ready_account(&mut row, fact, now);
             if row.str_at("state") != Some("queued")
                 || store.consumed(&row)
@@ -1225,6 +1672,18 @@ impl<'a> ResumeDispatcher<'a> {
             return Ok(vec![]);
         };
         let mut results = Vec::new();
+        if self.unified {
+            let attempts = store
+                .attempts()
+                .filter(|a| a.action().cut.target.host == Host::Orca)
+                .cloned()
+                .collect::<Vec<_>>();
+            for attempt in attempts {
+                if let Some(outcome) = self.review_unified(&mut store, &attempt, &fact, message)? {
+                    results.push(outcome);
+                }
+            }
+        }
         for row in store.work_rows() {
             if row.str_at("state") == Some("sent")
                 && row.str_at("route") == Some("orca")
@@ -1239,10 +1698,7 @@ impl<'a> ResumeDispatcher<'a> {
                 continue;
             }
             if row.str_at("route") != Some("orca")
-                || !matches!(
-                    row.str_at("orca_role"),
-                    Some("local_bot_home" | "bot_thread")
-                )
+                || !self.pollable_role(&row)
                 || row.str_at("state") != Some("queued")
                 || row.str_at("failure_kind") != Some("usage_limit")
                 || row.int_at("commit_fence") != Some(fact.commit_fence)
@@ -1275,17 +1731,40 @@ impl<'a> ResumeDispatcher<'a> {
         Ok(results)
     }
 
+    fn pollable_role(&self, row: &Json) -> bool {
+        matches!(
+            row.str_at("orca_role"),
+            Some("local_bot_home" | "bot_thread")
+        ) || self.unified
+            && row.str_at("orca_role") == Some("ordinary_chat")
+            && row.bool_at("unified_orca") == Some(true)
+    }
+
     pub fn pending_bot_deadline(&self) -> Result<Option<i64>, ResumeError> {
         let now = self.clock.now_unix();
         let store = self.open_store(now as f64)?;
         let mut deadline = None;
+        if self.unified {
+            for attempt in store
+                .attempts()
+                .filter(|a| a.action().cut.target.host == Host::Orca)
+            {
+                if matches!(
+                    attempt.state(),
+                    State::Reserved | State::Dispatching | State::AwaitingStart | State::Started
+                ) || attempt.state() == State::Reconciling && attempt.host_request().is_some()
+                {
+                    let until = attempt.dispatched_at().saturating_add(5 * 3600);
+                    if until > now {
+                        deadline = Some(until.max(deadline.unwrap_or(0)));
+                    }
+                }
+            }
+        }
         for row in store.work_rows() {
             if !matches!(row.str_at("state"), Some("queued" | "sent"))
                 || row.str_at("route") != Some("orca")
-                || !matches!(
-                    row.str_at("orca_role"),
-                    Some("local_bot_home" | "bot_thread")
-                )
+                || !self.pollable_role(&row)
                 || row.bool_at("hidden") == Some(true)
             {
                 continue;
@@ -1433,11 +1912,12 @@ impl<'a> ResumeDispatcher<'a> {
     }
 
     fn switched_bot(row: &Json, binding: &SubmissionBinding) -> bool {
-        matches!(
+        (matches!(
             binding.role.as_str(),
             "local_bot_home" | "bot_thread" | "external_bot_thread"
-        ) && (row.get("commit_fence").is_some()
-            || row.str_at("failure_kind") == Some("usage_limit"))
+        ) || binding.role == "ordinary_chat" && row.bool_at("unified_orca") == Some(true))
+            && (row.get("commit_fence").is_some()
+                || row.str_at("failure_kind") == Some("usage_limit"))
     }
 
     // Accepted work under the same lease proves that it was already in use
@@ -1858,7 +2338,11 @@ impl<'a> ResumeDispatcher<'a> {
         verify_capabilities_schema(self.runner)?;
         self.check_host(row, &binding)?;
         self.check_credential(row)?;
-        verify_placement(self.runner, &binding)?;
+        verify_chat_placement(
+            self.runner,
+            &binding,
+            self.unified && binding.role == "ordinary_chat",
+        )?;
         self.check_idle_bot(row, &binding)?;
         Ok(binding)
     }
@@ -1869,7 +2353,11 @@ impl<'a> ResumeDispatcher<'a> {
         before: &SubmissionBinding,
     ) -> Result<(), ResumeError> {
         self.check_host(row, before)?;
-        let placement = verify_placement(self.runner, before)?;
+        let placement = verify_chat_placement(
+            self.runner,
+            before,
+            self.unified && before.role == "ordinary_chat",
+        )?;
         if placement.state != "done" {
             return Err(ResumeError::new(
                 "orca_state_pending",
@@ -2386,6 +2874,9 @@ impl<'a> ResumeDispatcher<'a> {
                 return Err(error);
             }
         };
+        if self.unified {
+            return self.dispatch_unified(&mut store, &row, &binding, message);
+        }
         let Some((claimed_row, claim)) =
             self.claim(&mut store, &row, now, Self::handoff_on_send(&row, &binding))?
         else {

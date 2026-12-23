@@ -953,6 +953,21 @@ pub(crate) mod win_desktop {
     }
     pub fn desktop_processes() -> Result<Vec<DesktopProcess>, PortError> {
         let session = current_session_id()?;
+        resolve_session_processes(&named_processes("ChatGPT.exe")?, session, process_session)
+    }
+
+    pub(crate) fn codex_processes() -> Result<Vec<u32>, PortError> {
+        let session = current_session_id()?;
+        let mut pids = Vec::new();
+        for (_, pid) in named_processes("codex.exe")? {
+            if process_session(pid)? == session {
+                pids.push(pid);
+            }
+        }
+        Ok(pids)
+    }
+
+    fn named_processes(executable: &str) -> Result<Vec<(String, u32)>, PortError> {
         // SAFETY: snapshot is created with no preconditions and checked below.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
@@ -965,15 +980,18 @@ pub(crate) mod win_desktop {
         let mut entries = Vec::new();
         // SAFETY: snapshot is live and entry is valid writable storage.
         let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
+        if !more {
+            return Err(PortError::Io("无法读取当前进程列表".to_owned()));
+        }
         while more {
             let name = wide_name(&entry);
-            if name.eq_ignore_ascii_case("ChatGPT.exe") {
+            if name.eq_ignore_ascii_case(executable) {
                 entries.push((name, entry.process_id));
             }
             // SAFETY: snapshot is live and entry is valid writable storage.
             more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
         }
-        resolve_session_processes(&entries, session, process_session)
+        Ok(entries)
     }
 
     pub fn stop_desktop() -> Result<(), PortError> {
