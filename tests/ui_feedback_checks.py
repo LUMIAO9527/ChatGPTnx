@@ -25,10 +25,10 @@ CASES = [
  const dock=document.querySelector('.status-dock'),list=document.querySelector('.account-list');
  const size=()=>[list.scrollHeight,list.clientHeight,list.scrollTop].join(),before=size();
  document.querySelector('[data-action=refresh]').click();
- if(!dock.hidden||!document.querySelector('.refresh-status .spinner'))return false;
+ if(dock.hidden||!dock.textContent.includes('正在刷新')||!document.querySelector('.refresh-status .spinner'))return false;
  await new Promise(r=>setTimeout(r,80));
- if(!dock.hidden||!document.querySelector('.refresh-status').textContent.includes('准备中')||size()!==before)return false;
- if(document.querySelectorAll('.refresh-status .spinner').length!==1||dock.querySelector('.spinner'))return false;
+ if(dock.hidden||!dock.textContent.includes('准备中')||size()!==before)return false;
+ if(document.querySelectorAll('.refresh-status .spinner').length!==1||!dock.querySelector('.spinner'))return false;
  await new Promise(r=>setTimeout(r,600));await NXPreview.refresh();
  return dock.textContent.includes('已刷新')&&size()===before&&dock===document.querySelector('.status-dock');
 }'''),
