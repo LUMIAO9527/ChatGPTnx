@@ -906,10 +906,7 @@ impl Service {
 
     fn show_switch_notice(&self, notice: SwitchNotice) {
         if let Some(sink) = &self.switch_notice_sink {
-            sink(
-                notice,
-                self.settings.str_at("appearance").unwrap_or("system"),
-            );
+            sink(notice);
         }
     }
 

@@ -156,7 +156,9 @@ def check_full_refresh_and_switch(browser, theme, output):
           sendStage(stages[1]);
           sendStage(stages[2]);
         }''')
-        status = page.locator('.status-notification .status-text')
+        dock = page.get_by_role('region', name='状态提示', exact=True)
+        expect(page.locator('.status-dock')).to_have_count(1)
+        status = dock.locator('.status-notification .status-text')
         expect(status).to_have_text('正在保存当前账号凭据…')
         roster_scroll = page.locator('.quota-overview-list')
         list_bottom, dock_top, last_account_bottom, providers_top = roster_scroll.evaluate('''list=>{
@@ -186,6 +188,7 @@ def check_full_refresh_and_switch(browser, theme, output):
         page.evaluate("NXPreview.open(new URLSearchParams('open=confirm'))")
         page.get_by_role('button', name='确认切换').click()
         expect(status).to_have_text('正在准备切换账号…')
+        expect(page.locator('#sheet > .status-dock')).to_have_count(1)
         expect(page.get_by_role('button', name='确认切换')).to_be_disabled()
         page.evaluate('''()=>{
           fixture.seen=['正在准备切换账号…'];

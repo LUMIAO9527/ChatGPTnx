@@ -1761,9 +1761,7 @@ fn switch_notice_and_panel_result_use_the_same_transaction() {
     impl WebViewHost for RecordingHost {
         fn switch_notice_sink(&self) -> Option<SwitchNoticeSink> {
             let notices = self.0.clone();
-            Some(Arc::new(move |notice, _| {
-                notices.lock().unwrap().push(notice)
-            }))
+            Some(Arc::new(move |notice| notices.lock().unwrap().push(notice)))
         }
         fn create(&mut self, _: &WebViewConfig) -> Result<(), WebViewError> {
             Ok(())

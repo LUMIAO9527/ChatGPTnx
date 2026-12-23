@@ -127,7 +127,6 @@ pub(super) struct Panel {
     env: Rc<Com>,
     backdrop: Option<super::backdrop::Backdrop>,
     window: Window,
-    switch_popup: Option<super::switch_popup::Popup>,
     inbox: Inbox,
     loaded: bool,
     pub ready: bool,
@@ -151,7 +150,6 @@ impl Panel {
             |cb| invoke!(env10.0,21,i32,Ptr=>window.hwnd,Ptr=>options.0,Ptr=>cb),
         )?;
         let view = Rc::new(controller.object(25)?);
-        let switch_popup = super::switch_popup::Popup::start(window.hwnd as isize);
         let mut panel = Self {
             view,
             controller,
@@ -159,7 +157,6 @@ impl Panel {
             env: Rc::new(env),
             backdrop: None,
             window,
-            switch_popup,
             inbox: Rc::default(),
             loaded: false,
             ready: false,
@@ -354,16 +351,9 @@ impl Panel {
     }
     pub fn switch_notice_sink(&self) -> crate::service::SwitchNoticeSink {
         SWITCH_VIEW.with(|view| *view.borrow_mut() = Rc::downgrade(&self.view));
-        let popup = self
-            .switch_popup
-            .as_ref()
-            .map(super::switch_popup::Popup::sink);
-        std::sync::Arc::new(move |notice, theme| {
+        std::sync::Arc::new(|notice| {
             super::window::on_switch_notice(notice);
             post_switch_notice(notice);
-            if let Some(popup) = &popup {
-                popup(notice, theme);
-            }
         })
     }
     pub fn pump(&mut self) -> Result<bool> {

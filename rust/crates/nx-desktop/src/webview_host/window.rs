@@ -145,16 +145,24 @@ pub(super) fn on_switch_notice(notice: crate::service::SwitchNotice) {
     use crate::service::SwitchNotice;
     match notice {
         SwitchNotice::Switching | SwitchNotice::Relaying => SWITCH_WAIT.set(true),
-        SwitchNotice::Failed(_) => {
+        SwitchNotice::Switched | SwitchNotice::AlreadyCurrent | SwitchNotice::Failed(_) => {
             if SWITCH_WAIT.replace(false) {
-                // The rollback can launch ChatGPT while the tray panel is
-                // still showing the failed switch. Drop its transient blur.
+                // Restarting ChatGPT can move focus before the panel shows the result.
                 ACTION.set(ACTION.get() & !BLUR);
             }
         }
-        SwitchNotice::Switched | SwitchNotice::AlreadyCurrent => SWITCH_WAIT.set(false),
         _ => {}
     }
+}
+
+#[test]
+fn switch_notice_keeps_the_panel_through_client_restart_blur() {
+    use crate::service::SwitchNotice;
+    on_switch_notice(SwitchNotice::Relaying);
+    ACTION.set(BLUR | CLOSE);
+    on_switch_notice(SwitchNotice::Switched);
+    assert_eq!(ACTION.replace(0), CLOSE);
+    assert!(!SWITCH_WAIT.get());
 }
 
 pub(super) fn wait_for_desktop(interval: Duration) {

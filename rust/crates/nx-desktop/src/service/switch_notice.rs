@@ -15,7 +15,7 @@ pub enum SwitchNotice {
     ResumeNeedsReview,
 }
 
-pub type SwitchNoticeSink = Arc<dyn Fn(SwitchNotice, &str) + Send + Sync>;
+pub type SwitchNoticeSink = Arc<dyn Fn(SwitchNotice) + Send + Sync>;
 
 impl SwitchNotice {
     pub(crate) fn begins(self) -> bool {
@@ -162,7 +162,7 @@ mod tests {
         ports.process = Box::new(FakeProcess::new(true));
         let mut service = Service::with_ports(ports).with_store(store);
         let (send, receive) = std::sync::mpsc::channel();
-        service.set_switch_notice_sink(Some(Arc::new(move |notice, _| send.send(notice).unwrap())));
+        service.set_switch_notice_sink(Some(Arc::new(move |notice| send.send(notice).unwrap())));
         let result =
             service.switch_automatic(from, to, &live_hash, &target_hash, 1_736_000_060, false);
         assert_eq!(result.bool_at("committed"), Some(true), "{result:?}");

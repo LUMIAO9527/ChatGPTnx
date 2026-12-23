@@ -26,8 +26,6 @@ mod material;
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
-mod switch_popup;
-#[cfg(windows)]
 mod window;
 
 #[cfg(windows)]
