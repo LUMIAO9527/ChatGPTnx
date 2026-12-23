@@ -292,6 +292,8 @@ struct Failure {
     paused: bool,
     retry_at: Option<f64>,
     recorded: bool,
+    delivery_fingerprint: Option<String>,
+    delivery_policy_fingerprint: Option<String>,
 }
 
 impl Failure {
@@ -302,6 +304,8 @@ impl Failure {
             paused: false,
             retry_at: None,
             recorded: false,
+            delivery_fingerprint: None,
+            delivery_policy_fingerprint: None,
         }
     }
 
@@ -338,11 +342,19 @@ impl Failure {
             paused: true,
             retry_at: None,
             recorded,
+            delivery_fingerprint: None,
+            delivery_policy_fingerprint: None,
         }
     }
 
     fn is_cancelled(&self) -> bool {
         self.code.as_str() == Some("cancelled")
+    }
+
+    fn with_delivery_fingerprints(mut self, credential: &str, policy: &str) -> Self {
+        self.delivery_fingerprint = Some(credential.to_owned());
+        self.delivery_policy_fingerprint = Some(policy.to_owned());
+        self
     }
 
     fn to_json(&self, email: &str, now: i64, identity_verified: bool) -> Json {
@@ -651,6 +663,8 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                         paused: status.paused,
                         retry_at: status.retry_at,
                         recorded: true,
+                        delivery_fingerprint: None,
+                        delivery_policy_fingerprint: None,
                     });
                 }
                 let query = |fingerprint: &str, token: &str| {
@@ -699,6 +713,10 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                     }
                     Err(mut failure) => {
                         failure.details.set("quota_round", round.into());
+                        let policy_fingerprint = failure
+                            .delivery_policy_fingerprint
+                            .as_deref()
+                            .unwrap_or(&credential_fp);
                         let scope = if failure.code == Json::Int(429)
                             || failure.code.as_str() == Some("reauth_required")
                             || failure.details.str_at("phase") == Some(RENEWAL_PHASE)
@@ -710,7 +728,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                         };
                         Err(self.record_failure(
                             email,
-                            &credential_fp,
+                            policy_fingerprint,
                             &failure,
                             scope,
                             self.clock.now_unix() as f64,
@@ -825,6 +843,8 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                                 paused: optional.paused,
                                 retry_at: optional.retry_at,
                                 recorded: true,
+                                delivery_fingerprint: None,
+                                delivery_policy_fingerprint: None,
                             }
                             .to_json(email, now_i, identity_verified);
                             warning_json.remove("email");
@@ -924,7 +944,14 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 }
                 result
             }
-            Err(failure) => {
+            Err(mut failure) => {
+                if let (Some(credential), Some(policy)) = (
+                    failure.delivery_fingerprint.take(),
+                    failure.delivery_policy_fingerprint.take(),
+                ) {
+                    *delivered_credential = Some(credential);
+                    delivered_policy_fp = policy;
+                }
                 let failure = if failure.recorded {
                     failure
                 } else {
@@ -965,7 +992,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             failure.recorded = true;
             return failure;
         }
-        match policy_failed(
+        let mut recorded = match policy_failed(
             self.state,
             now,
             email,
@@ -976,7 +1003,10 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         ) {
             Ok(status) => failure.clone().with_policy(&status, true),
             Err(_) => Failure::policy_unavailable(true),
-        }
+        };
+        recorded.delivery_fingerprint = failure.delivery_fingerprint.clone();
+        recorded.delivery_policy_fingerprint = failure.delivery_policy_fingerprint.clone();
+        recorded
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1040,17 +1070,36 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             if current.access_token == document.access_token {
                 return Err(failure("deferred"));
             }
-            let quota = self.primary_work(
-                &document.email,
-                path,
-                &fingerprint,
-                &current.access_token,
-                &document.account_id,
-                cancel,
-                deadline_ms,
-                round,
-            );
-            return quota.map(|value| (value, fingerprint));
+            let policy_fingerprint =
+                credential_fingerprint(&decoded).map_err(|_| failure("credential_unreadable"))?;
+            let quota = self
+                .primary_work(
+                    &document.email,
+                    path,
+                    &fingerprint,
+                    &current.access_token,
+                    &document.account_id,
+                    cancel,
+                    deadline_ms,
+                    round,
+                )
+                .map_err(|failure| {
+                    if failure.code.as_str() == Some("reauth_required") {
+                        failure.with_phase(RENEWAL_PHASE)
+                    } else {
+                        failure
+                    }
+                });
+            return match quota {
+                Ok(value) => Ok((value, fingerprint)),
+                Err(failure) => {
+                    if store.raw_fingerprint(path).as_deref() == Some(fingerprint.as_str()) {
+                        Err(failure.with_delivery_fingerprints(&fingerprint, &policy_fingerprint))
+                    } else {
+                        Err(failure)
+                    }
+                }
+            };
         }
         let token = refresh_token(&document.document).ok_or_else(|| failure("reauth_required"))?;
         let grant = nx_vault::sha256::digest_hex(token.as_bytes());

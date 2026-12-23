@@ -518,6 +518,125 @@ fn quota_schedule_delivers_rotated_quota_and_relogin_after_grant_denial() {
 }
 
 #[test]
+fn quota_schedule_delivers_relogin_when_a_mirrored_grant_is_rejected() {
+    struct ActiveQuota {
+        original_requested: mpsc::Sender<()>,
+        mirror_completed: Mutex<mpsc::Receiver<()>>,
+        renewed_requests: std::sync::atomic::AtomicUsize,
+    }
+
+    impl HttpPort for ActiveQuota {
+        fn send(&self, request: &HttpRequest) -> std::result::Result<HttpResponse, PortError> {
+            let auth = request
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("Authorization"))
+                .map(|(_, value)| value.as_str());
+            match auth {
+                Some("Bearer fixture-active") => {
+                    self.original_requested.send(()).unwrap();
+                    self.mirror_completed
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }
+                Some("Bearer fixture-renewed") => {
+                    self.renewed_requests
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                _ => panic!("unexpected quota request"),
+            }
+            Ok(HttpResponse {
+                status: 401,
+                headers: vec![],
+                body: b"{}".to_vec(),
+            })
+        }
+    }
+
+    let mut fixture = Fixture::new(&[ACTIVE]);
+    let mut original = Json::parse_bytes(&fixture.store.read_live_raw().unwrap()).unwrap();
+    original
+        .get_mut("tokens")
+        .unwrap()
+        .set("refresh_token", "fixture-refresh".into());
+    let original = original.to_bytes().unwrap();
+    fixture.store.write_live_raw(&original).unwrap();
+    fixture.store.write_snapshot(ACTIVE, &original).unwrap();
+    let state = fixture
+        .bridge
+        .service()
+        .quota_state
+        .as_ref()
+        .unwrap()
+        .clone();
+    let (started, request) = mpsc::channel();
+    let (release, mirror_completed) = mpsc::channel();
+    let active = Arc::new(ActiveQuota {
+        original_requested: started,
+        mirror_completed: Mutex::new(mirror_completed),
+        renewed_requests: Default::default(),
+    });
+    fixture
+        .bridge
+        .service_mut()
+        .extra
+        .quota_jobs
+        .as_mut()
+        .unwrap()
+        .http = active.clone();
+    fixture.call("refresh_one", vec![ACTIVE.into()]);
+    request.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // The snapshot renews the shared grant while the scheduled active request
+    // still has its original access token in flight.
+    let snapshot = FakeHttp::new();
+    for (status, body) in [
+        (401, b"{}".to_vec()),
+        (
+            200,
+            br#"{"access_token":"fixture-renewed","refresh_token":"fixture-next-grant"}"#.to_vec(),
+        ),
+        (
+            200,
+            response(ACTIVE, "active", fixture.clock.now_unix() + 600).into_bytes(),
+        ),
+    ] {
+        snapshot.push_response(HttpResponse {
+            status,
+            headers: vec![],
+            body,
+        });
+    }
+    let result = QuotaNet::new(&snapshot, &fixture.clock, &state)
+        .foreground(Tier::Pool.index())
+        .query(ACTIVE, false, QueryMode::Preflight, None);
+    release.send(()).unwrap();
+    assert_eq!(result.bool_at("ok"), Some(true));
+    assert_ne!(fixture.store.read_live_raw().unwrap(), original);
+    fixture.until(|fixture| fixture.row(ACTIVE).str_at("error_code") == Some("reauth_required"));
+    assert_eq!(fixture.row(ACTIVE).bool_at("paused"), Some(true));
+    assert_eq!(
+        active
+            .renewed_requests
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+
+    let next = FakeHttp::new();
+    let result = QuotaNet::new(&next, &fixture.clock, &state).query(
+        ACTIVE,
+        true,
+        QueryMode::Preflight,
+        None,
+    );
+    assert_eq!(result.str_at("error_code"), Some("reauth_required"));
+    assert_eq!(result.bool_at("policy_shortcut"), Some(true));
+    assert!(next.requests().is_empty());
+}
+
+#[test]
 fn quota_schedule_fake_timeout_retries_and_certificate_does_not() {
     let f = Fixture::new(&[ACTIVE]);
     let http = FakeHttp::new();
