@@ -37,7 +37,22 @@ def check_focus_reasons(browser):
         page.locator('[data-action=provider-form]').click()
         page.wait_for_function('focusCalls.at(-1)?.[4]===true')
         page.locator('#provider-account').focus()
+        page.locator('#provider-account').blur()
+        assert page.evaluate('focusCalls.at(-1)?.[4]===true')
+        page.locator('#provider-account').focus()
         page.locator('[data-action=provider-form]').click()
+        page.wait_for_function('focusCalls.at(-1)?.[4]===false')
+        page.keyboard.press('Escape')
+        page.locator('#home [data-action=settings]').click()
+        page.locator('#sheet [data-action=purchase-account]').click()
+        page.locator('#purchase-qq').click()
+        page.wait_for_function('focusCalls.at(-1)?.[4]===true')
+        page.locator('.purchase-note').click()
+        assert page.evaluate("document.activeElement === document.body")
+        page.wait_for_function('focusCalls.at(-1)?.[4]===false')
+        page.locator('#purchase-qq').focus()
+        page.wait_for_function('focusCalls.at(-1)?.[4]===true')
+        page.keyboard.press('Escape')
         page.wait_for_function('focusCalls.at(-1)?.[4]===false')
         page.keyboard.press('Escape')
         page.locator('#home [data-action=add]').click()
@@ -66,7 +81,8 @@ def check(browser, theme, output):
             if(method!=='get_data')return value;
             const state=window.quotaCase;
             return {...value,accounts:value.accounts.map(account=>account.email!==value.current?account:{
-              ...account,ok:false,error_code:state.reauth?'reauth_required':'network',
+              ...account,ok:false,error_code:state.reauth?'reauth_required':state.denied?403:'network',
+              quota_legacy:!!state.denied,
               quota_failures:state.reauth?null:state.failures,quota_retained:!state.empty&&!state.reauth,
               fetched_at:state.empty?null:clock-90,
               windows:state.empty?[]:account.windows.map((w,i)=>({...w,resets_at:clock+(state.expired&&i===0?-1:3600)})),
@@ -99,8 +115,20 @@ def check(browser, theme, output):
         expect(page.locator('.detail-overview .quota-history')).to_have_count(0)
 
         page.evaluate('''async()=>{
-          Object.assign(quotaCase,{reauth:false,empty:true,failures:1});
+          Object.assign(quotaCase,{reauth:false,denied:true});
           await NXPreview.refresh();
+        }''')
+        expect(current.locator('.quota-failure-copy strong')).to_have_text('查询已暂停')
+        expect(page.locator('.detail-overview .quota-failure-copy small')).to_contain_text('服务拒绝访问')
+        expect(page.get_by_role('button', name='恢复查询', exact=True)).to_be_visible()
+        expect(page.locator('.detail-overview .quota-bars')).to_have_count(0)
+        page.evaluate('NXPreview.open(new URLSearchParams("open=quota-overview"))')
+        expect(page.locator('.quota-overview-row').filter(has=page.locator('.current-chip')).locator('.quota-overview-windows')).to_have_text('查询已暂停')
+
+        page.evaluate('''async()=>{
+          Object.assign(quotaCase,{reauth:false,empty:true,failures:1});
+          quotaCase.denied=false;
+          await NXPreview.open(new URLSearchParams('open=detail'));
         }''')
         expect(page.locator('.detail-overview .quota-failure-copy strong')).to_have_text('等待更新')
         assert not errors, errors

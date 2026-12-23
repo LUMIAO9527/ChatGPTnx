@@ -3701,14 +3701,13 @@ impl Service {
             emails
                 .iter()
                 .map(|email| {
-                    let source = operations::usage::key(store, email).and_then(|identity| {
-                        operations::usage::cached_quota(
-                            &cached_rows,
-                            self.quota_results.get(email),
-                            email,
-                            &identity,
-                        )
-                    });
+                    let source = operations::usage::cached_quota(
+                        store,
+                        &cached_rows,
+                        self.quota_results.get(email),
+                        email,
+                        current.as_deref() == Some(email),
+                    );
                     let mut row = Json::object([
                         ("email", Json::from(email)),
                         ("ok", Json::Bool(false)),

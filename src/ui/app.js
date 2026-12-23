@@ -31,7 +31,8 @@
     loginBrowserMenuOpen:false,
     binding:null};
   let connected = false, bridgeError = '', acting = false, previousFocus = null, previousFocusKey = null, freshSignature = '', pollTimer = null, panelVisible = !!config.demo;
-  let focusFlags=[], focusGuardRevision=0, statementDialog=null, folderPickerPending=false, activeEditor=null;
+  let focusFlags=[], focusGuardRevision=0, statementDialog=null, folderPickerPending=false;
+  const panelEditorSelector='input:not([type=checkbox],[type=radio],[type=file]),textarea,select,[contenteditable=true]';
   const browserDialogs=new Set();
   const app = $('#app');
   app.innerHTML = '<main id="home"></main><section id="sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden></section><div id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>';
@@ -201,12 +202,12 @@
   const dateTime=ts=>new Date(ts*1000).toLocaleString('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
   function quotaFailure(a) {
     const code=a?.error_code;
+    if(code===403)return {title:quotaStatus(a),detail:'服务拒绝访问；确认权限恢复后再试',action:'retry-query',label:'恢复查询'};
     if(a?.quota_pending)return {title:'刷新中…',detail:''};
     if(code==='query_policy_unavailable')return {title:'查询保护暂不可用',detail:'检查目录权限后，点击恢复查询',action:'retry-query',label:'恢复查询'};
     if(code==='reauth_required'||code===401)return {title:'登录需要恢复',detail:'重新登录后更新额度',action:'reauth',label:'重新登录'};
     if(code==='tls_certificate')return {title:'服务器证书校验失败',detail:'请检查系统时间和网络',action:'refresh-one',label:'重试'};
     if(a?.quota_failures!=null)return {title:quotaStatus(a)||'等待更新',detail:a.quota_failures>=3?'请稍后重新查询':'等待下一次查询',action:'refresh-one',label:'重试'};
-    if(code===403)return {title:'查询已暂停',detail:'服务拒绝访问；确认权限恢复后再试',action:'retry-query',label:'恢复查询'};
     if(code==='schema')return {title:'额度数据格式无法识别',detail:a.retry_at>now()?`下次查询：${dateTime(a.retry_at)}`:'请重新查询额度'};
     if(code===429&&a.retry_at>now())return {title:'请求过频，已暂停',detail:`下次查询：${dateTime(a.retry_at)}`};
     if(code===-32603||code==='-32603')return {title:'查询暂未完成',detail:'查询服务暂时不可用',action:'refresh-one',label:'重试'};
@@ -386,7 +387,7 @@
     ui.binding=null;
     if(binding?.pending)api('mfa_cancel',{email:binding.email,token:binding.pending.token}).catch(()=>{});
   }
-  function syncPanelFocusGuard() {
+  function syncPanelFocusGuard(focused=document.activeElement) {
     if(statementDialog&&!statementDialog.input.isConnected){
       browserDialogs.delete(statementDialog.token);
       statementDialog=null;
@@ -398,7 +399,7 @@
     const remote=sheetVisible&&['remote','connection'].includes(ui.page);
     const modal=sheetVisible&&(['confirm','remove','reauth','data-export','data-import','account-transfer',
       'account-fill','credential-import','credential-fill','uninstall'].includes(ui.page)||!!(ui.providerForm||ui.providerConfirm||ui.binding||ui.resumeClearConfirm||resetConfirmation)||
-      Boolean(activeEditor?.isConnected&&!activeEditor.closest('[hidden]')));
+      Boolean(sheet.contains(focused)&&focused?.matches(panelEditorSelector)&&!focused.closest('[hidden]')));
     const flags=[addOpen,expanded,remote,modal,panelVisible&&browserDialogs.size>0];
     if(flags.every((value,index)=>value===focusFlags[index]))return;
     const newlyExpanded=expanded&&!focusFlags[1];
@@ -414,11 +415,8 @@
       });
     }
   }
-  const publishPanelFocus=()=>syncPanelFocusGuard()?.catch(()=>{});
-  app.addEventListener('focusin',event=>{
-    activeEditor=event.target.matches('input:not([type=checkbox],[type=radio],[type=file]),textarea,select,[contenteditable=true]')?event.target:null;
-    publishPanelFocus();
-  });
+  const publishPanelFocus=focused=>syncPanelFocusGuard(focused)?.catch(()=>{});
+  app.addEventListener('focusin',event=>publishPanelFocus(event.target));
   function closeStatementDialog(){
     if(!statementDialog)return;
     browserDialogs.delete(statementDialog.token);
@@ -830,7 +828,6 @@
     if (outgoing?.isConnected && outgoing.dataset.active==='false')
       window.NXRemote.fadeOut(outgoing,content);
 
-    publishPanelFocus();
     if(window.NXDataTransfer?.busy(ui.page))sheet.querySelector('.sheet-head [data-action="back"]').disabled=true;
     if(!preserve){const body=sheet.querySelector('.sheet-body');if(body)body.scrollTop=0;}
     if(preserve)for(const saved of oldFields){const node=document.getElementById(saved.id);if(node&&sheet.contains(node)){if(node!==saved.node)node.replaceWith(saved.node);const live=saved.node;live.value=saved.value;if(saved.invalid)live.setAttribute('aria-invalid',saved.invalid);if(saved.focused){live.focus({preventScroll:true});try{live.setSelectionRange(saved.start,saved.end);}catch{}}}}
@@ -840,6 +837,7 @@
     }
     for(const [id,text] of oldErrors){const node=sheet.querySelector('#'+id);if(node)node.textContent=text;}
     paintNotifications();restoreScroll(sheet,position);restoreFocus(sheet,key);feedback.paint();
+    publishPanelFocus();
     bindUsageRail(sheet.querySelector('.usage-platform-rail'));
     if(preserve)window.NXMotion?.paint(sheet);
     window.NXUsageMotion?.afterPatch(sheet,rangePose);
@@ -1231,6 +1229,7 @@
     if(ui.resumeClearConfirm&&!event.target.closest('[data-action="resume-clear"]'))cancelResumeClear();
   },true);
   app.addEventListener('focusout',event=>{
+    publishPanelFocus(event.relatedTarget);
     if(ui.resumeClearConfirm&&event.target.closest('[data-action="resume-clear"]')&&!event.relatedTarget?.closest?.('[data-action="resume-clear"]'))cancelResumeClear();
   });
   document.addEventListener('pointerdown',event=>{

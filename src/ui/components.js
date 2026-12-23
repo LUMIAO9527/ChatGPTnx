@@ -168,15 +168,17 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     const label=accountName(account);
     return `${avatar(account)}<span class="account-choice-copy"><span class="account-title"><strong title="${esc(label)}">${esc(label)}</strong>${showCurrent&&account.email===currentEmail?'<span class="current-chip">当前</span>':''}</span><span class="account-secondary"><span class="account-plan">${esc(planLabel(account.plan))}</span><span class="choice-quotas">${quotaSummary(account)}</span></span></span>`;
   }
-  const readableQuota = account => account?.ok === true || account?.quota_legacy === true ||
+  const readableQuota = account => !['reauth_required',401,403].includes(account?.error_code) && (
+    account?.ok === true || account?.quota_legacy === true ||
     ['network','timeout','cancelled','schema','response_too_large',429,408,'-32603',-32603,'query_policy_unavailable'].includes(account?.error_code) ||
-    (Number.isInteger(account?.error_code) && account.error_code>=500 && account.error_code<=599);
+    (Number.isInteger(account?.error_code) && account.error_code>=500 && account.error_code<=599));
   const displayWindows = account => readableQuota(account) && Array.isArray(account?.windows) &&
     account.windows.every(w => w && Number.isFinite(w.used) && w.used>=0 && w.used<=100 &&
       Number.isFinite(w.resets_at) && w.resets_at>0 && w.resets_at<253402300800) ? account.windows : [];
   const remaining = window => Math.round((100-window.used)*10)/10;
   const historicalWindow = w => w.resets_at<=Date.now()/1000;
   const quotaStatus = account => {
+    if(account?.error_code===403)return '查询已暂停';
     const failures=account?.quota_failures;
     const expired=displayWindows(account).some(historicalWindow);
     const stamp=account?.fetched_at;

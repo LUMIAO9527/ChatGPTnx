@@ -8,21 +8,29 @@ pub(super) fn transient(value: &Json) -> bool {
             .is_some_and(|code| (502..=504).contains(&code))
 }
 
-// Python stored quota by roster email, with no identity key in the cache.
-// Reuse its numbers for display only, never as fresh proof for a switch.
+// Python stored quota without an identity key. Reuse it for display only
+// when the original workspace or credential can be verified.
 pub(in crate::service) fn cached_quota(
+    store: &Store,
     rows: &[Json],
     live: Option<&Json>,
     email: &str,
-    identity: &str,
+    is_current: bool,
 ) -> Option<Json> {
+    let path = if is_current {
+        store.auth_path().to_owned()
+    } else {
+        store.snapshot_path(email).ok()?
+    };
+    let (raw, fingerprint) = store.read_credential_file_with_fingerprint(&path).ok()?;
+    let identity = crate::vault_store::credential_identity_key(&raw, email).ok()?;
     let matching = || {
         rows.iter().filter(|row| {
             row.str_at("email")
                 .is_some_and(|name| name.eq_ignore_ascii_case(email))
         })
     };
-    let bound = |row: &&Json| row.str_at("identity_key") == Some(identity);
+    let bound = |row: &&Json| row.str_at("identity_key") == Some(identity.as_str());
     let mut current = live
         .filter(bound)
         .or_else(|| matching().find(bound))
@@ -45,17 +53,40 @@ pub(in crate::service) fn cached_quota(
         || matching().any(|row| row.str_at("identity_key").is_some_and(|id| id != identity))
         || current.as_ref().is_some_and(|row| {
             row.str_at("error_code") == Some("reauth_required")
-                || row.int_at("error_code") == Some(401)
+                || matches!(row.int_at("error_code"), Some(401 | 403))
         })
     {
         return current;
     }
-    let legacy = matching()
+    let mut legacy_rows = matching()
         .filter(|row| row.get("identity_key").is_none_or(Json::is_null) && has_windows(row))
         .filter_map(|row| {
             row.number_at("fetched_at")
                 .filter(|&stamp| stamp > 0.0)
                 .map(|stamp| (stamp, row))
+        })
+        .peekable();
+    if legacy_rows.peek().is_none() {
+        return current;
+    }
+    let Ok((credential_email, workspace)) = crate::vault_store::strict_login_identity(&raw) else {
+        return current;
+    };
+    if !credential_email.eq_ignore_ascii_case(email) {
+        return current;
+    }
+    let legacy = legacy_rows
+        .filter(|(_, row)| {
+            let context = [
+                (row.get("workspace_id"), workspace.as_str()),
+                (row.get("account_id"), workspace.as_str()),
+                (row.get("quota_credential"), fingerprint.as_str()),
+            ];
+            let supplied = |value: Option<&Json>| value.is_some_and(|v| !v.is_null());
+            context.iter().any(|(value, _)| supplied(*value))
+                && context.into_iter().all(|(value, expected)| {
+                    value.is_none_or(|value| value.is_null() || value.as_str() == Some(expected))
+                })
         })
         .max_by(|(a, _), (b, _)| a.total_cmp(b));
     if let Some((_, legacy)) = legacy {

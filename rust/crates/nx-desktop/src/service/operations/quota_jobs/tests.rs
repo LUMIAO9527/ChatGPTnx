@@ -347,7 +347,9 @@ fn eighty_percent_uses_the_active_lane_and_a_shorter_cadence() {
         fixture.advance(1);
         fixture.until(|f| {
             f.server.sent("active") == 2
-                && f.row(ACTIVE).int_at("fetched_at").is_some_and(|stamp| stamp > first)
+                && f.row(ACTIVE)
+                    .int_at("fetched_at")
+                    .is_some_and(|stamp| stamp > first)
         });
         if used == 80 {
             fixture.advance(19);
@@ -615,7 +617,10 @@ fn quota_schedule_reads_legacy_cache_after_restart_and_replaces_it_only_with_rea
     legacy.set("fetched_at", Json::Float(now as f64 - 30.5));
     legacy.set("ok", true.into());
     legacy.set("plan", "plus".into());
-    legacy.set("quota_credential", "legacy-unverified".into());
+    legacy.set(
+        "quota_credential",
+        f.store.snapshot_raw_fingerprint(POOL).unwrap().into(),
+    );
     let mut mismatch = legacy.clone();
     mismatch.set("email", OTHER.into());
     mismatch.set("identity_key", "different-account".into());
@@ -661,6 +666,104 @@ fn quota_schedule_reads_legacy_cache_after_restart_and_replaces_it_only_with_rea
     assert_eq!(updated.bool_at("quota_legacy"), None);
     assert_eq!(updated.bool_at("ok"), Some(true));
     assert_ne!(updated.get("windows"), legacy.get("windows"));
+}
+
+#[test]
+fn quota_schedule_legacy_cache_requires_matching_workspace_or_credential() {
+    let mut f = Fixture::new(&[ACTIVE, POOL]);
+    let now = f.clock.now_unix();
+    let original = state_row(POOL, now - 30, now + 600);
+    let fingerprint = f.store.snapshot_raw_fingerprint(POOL).unwrap();
+    let store = f.store.clone();
+    let install = |legacy| {
+        super::super::update_state(&store, |state| {
+            state.set(
+                "cache",
+                Json::object([("accounts", Json::Array(vec![legacy]))]),
+            );
+            Ok(())
+        })
+        .unwrap();
+    };
+    install(original.clone());
+    assert_eq!(
+        f.row(POOL)
+            .get("windows")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    f.store
+        .write_snapshot(POOL, &auth(POOL, "new-workspace"))
+        .unwrap();
+    for (field, old, current) in [
+        ("workspace_id", "pool", "new-workspace"),
+        ("account_id", "pool", "new-workspace"),
+        (
+            "quota_credential",
+            fingerprint.as_str(),
+            &f.store.snapshot_raw_fingerprint(POOL).unwrap(),
+        ),
+    ] {
+        let mut legacy = original.clone();
+        legacy.set(field, old.into());
+        install(legacy.clone());
+        let row = f.row(POOL);
+        assert_eq!(
+            row.get("windows").unwrap().as_array().unwrap().len(),
+            0,
+            "{field}"
+        );
+        assert_eq!(row.get("quota_legacy"), None, "{field}");
+
+        legacy.set(field, current.into());
+        install(legacy);
+        let row = f.row(POOL);
+        assert_eq!(row.get("windows"), original.get("windows"), "{field}");
+        assert_eq!(row.bool_at("quota_legacy"), Some(true), "{field}");
+        assert_eq!(row.bool_at("identity_verified"), Some(false), "{field}");
+    }
+    let mut conflicting = original.clone();
+    conflicting.set("workspace_id", "new-workspace".into());
+    conflicting.set("quota_credential", fingerprint.into());
+    install(conflicting);
+    assert_eq!(f.row(POOL).get("quota_legacy"), None);
+}
+
+#[test]
+fn quota_schedule_access_denial_blocks_legacy_cache_fallback() {
+    let mut f = Fixture::new(&[ACTIVE, POOL]);
+    let now = f.clock.now_unix();
+    let mut legacy = state_row(POOL, now - 30, now + 600);
+    legacy.set("account_id", "pool".into());
+    super::super::update_state(&f.store, |state| {
+        state.set(
+            "cache",
+            Json::object([("accounts", Json::Array(vec![legacy]))]),
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(f.row(POOL).bool_at("quota_legacy"), Some(true));
+    f.bridge.service_mut().record_quota(
+        &f.store,
+        POOL,
+        Json::object([
+            ("email", POOL.into()),
+            ("attempted_at", now.into()),
+            ("ok", false.into()),
+            ("error_code", 403.into()),
+            ("paused", true.into()),
+        ]),
+    );
+    f.bridge.service_mut().quota_results.clear();
+    let row = f.row(POOL);
+    assert_eq!(row.int_at("error_code"), Some(403));
+    assert_eq!(row.get("quota_legacy"), None);
+    assert_eq!(row.get("windows").unwrap().as_array().unwrap().len(), 0);
 }
 
 #[test]
