@@ -159,11 +159,15 @@ fn savings_uses_only_matching_subscription_usage_and_actual_allocation() {
         &subscription,
         &records,
         Currency::Usd,
-        Capture::Sampled,
+        Capture::Complete,
         Some(amount("10")),
     )
     .unwrap();
     assert_eq!(savings.estimate.api_equivalent, Some(amount("70.4")));
+    let coverage = savings.estimate.coverage;
+    assert_eq!(coverage.observed_fraction(), Some((4_000_000, 8_000_000)));
+    assert_eq!(coverage.unattributed_tokens, 4_000_000);
+    assert_eq!(coverage.unattributed_records, 1);
     assert_eq!(
         savings.difference,
         SavingsDifference::Partial {

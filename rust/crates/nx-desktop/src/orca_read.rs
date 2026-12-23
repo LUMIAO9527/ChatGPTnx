@@ -2263,24 +2263,46 @@ impl OrcaRead {
             .map_err(|error| OrcaReadError::Io(format!("continuation store: {error}")))?;
         let blocked = store.blocked;
         let mut rows = store.work_rows();
-        if details && !blocked {
-            let attempts = store
-                .visible_attempts()
-                .filter(|attempt| {
-                    let cut = &attempt.action().cut;
-                    !rows.iter().any(|row| {
-                        row.str_at("thread_id") == Some(&cut.target.provider_thread)
-                            && row.str_at("turn_id") == Some(&cut.old_turn)
-                    })
-                })
-                .map(nx_continuation::presenter::attempt_row)
-                .collect::<Vec<_>>();
-            rows.extend(attempts);
+        if !blocked {
+            for attempt in store.attempts() {
+                let cut = &attempt.action().cut;
+                let existing = rows.iter().position(|row| {
+                    row.str_at("thread_id") == Some(&cut.target.provider_thread)
+                        && row.str_at("turn_id") == Some(&cut.old_turn)
+                });
+                let visible = store.attempt_is_visible(attempt);
+                match existing {
+                    Some(index) if visible => {
+                        let projection = nx_continuation::presenter::attempt_row(attempt);
+                        for (key, value) in projection.as_object().unwrap_or_default() {
+                            rows[index].set(key, value.clone());
+                        }
+                    }
+                    Some(index) => {
+                        rows.remove(index);
+                    }
+                    None if details && visible => {
+                        rows.push(nx_continuation::presenter::attempt_row(attempt))
+                    }
+                    None => (),
+                }
+            }
         }
         rows.retain(|row| !row.get("hidden").is_some_and(Json::truthy));
         if details {
             if let Some(history) = store.data.get("history").and_then(Json::as_array) {
-                rows.extend(history.iter().cloned());
+                rows.extend(
+                    history
+                        .iter()
+                        .filter(|row| {
+                            !store.attempts().any(|attempt| {
+                                let cut = &attempt.action().cut;
+                                row.str_at("thread_id") == Some(&cut.target.provider_thread)
+                                    && row.str_at("turn_id") == Some(&cut.old_turn)
+                            })
+                        })
+                        .cloned(),
+                );
             }
         }
         let switches = SwitchFact::from_switches(&store.data);

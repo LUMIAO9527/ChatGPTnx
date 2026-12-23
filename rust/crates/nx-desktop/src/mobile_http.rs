@@ -498,6 +498,9 @@ impl Channel {
 
 pub trait Desktop {
     fn snapshot(&mut self) -> Json;
+    fn refresh_provider(&mut self, _id: &str) -> Json {
+        Json::object([("ok", false.into())])
+    }
     fn switch(&mut self, email: &str) -> Json;
     fn set_resume(&mut self, enabled: bool) -> Option<bool>;
 }
@@ -1010,7 +1013,7 @@ impl Dispatch<'_> {
 }
 fn endpoint(path: &str) -> Option<bool> {
     match path {
-        "/v2/pair" | "/v2/accounts/switch" | "/v2/resume/toggle" => Some(true),
+        "/v2/pair" | "/v2/accounts/switch" | "/v2/resume/toggle" | "/v2/providers/refresh" => Some(true),
         "/v2/session" | "/v2/status" | "/v2/control" | "/v2/frames" => Some(false),
         _ => None,
     }
@@ -1197,6 +1200,9 @@ pub(crate) fn snapshot(mobile: &mut Mobile, source: &Json, now: u64) -> Json {
         mobile.status_revision += 1;
     }
     result.set("revision", Json::Int(mobile.status_revision));
+    // Billing updates do not invalidate a pending account-switch confirmation.
+    result.set("provider_accounts", source.get("provider_accounts").cloned().unwrap_or_else(|| Json::Array(vec![])));
+    result.set("provider_savings", source.get("provider_savings").cloned().unwrap_or(Json::Null));
     result
 }
 // Session metadata only. Do not put the machine name in the public relay URL.
@@ -1290,6 +1296,7 @@ pub(crate) fn direct_request(
     let path = match msg.str_at("path") {
         Some("status") => "/v2/status",
         Some("resume/toggle") => "/v2/resume/toggle",
+        Some("providers/refresh") => "/v2/providers/refresh",
         _ => return Response::error(404),
     };
     let input = Dispatch {
@@ -1366,6 +1373,14 @@ fn dispatch_authenticated(
             ]),
         ),
         "/v2/status" => Response::json(200, snapshot(mobile, &desktop.snapshot(), now)),
+        "/v2/providers/refresh" => {
+            let Some(id) = input.data.str_at("providerId").filter(|id| {
+                fields(input.data, 1) && id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }) else {
+                return Response::error(400);
+            };
+            Response::json(200, desktop.refresh_provider(id))
+        }
         "/v2/resume/toggle" => {
             let Some(enabled) = input
                 .data

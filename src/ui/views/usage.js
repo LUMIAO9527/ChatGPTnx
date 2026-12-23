@@ -222,5 +222,6 @@ window.NXViews.usage = c => {
     lower=(modelBlock||legacy?`<section class="usage-account-details">${modelBlock}${legacy}</section>`:'')+
       (overviewEntry?'':`<button class="control usage-bottom-back" data-action="usage-all"><span class="usage-bottom-back-label">全部账号</span>${icon('chevron')}</button>`);
   }
-  return header+filters+`<section class="usage-summary" aria-label="用量统计">${hero}${chart}</section>`+(breakdown+lower+(all?modelBlock:""))+'<div id="float-tip" class="float-tip" hidden></div>';
+  const billing=all&&platform==='all'?window.NXViews.providerAccounts(c):all?'':window.NXViews.providerSavings(c);
+  return header+filters+`<section class="usage-summary" aria-label="用量统计">${hero}${chart}</section>`+breakdown+billing+lower+(all?modelBlock:"")+'<div id="float-tip" class="float-tip" hidden></div>';
 };

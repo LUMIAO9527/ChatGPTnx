@@ -89,6 +89,14 @@ pub fn attempt_row(attempt: &crate::machine::Attempt) -> Json {
         State::Detected | State::Waiting => ("queued", "等待可用宿主"),
         State::Ready | State::Reserved => ("queued", "等待接续"),
         State::Delegated => ("delegated", "由宿主接续"),
+        State::AwaitingStart
+            if matches!(
+                attempt.admission(),
+                Some(crate::machine::Admission::Accepted { queued: true, .. })
+            ) =>
+        {
+            ("sent", "已排队，等待原线程启动")
+        }
         State::AwaitingStart => ("sent", "已受理，等待原线程启动"),
         State::Dispatching | State::Reconciling => ("failed", "结果待核实"),
         State::Started => ("done", "原线程已启动新回合"),
@@ -112,6 +120,11 @@ pub fn attempt_row(attempt: &crate::machine::Attempt) -> Json {
         ("revision", Json::from(&attempt.request().operation)),
         ("state", Json::from(legacy_state)),
         ("continuation_state", Json::from(state.name())),
+        (
+            "unresolved",
+            Json::Bool(matches!(state, State::Dispatching | State::Reconciling)),
+        ),
+        ("linked", attempt.successor().map_or(Json::Null, Json::from)),
         ("note", Json::from(note)),
         ("updated_at", Json::Int(attempt.updated_at())),
     ])
@@ -169,7 +182,10 @@ pub fn display_item(
         ("retry_action", retry),
         (
             "can_ack",
-            Json::Bool(row.get("unresolved").is_some_and(Json::truthy)),
+            Json::Bool(
+                !row.contains_key("continuation_state")
+                    && row.get("unresolved").is_some_and(Json::truthy),
+            ),
         ),
         ("intended_target", intended_target),
         ("verified_account", verified_account),

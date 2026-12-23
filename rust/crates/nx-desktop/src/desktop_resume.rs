@@ -1,6 +1,7 @@
 //! Cross-client handoff for a failed, user-owned desktop turn.
 //! Originator describes creation, never the owner of a later submission.
 use crate::{
+    continuation_exec as exec,
     ports::ProcessPort,
     resume_dispatch::valid_thread_id,
     sqlite_ro::{SqlValue, SqliteRead, Winsqlite3},
@@ -8,13 +9,16 @@ use crate::{
     OrcaRead,
 };
 use nx_continuation::{
+    machine::{Admission, Attempt, Cut, Host, State, Target, TurnCondition},
     model::stamp_json,
-    store::{AppendMode, ContinuationStore},
+    store::ContinuationStore,
     switch::ready_account,
     SwitchFact,
 };
 use nx_vault::{credential::credential_facts, json::Json};
 use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -218,7 +222,11 @@ pub(crate) fn no_orca(reader: &OrcaRead, id: &str, turn: &str) -> bool {
     }
 }
 
-fn owner(values: &[String], started: i64, verify: impl FnOnce(u32, i64) -> bool) -> bool {
+pub(super) fn owner(
+    values: &[String],
+    started: i64,
+    verify: impl FnOnce(u32, i64) -> bool,
+) -> bool {
     let [uuid] = values else { return false };
     let Some((pid, token)) = uuid.strip_prefix("pid:").and_then(|s| s.split_once(':')) else {
         return false;
@@ -229,7 +237,7 @@ fn owner(values: &[String], started: i64, verify: impl FnOnce(u32, i64) -> bool)
             .is_ok_and(|p| p != 0 && verify(p, started))
 }
 
-fn latest(home: &Path, id: &str) -> Option<(String, String, i64, i64, bool)> {
+pub(super) fn latest(home: &Path, id: &str) -> Option<(String, String, i64, i64, bool)> {
     let path = database(home, "thread_history_")?;
     let rows=Winsqlite3::system().query(&path,
  "SELECT turn_id,status,started_at,completed_at,error_json,root_turn_id FROM thread_turns
@@ -378,6 +386,10 @@ pub(crate) fn capture_for_switch(
             if let Some(parent) = parent {
                 row.set("desktop_parent", Json::from(parent));
             }
+            if let Some((cwd, epoch)) = exec::thread_location(home, id) {
+                row.set("desktop_cwd", cwd.into());
+                row.set("desktop_rollout", epoch.into());
+            }
             Some(row)
         })
         .collect()
@@ -464,7 +476,9 @@ pub(crate) fn bind(
             continue;
         }
         let mut row = row.clone();
-        row.set("desktop_switch", Json::from(&fact.operation_id));
+        if row.str_at("route") == Some("desktop") {
+            row.set("desktop_switch", Json::from(&fact.operation_id));
+        }
         ready_account(&mut row, fact, now);
         work.set(id, row);
     }
@@ -542,13 +556,23 @@ pub(crate) fn shadow_probe(
 
 fn call(pipe: &mut dyn Bridge, source: &str, tool: &str, args: Json) -> Option<Json> {
     let call_id = format!("nx-{}", nx_vault::random_hex(16));
+    call_with_id(pipe, source, tool, args, &call_id)
+}
+
+fn call_with_id(
+    pipe: &mut dyn Bridge,
+    source: &str,
+    tool: &str,
+    args: Json,
+    call_id: &str,
+) -> Option<Json> {
     let reply = pipe.request(
         "tools/call",
         Json::object([
             ("arguments", args),
             ("callerSource", Json::from("codex")),
             ("hostId", Json::from("local")),
-            ("callId", Json::from(&call_id)),
+            ("callId", Json::from(call_id)),
             ("namespace", Json::from("codex_app")),
             ("threadId", Json::from(source)),
             ("turnId", Json::from(call_id)),
@@ -620,8 +644,9 @@ fn send(
     id: &str,
     turn: &str,
     message: &str,
+    request: &str,
 ) -> Option<String> {
-    let doc = call(
+    let doc = call_with_id(
         pipe,
         source,
         "send_message_to_thread",
@@ -630,10 +655,131 @@ fn send(
             ("hostId", Json::from("local")),
             ("prompt", Json::from(message)),
         ]),
+        &format!("nx-{request}"),
     )?;
     let next = doc.str_at("turnId")?;
     (doc.str_at("threadId") == Some(id) && valid_thread_id(next) && turn != next)
         .then(|| next.to_owned())
+}
+
+/// Durable checkpoint for the input log before the bridge could send.
+struct DesktopCursor<'a> {
+    ordinal: i64,
+    offset: u64,
+    message_sha: &'a str,
+}
+
+impl<'a> DesktopCursor<'a> {
+    fn parse(value: &'a str) -> Option<Self> {
+        let (ordinal, rest) = value.split_once(':')?;
+        let (offset, message_sha) = rest.split_once(':')?;
+        Some(Self {
+            ordinal: ordinal.parse().ok()?,
+            offset: offset.parse().ok()?,
+            message_sha,
+        })
+    }
+
+    fn input(&self, path: &Path, turn: &str) -> Option<bool> {
+        const LIMIT: u64 = 8 * 1024 * 1024;
+        let mut file = File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        let delta = len.checked_sub(self.offset)?;
+        if delta > LIMIT || !rollout_boundary(&mut file, self.offset) {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        (&mut file).take(delta + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 != delta || file.metadata().ok()?.len() != len {
+            return None;
+        }
+        self.exclusive_input(&bytes, turn)
+    }
+
+    fn exclusive_input(&self, bytes: &[u8], turn: &str) -> Option<bool> {
+        if !bytes.ends_with(b"\n") {
+            return None;
+        }
+        let mut started = false;
+        let mut submitted = false;
+        for line in bytes[..bytes.len() - 1].split(|byte| *byte == b'\n') {
+            let record = Json::parse_bytes(line).ok()?;
+            let payload = record.get("payload")?;
+            match record.str_at("type") {
+                Some("event_msg")
+                    if matches!(
+                        payload.str_at("type"),
+                        Some("task_started" | "turn_started")
+                    ) =>
+                {
+                    if started || payload.str_at("turn_id")? != turn {
+                        return Some(false);
+                    }
+                    started = true;
+                }
+                Some("response_item") if payload.str_at("role") == Some("user") => {
+                    let metadata = payload.get("internal_chat_message_metadata_passthrough")?;
+                    let kinds = metadata.get("content_item_kinds")?.as_array()?;
+                    if !kinds.is_empty()
+                        && kinds.iter().all(|kind| {
+                            matches!(
+                                kind.as_str(),
+                                Some("agents_md.instructions" | "environments.environment_context")
+                            )
+                        })
+                    {
+                        continue;
+                    }
+                    if !started || submitted || metadata.str_at("turn_id")? != turn {
+                        return Some(false);
+                    }
+                    let [kind] = kinds else { return Some(false) };
+                    let [item] = payload.get("content")?.as_array()? else {
+                        return Some(false);
+                    };
+                    if kind.as_str() != Some("user.text")
+                        || item.str_at("type") != Some("input_text")
+                        || message_sha(item.str_at("text")?) != self.message_sha
+                    {
+                        return Some(false);
+                    }
+                    submitted = true;
+                }
+                _ => {}
+            }
+        }
+        submitted.then_some(true)
+    }
+}
+
+fn message_sha(message: &str) -> String {
+    nx_vault::sha256::hex(&nx_vault::sha256::sha256(message.as_bytes()))
+}
+
+fn rollout_boundary(file: &mut File, offset: u64) -> bool {
+    offset.checked_sub(1).is_some_and(|end| {
+        let mut byte = [0];
+        file.seek(SeekFrom::Start(end)).is_ok()
+            && file.read_exact(&mut byte).is_ok()
+            && byte == [b'\n']
+    })
+}
+
+fn confirm_desktop_start(
+    ledger: &mut ContinuationStore,
+    attempt: &Attempt,
+    now: i64,
+    turn: &str,
+    start: &exec::StartedTurn,
+    input: Option<bool>,
+) -> Option<Attempt> {
+    match input {
+        Some(true) => exec::confirm(ledger, attempt, now, turn, start)
+            .ok()
+            .flatten(),
+        Some(false) => exec::supersede(ledger, attempt, now),
+        None => None,
+    }
 }
 
 fn caller(
@@ -706,45 +852,6 @@ fn matches_switch(row: &Json, f: &SwitchFact) -> bool {
             .any(|k| row.get(k).is_some_and(Json::truthy))
 }
 
-fn claim(ledger: &mut ContinuationStore, row: &Json, f: &SwitchFact, now: i64) -> Option<Json> {
-    let id = row.str_at("thread_id")?;
-    ledger
-        .transaction(now as f64, |s| {
-            if SwitchFact::from_switches(&s.data).last() != Some(f)
-                || s.data.get_path(&["work", id]) != Some(row)
-                || !matches_switch(row, f)
-                || row.str_at("state") != Some("queued")
-                || ["claim", "request_id", "receipt"]
-                    .iter()
-                    .any(|k| row.get(k).is_some_and(Json::truthy))
-                || s.consumed(row)
-            {
-                return Ok(None);
-            }
-            let mut next = row.clone();
-            if !s.append(&mut next, AppendMode::Claim, now as f64)? {
-                return Ok(None);
-            }
-            stamp_json(
-                &mut next,
-                &Json::object([
-                    ("state", Json::from("sent")),
-                    ("pending_receipt", Json::Bool(true)),
-                    ("occupied_at", Json::Int(now)),
-                    ("note", Json::from("正在核对桌面接续结果")),
-                ]),
-                now as f64,
-            );
-            if let Some(work) = s.data.get_mut("work") {
-                work.set(id, next.clone());
-                return Ok(Some(next));
-            }
-            Ok(None)
-        })
-        .ok()
-        .flatten()
-}
-
 fn update(ledger: &mut ContinuationStore, row: &Json, changes: Json, now: i64) {
     let Some(id) = row.str_at("thread_id") else {
         return;
@@ -761,7 +868,12 @@ fn update(ledger: &mut ContinuationStore, row: &Json, changes: Json, now: i64) {
     });
 }
 
-fn guard(store: &Store, f: &SwitchFact, settings: &Json, cancelled: &AtomicBool) -> bool {
+pub(super) fn guard(
+    store: &Store,
+    f: &SwitchFact,
+    settings: &Json,
+    cancelled: &AtomicBool,
+) -> bool {
     !cancelled.load(Ordering::Acquire)
         && crate::service::bot_resume::read_settings(store).as_ref() == Some(settings)
         && settings.bool_at("task_continuation") == Some(true)
@@ -787,6 +899,7 @@ impl Review<'_> {
         ledger: &mut ContinuationStore,
         row: &Json,
         pipe: &mut dyn Bridge,
+        runtime: &str,
         now: i64,
     ) -> Option<()> {
         let Self {
@@ -801,17 +914,15 @@ impl Review<'_> {
         let home = store.codex_home();
         let source = caller(home, settings, id, ledger)?;
         let message = settings.str_at("resume_message")?;
-        if !verify_state(
-            pipe,
-            &source,
-            id,
-            turn,
-            if row.str_at("failure_kind") == Some(INTERRUPTED) {
+        let interrupted = row.str_at("failure_kind") == Some(INTERRUPTED);
+        let check = || {
+            if interrupted {
                 Check::Restart
             } else {
                 Check::Quota
-            },
-        ) {
+            }
+        };
+        if !verify_state(pipe, &source, id, turn, check()) {
             return None;
         }
         let _account = nx_vault::exclusive_store_lock(store.snapshots_dir()).ok()?;
@@ -827,24 +938,94 @@ impl Review<'_> {
         {
             return None;
         }
-        let claimed = claim(ledger, row, fact, now)?;
-        let ack = if !cancelled.load(Ordering::Acquire) {
-            send(pipe, &source, id, turn, message)
-        } else {
-            None
+        let (workspace, epoch) = exec::thread_location(home, id)?;
+        if row
+            .str_at("desktop_cwd")
+            .is_some_and(|cwd| cwd != workspace)
+            || row
+                .str_at("desktop_rollout")
+                .is_some_and(|rollout| rollout != epoch)
+        {
+            return None;
+        }
+        let ordinal = exec::turn_ordinal(home, id, turn)?;
+        let mut rollout = File::open(&epoch).ok()?;
+        let offset = rollout.metadata().ok()?.len();
+        if !rollout_boundary(&mut rollout, offset) {
+            return None;
+        }
+        let cursor = format!("{ordinal}:{offset}:{}", message_sha(message));
+        let cut = Cut {
+            target: Target {
+                host: Host::ChatGptDesktop,
+                execution_host: "local".into(),
+                profile: home.canonicalize().ok()?.to_str()?.into(),
+                session: id.into(),
+                epoch,
+                provider_thread: id.into(),
+                workspace,
+            },
+            old_turn: turn.into(),
+            host_item: None,
         };
-        let changes = match ack {
-            Some(next) => Json::object([
-                ("state", Json::from("sent")),
-                ("receipt", Json::object([("turn", Json::from(next))])),
-                ("pending_receipt", Json::Bool(false)),
-                ("note", Json::from("桌面端已受理，等待原线程启动")),
-            ]),
-            None => uncertain(),
-        };
-        update(ledger, &claimed, changes, now);
+        let reserved = exec::reserve(
+            ledger,
+            row,
+            cut,
+            if interrupted {
+                TurnCondition::SwitchInterrupted
+            } else {
+                TurnCondition::UsageLimit
+            },
+            runtime,
+            &cursor,
+            &fact.expected_account_key,
+            runtime,
+            now,
+        )
+        .ok()
+        .flatten()?;
+        let now = crate::ports::Clock::now_unix(&crate::ports::SystemClock).max(now);
+        if !guard(store, fact, settings, cancelled)
+            || !same_target(home, id, row)
+            || !verify_state(pipe, &source, id, turn, check())
+            || exec::single_successor(home, &reserved.action().cut, ordinal)
+                != Some(exec::Successor::Pending)
+        {
+            exec::change(ledger, &reserved, now, |a| {
+                a.stop_before_dispatch(State::Superseded)
+            })
+            .ok()?;
+            return None;
+        }
+        dispatch_reserved(ledger, &reserved, pipe, &source, message, now)?;
         Some(())
     }
+}
+
+fn dispatch_reserved(
+    ledger: &mut ContinuationStore,
+    reserved: &Attempt,
+    pipe: &mut dyn Bridge,
+    source: &str,
+    message: &str,
+    now: i64,
+) -> Option<Attempt> {
+    let pending = exec::change(ledger, reserved, now, Attempt::begin)
+        .ok()
+        .flatten()?;
+    let cut = &pending.action().cut;
+    let ack = send(
+        pipe,
+        source,
+        &cut.target.provider_thread,
+        &cut.old_turn,
+        message,
+        &pending.request().request,
+    );
+    exec::admission(ledger, &pending, now, ack.as_deref(), None, false)
+        .ok()
+        .flatten()
 }
 
 fn uncertain() -> Json {
@@ -881,6 +1062,24 @@ pub(crate) fn poll(
         cancelled,
         fact,
     };
+    for attempt in ledger
+        .attempts()
+        .filter(|a| a.action().cut.target.host == Host::ChatGptDesktop)
+        .cloned()
+        .collect::<Vec<_>>()
+    {
+        if cancelled.load(Ordering::Acquire) {
+            break;
+        }
+        deadline = deadline.max(review_attempt(
+            &mut ledger,
+            &attempt,
+            store,
+            reader,
+            &facts,
+            now,
+        ));
+    }
     for row in ledger.work_rows() {
         if row.str_at("desktop_proof") != Some("submission_process_v1")
             || cancelled.load(Ordering::Acquire)
@@ -891,6 +1090,12 @@ pub(crate) fn poll(
             continue;
         };
         if !valid_thread_id(id) || !valid_thread_id(turn) {
+            continue;
+        }
+        if ledger
+            .attempts()
+            .any(|a| a.action().cut.target.provider_thread == id && a.action().cut.old_turn == turn)
+        {
             continue;
         }
         let state = row.str_at("state");
@@ -956,11 +1161,129 @@ pub(crate) fn poll(
         deadline = deadline.max(until);
         if state == Some("queued") && current.is_some() && guard(store, fact, settings, cancelled) {
             if let Some(mut pipe) = windows::Pipe::connect(fact.commit_fence) {
-                ctx.dispatch(&mut ledger, &row, &mut pipe, now);
+                let runtime = pipe.generation();
+                ctx.dispatch(&mut ledger, &row, &mut pipe, &runtime, now);
             }
         }
     }
     deadline
+}
+
+#[cfg(windows)]
+fn review_attempt(
+    ledger: &mut ContinuationStore,
+    attempt: &Attempt,
+    store: &Store,
+    reader: &OrcaRead,
+    facts: &[SwitchFact],
+    now: i64,
+) -> i64 {
+    if attempt.state() == State::Reserved {
+        // Reservation alone is not evidence of a send. The original poller
+        // still owns admission and must win the revision check before writing.
+        if now >= attempt.updated_at().saturating_add(WINDOW) {
+            let _ = exec::change(ledger, attempt, now, |a| {
+                a.stop_before_dispatch(State::Cancelled)
+            });
+        }
+        return attempt.updated_at().saturating_add(WINDOW);
+    }
+    if attempt.state() == State::Dispatching && now >= attempt.dispatched_at().saturating_add(15) {
+        let _ = exec::change(ledger, attempt, now, Attempt::reconcile);
+    }
+    if !matches!(
+        attempt.state(),
+        State::AwaitingStart | State::Reconciling | State::Started
+    ) {
+        return 0;
+    }
+    let Some(Admission::Accepted {
+        operation: turn, ..
+    }) = attempt.admission()
+    else {
+        return 0;
+    };
+    let cut = &attempt.action().cut;
+    let thread = &cut.target.provider_thread;
+    let home = store.codex_home();
+    let Some(fact) = facts.iter().find(|fact| {
+        Some(&fact.operation_id) == attempt.action().expected.switch_operation.as_ref()
+    }) else {
+        return 0;
+    };
+    let until = (fact.commit_fence / 1000).saturating_add(WINDOW);
+    let start = exec::history_start(
+        home,
+        thread,
+        turn,
+        attempt.dispatched_at().max(fact.commit_fence / 1000),
+    );
+    let cursor = DesktopCursor::parse(&attempt.action().expected.cursor);
+    let history = cursor
+        .as_ref()
+        .and_then(|cursor| exec::single_successor(home, cut, cursor.ordinal));
+    if attempt.successor().is_none()
+        && (history == Some(exec::Successor::Conflict)
+            || matches!(&history, Some(exec::Successor::Only(next)) if next != turn))
+    {
+        let _ = exec::supersede(ledger, attempt, now);
+        return 0;
+    }
+    if let Some(start) = start.filter(|start| start.started_at <= now) {
+        if no_orca(reader, thread, turn)
+            && exec::thread_location(home, thread).as_ref()
+                == Some(&(cut.target.workspace.clone(), cut.target.epoch.clone()))
+        {
+            let input = if attempt.successor() == Some(turn) {
+                Some(true)
+            } else if history == Some(exec::Successor::Only(turn.to_owned()))
+                && credential_facts(store.auth_path()).is_some_and(|a| {
+                    a.digest == fact.target_auth_sha && a.mtime_ms() == fact.commit_fence
+                })
+                && exec::exact_writers(home, thread, turn, start.started_at, now).is_some_and(
+                    |writers| {
+                        owner(&writers, start.started_at, |pid, timestamp| {
+                            windows::bridge_writer(
+                                pid,
+                                timestamp,
+                                fact.commit_fence,
+                                attempt.runtime_generation(),
+                            )
+                        })
+                    },
+                )
+            {
+                cursor.and_then(|cursor| {
+                    if exec::competing_submission(home, cut, turn, attempt.dispatched_at(), now)? {
+                        return Some(false);
+                    }
+                    if exec::single_successor(home, cut, cursor.ordinal) != history {
+                        return None;
+                    }
+                    cursor.input(Path::new(&cut.target.epoch), turn)
+                })
+            } else {
+                None
+            };
+            if let Some(current) = confirm_desktop_start(ledger, attempt, now, turn, &start, input) {
+                return if current.state() == State::Started {
+                    now.saturating_add(60)
+                } else {
+                    0
+                };
+            }
+        }
+    }
+    if now >= until && attempt.state() == State::AwaitingStart {
+        let _ = exec::change(ledger, attempt, now, Attempt::reconcile);
+    }
+    if attempt.state() == State::Started {
+        now.saturating_add(60)
+    } else if attempt.state() == State::AwaitingStart && now < until {
+        until.saturating_add(30)
+    } else {
+        0
+    }
 }
 #[cfg(not(windows))]
 pub(crate) fn poll(_: &Store, _: &OrcaRead, _: &Json, _: &AtomicBool) -> i64 {
@@ -1156,12 +1479,148 @@ mod tests {
                 ("turnId", Json::from(turn)),
             ])));
             assert_eq!(
-                send(&mut reply, "source", "target", "old", "continue").is_some(),
+                send(&mut reply, "source", "target", "old", "continue", "request").is_some(),
                 ok
             );
         }
-        assert!(send(&mut Reply(None), "source", "target", "old", "continue").is_none());
+        assert!(send(
+            &mut Reply(None),
+            "source",
+            "target",
+            "old",
+            "continue",
+            "request"
+        )
+        .is_none());
         assert_eq!(uncertain().bool_at("unresolved"), Some(true));
+    }
+
+    #[test]
+    fn desktop_fixture_sends_once_and_persists_the_operation_across_restart() {
+        use crate::continuation_exec::tests::Fixture;
+        for lost in [false, true] {
+            let fixture = Fixture::new(Host::ChatGptDesktop);
+            let mut ledger = fixture.open();
+            let reserved = fixture.reserve(&mut ledger).unwrap();
+            let target = &reserved.action().cut.target.provider_thread;
+            let next = "cccccccc-1111-2222-3333-444444444444";
+            let mut bridge = Reply(
+                (!lost)
+                    .then(|| Json::object([("threadId", target.into()), ("turnId", next.into())])),
+            );
+            let receipt = dispatch_reserved(
+                &mut ledger,
+                &reserved,
+                &mut bridge,
+                "source",
+                "continue",
+                12,
+            )
+            .unwrap();
+            assert_eq!(
+                receipt.state(),
+                if lost {
+                    State::Reconciling
+                } else {
+                    State::AwaitingStart
+                }
+            );
+            let mut restarted = fixture.open();
+            assert!(fixture.reserve(&mut restarted).is_none());
+            assert!(dispatch_reserved(
+                &mut restarted,
+                &reserved,
+                &mut Reply(None),
+                "source",
+                "continue",
+                13
+            )
+            .is_none());
+            let saved = restarted.attempt(&fixture.cut).unwrap().clone();
+            let start = exec::StartedTurn {
+                started_at: 13,
+                ordinal: 2,
+                finished: None,
+            };
+            assert!(
+                exec::confirm(&mut restarted, &saved, 13, "human-turn", &start)
+                    .unwrap()
+                    .is_none()
+            );
+            let observed =
+                confirm_desktop_start(&mut restarted, &saved, 13, next, &start, Some(true));
+            assert_eq!(
+                observed.map(|a| a.state()),
+                (!lost).then_some(State::Started)
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_manual_input_racing_bridge_ack_never_confirms_start() {
+        use crate::continuation_exec::tests::Fixture;
+        let next = "cccccccc-1111-2222-3333-444444444444";
+        let human = "dddddddd-1111-2222-3333-444444444444";
+        let start_line = |turn: &str| {
+            format!(
+                r#"{{"type":"event_msg","payload":{{"type":"task_started","turn_id":"{turn}"}}}}"#
+            ) + "\n"
+        };
+        let input_line = |turn: &str, message: &str| {
+            format!(
+                r#"{{"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"{message}"}}],"internal_chat_message_metadata_passthrough":{{"turn_id":"{turn}","content_item_kinds":["user.text"]}}}}}}"#
+            ) + "\n"
+        };
+        let expected_sha = message_sha("continue");
+        let cursor = DesktopCursor {
+            ordinal: 1,
+            offset: 1,
+            message_sha: &expected_sha,
+        };
+        let automatic = start_line(next) + &input_line(next, "continue");
+        for (rollout, expected) in [
+            (
+                start_line(human) + &input_line(human, "manual") + &automatic,
+                State::Superseded,
+            ),
+            (
+                start_line(next) + &input_line(next, "manual") + &input_line(next, "continue"),
+                State::Superseded,
+            ),
+            (start_line(next), State::AwaitingStart),
+            (automatic, State::Started),
+        ] {
+            let fixture = Fixture::new(Host::ChatGptDesktop);
+            let mut ledger = fixture.open();
+            let reserved = fixture.reserve(&mut ledger).unwrap();
+            let target = &reserved.action().cut.target.provider_thread;
+            let mut bridge = Reply(Some(Json::object([
+                ("threadId", target.into()),
+                ("turnId", next.into()),
+            ])));
+            let receipt = dispatch_reserved(
+                &mut ledger,
+                &reserved,
+                &mut bridge,
+                "source",
+                "continue",
+                12,
+            )
+            .unwrap();
+            let start = exec::StartedTurn {
+                started_at: 13,
+                ordinal: 2,
+                finished: None,
+            };
+            let input = cursor.exclusive_input(rollout.as_bytes(), next);
+            let observed = confirm_desktop_start(&mut ledger, &receipt, 13, next, &start, input);
+            assert_eq!(observed.as_ref().unwrap_or(&receipt).state(), expected);
+            assert_eq!(
+                observed.as_ref().and_then(Attempt::successor),
+                (expected == State::Started).then_some(next)
+            );
+            assert!(fixture.reserve(&mut fixture.open()).is_none());
+        }
     }
     #[test]
     fn only_one_verified_process_can_own_the_turn() {

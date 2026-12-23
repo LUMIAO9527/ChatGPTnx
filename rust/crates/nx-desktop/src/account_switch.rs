@@ -2191,6 +2191,11 @@ impl<'a> AccountSwitch<'a> {
             } else {
                 Vec::new()
             };
+            let cli_turns = if request.task_continuation && request.kind != SwitchKind::Park {
+                crate::codex_cli_resume::capture(self.store, self.clock.now_unix(), &baseline_sha)
+            } else {
+                Vec::new()
+            };
             #[cfg(windows)]
             if request.kind == SwitchKind::AutoLimit {
                 if let Some(trigger) =
@@ -2711,6 +2716,13 @@ impl<'a> AccountSwitch<'a> {
                             consumed: &|row| store.consumed(row),
                         };
                         apply_commit(&mut data, &input).map(|result| {
+                            crate::desktop_resume::bind(
+                                &mut data,
+                                &cli_turns,
+                                &result.fact,
+                                now,
+                                store,
+                            );
                             if desktop_restarted {
                                 crate::desktop_resume::bind(
                                     &mut data,

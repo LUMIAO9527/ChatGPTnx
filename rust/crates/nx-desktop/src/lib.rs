@@ -9,6 +9,8 @@
 pub mod account_switch;
 pub mod assets;
 pub mod bridge;
+mod codex_cli_resume;
+mod continuation_exec;
 pub mod continuation_shadow;
 mod desktop_resume;
 pub mod legacy_profile;

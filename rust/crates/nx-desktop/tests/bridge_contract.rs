@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SPEC_METHODS: [&str; 88] = [
+const SPEC_METHODS: [&str; 92] = [
     "get_data",
     "get_diagnostics",
     "retry_query",
@@ -98,6 +98,10 @@ const SPEC_METHODS: [&str; 88] = [
     "read_agent_usage",
     "refresh_usage_scope",
     "get_subscription",
+    "provider_bind",
+    "provider_unbind",
+    "provider_refresh",
+    "provider_savings",
     "resize_panel",
     "native_appearance",
     "set_panel_focus_guard",
@@ -296,12 +300,11 @@ fn parse_string_constant(source: &str, name: &str) -> String {
 }
 
 #[test]
-fn registers_exactly_the_88_spec_methods_and_matches_ui_calls() {
-    assert_eq!(SPEC_METHODS.len(), 88);
-    assert_eq!(METHODS.len(), 88);
+fn registers_exactly_the_spec_methods_and_matches_ui_calls() {
+    assert_eq!(METHODS.len(), SPEC_METHODS.len());
     let spec: HashSet<&str> = SPEC_METHODS.into_iter().collect();
     let contract: HashSet<&str> = METHODS.iter().map(|method| method.name).collect();
-    assert_eq!(contract.len(), 88, "duplicate method names in contract");
+    assert_eq!(contract.len(), SPEC_METHODS.len(), "duplicate method names in contract");
     assert_eq!(contract, spec);
     for name in SPEC_METHODS {
         let spec_entry = bridge::method_spec(name).unwrap_or_else(|| panic!("missing {name}"));
@@ -326,7 +329,7 @@ fn registers_exactly_the_88_spec_methods_and_matches_ui_calls() {
     for name in &direct_calls {
         assert!(
             contract.contains(name.as_str()),
-            "window.pywebview.api.{name} is not registered in the 88-method contract"
+            "window.pywebview.api.{name} is not registered in the bridge contract"
         );
     }
 

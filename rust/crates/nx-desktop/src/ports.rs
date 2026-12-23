@@ -855,6 +855,8 @@ pub(crate) mod win_desktop {
         fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> *mut c_void;
         fn TerminateProcess(handle: *mut c_void, code: u32) -> i32;
         fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn CreateMutexW(attributes: *const c_void, owner: i32, name: *const u16) -> *mut c_void;
+        fn ReleaseMutex(handle: *mut c_void) -> i32;
     }
 
     #[link(name = "user32")]
@@ -876,6 +878,33 @@ pub(crate) mod win_desktop {
                 CloseHandle(self.0);
             }
         }
+    }
+
+    pub(crate) struct CodexSessionLock(OwnedHandle);
+
+    impl Drop for CodexSessionLock {
+        fn drop(&mut self) {
+            // SAFETY: the acquiring thread owns this mutex until it drops the guard.
+            unsafe { ReleaseMutex(self.0 .0) };
+        }
+    }
+
+    pub(crate) fn try_codex_session_lock(thread: &str) -> Option<CodexSessionLock> {
+        let name: Vec<_> = format!(
+            "Local\\ChatGPTnx.CodexResume.{}\0",
+            thread.to_ascii_lowercase()
+        )
+        .encode_utf16()
+        .collect();
+        // SAFETY: the name is NUL-terminated and null selects default security.
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return None;
+        }
+        let handle = OwnedHandle(handle);
+        // SAFETY: the mutex handle is live. Both normal and abandoned waits acquire it.
+        matches!(unsafe { WaitForSingleObject(handle.0, 0) }, 0 | 0x80)
+            .then(|| CodexSessionLock(handle))
     }
 
     fn wide_name(entry: &ProcessEntry32W) -> String {
@@ -953,6 +982,29 @@ pub(crate) mod win_desktop {
     }
     pub fn desktop_processes() -> Result<Vec<DesktopProcess>, PortError> {
         let session = current_session_id()?;
+        resolve_session_processes(
+            &named_processes(&["ChatGPT.exe"])?,
+            session,
+            process_session,
+        )
+    }
+
+    pub(crate) fn codex_processes() -> Result<Vec<u32>, PortError> {
+        let session = current_session_id()?;
+        let mut pids = Vec::new();
+        for (_, pid) in named_processes(&[
+            "codex.exe",
+            "codex-x86_64-pc-windows-msvc.exe",
+            "codex-aarch64-pc-windows-msvc.exe",
+        ])? {
+            if process_session(pid)? == session {
+                pids.push(pid);
+            }
+        }
+        Ok(pids)
+    }
+
+    fn named_processes(executables: &[&str]) -> Result<Vec<(String, u32)>, PortError> {
         // SAFETY: snapshot is created with no preconditions and checked below.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
@@ -965,15 +1017,18 @@ pub(crate) mod win_desktop {
         let mut entries = Vec::new();
         // SAFETY: snapshot is live and entry is valid writable storage.
         let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
+        if !more {
+            return Err(PortError::Io("无法读取当前进程列表".to_owned()));
+        }
         while more {
             let name = wide_name(&entry);
-            if name.eq_ignore_ascii_case("ChatGPT.exe") {
+            if executables.iter().any(|exe| name.eq_ignore_ascii_case(exe)) {
                 entries.push((name, entry.process_id));
             }
             // SAFETY: snapshot is live and entry is valid writable storage.
             more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
         }
-        resolve_session_processes(&entries, session, process_session)
+        Ok(entries)
     }
 
     pub fn stop_desktop() -> Result<(), PortError> {

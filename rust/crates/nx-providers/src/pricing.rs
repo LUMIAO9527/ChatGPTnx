@@ -153,6 +153,8 @@ pub struct Coverage {
     pub capture: Capture,
     pub priced_tokens: u128,
     pub observed_tokens: u128,
+    pub unattributed_tokens: u128,
+    pub unattributed_records: usize,
     pub unknown_token_fields: usize,
     pub unmatched_records: usize,
 }
@@ -168,6 +170,7 @@ impl Coverage {
         self.capture == Capture::Sampled
             || self.unknown_token_fields > 0
             || self.unmatched_records > 0
+            || self.unattributed_records > 0
             || self.priced_tokens < self.observed_tokens
     }
 }
@@ -177,6 +180,8 @@ pub struct Estimate {
     pub table_version: &'static str,
     pub api_equivalent: Option<Money>,
     pub coverage: Coverage,
+    /// Models with no matching price or a known nonzero token class without a rate.
+    pub unpriced_models: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,11 +197,11 @@ pub fn estimate(
     currency: Currency,
     capture: Capture,
 ) -> Result<Estimate, EstimateError> {
-    estimate_records(usage.iter(), currency, capture)
+    estimate_records(usage.iter().map(|row| (row, true)), currency, capture)
 }
 
 fn estimate_records<'a>(
-    usage: impl Iterator<Item = &'a UsageRecord>,
+    usage: impl Iterator<Item = (&'a UsageRecord, bool)>,
     currency: Currency,
     capture: Capture,
 ) -> Result<Estimate, EstimateError> {
@@ -204,19 +209,31 @@ fn estimate_records<'a>(
         capture,
         priced_tokens: 0,
         observed_tokens: 0,
+        unattributed_tokens: 0,
+        unattributed_records: 0,
         unknown_token_fields: 0,
         unmatched_records: 0,
     };
     let mut amount = 0_i128;
     let mut complete_zero = false;
-    for record in usage {
+    let mut unpriced_models = std::collections::BTreeSet::new();
+    for (record, priceable) in usage {
+        let counts = record.tokens.values();
+        if !priceable {
+            let known = counts.into_iter().flatten().map(u128::from).sum::<u128>();
+            coverage.observed_tokens += known;
+            coverage.unattributed_tokens += known;
+            coverage.unattributed_records += 1;
+            coverage.unknown_token_fields += counts.into_iter().filter(Option::is_none).count();
+            continue;
+        }
         if record.currency != currency {
             return Err(EstimateError::CurrencyMismatch);
         }
-        let counts = record.tokens.values();
         let matched = lookup(record);
         if matched.is_none() {
             coverage.unmatched_records += 1;
+            unpriced_models.insert(record.model.clone());
         }
         let rates = matched.map_or([None; 8], |rate| rate.per_million.values());
         complete_zero |= matched.is_some() && counts == [Some(0); 8];
@@ -232,6 +249,8 @@ fn estimate_records<'a>(
                     .checked_mul(i128::from(count))
                     .ok_or(EstimateError::Overflow)?;
                 amount = amount.checked_add(part).ok_or(EstimateError::Overflow)?;
+            } else if count > 0 {
+                unpriced_models.insert(record.model.clone());
             }
         }
     }
@@ -243,6 +262,7 @@ fn estimate_records<'a>(
             amount: Decimal(amount),
         }),
         coverage,
+        unpriced_models: unpriced_models.into_iter().collect(),
     })
 }
 
@@ -286,12 +306,18 @@ pub fn subscription_savings(
             return Err(EstimateError::InvalidAllocation);
         }
     }
-    let included = usage.iter().filter(|row| {
-        row.scope == subscription.scope
-            && row.funding == UsageFunding::Subscription
-            && period.start <= row.date
-            && row.date < period.end
-    });
+    let included = usage
+        .iter()
+        .filter(|row| {
+            row.scope == subscription.scope
+                && matches!(
+                    row.funding,
+                    UsageFunding::Subscription | UsageFunding::Unknown
+                )
+                && period.start <= row.date
+                && row.date < period.end
+        })
+        .map(|row| (row, row.funding == UsageFunding::Subscription));
     let estimate = estimate_records(included, currency, capture)?;
     let difference = estimate.api_equivalent.zip(allocated_paid).map_or(
         SavingsDifference::Unavailable,

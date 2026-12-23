@@ -61,7 +61,7 @@ static PROCESS_VAULTS: LazyLock<ProcessVaults> = LazyLock::new(Mutex::default);
 pub struct ProviderClient {
     root: PathBuf,
     accounts: Arc<Accounts>,
-    #[cfg(all(test, windows))]
+    #[cfg(all(any(test, feature = "test-loopback"), windows))]
     loopback_port: Option<u16>,
 }
 
@@ -83,7 +83,7 @@ impl ProviderClient {
         Ok(Self {
             root,
             accounts,
-            #[cfg(all(test, windows))]
+            #[cfg(all(any(test, feature = "test-loopback"), windows))]
             loopback_port: None,
         })
     }
@@ -112,12 +112,12 @@ impl ProviderClient {
 
     fn fetch(&self, account: &Account, token: &str) -> Result<BalanceSnapshot, Status> {
         let request = official::request(account, SystemTime::now())?;
-        #[cfg(all(test, windows))]
+        #[cfg(all(any(test, feature = "test-loopback"), windows))]
         let response = match self.loopback_port {
             Some(port) => http::get_loopback(&request.route, token, port),
             None => http::get(&request.route, token),
         }?;
-        #[cfg(not(all(test, windows)))]
+        #[cfg(not(all(any(test, feature = "test-loopback"), windows)))]
         let response = http::get(&request.route, token)?;
 
         let now = SystemTime::now();
@@ -194,8 +194,10 @@ impl ProviderClient {
         }
     }
 
-    #[cfg(all(test, windows))]
-    fn loopback(root: &Path, port: u16) -> Self {
+    /// Test-only transport. The endpoint is fixed to IPv4 loopback.
+    #[doc(hidden)]
+    #[cfg(all(any(test, feature = "test-loopback"), windows))]
+    pub fn loopback(root: &Path, port: u16) -> Self {
         Self {
             loopback_port: Some(port),
             ..Self::new(root).unwrap()

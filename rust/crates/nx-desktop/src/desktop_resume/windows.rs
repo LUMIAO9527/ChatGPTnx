@@ -253,7 +253,24 @@ pub(crate) fn desktop_runtime(pid: u32, started: i64) -> bool {
         && parent.parent().is_some_and(|app| path.starts_with(app))
 }
 
-pub(super) struct Pipe(File, i64);
+pub(super) struct Pipe(File, i64, u32, i64);
+
+pub(super) fn bridge_writer(pid: u32, started: i64, commit: i64, generation: &str) -> bool {
+    let Some((_, birth)) = process(pid) else {
+        return false;
+    };
+    if birth < commit || !desktop_runtime(pid, started) {
+        return false;
+    }
+    if generation == format!("{pid}:{birth}") {
+        return true;
+    }
+    crate::ports::win_desktop::parent_pid(pid).is_some_and(|parent| {
+        process(parent).is_some_and(|(image, birth)| {
+            image.ends_with("chatgpt.exe") && generation == format!("{parent}:{birth}")
+        })
+    })
+}
 
 // Only a live packaged desktop in our session can be stopped by this handoff.
 // Orphaned history entries from a previous application lifetime are not active work.
@@ -273,6 +290,9 @@ pub(super) fn independent_cli(pid: u32, started: i64) -> bool {
     standalone_cli(pid, started).is_some()
 }
 impl Pipe {
+    pub(super) fn generation(&self) -> String {
+        format!("{}:{}", self.2, self.3)
+    }
     pub(super) fn connect(commit: i64) -> Option<Self> {
         let (pipe, catalog) = Self::discover(commit)?;
         compatible(&catalog).then_some(pipe)
@@ -307,7 +327,7 @@ impl Pipe {
         if born < commit || !(path.ends_with("chatgpt.exe") || path.ends_with("codex.exe")) {
             return None;
         }
-        let mut pipe = Self(file, 0);
+        let mut pipe = Self(file, 0, pid, born);
         let catalog = pipe.request(
             "tools/list",
             Json::object([("threadStartKind", Json::from("all"))]),

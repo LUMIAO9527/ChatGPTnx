@@ -2,8 +2,8 @@
 use super::Service;
 use crate::ports::{Clock, SystemClock};
 use crate::resume_dispatch::{
-    CliFailure, CliFailureKind, NativeOrcaCli, OrcaCliRunner, ResumeDispatchOptions,
-    ResumeDispatcher,
+    expire_orca_awaiting_starts, CliFailure, CliFailureKind, NativeOrcaCli, OrcaCliRunner,
+    ResumeDispatchOptions, ResumeDispatcher,
 };
 use crate::vault_store::Store;
 use crate::OrcaRead;
@@ -25,6 +25,27 @@ pub(super) struct BotPoll {
     pending: bool,
     until: Instant,
 }
+#[derive(Debug, PartialEq, Eq)]
+enum ReviewMode {
+    Full,
+    ExpiryOnly,
+}
+
+impl BotPoll {
+    fn review_mode(&self, now: Instant, wall_now: i64) -> Option<ReviewMode> {
+        if !self.pending || now < self.due {
+            return None;
+        }
+        // The deadline ends host polling. The local expiry sweep still has
+        // to run even if the next tick arrives long after that deadline.
+        if now >= self.until && self.watch_until <= wall_now {
+            Some(ReviewMode::ExpiryOnly)
+        } else {
+            Some(ReviewMode::Full)
+        }
+    }
+}
+
 impl Drop for BotPoll {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release)
@@ -105,7 +126,23 @@ pub(crate) fn read_settings(store: &Store) -> Option<Json> {
     Some(nx_vault::settings::settings_from_state(&doc))
 }
 
-fn review(store: Store, cli: PathBuf, cancelled: Arc<AtomicBool>, deadline: &mut i64) -> bool {
+fn review(
+    store: Store,
+    cli: PathBuf,
+    cancelled: Arc<AtomicBool>,
+    deadline: &mut i64,
+    mode: ReviewMode,
+) -> bool {
+    if cancelled.load(Ordering::Acquire) {
+        return false;
+    }
+    if expire_orca_awaiting_starts(store.data_dir(), SystemClock.now_unix()).is_err() {
+        return true;
+    }
+    if mode == ReviewMode::ExpiryOnly {
+        *deadline = 0;
+        return false;
+    }
     if !store.data_dir().join("continuation.json").is_file()
         || crate::account_switch::journal_requires_recovery(&store).unwrap_or(true)
     {
@@ -121,7 +158,9 @@ fn review(store: Store, cli: PathBuf, cancelled: Arc<AtomicBool>, deadline: &mut
         return false;
     };
     let reader = OrcaRead::system().with_store_dir(store.data_dir());
-    let desktop = crate::desktop_resume::poll(&store, &reader, &settings, &cancelled);
+    let desktop = crate::desktop_resume::poll(&store, &reader, &settings, &cancelled).max(
+        crate::codex_cli_resume::poll(&store, &reader, &settings, &cancelled),
+    );
     if !cli.is_absolute() || !cli.is_file() {
         *deadline = desktop;
         return desktop > 0;
@@ -139,7 +178,8 @@ fn review(store: Store, cli: PathBuf, cancelled: Arc<AtomicBool>, deadline: &mut
         &SystemClock,
         store.data_dir(),
         store.codex_home(),
-    );
+    )
+    .with_unified_execution();
     let options = ResumeDispatchOptions::default();
     if !cancelled.load(Ordering::Acquire) && dispatcher.discover_switched_bots(&options).is_err() {
         // A busy journal can prevent discovery before the first row exists.
@@ -168,9 +208,10 @@ fn review(store: Store, cli: PathBuf, cancelled: Arc<AtomicBool>, deadline: &mut
                     )
                 })
         });
-    if let Ok(until) = dispatcher.pending_bot_deadline() {
-        *deadline = desktop.max(until.unwrap_or_default());
-    }
+    let Ok(until) = dispatcher.pending_bot_deadline() else {
+        return true;
+    };
+    *deadline = desktop.max(until.unwrap_or_default());
     retry || *deadline > 0
 }
 
@@ -256,12 +297,9 @@ impl Service {
             }
         }
         let now = Instant::now();
-        if now >= task.until && task.watch_until <= SystemClock.now_unix() {
-            return watching;
-        }
-        if !task.pending || now < task.due {
+        let Some(mode) = task.review_mode(now, SystemClock.now_unix()) else {
             return watching || task.pending;
-        }
+        };
         task.due = now + Duration::from_secs(15);
         task.cancelled = Arc::new(AtomicBool::new(false));
         let cancelled = task.cancelled.clone();
@@ -270,8 +308,185 @@ impl Service {
         let mut deadline = task.watch_until;
         task.running = std::thread::Builder::new()
             .name("nx-bot-review".into())
-            .spawn(move || (review(store, cli, cancelled, &mut deadline), deadline))
+            .spawn(move || (review(store, cli, cancelled, &mut deadline, mode), deadline))
             .ok();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::continuation_exec::{self as exec, tests::Fixture};
+    use crate::ports::FakeClock;
+    use nx_continuation::machine::{Attempt, Host, State, TurnCondition};
+
+    #[test]
+    fn resume_dispatch_reconciles_after_polling_sleeps_past_the_deadline() {
+        for pause in [31, 86_400] {
+            let fixture = Fixture::new(Host::Orca);
+            let mut ledger = fixture.open();
+            let reserved = fixture.reserve(&mut ledger).unwrap();
+            let pending = exec::change(&mut ledger, &reserved, 12, Attempt::begin)
+                .unwrap()
+                .unwrap();
+            let accepted = exec::admission(
+                &mut ledger,
+                &pending,
+                12,
+                Some("operation"),
+                Some("request"),
+                true,
+            )
+            .unwrap()
+            .unwrap();
+            let deadline = accepted.dispatched_at() + 5 * 3600;
+            let dir = ledger.path.parent().unwrap();
+            expire_orca_awaiting_starts(dir, deadline - 1).unwrap();
+            assert_eq!(
+                fixture.open().attempt(&fixture.cut).unwrap().state(),
+                State::AwaitingStart
+            );
+
+            let start = Instant::now();
+            let poll = BotPoll {
+                cli: PathBuf::new(),
+                due: start + Duration::from_secs(15),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                running: None,
+                watch_until: deadline,
+                pending: true,
+                until: start + Duration::from_secs(180),
+            };
+            let wake = deadline + pause;
+            assert_eq!(
+                poll.review_mode(start + Duration::from_secs(5 * 3600 + pause as u64), wake),
+                Some(ReviewMode::ExpiryOnly)
+            );
+            expire_orca_awaiting_starts(dir, wake).unwrap();
+
+            let mut restarted = fixture.open();
+            let saved = restarted.attempt(&fixture.cut).unwrap();
+            assert_eq!(saved.state(), State::Reconciling);
+            assert_eq!(saved.host_request(), Some("request"));
+            assert_eq!(saved.successor(), None);
+            assert!(fixture.reserve(&mut restarted).is_none());
+        }
+    }
+
+    #[test]
+    fn resume_dispatch_keeps_crossed_deadline_when_another_attempt_finishes() {
+        let fixture = Fixture::new(Host::Orca);
+        let mut ledger = fixture.open();
+        let mut other_cut = fixture.cut.clone();
+        let other_thread = "eeeeeeee-1111-2222-3333-444444444444";
+        other_cut.target.session = other_thread.into();
+        other_cut.target.provider_thread = other_thread.into();
+        let mut other_row = ledger.work_rows().pop().unwrap();
+        other_row.set("thread_id", other_thread.into());
+        ledger
+            .transaction(11.0, |store| {
+                store
+                    .data
+                    .get_mut("work")
+                    .unwrap()
+                    .set(other_thread, other_row.clone());
+                Ok(())
+            })
+            .unwrap();
+        let first = fixture.reserve(&mut ledger).unwrap();
+        let other = exec::reserve(
+            &mut ledger,
+            &other_row,
+            other_cut.clone(),
+            TurnCondition::UsageLimit,
+            "owner",
+            "1",
+            "account",
+            "runtime",
+            11,
+        )
+        .unwrap()
+        .unwrap();
+        let mut admit = |reserved: &Attempt, at, operation, request| {
+            let pending = exec::change(&mut ledger, reserved, at, Attempt::begin)
+                .unwrap()
+                .unwrap();
+            exec::admission(
+                &mut ledger,
+                &pending,
+                at,
+                Some(operation),
+                Some(request),
+                true,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let first = admit(&first, 12, "operation-a", "request-a");
+        let other = admit(&other, 30, "operation-b", "request-b");
+        let deadline = first.dispatched_at() + 5 * 3600;
+        let clock = FakeClock::new(deadline - 1);
+        let store_path = ledger.path.clone();
+        let dir = store_path.parent().unwrap();
+        let reader = OrcaRead::with_paths(dir, dir);
+        let cli = NativeOrcaCli::new(dir.join("unused-orca.exe"));
+        let dispatcher =
+            ResumeDispatcher::new(&reader, &cli, &clock, dir, dir).with_unified_execution();
+
+        // A has no start evidence when it is visited in the current review.
+        expire_orca_awaiting_starts(dir, clock.now_unix()).unwrap();
+        assert_eq!(
+            fixture.open().attempt(&fixture.cut).unwrap().state(),
+            State::AwaitingStart
+        );
+        // The same review obtains a terminal receipt for B as the clock crosses A's deadline.
+        clock.set(deadline + 1);
+        let finished = exec::StartedTurn {
+            started_at: other.dispatched_at(),
+            ordinal: 2,
+            finished: Some(false),
+        };
+        let completed = exec::confirm(
+            &mut ledger,
+            &other,
+            clock.now_unix(),
+            "successor-b",
+            &finished,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(completed.state(), State::Finished);
+        let watch_until = dispatcher
+            .pending_bot_deadline()
+            .unwrap()
+            .unwrap_or_default();
+        let now = Instant::now();
+        let poll = BotPoll {
+            cli: PathBuf::new(),
+            due: now,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            running: None,
+            watch_until,
+            pending: watch_until > 0,
+            until: now,
+        };
+        assert_eq!(
+            poll.review_mode(now, clock.now_unix()),
+            Some(ReviewMode::ExpiryOnly)
+        );
+        assert_eq!(watch_until, deadline);
+        expire_orca_awaiting_starts(dir, clock.now_unix()).unwrap();
+
+        let mut reopened = fixture.open();
+        let saved = reopened.attempt(&fixture.cut).unwrap();
+        assert_eq!(saved.state(), State::Reconciling);
+        assert_eq!(saved.host_request(), Some("request-a"));
+        assert!(fixture.reserve(&mut reopened).is_none());
+        assert_eq!(
+            reopened.attempt(&other_cut).unwrap().state(),
+            State::Finished
+        );
+        assert_eq!(dispatcher.pending_bot_deadline().unwrap(), None);
     }
 }

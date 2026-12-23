@@ -1123,7 +1123,7 @@ fn handle_http(
     let route_ok = if post {
         matches!(
             info.path.as_str(),
-            "v2/pair" | "v2/accounts/switch" | "v2/resume/toggle"
+            "v2/pair" | "v2/accounts/switch" | "v2/resume/toggle" | "v2/providers/refresh"
         )
     } else if request.method == "GET" {
         matches!(info.path.as_str(), "v2/session" | "v2/status")
