@@ -2,8 +2,8 @@
 use super::Service;
 use crate::ports::{Clock, SystemClock};
 use crate::resume_dispatch::{
-    CliFailure, CliFailureKind, NativeOrcaCli, OrcaCliRunner, ResumeDispatchOptions,
-    ResumeDispatcher,
+    expire_orca_awaiting_starts, CliFailure, CliFailureKind, NativeOrcaCli, OrcaCliRunner,
+    ResumeDispatchOptions, ResumeDispatcher,
 };
 use crate::vault_store::Store;
 use crate::OrcaRead;
@@ -25,6 +25,27 @@ pub(super) struct BotPoll {
     pending: bool,
     until: Instant,
 }
+#[derive(Debug, PartialEq, Eq)]
+enum ReviewMode {
+    Full,
+    ExpiryOnly,
+}
+
+impl BotPoll {
+    fn review_mode(&self, now: Instant, wall_now: i64) -> Option<ReviewMode> {
+        if !self.pending || now < self.due {
+            return None;
+        }
+        // The deadline ends host polling. The local expiry sweep still has
+        // to run even if the next tick arrives long after that deadline.
+        if now >= self.until && self.watch_until <= wall_now {
+            Some(ReviewMode::ExpiryOnly)
+        } else {
+            Some(ReviewMode::Full)
+        }
+    }
+}
+
 impl Drop for BotPoll {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release)
@@ -105,7 +126,23 @@ pub(crate) fn read_settings(store: &Store) -> Option<Json> {
     Some(nx_vault::settings::settings_from_state(&doc))
 }
 
-fn review(store: Store, cli: PathBuf, cancelled: Arc<AtomicBool>, deadline: &mut i64) -> bool {
+fn review(
+    store: Store,
+    cli: PathBuf,
+    cancelled: Arc<AtomicBool>,
+    deadline: &mut i64,
+    mode: ReviewMode,
+) -> bool {
+    if cancelled.load(Ordering::Acquire) {
+        return false;
+    }
+    if expire_orca_awaiting_starts(store.data_dir(), SystemClock.now_unix()).is_err() {
+        return true;
+    }
+    if mode == ReviewMode::ExpiryOnly {
+        *deadline = 0;
+        return false;
+    }
     if !store.data_dir().join("continuation.json").is_file()
         || crate::account_switch::journal_requires_recovery(&store).unwrap_or(true)
     {
@@ -259,12 +296,9 @@ impl Service {
             }
         }
         let now = Instant::now();
-        if now >= task.until && task.watch_until <= SystemClock.now_unix() {
-            return watching;
-        }
-        if !task.pending || now < task.due {
+        let Some(mode) = task.review_mode(now, SystemClock.now_unix()) else {
             return watching || task.pending;
-        }
+        };
         task.due = now + Duration::from_secs(15);
         task.cancelled = Arc::new(AtomicBool::new(false));
         let cancelled = task.cancelled.clone();
@@ -273,8 +307,68 @@ impl Service {
         let mut deadline = task.watch_until;
         task.running = std::thread::Builder::new()
             .name("nx-bot-review".into())
-            .spawn(move || (review(store, cli, cancelled, &mut deadline), deadline))
+            .spawn(move || (review(store, cli, cancelled, &mut deadline, mode), deadline))
             .ok();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::continuation_exec::{self as exec, tests::Fixture};
+    use nx_continuation::machine::{Attempt, Host, State};
+
+    #[test]
+    fn resume_dispatch_reconciles_after_polling_sleeps_past_the_deadline() {
+        for pause in [31, 86_400] {
+            let fixture = Fixture::new(Host::Orca);
+            let mut ledger = fixture.open();
+            let reserved = fixture.reserve(&mut ledger).unwrap();
+            let pending = exec::change(&mut ledger, &reserved, 12, Attempt::begin)
+                .unwrap()
+                .unwrap();
+            let accepted = exec::admission(
+                &mut ledger,
+                &pending,
+                12,
+                Some("operation"),
+                Some("request"),
+                true,
+            )
+            .unwrap()
+            .unwrap();
+            let deadline = accepted.dispatched_at() + 5 * 3600;
+            let dir = ledger.path.parent().unwrap();
+            expire_orca_awaiting_starts(dir, deadline - 1).unwrap();
+            assert_eq!(
+                fixture.open().attempt(&fixture.cut).unwrap().state(),
+                State::AwaitingStart
+            );
+
+            let start = Instant::now();
+            let poll = BotPoll {
+                cli: PathBuf::new(),
+                due: start + Duration::from_secs(15),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                running: None,
+                watch_until: deadline,
+                pending: true,
+                until: start + Duration::from_secs(180),
+            };
+            let wake = deadline + pause;
+            assert_eq!(
+                poll.review_mode(start + Duration::from_secs(5 * 3600 + pause as u64), wake),
+                Some(ReviewMode::ExpiryOnly)
+            );
+            expire_orca_awaiting_starts(dir, wake).unwrap();
+
+            let mut restarted = fixture.open();
+            let saved = restarted.attempt(&fixture.cut).unwrap();
+            assert_eq!(saved.state(), State::Reconciling);
+            assert_eq!(saved.host_request(), Some("request"));
+            assert_eq!(saved.successor(), None);
+            assert!(fixture.reserve(&mut restarted).is_none());
+        }
     }
 }

@@ -4529,12 +4529,15 @@ fn unified_orca_waits_for_exclusive_start_and_replays_only_the_original_request(
             let end = now + 5 * 3600;
             clock.set(end - 1);
             assert!(dispatcher()
+                .pending_bot_deadline()
+                .unwrap()
+                .is_some_and(|deadline| deadline >= end));
+            assert!(dispatcher()
                 .poll_switched_bots("continue", &opts)
                 .unwrap()
                 .is_empty());
             assert_eq!(state(), State::AwaitingStart);
             clock.set(end);
-            assert!(dispatcher().pending_bot_deadline().unwrap().unwrap() > end);
             assert!(dispatcher()
                 .poll_switched_bots("continue", &opts)
                 .unwrap()

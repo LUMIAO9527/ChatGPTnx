@@ -22,6 +22,38 @@ use std::time::{Duration, Instant};
 
 pub const CLI_TIMEOUT_MS: u64 = 8_000;
 pub const STRIPPED_CLI_ENV: [&str; 2] = ["ORCA_ENVIRONMENT", "ORCA_PAIRING_CODE"];
+const ORCA_START_TIMEOUT: i64 = 5 * 3600;
+
+fn orca_start_expired(attempt: &Attempt, now: i64) -> bool {
+    attempt.action().cut.target.host == Host::Orca
+        && attempt.state() == State::AwaitingStart
+        && now >= attempt.dispatched_at().saturating_add(ORCA_START_TIMEOUT)
+}
+
+pub(crate) fn expire_orca_awaiting_starts(folder: &Path, now: i64) -> Result<(), ResumeError> {
+    let store_error =
+        |error: std::io::Error| ResumeError::new("continuation_store", error.to_string());
+    if !folder
+        .join("continuation.json")
+        .try_exists()
+        .map_err(store_error)?
+    {
+        return Ok(());
+    }
+    let mut store = ContinuationStore::open(folder, now as f64).map_err(machine_error)?;
+    if store.blocked {
+        return Ok(());
+    }
+    let expired = store
+        .attempts()
+        .filter(|a| orca_start_expired(a, now))
+        .cloned()
+        .collect::<Vec<_>>();
+    for attempt in expired {
+        exec::change(&mut store, &attempt, now, Attempt::reconcile).map_err(machine_error)?;
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumeError {
@@ -1037,9 +1069,7 @@ impl<'a> ResumeDispatcher<'a> {
         // Persist expiry before any evidence read can return early. An exact
         // late receipt can still resolve the occupied cut from Reconciling.
         let reconciled;
-        let attempt = if attempt.state() == State::AwaitingStart
-            && now >= attempt.dispatched_at().saturating_add(5 * 3600)
-        {
+        let attempt = if orca_start_expired(attempt, now) {
             reconciled =
                 exec::change(store, attempt, now, Attempt::reconcile).map_err(machine_error)?;
             let Some(current) = reconciled.as_ref() else {
@@ -1766,11 +1796,7 @@ impl<'a> ResumeDispatcher<'a> {
                     State::Reserved | State::Dispatching | State::AwaitingStart | State::Started
                 ) || attempt.state() == State::Reconciling && attempt.host_request().is_some()
                 {
-                    let mut until = attempt.dispatched_at().saturating_add(5 * 3600);
-                    if attempt.state() == State::AwaitingStart {
-                        // Keep the poller alive across the expiry boundary.
-                        until = until.saturating_add(30);
-                    }
+                    let until = attempt.dispatched_at().saturating_add(ORCA_START_TIMEOUT);
                     if until > now {
                         deadline = Some(until.max(deadline.unwrap_or(0)));
                     }
