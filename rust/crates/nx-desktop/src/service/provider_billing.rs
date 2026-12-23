@@ -280,6 +280,7 @@ impl Billing {
     }
 
     fn accounts(&self) -> Json {
+        let now = SystemTime::now();
         Json::Array(
             self.entries
                 .iter()
@@ -298,7 +299,7 @@ impl Billing {
                         "snapshot",
                         result
                             .and_then(|result| result.snapshot.as_deref())
-                            .map(snapshot)
+                            .map(|value| snapshot(value, now))
                             .unwrap_or(Json::Null),
                     );
                     row
@@ -346,8 +347,17 @@ fn money(value: Money) -> Json {
     ])
 }
 
-fn snapshot(value: &BalanceSnapshot) -> Json {
+fn snapshot(value: &BalanceSnapshot, now: SystemTime) -> Json {
     let billing = value.ai_credit_usage.as_ref().map(|report| {
+        let start = savings::date_text(report.period.start);
+        let end = savings::date_text(report.period.end);
+        // The official Copilot adapter requests the current UTC billing month.
+        let current_period = now
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+            .map(super::operations::usage::day)
+            .is_some_and(|day| start <= day && day < end);
         let totals = report
             .items
             .iter()
@@ -358,8 +368,9 @@ fn snapshot(value: &BalanceSnapshot) -> Json {
                 ))
             });
         Json::object([
-            ("start", savings::date_text(report.period.start).into()),
-            ("end", savings::date_text(report.period.end).into()),
+            ("start", start.into()),
+            ("end", end.into()),
+            ("current_period", current_period.into()),
             (
                 "net_credits",
                 totals.map(|(c, _)| decimal(Decimal(c))).into(),

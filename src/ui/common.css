@@ -526,10 +526,11 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .provider-section .section-title { height: auto; min-height: 28px; justify-content: space-between; }
 .provider-section .account-usage-list,.provider-form { gap: 0; border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--surface); }
 .provider-row,.provider-estimate { padding: 10px 12px; }
-.provider-row { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 6px 8px; align-items: start; }
+.provider-row { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.2fr); gap: 6px 8px; align-items: start; }
 .provider-row + .provider-row { border-top: 1px solid var(--line); }
 .provider-row .identity-copy { min-width: 0; overflow-wrap: anywhere; }
 .provider-value { text-align: right; overflow-wrap: anywhere; }
+.provider-value > span { display: inline-block; white-space: nowrap; }
 .provider-value small,.provider-estimate small { display: block; color: var(--muted); font-size: var(--font-small); }
 .provider-actions { grid-column: 1 / -1; display: flex; justify-content: flex-end; gap: 6px; }
 .provider-form { margin-top: 8px; padding: 10px 12px; display: grid; gap: 8px; }

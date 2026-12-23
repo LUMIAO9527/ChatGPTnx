@@ -19,7 +19,7 @@ def wallet(amount, currency='CNY'):
     return {'available': {'currency': currency, 'amount': amount}}
 
 
-def data():
+def data(*, prior=False):
     captured = int(time.time())
     return [
         dict(id='a' * 32, provider='deepseek', account='日常调用', region='intl', status='fresh',
@@ -27,19 +27,25 @@ def data():
         dict(id='b' * 32, provider='moonshot', account='研究工作区', region='cn', status='fresh',
              snapshot=dict(captured_at=captured, wallets=[wallet('48.2')])),
         dict(id='c' * 32, provider='copilot', account='fixture', region='intl', status='fresh',
-             snapshot=dict(captured_at=captured, wallets=[], delayed=True, billing=dict(
+             snapshot=dict(captured_at=captured, wallets=[], delayed=True, stale=prior, billing=dict(
+                 start='2026-11-01' if prior else '2026-12-01',
+                 end='2026-12-01' if prior else '2027-01-01', current_period=not prior,
                  net_amount=dict(currency='USD', amount='3.18'), net_credits='318'))),
     ]
 
 
-def summary():
+def summary(*, unattributed=False):
     return dict(ok=True, start='2026-12-01', end='2027-01-01', status='partial',
                 api_equivalent=dict(currency='USD', amount='37.24'), paid=dict(currency='USD', amount='20'),
                 difference=None, difference_scope='unavailable', sampled=True, priced_tokens='78000',
-                observed_tokens='100000', unmatched_records=1, unknown_token_fields=0)
+                observed_tokens='156000' if unattributed else '100000',
+                unattributed_tokens='78000' if unattributed else '0',
+                unattributed_records=int(unattributed),
+                minimum_savings=dict(currency='USD', amount='17.24'),
+                unmatched_records=0 if unattributed else 1, unknown_token_fields=0)
 
 
-def install_fixture(page):
+def install_fixture(page, accounts, savings):
     page.evaluate("""([accounts,savings])=>{
       const call=NXDemo.call;
       window.billingCalls=[];
@@ -53,17 +59,17 @@ def install_fixture(page):
         }
         return call(method,...args);
       };
-    }""", [data(), summary()])
+    }""", [accounts, savings])
 
 
-def desktop(browser, theme, output):
+def desktop(browser, theme, output, *, prior=False):
     page = browser.new_page(viewport=dict(width=460, height=720), color_scheme=theme)
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
     try:
         page.set_content(panel(demo=True))
         page.evaluate('NXPreviewReady')
-        install_fixture(page)
+        install_fixture(page, data(prior=prior), summary(unattributed=prior))
         page.evaluate("""async theme=>{
           await NXPreview.appearance(theme);
           await NXPreview.open(new URLSearchParams('open=quota-overview'));
@@ -71,9 +77,21 @@ def desktop(browser, theme, output):
         page.locator('.provider-row').last.wait_for()
         assert page.locator('.provider-row').count() == 3
         group = page.locator('.provider-section')
-        assert 'CNY 128.64' in group.inner_text() and 'USD 3.18' in group.inner_text()
+        values = group.locator('.provider-value')
+        assert values.first.inner_text().splitlines()[0] == '¥128.64 · $9.20'
+        assert values.last.inner_text().splitlines()[0] == '$3.18 · 318 credits'
+        assert values.evaluate_all("""nodes=>nodes.map(node=>{
+          const spans=[...node.querySelectorAll('span')];
+          return new Set(spans.map(span=>span.offsetTop)).size;
+        }).every(lines=>lines===1)""")
+        if prior:
+            assert values.last.locator('small').inner_text() == '2026-11 账单'
+            assert '2026-11-01–2026-12-01' in values.last.get_attribute('title')
+        else:
+            expect(values.last.locator('small')).to_contain_text(' 更新')
         assert group.evaluate('(node)=>node.scrollWidth<=node.clientWidth+1')
-        group.screenshot(path=output / f'desktop-accounts-{theme}.png', animations='disabled')
+        if not prior:
+            group.screenshot(path=output / f'desktop-accounts-{theme}.png', animations='disabled')
 
         page.locator('[data-action=provider-refresh]').first.click()
         page.wait_for_function("billingCalls.some(([method,id])=>method==='provider_refresh'&&id==='a'.repeat(32))")
@@ -96,18 +114,25 @@ def desktop(browser, theme, output):
         }""")
         estimate = page.locator('.provider-estimate')
         estimate.wait_for()
-        page.get_by_text('USD 37.24', exact=True).wait_for()
-        assert '78% 已观测 Token' in estimate.inner_text() and 'USD 0.00' not in estimate.inner_text()
-        page.locator('.provider-section').screenshot(path=output / f'desktop-savings-{theme}.png', animations='disabled')
+        expect(estimate.get_by_text('$37.24', exact=True)).to_be_visible()
+        expect(estimate.get_by_text('至少省 $17.24', exact=True)).to_be_visible()
+        caption = estimate.locator('small')
+        if prior:
+            expect(caption).to_contain_text('50% 已定价估值')
+            expect(caption).to_contain_text('归属未知')
+        else:
+            expect(caption).to_have_text('12/01–01/01 · 78% 已定价估值')
+            page.locator('.provider-section').screenshot(path=output / f'desktop-savings-{theme}.png', animations='disabled')
         assert not errors, errors
     finally:
         page.close()
 
 
-def mobile(browser, theme, output):
+def mobile(browser, theme, output, *, prior=False):
     with fixture(True) as remote:
         original = remote.status
-        remote.status = lambda: dict(original(), provider_accounts=data(), provider_savings=summary())
+        remote.status = lambda: dict(original(), provider_accounts=data(prior=prior),
+                                     provider_savings=summary(unattributed=prior))
         page = browser.new_page(viewport=dict(width=390, height=932), color_scheme=theme, has_touch=True)
         requests = []
         errors = []
@@ -129,10 +154,19 @@ def mobile(browser, theme, output):
             provider_list.get_by_role('button', name='刷新').first.click()
             assert requests == [{'providerId': 'a' * 32}], requests
             expect(provider_list.get_by_role('button', name='刷新').first).to_be_enabled()
-            assert 'USD 37.24' in page.locator('#panel').inner_text()
-            assert '78% 已观测 Token' in page.locator('#panel').inner_text()
-            page.locator('#panel .billing-coverage').evaluate("(node)=>node.scrollIntoView({block:'end'})")
-            page.screenshot(path=output / f'mobile-billing-{theme}.png', animations='disabled')
+            panel = page.locator('#panel')
+            expect(provider_list.get_by_text('$3.18 · 318 credits', exact=True)).to_be_visible()
+            expect(panel.get_by_text('$37.24', exact=True)).to_be_visible()
+            expect(panel.get_by_text('至少省 $17.24', exact=True)).to_be_visible()
+            caption = panel.locator('.billing-coverage')
+            if prior:
+                expect(provider_list.get_by_text('2026-11 账单', exact=True)).to_be_visible()
+                expect(caption).to_contain_text('50% 已定价估值')
+                expect(caption).to_contain_text('归属未知')
+            else:
+                expect(caption).to_have_text('12/01–01/01 · 78% 已定价估值')
+                caption.evaluate("(node)=>node.scrollIntoView({block:'end'})")
+                page.screenshot(path=output / f'mobile-billing-{theme}.png', animations='disabled')
             assert not errors, errors
         finally:
             page.close()
@@ -158,6 +192,9 @@ def main():
             results.append(f'desktop-{theme}')
             mobile(browser, theme, args.output)
             results.append(f'mobile-{theme}')
+        desktop(browser, 'light', args.output, prior=True)
+        mobile(browser, 'light', args.output, prior=True)
+        results.extend(['desktop-prior-unattributed', 'mobile-prior-unattributed'])
     print(json.dumps({'passed': results, 'screenshots': 6}))
 
 

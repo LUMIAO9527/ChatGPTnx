@@ -28,8 +28,9 @@ function quota(w,mini){
 }
 function billingMoney(value){
   if(!value)return '—';
-  const [whole,fraction='']=String(value.amount).split('.');
-  return value.currency+' '+whole+'.'+fraction.padEnd(2,'0');
+  const raw=String(value.amount),negative=raw.startsWith('-');
+  const [whole,fraction='']=(negative?raw.slice(1):raw).split('.');
+  return (negative?'−':'')+(value.currency==='USD'?'$':'¥')+whole+'.'+fraction.padEnd(2,'0');
 }
 function providerAccounts(rows,write,post){
   const list=el('card pool-list'),section=el('');
@@ -38,14 +39,24 @@ function providerAccounts(rows,write,post){
     identity_mismatch:'账号不匹配',rate_limited:'请求受限',unavailable:'刷新失败',vault:'凭据不可用'};
   for(const item of rows){
     const row=el('pool-main'),copy=el(''),itemCard=el('pool-item'),s=item.snapshot;
-    const balance=s?.wallets?.map(w=>billingMoney(w.available)).join(' · ');
-    const captured=s?.captured_at?new Date(s.captured_at*1000).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}):'';
-    const hint=[s?.billing?'本期净账单':s?'可用余额':'',s?.available_for_api===false?'API 不可用':'',s?.delayed?'账务延迟':'',s?.stale?'上次记录':'',captured,item.refreshing?'正在刷新':statuses[item.status]].filter(Boolean).join(' · ');
+    const billing=s?.billing,amounts=(billing?[billing.net_amount]:s?.wallets?.map(w=>w.available)||[]).map(billingMoney);
+    if(billing?.net_credits!=null)amounts.push(billing.net_credits+' credits');
+    const captured=s?.captured_at?new Date(s.captured_at*1000):null;
+    const time=captured?.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
+    const prior=billing&&billing.current_period!==true?(billing.start?billing.start.slice(0,7)+' 账单':'上次账单'):'';
+    const state=item.refreshing?'正在刷新':statuses[item.status];
+    const hint=prior||state||(s?.available_for_api===false?'API 不可用':s?.stale?'上次记录':time?time+' 更新':'');
+    const values=el('pool-bars billing-values');
+    (amounts.length?amounts:['—']).forEach((amount,i)=>{
+      if(i)values.append(' · ');
+      values.append(el('',amount,'span'));
+    });
+    const info=el('target-sub',hint);
+    info.title=[billing?.start&&billing?.end?billing.start+'–'+billing.end+'（不含）':'',
+      captured?.toLocaleString('zh-CN'),s?.delayed?'账务延迟':'',state].filter(Boolean).join(' · ');
     copy.append(el('pool-name',labels[item.provider]||item.provider),
       el('target-sub',item.account+(item.provider==='moonshot'?(item.region==='cn'?' · 中国':' · 国际'):'')),
-      el('pool-bars',balance||billingMoney(s?.billing?.net_amount)),
-      el('target-sub',hint));
-    if(s?.billing?.net_credits!=null)copy.append(el('target-sub',s.billing.net_credits+' AI credits'));
+      values,info);
     const refresh=button('btn-soft','刷新',()=>post('providers/refresh',{providerId:item.id}));
     refresh.disabled=!write||item.refreshing;
     row.append(copy,refresh);itemCard.append(row);list.append(itemCard);
@@ -54,22 +65,33 @@ function providerAccounts(rows,write,post){
   return section;
 }
 function subscriptionCard(summary){
-  const section=el(''),card=el('card usage-summary');
-  const net=summary.difference?.amount??'',negative=net.startsWith('-');
+  const section=el(''),card=el('card usage-summary billing-summary');
+  const minimum=summary.minimum_savings;
+  const net=minimum?'':summary.difference?.amount??'',negative=net.startsWith('-');
   const difference=negative?{...summary.difference,amount:net.slice(1)}:summary.difference;
-  for(const [label,value] of [['API 等价折算',summary.api_equivalent],
-    [(negative?'订阅多支出':'相当于省了多少')+(summary.difference_scope==='covered'?'（已覆盖部分）':''),difference],
-    ...(summary.paid?[['订阅实付',summary.paid]]:[])]){
+  for(const [label,value] of [['API 等价折算',billingMoney(summary.api_equivalent)],
+    [(negative?'订阅多支出':'相当于省了多少')+(!minimum&&summary.difference_scope==='covered'?'（已覆盖部分）':''),
+      minimum?'至少省 '+billingMoney(minimum):billingMoney(difference)],
+    ...(summary.paid?[['订阅实付',billingMoney(summary.paid)]]:[])]){
     const line=el('');
-    line.append(el('',label,'span'),el('',billingMoney(value),'strong'));
+    line.append(el('',label,'span'),el('',value,'strong'));
     card.append(line);
   }
-  const coverage=summary.status==='partial'?[
-    BigInt(summary.observed_tokens)>0n?'已定价 '+(BigInt(summary.priced_tokens)*100n/BigInt(summary.observed_tokens))+'% 已观测 Token':'',
-    summary.sampled?'样本估值':'',summary.unknown_token_fields?'部分 Token 字段缺失':'',
-    summary.unmatched_records?summary.unmatched_records+' 条记录未匹配价表':''
-  ].filter(Boolean).join(' · '):summary.status==='unavailable'?'暂无可定价用量':'';
-  card.append(el('target-sub billing-coverage',[summary.start+' 至 '+summary.end+'（不含）',coverage].filter(Boolean).join(' · '),'small'));
+  const short=date=>date.slice(5).replace('-','/');
+  const range=short(summary.start)+'–'+short(summary.end);
+  const observed=BigInt(summary.observed_tokens??'0');
+  const share=summary.unattributed_tokens!=null&&observed>0n?BigInt(summary.priced_tokens)*100n/observed:null;
+  const coverage=share===null?'部分估值':share===100n?'100% 已知量定价':share+'% 已定价估值';
+  const unattributed=BigInt(summary.unattributed_tokens??'0');
+  const compact=new Intl.NumberFormat('zh-CN',{notation:'compact',maximumFractionDigits:1});
+  const unknown=unattributed>0n?' · '+compact.format(unattributed)+' 归属未知':summary.unattributed_records?' · 归属待确认':'';
+  const caption=el('target-sub billing-coverage',range+(summary.status==='partial'?' · '+coverage+unknown:
+    summary.status==='unavailable'?' · 暂无可定价用量':''),'small');
+  caption.title=[summary.start+'–'+summary.end+'（不含）',
+    summary.status==='partial'&&summary.unattributed_tokens!=null?'分母含订阅覆盖及归属未知的已知 Token':'',
+    summary.sampled?'账期样本':'',summary.unknown_token_fields?'有 Token 计数缺失':'',
+    summary.unmatched_records?summary.unmatched_records+' 条未匹配单价':''].filter(Boolean).join(' · ');
+  card.append(caption);
   section.append(el('sec-title','订阅成本'),card);
   return section;
 }

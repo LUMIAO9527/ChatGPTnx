@@ -171,16 +171,8 @@ pub(super) fn query(store: &Store, input: &Json) -> Result<Json> {
         .map(|row| usage(row, &scope, currency))
         .collect::<Result<Vec<_>>>()?;
     let capture = match input.str_at("capture") {
-        Some("complete")
-            if !rows.iter().any(|row| {
-                row.funding == UsageFunding::Unknown
-                    && subscription.period.start <= row.date
-                    && row.date < subscription.period.end
-            }) =>
-        {
-            Capture::Complete
-        }
-        Some("complete" | "sampled") => Capture::Sampled,
+        Some("complete") => Capture::Complete,
+        Some("sampled") => Capture::Sampled,
         _ => return Err("invalid_capture"),
     };
     let allocated = amount(input, "allocated_paid", currency)?;
@@ -215,6 +207,19 @@ pub(super) fn query(store: &Store, input: &Json) -> Result<Json> {
         "complete"
     };
     let optional_money = |value: Option<Money>| value.map(money).unwrap_or(Json::Null);
+    // Priced usage is a floor on API cost. Compare it against the whole
+    // subscription payment before claiming even a minimum saving.
+    let minimum_savings = estimate
+        .estimate
+        .api_equivalent
+        .zip(subscription.paid)
+        .filter(|(api, paid)| {
+            coverage.is_partial() && api.currency == paid.currency && api.amount > paid.amount
+        })
+        .map(|(api, paid)| Money {
+            currency: api.currency,
+            amount: Decimal(api.amount.0 - paid.amount.0),
+        });
     let result = Json::object([
         ("ok", true.into()),
         ("start", date_text(subscription.period.start).into()),
@@ -232,11 +237,17 @@ pub(super) fn query(store: &Store, input: &Json) -> Result<Json> {
         ),
         ("difference", optional_money(difference)),
         ("difference_scope", difference_scope.into()),
+        ("minimum_savings", optional_money(minimum_savings)),
         ("priced_tokens", coverage.priced_tokens.to_string().into()),
         (
             "observed_tokens",
             coverage.observed_tokens.to_string().into(),
         ),
+        (
+            "unattributed_tokens",
+            coverage.unattributed_tokens.to_string().into(),
+        ),
+        ("unattributed_records", coverage.unattributed_records.into()),
         ("unknown_token_fields", coverage.unknown_token_fields.into()),
         ("unmatched_records", coverage.unmatched_records.into()),
         (

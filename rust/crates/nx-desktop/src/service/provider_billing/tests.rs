@@ -213,3 +213,84 @@ fn provider_savings_marks_unpriced_usage_without_filling_zero() {
     assert_eq!(unavailable.str_at("status"), Some("unavailable"));
     assert_eq!(unavailable.get("api_equivalent"), Some(&Json::Null));
 }
+
+#[test]
+fn provider_savings_counts_unattributed_usage_and_bounds_positive_savings() {
+    let root = Temp::new();
+    let store = root.store();
+    let mut input = statement();
+    let covered = input.get("usage").unwrap().as_array().unwrap()[0].clone();
+    let mut unknown = covered.clone();
+    unknown.set("funding", "unknown".into());
+    let mut outside = unknown.clone();
+    outside.set("date", "2027-01-21".into());
+    let mut direct = covered.clone();
+    direct.set("funding", "api".into());
+    input.set("usage", vec![covered, unknown, outside, direct].into());
+    let partial = savings::query(&store, &input).unwrap();
+    assert_eq!(partial.str_at("status"), Some("partial"));
+    assert_eq!(partial.bool_at("sampled"), Some(false));
+    assert_eq!(partial.str_at("priced_tokens"), Some("2000000"));
+    assert_eq!(partial.str_at("observed_tokens"), Some("4000000"));
+    assert_eq!(partial.str_at("unattributed_tokens"), Some("2000000"));
+    assert_eq!(partial.get("difference"), Some(&Json::Null));
+    assert_eq!(
+        partial.get("minimum_savings").unwrap().str_at("amount"),
+        Some("28")
+    );
+    for paid in [Json::Null, "48".into(), "49".into()] {
+        input.set("paid", paid);
+        assert_eq!(
+            savings::query(&store, &input)
+                .unwrap()
+                .get("minimum_savings"),
+            Some(&Json::Null)
+        );
+    }
+}
+
+#[test]
+fn provider_copilot_cached_report_preserves_period_at_utc_rollover() {
+    use nx_providers::{AiCreditReport, BillingScope, Date, Period};
+    let january = UNIX_EPOCH + Duration::from_secs(1_798_761_600);
+    let december = january - Duration::from_secs(1);
+    let scope = BillingScope::Personal(Account {
+        provider: Provider::GitHub,
+        product: Product::Copilot,
+        region: Region::International,
+        account_id: "fixture".into(),
+    });
+    let report = BalanceSnapshot {
+        scope,
+        captured_at: december,
+        source: "fixture",
+        freshness: Freshness::DelayedBilling {
+            provider_data_at: None,
+        },
+        stale: true,
+        available_for_api: None,
+        wallets: vec![],
+        quota_windows: vec![],
+        ai_credit_usage: Some(AiCreditReport {
+            username: "fixture".into(),
+            period: Period {
+                start: Date::new(2026, 12, 1).unwrap(),
+                end: Date::new(2027, 1, 1).unwrap(),
+            },
+            items: vec![],
+        }),
+    };
+    assert_eq!(
+        snapshot(&report, december)
+            .get("billing")
+            .unwrap()
+            .bool_at("current_period"),
+        Some(true)
+    );
+    let projected = snapshot(&report, january);
+    let billing = projected.get("billing").unwrap();
+    assert_eq!(billing.bool_at("current_period"), Some(false));
+    assert_eq!(billing.str_at("start"), Some("2026-12-01"));
+    assert_eq!(billing.str_at("end"), Some("2027-01-01"));
+    assert_eq!(projected.bool_at("stale"), Some(true));
+}
