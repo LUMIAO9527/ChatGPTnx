@@ -311,6 +311,8 @@ pub struct MediaChannels {
     input: Arc<Mutex<InputGuard>>,
 }
 
+type DesktopAvailability = dyn Fn() -> bool + Send + Sync;
+
 struct State {
     media: RemoteMedia,
     backend: Arc<dyn MediaBackend>,
@@ -326,7 +328,7 @@ struct State {
     health: EncoderHealth<()>,
     pause: Arc<AtomicBool>,
     closing: Arc<AtomicBool>,
-    desktop_available: Box<dyn Fn() -> bool + Send>,
+    desktop_available: Arc<DesktopAvailability>,
     native_clock: bool,
     delivery_generation: Arc<DeliveryGeneration>,
 }
@@ -929,11 +931,12 @@ impl MediaChannels {
         paused: Arc<AtomicBool>,
         desktop_available: impl Fn() -> bool + Send + 'static,
     ) -> Self {
+        let desktop_available = Mutex::new(desktop_available);
         Self::with_gate(
             backend,
             InputGuard::new(input),
             paused,
-            desktop_available,
+            move || desktop_available.lock().is_ok_and(|probe| probe()),
             false,
         )
     }
@@ -942,7 +945,7 @@ impl MediaChannels {
         backend: impl MediaBackend + 'static,
         input: InputGuard,
         pause: Arc<AtomicBool>,
-        desktop_available: impl Fn() -> bool + Send + 'static,
+        desktop_available: impl Fn() -> bool + Send + Sync + 'static,
         native_clock: bool,
     ) -> Self {
         let closing = Arc::new(AtomicBool::new(false));
@@ -964,7 +967,7 @@ impl MediaChannels {
                 health: EncoderHealth::default(),
                 pause,
                 closing: closing.clone(),
-                desktop_available: Box::new(desktop_available),
+                desktop_available: Arc::new(desktop_available),
                 native_clock,
                 delivery_generation: delivery_generation.clone(),
             })),
@@ -1744,6 +1747,7 @@ pub(crate) struct MediaCommit<'a> {
     permit: &'a DeliveryPermit,
     control: &'a ChannelLease,
     pause: &'a AtomicBool,
+    desktop_available: &'a DesktopAvailability,
     relay: Option<(&'a ChannelLease, &'a ChannelLease)>,
 }
 
@@ -1782,6 +1786,9 @@ impl MediaCommit<'_> {
                     }
                     if !self.permit.current() {
                         return Err(ErrorKind::Interrupted.into());
+                    }
+                    if !(self.desktop_available)() {
+                        return Err(ErrorKind::PermissionDenied.into());
                     }
                     let submitted = enqueue()?;
                     self.permit.submitted.store(true, Ordering::Release);
@@ -1889,7 +1896,7 @@ impl DeliveryPermit {
         if self.reservation.swap(true, Ordering::AcqRel) {
             return Err(ErrorKind::WouldBlock.into());
         }
-        let (control, pause) = {
+        let (control, pause, desktop_available) = {
             let mut state = self.hub.lock();
             self.validate(&state)?;
             let now = state.now();
@@ -1908,12 +1915,17 @@ impl DeliveryPermit {
             }
             active.sending_final = self.final_chunk;
             let (_, control) = state.control.as_ref().ok_or(ErrorKind::PermissionDenied)?;
-            (control.clone(), state.pause.clone())
+            (
+                control.clone(),
+                state.pause.clone(),
+                state.desktop_available.clone(),
+            )
         };
         let commit = MediaCommit {
             permit: &self,
             control: &control,
             pause: &pause,
+            desktop_available: desktop_available.as_ref(),
             relay,
         };
         let written = commit.check().and_then(|()| send(&commit));
@@ -3282,6 +3294,51 @@ mod tests {
         assert_eq!(pong.bool_at("mediaProtected"), Some(true));
         let state = hub.lock();
         assert!(state.active.is_none() && !state.media.active());
+    }
+
+    #[test]
+    fn protected_desktop_after_preflight_rejects_carrier_write() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let locked = Arc::new(AtomicBool::new(false));
+        let gate = locked.clone();
+        let hub = MediaChannels::with_gates(Fixture, Fixture, Arc::default(), move || {
+            !gate.load(Ordering::Acquire)
+        });
+        let (_control, _frames, mut permit) = channels(&hub);
+        let write = permit.track();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut phone = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut carrier, _) = listener.accept().unwrap();
+        let timeout = Duration::from_secs(3);
+        phone.set_read_timeout(Some(timeout)).unwrap();
+
+        let (entered, writing) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            let writer = scope.spawn(move || {
+                permit.write_fenced(|commit| {
+                    entered.send(()).unwrap();
+                    blocked.recv_timeout(timeout).unwrap();
+                    crate::mobile_ws::send_media(&mut carrier, b"captured frame", commit)
+                })
+            });
+            writing.recv_timeout(timeout).unwrap();
+            locked.store(true, Ordering::Release);
+            release.send(()).unwrap();
+            writer.join().unwrap()
+        });
+        let mut received = Vec::new();
+        phone.read_to_end(&mut received).unwrap();
+        assert!(
+            received.is_empty(),
+            "protected desktop submitted {} bytes",
+            received.len()
+        );
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(write.result(), Some(false));
     }
 
     #[test]
