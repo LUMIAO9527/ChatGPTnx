@@ -335,9 +335,15 @@ export function viewport(send,discardMove,release,inputLease){
     target.onpointercancel=target.onlostpointercapture=e=>{if(fingers.has(e.pointerId))cancel()};
   }
   addEventListener('blur',cancel);
-  const resize=new ResizeObserver(()=>{if((fingers.size||anchor)&&!$('#kbdSheet').getAnimations().length)cancel();draw()});
-  resize.observe(area);
-  resize.observe(track);
+  function resizeView(){
+    if((fingers.size||anchor)&&!$('#kbdSheet').getAnimations?.().length)cancel();
+    draw();
+  }
+  if(typeof ResizeObserver==='function'){
+    const resize=new ResizeObserver(resizeView);
+    resize.observe(area);
+    resize.observe(track);
+  }else addEventListener('resize',resizeView);
   function correct(u,v){
     if(!controlled||anchor||fingers.size||meta?.overlay!==true)return;
     px=u;py=v;draw();

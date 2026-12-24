@@ -2,18 +2,18 @@
 // the same address reconnects without a new code, even after the PC restarts.
 const route = /^\/h\/([\w-]{22})\/([\w-]{22})\/$/.exec(location.pathname);
 export const relay = Boolean(route);
-const utf = new TextEncoder(),
-  text = new TextDecoder();
+const utf = relay && new TextEncoder(),
+  text = relay && new TextDecoder();
 const unpack = (s) =>
   Uint8Array.from(
-    atob(s.replaceAll('-', '+').replaceAll('_', '/') + '='.repeat((4 - (s.length % 4)) % 4)),
+    atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4)),
     (c) => c.charCodeAt(0),
   );
 const pack = (b) =>
   btoa(String.fromCharCode(...b))
-    .replaceAll('+', '-')
-    .replaceAll('/', '_')
-    .replaceAll('=', '');
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=/g, '');
 const base = location.origin + location.pathname;
 const store = {
   get(k) {
@@ -40,9 +40,37 @@ const store = {
 };
 const keyName = 'nx-key:' + base;
 const lastSlot = 'nx-last-slot';
-const key = new URLSearchParams(location.hash.slice(1)).get('k') || store.get(keyName);
+const validKey = value => /^[\w-]{43}$/.test(value);
+const savedKey = store.get(keyName);
+const desktopRoute = relay && 'nx-desktop:' + route[1];
+export function savedRoute() {
+  if (!relay || validKey(savedKey)) return null;
+  const previous = store.get(desktopRoute) || store.get(lastSlot);
+  const match = /^\/h\/([\w-]{22})\/[\w-]{22}\/$/.exec(previous);
+  if (match?.[1] === route[1] && previous !== location.pathname &&
+      validKey(store.get('nx-key:' + location.origin + previous))) return previous;
+  return null;
+}
+const scanKey = new URLSearchParams(location.hash.slice(1)).get('k');
+const key = validKey(savedKey) ? savedKey : validKey(scanKey) ? scanKey : null;
 let revoked = false;
-const master = relay && key && crypto.subtle.importKey('raw', unpack(key), 'HKDF', false, ['deriveKey']);
+let master;
+export function authorizationError(value, path) {
+  const state = value?.authorization;
+  if (path === 'session' && state === 'missing')
+    return Object.assign(Error('等待配对'), { unpaired: true });
+  if (state === 'ended' && (path === 'session' || path === 'pair'))
+    return Object.assign(Error('授权过期或撤销'), { terminal: true });
+  return Object.assign(Error('连接暂时不可用'), { status: 403 });
+}
+function forgetGrant() {
+  revoked = true;
+  if (store.get(keyName) === key) {
+    store.remove(keyName);
+    for (const index of [lastSlot, desktopRoute])
+      if (store.get(index) === location.pathname) store.remove(index);
+  }
+}
 // Request numbers must never repeat, across reloads and PC restarts alike.
 const floor = Number(store.get('nx-seq:' + base)) || 0;
 let count = Math.max(floor, Math.floor(Date.now() / 1000) * 1000);
@@ -58,7 +86,7 @@ async function crypt(purpose, seq, data, op, salt) {
   const additionalData = utf.encode(fields.join('|'));
   const k = await crypto.subtle.deriveKey(
     { name: 'HKDF', hash: 'SHA-256', salt: unpack(route[2]), info: additionalData },
-    await master,
+    await (master ??= crypto.subtle.importKey('raw', unpack(key), 'HKDF', false, ['deriveKey'])),
     { name: 'AES-GCM', length: 256 },
     false,
     [op],
@@ -71,8 +99,15 @@ async function crypt(purpose, seq, data, op, salt) {
   return crypto.subtle[op]({ name: 'AES-GCM', iv, additionalData }, k, data);
 }
 export async function request(path, data, csrf, challenge) {
-  if (!master || revoked) throw Object.assign(Error('请重新扫码连接'), { terminal: true });
-  const seq = ++count;
+  if(navigator.locks)
+    return navigator.locks.request('nx-request:'+location.pathname,()=>sendRequest(path,data,csrf,challenge));
+  return sendRequest(path,data,csrf,challenge);
+}
+async function sendRequest(path, data, csrf, challenge) {
+  if (revoked) throw authorizationError({authorization:'ended'}, path);
+  if (!key) throw authorizationError({authorization:'missing'}, path);
+  const seq = count = Math.max(count, Number(store.get('nx-seq:' + base)) || 0,
+    Math.floor(Date.now() / 1000) * 1000) + 1;
   store.set('nx-seq:' + base, String(seq));
   const head = crypto.getRandomValues(new Uint8Array(24));
   bigEndian(new DataView(head.buffer), 0, seq);
@@ -97,18 +132,17 @@ export async function request(path, data, csrf, challenge) {
       headers: data ? { 'Content-Type': 'application/octet-stream' } : { 'X-NX-Box': pack(body) },
       body: data ? body : undefined,
     });
-    if (r.status === 503) throw Error('电脑暂时离线');
-    if (r.status === 403) {
-      if (path === 'session') revoked = true;
-      if (path === 'session' && store.get(keyName) === key) {
-        store.remove(keyName);
-        if (store.get(lastSlot) === location.pathname) store.remove(lastSlot);
-      }
-      throw Object.assign(Error('连接已失效，请重新扫码'), { terminal: path === 'session' || path === 'pair' });
+    if (r.status === 503) throw Object.assign(Error('电脑暂时离线'), { status: 503 });
+    if (r.status === 403 && r.headers.get('X-NX-Authorization') === 'revoked') {
+      if (path === 'session') forgetGrant();
+      throw authorizationError({authorization:'ended'}, path);
     }
+    if (r.status !== 403 && !r.ok)
+      throw Object.assign(Error('连接暂时不可用'), { status: r.status });
     // Every answer carries its own random 96-bit nonce (and the key is bound
     // to it), so no response can ever reuse a previous key/IV pair.
     const reply = new Uint8Array(await r.arrayBuffer());
+    if (r.status === 403 && reply.length < 28) throw authorizationError(null, path);
     const salt = pack(reply.slice(0, 12));
     const raw = await crypt(
       'res|' + r.status + '|' + purpose,
@@ -117,12 +151,17 @@ export async function request(path, data, csrf, challenge) {
       'decrypt',
       salt,
     );
-    if (!r.ok) throw Error(r.status === 409 ? '状态已变化，请刷新' : '请求未完成');
     const value = JSON.parse(text.decode(raw));
+    if (r.status === 403) {
+      const error=authorizationError(value, path);
+      if (path === 'session' && error.terminal) forgetGrant();
+      throw error;
+    }
     // Save after approval sets the session cookie, before the next request.
     if (!revoked && (path === 'session' || (path === 'pair' && value.ok === true))) {
       store.set(keyName, key);
       store.set(lastSlot, location.pathname);
+      store.set(desktopRoute, location.pathname);
     }
     return value;
   } finally {

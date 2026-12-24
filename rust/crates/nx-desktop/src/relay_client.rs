@@ -1163,11 +1163,7 @@ impl<C: Counters> Client<C> {
                             .as_str()
                             .is_some_and(|actual| equal(actual.as_bytes(), expected.as_bytes()))
                 });
-        let secret = if path == "/v2/pair" {
-            None
-        } else {
-            cookie.as_str().and_then(|text| slot.unseal(text).ok())
-        };
+        let secret = cookie.as_str().and_then(|text| slot.unseal(text).ok());
         let mut result = if self.unlocked && challenged {
             dispatch_with_slot(
                 mobile,
@@ -1187,11 +1183,13 @@ impl<C: Counters> Client<C> {
                 Some(slot),
             )
         } else {
-            Response::error(if path == "/v2/session" && !self.unlocked {
-                503
-            } else {
-                403
-            })
+            Response::error(
+                if matches!(path.as_str(), "/v2/session" | "/v2/pair") && !self.unlocked {
+                    503
+                } else {
+                    403
+                },
+            )
         };
         if path == "/v2/session" && result.code == 200 {
             let challenge = encode(&entropy::<16>()?);

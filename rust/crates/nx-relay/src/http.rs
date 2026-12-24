@@ -489,7 +489,8 @@ pub struct Reply {
     pub body: Vec<u8>,
     pub content_type: &'static str,
     pub set_cookie: Option<String>,
-    pub scripts: String,
+    pub immutable: bool,
+    pub revoked: bool,
 }
 
 impl Reply {
@@ -499,7 +500,8 @@ impl Reply {
             body: body.as_bytes().to_vec(),
             content_type,
             set_cookie: None,
-            scripts: String::new(),
+            immutable: false,
+            revoked: false,
         }
     }
 
@@ -509,13 +511,9 @@ impl Reply {
             body,
             content_type,
             set_cookie: None,
-            scripts: String::new(),
+            immutable: false,
+            revoked: false,
         }
-    }
-
-    pub fn with_scripts(mut self, scripts: String) -> Self {
-        self.scripts = scripts;
-        self
     }
 
     pub fn offline() -> Self {
@@ -593,16 +591,28 @@ pub fn encode_response(
     output.extend_from_slice(
         format!("Content-Type: {}; charset=utf-8\r\n", reply.content_type).as_bytes(),
     );
-    output.extend_from_slice(b"Cache-Control: no-store, no-cache, must-revalidate\r\n");
-    output.extend_from_slice(b"Pragma: no-cache\r\n");
-    output.extend_from_slice(b"Expires: 0\r\n");
+    if reply.immutable {
+        output.extend_from_slice(b"Cache-Control: public, max-age=31536000, immutable\r\n");
+    } else {
+        output.extend_from_slice(b"Cache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nExpires: 0\r\n");
+    }
+    if reply.revoked {
+        output.extend_from_slice(b"X-NX-Authorization: revoked\r\n");
+    }
     output.extend_from_slice(b"Referrer-Policy: no-referrer\r\n");
     output.extend_from_slice(b"X-Content-Type-Options: nosniff\r\n");
     output.extend_from_slice(b"X-NX: 2\r\n");
     output.extend_from_slice(
         format!(
             "Content-Security-Policy: {}\r\n",
-            pages::content_security_policy(origin_wss, &reply.scripts)
+            pages::content_security_policy(
+                origin_wss,
+                &if reply.content_type == "text/html" {
+                    pages::script_policy(&reply.body)
+                } else {
+                    String::new()
+                }
+            )
         )
         .as_bytes(),
     );

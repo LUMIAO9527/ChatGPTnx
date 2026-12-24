@@ -12,7 +12,7 @@ from websockets.http11 import Request, Response, parse_headers, parse_line
 from websockets.datastructures import Headers
 from websockets.protocol import Protocol
 from .remote_assets import FILES, SOURCE_SHA256, source_digest
-from .remote_auth import COOKIE_MAX_AGE
+from .remote_auth import COOKIE_MAX_AGE, PairEnded
 
 WIFI_PORT = 8767
 # The page and its modules carry this token; every server replaces it with a
@@ -21,8 +21,10 @@ WIFI_PORT = 8767
 VERSION_TOKEN = b'__NXV__'
 ASSET_ERROR = '''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ChatGPTnx</title><main id="startup"><p>远控资源不完整，请稍后重试。首次连接请重新扫码。</p>
-<a href="./" style="display:inline-block;padding:14px">重新打开远控页</a></main></html>'''.encode()
+<title>ChatGPTnx</title><style>body{color-scheme:light dark;background:Canvas;color:CanvasText;
+font:16px system-ui,sans-serif;padding:24px}button{min-height:44px}</style>
+<main id="startup"><strong>ChatGPTnx</strong><h1>资源更新中</h1><p>页面资源未能加载，请重试。</p>
+<form method="get"><button>重试</button></form></main></html>'''.encode()
 ASSET_QUERY = re.compile(r'v=[\w.-]{1,32}')
 
 
@@ -298,12 +300,17 @@ class Route:
     def reply(self, code, data=None, mime='application/json', secret=None):
         body = data if isinstance(data,bytes) else json.dumps(data or {},allow_nan=False).encode()
         ws = self.origin.replace('http','ws',1)
+        script = re.search(rb'<script id="nx-bootstrap">(.*?)</script>', body, re.S) if mime=='text/html' else None
+        policy = ''
+        if script:
+            digest = base64.b64encode(hashlib.sha256(script[1].replace(b'\r\n', b'\n')).digest()).decode()
+            policy = f"script-src 'self' 'sha256-{digest}'; "
         headers = Headers({'Content-Type':mime+'; charset=utf-8', 'Content-Length':str(len(body)),
                            'Connection':'close','Cache-Control':'no-store, no-cache, must-revalidate',
                            'Pragma':'no-cache','Expires':'0','X-NX':'2',
                            'Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff',
-                           'Content-Security-Policy':"default-src 'self'; style-src 'self' 'unsafe-inline'; "
-                           "frame-ancestors 'none'; form-action 'none'; base-uri 'none'; connect-src 'self' "+ws})
+                           'Content-Security-Policy':"default-src 'self'; "+policy+"style-src 'self' 'unsafe-inline'; "
+                           "frame-ancestors 'none'; form-action 'self'; base-uri 'none'; connect-src 'self' "+ws})
         if secret:
             headers['Set-Cookie'] = (self.name+'='+secret+'; Path=/v2; Max-Age='+str(COOKIE_MAX_AGE)
                                      +'; HttpOnly; SameSite=Strict'
@@ -385,11 +392,21 @@ def dispatch(owner, mode, origin, path, post, data, secret, csrf, ip, ua, *, slo
         if post and path=='/v2/pair':
             if slot and (not owner.auth.ticket or owner.auth.ticket.get('slot') is not slot):
                 raise PermissionError
-            result, cookie = owner.pair(data,mode,origin,ip,ua)
+            try:
+                result, cookie = owner.pair(data,mode,origin,ip,ua)
+            except PairEnded:
+                return 403,dict(authorization='ended'),None
             return (200 if cookie else 202),result,cookie
         if not secret:
+            if path=='/v2/session' and not post:
+                return 403,dict(authorization='missing'),None
             raise PermissionError
-        session = owner.auth.session(mode,secret)
+        try:
+            session = owner.auth.session(mode,secret)
+        except PermissionError:
+            if path=='/v2/session' and not post:
+                return 403,dict(authorization='ended'),None
+            raise
         if session.get('slot') is not slot:
             raise PermissionError
         if path in ('/v2/control','/v2/frames'):

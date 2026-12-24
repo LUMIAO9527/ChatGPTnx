@@ -2,18 +2,24 @@ import './notifications.js?v=__NXV__';
 import {surface} from './surface.js?v=__NXV__';
 import {render} from './control.js?v=__NXV__';
 import {windows} from './window.js?v=__NXV__';
-import {relay,request,channel,directLabel,directRequest} from './relay.js?v=__NXV__';
+import {relay,request,channel,directLabel,directRequest,savedRoute,authorizationError} from './relay.js?v=__NXV__';
 const scan = new URLSearchParams(location.hash.slice(1));
 let ticket=scan.get('pair');
-if(relay && !ticket && !scan.has('k')){
-  try{
-    const slot=localStorage.getItem('nx-last-slot');
-    const hasKey=path=>/^[\w-]{43}$/.test(localStorage.getItem('nx-key:'+location.origin+path));
-    if(!hasKey(location.pathname) && /^\/h\/[\w-]{22}\/[\w-]{22}\/$/.test(slot) && hasKey(slot))
-      location.replace(slot);
-  }catch{/* storage may be unavailable */}
+const boot=window.NXBoot, previous=savedRoute();
+let pairing=false;
+function showWorkspace(){
+  boot.mounted();
 }
-history.replaceState(null,'',location.pathname);
+function connectionState(error){
+  const state=error.terminal?'ended':error.unpaired?'missing':error.status===503?'waiting':
+    error.status===409?'assets':'network';
+  boot.show(state,error.status||'session');
+}
+function clearScan(){
+  if(ticket&&scanProof)updatePairingProof(true).catch(()=>{});
+  ticket=null;
+  if(location.hash)history.replaceState(null,'',location.pathname);
+}
 const $=s=>document.querySelector(s);
 const {failure}=globalThis.NXNotifications;
 let noticeTimer;
@@ -61,10 +67,10 @@ async function fetchApi(path,data){
   }
   const r=await fetch('/v2/'+path,{redirect:'error',cache:'no-store',method:data?'POST':'GET',
     headers:data?{'Content-Type':'application/json','X-NX-CSRF':session?.csrf||''}:{},body:data?JSON.stringify(data):undefined});
-  if(r.status===503)throw Error('电脑离线');
-  if(r.status===403)throw Object.assign(Error('连接已失效，请重新扫码'),{terminal:true});
+  if(r.status===503)throw Object.assign(Error('电脑离线'),{status:503});
+  if(r.status===403)throw authorizationError(await r.json().catch(()=>null),path);
   if(r.headers.get('X-NX')!=='2')throw Error('network');
-  if(!r.ok)throw Error(r.status===409?'conflict':'请求未完成');
+  if(!r.ok)throw Object.assign(Error('请求未完成'),{status:r.status});
   return r.json();
 }
 function status(s){
@@ -309,19 +315,29 @@ async function recover(){
       new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('连接电脑超时，正在重试…')),15000)})
     ]).finally(()=>clearTimeout(timeout));
     if(epoch!==generation||document.hidden)return;
+    clearScan();
+    showWorkspace();
     session=next;connect();
   }catch(e){
     if(epoch!==generation)return;
-    note(failure(e),!!e.terminal);
-    if(!e.terminal)retry=setTimeout(recover,1500);
-    else {session=null;sessionWanted=false;$('#link span:last-child').textContent='离线'}
+    if(e.unpaired && ticket){
+      sessionWanted=false;
+      await startPairing();
+    }else{
+      connectionState(e);
+      if(!e.terminal&&!e.unpaired)retry=setTimeout(recover,1500);
+      else {
+        if(e.terminal)clearScan();
+        session=null;sessionWanted=false;$('#link span:last-child').textContent='离线';
+      }
+    }
   }
 }
-$('#retry').onclick=()=>{
+function retryConnection(){
   clearTimeout(retry);
-  if(sessionWanted)recover();
-  else start().catch(e=>note(failure(e),true));
-};
+  if(!pairing){sessionWanted=true;recover()}
+}
+$('#retry').onclick=retryConnection;
 function hide(event){
   if(event?.type!=='pagehide'&&ws&&directLabel()){
     win.leave(true);
@@ -342,36 +358,76 @@ function resume(){
 addEventListener('pagehide',hide);
 addEventListener('pageshow',e=>{if(e.persisted)resume()});
 document.addEventListener('visibilitychange',()=>{if(document.hidden)hide();else resume()});
-async function start(){
-  if(ticket){
-    const proof=await api('pair',{ticket});
-    const card=$('#stateCard'),text=$('#stateText'),label=$('#link span:last-child');
-    note('核对确认码',true);
-    card.dataset.pairing='';
-    label.textContent='等待确认';
-    const code=document.createElement('strong'),hint=document.createElement('span');
-    code.className='pair-code';
-    const id=String(proof.id),split=Math.ceil(id.length/2);
-    code.textContent=id.slice(0,split)+' '+id.slice(split);
-    hint.className='pair-hint';
-    hint.textContent='打开电脑端「远程连接」，确认两端号码一致后，点击「允许」。';
-    text.append(code,hint);
-    try {
-      while(true){
-        await new Promise(r=>setTimeout(r,900));
-        if((await api('pair',proof)).ok)break;
+// A read/write transaction serializes the first scan across tabs. A browser
+// with disabled storage can still finish a single open pairing.
+let scanProof;
+function createPairingProof(){
+  return Array.from(crypto.getRandomValues(new Uint8Array(32)),byte=>byte.toString(16).padStart(2,'0')).join('');
+}
+function updatePairingProof(clear=false){
+  return new Promise((resolve,reject)=>{
+    const open=indexedDB.open('nx-pairing',1);
+    open.onupgradeneeded=()=>open.result.createObjectStore('pending');
+    open.onerror=open.onblocked=reject;
+    open.onsuccess=()=>{
+      const db=open.result, transaction=db.transaction('pending','readwrite');
+      const rows=transaction.objectStore('pending'), route=location.pathname;
+      const lookup=rows.get(route);
+      let proof;
+      lookup.onsuccess=()=>{
+        const row=lookup.result;
+        if(clear){
+          if(row?.proof===scanProof)rows.delete(route);
+        }else{
+          proof=row?.until>Date.now()?row.proof:createPairingProof();
+          rows.put({proof,until:Date.now()+180000},route);
+        }
+      };
+      transaction.oncomplete=()=>{db.close();resolve(proof)};
+      transaction.onabort=()=>{db.close();reject()};
+    };
+  });
+}
+async function startPairing(){
+  if(pairing)return;
+  pairing=true;
+  try{
+    if(!scanProof)scanProof=await updatePairingProof().catch(createPairingProof);
+    const proof=await api('pair',{ticket,proof:scanProof});
+    if(!proof.ok){
+      showWorkspace();
+      const card=$('#stateCard'),text=$('#stateText'),label=$('#link span:last-child');
+      note('核对确认码',true);
+      card.dataset.pairing='';
+      label.textContent='等待确认';
+      const code=document.createElement('strong'),hint=document.createElement('span');
+      code.className='pair-code';
+      const id=String(proof.id),split=Math.ceil(id.length/2);
+      code.textContent=id.slice(0,split)+' '+id.slice(split);
+      hint.className='pair-hint';
+      hint.textContent='打开电脑端「远程连接」，确认两端号码一致后，点击「允许」。';
+      text.append(code,hint);
+      try {
+        while(true){
+          await new Promise(r=>setTimeout(r,900));
+          if((await api('pair',proof)).ok)break;
+        }
+        note('配对成功，正在连接电脑…',true);
+        label.textContent='连接中';
+      } finally {
+        delete card.dataset.pairing;
+        code.remove();hint.remove();
       }
-      note('配对成功，正在连接电脑…',true);
-      label.textContent='连接中';
-    } finally {
-      delete card.dataset.pairing;
-      code.remove();hint.remove();
     }
+    sessionWanted=true;
+  }catch(e){
+    connectionState(e);
+    if(e.terminal)clearScan();
+    else retry=setTimeout(retryConnection,1500);
+  }finally{
+    pairing=false;
   }
-  // Approval consumes the ticket. Resume even if hidden before the first session reply.
-  ticket=null;
-  sessionWanted=true;
-  return recover();
+  if(sessionWanted)recover();
 }
 // A failed CSS response can still expose an empty sheet. Only start a
 // session after the browser has applied this layout and the shared palette.
@@ -379,15 +435,22 @@ const styles=getComputedStyle(document.documentElement);
 const revision='__NXV__';
 function pinned(name){
   const url='./'+name+'?v='+revision;
-  const asset=document.querySelector(name.endsWith('.js')?'script[src="'+url+'"]':'link[rel="stylesheet"][href="'+url+'"]');
+  const asset=Array.from(document.querySelectorAll('[integrity]')).find(tag=>
+    [url,'/assets/'+revision+url.slice(1)].includes(tag.getAttribute('src')||tag.getAttribute('href')));
   return /^sha256-[A-Za-z0-9+/]{43}=$/.test(asset?.integrity);
 }
 // Unexpanded markers compare equal and malformed integrity metadata can
 // be ignored by the browser. Never start pairing on a raw template.
-if(/^[0-9a-f]{12}$/.test(revision) && ['app.js','mobile.css','tokens.css'].every(pinned) &&
+if(boot.ready && /^[0-9a-f]{12}$/.test(revision) && ['app.js','mobile.css','tokens.css'].every(pinned) &&
    styles.getPropertyValue('--nx-mobile-version').trim()===revision &&
    ['--bg','--ink'].every(key=>styles.getPropertyValue(key).trim())){
-  $('#startup').remove();
-  $('#screen').hidden=false;
-  start().catch(e=>{note(failure(e),true);$('#link span:last-child').textContent='离线'});
+  boot.loaded();
+  if(previous)location.replace(previous);
+  else {
+    boot.retry(retryConnection);
+    retryConnection();
+  }
+}else if(boot.ready){
+  boot.loaded();
+  boot.show('assets','integrity');
 }

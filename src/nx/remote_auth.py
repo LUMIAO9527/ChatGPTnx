@@ -34,6 +34,10 @@ def device_name(ua):
     return '手机'
 
 
+class PairEnded(PermissionError):
+    """The ticket or pending confirmation is no longer valid."""
+
+
 class Auth:
     def __init__(self):
         self.sessions = {}
@@ -67,21 +71,29 @@ class Auth:
         self.expire()
         ticket = self.ticket
         if not ticket or (mode, origin) != (ticket['mode'], ticket['origin']):
-            raise PermissionError
-        if set(data) == {'ticket'}:
-            if any("write" in row for row in self.pending.values()) or len(self.pending)>=6 or digest(data['ticket']) != ticket['hash']:
+            raise PairEnded
+        if set(data) in ({'ticket'}, {'ticket','proof'}):
+            if digest(data['ticket']) != ticket['hash']:
+                raise PairEnded
+            proof = data['proof'] if 'proof' in data else token()
+            if 'proof' in data and (not isinstance(proof,str) or len(proof)!=64 or any(c not in '0123456789abcdef' for c in proof)):
+                raise PermissionError
+            hashed = digest(proof)
+            for row in self.pending.values():
+                if row['ip']==ip and row['proof']==hashed:
+                    return dict(id=row['id'], proof=proof), None
+            if any("write" in row for row in self.pending.values()) or len(self.pending)>=6:
                 self.alert = True
                 raise PermissionError
-            proof = token()
             ident = secrets.token_hex(4)
             self.alert |= bool(self.pending)
-            self.pending[ident] = dict(id=ident, ip=ip, ua=device_name(ua), proof=digest(proof))
+            self.pending[ident] = dict(id=ident, ip=ip, ua=device_name(ua), proof=hashed)
             return dict(id=ident, proof=proof), None
         if set(data) != {'id','proof'}:
             raise PermissionError
         row = self.pending.get(data['id'])
         if not row or row['ip'] != ip or row['proof'] != digest(data['proof']):
-            raise PermissionError
+            raise PairEnded
         if 'write' not in row:
             return dict(id=row['id']), None
         self.cancel()

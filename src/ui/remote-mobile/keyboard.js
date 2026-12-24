@@ -75,13 +75,13 @@ export function keyboard(send,can,note,refreshKeys){
     if(saved?.version===1&&Array.isArray(saved.items)&&saved.items.length<=40&&saved.items.every(valid))entries=saved.items;
   }catch{}
   // Keep partial shortcut labels out of view without removing their scroll space.
-  const visibleKeys=new IntersectionObserver(changes=>{
+  const visibleKeys=typeof IntersectionObserver==='function'&&new IntersectionObserver(changes=>{
     for(const change of changes){
       change.target.style.visibility=change.intersectionRatio>=.99?'visible':'hidden';
     }
   },{root:$('keys'),threshold:.99});
   function draw(save=true){
-    visibleKeys.disconnect();
+    if(visibleKeys)visibleKeys.disconnect();
     if(save)try{localStorage.setItem(storage,JSON.stringify({version:1,items:entries}))}
     catch{note('浏览器未保存快捷键')}
     $('items').replaceChildren();$('keys').replaceChildren();
@@ -96,8 +96,8 @@ export function keyboard(send,can,note,refreshKeys){
         input(item.kind==='keys'?'key':'text',item.label,true);
       });
       if(item.kind==='keys')cap.dataset.key=item.label;
-      cap.style.visibility='hidden';
-      $('keys').append(cap);visibleKeys.observe(cap);
+      if(visibleKeys)cap.style.visibility='hidden';
+      $('keys').append(cap);if(visibleKeys)visibleKeys.observe(cap);
       const row=el('shortcut-row');
       row.append(el('',item.label,'span'));
       for(const [label,delta] of [['↑',-1],['↓',1],['删除',0]]){
@@ -129,8 +129,9 @@ export function keyboard(send,can,note,refreshKeys){
   draw(false);
   // Only unconfirmed pinyin stays local.
   const sheet=$('kbdSheet'),suggest=$('suggestions'),rows=$('keyRows');
-  const segmenter=new Intl.Segmenter('zh',{granularity:'grapheme'});
-  const split=text=>Array.from(segmenter.segment(text),s=>s.segment);
+  const segmenter=typeof Intl!=='undefined'&&typeof Intl.Segmenter==='function'&&
+    new Intl.Segmenter('zh',{granularity:'grapheme'});
+  const split=text=>segmenter?Array.from(segmenter.segment(text),s=>s.segment):Array.from(text);
   const phrases={
     nihao:'你好',nihaoma:'你好吗',nimen:'你们',women:'我们',xiexie:'谢谢',zaijian:'再见',
     zhongguo:'中国',zhongwen:'中文',shijie:'世界',jixu:'继续',ceshi:'测试',shuru:'输入',

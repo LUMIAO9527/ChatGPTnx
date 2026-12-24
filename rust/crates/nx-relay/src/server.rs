@@ -323,6 +323,7 @@ impl State {
 struct Context {
     config: Config,
     assets: Assets,
+    previous_assets: Option<Assets>,
     state: Mutex<State>,
 }
 
@@ -379,6 +380,7 @@ impl Relay {
     pub fn bind(config: Config) -> Result<Running, String> {
         let allowed = load_registry(&config.hosts_path)?;
         let assets = Assets::load(&config.public_path);
+        let previous_assets = Assets::previous(&config.public_path);
         let listener = TcpListener::bind((config.bind.as_str(), config.port))
             .map_err(|error| format!("bind failed: {error}"))?;
         let addr = listener
@@ -387,6 +389,7 @@ impl Relay {
         let context = Arc::new(Context {
             config,
             assets,
+            previous_assets,
             state: Mutex::new(State {
                 allowed,
                 hosts: HashMap::new(),
@@ -1057,6 +1060,32 @@ fn handle_http(
             Reply::text(503, "invalid assets", "text/plain")
         });
     }
+    if request.method == "GET" {
+        if let Some((version, name, query)) = crate::assets::public_path(&request.target) {
+            let Some(assets) = mobile_generation(context, version) else {
+                return HttpOutcome::Reply(Reply::text(
+                    if context.assets.is_complete() {
+                        409
+                    } else {
+                        503
+                    },
+                    "",
+                    "text/plain",
+                ));
+            };
+            if query.is_some_and(|q| q != format!("v={version}")) {
+                return HttpOutcome::Reply(Reply::text(409, "", "text/plain"));
+            }
+            let mime = if name.ends_with(".js") {
+                "text/javascript"
+            } else {
+                "text/css"
+            };
+            let mut reply = Reply::bytes(200, assets.get(name).unwrap_or_default().to_vec(), mime);
+            reply.immutable = true;
+            return HttpOutcome::Reply(reply);
+        }
+    }
     let now_ms = current_ms();
     let verified = {
         let mut state = context
@@ -1068,12 +1097,12 @@ fn handle_http(
     let info = match verified {
         Ok(Some(info)) => info,
         Ok(None) => {
-            return HttpOutcome::Reply(if request.target.contains("/v2/") {
-                Reply::offline()
-            } else {
-                Reply::text(503, &pages::waiting(), "text/html")
-                    .with_scripts(pages::resume_policy())
-            });
+            if request.method == "GET"
+                && parse_slot_url(&request.target).is_some_and(|(_, _, path)| path.is_empty())
+            {
+                return HttpOutcome::Reply(mobile_entry(context, 503));
+            }
+            return HttpOutcome::Reply(Reply::offline());
         }
         Err(CheckError::RateLimit) => {
             return HttpOutcome::Reply(Reply::text(429, pages::OFFLINE, "text/plain"));
@@ -1083,9 +1112,11 @@ fn handle_http(
         }
     };
     if info.landing {
-        return HttpOutcome::Reply(
-            Reply::text(200, &pages::landing(), "text/html").with_scripts(pages::resume_policy()),
-        );
+        return HttpOutcome::Reply(Reply::text(
+            200,
+            &pages::startup("missing", context.assets.version()),
+            "text/html",
+        ));
     }
     let file = if info.path.is_empty() {
         "index.html"
@@ -1095,17 +1126,20 @@ fn handle_http(
     if context.assets.contains(file) && request.method == "GET" {
         if !context.assets.is_complete() {
             return HttpOutcome::Reply(if file == "index.html" {
-                Reply::text(503, pages::ASSET_ERROR, "text/html")
+                mobile_entry(context, 503)
             } else {
                 Reply::text(503, "", "text/html")
             });
         }
-        let expected_version = format!("v={}", context.assets.version());
-        if (info.asset.is_some() || file != "index.html")
-            && info.asset.as_deref() != Some(expected_version.as_str())
-        {
+        let generation = info.asset.as_deref().and_then(|q| q.strip_prefix("v="));
+        let assets = if file == "index.html" && generation.is_none() {
+            Some(&context.assets)
+        } else {
+            generation.and_then(|version| mobile_generation(context, version))
+        };
+        let Some(assets) = assets else {
             return HttpOutcome::Reply(Reply::text(409, "", "text/plain"));
-        }
+        };
         let content_type = if file.ends_with(".js") {
             "text/javascript"
         } else if file.ends_with(".css") {
@@ -1113,11 +1147,13 @@ fn handle_http(
         } else {
             "text/html"
         };
-        let body = context.assets.get(file).unwrap_or(&[]).to_vec();
+        let body = assets.get(file).unwrap_or(&[]).to_vec();
         return HttpOutcome::Reply(Reply::bytes(200, body, content_type));
     }
     if info.revoked {
-        return HttpOutcome::Reply(Reply::text(403, "", "text/plain"));
+        let mut reply = Reply::text(403, "", "text/plain");
+        reply.revoked = true;
+        return HttpOutcome::Reply(reply);
     }
     let post = request.method == "POST";
     let route_ok = if post {
@@ -1258,6 +1294,32 @@ fn handle_http(
             finish_stream(&mut state, &host_id, stream_id, true);
             return HttpOutcome::Abort;
         }
+    }
+}
+
+fn mobile_generation<'a>(context: &'a Context, version: &str) -> Option<&'a Assets> {
+    std::iter::once(&context.assets)
+        .chain(context.previous_assets.iter())
+        .find(|assets| assets.is_complete() && assets.version() == version)
+}
+
+fn mobile_entry(context: &Context, status: u16) -> Reply {
+    if context.assets.is_complete() {
+        Reply::bytes(
+            status,
+            context
+                .assets
+                .get("index.html")
+                .unwrap_or_default()
+                .to_vec(),
+            "text/html",
+        )
+    } else {
+        Reply::text(
+            503,
+            &pages::startup("assets", context.assets.version()),
+            "text/html",
+        )
     }
 }
 
@@ -2067,7 +2129,8 @@ fn host_message(
                     body: data,
                     content_type: "application/octet-stream",
                     set_cookie,
-                    scripts: String::new(),
+                    immutable: false,
+                    revoked: false,
                 });
                 finish_stream(state, host_id, stream_id, false);
                 return Ok(());
