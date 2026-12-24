@@ -206,12 +206,8 @@ button.remote-refresh-btn {
 /* 4.7 已配对设备随整页滚动 */
 /* Keep the scroll range stable as the last two rows are removed. */
 
-.remote-devices h3 {
-  display: flex; align-items: center; gap: 6px;
-  margin: 4px 4px 8px; font-size: var(--font-body); font-weight: 600;
-}
-.remote-devices h3 span { color: var(--muted); font-size: var(--font-small); font-weight: 400; }
-.remote-stop-save { margin: 0 4px 8px; color: var(--remote-warn); font-size: var(--font-body); line-height: 1.5; }
+.remote-devices .section-heading > span { margin-inline-start:var(--space-3); font-weight:400; }
+.remote-stop-save { color:var(--remote-warn); }
 .remote-device-list {
   --device-inset:var(--space-1);
   list-style:none; margin:0; padding:var(--device-inset);
@@ -269,9 +265,6 @@ button.remote-refresh-btn {
   display:grid; gap:var(--space-6); font-size:var(--font-body);
 }
 .connection-page article { padding-inline:var(--space-6); }
-.connection-page h3,.private-choices legend {
-  margin:0 0 var(--space-3); padding:0; font-size:var(--font-small); font-weight:650; color:var(--muted);
-}
 .connection-row {
   display:flex; align-items:center; justify-content:space-between; gap:var(--space-4); min-height:var(--height-primary);
 }
@@ -289,10 +282,8 @@ button.remote-refresh-btn {
 }
 .connection-note:empty { display:none; }
 .connection-note[data-ok="true"] { color:var(--ok); }
-.connection-explain { margin:0 2px; color:var(--muted); font-size:var(--font-small); line-height:1.5; }
-.relay-deployment { margin:0; padding:var(--space-4) 0 var(--space-4) var(--space-8); line-height:var(--line-normal); }
+.relay-deployment { --section-text-inset:0px; margin:0; padding:var(--space-4) 0 var(--space-4) var(--space-8); }
 .relay-deployment li + li { margin-top:var(--space-5); }
-.relay-deployment p { color:var(--muted); }
 .relay-deployment code {
   display:block; user-select:text; padding:var(--space-3); margin-top:var(--space-2);
   background:var(--surface-field); border-radius:var(--radius-compact); overflow-wrap:anywhere;
@@ -343,6 +334,6 @@ button.remote-config-link {
 .connection-page article.connection-disclosure { padding-block:var(--space-1); }
 .connection-disclosure [aria-expanded="true"] svg { transform:rotate(90deg); }
 .connection-disclosure-body { margin-inline:var(--space-4); }
-.private-warning { display:flex; align-items:center; gap:var(--space-3); padding:var(--space-4); color:var(--muted); font-size:var(--font-small); line-height:1.4; }
+.private-warning { display:flex; align-items:center; gap:var(--space-3); padding-block:var(--space-4); }
 .private-warning svg { flex:none; width:14px; height:14px; }
 .remote-state-icon.spinner svg { animation:spin 1s linear infinite; }

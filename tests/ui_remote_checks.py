@@ -125,9 +125,30 @@ def connection_checks(engine, palette, material='glass'):
                 page.locator('#app').evaluate("(app)=>app.style.height='458px'")
 
     page.set_content(demo_html(f'open=settings&material={material}&appearance={palette}'))
+    section_metrics = """node => {
+        const style = getComputedStyle(node);
+        return [style.fontSize, style.fontWeight, style.lineHeight, style.color,
+                style.marginBlockStart, style.marginBlockEnd];
+    }"""
+    reference = page.locator('.section-heading').first.evaluate(section_metrics)
+
+    def check_section_text(selector, content):
+        label = page.locator(selector)
+        assert label.evaluate(section_metrics) == reference
+        axis = label.evaluate("""node => {
+            const text = document.createRange();
+            text.selectNodeContents(node);
+            return text.getBoundingClientRect().left;
+        }""")
+        assert abs(axis - content.bounding_box()['x'] - 12) < .5, selector
+
     page.click('.settings-body [data-action=connection]')
     on('connection')
     lanes = page.locator('.connection-lanes')
+    check_section_text('.connection-overview section:first-child > .section-heading',
+                       page.locator('.connection-overview article').first)
+    check_section_text('.connection-overview section:last-of-type > .section-heading', lanes)
+    check_section_text('.connection-overview > .section-note', lanes)
     assert lanes.evaluate("""n=>[...n.children].slice(1).every(row=>{
         const divider=getComputedStyle(row,'::before');
         return divider.borderTopWidth==='1px' && divider.borderTopLeftRadius==='0px'
@@ -152,6 +173,9 @@ def connection_checks(engine, palette, material='glass'):
     assert disclosure.evaluate('button => button === document.activeElement')
     on('connection-relay')
     assert steps.locator('li').count() == 3
+    captions = steps.locator('.section-heading,.section-note')
+    assert captions.count() == 6
+    assert all(node.evaluate(section_metrics) == reference for node in captions.all())
     assert steps.locator('code').all_text_contents() == [
         'sudo sh tools/nx-relay/install.sh https://relay.example.com',
         'sudo systemctl kill --kill-whom=main --signal=HUP nx-relay',
@@ -176,6 +200,7 @@ def connection_checks(engine, palette, material='glass'):
     page.click('#home [data-action=remote]')
     on('remote')
     page.wait_for_selector('.remote-qr-image')
+    check_section_text('#remote-devices-title', page.locator('.remote-device-list'))
     relay.click()
     page.wait_for_function("document.querySelector('.remote-address')?.title.startsWith('https://relay.example.com/h/')")
     # Simulate a late response belonging to the cloud while private pairing
@@ -226,6 +251,11 @@ def connection_checks(engine, palette, material='glass'):
     assert save.is_visible()
     capture('04-private-auto')
     page.get_by_role('radio', name='手动扫码直连', exact=False).check()
+    for choices in page.locator('.private-choices').all():
+        legend = choices.locator('legend')
+        assert legend.evaluate(section_metrics) == reference
+        assert legend.evaluate("node => parseFloat(getComputedStyle(node).paddingInlineStart)") == 12
+        assert abs(legend.bounding_box()['x'] - choices.locator('.connection-choice').first.bounding_box()['x']) < .5
     assert not page.locator('select').count()
     adapter = page.get_by_role('radio', name='Tailscale', exact=False)
     other = page.get_by_role('radio', name='虚拟网卡', exact=False)

@@ -362,15 +362,21 @@ h3 { font-size: var(--font-page-title); font-weight: 620; }
 .link-row { width: 100%; min-height: 46px; display: flex; align-items: center; gap: 10px; padding: 10px; text-align: left; margin-top: 4px; }
 .link-row > .icon:last-child { margin-left: auto; width: 16px; }
 .label { display: block; font-size: var(--font-control); color: var(--muted); margin: 16px 0 8px; }
+/* Section text aligns with the content inset of the card column. */
+.section-heading,.section-note {
+  display:block; margin:0 0 var(--space-3); padding:0 var(--section-text-inset,var(--space-6));
+  color:var(--muted); font-size:var(--font-small); font-weight:550; line-height:16px;
+}
+.section-note { overflow-wrap:anywhere; }
 /* Data management uses the same row, disclosure, field and footer geometry. */
-.transfer-intro { margin: 0 0 12px; color: var(--muted); font-size: var(--font-control); line-height: 1.7; }
-.transfer-section-title { margin: 0 var(--space-6) var(--space-4); font-size: var(--font-title); font-weight: 620; }
 .transfer-card { margin-top:var(--space-4); padding:0 var(--space-6); }
+.section-heading + .transfer-card { margin-top:0; }
 .credential-body .transfer-card { margin-top: 0; }
 .credential-body > :nth-child(n+2) { margin-top: var(--panel-edge); }
 .transfer-card.credential-list { padding: 0; }
 .transfer-card.credential-status { padding: var(--space-6); }
-.credential-status > :is(.transfer-outcome, .transfer-intro, .transfer-error) { margin: 0; }
+.credential-status > :is(.transfer-outcome,.section-note,.transfer-error) { margin:0; }
+.credential-status > .section-note { --section-text-inset:0px; }
 .credential-status .confirm-mark { background: var(--surface-2); }
 .transfer-option { min-height: 54px; display: flex; gap: 12px; align-items: center; }
 .transfer-option + .transfer-option { border-top: 1px solid var(--line); }
@@ -388,17 +394,14 @@ h3 { font-size: var(--font-page-title); font-weight: 620; }
 .transfer-field { display: grid; gap: 5px; font-size: var(--font-body); }
 .transfer-field > span { margin-left: 2px; }
 .transfer-field .field { min-height: 36px; height: 36px; padding: 7px 11px; font-size: var(--font-body); }
-.transfer-help { margin: 8px 2px 0; color: var(--muted); font-size: var(--font-small); line-height: var(--line-relaxed); overflow-wrap: anywhere; }
 .transfer-error, .transfer-danger { color: var(--danger); }
 .transfer-error { font-size: var(--font-small); line-height: var(--line-relaxed); margin: 8px 2px 0; }
-.transfer-scope { margin: 20px 2px 0; }
-.transfer-scope h3, .transfer-merge h3 { font-size: var(--font-body); font-weight: 550; margin: 0 0 8px; }
-.transfer-scope ul { margin: 0; padding: 0 0 0 16px; font-size: var(--font-body); color: var(--muted); line-height: 2; }
 .transfer-file-note { display: flex; align-items: center; gap: 8px; padding: 12px; margin: 0 0 10px; font-size: var(--font-body); }
 .transfer-file-note span { min-width: 0; overflow-wrap: anywhere; }
 .transfer-state { font-size: var(--font-caption); color: var(--muted); flex: none; }
-.transfer-merge { margin: 12px 2px; }
+.transfer-merge { margin-block:var(--space-6); }
 .transfer-merge .segmented { width: 100%; }
+.transfer-merge .section-note,.transfer-passwords + .section-note { margin-block-start:var(--space-3); }
 .transfer-outcome { margin: 0 0 18px; }
 .transfer-facts { padding:var(--space-3) var(--space-6); }
 .transfer-facts > div { display: flex; justify-content: space-between; gap: 12px; align-items: center; min-height: 34px; font-size: var(--font-body); }
@@ -408,7 +411,6 @@ h3 { font-size: var(--font-page-title); font-weight: 620; }
 .uninstall-identity { margin-block: 12px 20px; }
 .sheet-body:is(.settings-body,.transfer-body) { padding:var(--content-top) var(--panel-edge) var(--space-4); }
 .settings-section + .settings-section { margin-top:var(--space-5); }
-.settings-heading { margin:0 var(--space-6) var(--space-3); height:16px; line-height:16px; color:var(--muted); font-size:var(--font-small); font-weight:550; }
 .settings-list { display:grid; grid-template-columns:minmax(0,1fr); gap:var(--row-gap); background:transparent; border-radius:var(--radius-control); }
 .settings-list > .surface-card { --surface-radius:var(--radius-row); }
 .settings-list .toggle-line, .settings-list .setting-choice, .settings-list .link-row {
@@ -646,7 +648,6 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
    the same row keeps the existing edit or authenticator control behind it. */
 .control.secondary.vault-pending { --control-surface:var(--surface-2); --control-edge:transparent; --control-ink:var(--muted); --control-font-size:var(--font-small); }
 .vault-pending-text { color:var(--muted); font-weight:550; }
-.credential-prompt { margin:0 var(--space-6); color:var(--muted); font-size:var(--font-control); line-height:1.7; }
 /* 导入账密 2FA: the rounded card is the input surface, sized by the panel itself. */
 .sheet-body.credential-fill-body { display:flex; flex-direction:column; overflow:hidden; }
 .credential-fill-body > .transfer-card { margin-top:0; }
@@ -772,7 +773,7 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .disclosure-meta { min-width:0; margin-left:auto; color:var(--muted); font-size:var(--font-small); font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .settings-disclosure > summary > .icon { transition:transform 120ms var(--ease); }
 .settings-disclosure > summary[aria-expanded="true"] > .icon { transform:rotate(90deg); }
-.disclosure-body { padding:0 12px; border-top:1px solid var(--line); }
+.disclosure-body { --section-text-inset:0px; padding:0 var(--space-6); border-top:1px solid var(--line); }
 .disclosure-body .toggle-line { padding-inline:0; }
 .inline-field { display:flex; gap:6px; align-items:center; width:100%; min-width:0; }
 .inline-field { height:var(--height-row); }
@@ -784,13 +785,8 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .account-editor .disclosure-meta { max-width:90px; }
 .account-editor .disclosure-body { padding:0 12px; }
 .settings-disclosure[data-disclosure="message"] .inline-field { border-top:1px solid var(--line); }
-/* An optional terminal directory lives inside automatic relay, not beside it. */
-.relay-terminal-notice { margin:0; padding:0 12px 6px; color:var(--muted); font-size:var(--font-small);
-  line-height:16px; font-family:var(--font-sans); }
 .roster .account-list:has(> .roster-empty) { display:flex; padding:0; margin:0; align-items:stretch; }
 .roster-empty { flex:1; display:grid; place-items:center; min-height:0; color:var(--muted); font-size:var(--font-body); text-align:center; }
-.inline-help { color:var(--muted); font-size:var(--font-small); line-height:18px; margin:2px 0; }
-.resume-scope-note { color:var(--muted); font-size:var(--font-small); line-height:18px; margin:0 0 6px; }
 .inline-empty { height:var(--height-row); min-height:var(--height-row); display:grid; place-items:center; color:var(--muted); font-size:var(--font-small); text-align:center; }
 .collection-more { width:calc(100% - 8px); margin:var(--control-clearance); color:var(--muted); }
 .archive-row { display:flex; align-items:center; gap:8px; }
@@ -834,7 +830,6 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .usage-account-details .metric small {font-size:11px;}
 .usage-account-details .metric strong {display:flex;align-items:baseline;justify-content:center;gap:1px;font-size:20px;line-height:24px;}
 .usage-account-details .metric-unit {font-size:11px;line-height:1;font-weight:500;}
-.usage-account-details .inline-help {margin:0;text-align:center;font-size:10px;line-height:14px;}
 .usage-bottom-back { --control-size:26px; align-self:center; width:max-content; max-width:100%; color:var(--muted); }
 .usage-bottom-back-label {display:block;line-height:14px;}
 .usage-hero {height:74px;flex:none;}
@@ -963,8 +958,8 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .settings-disclosure { --disclosure-radius:var(--radius-row); --surface-radius:var(--disclosure-radius); }
 .settings-disclosure > summary { border-radius:var(--disclosure-radius); }
 .settings-disclosure > .disclosure-body { background:transparent; border-bottom-left-radius:var(--disclosure-radius); border-bottom-right-radius:var(--disclosure-radius); }
-.settings-disclosure:has(.disclosure-list) > .disclosure-body { padding:0; background:transparent; }
-.settings-disclosure:has(.disclosure-list) > .disclosure-body > :is(.toggle-line,.inline-help) { padding-inline:12px; }
+.settings-disclosure:has(.disclosure-list) > .disclosure-body { --section-text-inset:var(--space-6); padding:0; background:transparent; }
+.settings-disclosure:has(.disclosure-list) > .disclosure-body > .toggle-line { padding-inline:var(--space-6); }
 .disclosure-list { min-width:0; }
 .disclosure-list.has-pagination > .disclosure-list-pages { min-height:calc(var(--height-row) * var(--list-page-size)); }
 .disclosure-list-pages[data-page-moving] { position:relative; overflow:hidden; }

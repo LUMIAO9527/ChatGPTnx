@@ -161,8 +161,8 @@ window.NXRemote = (() => {
     const first = sharing ? deviceRow(active || {...sharing,id:sharing.id || 'live'},false,sharing) : '';
     const rows = first + devices.filter(d=>d!==active).map(d=>deviceRow(d,state.deviceManagementReady&&!locked)).join('');
     const list = `<section class="remote-devices" aria-labelledby="remote-devices-title">
-      <h3 id="remote-devices-title" tabindex="-1">已配对设备<span>${devices.length} 台</span></h3>
-      ${state.stopSave==='pending'?'<p class="remote-stop-save" role="status">共享已停止，状态尚未保存。重试期间请勿重启。</p>':''}
+      <h3 id="remote-devices-title" class="section-heading" tabindex="-1">已配对设备<span>${devices.length} 台</span></h3>
+      ${state.stopSave==='pending'?'<p class="section-note remote-stop-save" role="status">共享已停止，状态尚未保存。重试期间请勿重启。</p>':''}
       <ul class="remote-device-list surface-card">${rows||'<li class="remote-device remote-empty">暂无已配对设备</li>'}</ul>
     </section>`;
     return {...base, title:'远程连接', body:routeChoices(locked)+pairingPanel(locked)+list};

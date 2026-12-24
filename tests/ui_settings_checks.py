@@ -54,7 +54,7 @@ CASES = [
       return lead.backgroundColor !== getComputedStyle(document.querySelector('#app')).backgroundColor
         && lead.backgroundColor !== 'rgba(0, 0, 0, 0)'
         && borderTopWidth === '1px'
-        && [...document.querySelectorAll('.settings-heading')].every(heading => getComputedStyle(heading).boxShadow === 'none')
+        && [...document.querySelectorAll('.section-heading')].every(heading => getComputedStyle(heading).boxShadow === 'none')
         && rows.every(row => {
           const style = getComputedStyle(row);
           return style.backgroundColor === lead.backgroundColor

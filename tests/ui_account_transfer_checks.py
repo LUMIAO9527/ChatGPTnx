@@ -182,7 +182,7 @@ async def main(browser, output, screenshots=None):
                 confirm = page.get_by_role('button', name='导出未加密 JSON')
                 await confirm.wait_for()
                 checks.append({'name': f'{appearance}-export-warns-before-file-dialog',
-                               'ok': '未加密的登录令牌' in await page.locator('.transfer-help').inner_text()
+                               'ok': '未加密的登录令牌' in await page.locator('.section-note').inner_text()
                                and host.choose_export_file.call_count == chooser_calls})
                 if screenshots:
                     await page.locator('#app').screenshot(path=screenshots / f'account-export-confirm-{appearance}.png')

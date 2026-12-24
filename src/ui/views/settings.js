@@ -11,7 +11,7 @@ window.NXSettingsContent = (()=>{
   }
   function relayNotice(c) {
     const text=c.data.terminal_relay?.notice;
-    return text?`<p class="relay-terminal-notice" role="status">${c.esc(text)}</p>`:'';
+    return text?`<p class="section-note relay-terminal-notice" role="status">${c.esc(text)}</p>`:'';
   }
   function relay(c) {
     const {data,esc,name,plan,icon}=c,excluded=new Set(data.settings.auto_relay_excluded||[]);
@@ -25,7 +25,7 @@ window.NXSettingsContent = (()=>{
       const label=recording?'请按组合键':hotkeyLabel(h.shortcut);
       const hint=recording?'按组合键设置；Backspace 清除，Esc 取消':conflict?'快捷键已被占用，点击重新设置':'点击修改快捷键';
       return `<div class="hotkey-row collection-row"><strong class="collection-name" title="${esc(a.email)}">${esc(name(a))}</strong><button type="button" class="keycap control control--small control--field ${recording?'recording':conflict?'conflict':!h.shortcut?'unset':''}" data-action="record-hotkey" data-email="${esc(a.email)}" aria-label="${esc(name(a)+'，'+label+'，'+hint)}" aria-describedby="hotkey-instructions"${conflict?' title="快捷键已被占用"':''}>${esc(label)}</button></div>`;
-    })}</div><p id="hotkey-instructions" class="inline-help" aria-live="polite">${ui.recording?'按组合键 · Backspace 清除 · Esc 取消':'点击快捷键修改'}</p>`;
+    })}</div><p id="hotkey-instructions" class="section-note" aria-live="polite">${ui.recording?'按组合键 · Backspace 清除 · Esc 取消':'点击快捷键修改'}</p>`;
   }
   function earlyAnchor(c) {
     const {data,esc,name,plan,icon}=c,selected=new Set(data.settings.early_anchor_accounts||[]);
@@ -40,7 +40,7 @@ window.NXSettingsContent = (()=>{
     return `<div class="archive-list">${collection(c,'archives',ui.archives||[],x=>`<div class="archive-row collection-row"><strong class="collection-name" title="${esc(x.email)} · ${dt(x.archived_at)}">${esc(x.email)}</strong><button class="control secondary small-action control--small" data-action="restore" data-value="${esc(x.key)}">恢复</button></div>`)}</div>`;
   }
   function message(c) {
-    return '<p class="resume-scope-note">支持桌面端、Codex 终端与 Orca 对话</p>'
+    return '<p class="section-note resume-scope-note">支持桌面端、Codex 终端与 Orca 对话</p>'
       +window.NXEditors.row({id:'resume-message',label:'接续消息',value:String(c.ui.messageDraft??c.data.settings.resume_message).replace(/\r\n?|\n/g,' '),action:'save-resume-message',max:200,visibleLabel:true})
       +'<span id="form-error" class="field-feedback" role="alert"></span>';
   }
@@ -185,11 +185,11 @@ window.NXConnection=(()=>{
     </article>`;
   }
   const deploymentSteps=`<ol class="relay-deployment">
-    <li><strong>安装中继</strong><p>在 Linux（systemd）准备 Node 22、npm、curl、ss 和 runuser。在源码根目录执行，替换示例域名。</p>
+    <li><strong class="section-heading">安装中继</strong><p class="section-note">在 Linux（systemd）准备 Node 22、npm、curl、ss 和 runuser。在源码根目录执行，替换示例域名。</p>
       <code>sudo sh tools/nx-relay/install.sh https://relay.example.com</code></li>
-    <li><strong>登记电脑</strong><p>保存中继地址，将电脑登记信息合入 /opt/nx-relay/etc/hosts.json，保持 root:nx-relay、0640。</p>
+    <li><strong class="section-heading">登记电脑</strong><p class="section-note">保存中继地址，将电脑登记信息合入 /opt/nx-relay/etc/hosts.json，保持 root:nx-relay、0640。</p>
       <code>sudo systemctl kill --kill-whom=main --signal=HUP nx-relay</code></li>
-    <li><strong>配置入口</strong><p>设置 DNS 和可信证书，按 nginx.example 配置 443 反代，仅开放 443。在中继主机运行下列命令，返回 ok 后扫码配对。</p>
+    <li><strong class="section-heading">配置入口</strong><p class="section-note">设置 DNS 和可信证书，按 nginx.example 配置 443 反代，仅开放 443。在中继主机运行下列命令，返回 ok 后扫码配对。</p>
       <code>curl -fsS http://127.0.0.1:18767/healthz</code></li>
   </ol>`;
 
@@ -212,15 +212,15 @@ window.NXConnection=(()=>{
 
   function view(page,d){
     const title=titles[page];
-    if(!d?.loaded)return {title,body:`<p class="connection-explain" role="status">${esc(d?.result||'正在读取连接设置…')}</p>`};
+    if(!d?.loaded)return {title,body:`<p class="section-note" role="status">${esc(d?.result||'正在读取连接设置…')}</p>`};
     const feedback=`<output class="connection-note surface-card" data-ok="${!!d.ok}" aria-live="polite">${esc(d.result||'')}</output>`;
     if(page==='connection'){
       const row=(route,name,summary)=>`<div class="connection-lane"><button class="remote-config-link" data-action="${route}"><strong>${name}</strong><small>${summary}</small>${icon('chevron')}</button></div>`;
       return {title,body:`<section class="connection-page connection-overview">
-        <section><h3>远程控制</h3><article class="surface-card"><div class="connection-row"><div><strong>自动切换线路</strong><small>局域网优先，其次私网，最后云中继</small></div>
+        <section><h3 class="section-heading">远程控制</h3><article class="surface-card"><div class="connection-row"><div><strong>自动切换线路</strong><small>局域网优先，其次私网，最后云中继</small></div>
         <button class="switch" role="switch" aria-label="自动切换线路" aria-checked="${d.autoPath}" data-action="connection-action" data-value="auto-path" ${d.saving?'disabled':''}><i></i></button></div></article></section>
-        <p class="connection-explain">云中继配对后，切换到直连可继续操控。</p>
-        <section><h3>配对线路</h3><article class="connection-lanes surface-card">
+        <p class="section-note">云中继配对后，切换到直连可继续操控。</p>
+        <section><h3 class="section-heading">配对线路</h3><article class="connection-lanes surface-card">
           ${row('connection-relay','云中继',d.routes.relay==='ready'?'已连接':d.savedUrl?'已配置':'未配置')}
           ${row('connection-private','私网',d.manual?'手动扫码监听':'自动直连')}
           <div class="connection-lane"><div class="connection-row"><strong>局域网</strong><small>${d.routes.wifi==='ready'?'可直连':'未就绪'}</small></div></div>
@@ -250,19 +250,19 @@ window.NXConnection=(()=>{
       <div><strong>${detected?'已检测到私网网卡':'未检测到私网网卡'}</strong>
       <small>${detected?esc(detected.name+' · '+address(detected)):'连接私网后重新打开此页。'}</small></div>
       <span class="private-status-mode">${d.savedManual!==d.manual?'已保存 · ':''}${d.savedManual?'手动监听':'自动直连'}</span></article>
-    <fieldset class="private-choices"><legend>私网连接模式</legend>
+    <fieldset class="private-choices"><legend class="section-heading">私网连接模式</legend>
       ${option('mode','auto',!d.manual,'自动直连',d.autoPath?'云中继配对后，自动切换到可用私网。':'在连接设置中开启自动切换线路后生效。')}
       ${option('mode','manual',d.manual,'手动扫码直连','在所选私网网卡上监听，通过二维码配对。')}
     </fieldset>
-    ${d.manual?`<fieldset class="private-choices"><legend>私网网卡</legend>
-      ${d.rows.map(r=>option('id',r.id,d.id===r.id,r.name,address(r))).join('')||'<p class="connection-explain">暂无可用网卡</p>'}
+    ${d.manual?`<fieldset class="private-choices"><legend class="section-heading">私网网卡</legend>
+      ${d.rows.map(r=>option('id',r.id,d.id===r.id,r.name,address(r))).join('')||'<p class="section-note">暂无可用网卡</p>'}
     </fieldset>
     ${disclosure(d,'private-advanced-fields','高级选项',`
       <label class="connection-field">端口${field(d,'port','端口','8767')}</label>
       <label class="connection-field">公布地址${field(d,'host','公布地址','默认使用所选 IP')}</label>
       <label class="connection-field">允许的远端 CIDR${field(d,'cidr','远端 CIDR','默认同网段，/32 需指定')}</label>`,
       needsRemoteSubnet(d)?'需指定远端 CIDR':'')}
-    <p class="private-warning surface-card">${icon('info')}<span>HTTP 明文传输，仅限可信私网。</span></p>`:''}`;
+    <p class="section-note private-warning surface-card">${icon('info')}<span>HTTP 明文传输，仅限可信私网。</span></p>`:''}`;
   }
 
   function edit(d,input,phase,root,render){
