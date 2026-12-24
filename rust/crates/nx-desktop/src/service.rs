@@ -1028,7 +1028,7 @@ impl Service {
     pub fn get_data(&self, initial: bool) -> Json {
         self.poll_codex_download();
         let (vault, vault_error) = match &self.store {
-            Some(store) => match store.vault_public() {
+            Some(store) => match store.vault_public(self.ports.clock.now_unix()) {
                 Ok(value) => (value, Json::Null),
                 Err(error) => (Json::Array(Vec::new()), Json::from(error.0)),
             },

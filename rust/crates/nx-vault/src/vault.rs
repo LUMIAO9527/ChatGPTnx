@@ -310,11 +310,13 @@ impl Vault {
         self.entries.get(&email.trim().to_lowercase())
     }
 
+    pub fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.values()
+    }
+
     /// Roster projection without password or secret material.
     pub fn public(&self) -> Json {
-        let mut entries: Vec<&Entry> = self.entries.values().collect();
-        entries.sort_by_key(|left| left.email.to_lowercase());
-        Json::Array(entries.into_iter().map(Entry::public).collect())
+        Json::Array(self.entries().map(Entry::public).collect())
     }
 
     fn save(&self) -> Result<()> {
@@ -477,7 +479,10 @@ fn parse_entry(item: &Json) -> Result<Entry> {
     }
     let email = clean_email(item.str_at("email"))?;
     let password = clean_password(item.str_at("password"))?;
-    let secret = clean_secret(item.str_at("secret"))?;
+    // Keep malformed legacy material intact when saving unrelated entries.
+    // Code generation validates it separately, and new writes still validate it.
+    let raw_secret = item.str_at("secret").unwrap_or_default();
+    let secret = clean_secret(Some(raw_secret)).unwrap_or_else(|_| raw_secret.to_owned());
     let exchange_code = clean_text(Some(item.str_at("exchange_code").unwrap_or("")), 4096)?;
     let exchange_url = clean_url(Some(item.str_at("exchange_url").unwrap_or("")))?;
     let recovery_codes = clean_text(Some(item.str_at("recovery_codes").unwrap_or("")), 16384)?;

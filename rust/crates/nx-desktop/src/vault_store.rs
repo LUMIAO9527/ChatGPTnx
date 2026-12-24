@@ -388,8 +388,23 @@ impl Store {
         Ok(Vault::open(&self.vault_path())?)
     }
 
-    pub fn vault_public(&self) -> Result<Json> {
-        Ok(self.vault_open()?.public())
+    pub fn vault_public(&self, now: i64) -> Result<Json> {
+        let vault = self.vault_open()?;
+        let rows = vault.entries().map(|entry| {
+            let mut row = entry.public();
+            let (code, remain, expires_at) = match totp_code(&entry.secret, now as f64) {
+                Ok(code) => {
+                    let remain = totp_remaining(now as f64);
+                    (code, remain, now.saturating_add(remain))
+                }
+                Err(_) => (String::new(), 0, 0),
+            };
+            row.set("code", code.into());
+            row.set("remain", remain.into());
+            row.set("code_expires_at", expires_at.into());
+            row
+        });
+        Ok(Json::Array(rows.collect()))
     }
 
     pub fn vault_secret(&self, email: &str, field: &str) -> Result<String> {

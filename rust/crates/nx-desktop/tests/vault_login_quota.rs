@@ -2827,6 +2827,74 @@ fn collect_strings(value: &Json, output: &mut Vec<String>) {
 }
 
 #[test]
+fn vault_get_data_projects_schema_v1_totp_across_windows() {
+    let dir = TestDir::new("vault-totp");
+    let store = dir.store();
+    store.ensure_layout().unwrap();
+    const SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    const INVALID_SECRET: &str = "invalid-base32-fixture!";
+    const PASSWORD: &str = "totp-projection-fixture-password";
+    let accounts = [
+        ("active@example.invalid", SECRET),
+        ("empty@example.invalid", ""),
+        ("invalid@example.invalid", INVALID_SECRET),
+    ]
+    .map(|(email, secret)| {
+        Json::object([
+            ("email", email.into()),
+            ("password", PASSWORD.into()),
+            ("secret", secret.into()),
+            ("secret_source", "imported".into()),
+        ])
+    });
+    let fixture = Json::object([
+        ("schema", "chatgptnx_vault".into()),
+        ("version", 1.into()),
+        ("accounts", Json::Array(accounts.to_vec())),
+    ]);
+    nx_vault::credential::write_credential_bytes(
+        &store.vault_path(),
+        &fixture.to_bytes().unwrap(),
+        None,
+    )
+    .unwrap();
+    let clock = FakeClock::new(59);
+    let service = Service::with_ports(login_ports(
+        FakeCodexProcess::new(Vec::new()),
+        clock.clone(),
+    ))
+    .with_store(store);
+
+    // Six-digit code snapshots produced by the Python implementation.
+    for (now, code, remain, expires_at) in [(59, "287082", 1, 60), (60, "359152", 30, 90)] {
+        clock.set(now);
+        let data = service.get_data(now == 59);
+        assert_eq!(data.get("vault_error"), Some(&Json::Null));
+        let rows = data.get("vault").and_then(Json::as_array).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].str_at("email"), Some("active@example.invalid"));
+        assert_eq!(rows[0].str_at("code"), Some(code));
+        assert_eq!(rows[0].int_at("remain"), Some(remain));
+        assert_eq!(rows[0].int_at("code_expires_at"), Some(expires_at));
+        for row in &rows[1..] {
+            assert_eq!(row.str_at("code"), Some(""));
+            assert_eq!(row.int_at("remain"), Some(0));
+            assert_eq!(row.int_at("code_expires_at"), Some(0));
+        }
+        let serialized = data.to_compact().unwrap();
+        for forbidden in [
+            "\"secret\"",
+            "\"password\"",
+            SECRET,
+            INVALID_SECRET,
+            PASSWORD,
+        ] {
+            assert!(!serialized.contains(forbidden), "vault data leaked");
+        }
+    }
+}
+
+#[test]
 fn vault_get_data_never_leaks_secrets_and_secret_returns_only_requested_field() {
     let dir = TestDir::new("vault-secret");
     let store = dir.store();
