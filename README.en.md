@@ -50,6 +50,10 @@ Chinese narration and subtitles.
 
 https://github.com/user-attachments/assets/e1d24f80-0716-4bba-a024-7058e5c0b2e0
 
+## What’s new in 2.4.3
+
+The desktop settings pages now share a consistent layout and appearance across frosted and solid themes. The redesigned mobile interface has a standalone launch screen, reuses pairing on the same device, and stays connected and in sync with the desktop during repeated window switches. HD streaming splits large frames, refreshes zoomed regions at device pixel density, and sharpens still images with PNG. You can also upload files securely to the desktop and customize key combinations and quick phrases.
+
 ## What’s new in 2.4.2
 
 Unified light and dark styling across desktop and mobile, redesigned remote connection and private network settings, and improved back navigation. Accounts default to a 30-day expiry and accept otpauth:// links, card portal links, and Base32 keys for 2FA. Codex CLI sign-in checks availability on the first screen and deduplicates prompts. This update also improves self-updates and focus handling, adds a native file picker for vault backups, and switches accounts immediately at 0% quota with better attribution for resumed tasks.
@@ -173,6 +177,6 @@ cargo build --locked --release -p nx-desktop
 
 <div align="center">
 
-[Latest Release](https://github.com/luirai/ChatGPTnx/releases/latest) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Offline Demo](ChatGPTnx-v2.4.2.html) · [MIT License](LICENSE)
+[Latest Release](https://github.com/luirai/ChatGPTnx/releases/latest) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Offline Demo](ChatGPTnx-v2.4.3.html) · [MIT License](LICENSE)
 
 </div>

@@ -48,6 +48,10 @@
 
 https://github.com/user-attachments/assets/e1d24f80-0716-4bba-a024-7058e5c0b2e0
 
+## 2.4.3 更新
+
+统一桌面磨砂与纯色设置页的视觉和排版。手机端新增独立启动页，同一设备无需二次配对，连续切窗保持连接并与电脑当前窗口对齐，高清画面支持大帧分片、按屏幕像素密度和缩放区域补帧及静止画面的 PNG 锐化，新界面还支持安全上传文件到电脑、自定义组合键和快捷短语。
+
 ## 2.4.2 更新
 
 统一桌面与手机端的浅深色界面，重整远程连接和私网配置页，返回时保留导航位置，账号默认 30 天到期，2FA 支持 otpauth://、卡网链接和 Base32 密钥。Codex CLI 登录在首屏预检并合并重复提示，改进自更新和窗口失焦保护，整库备份使用原生文件选择器，额度降至 0% 时立即自动切号，并改进接续任务归属。
@@ -169,6 +173,6 @@ cargo build --locked --release -p nx-desktop
 
 <div align="center">
 
-[下载最新版](https://github.com/luirai/ChatGPTnx/releases/latest) · [使用说明](USAGE.md) · [自托管云中继](tools/nx-relay/README.md) · [更新记录](CHANGELOG.md) · [离线演示](ChatGPTnx-v2.4.2.html) · [MIT 许可](LICENSE)
+[下载最新版](https://github.com/luirai/ChatGPTnx/releases/latest) · [使用说明](USAGE.md) · [自托管云中继](tools/nx-relay/README.md) · [更新记录](CHANGELOG.md) · [离线演示](ChatGPTnx-v2.4.3.html) · [MIT 许可](LICENSE)
 
 </div>
