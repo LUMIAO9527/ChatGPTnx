@@ -40,6 +40,43 @@ pub fn monotonic_qpc_us() -> u64 {
 }
 pub struct Desktop;
 impl Desktop {
+    pub(crate) fn identity(hwnd: isize) -> io::Result<WindowId> {
+        let mut pid = 0;
+        // SAFETY: User32 validates the handle and writes to this PID slot.
+        if hwnd == 0
+            || unsafe { GetAncestor(hwnd, 2) } != hwnd
+            || unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } == 0
+        {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        // SAFETY: all FILETIME outputs have eight bytes, and the handle is closed once.
+        unsafe {
+            let process = OpenProcess(0x1000, 0, pid);
+            if process.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let (mut created, mut exit, mut kernel, mut user) = (0, 0, 0, 0);
+            let ok = GetProcessTimes(process, &mut created, &mut exit, &mut kernel, &mut user);
+            let error = (ok == 0).then(io::Error::last_os_error);
+            if CloseHandle(process) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(error) = error {
+                return Err(error);
+            }
+            let mut current = 0;
+            if GetWindowThreadProcessId(hwnd, &mut current) == 0 || current != pid {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            Ok(WindowId {
+                hwnd,
+                pid,
+                created_filetime: created,
+            })
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn entry(hwnd: isize) -> Option<WindowEntry> {
         let mut entries = Vec::<WindowEntry>::new();
         // SAFETY: restrict lookup to one top-level HWND and pass the same
@@ -75,10 +112,6 @@ unsafe extern "system" fn visit(hwnd: isize, data: isize) -> i32 {
         {
             return 1;
         }
-        let mut pid = 0;
-        if GetWindowThreadProcessId(hwnd, &mut pid) == 0 {
-            return 1;
-        }
         let mut buf = [0; 1024];
         let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
         if n <= 0 {
@@ -88,29 +121,9 @@ unsafe extern "system" fn visit(hwnd: isize, data: isize) -> i32 {
         if title.trim().is_empty() {
             return 1;
         }
-        let process = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
-        if process.is_null() {
-            return 1;
-        }
-        let (mut created, mut exit, mut kernel, mut user) = (0, 0, 0, 0);
-        let ok = GetProcessTimes(process, &mut created, &mut exit, &mut kernel, &mut user);
-        if CloseHandle(process) == 0 {
-            let error = io::Error::last_os_error();
-            use std::io::Write;
-            let _ = writeln!(io::stderr(), "CloseHandle(process) failed: {error}");
-            return 1;
-        }
-        let mut current = 0;
-        if ok != 0 && GetWindowThreadProcessId(hwnd, &mut current) != 0 && current == pid {
+        if let Ok(id) = Desktop::identity(hwnd) {
             // EnumWindows passes the original exclusive Vec pointer back unchanged.
-            (*(data as *mut Vec<WindowEntry>)).push(WindowEntry {
-                id: WindowId {
-                    hwnd,
-                    pid,
-                    created_filetime: created,
-                },
-                title,
-            });
+            (*(data as *mut Vec<WindowEntry>)).push(WindowEntry { id, title });
         }
     }
     1

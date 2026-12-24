@@ -49,13 +49,15 @@ export function annexPlayer(ack,valid,draw,offer){
     if(action==='jpeg')disabled=true;
     for(const [id,row] of pending){
       cancelAnimationFrame(row.raf);row.image?.close();
-      if(action)ack(id,action);
+      if(action)ack(id,action,row.meta);
     }
     pending.clear();last=null;
   }
   function watchdog(){
     clearTimeout(timer);
-    if(pending.size)timer=setTimeout(()=>reset('jpeg'),750);
+    if(!pending.size)return;
+    const versioned=Number.isSafeInteger(pending.values().next().value.meta.media_epoch);
+    timer=setTimeout(()=>reset(versioned?'idr':'jpeg'),versioned?1000:750);
   }
   function init(meta,videoConfig){
     const current=new VideoDecoder({
@@ -74,7 +76,7 @@ export function annexPlayer(ack,valid,draw,offer){
           if(pending.keys().next().value!==id){reset('jpeg');return}
           try{draw(row.meta,image)}
           catch{reset('jpeg');return}
-          image.close();pending.delete(id);ack(id);watchdog();
+          image.close();pending.delete(id);ack(id,undefined,row.meta);watchdog();
         });
       }
     });
@@ -92,15 +94,15 @@ export function annexPlayer(ack,valid,draw,offer){
   }
   function push(meta,bytes){
     const id=meta.frameId;
-    if(disabled){ack(id,'jpeg');return}
-    if(!valid(meta)){reset('idr');ack(id,'idr');return}
+    if(disabled){ack(id,'jpeg',meta);return}
+    if(!valid(meta)){reset('idr');ack(id,'idr',meta);return}
     const videoConfig=meta.video===baselineProtocol?baselineConfig(meta,offer):
       meta.video===protocol&&meta.codec===config.codec&&offer?.video===protocol?config:null;
-    if(!videoConfig){reset('jpeg');ack(id,'jpeg');return}
+    if(!videoConfig){reset('jpeg');ack(id,'jpeg',meta);return}
     if(decoder&&(epoch!==meta.epoch||protection!==meta.protection||format!==meta.video||
       revision!==meta.configRev||width!==videoConfig.codedWidth||height!==videoConfig.codedHeight||
       (last!=null&&id!==last+1)))reset('idr');
-    if((!decoder||last==null)&&!meta.key){ack(id,'idr');return}
+    if((!decoder||last==null)&&!meta.key){ack(id,'idr',meta);return}
     pending.set(id,{meta});last=id;
     try{
       if(pending.size>3)throw Error();
@@ -117,6 +119,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
   let acquireTimeouts=0;
   const page=$('#screen'),canvas=$('#plane canvas'),stop=$('#control'),refresh=$('#refresh');
   let closing,leaving=false,frames,frame,lease,seq=0,choices=[],active='',watch;
+  let versioned=false,mediaEpoch=0,captureEpoch=0,selection,selectionTimer,framePing,restoring=false;
+  let claimSerial=0,releasing=false;
   let reconnectTimer,recoverTarget='',failures=0,stableSince=0;
   function stopRecovery(){
     clearTimeout(reconnectTimer);recoverTarget='';failures=0;stableSince=0;
@@ -134,12 +138,22 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
   function privacy(value){
     privateMode=value;
     $('#privacyCurtain').classList.toggle('hidden',!value);
-    if(value){catalog.clear();close()}
+    if(value){
+      catalog.clear();close();
+      if(versioned&&active){command({type:'leave',...mediaVersion()});retireMedia();protectedMedia=true}
+    }else if(protectedMedia){
+      protectedMedia=false;
+      open();
+    }
     enableInput(!!lease&&!masked&&!screenLease?.paused);
   }
   $('.btn-diag-act.primary').onclick=()=>privacy(true);
   $('#privacyCurtain').onclick=()=>privacy(false);
-  $('.btn-diag-act:not(.primary)').onclick=()=>{if(active){leave(false,true);open()}};
+  $('.btn-diag-act:not(.primary)').onclick=()=>{
+    if(!active)return;
+    if(versioned){retireMedia();scheduleMedia()}
+    else {leave(false,true);open()}
+  };
 
   let moving=0,rtcLive=false,annex,offer;
   capability().then(value=>offer=value);
@@ -216,13 +230,15 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     if(!inputLease())return;
     if((type==='text'||type==='key')&&!canType())return;
     const {follow,receipt,...args}=extras;
-    if(receipt){
-      const n=seq+1;
-      const timer=setTimeout(()=>settle(n,false),3000);
-      receipts.set(n,{receipt,timer,token:args.gestureId,input:type==='key'||type==='text'});
+    const nextSeq=rtcLive&&type==='move'?undefined:seq+1;
+    const moveId=moving+Number(type==='move');
+    if(player.send({type,value,...args,leaseId:lease,moveId,seq:nextSeq,generation:control?.generation,protection:frame.protection,windowId:active,epoch:frame.epoch,frameId:frame.frameId,...binding(frame),...mediaVersion()})===false)return;
+    moving=moveId;
+    if(nextSeq!==undefined)seq=nextSeq;
+    if(receipt&&nextSeq!==undefined){
+      const timer=setTimeout(()=>settle(nextSeq,false),3000);
+      receipts.set(nextSeq,{receipt,timer,token:args.gestureId,input:type==='key'||type==='text'});
     }
-    if(type==='move')moving++;
-    player.send({type,value,...args,leaseId:lease,moveId:moving,seq:rtcLive&&type==='move'?undefined:++seq,generation:control?.generation,protection:frame.protection,windowId:active,epoch:frame.epoch,frameId:frame.frameId,...binding(frame)});
     return true;
   }
   function settle(n,ok){
@@ -231,7 +247,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     receipts.delete(n);clearTimeout(pending.timer);pending.receipt(ok);
   }
   function release(gestureId){
-    if(lease)player.send({type:'mouse_up',leaseId:lease,gestureId,moveId:moving});
+    if(lease)player.send({type:'mouse_up',leaseId:lease,gestureId,moveId:moving,...mediaVersion()});
   }
   // The static page can outlive the host connection. Require proof on each new lease.
   let inputAck=false;
@@ -298,7 +314,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     }
     enableInput(!!lease&&!masked&&!screenLease?.paused);
   }
-  let control,masked=false;
+  let control,masked=false,protectedMedia=false;
+  const mediaVersion=()=>versioned?{media_epoch:mediaEpoch}:{};
   function clearCanvas(){
     canvas.hidden=true;
     canvas.getContext('2d').clearRect(0,0,canvas.width,canvas.height);
@@ -357,10 +374,12 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     recoveryView=false;attempt=null;claimControl();
   }
   function claimControl(){
-    if(lease||privateMode||suspended||!frameReady(frame))return;
-    const proof=target?rendered:frame;
+    if(lease||releasing||privateMode||suspended||!frameReady(frame))return;
+    const proof=target||versioned?rendered:frame;
     if(!proof||(target&&(proof.targetId!==target.targetId||proof.epoch!==frame.epoch||
        proof.protection!==frame.protection||performance.now()-renderedAt>=2000)))return;
+    if(versioned&&(proof.media_epoch!==mediaEpoch||proof.epoch!==frame.epoch||
+       performance.now()-renderedAt>=1000))return;
     const m=control;
     if(m&&(m.epoch!==proof.epoch||m.protection!==proof.protection||
        m.state!=='VIEWING'&&!(m.state==='LOCAL_READY'&&m.autoResume&&!m.confirm)))return;
@@ -372,7 +391,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     const resume=m?.state==='LOCAL_READY';
     const automatic=recoveryView||resume||m?.confirm||proof.confirm||attempt?.retry;
     const evidence=target||bound?{protection:proof.protection,frameId:proof.frameId}:{};
-    attempt={epoch:proof.epoch,targetId:proof.targetId,generation,frameId:proof.frameId,retry:false};
+    attempt={epoch:proof.epoch,targetId:proof.targetId,generation,frameId:proof.frameId,retry:false,claimId:++claimSerial};
     retryFocus.hidden=true;
     requested=true;
     if(!target&&bound){
@@ -381,19 +400,33 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
         if(socket!==frames||attempt!==sent||lease||!retryFocus.hidden||!active)return;
         // Retire a possibly granted lease via the normal leave handshake.
         // Re-enter in automatic mode, without replaying any input.
+        if(versioned){
+          attempt=null;requested=false;releasing=true;
+          command({type:'releaseTargetInput',...mediaVersion(),epoch:proof.epoch});
+          recoveryView=true;
+          setTimeout(()=>{
+            if(socket===frames&&proof.media_epoch===mediaEpoch&&proof.epoch===captureEpoch&&releasing){
+              retireMedia();scheduleMedia();
+            }
+          },2500);
+          return;
+        }
         if(document.hidden||page.hidden||privateMode||suspended||masked||++acquireTimeouts>1){
           leave();note('未收到操控确认，请重新选择窗口');return;
         }
         recoveryView=true;leave(false,true);open();
-      },2500);
+      },versioned?8000:2500);
     }
-    player.send({type:resume?'resume':'acquire',windowId:active,epoch:proof.epoch,generation,
-      ...(automatic?{automatic:true}:{}),...evidence,...binding(proof),shown:proof.shown});
+    const sent=player.send({type:resume?'resume':'acquire',windowId:active,epoch:proof.epoch,generation,
+      ...(automatic?{automatic:true}:{}),...evidence,...binding(proof),...mediaVersion(),
+      ...(versioned?{claim_id:attempt.claimId}:{}),shown:proof.shown});
+    if(sent===false){attempt=null;requested=false}
   }
   function binding(m){
     return m?.targetId?{followId,targetId:m.targetId,targetRev:m.targetRev}:{};
   }
   function accepts(m){
+    if(versioned&&(m.media_epoch!==mediaEpoch||m.epoch<captureEpoch))return false;
     if(m.targetId&&m.followId!==followId)return false;
     return !target||m.targetRev>target.targetRev||
       (m.targetRev===target.targetRev&&m.targetId===target.targetId&&m.epoch===target.epoch);
@@ -453,6 +486,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
   }
   function leave(disconnected=false,switching=false){
     stopRecovery();
+    clearInterval(framePing);clearTimeout(selectionTimer);selection=null;
+    protectedMedia=restoring=releasing=false;
     close();view.remember();
     if(!switching){selected='';privateMode=false;$('#privacyCurtain').classList.add('hidden')}
     if(disconnected){catalog.clear();choices=[]}
@@ -469,26 +504,64 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     if(page.hidden||disconnected)finishList('请选择窗口');
     clearTimeout(watch);
     if(frames){
-      // A relay permits one video socket. Wait for both leave ACK and
-      // the old socket close before dialing the next display.
-      const previous=closing=frames;
-      if(previous.readyState===3)closing=null;
-      previous.onclose=()=>{
-        if(closing!==previous)return;
-        closing=null;open();
-      };
-      leaving=previous;command({type:'leave'});
-      setTimeout(()=>{
-        if(leaving!==previous&&closing!==previous)return;
-        // A live heartbeat does not prove the old lease was released.
-        // Invalidate both channels before requesting a fresh window list.
-        const id=!document.hidden&&!page.hidden&&!privateMode&&!suspended&&selected;
-        reconnectControl();
-        if(id)recoverTarget=id;
-      },3500);
+      if(versioned){
+        command({type:'leave',...mediaVersion()});
+        const previous=frames;frames=null;
+        previous.onclose=previous.onerror=null;previous.close();
+      }else{
+        // A legacy relay permits one video socket. Wait for its two close events.
+        const previous=closing=frames;
+        if(previous.readyState===3)closing=null;
+        previous.onclose=()=>{
+          if(closing!==previous)return;
+          closing=null;open();
+        };
+        leaving=previous;command({type:'leave'});
+        setTimeout(()=>{
+          if(leaving!==previous&&closing!==previous)return;
+          const id=!document.hidden&&!page.hidden&&!privateMode&&!suspended&&selected;
+          reconnectControl();
+          if(id)recoverTarget=id;
+        },3500);
+      }
     }
     frames=frame=null;active='';setLease(null);reset(disconnected);catalog.update(choices,selected);
     clearCanvas();stop.disabled=true;$('#hint').hidden=false;
+  }
+  function resetBinding(){
+    view.remember();setLease(null);takeMove();
+    annex?.reset();player.close();rtcLive=false;
+    control=target=rendered=frame=attempt=null;requested=false;
+    masked=bound=releasing=false;captureEpoch=0;stableSince=0;
+    catalog.clear();clearCanvas();video.hidden=true;
+    $('#hint').textContent='正在连接画面…';$('#hint').hidden=false;
+    clearFocusNotice();badge();
+  }
+  function retireMedia(){
+    clearTimeout(watch);clearTimeout(selectionTimer);clearInterval(framePing);
+    selection=null;
+    const previous=frames;frames=null;
+    resetBinding();
+    if(previous){previous.onerror=previous.onclose=null;previous.close()}
+  }
+  function scheduleMedia(){
+    clearTimeout(reconnectTimer);
+    if(!selected||restoring||protectedMedia||suspended||privateMode||document.hidden||page.hidden)return;
+    const delay=Math.min(8000,500*2**Math.min(failures++,4));
+    reconnectTimer=setTimeout(open,Math.max(500,Math.min(8000,delay*(.8+Math.random()*.4))));
+  }
+  function selectVersioned(id){
+    const request={type:'selectTarget',windowId:id,request_id:crypto.randomUUID?.()??
+      crypto.getRandomValues(new Uint32Array(4)).join('-'),media_epoch:++mediaEpoch};
+    resetBinding();active=id;selection=request;
+    let tries=0;
+    function retry(){
+      if(selection!==request)return;
+      if(++tries>4){retireMedia();scheduleMedia();return}
+      command(request);
+      selectionTimer=setTimeout(retry,Math.min(4000,500*2**(tries-1)));
+    }
+    retry();
   }
   function present(meta,rtc,image){
     if(!active||masked||!accepts(meta)||meta.protection<control?.protection)return;
@@ -520,21 +593,28 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     if(!privateMode&&!suspended&&control?.state!=='TERMINATED'&&(!control||control.protection===meta.protection))
       catalog.snapshot(canvas,{...meta,contentRect:null});
     if(first)badge();
-    if(meta.targetId){
+    if(meta.targetId||versioned){
       if(!lease)painted(meta);
       return;
     }
     claimControl();
   }
   function open(){
-    if(closing||leaving||page.hidden||!selected||active)return;
+    if(closing||leaving||page.hidden||!selected||frames||restoring||protectedMedia||privateMode||suspended)return;
     active=selected;stop.disabled=false;catalog.update(choices,active);$('#hint').textContent='正在连接画面…';
+    if(versioned)++mediaEpoch;
     const selectedOffer=offer;
     followId=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
-    const ws=frames=socket('frames',{...selectedOffer,paintOrder:relay?'control-v1':undefined,frameBinding,follow:'picker-v1',followId,pointer:'overlay-v1',cursor:relay?'cursor-v1':undefined,windowId:active,rtc:window.RTCPeerConnection?'rtc-v1':undefined});
+    const ws=frames=socket('frames',{...selectedOffer,paintOrder:relay||versioned?'control-v1':undefined,frameBinding,follow:'picker-v1',followId,pointer:'overlay-v1',cursor:relay?'cursor-v1':undefined,windowId:active,rtc:!versioned&&window.RTCPeerConnection?'rtc-v1':undefined,...mediaVersion()});
     ws.binaryType='arraybuffer';
     const lost=()=>{
       if(ws!==frames)return;
+      if(versioned){
+        retireMedia();
+        note('画面中断，正在重新连接…');
+        scheduleMedia();
+        return;
+      }
       const id=active,count=failures+1,hadFrame=!!frame;
       const retry=id&&!document.hidden&&!page.hidden&&!privateMode&&!masked&&!suspended&&!target&&
         !leaving&&count<=2&&control?.state!=='TERMINATED';
@@ -548,13 +628,22 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
         requestList();
       },count*450);
     };
+    if(versioned){
+      framePing=setInterval(()=>{
+        if(ws===frames&&ws.readyState===1)ws.send(JSON.stringify({type:'framePing'}));
+      },2000);
+    }
     watch=setTimeout(lost,18000);
     ws.onerror=ws.onclose=lost;
     const valid=meta=>ws===frames&&accepts(meta)&&!masked&&!rtcLive&&control?.state!=='TERMINATED'&&
       !(meta.protection<control?.protection);
     let orderedEpoch,lastPing=-Infinity;
-    const ackFrame=(ack,video)=>{
+    const ackFrame=(ack,video,meta)=>{
       if(ws!==frames)return;
+      if(versioned){
+        if(meta&&accepts(meta))command({type:'painted',windowId:active,epoch:meta.epoch,ack,video,...mediaVersion()});
+        return;
+      }
       if(orderedEpoch===undefined){ws.send(JSON.stringify({ack,video}));return}
       // The ordered control socket carries paint fences and inputs in
       // the exact order the browser observed them, even under jitter.
@@ -564,13 +653,16 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
       }
     };
     function paint(meta,image){
+      if(versioned&&(!valid(meta)||meta.epoch!==captureEpoch||
+         (frame?.epoch===meta.epoch&&frame.frameId>=meta.frameId)))return;
       if(!stableSince)stableSince=performance.now();
       if(failures&&performance.now()-stableSince>5000){failures=0;note('')}
       const [l,t,w,h]=meta.contentRect||[0,0,image.width,image.height];
       if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
       canvas.getContext('2d').drawImage(image,l,t,w,h,0,0,w,h);
       present({...meta,size:meta.size||meta.encoded},false);
-      clearTimeout(watch);watch=setTimeout(lost,10000);
+      clearTimeout(watch);
+      if(!versioned)watch=setTimeout(lost,10000);
     }
     const decoder=annex=annexPlayer(ackFrame,valid,paint,selectedOffer);
     ws.onmessage=async e=>{
@@ -578,20 +670,26 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
       try{
         const len=new DataView(e.data).getUint32(0);
         const meta=JSON.parse(new TextDecoder().decode(new Uint8Array(e.data,4,len)));
+        if(versioned){
+          if(!valid(meta)||!Number.isSafeInteger(meta.epoch)||meta.epoch<1)return;
+          if(meta.epoch>captureEpoch){
+            resetBinding();captureEpoch=meta.epoch;
+          }
+        }
         if(relay&&meta.paintOrder==='control-v1')orderedEpoch=meta.epoch;
         if(valid(meta))boundary(meta);
         if(meta.video){
-          if(!selectedOffer){ackFrame(meta.frameId,'jpeg');return}
+          if(!selectedOffer){ackFrame(meta.frameId,'jpeg',meta);return}
           decoder.push(meta,new Uint8Array(e.data,4+len));return;
         }
         decoder.reset();
         const image=await createImageBitmap(new Blob([e.data.slice(4+len)],{type:'image/jpeg'}));
         if(ws!==frames){image.close();return}
         if(!valid(meta)){
-          image.close();ackFrame(meta.frameId,orderedEpoch===undefined?undefined:'idr');return;
+          image.close();ackFrame(meta.frameId,orderedEpoch===undefined?undefined:'idr',meta);return;
         }
         try{paint(meta,image)}finally{image.close()}
-        ackFrame(meta.frameId);
+        ackFrame(meta.frameId,undefined,meta);
       }catch{lost()}
     };
   }
@@ -603,8 +701,14 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     if(picking&&!matchMedia('(prefers-reduced-motion: reduce)').matches)
       $('#keys').animate([{transform:'translateY(5px)',opacity:.55},{transform:'none',opacity:1}],
         {duration:130,easing:'ease-out'});
-    if(id===active)return;
+    if(id===active&&frames)return;
     acquireTimeouts=0;recoveryView=false;selected=id;
+    if(versioned){
+      catalog.update(choices,selected);
+      if(frames)selectVersioned(id);
+      else open();
+      return;
+    }
     if(active)leave(false,true);
     else catalog.update(choices,selected);
     open();
@@ -628,7 +732,13 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     sampled=c.seq;
     if(!movement&&!document.hidden&&!page.hidden)view.correct(c.x,c.y);
   }
-  const api={bind(session){
+  const api={get mediaSessions(){return versioned},transport(ready){
+    if(!versioned){if(!ready)leave(true);return}
+    if(restoring===!ready)return;
+    restoring=!ready;
+    if(!ready){stopRecovery();retireMedia();return}
+    recoveryView=true;open();
+  },bind(session){
     catalog.bind(session);caps=session.capabilities||{};capabilities();
   },suspend(value){
     suspended=value;
@@ -637,6 +747,43 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     if(!value)claimControl();
   },refresh:requestList,listTimeout(){stopRecovery();finishList('读取超时，请刷新重试')},
   open(){requestList();open()},leave,message(m){
+    if(m.type==='targetSelected'){
+      if(!selection||m.request_id!==selection.request_id||m.media_epoch!==mediaEpoch||m.windowId!==active)return;
+      selection=null;clearTimeout(selectionTimer);
+      if(m.error){
+        retireMedia();selected=active='';
+        note('无法连接该窗口，请选择窗口');
+        $('#pick').click();requestList();
+      }
+      return;
+    }
+    if(versioned&&m.targetGone===mediaEpoch){
+      retireMedia();selected=active='';
+      note('原窗口已关闭，请选择窗口');
+      $('#pick').click();requestList();
+      return;
+    }
+    if(versioned&&m.mediaProtected){
+      protectedMedia=true;retireMedia();
+      return;
+    }
+    if(versioned&&m.type==='pong'&&protectedMedia&&!privateMode){
+      protectedMedia=false;open();
+    }
+    if(versioned&&m.media_epoch!==undefined&&(!accepts(m)||m.epoch!==captureEpoch))return;
+    if(versioned&&m.type==='pong'&&m.inputPaused&&lease){
+      setLease(null);attempt=control=null;recoveryView=true;
+      if(m.inputPaused==='focus_lost'&&frame){
+        attempt={epoch:frame.epoch,generation:frame.generation,frameId:frame.frameId,retry:false};
+        retryFocus.hidden=false;
+        focusNotice='电脑已切换窗口，暂时仅查看';
+        note(focusNotice);
+      }
+    }
+    if(versioned&&['acquired','released','focus','rtc-v1'].includes(m.type)&&m.media_epoch===undefined)return;
+    if(versioned&&['acquired','focus'].includes(m.type)&&
+       (!requested||!attempt||m.claim_id!==attempt.claimId||!frameReady(frame)))return;
+    if(versioned&&m.type==='released')releasing=false;
     if(m.type==='rtc-v1'){
       if(active&&m.windowId===active){
         player.signal(m);
@@ -649,6 +796,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
       const legacy=m.windowId===undefined&&m.epoch===undefined&&m.generation===undefined;
       if(active&&!target&&!lease&&attempt&&!attempt.retry&&attempt.epoch===frame?.epoch&&
          (legacy||m.windowId===active&&sameAttempt(m))){
+        if(versioned&&m.error==='stale_frame'){
+          attempt.retry=true;recoveryView=true;
+          return;
+        }
         retryFocus.hidden=false;
         focusNotice=m.error==='stale_frame'?'画面延迟，暂时仅查看':'窗口未激活，暂时仅查看';
         note(focusNotice);
@@ -703,7 +854,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
       // complete a refresh or replace a concrete result after a timeout.
       if(page.hidden||m.note==='unknown')return;
       if(!Array.isArray(m.windows))return finishList(reasons.error);
-      if(active&&!m.windows.some(w=>w.id===active)){catalog.clear();leave()}
+      if(m.mediaSessions===true)versioned=true;
+      if(!versioned&&active&&!m.windows.some(w=>w.id===active)){catalog.clear();leave()}
       choices=m.windows;
       if(m.stopped||!m.supported||['readonly','stopped','locked','busy','error'].includes(m.note))stopRecovery();
       if(recoverTarget){
@@ -712,7 +864,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
           recoveryView=true;selected=id;open();
         }else stopRecovery();
       }
-      if(!choices.some(w=>w.id===selected))selected='';
+      if(!versioned&&!choices.some(w=>w.id===selected))selected='';
       catalog.update(choices,selected);
       finishList(!choices.length?(Object.hasOwn(reasons,m.note)?reasons[m.note]:reasons.empty):m.stopped?reasons.stopped:m.supported
         ?m.truncated?'列表过长，仅显示部分内容':'请选择窗口'

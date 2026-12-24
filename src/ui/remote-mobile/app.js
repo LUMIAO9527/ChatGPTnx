@@ -105,7 +105,7 @@ function socket(path,hello={}){
   s.onopen=()=>s.send(JSON.stringify({...hello,csrf:session.csrf}));
   return s;
 }
-function command(data){if(ws?.readyState===1)ws.send(JSON.stringify(data))}
+function command(data){return ws?.readyState===1&&ws.send(JSON.stringify(data))!==false}
 function requestWindows(){
   if(ws?.readyState!==1||!listRequests?.begin())return false;
   command({type:'windows'});
@@ -125,7 +125,11 @@ function tab(show){
   if(online){if(show)win.open();else refreshStatus()}
 }
 $('#home').onclick=()=>tab(false);$('#view').onclick=()=>tab(true);
-let generation=0,received=0,checking=false,stoppedSession,sessionWanted=false;
+let generation=0,received=0,checking=false,stoppedSession,sessionWanted=false,retryCount=0;
+function retryControl(){
+  const delay=Math.min(8000,500*2**Math.min(retryCount++,4));
+  retry=setTimeout(recover,Math.max(500,Math.min(8000,delay*(.8+Math.random()*.4))));
+}
 // One deadline or one backoff per connection. Repeated unsolicited errors
 // do not postpone the next request or multiply timers.
 let listRequests;
@@ -170,17 +174,19 @@ function listRecovery(current){
     reset(){cancel();recovering=false;delay=3000}
   };
 }
-function disconnect(s,again){
+function disconnect(s,again,preserve=again){
   if(s!==ws)return;
   ++generation;
   listRequests?.reset();
-  win.leave(true);ws=null;online=false;
+  if(preserve&&win.transport)win.transport(false);
+  else win.leave(true);
+  ws=null;online=false;
   clearInterval(ping);clearTimeout(retry);
   s?.close();
   $('#permission').hidden=true;
   $('#link span:last-child').textContent='离线';$('#link').classList.remove('live');
   if(last&&session)status(last);
-  if(again&&!document.hidden){note('连接已断开，正在重连…');retry=setTimeout(recover,400)}
+  if(again&&!document.hidden){note('连接已断开，正在重连…');retryControl()}
 }
 function connect(){
   if(document.hidden||ws)return;
@@ -190,12 +196,17 @@ function connect(){
   listRequests=listRecovery(()=>current()&&stoppedSession!==identity.csrf);
   let overflow=false,lastErrorAt=0;
   received=Date.now();
+  s.onroutechange=()=>{
+    if(!current())return;
+    received=Date.now();
+    win.transport(false);win.transport(true);
+    $('#link span:last-child').textContent=route()||'已连接';
+  };
   s.onmessage=e=>{
     if(!current())return;
     received=Date.now();
     const m=JSON.parse(e.data);
-    // The minimal overflow envelope has no status or permission evidence.
-    // Drop all pixels and targets but keep listening for a complete list.
+    // A failed catalog refresh does not change the active target.
     if(m.type==='list'&&m.note==='error'&&!m.status&&stoppedSession!==session.csrf){
       // Clear once per failure episode. A manual refresh still gets its
       // result immediately even if duplicate errors are being coalesced.
@@ -203,7 +214,7 @@ function connect(){
       const now=Date.now();
       if(overflow&&now-lastErrorAt<5000&&!$('#refresh').hasAttribute('aria-busy'))return;
       lastErrorAt=now;
-      if(!overflow)win.leave(true);
+      if(!overflow&&!win.mediaSessions)win.leave(true);
       $('#permission').hidden=true;
       overflow=true;
       const readOnly=session.write===false;
@@ -232,6 +243,7 @@ function connect(){
     // immediately, including the account controls rendered below.
     if(m.type==='list'&&m.note==='readonly'){
       session.write=false;
+      win.leave(true);
       if(!m.status&&last)status(last);
     }
     if(m.status){
@@ -241,6 +253,7 @@ function connect(){
       if(!online&&last&&!checking&&!stopped)note('连接已恢复');
       if(!online&&!stopped&&!$('#screen').hidden&&m.note==='unknown')win.refresh();
       online=true;
+      retryCount=0;
       $('#link span:last-child').textContent=route()||'已连接';
       $('#link').classList.add('live');
       status(m.status);
@@ -275,6 +288,7 @@ function connect(){
       checking=false;
       $('#permission').hidden=true;
       win.message(m);
+      if(allowed)win.transport?.(true);
       $('#permission').hidden=!allowed||!m.windows.length;
       $('#permission').textContent=allowed&&m.windows.length?'可控制':'';
       return;
@@ -288,7 +302,7 @@ function connect(){
     if(s!==ws||document.hidden)return;
     const elapsed=Date.now()-opened;
     if(online&&Date.now()-received>=3500&&s.recoverDirect?.()){received=Date.now();return}
-    if(Date.now()-received>=5000||(!online&&elapsed>=8000))return disconnect(s,true);
+    if(Date.now()-received>=11000||(!online&&elapsed>=11000))return disconnect(s,true);
     if(!online&&!requested&&elapsed>=3000&&s.readyState===1){
       requested=true;
       note('正在重新读取电脑窗口…',true);
@@ -313,8 +327,8 @@ async function recover(){
   }catch(e){
     if(epoch!==generation)return;
     note(failure(e),!!e.terminal);
-    if(!e.terminal)retry=setTimeout(recover,1500);
-    else {session=null;sessionWanted=false;$('#link span:last-child').textContent='离线'}
+    if(!e.terminal)retryControl();
+    else {win.leave(true);session=null;sessionWanted=false;$('#link span:last-child').textContent='离线'}
   }
 }
 $('#retry').onclick=()=>{

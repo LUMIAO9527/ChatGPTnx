@@ -46,15 +46,15 @@ function fixture(){
       if(m.type==='list'){state.rows=m.windows.length;state.hint=m.note||'';env.finishList('')}
     }};
   const env={$,socket,ws:null,online:false,session:{csrf:'view-1',write:true},last:null,
-    document:{hidden:false},win:view,route:()=>'',status(){},note(){},clearInterval(){},ping:null,retry:null,
+    document:{hidden:false},win:view,route:()=>'',directLabel:()=>'',status(){},note(){},clearInterval(){},ping:null,retry:null,
     page:$('#screen'),refresh:$('#refresh'),choices:[],Date:{now:()=>now},
     clearTimeout:k=>jobs.delete(k),setTimeout(fn,ms){jobs.set(++id,{fn,at:now+ms});return id}};
   // Only list handling, manual refresh and teardown run. Transport, view and time are in memory.
   runInNewContext([
     cut(app,'function command(data)','const win=windows'),
     cut(ui,'  const reasons=','  // Keep pointer'),
-    cut(app,'let generation=','  let sent=0;')+'}',
-    cut(app,'function hide(){','addEventListener(\'pagehide\''),
+    cut(app,'let generation=','  const opened=')+'}',
+    cut(app,'function hide(event){','addEventListener(\'pagehide\''),
     'connect()'
   ].join('\n'),env,{timeout:500});
   function advance(ms){

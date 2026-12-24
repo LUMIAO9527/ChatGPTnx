@@ -8,6 +8,8 @@ use crate::remote_input::{Event, Held};
 const ANNEX_PROTOCOL: &str = "annexb-v1";
 const ANNEX_CODEC: &str = "avc1.42401F";
 const MAX_PHONE_PAYLOAD: usize = 262_144 - 16;
+// Leave room for the logical media version added by the capture worker.
+const PHONE_VERSION_HEADER: usize = 32;
 
 #[cfg(windows)]
 mod baseline;
@@ -72,6 +74,38 @@ pub(super) fn phone_packet((frame, source): (Frame, [i64; 2])) -> io::Result<Fra
     encode_phone_packet(frame, source, None)
 }
 
+pub(super) fn bind_packet(mut frame: Frame, media_epoch: u64) -> io::Result<Frame> {
+    if media_epoch == 0 {
+        return Ok(frame);
+    }
+    let len = u32::from_be_bytes(
+        frame
+            .payload
+            .get(..4)
+            .ok_or(ErrorKind::InvalidData)?
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let header = frame
+        .payload
+        .get(4..4 + len)
+        .ok_or(ErrorKind::InvalidData)?;
+    let mut meta = Json::parse_bytes(header).map_err(io::Error::other)?;
+    meta.set("media_epoch", Json::Int(media_epoch as i64));
+    let meta = meta.to_bytes().map_err(io::Error::other)?;
+    let payload = frame.payload.split_off(4 + len);
+    if 4 + meta.len() + payload.len() > MAX_PHONE_PAYLOAD {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    frame.payload.clear();
+    frame
+        .payload
+        .extend_from_slice(&(meta.len() as u32).to_be_bytes());
+    frame.payload.extend_from_slice(&meta);
+    frame.payload.extend_from_slice(&payload);
+    Ok(frame)
+}
+
 fn encode_phone_packet(
     mut frame: Frame,
     size: [i64; 2],
@@ -107,7 +141,7 @@ fn encode_phone_packet(
     }
     let meta = meta.to_bytes().map_err(io::Error::other)?;
     let len = 4 + meta.len() + frame.payload.len();
-    if len > MAX_PHONE_PAYLOAD {
+    if len > MAX_PHONE_PAYLOAD - PHONE_VERSION_HEADER {
         return Err(ErrorKind::InvalidData.into());
     }
     let mut packet = Vec::with_capacity(len);

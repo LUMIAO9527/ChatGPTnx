@@ -345,7 +345,7 @@ impl WgcSource {
 }
 
 pub fn verify_window(target: WindowId) -> io::Result<()> {
-    if Desktop::entry(target.hwnd).is_some_and(|entry| entry.id == target) {
+    if Desktop::identity(target.hwnd)? == target {
         Ok(())
     } else {
         Err(io::Error::new(

@@ -1,6 +1,6 @@
 use std::io::{self, ErrorKind};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -17,7 +17,7 @@ pub(crate) use phone::annex_offered;
 #[cfg(windows)]
 use phone::annex_packet;
 pub use phone::AnnexMode;
-use phone::{phone_button, phone_events, phone_packet};
+use phone::{bind_packet, phone_button, phone_events, phone_packet};
 
 pub(crate) struct ChannelLease(Mutex<bool>);
 
@@ -73,6 +73,7 @@ struct Request {
     phone: bool,
     annex: Option<AnnexMode>,
     tier: Tier,
+    media_epoch: u64,
 }
 struct Captured {
     proof: Proof,
@@ -121,18 +122,21 @@ impl Worker {
                         }
                         let pipeline = pipeline.as_mut().ok_or(ErrorKind::NotConnected)?;
                         if let Some(mode) = request.annex {
-                            return pipeline.annex(
-                                request.proof,
-                                request.now,
-                                request.idr || reopen,
-                                request.tier,
-                                mode,
-                            );
+                            return pipeline
+                                .annex(
+                                    request.proof,
+                                    request.now,
+                                    request.idr || reopen,
+                                    request.tier,
+                                    mode,
+                                )
+                                .and_then(|frame| bind_packet(frame, request.media_epoch));
                         }
                         if request.phone {
                             return pipeline
                                 .jpeg(request.proof, request.now, request.tier)
-                                .and_then(phone_packet);
+                                .and_then(phone_packet)
+                                .and_then(|frame| bind_packet(frame, request.media_epoch));
                         }
                         pipeline.frame(
                             request.proof,
@@ -198,6 +202,16 @@ struct Active {
     sequence: u64,
     request: u64,
     gesture: Option<String>,
+    media_epoch: u64,
+    discarded_through: u64,
+    input_paused: Option<&'static str>,
+}
+
+struct Selection {
+    epoch: u64,
+    request_id: String,
+    target: String,
+    reply: Json,
 }
 
 #[derive(Clone)]
@@ -215,6 +229,9 @@ struct State {
     control: Option<(String, Arc<ChannelLease>)>,
     frames: Option<Arc<ChannelLease>>,
     active: Option<Active>,
+    selection: Option<Selection>,
+    target_gone: Option<u64>,
+    selected_window: Option<(String, WindowId)>,
     clock: Instant,
     health: EncoderHealth<()>,
     pause: Arc<AtomicBool>,
@@ -244,6 +261,47 @@ impl State {
         } else {
             self.media.revoke();
         }
+    }
+
+    fn rebind(
+        &mut self,
+        window: WindowId,
+        proof: Proof,
+        now: u64,
+        phone: bool,
+        annex: Option<AnnexMode>,
+        ordered: bool,
+        media_epoch: u64,
+    ) {
+        self.target_gone = None;
+        self.selected_window = self
+            .control
+            .as_ref()
+            .map(|(owner, _)| (owner.clone(), window));
+        self.health.reset(&());
+        self.active = Some(Active {
+            window,
+            proof,
+            ordered,
+            phone,
+            annex,
+            media_epoch,
+            prior: Default::default(),
+            draining: false,
+            sent_at: None,
+            written: false,
+            next_at: now,
+            tier: Tier::Medium,
+            delivered: None,
+            presented: None,
+            lease: None,
+            next_lease: 0,
+            sequence: 0,
+            request: 0,
+            gesture: None,
+            discarded_through: 0,
+            input_paused: None,
+        });
     }
 
     fn now(&self) -> u64 {
@@ -294,6 +352,9 @@ impl State {
         let active = self.active.as_mut().ok_or(denied)?;
         let kind = message.str_at("type").ok_or(ErrorKind::InvalidData)?;
         let epoch = active.proof.session_epoch;
+        if active.media_epoch != 0 && number(message, "media_epoch")? != active.media_epoch {
+            return Err(denied.into());
+        }
         let window = window_id(active.window);
         let owns_lease = active
             .lease
@@ -306,6 +367,21 @@ impl State {
             ("generation", Json::Int(epoch as i64)),
             ("masked", Json::Bool(false)),
         ]);
+        if active.media_epoch != 0 {
+            receipt.set("media_epoch", Json::Int(active.media_epoch as i64));
+        }
+        if kind == "releaseTargetInput"
+            && active.media_epoch != 0
+            && number(message, "epoch")? == epoch
+        {
+            active.lease = None;
+            active.gesture = None;
+            self.media.release_input()?;
+            receipt.set("type", Json::from("released"));
+            receipt.set("left", Json::Bool(false));
+            receipt.set("state", Json::from("VIEWING"));
+            return Ok(receipt);
+        }
         if kind == "release" && owns_lease {
             let released = self.media.release_input();
             active.lease = None;
@@ -334,8 +410,13 @@ impl State {
             }
             let seq = number(message, "frameId")?;
             if kind == "acquire" && active.lease.is_none() {
+                if active.media_epoch != 0 {
+                    receipt.set("claim_id", Json::Int(number(message, "claim_id")? as i64));
+                }
                 if ![
-                    active.delivered.filter(|_| active.written),
+                    active
+                        .delivered
+                        .filter(|_| active.written && active.media_epoch == 0),
                     active.presented,
                 ]
                 .into_iter()
@@ -357,6 +438,7 @@ impl State {
                     return Ok(receipt);
                 }
                 active.next_lease += 1;
+                active.input_paused = None;
                 active.lease = Some(format!("{epoch}-{}", active.next_lease));
                 active.sequence = 0;
                 receipt.set("type", Json::from("acquired"));
@@ -451,19 +533,48 @@ impl State {
     }
 
     fn check_deadline(&mut self, now: u64) -> io::Result<()> {
-        if self
-            .active
-            .as_ref()
-            .and_then(|active| active.prior.front().map(|entry| entry.2).or(active.sent_at))
-            .is_some_and(|sent| now.saturating_sub(sent) >= 1_500_000)
-        {
-            self.stop();
-            if let Some(frames) = self.frames.take() {
-                frames.revoke();
+        let Some(active) = &mut self.active else {
+            return Ok(());
+        };
+        let oldest = active.prior.front().map(|entry| entry.2).or(active.sent_at);
+        if oldest.is_some_and(|sent| now.saturating_sub(sent) >= 1_500_000) {
+            if !active.phone {
+                self.stop();
+                if let Some(frames) = self.frames.take() {
+                    frames.revoke();
+                }
+                return Err(ErrorKind::TimedOut.into());
             }
-            return Err(ErrorKind::TimedOut.into());
+            self.drop_pending_media(now);
+            self.pause_input("stale_frame");
         }
         Ok(())
+    }
+
+    fn drop_pending_media(&mut self, now: u64) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        active.discarded_through = active.proof.seq.saturating_sub(1);
+        active.prior.clear();
+        active.sent_at = None;
+        active.delivered = None;
+        active.written = false;
+        active.draining = false;
+        active.tier = Tier::Low;
+        active.next_at = now + 125_000;
+        self.media.discard_pending();
+    }
+
+    fn pause_input(&mut self, reason: &'static str) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        if active.lease.take().is_some() {
+            active.input_paused = Some(reason);
+            active.gesture = None;
+            let _ = self.media.release_input();
+        }
     }
 
     fn pump(&mut self, now: u64) -> io::Result<()> {
@@ -508,12 +619,32 @@ impl State {
                         }
                         // The worker has dropped the old frame pool. Reopen
                         // this exact window and start a new reference chain.
+                        Err(error)
+                            if active.media_epoch != 0 && error.kind() == ErrorKind::NotFound =>
+                        {
+                            self.target_gone = Some(active.media_epoch);
+                            self.stop();
+                            return Ok(());
+                        }
                         Err(error) if active.phone && error.kind() == ErrorKind::Interrupted => {
-                            self.media.discard_queued();
+                            let (window, annex, ordered, media_epoch) = (
+                                active.window,
+                                active.annex,
+                                active.ordered,
+                                active.media_epoch,
+                            );
+                            let proof = self.media.attach(window, now)?;
+                            self.rebind(window, proof, now, true, annex, ordered, media_epoch);
+                            return Ok(());
                         }
                         Err(_) if annex.is_some() => {
                             active.annex = None;
                             self.media.discard_queued();
+                        }
+                        Err(_) if active.media_epoch != 0 => {
+                            self.health.failed((), now);
+                            self.drop_pending_media(now);
+                            return Ok(());
                         }
                         Err(error) => {
                             self.health.failed((), now);
@@ -565,6 +696,7 @@ impl State {
                     phone: active.phone,
                     annex: active.annex.filter(|_| active.presented.is_some()),
                     tier: active.tier,
+                    media_epoch: active.media_epoch,
                 })
                 .map_err(io::Error::other)?;
             self.waiting = true;
@@ -620,6 +752,9 @@ impl MediaChannels {
                 control: None,
                 frames: None,
                 active: None,
+                selection: None,
+                target_gone: None,
+                selected_window: None,
                 clock: Instant::now(),
                 health: EncoderHealth::default(),
                 pause,
@@ -655,6 +790,9 @@ impl MediaChannels {
         let mut state = self.lock();
         state.revoke_channels();
         state.stop();
+        state.selected_window = None;
+        state.selection = None;
+        state.target_gone = None;
     }
 
     #[cfg(test)]
@@ -701,6 +839,7 @@ impl MediaChannels {
             hub: self.clone(),
             frames: frames.lease.clone(),
             proof,
+            completion: None,
         };
         (control, frames, permit)
     }
@@ -765,6 +904,15 @@ impl MediaChannels {
                 frames.revoke();
             }
             state.stop();
+            state.selection = None;
+            state.target_gone = None;
+            if state
+                .selected_window
+                .as_ref()
+                .is_some_and(|(owner, _)| owner != id)
+            {
+                state.selected_window = None;
+            }
             state.control = Some((id.into(), lease.clone()));
         } else {
             if !state
@@ -792,22 +940,66 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
+    pub(crate) fn attach_phone(
+        &self,
+        hello: &Json,
+        annex: Option<AnnexMode>,
+        ordered: bool,
+    ) -> io::Result<Proof> {
+        let media_epoch = match hello.get("media_epoch") {
+            Some(_) => media_epoch(hello)?,
+            None => 0,
+        };
+        self.attach_target(
+            hello.str_at("windowId").ok_or(ErrorKind::InvalidData)?,
+            true,
+            annex,
+            ordered,
+            media_epoch,
+        )
+    }
+
     pub(crate) fn attach(
         &self,
         id: &str,
         phone: bool,
         annex: Option<AnnexMode>,
     ) -> io::Result<Proof> {
-        let target = self
+        self.attach_target(id, phone, annex, false, 0)
+    }
+
+    fn attach_target(
+        &self,
+        id: &str,
+        phone: bool,
+        annex: Option<AnnexMode>,
+        ordered: bool,
+        media_epoch: u64,
+    ) -> io::Result<Proof> {
+        let listed = self
             .hub
-            .windows()?
+            .windows()
+            .unwrap_or_default()
             .into_iter()
             .find(|entry| window_id(entry.id) == id)
-            .ok_or(ErrorKind::NotFound)?
-            .id;
+            .map(|entry| entry.id);
         let mut state = self.hub.lock();
         if !self.lease.live() || self.control || !state.permitted() {
             return Err(ErrorKind::PermissionDenied.into());
+        }
+        let target = listed
+            .or_else(|| {
+                let (_, previous) = state.selected_window.as_ref()?;
+                (media_epoch != 0 && window_id(*previous) == id).then_some(*previous)
+            })
+            .ok_or(ErrorKind::NotFound)?;
+        if media_epoch != 0
+            && state
+                .selection
+                .as_ref()
+                .is_some_and(|s| media_epoch <= s.epoch)
+        {
+            return Err(ErrorKind::InvalidData.into());
         }
         if state.worker.is_none() {
             state.worker = Some(Worker::start(state.backend.clone())?);
@@ -824,27 +1016,81 @@ impl Connection {
         } else {
             state.media.attach(target, now)?
         };
-        state.active = Some(Active {
-            window: target,
-            proof,
-            ordered: false,
-            prior: Default::default(),
-            draining: false,
-            sent_at: None,
-            written: false,
-            next_at: now,
-            tier: Tier::Medium,
-            phone,
-            annex,
-            delivered: None,
-            presented: None,
-            lease: None,
-            next_lease: 0,
-            sequence: 0,
-            request: 0,
-            gesture: None,
-        });
+        state.rebind(target, proof, now, phone, annex, ordered, media_epoch);
         Ok(proof)
+    }
+
+    fn select_target(&self, message: &Json) -> io::Result<Option<Json>> {
+        let epoch = media_epoch(message)?;
+        let request_id = message
+            .str_at("request_id")
+            .filter(|id| !id.is_empty() && id.len() <= 64)
+            .ok_or(ErrorKind::InvalidData)?;
+        let id = message.str_at("windowId").ok_or(ErrorKind::InvalidData)?;
+        let listed = self
+            .hub
+            .windows()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|entry| window_id(entry.id) == id);
+        let mut state = self.hub.lock();
+        if !state
+            .control
+            .as_ref()
+            .is_some_and(|(_, lease)| Arc::ptr_eq(lease, &self.lease))
+            || !state.permitted()
+        {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        if let Some(previous) = &state.selection {
+            if epoch <= previous.epoch {
+                return Ok((epoch == previous.epoch
+                    && request_id == previous.request_id
+                    && id == previous.target)
+                    .then(|| previous.reply.clone()));
+            }
+        }
+        let Some(active) = &mut state.active else {
+            // No producer is bound yet. The client can retry this exact request.
+            return Ok(None);
+        };
+        if active.media_epoch == 0 || epoch <= active.media_epoch {
+            return Ok(None);
+        }
+        let (annex, ordered) = (active.annex, active.ordered);
+        active.lease = None;
+        active.gesture = None;
+        let mut reply = Json::object([
+            ("type", Json::from("targetSelected")),
+            ("media_epoch", Json::Int(epoch as i64)),
+            ("request_id", Json::from(request_id)),
+            ("windowId", Json::from(id)),
+        ]);
+        let now = state.now();
+        match (state.media.release_input(), listed) {
+            (Ok(()), Some(target)) => match state.media.attach(target.id, now) {
+                Ok(proof) => {
+                    state.rebind(target.id, proof, now, true, annex, ordered, epoch);
+                    reply.set("epoch", Json::Int(proof.session_epoch as i64));
+                }
+                Err(_) => {
+                    state.stop();
+                    reply.set("error", Json::from("capture_unavailable"));
+                }
+            },
+            (Ok(()), None) => reply.set("error", Json::from("target_unavailable")),
+            (Err(_), _) => {
+                state.stop();
+                reply.set("error", Json::from("cleanup_pending"));
+            }
+        };
+        state.selection = Some(Selection {
+            epoch,
+            request_id: request_id.into(),
+            target: id.into(),
+            reply: reply.clone(),
+        });
+        Ok(Some(reply))
     }
 
     fn command(&self, message: &Json) -> io::Result<bool> {
@@ -895,7 +1141,8 @@ impl Connection {
         Ok(true)
     }
 
-    pub(crate) fn ordered_frames(&self) -> io::Result<()> {
+    #[cfg(test)]
+    fn ordered_frames(&self) -> io::Result<()> {
         let mut state = self.hub.lock();
         if self.control
             || !state
@@ -916,8 +1163,39 @@ impl Connection {
 
     pub(crate) fn reply(&self, message: &Json) -> io::Result<Option<Json>> {
         let kind = message.str_at("type").unwrap_or("");
+        if self.control && kind == "selectTarget" {
+            return self.select_target(message);
+        }
         if self.control && matches!(kind, "ping" | "windows" | "hideWindows") {
-            return Ok(Some(response("pong")));
+            let mut reply = response("pong");
+            let mut state = self.hub.lock();
+            if !self.lease.live() {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            if state.paused() || !(state.desktop_available)() {
+                state.stop();
+                state.selected_window = None;
+                reply.set("mediaProtected", Json::Bool(true));
+            } else if let Some(epoch) = state.target_gone {
+                reply.set("targetGone", Json::Int(epoch as i64));
+            } else {
+                if state
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.media_epoch != 0 && active.lease.is_some())
+                    && state.media.acquire_input(true).is_err()
+                {
+                    state.pause_input("focus_lost");
+                }
+                if let Some(active) = &state.active {
+                    if let Some(reason) = active.input_paused {
+                        reply.set("inputPaused", reason.into());
+                        reply.set("media_epoch", Json::Int(active.media_epoch as i64));
+                        reply.set("epoch", Json::Int(active.proof.session_epoch as i64));
+                    }
+                }
+            }
+            return Ok(Some(reply));
         }
         if !self.control && kind == "attach" {
             if self
@@ -955,7 +1233,21 @@ impl Connection {
             }
             let now = state.now();
             state.check_deadline(now)?;
-            let active = state.active.as_mut().ok_or(ErrorKind::NotConnected)?;
+            let Some(active) = state.active.as_mut() else {
+                return Ok(None);
+            };
+            let ack = number(message, "ack")?;
+            if active.media_epoch != 0
+                && (number(message, "media_epoch")? != active.media_epoch
+                    || number(message, "epoch")? != active.proof.session_epoch)
+            {
+                return Ok(None);
+            }
+            if ack <= active.discarded_through
+                || active.presented.is_some_and(|(proof, _)| ack <= proof.seq)
+            {
+                return Ok(None);
+            }
             if !active.phone
                 || active.ordered != self.control
                 || (active.ordered
@@ -979,9 +1271,7 @@ impl Connection {
                 )
             };
             let action = message.str_at("video");
-            if number(message, "ack")? != proof.seq
-                || !matches!(action, None | Some("idr" | "jpeg"))
-            {
+            if ack != proof.seq || !matches!(action, None | Some("idr" | "jpeg")) {
                 return Err(ErrorKind::InvalidData.into());
             }
             let lag = (now.saturating_sub(sent) / 1000) as u32;
@@ -1014,7 +1304,14 @@ impl Connection {
         if self.control {
             let mut state = self.hub.lock();
             if self.lease.live() && kind == "leave" {
+                if let Some(active) = &state.active {
+                    if active.media_epoch != 0 && media_epoch(message)? < active.media_epoch {
+                        return Ok(None);
+                    }
+                }
                 state.stop();
+                state.selected_window = None;
+                state.target_gone = None;
                 if let Some(frames) = state.frames.take() {
                     frames.revoke();
                 }
@@ -1047,7 +1344,9 @@ impl Connection {
         }
         let result = (|| {
             state.pump(now)?;
-            let active = state.active.as_ref().ok_or(ErrorKind::NotConnected)?;
+            let Some(active) = state.active.as_ref() else {
+                return Ok(());
+            };
             if active.draining || (active.sent_at.is_some() && !active.written) {
                 return Ok(());
             }
@@ -1073,6 +1372,7 @@ impl Connection {
                         hub: self.hub.clone(),
                         frames: self.lease.clone(),
                         proof,
+                        completion: None,
                     },
                 )?;
                 if let Some(sent) = active.sent_at {
@@ -1100,7 +1400,10 @@ impl Connection {
             })
             .and_then(|()| {
                 if let Some((payload, permit)) = packet {
-                    permit.write(|| crate::mobile_ws::send_media(stream, &payload))?;
+                    match permit.write(|| crate::mobile_ws::send_media(stream, &payload)) {
+                        Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                        result => result?,
+                    }
                 }
                 Ok(())
             });
@@ -1121,9 +1424,37 @@ pub(crate) struct DeliveryPermit {
     hub: MediaChannels,
     frames: Arc<ChannelLease>,
     proof: Proof,
+    completion: Option<Arc<AtomicU8>>,
+}
+
+#[derive(Default)]
+pub(crate) struct FrameWrite(Arc<AtomicU8>);
+
+impl FrameWrite {
+    // None while waiting, Some(true) only after the encrypted bytes were sent.
+    pub(crate) fn result(&self) -> Option<bool> {
+        match self.0.load(Ordering::Acquire) {
+            0 => None,
+            result => Some(result == 1),
+        }
+    }
+}
+
+impl Drop for DeliveryPermit {
+    fn drop(&mut self) {
+        if let Some(completion) = &self.completion {
+            let _ = completion.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
 }
 
 impl DeliveryPermit {
+    pub(crate) fn track(&mut self) -> FrameWrite {
+        let result = FrameWrite::default();
+        self.completion = Some(result.0.clone());
+        result
+    }
+
     pub(crate) fn write(self, send: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         let mut state = self.hub.lock();
         if state.paused()
@@ -1132,16 +1463,25 @@ impl DeliveryPermit {
                 .frames
                 .as_ref()
                 .is_some_and(|frames| Arc::ptr_eq(frames, &self.frames))
-            || !state
-                .active
-                .as_ref()
-                .and_then(|active| active.delivered)
-                .is_some_and(|(proof, _)| proof == self.proof)
         {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        let now = state.now();
-        state.check_deadline(now)?;
+        if !state
+            .active
+            .as_ref()
+            .and_then(|active| active.delivered)
+            .is_some_and(|(proof, _)| proof == self.proof)
+        {
+            if state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.media_epoch != 0)
+                || state.target_gone.is_some()
+            {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         let (_, control) = state.control.as_ref().ok_or(ErrorKind::PermissionDenied)?;
         // Hold topology, epoch and both channel authorizations through the write.
         control.while_live(|| {
@@ -1159,7 +1499,16 @@ impl DeliveryPermit {
                     .checked_sub(sampled)
                     .is_none_or(|age| age > crate::remote_media::MAX_AGE_US)
                 {
-                    return Err(ErrorKind::TimedOut.into());
+                    return Err(if state
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.media_epoch != 0)
+                    {
+                        ErrorKind::Interrupted
+                    } else {
+                        ErrorKind::TimedOut
+                    }
+                    .into());
                 }
                 send()
             })
@@ -1168,6 +1517,9 @@ impl DeliveryPermit {
         let active = state.active.as_mut().ok_or(ErrorKind::NotConnected)?;
         active.written = true;
         active.sent_at = Some(sent);
+        if let Some(completion) = &self.completion {
+            completion.store(1, Ordering::Release);
+        }
         Ok(())
     }
 }
@@ -1207,6 +1559,14 @@ pub(crate) fn window_id(window: WindowId) -> String {
 
 fn response(kind: &str) -> Json {
     Json::object([("type", Json::from(kind))])
+}
+
+fn media_epoch(value: &Json) -> io::Result<u64> {
+    let epoch = number(value, "media_epoch")?;
+    if !(1..=9_007_199_254_740_991).contains(&epoch) {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(epoch)
 }
 
 fn number(value: &Json, name: &str) -> io::Result<u64> {
@@ -1432,14 +1792,18 @@ mod tests {
         pid: 2,
         created_filetime: 3,
     };
+    const SECOND: WindowId = WindowId { hwnd: 5, ..WINDOW };
 
     struct Fixture;
     impl MediaBackend for Fixture {
         fn windows(&self) -> io::Result<Vec<WindowEntry>> {
-            Ok(vec![WindowEntry {
-                id: WINDOW,
-                title: "isolated fixture".into(),
-            }])
+            Ok([WINDOW, SECOND]
+                .into_iter()
+                .map(|id| WindowEntry {
+                    id,
+                    title: "isolated fixture".into(),
+                })
+                .collect())
         }
 
         fn open(&self, _: WindowId) -> io::Result<Box<dyn CapturePipeline>> {
@@ -1474,6 +1838,7 @@ mod tests {
             hub: hub.clone(),
             frames: frames.lease.clone(),
             proof,
+            completion: None,
         };
         (control, frames, permit)
     }
@@ -1712,14 +2077,189 @@ mod tests {
     }
 
     #[test]
-    fn late_ack_retires_stream_even_without_media_pump() {
+    fn late_ack_throttles_capture_without_retiring_viewer() {
         let hub = MediaChannels::new(Fixture, Fixture);
-        let (_control, frames, permit) = channels(&hub);
+        let (control, frames, permit) = channels(&hub);
         permit.write(|| Ok(())).unwrap();
-        hub.lock().clock -= std::time::Duration::from_secs(2);
+        {
+            let mut state = hub.lock();
+            state.clock -= std::time::Duration::from_secs(2);
+            state.active.as_mut().unwrap().proof.seq = 2;
+        }
         let ack = Json::object([("ack", Json::Int(1))]);
-        assert_eq!(frames.reply(&ack).unwrap_err().kind(), ErrorKind::TimedOut);
-        assert!(!frames.lease.live());
-        assert!(hub.lock().active.is_none());
+        assert!(frames.reply(&ack).unwrap().is_none());
+        let state = hub.lock();
+        let active = state.active.as_ref().unwrap();
+        assert_eq!(active.tier, Tier::Low);
+        assert!(!active.written && active.sent_at.is_none());
+        assert!(control.lease.live() && frames.lease.live());
+    }
+
+    fn select(epoch: i64, target: WindowId, request_id: &str) -> Json {
+        Json::object([
+            ("type", "selectTarget".into()),
+            ("request_id", request_id.into()),
+            ("windowId", window_id(target).into()),
+            ("media_epoch", Json::Int(epoch)),
+        ])
+    }
+
+    #[test]
+    fn versioned_switch_is_idempotent_and_keeps_both_carriers() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, frames, mut old) = channels(&hub);
+        {
+            let mut state = hub.lock();
+            let active = state.active.as_mut().unwrap();
+            active.media_epoch = 1;
+            active.lease = Some("old".into());
+            active.gesture = Some("drag".into());
+        }
+        let write = old.track();
+        let change = select(2, SECOND, "switch");
+        let reply = control.reply(&change).unwrap().unwrap();
+        assert_eq!(reply.str_at("request_id"), Some("switch"));
+        assert_eq!(reply.int_at("media_epoch"), Some(2));
+        assert_eq!(control.reply(&change).unwrap(), Some(reply));
+        assert!(control
+            .reply(&select(2, WINDOW, "same-version"))
+            .unwrap()
+            .is_none());
+        assert!(control
+            .reply(&select(1, WINDOW, "delayed"))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            old.write(|| panic!("old pixels reached the carrier"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Interrupted
+        );
+        assert_eq!(write.result(), Some(false));
+        let state = hub.lock();
+        let active = state.active.as_ref().unwrap();
+        assert_eq!(active.window, SECOND);
+        assert!(active.lease.is_none() && active.gesture.is_none() && active.presented.is_none());
+        assert!(control.lease.live() && frames.lease.live());
+    }
+
+    #[test]
+    fn route_replacement_retains_target_and_requires_new_presented_frame() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, frames, _) = channels(&hub);
+        hub.lock().active.as_mut().unwrap().media_epoch = 1;
+        control.reply(&select(2, SECOND, "switch")).unwrap();
+        let stale = hub.lock().active.as_ref().unwrap().proof;
+        drop(frames);
+        let frames = hub
+            .connect("fixture", Arc::new(ChannelLease::new()), false)
+            .unwrap();
+        let proof = frames
+            .attach_phone(&select(3, SECOND, "restore"), None, true)
+            .unwrap();
+        assert!(proof.session_epoch > stale.session_epoch);
+        let ack = Json::object([
+            ("type", "painted".into()),
+            ("windowId", window_id(SECOND).into()),
+            ("media_epoch", Json::Int(2)),
+            ("epoch", Json::Int(stale.session_epoch as i64)),
+            ("ack", Json::Int(1)),
+        ]);
+        assert!(control.reply(&ack).unwrap().is_none());
+        let epoch = Json::Int(proof.session_epoch as i64);
+        let acquire = Json::object([
+            ("type", "acquire".into()),
+            ("windowId", window_id(SECOND).into()),
+            ("media_epoch", Json::Int(3)),
+            ("epoch", epoch.clone()),
+            ("generation", epoch.clone()),
+            ("protection", epoch),
+            ("frameId", Json::Int(1)),
+            ("claim_id", Json::Int(8)),
+        ]);
+        {
+            let mut state = hub.lock();
+            let now = state.now();
+            let active = state.active.as_mut().unwrap();
+            active.written = true;
+            active.delivered = Some((proof, now));
+        }
+        let receipt = control.reply(&acquire).unwrap().unwrap();
+        assert_eq!(receipt.str_at("error"), Some("stale_frame"));
+        assert_eq!(receipt.int_at("claim_id"), Some(8));
+        assert!(control.lease.live() && frames.lease.live());
+    }
+
+    #[test]
+    fn protected_desktop_invalidates_queued_pixels_and_active_input() {
+        let locked = Arc::new(AtomicBool::new(false));
+        let gate = locked.clone();
+        let hub = MediaChannels::with_gates(Fixture, Fixture, Arc::default(), move || {
+            !gate.load(Ordering::Acquire)
+        });
+        let (control, _frames, permit) = hub.test_hold(&[Held::Key(27)]);
+        hub.lock().active.as_mut().unwrap().media_epoch = 1;
+        locked.store(true, Ordering::Release);
+        assert_eq!(
+            permit
+                .write(|| panic!("locked pixels reached the carrier"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        let pong = control
+            .reply(&Json::object([("type", "ping".into())]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(pong.bool_at("mediaProtected"), Some(true));
+        let state = hub.lock();
+        assert!(state.active.is_none() && !state.media.active());
+    }
+
+    #[test]
+    fn capture_resize_rebinds_in_place_but_target_destruction_is_reported() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, frames, _) = channels(&hub);
+        {
+            let mut state = hub.lock();
+            let active = state.active.as_mut().unwrap();
+            active.media_epoch = 1;
+            active.lease = Some("before-resize".into());
+            let old = active.proof;
+            let (requests, _receive) = mpsc::sync_channel(1);
+            let (output, captured) = mpsc::sync_channel(1);
+            state.worker = Some(Worker {
+                requests,
+                frames: captured,
+            });
+            output
+                .send(Captured {
+                    proof: old,
+                    annex: None,
+                    result: Err(ErrorKind::Interrupted.into()),
+                })
+                .unwrap();
+            let now = state.now();
+            state.pump(now).unwrap();
+            let active = state.active.as_ref().unwrap();
+            assert_eq!(active.window, WINDOW);
+            assert_eq!(active.media_epoch, 1);
+            assert!(active.proof.session_epoch > old.session_epoch && active.lease.is_none());
+            output
+                .send(Captured {
+                    proof: active.proof,
+                    annex: None,
+                    result: Err(ErrorKind::NotFound.into()),
+                })
+                .unwrap();
+            state.pump(now).unwrap();
+            assert!(state.active.is_none());
+        }
+        let pong = control
+            .reply(&Json::object([("type", "ping".into())]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(pong.int_at("targetGone"), Some(1));
+        assert!(control.lease.live() && frames.lease.live());
     }
 }

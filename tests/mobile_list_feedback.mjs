@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 // Evaluate only the list event handler, with local view spies. No startup,
 // transport, credentials, browser, real timers or application actions.
 const source=readFileSync(new URL('../src/ui/remote-mobile/app.js',import.meta.url),'utf8').replaceAll('\r\n','\n');
-const start=source.indexOf('  let overflow='),end=source.indexOf('  let sent=0;',start);
+const start=source.indexOf('  let overflow='),end=source.indexOf('  const opened=',start);
 assert.ok(start>0&&end>start);
 console.log('app.js LF SHA-256',createHash('sha256').update(source).digest('hex'));
 const large={type:'list',note:'error',stopped:true,windows:[]};

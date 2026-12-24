@@ -86,7 +86,7 @@ impl Peer {
                         return false;
                     };
                     if message.str_at("op") == Some("beat") {
-                        self.until = Instant::now() + Duration::from_secs(4);
+                        self.until = Instant::now() + Duration::from_secs(11);
                     } else {
                         self.inbox.push_back(message)
                     }
@@ -142,12 +142,21 @@ impl Peer {
         }
         let parts = data.chunks(14000);
         let n = parts.len();
+        let available = self
+            .channel
+            .and_then(|id| self.rtc.channel(id))
+            .is_some_and(|mut ch| {
+                ch.buffered_amount().saturating_add(data.len() + n * 7) < 768 * 1024
+            });
+        if !available {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
         for (i, part) in parts.enumerate() {
             let mut packet = vec![0, i as u8, n as u8];
             packet.extend_from_slice(&id.to_be_bytes());
             packet.extend_from_slice(part);
             self.write(&packet)
-                .map_err(|_| std::io::ErrorKind::WouldBlock)?;
+                .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
         }
         Ok(())
     }
@@ -185,9 +194,9 @@ impl<C: super::Counters> super::Client<C> {
         // No replay of outstanding input. An existing frame socket is retired
         // and reopened on the ordered data channel with a new frame proof.
         let slot = control.slot.clone();
+        peer.write(br#"{"op":"ready"}"#).ok()?;
         let control = self.channels.remove(&id)?;
         self.channels.retain(|_, c| c.control || c.slot != slot);
-        peer.write(br#"{"op":"ready"}"#).ok()?;
         self.transferred = Some(id);
         Some(Session {
             origin: self.origin.clone(),
@@ -202,6 +211,11 @@ impl<C: super::Counters> super::Client<C> {
     }
 }
 impl Session {
+    pub(crate) fn revoke(&mut self) {
+        let _ = self.peer.write(br#"{"type":"revoked"}"#);
+        self.peer.poll();
+    }
+
     pub(crate) fn matches_reconnect(&self, origin: &str, host: &str) -> bool {
         self.origin == origin && self.host == host && self.control.auth.live()
     }
@@ -214,6 +228,7 @@ impl Session {
         routes: Routes,
     ) -> Result<(), ()> {
         if !self.control.auth.live() {
+            self.revoke();
             return Err(());
         }
         if let Some(mut backup) = self.standby.take() {
@@ -221,11 +236,12 @@ impl Session {
                 if let Some(take) = backup.inbox.pop_front() {
                     if take.str_at("op") == Some("take") && self.control.auth.verify(&take) {
                         // Never replay gestures or queued input across a route change.
-                        self.frames = None;
                         backup.inbox.clear();
-                        backup.write(br#"{"op":"switched"}"#)?;
-                        self.peer = backup;
-                        self.retiring = None;
+                        if backup.write(br#"{"op":"switched"}"#).is_ok() {
+                            self.frames = None;
+                            self.peer = backup;
+                            self.retiring = None;
+                        }
                     }
                 } else {
                     self.standby = Some(backup)
@@ -323,29 +339,29 @@ impl Session {
                     self.last = id;
                     self.frames = None;
                     let data = body.ok_or(())?;
-                    let auth = mobile
-                        .direct_frames(&self.control.auth, &self.control.slot, now)
-                        .ok_or(())?;
+                    let Some(auth) =
+                        mobile.direct_frames(&self.control.auth, &self.control.slot, now)
+                    else {
+                        self.closed(id)?;
+                        continue;
+                    };
                     if !auth.verify(data) {
                         return Err(());
                     }
-                    let frames = auth
-                        .connect(mobile.media().as_ref(), false)
-                        .map_err(|_| ())?
-                        .ok_or(())?;
+                    let Ok(Some(frames)) = auth.connect(mobile.media().as_ref(), false) else {
+                        self.closed(id)?;
+                        continue;
+                    };
                     if frames
-                        .attach(
-                            data.str_at("windowId").ok_or(())?,
-                            true,
+                        .attach_phone(
+                            data,
                             crate::remote_media_channel::annex_offered(data),
+                            data.str_at("paintOrder") == Some("control-v1"),
                         )
                         .is_err()
                     {
                         self.closed(id)?;
                         continue;
-                    }
-                    if data.str_at("paintOrder") == Some("control-v1") {
-                        frames.ordered_frames().map_err(|_| ())?
                     }
                     self.frames = Some((id, frames));
                 }
@@ -376,9 +392,14 @@ impl Session {
                 return self.closed(id);
             }
             if let Some((data, permit)) = queued {
-                permit
-                    .write(|| self.peer.frame(id, &data))
-                    .map_err(|_| ())?;
+                if let Err(error) = permit.write(|| self.peer.frame(id, &data)) {
+                    if !matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) {
+                        return self.closed(id);
+                    }
+                }
             }
         }
         Ok(())

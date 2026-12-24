@@ -132,6 +132,9 @@ export async function request(path, data, csrf, challenge) {
 // The relay authenticates the SDP fingerprints. Move the control lease only
 // after the desktop confirms the transfer on the ordered DTLS channel.
 let live,cloudFrames,retryAt=0,nextLane='wifi';
+const lowPriority=type=>['painted','framePing'].includes(type);
+const releases=type=>['leave','release','releaseTargetInput','mouse_up'].includes(type);
+const input=body=>body&&!releases(body.type)&&(body.leaseId||['acquire','resume'].includes(body.type));
 export function directRequest(path,body,csrf){
   return live?.request(path,body,csrf);
 }
@@ -141,7 +144,7 @@ export function directLabel(){
 function negotiate(control,csrf,retire,fail){
   const pending=new Map();
   let taking=false,peer,dc,timer,beat,closed=false,lane,frame,serial=0,parts=[];
-  let backup,probeTimer,changing=false,leaving=false;
+  let backup,probeTimer,changing=false,leaving;
   function clearBackup(){
     clearTimeout(probeTimer);
     const old=backup;backup=null;
@@ -175,8 +178,9 @@ function negotiate(control,csrf,retire,fail){
           old?.close();
           wire(pc,ch);
           beat=setInterval(()=>send({op:'beat'}),900);
-          if(leaving)send({op:'control',body:{type:'leave'}});
+          if(leaving)send({op:'control',body:leaving});
           frame?.close();
+          control.onroutechange?.();
           send({op:'control',body:{type:'windows'}});
           later();
         }
@@ -218,11 +222,14 @@ function negotiate(control,csrf,retire,fail){
     timer=setTimeout(()=>start(lane==='wifi'?'private':'wifi'),lane==='wifi'?300:20000);
   }
   function send(msg){
-    if(changing)return;
+    if(changing)return false;
     try{
-      if(dc?.readyState!=='open'||dc.bufferedAmount>65536)throw Error();
+      if(dc?.readyState!=='open')throw Error();
+      if(dc.bufferedAmount>65536&&(lowPriority(msg.body?.type)||input(msg.body)))return false;
+      if(dc.bufferedAmount>1024*1024)throw Error();
       dc.send(JSON.stringify(msg));
-    }catch{retry()}
+      return true;
+    }catch{retry();return false}
   }
   function receive(bytes){
     if(bytes[0]!==0){
@@ -233,6 +240,7 @@ function negotiate(control,csrf,retire,fail){
         taking=false;live=api;
         retire();probe();
         cloudFrames?.close();
+        control.onroutechange?.();
         send({op:'control',body:{type:'windows'}});
       }else if(live===api){
         if(m.op==='standby'){
@@ -244,7 +252,7 @@ function negotiate(control,csrf,retire,fail){
         }else if(m.op==='result'){pending.get(m.id)?.finish(m)}
         else if(m.op==='closed'){if(frame?.id===m.id)frame.close()}
         else {
-          if(m.type==='released'&&m.left)leaving=false;
+          if(m.type==='released'&&m.left)leaving=null;
           control.onmessage?.({data});
         }
       }
@@ -307,8 +315,8 @@ function negotiate(control,csrf,retire,fail){
     },
     command(value){
       const body=JSON.parse(value);
-      if(body.type==='leave')leaving=true;
-      send({op:'control',body});
+      if(body.type==='leave')leaving=body;
+      return send({op:'control',body});
     },
     request(path,body,csrf){
       if(pending.size>=4)return Promise.reject(Error('请求过多'));
@@ -368,7 +376,7 @@ export function channel(path) {
     client.close();
     client.onerror?.();
   };
-  let direct,csrf,retired=false,waitingLeave=false;
+  let direct,csrf,retired=false,waitingLeave;
   const client = {
     readyState: 0,
     recoverDirect(){return retired&&direct?.recover()},
@@ -378,22 +386,28 @@ export function channel(path) {
       ws.close();
     },
     send(value) {
-      if(client.readyState!==1)return;
-      if(retired){direct.command(value);return}
-      if(path==='control'&&JSON.parse(value).type==='leave')waitingLeave=true;
-      if(direct?.taking&&ws.readyState!==1)return;
-      if(path==='control'&&tx===0&&!csrf)csrf=JSON.parse(value).csrf;
-      if (++pending > 8) return fail();
+      if(client.readyState!==1)return false;
+      if(retired)return direct.command(value);
+      const body=JSON.parse(value),type=body.type;
+      if(path==='control'&&type==='leave')waitingLeave=value;
+      if(direct?.taking&&ws.readyState!==1)return false;
+      if(path==='control'&&tx===0&&!csrf)csrf=body.csrf;
+      if((lowPriority(type)||input(body))&&(pending>=4||ws.bufferedAmount>65536))return false;
+      if(pending>=24&&!releases(type))return false;
+      if(pending>=32||ws.bufferedAmount>1024*1024){fail();return false}
+      pending++;
       const at = Date.now();
       out = out
         .then(async () => {
-          const b = await crypt('up|' + context, tx++, utf.encode(value), 'encrypt');
-          pending--;
-          if (client.readyState !== 1||retired) return;
-          if (Date.now() - at > 1500 || ws.bufferedAmount > 65536) return fail();
-          ws.send(b);
+          try{
+            if(client.readyState!==1||retired)return;
+            if(lowPriority(type)&&(Date.now()-at>1500||ws.bufferedAmount>65536))return;
+            const b=await crypt('up|' + context, tx++, utf.encode(value), 'encrypt');
+            if(client.readyState===1&&!retired)ws.send(b);
+          }finally{pending--}
         })
         .catch(fail);
+      return true;
     },
   };
   ws.onclose = () => {
@@ -424,13 +438,13 @@ export function channel(path) {
         if(client.readyState!==1||retired)return;
         if(path==='control'){
           const m=JSON.parse(text.decode(b));
-          if(m.type==='released'&&m.left)waitingLeave=false;
+          if(m.type==='released'&&m.left)waitingLeave=null;
           if(m.type==='direct-answer'){direct?.answer(m);return}
           if(m.directControl===false&&direct){direct.close();direct=null}
           if(m.directControl&&csrf&&!direct){
             direct=negotiate(client,csrf,()=>{
               retired=true;ws.close();
-              if(waitingLeave)direct.command('{"type":"leave"}');
+              if(waitingLeave)direct.command(waitingLeave);
             },fail);
           }
         }

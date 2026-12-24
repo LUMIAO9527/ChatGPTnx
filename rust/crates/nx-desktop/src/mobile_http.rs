@@ -309,6 +309,7 @@ pub(crate) fn control_list(mobile: &mut Mobile, desktop: &mut impl Desktop, now:
 }
 
 pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>) {
+    list.set("mediaSessions", Json::Bool(media.is_some()));
     if let Some(windows) = media.and_then(|media| media.windows().ok()) {
         let windows = windows
             .into_iter()
@@ -405,12 +406,21 @@ impl Channel {
         let control = self.initial.is_some();
         let connection = self.auth.connect(self.media.as_ref(), control)?;
         if let Some(channel) = connection.as_ref().filter(|_| !control) {
-            let window = hello
-                .as_ref()
-                .and_then(|value| value.str_at("windowId"))
-                .ok_or(io::ErrorKind::InvalidData)?;
-            let phone = hello.as_ref().and_then(|value| value.str_at("video")) != Some("nx-proto");
-            channel.attach(window, phone, None)?;
+            let hello = hello.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+            if hello.str_at("video") == Some("nx-proto") {
+                channel.attach(
+                    hello.str_at("windowId").ok_or(io::ErrorKind::InvalidData)?,
+                    false,
+                    None,
+                )?;
+            } else {
+                channel.attach_phone(
+                    hello,
+                    None,
+                    hello.get("media_epoch").is_some()
+                        && hello.str_at("paintOrder") == Some("control-v1"),
+                )?;
+            }
             stream.set_write_timeout(Some(Duration::from_millis(50)))?;
         }
         let mut initial = self.initial;
@@ -434,7 +444,7 @@ impl Channel {
             if expired.is_none() && now >= ping_at {
                 counter = counter.wrapping_add(1);
                 send(stream, 9, &counter.to_be_bytes(), false)?;
-                expired = Some(now + Duration::from_secs(4));
+                expired = Some(now + Duration::from_secs(10));
             }
             if let Some(channel) = &connection {
                 if !control && !self.auth.live() {

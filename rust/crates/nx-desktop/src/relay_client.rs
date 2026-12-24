@@ -363,6 +363,15 @@ impl<C: Counters> Client<C> {
             let Some(connection) = &channel.connection else {
                 continue;
             };
+            if let Some(pending) = &channel.frame_write {
+                match pending.result() {
+                    Some(written) => {
+                        channel.tx += u64::from(written);
+                        channel.frame_write = None;
+                    }
+                    None => continue,
+                }
+            }
             let slot = self
                 .slots
                 .get(&channel.slot)
@@ -389,11 +398,12 @@ impl<C: Counters> Client<C> {
                     .is_err()
             {
                 closed.push(id);
-            } else if let Some((record, permit)) = queued {
-                if send(record, Some(permit)).is_ok() {
-                    channel.tx += 1;
-                } else {
-                    closed.push(id);
+            } else if let Some((record, mut permit)) = queued {
+                channel.frame_write = Some(permit.track());
+                if let Err(error) = send(record, Some(permit)) {
+                    if error.kind() != io::ErrorKind::WouldBlock {
+                        closed.push(id);
+                    }
                 }
             }
         }
@@ -497,6 +507,7 @@ impl<C: Counters> Client<C> {
                 rx: 0,
                 tx: 0,
                 deadline: Instant::now() + Duration::from_secs(4),
+                frame_write: None,
             },
         );
         Ok(if let Some(attach) = attach {
@@ -565,15 +576,12 @@ impl<C: Counters> Client<C> {
             } else {
                 if let Some(connection) = &channel.connection {
                     connection
-                        .attach(
-                            message.str_at("windowId").ok_or(Rejected)?,
-                            true,
+                        .attach_phone(
+                            &message,
                             crate::remote_media_channel::annex_offered(&message),
+                            message.str_at("paintOrder") == Some("control-v1"),
                         )
                         .map_err(|_| Rejected)?;
-                    if message.str_at("paintOrder") == Some("control-v1") {
-                        connection.ordered_frames().map_err(|_| Rejected)?;
-                    }
                 }
                 None
             }
@@ -632,7 +640,7 @@ impl<C: Counters> Client<C> {
             return Err(Rejected);
         };
         channel.rx += 1;
-        channel.deadline = Instant::now() + Duration::from_secs(6);
+        channel.deadline = Instant::now() + Duration::from_secs(12);
         let Some(mut reply) = reply else {
             return Ok(None);
         };
@@ -656,6 +664,7 @@ fn data_record(id: i64, payload: String) -> Json {
 }
 
 struct RelayChannel {
+    frame_write: Option<crate::remote_media_channel::FrameWrite>,
     auth: ChannelAuth,
     connection: Option<crate::remote_media_channel::Connection>,
     slot: String,

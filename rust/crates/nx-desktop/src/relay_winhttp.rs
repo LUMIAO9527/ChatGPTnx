@@ -503,11 +503,12 @@ pub(crate) fn write_frames(
             Ok(frame) => {
                 // Lock order is carrier, route, media topology and channel leases.
                 // Expiry is checked under all these locks immediately before send.
-                if carrier
+                if let Err(error) = carrier
                     .while_live(|| route.while_live(|| frame.permit.write(|| send(&frame.raw))))
-                    .is_err()
                 {
-                    break;
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        break;
+                    }
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,

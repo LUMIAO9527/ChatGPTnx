@@ -24,8 +24,8 @@ with sync_playwright() as pw:
  const {windows}=await import('./window.js?v=__NXV__');
  const {channel,negotiate,directLabel}=await import('./relay.js?v=__NXV__');
  document.querySelector('#screen').hidden=false;
- window.report=[];window.dirs=[];window.label=directLabel;
- const list={type:'list',supported:true,windows:[{id:'test',title:'test',label:'test',kind:'window'}]};
+ window.report=[];window.dirs=[];window.label=directLabel;window.attachments=[];
+ const list={type:'list',supported:true,mediaSessions:true,windows:[{id:'test',title:'test',label:'test',kind:'window'}]};
  const deliver=(ch,m)=>queueMicrotask(()=>ch.onmessage({data:new TextEncoder().encode(JSON.stringify(m)).buffer}));
  window.RTCPeerConnection=class{
    createDataChannel(){
@@ -33,6 +33,7 @@ with sync_playwright() as pw:
      const m=JSON.parse(s);
      if(m.op==='beat')return;
      report.push(m.op==='control'?m.body.type:m.op);
+     if(m.op==='open')attachments.push(m.body);
      if(m.op==='take')deliver(ch,{op:ch===dirs[0]?'ready':'switched'});
      if(m.op==='standby')deliver(ch,{op:'standby',id:m.id,sdp:'ok'});
      if(m.body?.type==='windows')deliver(ch,list);
@@ -48,13 +49,19 @@ with sync_playwright() as pw:
  const command=m=>api.command(JSON.stringify(m));
  const win=windows((path,hello)=>{const f=channel(path);f.onopen=()=>f.send(JSON.stringify({...hello,csrf:'fixture'}));return f},command,()=>{},()=>{command({type:'windows'});return true},()=>report.push('forced reconnect'));
  win.bind({hostName:'test',csrf:'fixture',write:true,capabilities:{}});
- const api=negotiate({readyState:1,send:s=>api.answer({lane:JSON.parse(s).lane,sdp:'ok'}),onmessage:e=>win.message(JSON.parse(e.data))},'fixture',()=>{},()=>report.push('fail'));
+ const api=negotiate({readyState:1,send:s=>api.answer({lane:JSON.parse(s).lane,sdp:'ok'}),
+   onmessage:e=>win.message(JSON.parse(e.data)),
+   onroutechange:()=>{win.transport(false);win.transport(true)}
+ },'fixture',()=>{},()=>report.push('fail'));
  }""")
  page.wait_for_function('dirs.length===2 && document.querySelector("[data-target=test]")',timeout=3500)
  page.evaluate("document.querySelector('[data-target=test]').click()")
- page.wait_for_timeout(200)
+ page.wait_for_function('attachments.length===1')
  page.evaluate('dirs[0].onclose()')
- page.wait_for_timeout(4200)
+ page.wait_for_function('attachments.length===2',timeout=4200)
  print(page.evaluate('[report,label()]'))
- assert page.evaluate("report.filter(x=>x==='open').length===2&&!report.includes('forced reconnect')&&label()==='私网直连'")
+ assert page.evaluate("""attachments.every(m=>m.windowId==='test') &&
+   attachments[1].media_epoch>attachments[0].media_epoch &&
+   !report.includes('forced reconnect') && !report.includes('leave') &&
+   document.querySelector('#keyboard').disabled && label()==='私网直连'""")
  browser.close()

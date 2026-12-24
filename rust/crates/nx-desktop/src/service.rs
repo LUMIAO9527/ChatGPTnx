@@ -2256,7 +2256,9 @@ impl Service {
                 .map(|ip| (ip, 0x64400000, crate::mobile_adapters::mask(10)));
         }
         if let Some(mut session) = self.direct_session.take() {
-            if unlocked && !identity_changed && session.poll(mobile, self, now, routes).is_ok() {
+            if !unlocked || identity_changed {
+                session.revoke();
+            } else if session.poll(mobile, self, now, routes).is_ok() {
                 self.direct_session = Some(session)
             }
         }
