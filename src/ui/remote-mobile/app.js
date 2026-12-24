@@ -62,9 +62,9 @@ $('#theme').onclick=()=>{
   syncTheme();
 };
 let session,ws,online=false,writing=false,switching=false,retry,ping,last,billingTimer;
-async function api(path,data){
+async function api(path,data,signal){
   const epoch=generation;
-  try{return await fetchApi(path,data)}
+  try{return await fetchApi(path,data,signal)}
   catch(e){
     // A 403 can arrive before the control channel closes. Never let an
     // old request tear down a newer authenticated connection.
@@ -76,18 +76,18 @@ async function api(path,data){
     throw e;
   }
 }
-async function fetchApi(path,data){
+async function fetchApi(path,data,signal){
   if(relay){
     const epoch=generation;
     if(session&&online&&['status','resume/toggle'].includes(path)){
       const local=directRequest(path,data,session.csrf);
       if(local)return local;
     }
-    const challenge=data&&path!=='pair'?(await request('session')).challenge:null;
+    const challenge=data&&path!=='pair'?(await request('session',undefined,undefined,undefined,signal)).challenge:null;
     if(challenge&&(epoch!==generation||!online))throw Error('已断开连接');
-    return request(path,data,session?.csrf,challenge);
+    return request(path,data,session?.csrf,challenge,signal);
   }
-  const r=await fetch('/v2/'+path,{redirect:'error',cache:'no-store',method:data?'POST':'GET',
+  const r=await fetch('/v2/'+path,{redirect:'error',cache:'no-store',method:data?'POST':'GET',signal,
     headers:data?{'Content-Type':'application/json','X-NX-CSRF':session?.csrf||''}:{},body:data?JSON.stringify(data):undefined});
   if(r.status===503)throw Object.assign(Error('电脑离线'),{status:503});
   if(r.status===403)throw authorizationError(await r.json().catch(()=>null),path);
@@ -139,7 +139,11 @@ function requestWindows(){
   command({type:'windows'});
   return true;
 }
-const win=windows(socket,command,note,requestWindows,()=>disconnect(ws,true));
+const win=windows(socket,command,note,requestWindows,()=>disconnect(ws,true),
+  (body,signal,owner)=>{
+    if(!online||!session?.write||session.csrf!==owner)throw Error('电脑连接已中断');
+    return api('files/upload',body,signal);
+  });
 surface();
 function tab(show){
   $('#viewHubHome').classList.toggle('hidden',!show);
@@ -204,6 +208,7 @@ function listRecovery(current){
 }
 function disconnect(s,again,preserve=again){
   if(s!==ws)return;
+  win.stopFiles();
   ++generation;
   listRequests?.reset();
   if(preserve&&win.transport)win.transport(false);

@@ -19,7 +19,7 @@ LEGACY = {
     ],
 }
 SESSION = {'route': 'wifi', 'csrf': 'fixture', 'write': True, 'hostName': '工作电脑',
-           'capabilities': {'customKeys': True, 'extendedKeys': True, 'sustainedMouse': True}}
+           'capabilities': {'customKeys': True, 'extendedKeys': True, 'sustainedMouse': True, 'fileUpload': True}}
 CURRENT = {'id': 'current', 'name': '工作账号', 'plan': 'Plus',
            'windows': [{'label': '5h', 'remaining': 78}, {'label': '周', 'remaining': 62}]}
 CATALOG = {
@@ -121,8 +121,8 @@ def files(page):
         {'name': '原始资料与项目讨论要点及其附录-2026-12-25.txt', 'mimeType': 'text/plain', 'buffer': bytes(136_192)},
     ])
     expect(page.locator('.file-row')).to_have_count(2)
-    expect(page.locator('#fileStatus')).to_have_text('当前电脑端不支持文件收发')
-    expect(page.locator('#sendFiles')).to_be_disabled()
+    expect(page.locator('#fileStatus')).to_be_hidden()
+    expect(page.locator('#sendFiles')).to_be_enabled()
 
 
 def screenshot(page, name, theme):
@@ -132,6 +132,8 @@ def screenshot(page, name, theme):
 def visual(browser, theme):
     context, page, errors = setup(browser, theme)
     layout(page, theme)
+    expect(page.locator('.brand-mark')).to_have_text('Nx')
+    expect(page.locator('.qs-identity .qs-plan')).to_have_text('Plus')
     screenshot(page, '01-home', theme)
     stage(page)
     layout(page, theme)
@@ -140,12 +142,12 @@ def visual(browser, theme):
     page.get_by_role('button', name='Ctrl', exact=True).tap()
     page.get_by_role('button', name='Shift', exact=True).tap()
     page.locator('#combo').select_option('P')
+    expect(page.locator('#shortcutPreview')).to_have_text('Ctrl + Shift + P')
     layout(page, theme)
     screenshot(page, '03-shortcuts-sheet', theme)
     page.locator('#dismiss').tap()
     files(page)
     layout(page, theme)
-    screenshot(page, '04-file-sheet', theme)
     page.locator('.file-row button').first.tap()
     expect(page.locator('.file-row')).to_have_count(1)
     page.locator('#cancelFiles').tap()
@@ -211,7 +213,7 @@ def main():
             visual(browser, theme)
         shortcuts_and_quality(browser)
         browser.close()
-    print('Phase 4 Chrome: 10 screenshots, themes, narrow layouts, targets, shortcut migration and editing, file staging, and three presets passed')
+    print('Phase 4 Chrome: 8 layout screenshots, themes, narrow layouts, targets, shortcut migration and editing, file staging, and three presets passed')
 
 
 if __name__ == '__main__':

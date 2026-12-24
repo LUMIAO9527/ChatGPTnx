@@ -15,8 +15,12 @@ struct FixtureDesktop {
     resume: bool,
     mismatch: bool,
     provider_refreshes: usize,
+    inbox: Option<std::path::PathBuf>,
 }
 impl Desktop for FixtureDesktop {
+    fn file_inbox(&self) -> Option<std::path::PathBuf> {
+        self.inbox.clone()
+    }
     fn snapshot(&mut self) -> Json {
         Json::parse(&format!(
             r#"{{"current":"alpha@example.invalid","accounts":[{{"email":"alpha@example.invalid","alias":"private@example.invalid","plan":"plus","windows":[{{"duration_mins":300,"used":20,"resets_at":1000}}]}},{{"email":"beta@example.invalid"}}],"settings":{{"task_continuation":{}}}}}"#,
@@ -873,7 +877,7 @@ mod relay {
             let target = format!("/h/{}/{}{}", self.host, self.slot.name(), path);
             let post = matches!(
                 path,
-                "/v2/pair" | "/v2/accounts/switch" | "/v2/resume/toggle"
+                "/v2/pair" | "/v2/accounts/switch" | "/v2/resume/toggle" | "/v2/files/upload"
             );
             let mut extra = String::new();
             if !self.cookie.is_empty() {
@@ -975,6 +979,42 @@ mod relay {
                 });
             (code, decoded)
         }
+
+        fn upload(&mut self, phone: &mut Phone<'_>, mut seq: u64, content: &[u8]) {
+            let id = "ba7816bf8f01cfea414140de5dae2223";
+            for body in [
+                Json::object([
+                    ("action", "start".into()),
+                    ("id", id.into()),
+                    ("name", "relay.bin".into()),
+                    ("size", (content.len() as i64).into()),
+                ]),
+                Json::object([
+                    ("action", "chunk".into()),
+                    ("id", id.into()),
+                    ("bytes", encode(content).into()),
+                    ("offset", 0.into()),
+                ]),
+                Json::object([("action", "finish".into()), ("id", id.into())]),
+            ] {
+                let (code, session) = self.call(
+                    phone,
+                    "/v2/session",
+                    seq,
+                    payload(Json::parse("{}").unwrap(), None, None),
+                );
+                assert_eq!(code, 200);
+                let (code, result) = self.call(
+                    phone,
+                    "/v2/files/upload",
+                    seq + 1,
+                    payload(body, session.str_at("csrf"), session.str_at("challenge")),
+                );
+                assert_eq!(code, 200);
+                assert_eq!(result.bool_at("ok"), Some(true), "{result:?}");
+                seq += 2;
+            }
+        }
     }
 
     #[test]
@@ -1052,7 +1092,10 @@ mod relay {
         let rescan = std::env::var("NX_FIXTURE_RESCAN").ok();
         let mut state = appliance();
         state.load_devices(&root, 101).unwrap();
-        let mut desktop = FixtureDesktop::default();
+        let mut desktop = FixtureDesktop {
+            inbox: Some(root.join("手机收件箱")),
+            ..FixtureDesktop::default()
+        };
         let mut fresh = env("NX_FIXTURE_FRESH") == "1";
         let mut connected = false;
         let mut rescanned = false;
@@ -1137,17 +1180,22 @@ mod relay {
         listener.set_nonblocking(true).unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let mut state = appliance();
-        let mut desktop = FixtureDesktop::default();
+        let mut desktop = FixtureDesktop {
+            inbox: Some(root.join("手机收件箱")),
+            ..FixtureDesktop::default()
+        };
         let ticket = state.issue(Mode::Wifi, &origin, None, 101).unwrap();
         println!("fixture-origin {origin}");
         println!("fixture-ticket {ticket}");
         let end = Instant::now() + Duration::from_secs(60);
         let mut rescanned = false;
         while Instant::now() < end {
+            let now = 161 - end.saturating_duration_since(Instant::now()).as_secs();
+            state.observe("fixture", now);
             if !rescanned && root.join("rescan").is_file() {
                 rescanned = true;
                 revoke_fixture_device(&mut state);
-                let next = state.issue(Mode::Wifi, &origin, None, 101).unwrap();
+                let next = state.issue(Mode::Wifi, &origin, None, now).unwrap();
                 println!("fixture-rescan {next}");
             }
             match listener.accept() {
@@ -1168,10 +1216,10 @@ mod relay {
                             origin: &origin,
                             peer: &peer.ip().to_string(),
                         },
-                        101,
+                        now,
                     );
-                    if let Some(row) = state.pending(101).as_array().unwrap().first() {
-                        assert!(state.decide(row.str_at("id").unwrap(), true, true, 101));
+                    if let Some(row) = state.pending(now).as_array().unwrap().first() {
+                        assert!(state.decide(row.str_at("id").unwrap(), true, true, now));
                     }
                     std::thread::spawn(move || {
                         let _ = response.serve(stream, Mode::Wifi);
@@ -1243,11 +1291,15 @@ mod relay {
             .issue(Mode::Relay, ORIGIN, Some(names[0].clone()), 100)
             .unwrap();
         client.unlocked(true, &mut state);
+        let inbox = dir.0.join("inbox");
         let mut carrier = Host {
             client,
             wire,
             state,
-            desktop: FixtureDesktop::default(),
+            desktop: FixtureDesktop {
+                inbox: Some(inbox.clone()),
+                ..FixtureDesktop::default()
+            },
         };
         let mut phone = Phone {
             addr,
@@ -1426,6 +1478,16 @@ mod relay {
                     .0,
                 200
             );
+            if restart {
+                let content = [0xa5; 24 * 1024];
+                carrier.upload(&mut phone, seq + 3, &content);
+                let stored = fs::read(inbox.join("relay.bin")).unwrap();
+                assert_eq!(
+                    nx_vault::sha256::sha256(&stored),
+                    nx_vault::sha256::sha256(&content)
+                );
+                assert_eq!(fs::read_dir(&inbox).unwrap().count(), 1);
+            }
             relay.shutdown();
             carrier.client.disconnect(&mut carrier.state);
         }

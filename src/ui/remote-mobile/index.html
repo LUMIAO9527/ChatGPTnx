@@ -96,7 +96,7 @@
     <header class="hub-head">
       <button id="view" class="icon-button" aria-label="返回总览" hidden><i data-icon="back"></i></button>
       <div class="hub-brand">
-        <span class="brand-mark" aria-hidden="true">nx</span>
+        <span class="brand-mark" aria-hidden="true">Nx</span>
         <div class="brand-copy">
           <div class="device-title-row"><strong>ChatGPTnx</strong></div>
           <span id="link"><span class="dot"></span><span>连接中</span></span>
@@ -161,7 +161,10 @@
         <div id="keyRows"></div>
       </div>
       <span id="inputUpdate" role="status" hidden>直输停用，请更新电脑端</span>
-      <div id="quickBar" class="quick-bar" hidden><div id="keys" aria-label="快捷键"></div></div>
+      <div id="quickBar" class="quick-bar" hidden>
+        <div class="quick-rail"><div id="keys" aria-label="快捷键"></div></div>
+        <button class="icon-button" id="manageShortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-label="管理快捷键"><i data-icon="edit"></i></button>
+      </div>
       <nav id="bar" aria-label="远控工具">
         <button class="dock-btn" id="keyboard" aria-label="键盘" aria-expanded="false" aria-controls="kbdSheet"><i data-icon="keyboard"></i><span>键盘</span></button>
         <button class="dock-btn" id="touchMode" aria-label="切换触控模式" aria-pressed="false"><i data-icon="trackpad"></i><span>触控板</span></button>
@@ -185,11 +188,11 @@
             <button type="button" aria-pressed="false">Ctrl</button><button type="button" aria-pressed="false">Alt</button><button type="button" aria-pressed="false">Shift</button><button type="button" aria-pressed="false">Win</button>
           </div>
           <div class="shortcut-fields">
-            <select id="combo" aria-label="主键"></select>
+            <div class="select-control"><select id="combo" aria-label="主键"></select><i data-icon="down"></i></div>
             <input id="shortcutName" maxlength="24" aria-label="名称" placeholder="名称（可选）">
           </div>
           <input hidden id="phrase" maxlength="100" aria-label="快捷短语" placeholder="快捷短语">
-          <div class="form-actions"><button type="button" id="clearShortcut" hidden>取消编辑</button><button class="btn-brand" id="saveShortcut">添加</button></div>
+          <div class="form-actions"><output id="shortcutPreview" aria-label="组合预览"></output><button type="button" id="clearShortcut" hidden>取消编辑</button><button class="btn-brand" id="saveShortcut">添加</button></div>
           <p class="inline-error" id="shortcutStatus" role="status" hidden></p>
         </form>
         <div id="items" class="shortcut-list"></div>
@@ -205,6 +208,14 @@
           <button id="chooseFiles"><i data-icon="file"></i><span>选择文件</span><i data-icon="add"></i></button>
           <div id="selectedFiles"></div>
         </div>
+        <div id="fileProgressPanel" class="inner-surface upload-progress" hidden>
+          <div class="file-progress-label"><span id="fileCurrentLabel" class="file-name"></span><small id="fileCurrentSize"></small></div>
+          <progress id="fileCurrent" aria-label="当前文件进度" value="0"></progress>
+          <div class="file-progress-label"><span>总体进度</span><small id="fileTotalSize"></small></div>
+          <progress id="fileTotal" aria-label="总体进度" value="0"></progress>
+        </div>
+        <div id="savedFiles"></div>
+        <small id="fileLocation"></small>
         <p id="fileStatus" role="status" hidden></p>
         <div class="form-actions">
           <button id="cancelFiles" hidden>取消</button>

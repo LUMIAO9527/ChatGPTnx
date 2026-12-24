@@ -4,7 +4,7 @@ FILES = ('index.html','tokens.css','mobile.css','app.js','relay.js','control.js'
 
 # Reviewed source pin shared with tools/nx-relay/server.mjs. The delivery
 # version and SRI are derived later and cannot detect truncated source files.
-SOURCE_SHA256 = 'aaa6e2057f5050ad7fea90380e1b77ca5093d2b6c395980bf8d90b2ced39c182'
+SOURCE_SHA256 = '631ea08848e77abdc5b8951647238d8485a7a053e36b826dedc451cad0d9d746'
 
 
 def source_digest(files):

@@ -175,8 +175,10 @@ export function render(s,write,post,refresh){
     panel.append(card);
     if(overview){
       const compact=el('glass-panel quota-strip'),row=el('qs-top'),bars=el('qs-bars');
-      row.append(el('qs-avatar',Array.from(a?.name||'—')[0]),el('qs-name',a?.name||'暂无账号'));
-      if(a?.plan)row.append(el('qs-plan',a.plan));
+      const identity=el('qs-identity');
+      identity.append(el('qs-name',a?.name||'暂无账号'));
+      if(a?.plan)identity.append(el('qs-plan',a.plan));
+      row.append(el('qs-avatar',Array.from(a?.name||'—')[0]),identity);
       row.append(button('qs-switch','切号',()=>$('#home').click()));
       for(const label of ['5h','周']){
         const w=a?.windows?.find(item=>item.label===label);

@@ -50,7 +50,7 @@ function loadAssets(folder, reviewed, pin) {
     const bytes = assets.get(name).toString('latin1').replaceAll('\r\n', '\n');
     source.update(name + '\0').update(bytes, 'latin1').update('\0');
   }
-  const complete = reviewed ? source.digest('hex') === 'aaa6e2057f5050ad7fea90380e1b77ca5093d2b6c395980bf8d90b2ced39c182' : source.digest('hex') === pin;
+  const complete = reviewed ? source.digest('hex') === '631ea08848e77abdc5b8951647238d8485a7a053e36b826dedc451cad0d9d746' : source.digest('hex') === pin;
   // One digest per asset generation. The page asks for `?v=` and gets its own
   // build injected here, so a phone cannot keep executing stale modules.
   const version = createHash('sha256')
@@ -329,18 +329,19 @@ async function request(req, res) {
     const post = req.method === 'POST';
     check(
       post
-        ? ['v2/pair', 'v2/accounts/switch', 'v2/resume/toggle', 'v2/providers/refresh'].includes(path)
+        ? ['v2/pair', 'v2/accounts/switch', 'v2/resume/toggle', 'v2/providers/refresh', 'v2/files/upload'].includes(path)
         : req.method === 'GET' && ['v2/session', 'v2/status'].includes(path),
     );
     let box = req.headers['x-nx-box'];
     if (post) {
-      if (Number(req.headers['content-length']) > 12288) return reply(res, 413, '');
+      const limit = path === 'v2/files/upload' ? 34 * 1024 : 12288;
+      if (Number(req.headers['content-length']) > limit) return reply(res, 413, '');
       check(req.headers['content-type'] === 'application/octet-stream');
       let n = 0;
       const chunks = [];
       for await (const chunk of req) {
         n += chunk.length;
-        if (n > 12288) return reply(res, 413, '');
+        if (n > limit) return reply(res, 413, '');
         chunks.push(chunk);
       }
       box = Buffer.concat(chunks).toString('base64url');

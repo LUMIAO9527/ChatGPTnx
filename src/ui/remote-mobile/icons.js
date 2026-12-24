@@ -22,7 +22,8 @@ const paths = {
   full: '<path d="M9 4H6a2 2 0 0 0-2 2v3m11-5h3a2 2 0 0 1 2 2v3M4 15v3a2 2 0 0 0 2 2h3m11-5v3a2 2 0 0 1-2 2h-3"/>',
   voice: '<rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1m-7 8v3m-4 0h8"/>',
   edit: '<path d="m14 5 5 5M4 20l4-.7L20 7l-4-4L4.7 15Z"/>',
-  play: '<path d="m9 5 10 7-10 7Z" transform="translate(-1 0)"/>',
+  play: '<path d="M8.5 5.8a.8.8 0 0 1 1.2-.7l9.2 6.2a.8.8 0 0 1 0 1.4l-9.2 6.2a.8.8 0 0 1-1.2-.7Z"/>',
+  check: '<path d="m5 12 4 4L19 6"/>',
 };
 
 export function icon(name) {

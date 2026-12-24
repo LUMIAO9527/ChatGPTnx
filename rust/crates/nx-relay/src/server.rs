@@ -1192,7 +1192,11 @@ fn handle_http(
     let route_ok = if post {
         matches!(
             info.path.as_str(),
-            "v2/pair" | "v2/accounts/switch" | "v2/resume/toggle" | "v2/providers/refresh"
+            "v2/pair"
+                | "v2/accounts/switch"
+                | "v2/resume/toggle"
+                | "v2/providers/refresh"
+                | "v2/files/upload"
         )
     } else if request.method == "GET" {
         matches!(info.path.as_str(), "v2/session" | "v2/status")
@@ -1204,11 +1208,16 @@ fn handle_http(
     }
     let mut box_value = request.header("x-nx-box").map(str::to_owned);
     if post {
+        let body_limit = if info.path == "v2/files/upload" {
+            34 * 1024
+        } else {
+            12288
+        };
         let declared_length = request
             .header("content-length")
             .map(js_number)
             .unwrap_or(f64::NAN);
-        if declared_length > 12288.0 {
+        if declared_length > body_limit as f64 {
             return HttpOutcome::Reply(Reply::text(413, "", "text/plain"));
         }
         if request.header("content-type") != Some("application/octet-stream") {
@@ -1217,7 +1226,7 @@ fn handle_http(
         let content_length = request
             .header("content-length")
             .and_then(|value| value.trim().parse::<usize>().ok());
-        match conn.read_body(12288, content_length, request.is_chunked()) {
+        match conn.read_body(body_limit, content_length, request.is_chunked()) {
             Ok(body) => {
                 *body_consumed = true;
                 box_value = Some(crypto::base64url_encode(&body));

@@ -117,17 +117,18 @@ async function crypt(purpose, seq, data, op, salt, credentials = active) {
   else bigEndian(new DataView(iv.buffer), 4, seq);
   return crypto.subtle[op]({ name: 'AES-GCM', iv, additionalData }, k, data);
 }
-export async function request(path, data, csrf, challenge) {
+export async function request(path, data, csrf, challenge, signal) {
   if (!active) throw authorizationError({authorization:'missing'}, path);
-  return lockedRequest(active, path, data, csrf, challenge);
+  return lockedRequest(active, path, data, csrf, challenge, undefined, signal);
 }
-function lockedRequest(credentials, path, data, csrf, challenge, replacement) {
-  const send = () => sendRequest(credentials, path, data, csrf, challenge, replacement);
+function lockedRequest(credentials, path, data, csrf, challenge, replacement, signal) {
+  const send = () => sendRequest(credentials, path, data, csrf, challenge, replacement, signal);
   if(navigator.locks)
     return navigator.locks.request('nx-request:'+credentials.path,send);
   return send();
 }
-async function sendRequest(credentials, path, data, csrf, challenge, replacement) {
+async function sendRequest(credentials, path, data, csrf, challenge, replacement, signal) {
+  if (signal?.aborted) throw new DOMException('Aborted','AbortError');
   if (credentials.revoked) throw authorizationError({authorization:'ended'}, path);
   const {base, key} = credentials;
   const seq = Math.max(counts.get(base) || 0, Number(store.get('nx-seq:' + base)) || 0,
@@ -149,6 +150,9 @@ async function sendRequest(credentials, path, data, csrf, challenge, replacement
   );
   const body = new Uint8Array([...head, ...box]);
   const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal?.addEventListener('abort', abort, {once:true});
+  if (signal?.aborted) abort();
   const timer = setTimeout(() => controller.abort(), 13000);
   try {
     const headers = data ? { 'Content-Type': 'application/octet-stream' } : { 'X-NX-Box': pack(body) };
@@ -196,6 +200,7 @@ async function sendRequest(credentials, path, data, csrf, challenge, replacement
     }
     return value;
   } finally {
+    signal?.removeEventListener('abort',abort);
     clearTimeout(timer);
   }
 }

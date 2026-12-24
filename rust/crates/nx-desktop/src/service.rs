@@ -673,6 +673,15 @@ fn relay_identity_in(
 }
 
 impl crate::mobile_http::Desktop for Service {
+    fn file_inbox(&self) -> Option<std::path::PathBuf> {
+        if self.quitting || self.remote_input_gate().is_err() {
+            return None;
+        }
+        self.store
+            .as_ref()
+            .map(|store| store.data_dir().join("手机收件箱"))
+    }
+
     fn snapshot(&mut self) -> Json {
         self.drain_provider_billing();
         let current = self

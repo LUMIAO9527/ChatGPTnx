@@ -963,11 +963,17 @@ impl Slot {
     }
 
     fn request(&self, path: &str, text: &str) -> Result<(u64, String, Json), Rejected> {
-        if text.len() > 11000 {
+        let envelope_limit = if path == crate::mobile_http::upload::PATH {
+            crate::mobile_http::upload::BODY_LIMIT
+        } else {
+            8232
+        };
+        let encoded_limit = (envelope_limit * 4).div_ceil(3);
+        if text.len() > encoded_limit {
             return Err(Rejected);
         }
         let bytes = decode(text)?;
-        if !(40..=8232).contains(&bytes.len()) {
+        if !(40..=envelope_limit).contains(&bytes.len()) {
             return Err(Rejected);
         }
         let seq = u64::from_be_bytes(*bytes.first_chunk::<8>().ok_or(Rejected)?);
@@ -1169,7 +1175,11 @@ impl<C: Counters> Client<C> {
         let path = format!("/{}", path.as_str().ok_or(Rejected)?);
         let post = matches!(
             path.as_str(),
-            "/v2/pair" | "/v2/accounts/switch" | "/v2/resume/toggle" | "/v2/providers/refresh"
+            "/v2/pair"
+                | "/v2/accounts/switch"
+                | "/v2/resume/toggle"
+                | "/v2/providers/refresh"
+                | crate::mobile_http::upload::PATH
         );
         if !post && !matches!(path.as_str(), "/v2/status" | "/v2/session") {
             return Err(Rejected);

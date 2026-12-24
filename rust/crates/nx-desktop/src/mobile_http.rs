@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 mod paired;
+pub(crate) mod upload;
 const LIMIT: usize = 8192;
 const MAX_AGE: u64 = 400 * 86400;
 const IDLE: u64 = 30 * 86400;
@@ -125,7 +126,12 @@ impl Request {
                     .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
                     .ok_or(400u16)?;
                 let length = length.parse::<usize>().unwrap_or(usize::MAX);
-                if length > LIMIT {
+                let limit = if target == upload::PATH {
+                    upload::BODY_LIMIT
+                } else {
+                    LIMIT
+                };
+                if length > limit {
                     return Err(413);
                 }
                 if !headers.get("content-type").is_some_and(|v| {
@@ -554,6 +560,9 @@ impl Channel {
 
 pub trait Desktop {
     fn snapshot(&mut self) -> Json;
+    fn file_inbox(&self) -> Option<std::path::PathBuf> {
+        None
+    }
     fn refresh_provider(&mut self, _id: &str) -> Json {
         Json::object([("ok", false.into())])
     }
@@ -568,6 +577,7 @@ pub struct Mobile {
     pending: BTreeMap<String, Pending>,
     attempts: BTreeMap<String, VecDeque<u64>>,
     sessions: BTreeMap<[u8; 32], Session>,
+    uploads: upload::Uploads,
     pub enabled: bool,
     epoch: u64,
     current: Option<String>,
@@ -596,6 +606,7 @@ impl Mobile {
             pending: BTreeMap::new(),
             attempts: BTreeMap::new(),
             sessions: BTreeMap::new(),
+            uploads: upload::Uploads::default(),
             enabled: false,
             epoch: 0,
             current: None,
@@ -733,6 +744,7 @@ impl Mobile {
     }
 
     pub(crate) fn revoke_route(&mut self, mode: Mode) {
+        self.uploads.revoke_route(mode);
         for session in self.sessions.values_mut().filter(|s| s.mode == mode) {
             session.revoke_channels();
         }
@@ -741,6 +753,7 @@ impl Mobile {
         }
     }
     pub fn revoke_control(&mut self) {
+        self.uploads.clear();
         if let Some(media) = &self.media {
             media.revoke();
         }
@@ -912,6 +925,8 @@ impl Mobile {
         let before = self.sessions.len();
         self.sessions
             .retain(|_, row| row.end > now && now.saturating_sub(row.seen) < IDLE);
+        self.uploads
+            .expire(now, |key| self.sessions.contains_key(key));
         let mut cleaned = before != self.sessions.len();
         for row in self.sessions.values_mut() {
             if row
@@ -1152,9 +1167,11 @@ impl Dispatch<'_> {
 }
 fn endpoint(path: &str) -> Option<bool> {
     match path {
-        "/v2/pair" | "/v2/accounts/switch" | "/v2/resume/toggle" | "/v2/providers/refresh" => {
-            Some(true)
-        }
+        "/v2/pair"
+        | "/v2/accounts/switch"
+        | "/v2/resume/toggle"
+        | "/v2/providers/refresh"
+        | upload::PATH => Some(true),
         "/v2/session" | "/v2/status" | "/v2/control" | "/v2/frames" => Some(false),
         _ => None,
     }
@@ -1532,6 +1549,7 @@ fn dispatch_authenticated(
     }
     session.seen = now;
     match input.path {
+        upload::PATH => mobile.uploads.dispatch(desktop, input, key, now),
         "/v2/session" => Response::json(
             200,
             Json::object([
@@ -1558,7 +1576,11 @@ fn dispatch_authenticated(
                             "multiClick",
                         ]
                         .into_iter()
-                        .map(|name| (name, Json::Bool(session.write && mobile.media.is_some()))),
+                        .map(|name| (name, Json::Bool(session.write && mobile.media.is_some())))
+                        .chain([(
+                            "fileUpload",
+                            Json::Bool(session.write && desktop.file_inbox().is_some()),
+                        )]),
                     ),
                 ),
             ]),

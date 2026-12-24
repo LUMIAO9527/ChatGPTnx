@@ -41,7 +41,7 @@ function fixture(){
       }};
     return channel;
   }
-  const view={leave(){state.rows=0;env.finishList('')},open(){state.opens++;env.requestList()},
+  const view={stopFiles(){},leave(){state.rows=0;env.finishList('')},open(){state.opens++;env.requestList()},
     listTimeout(){env.finishList('timeout')},refresh(){env.requestList()},bind(){},message(m){
       if(m.type==='list'){state.rows=m.windows.length;state.hint=m.note||'';env.finishList('')}
     }};

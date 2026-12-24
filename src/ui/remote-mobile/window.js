@@ -122,7 +122,7 @@ export function annexPlayer(ack,valid,draw,offer){
   return {push,reset,prepare};
 }
 
-export function windows(socket,command,note,requestWindows,reconnectControl){
+export function windows(socket,command,note,requestWindows,reconnectControl,upload){
   mountIcons();
   let acquireTimeouts=0,viewOnly=false,routeName='',draftSession='';
   const page=$('#screen'),canvas=$('#plane canvas'),stop=$('#control'),refresh=$('#refresh');
@@ -288,7 +288,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
   }
   let screenLease;
   const keyboardUI=keyboard(send,canType,note);
-  const shortcutUI=shortcuts(keyboardUI.runShortcut),fileUI=files();
+  const shortcutUI=shortcuts(keyboardUI.runShortcut),fileUI=files(upload);
   const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged),reset=view.reset;
   preset.onchange=()=>viewportChanged(view.geometry());
   const {close}=tools(()=>view.cancel(),catalog.film,keyboardUI);
@@ -862,7 +862,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     sampled=c.seq;
     if(!movement&&!document.hidden&&!page.hidden)view.correct(c.x,c.y);
   }
-  const api={get mediaSessions(){return versioned},transport(ready){
+  const api={stopFiles:fileUI.stop,get mediaSessions(){return versioned},transport(ready){
     if(!versioned){if(!ready)leave(true);return}
     if(restoring===!ready)return;
     restoring=!ready;badge();

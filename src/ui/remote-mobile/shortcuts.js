@@ -95,7 +95,7 @@ export function shortcuts(execute) {
     rail.replaceChildren();
     list.replaceChildren();
     items.forEach((item, index) => {
-      const cap = button('', title(item), e => attempt(item, e));
+      const cap = button('quick-cap', title(item), e => attempt(item, e));
       cap.disabled = !enabled || !supported(item);
       rail.append(cap);
       const row = el('shortcut-row');
@@ -113,11 +113,6 @@ export function shortcuts(execute) {
         }));
       list.append(row);
     });
-    const manage = button('manage-shortcuts', '管理', null);
-    manage.id = 'manageShortcuts';
-    manage.dataset.open = 'shortcutSheet';
-    manage.setAttribute('aria-controls', 'shortcutSheet');
-    rail.append(manage);
     rail.scrollLeft = scroll;
   }
   function save(next) {
@@ -142,13 +137,23 @@ export function shortcuts(execute) {
     name.value = item?.name || '';
     phrase.hidden = !text;
     phrase.value = text ? item.value : '';
-    keyPicker.hidden = $('shortcutModifiers').hidden = text;
+    keyPicker.closest('.select-control').hidden = $('shortcutModifiers').hidden = text;
     for (const b of controls) b.setAttribute('aria-pressed', String(keys.includes(b.textContent)));
     $('saveShortcut').textContent = item ? '保存' : '添加';
     $('clearShortcut').hidden = !item;
     message('');
+    preview();
   }
-  for (const b of controls) b.onclick = () => b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true'));
+  const selectedKeys = () => [...controls.filter(b => b.getAttribute('aria-pressed') === 'true')
+    .map(b => b.textContent), keyPicker.value];
+  function preview() {
+    $('shortcutPreview').textContent = phrase.hidden ? selectedKeys().join(' + ') : phrase.value;
+  }
+  for (const b of controls) b.onclick = () => {
+    b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true'));
+    preview();
+  };
+  keyPicker.onchange = phrase.oninput = preview;
   $('clearShortcut').onclick = () => edit(null);
   $('restore').onclick = () => { if (confirm('恢复默认快捷键？现有自定义项将被替换。') && save(makeDefaults())) edit(null); };
   form.onsubmit = e => {
@@ -157,8 +162,7 @@ export function shortcuts(execute) {
       id: editing || crypto.getRandomValues(new Uint32Array(3)).join('-'),
       kind: phrase.hidden ? 'keys' : 'text',
       name: name.value.trim(),
-      value: phrase.hidden ? [...controls.filter(b => b.getAttribute('aria-pressed') === 'true')
-        .map(b => b.textContent), keyPicker.value].join('+') : phrase.value.trim(),
+      value: phrase.hidden ? selectedKeys().join('+') : phrase.value.trim(),
     };
     if (!valid(item)) return message('请输入有效的快捷键');
     if (!editing && items.length >= limit) return message('最多保存 40 项');
