@@ -668,7 +668,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     }
     if(active!==selected)activeTitle='';
     active=selected;stop.disabled=false;updateCatalog();$('#hint').textContent='正在连接画面…';
-    if(versioned)mediaEpoch=++nextMediaEpoch;
+    if(versioned){
+      clearTimeout(selectionTimer);selection=null;
+      mediaEpoch=++nextMediaEpoch;
+    }
     const selectedOffer=offer;
     viewportChanged(view.geometry());
     // A hidden or just-mounted stage can have a zero layout until the next paint.
@@ -681,7 +684,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     const lost=()=>{
       if(ws!==frames)return;
       if(versioned){
+        const switching=selection;
         retireMedia();
+        if(switching){selection=switching;selected=switching.windowId}
         note('画面中断，正在重新连接…');
         scheduleMedia();
         return;

@@ -163,8 +163,25 @@ def main():
         assert page.evaluate('pixel()[0]>200&&pixel()[1]>200')
         page.set_viewport_size({'width': 844, 'height': 390})
         page.wait_for_function("() => commands.some(m=>m.type==='viewport'&&m.viewport.orientation==='landscape')")
+        page.locator('#pick').evaluate('button => button.click()')
+        page.locator('#filmstripTray [data-target=a]').tap()
+        page.wait_for_function("() => commands.some(m=>m.type==='selectTarget'&&m.windowId==='a')")
+        page.evaluate('media.onclose()')
+        page.wait_for_function("() => opens===2&&hello.windowId==='a'")
+        page.evaluate("async () => feed(await records({id:1,epoch:13,color:'#00eb00'}))")
+        assert page.evaluate('pixel()[1]>200')
+        page.locator('#pick').evaluate('button => button.click()')
+        page.locator('#filmstripTray [data-target=b]').tap()
+        page.wait_for_function("() => commands.filter(m=>m.type==='selectTarget'&&m.windowId==='b').length===2")
+        page.evaluate('''() => {
+            const request=commands.filter(m=>m.type==='selectTarget').at(-1);
+            media.onclose();
+            deliver({...request,type:'targetSelected',error:'target_gone',
+                binding:{windowId:'a',epoch:13,media_epoch:hello.media_epoch}});
+        }''')
+        page.wait_for_function("() => opens===3&&hello.windowId==='a'")
         assert not errors, errors
-        print(f'Chrome DPR 3: canvas {resolution[0]}×{resolution[1]}, {count} chunks, ROI, source tap, still expiry, and in-place switch passed')
+        print(f'Chrome DPR 3: canvas {resolution[0]}×{resolution[1]}, {count} chunks, ROI, source tap, still expiry, switch, and carrier replacement passed')
         context.close()
         browser.close()
 

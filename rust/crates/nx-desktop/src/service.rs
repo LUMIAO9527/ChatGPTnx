@@ -5861,10 +5861,10 @@ mod shutdown_tests {
         let (finish, wait) = mpsc::sync_channel(0);
         std::thread::scope(|scope| {
             let writer = scope.spawn(move || {
-                permit.write(|| {
+                permit.write_fenced(|commit| {
                     entered.send(()).unwrap();
                     wait.recv_timeout(Duration::from_secs(3)).unwrap();
-                    Ok(())
+                    commit.submit(|| Ok(()))
                 })
             });
             writing.recv_timeout(Duration::from_secs(1)).unwrap();

@@ -273,6 +273,10 @@ impl Frames {
 }
 
 pub fn send(stream: &mut impl Write, opcode: u8, body: &[u8], mask: bool) -> io::Result<()> {
+    stream.write_all(&encode_frame(opcode, body, mask)?)
+}
+
+pub(crate) fn encode_frame(opcode: u8, body: &[u8], mask: bool) -> io::Result<Vec<u8>> {
     let mut frame = vec![0x80 | opcode];
     let flag = if mask { 0x80 } else { 0 };
     match body.len() {
@@ -293,32 +297,44 @@ pub fn send(stream: &mut impl Write, opcode: u8, body: &[u8], mask: bool) -> io:
     } else {
         frame.extend_from_slice(body);
     }
-    stream.write_all(&frame)
+    Ok(frame)
 }
 
-/// Bound a media write while the session gate serializes delivery with revoke.
-pub(crate) fn send_media(stream: &mut TcpStream, payload: &[u8]) -> io::Result<()> {
-    struct Deadline<'a>(&'a mut TcpStream, Instant);
-    impl Write for Deadline<'_> {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            let remaining = self.1.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
+pub(crate) fn send_media(
+    stream: &mut TcpStream,
+    payload: &[u8],
+    commit: &crate::remote_media_channel::MediaCommit<'_>,
+) -> io::Result<()> {
+    let frame = encode_frame(2, payload, false)?;
+    stream.set_nonblocking(true)?;
+    let deadline = Instant::now() + Duration::from_millis(50);
+    let mut offset = 0;
+    let result = loop {
+        match commit.submit(|| match stream.write(&frame[offset..])? {
+            0 => Err(io::ErrorKind::WriteZero.into()),
+            written => Ok(written),
+        }) {
+            Ok(written) => {
+                offset += written;
+                if offset == frame.len() {
+                    break Ok(());
+                }
             }
-            self.0.set_write_timeout(Some(remaining))?;
-            self.0.write(bytes)
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => break Err(error),
         }
-
-        fn flush(&mut self) -> io::Result<()> {
-            self.0.flush()
-        }
+    };
+    let restore = stream.set_nonblocking(false);
+    if offset != 0 && result.is_err() {
+        // A partially written WebSocket record cannot be resumed by the next binding.
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        return Err(io::ErrorKind::BrokenPipe.into());
     }
-    send(
-        &mut Deadline(stream, Instant::now() + Duration::from_millis(50)),
-        2,
-        payload,
-        false,
-    )
+    result.and(restore)
 }
 fn sha1(data: &[u8]) -> [u8; 20] {
     let mut h0: u32 = 0x6745_2301;

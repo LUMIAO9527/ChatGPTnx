@@ -24,7 +24,7 @@ pub use quality::Viewport;
 
 pub(crate) struct ChannelLease {
     live: Mutex<bool>,
-    media_slot: Mutex<Weak<AtomicBool>>,
+    media_slot: Mutex<(u64, Weak<AtomicBool>)>,
 }
 
 impl ChannelLease {
@@ -51,14 +51,37 @@ impl ChannelLease {
         operation()
     }
 
-    fn reserve_media(&self) -> Option<Arc<AtomicBool>> {
+    fn reserve_media(&self, generation: u64) -> Option<Arc<AtomicBool>> {
         let mut slot = self.media_slot.try_lock().ok()?;
-        if slot.strong_count() != 0 {
+        if slot.0 == generation && slot.1.strong_count() != 0 {
             return None;
         }
         let reservation = Arc::new(AtomicBool::new(false));
-        *slot = Arc::downgrade(&reservation);
+        *slot = (generation, Arc::downgrade(&reservation));
         Some(reservation)
+    }
+}
+
+#[derive(Default)]
+struct DeliveryGeneration {
+    number: AtomicU64,
+    submit: Mutex<()>,
+}
+
+impl DeliveryGeneration {
+    fn lock(&self) -> MutexGuard<'_, ()> {
+        self.submit
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn invalidate(&self) {
+        let _submit = self.lock();
+        self.number.fetch_add(1, Ordering::Release);
+    }
+
+    fn current(&self) -> u64 {
+        self.number.load(Ordering::Acquire)
     }
 }
 
@@ -284,6 +307,7 @@ struct Selection {
 pub struct MediaChannels {
     state: Arc<Mutex<State>>,
     closing: Arc<AtomicBool>,
+    delivery_generation: Arc<DeliveryGeneration>,
     input: Arc<Mutex<InputGuard>>,
 }
 
@@ -304,7 +328,7 @@ struct State {
     closing: Arc<AtomicBool>,
     desktop_available: Box<dyn Fn() -> bool + Send>,
     native_clock: bool,
-    delivery_generation: Arc<AtomicU64>,
+    delivery_generation: Arc<DeliveryGeneration>,
 }
 
 impl State {
@@ -322,7 +346,7 @@ impl State {
     }
 
     fn stop(&mut self) {
-        self.delivery_generation.fetch_add(1, Ordering::AcqRel);
+        self.delivery_generation.invalidate();
         self.active = None;
         if self.closing.load(Ordering::Acquire) {
             self.media.retire();
@@ -356,7 +380,7 @@ impl State {
             )
         });
         self.health.reset(&());
-        self.delivery_generation.fetch_add(1, Ordering::AcqRel);
+        self.delivery_generation.invalidate();
         self.active = Some(Active {
             window,
             title,
@@ -665,7 +689,7 @@ impl State {
         let Some(active) = &mut self.active else {
             return;
         };
-        self.delivery_generation.fetch_add(1, Ordering::AcqRel);
+        self.delivery_generation.invalidate();
         active.discarded_through = active.proof.seq.saturating_sub(1);
         active.prior.clear();
         active.fragments = None;
@@ -922,6 +946,7 @@ impl MediaChannels {
         native_clock: bool,
     ) -> Self {
         let closing = Arc::new(AtomicBool::new(false));
+        let delivery_generation = Arc::new(DeliveryGeneration::default());
         let input = Arc::new(Mutex::new(input));
         Self {
             state: Arc::new(Mutex::new(State {
@@ -941,10 +966,11 @@ impl MediaChannels {
                 closing: closing.clone(),
                 desktop_available: Box::new(desktop_available),
                 native_clock,
-                delivery_generation: Arc::new(AtomicU64::new(0)),
+                delivery_generation: delivery_generation.clone(),
             })),
             input,
             closing,
+            delivery_generation,
         }
     }
 
@@ -1034,6 +1060,7 @@ impl MediaChannels {
     }
 
     pub(crate) fn stop_admission(&self) {
+        let _submit = self.delivery_generation.lock();
         self.closing.store(true, Ordering::Release);
     }
 
@@ -1565,29 +1592,30 @@ impl Connection {
         if self.control {
             return Ok(());
         }
-        // One queued or writing packet per media carrier, including across a rebind.
-        let Some(reservation) = self.lease.reserve_media() else {
-            return Ok(());
-        };
         let mut state = self.hub.lock();
         let now = state.now();
         if !self.lease.live() {
             return Err(ErrorKind::PermissionDenied.into());
         }
         let generation = state.delivery_generation.clone();
-        let permit = |proof, index, last| {
-            DeliveryPermit::new(
-                &self.hub,
-                &self.lease,
-                &generation,
-                proof,
-                index,
-                last,
-                reservation,
-            )
-        };
         let result = (|| -> io::Result<_> {
             state.pump(now)?;
+            // Reservations serialize one generation. A retired reservation
+            // cannot hold the new binding's slot while its carrier unwinds.
+            let Some(reservation) = self.lease.reserve_media(generation.current()) else {
+                return Ok(None);
+            };
+            let permit = |proof, index, last| {
+                DeliveryPermit::new(
+                    &self.hub,
+                    &self.lease,
+                    &generation,
+                    proof,
+                    index,
+                    last,
+                    reservation,
+                )
+            };
             let Some(active) = state.active.as_mut() else {
                 return Ok(None);
             };
@@ -1660,7 +1688,9 @@ impl Connection {
             Ok(())
         })?;
         if let Some((payload, permit)) = packet {
-            match permit.write(|| crate::mobile_ws::send_media(stream, &payload)) {
+            match permit
+                .write_fenced(|commit| crate::mobile_ws::send_media(stream, &payload, commit))
+            {
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 result => result?,
             }
@@ -1674,24 +1704,94 @@ pub(crate) struct DeliveryPermit {
     hub: MediaChannels,
     frames: Arc<ChannelLease>,
     proof: Proof,
-    generation: Arc<AtomicU64>,
+    generation: Arc<DeliveryGeneration>,
     issued: u64,
     chunk_index: Option<usize>,
     reservation: Arc<AtomicBool>,
+    submitted: Arc<AtomicBool>,
     completion: Option<Arc<AtomicU8>>,
     final_chunk: bool,
 }
 
-#[derive(Default)]
-pub(crate) struct FrameWrite(Arc<AtomicU8>);
+pub(crate) struct FrameWrite {
+    result: Arc<AtomicU8>,
+    generation: Arc<DeliveryGeneration>,
+    issued: u64,
+    submitted: Arc<AtomicBool>,
+}
 
 impl FrameWrite {
     // A successful carrier write consumes the encrypted sequence even if the
     // binding was retired before the media state could accept the completion.
     pub(crate) fn result(&self) -> Option<bool> {
-        match self.0.load(Ordering::Acquire) {
+        match self.result.load(Ordering::Acquire) {
+            0 if self.generation.current() != self.issued
+                && !self.submitted.load(Ordering::Acquire) =>
+            {
+                Some(false)
+            }
             0 => None,
             result => Some(result == 1),
+        }
+    }
+
+    pub(crate) fn retiring_in_flight(&self) -> bool {
+        self.generation.current() != self.issued && self.submitted.load(Ordering::Acquire)
+    }
+}
+
+pub(crate) struct MediaCommit<'a> {
+    permit: &'a DeliveryPermit,
+    control: &'a ChannelLease,
+    pause: &'a AtomicBool,
+    relay: Option<(&'a ChannelLease, &'a ChannelLease)>,
+}
+
+impl MediaCommit<'_> {
+    fn route_live(&self) -> bool {
+        self.relay
+            .is_none_or(|(carrier, route)| carrier.live() && route.live())
+    }
+
+    pub(crate) fn check(&self) -> io::Result<()> {
+        if !self.route_live()
+            || !self.control.live()
+            || !self.permit.frames.live()
+            || self.pause.load(Ordering::Acquire)
+            || self.permit.hub.closing.load(Ordering::Acquire)
+        {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        if !self.permit.current() {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    }
+
+    /// Submit to a nonblocking transport or its bounded queue. Completion waits
+    /// belong outside this gate so cancellation never waits for socket progress.
+    pub(crate) fn submit<T>(&self, enqueue: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let enqueue = || {
+            self.control.while_live(|| {
+                self.permit.frames.while_live(|| {
+                    let _submit = self.permit.generation.lock();
+                    if self.pause.load(Ordering::Acquire)
+                        || self.permit.hub.closing.load(Ordering::Acquire)
+                    {
+                        return Err(ErrorKind::PermissionDenied.into());
+                    }
+                    if !self.permit.current() {
+                        return Err(ErrorKind::Interrupted.into());
+                    }
+                    let submitted = enqueue()?;
+                    self.permit.submitted.store(true, Ordering::Release);
+                    Ok(submitted)
+                })
+            })
+        };
+        match self.relay {
+            Some((carrier, route)) => carrier.while_live(|| route.while_live(enqueue)),
+            None => enqueue(),
         }
     }
 }
@@ -1708,7 +1808,7 @@ impl DeliveryPermit {
     fn new(
         hub: &MediaChannels,
         frames: &Arc<ChannelLease>,
-        generation: &Arc<AtomicU64>,
+        generation: &Arc<DeliveryGeneration>,
         proof: Proof,
         chunk_index: Option<usize>,
         final_chunk: bool,
@@ -1719,26 +1819,40 @@ impl DeliveryPermit {
             frames: frames.clone(),
             proof,
             generation: generation.clone(),
-            issued: generation.load(Ordering::Acquire),
+            issued: generation.current(),
             chunk_index,
             reservation,
+            submitted: Arc::default(),
             completion: None,
             final_chunk,
         }
     }
 
     pub(crate) fn track(&mut self) -> FrameWrite {
-        let result = FrameWrite::default();
-        self.completion = Some(result.0.clone());
-        result
+        let result = Arc::new(AtomicU8::new(0));
+        self.completion = Some(result.clone());
+        FrameWrite {
+            result,
+            generation: self.generation.clone(),
+            issued: self.issued,
+            submitted: self.submitted.clone(),
+        }
     }
 
+    #[cfg(test)]
     pub(crate) fn write(self, send: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-        self.write_if(|| true, send)
+        self.write_fenced(|commit| commit.submit(send))
+    }
+
+    pub(crate) fn write_fenced(
+        self,
+        send: impl FnOnce(&MediaCommit<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.write_on(None, send)
     }
 
     fn current(&self) -> bool {
-        self.generation.load(Ordering::Acquire) == self.issued
+        self.generation.current() == self.issued
     }
 
     fn is_current_delivery(&self, state: &State) -> bool {
@@ -1767,10 +1881,10 @@ impl DeliveryPermit {
         Ok(())
     }
 
-    pub(crate) fn write_if(
+    pub(crate) fn write_on(
         self,
-        route_live: impl Fn() -> bool,
-        send: impl FnOnce() -> io::Result<()>,
+        relay: Option<(&ChannelLease, &ChannelLease)>,
+        send: impl FnOnce(&MediaCommit<'_>) -> io::Result<()>,
     ) -> io::Result<()> {
         if self.reservation.swap(true, Ordering::AcqRel) {
             return Err(ErrorKind::WouldBlock.into());
@@ -1796,20 +1910,13 @@ impl DeliveryPermit {
             let (_, control) = state.control.as_ref().ok_or(ErrorKind::PermissionDenied)?;
             (control.clone(), state.pause.clone())
         };
-        let live = || {
-            route_live()
-                && control.live()
-                && self.frames.live()
-                && !pause.load(Ordering::Acquire)
-                && !self.hub.closing.load(Ordering::Acquire)
+        let commit = MediaCommit {
+            permit: &self,
+            control: &control,
+            pause: &pause,
+            relay,
         };
-        let written = if !live() {
-            Err(ErrorKind::PermissionDenied.into())
-        } else if !self.current() {
-            Err(ErrorKind::Interrupted.into())
-        } else {
-            send()
-        };
+        let written = commit.check().and_then(|()| send(&commit));
 
         let committed = (|| {
             let mut state = self.hub.lock();
@@ -1825,7 +1932,7 @@ impl DeliveryPermit {
             state.check_deadline(now)?;
             self.validate(&state)?;
             let active = state.active.as_mut().ok_or(ErrorKind::NotConnected)?;
-            if !route_live() {
+            if !commit.route_live() {
                 return Err(ErrorKind::PermissionDenied.into());
             }
             if written.is_ok() {
@@ -2445,6 +2552,8 @@ mod tests {
 
     #[test]
     fn blocked_fragment_does_not_delay_input_or_target_switch() {
+        use std::io::Read;
+        use std::net::{Shutdown, TcpListener};
         use std::time::Duration;
 
         let hub = MediaChannels::new(Fixture, Fixture);
@@ -2488,21 +2597,26 @@ mod tests {
         frames
             .deliver(|bytes, permit| {
                 assert_eq!(bytes.len(), quality::CHUNK_BYTES + 34);
-                packet = Some(permit);
+                packet = Some((bytes.to_vec(), permit));
                 Ok(())
             })
             .unwrap();
-        let mut permit = packet.unwrap();
+        let (old_packet, mut permit) = packet.unwrap();
         let write = permit.track();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut phone = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut carrier, _) = listener.accept().unwrap();
+        let mut old_carrier = carrier.try_clone().unwrap();
+        let mut receiver = crate::mobile_ws::Frames::new(false, quality::CHUNK_BYTES + 34);
         let (entered, writing) = mpsc::sync_channel(0);
-        let (release, blocked) = mpsc::sync_channel(0);
+        let (release, blocked) = mpsc::channel();
         let (ack, receipts) = mpsc::channel();
         std::thread::scope(|scope| {
             let writer = scope.spawn(move || {
-                permit.write(|| {
+                permit.write_fenced(|commit| {
                     entered.send(()).unwrap();
-                    blocked.recv().unwrap();
-                    Ok(())
+                    blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+                    crate::mobile_ws::send_media(&mut old_carrier, &old_packet, commit)
                 })
             });
             writing.recv().unwrap();
@@ -2514,16 +2628,33 @@ mod tests {
                 ack.send((movement, ping, selected)).unwrap();
             });
             let before_release = receipts.recv_timeout(Duration::from_millis(500));
-            let mut issued_while_busy = false;
+            let mut new_write = None;
             if before_release.is_ok() {
+                {
+                    let mut state = hub.lock();
+                    let now = state.now();
+                    let active = state.active.as_mut().unwrap();
+                    active.delivered = Some((active.proof, now));
+                    active.sent_at = Some(now);
+                    active.fragments = Some(Fragments {
+                        payload: vec![0x72; 16],
+                        index: 0,
+                    });
+                    active.next_at = u64::MAX;
+                }
                 frames
-                    .deliver(|_, _| {
-                        issued_while_busy = true;
+                    .deliver(|bytes, permit| {
+                        new_write = Some(permit.write_fenced(|commit| {
+                            crate::mobile_ws::send_media(&mut carrier, bytes, commit)
+                        }));
                         Ok(())
                     })
                     .unwrap();
             }
-            release.send(()).unwrap();
+            let before_old_finished =
+                receiver.recv(&mut phone, Instant::now() + Duration::from_millis(500));
+            let cancelled_before_old_finished = write.result();
+            let _ = release.send(());
             let write_result = writer.join().unwrap();
             controller.join().unwrap();
             let (movement, ping, selected) =
@@ -2533,15 +2664,29 @@ mod tests {
             assert!(movement.get("error").is_none());
             assert_eq!(ping.unwrap().unwrap().str_at("type"), Some("pong"));
             assert_eq!(selected.unwrap().unwrap().int_at("media_epoch"), Some(2));
-            assert!(!issued_while_busy);
+            new_write
+                .expect("new binding was held behind the old reservation")
+                .unwrap();
+            let new_packet = before_old_finished.unwrap();
+            assert_eq!(new_packet.opcode, 2);
+            assert_eq!(&new_packet.body[..4], b"NXF1");
+            assert_eq!(&new_packet.body[4..12], &2u64.to_be_bytes());
+            assert_eq!(cancelled_before_old_finished, Some(false));
+            carrier.shutdown(Shutdown::Write).unwrap();
+            phone
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            let mut unexpected = Vec::new();
+            phone.read_to_end(&mut unexpected).unwrap();
+            assert!(unexpected.is_empty(), "retired binding committed bytes");
             assert_eq!(write_result.unwrap_err().kind(), ErrorKind::Interrupted);
-            assert_eq!(write.result(), Some(true));
+            assert_eq!(write.result(), Some(false));
         });
         {
             let mut state = hub.lock();
             let active = state.active.as_mut().unwrap();
             assert_eq!(active.window, SECOND);
-            assert!(active.fragments.is_none() && active.delivered.is_none() && !active.written);
+            assert!(active.fragments.is_none() && active.written);
             active.next_at = u64::MAX;
         }
         frames
@@ -2592,15 +2737,17 @@ mod tests {
                 ("ack", Json::Int(proof.seq as i64)),
             ]);
             assert!(control.reply(&ack).is_err());
-            let write = permit.unwrap().write(|| {
+            let write = permit.unwrap().write_fenced(|commit| {
                 assert!(hub.state.try_lock().is_ok());
                 assert!(control.reply(&ack).unwrap().is_none());
                 assert!(hub.lock().active.as_ref().unwrap().presented.is_none());
-                if completed {
-                    Ok(())
-                } else {
-                    Err(ErrorKind::WouldBlock.into())
-                }
+                commit.submit(|| {
+                    if completed {
+                        Ok(())
+                    } else {
+                        Err(ErrorKind::WouldBlock.into())
+                    }
+                })
             });
             assert_eq!(write.is_ok(), completed);
             let state = hub.lock();
@@ -2643,10 +2790,10 @@ mod tests {
         let (finish, finishing) = mpsc::sync_channel(0);
         std::thread::scope(|scope| {
             let writer = scope.spawn(move || {
-                permit.write(|| {
+                permit.write_fenced(|commit| {
                     entered.send(()).unwrap();
                     finishing.recv().unwrap();
-                    Ok(())
+                    commit.submit(|| panic!("revoked frame reached the carrier"))
                 })
             });
             writing.recv().unwrap();
@@ -2708,7 +2855,7 @@ mod tests {
             } else {
                 route.revoke();
             }
-            crate::relay_winhttp::write_frames(&carrier, &route, &next, |_| {
+            crate::relay_winhttp::write_frames(&carrier, &route, &next, |_, _| {
                 panic!("closed relay path wrote a queued frame")
             });
             assert!(next.try_recv().is_ok());
@@ -2737,11 +2884,16 @@ mod tests {
         std::thread::scope(|scope| {
             let (worker_carrier, worker_route) = (&carrier, &route);
             scope.spawn(move || {
-                crate::relay_winhttp::write_frames(worker_carrier, worker_route, &next, |_| {
-                    entered.send(()).unwrap();
-                    finishing.recv().unwrap();
-                    Ok(())
-                })
+                crate::relay_winhttp::write_frames(
+                    worker_carrier,
+                    worker_route,
+                    &next,
+                    |commit, _| {
+                        entered.send(()).unwrap();
+                        finishing.recv().unwrap();
+                        commit.submit(|| Ok(()))
+                    },
+                )
             });
             writing.recv().unwrap();
             let locks_free = carrier.live.try_lock().is_ok() && route.live.try_lock().is_ok();
@@ -2752,7 +2904,7 @@ mod tests {
             assert!(locks_free);
         });
         assert!(carrier.live() && !route.live());
-        assert_eq!(write.result(), Some(true));
+        assert_eq!(write.result(), Some(false));
         assert!(!hub.lock().active.as_ref().unwrap().written);
     }
 

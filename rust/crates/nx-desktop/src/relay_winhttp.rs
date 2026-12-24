@@ -441,28 +441,30 @@ fn start_frames(
         .name("nx-relay-frames".into())
         .spawn(move || {
             let run = || -> io::Result<()> {
-                let mut wire = Wss::connect_path(&origin, "/_relay/frames")?;
-                if !carrier.live() || !worker_route.live() {
-                    return Err(io::ErrorKind::PermissionDenied.into());
-                }
-                wire.send(&attach)?;
-                if !carrier.live() || !worker_route.live() {
-                    return Err(io::ErrorKind::PermissionDenied.into());
-                }
-                wire.send_binary(&nonce)?;
+                let wire = media_socket::MediaWss::connect(&origin)?;
                 let socket = &wire.socket;
+                let live = || carrier.live() && worker_route.live();
+                if !carrier.live() || !worker_route.live() {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                socket.send_binary(&attach.to_bytes().map_err(io::Error::other)?, None, live)?;
+                if !carrier.live() || !worker_route.live() {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                socket.send_binary(&nonce, None, live)?;
                 std::thread::scope(|scope| {
                     let route = &worker_route;
                     let carrier = &carrier;
                     let writer = scope.spawn(move || {
-                        write_frames(carrier, route, &outgoing, |raw| {
-                            socket.send_binary_limit(raw, 262_144)
+                        write_frames(carrier, route, &outgoing, |commit, raw| {
+                            socket.send_binary(raw, Some(commit), || carrier.live() && route.live())
                         });
                         route.revoke();
-                        socket.shutdown();
+                        socket.abort();
                     });
+                    let mut pending = Vec::new();
                     while carrier.live() && worker_route.live() {
-                        match socket.receive_binary(&mut wire.pending) {
+                        match socket.receive_binary(&mut pending, live) {
                             Ok(Some(raw)) => {
                                 let record = Json::Array(vec![
                                     Json::from("data"),
@@ -494,19 +496,21 @@ fn start_frames(
     })
 }
 
+mod media_socket;
+
 pub(crate) fn write_frames(
     carrier: &ChannelLease,
     route: &ChannelLease,
     outgoing: &mpsc::Receiver<QueuedFrame>,
-    mut send: impl FnMut(&[u8]) -> io::Result<()>,
+    mut send: impl FnMut(&crate::remote_media_channel::MediaCommit<'_>, &[u8]) -> io::Result<()>,
 ) {
     while carrier.live() && route.live() {
         match outgoing.recv_timeout(WRITER_STOP_POLL) {
             Ok(frame) => {
-                if let Err(error) = frame.permit.write_if(
-                    || carrier.live() && route.live(),
-                    || send(&frame.raw),
-                ) {
+                if let Err(error) = frame
+                    .permit
+                    .write_on(Some((carrier, route)), |commit| send(commit, &frame.raw))
+                {
                     if error.kind() != io::ErrorKind::Interrupted {
                         break;
                     }
@@ -627,88 +631,119 @@ impl Wss {
     }
 
     fn connect_path(origin: &str, path: &str) -> io::Result<Self> {
-        let (host, port) = authority(origin).ok_or(io::ErrorKind::InvalidInput)?;
-        let host = wide(host);
-        let agent = wide("ChatGPTnx");
-        let path = wide(path);
-        let verb = wide("GET");
-        let protocol = wide("Sec-WebSocket-Protocol: nx.relay.v1\r\n");
-        // SAFETY: strings are NUL-terminated and all handle and output buffers
-        // live until their synchronous calls return.
-        unsafe {
-            let session = Handle::new(WinHttpOpen(agent.as_ptr(), 1, null(), null(), 0))?;
-            check(WinHttpSetTimeouts(session.0, 4000, 4000, 4000, 4000))?;
-            let connection = Handle::new(WinHttpConnect(session.0, host.as_ptr(), port, 0))?;
-            let request = Handle::new(WinHttpOpenRequest(
-                connection.0,
-                verb.as_ptr(),
-                path.as_ptr(),
-                null(),
-                null(),
-                null(),
-                SECURE,
-            ))?;
-            let mut redirect_policy = 0u32;
-            check(WinHttpSetOption(
-                request.0,
-                REDIRECT_POLICY,
-                (&mut redirect_policy as *mut u32).cast(),
-                4,
-            ))?;
-            check(WinHttpSetOption(
-                request.0,
-                UPGRADE_TO_WEB_SOCKET,
-                null_mut(),
-                0,
-            ))?;
-            check(WinHttpSendRequest(
-                request.0,
-                protocol.as_ptr(),
-                (protocol.len() - 1) as u32,
-                null_mut(),
-                0,
-                0,
-                0,
-            ))?;
-            check(WinHttpReceiveResponse(request.0, null_mut()))?;
-            let mut status = 0u32;
-            let mut length = 4u32;
-            check(WinHttpQueryHeaders(
-                request.0,
-                QUERY_STATUS_NUMBER,
-                null(),
-                (&mut status as *mut u32).cast(),
-                &mut length,
-                null_mut(),
-            ))?;
-            if status != 101 {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            let name = wide("Sec-WebSocket-Protocol");
-            let mut value = [0u16; 64];
-            let mut length = std::mem::size_of_val(&value) as u32;
-            check(WinHttpQueryHeaders(
-                request.0,
-                QUERY_CUSTOM,
-                name.as_ptr(),
-                value.as_mut_ptr().cast(),
-                &mut length,
-                null_mut(),
-            ))?;
-            if value[..length as usize / 2] != "nx.relay.v1".encode_utf16().collect::<Vec<_>>() {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let socket = WebSocket(Handle::new(WinHttpWebSocketCompleteUpgrade(request.0, 0))?);
-            Ok(Self {
-                socket,
-                _connection: connection,
-                _session: session,
-                pending: Vec::new(),
-            })
-        }
+        let (request, connection, session) =
+            websocket_request(origin, path, 0, |request, protocol| {
+                // SAFETY: this WinHTTP session operates synchronously.
+                unsafe {
+                    check(WinHttpSendRequest(
+                        request.0,
+                        protocol.as_ptr(),
+                        (protocol.len() - 1) as u32,
+                        null_mut(),
+                        0,
+                        0,
+                        0,
+                    ))?;
+                    check(WinHttpReceiveResponse(request.0, null_mut()))
+                }
+            })?;
+        // SAFETY: the live request has negotiated a WebSocket upgrade.
+        let socket = WebSocket(Handle::new(unsafe {
+            WinHttpWebSocketCompleteUpgrade(request.0, 0)
+        })?);
+        Ok(Self {
+            socket,
+            _connection: connection,
+            _session: session,
+            pending: Vec::new(),
+        })
     }
+
     fn send_binary(&mut self, raw: &[u8]) -> io::Result<()> {
         self.socket.send_binary(raw)
+    }
+}
+
+fn websocket_request(
+    origin: &str,
+    path: &str,
+    flags: u32,
+    handshake: impl FnOnce(&Handle, &[u16]) -> io::Result<()>,
+) -> io::Result<(Handle, Handle, Handle)> {
+    let (host, port) = authority(origin).ok_or(io::ErrorKind::InvalidInput)?;
+    websocket_request_at(host, port, path, flags, SECURE, handshake)
+}
+
+fn websocket_request_at(
+    host: &str,
+    port: u16,
+    path: &str,
+    flags: u32,
+    request_flags: u32,
+    handshake: impl FnOnce(&Handle, &[u16]) -> io::Result<()>,
+) -> io::Result<(Handle, Handle, Handle)> {
+    let host = wide(host);
+    let agent = wide("ChatGPTnx");
+    let path = wide(path);
+    let verb = wide("GET");
+    let protocol = wide("Sec-WebSocket-Protocol: nx.relay.v1\r\n");
+    // SAFETY: strings are NUL-terminated and all handle and output buffers
+    // live until their synchronous calls return.
+    unsafe {
+        let session = Handle::new(WinHttpOpen(agent.as_ptr(), 1, null(), null(), flags))?;
+        check(WinHttpSetTimeouts(session.0, 4000, 4000, 4000, 4000))?;
+        let connection = Handle::new(WinHttpConnect(session.0, host.as_ptr(), port, 0))?;
+        let request = Handle::new(WinHttpOpenRequest(
+            connection.0,
+            verb.as_ptr(),
+            path.as_ptr(),
+            null(),
+            null(),
+            null(),
+            request_flags,
+        ))?;
+        let mut redirect_policy = 0u32;
+        check(WinHttpSetOption(
+            request.0,
+            REDIRECT_POLICY,
+            (&mut redirect_policy as *mut u32).cast(),
+            4,
+        ))?;
+        check(WinHttpSetOption(
+            request.0,
+            UPGRADE_TO_WEB_SOCKET,
+            null_mut(),
+            0,
+        ))?;
+        handshake(&request, &protocol)?;
+        let mut status = 0u32;
+        let mut length = 4u32;
+        check(WinHttpQueryHeaders(
+            request.0,
+            QUERY_STATUS_NUMBER,
+            null(),
+            (&mut status as *mut u32).cast(),
+            &mut length,
+            null_mut(),
+        ))?;
+        if status != 101 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let name = wide("Sec-WebSocket-Protocol");
+        let mut value = [0u16; 64];
+        let mut length = std::mem::size_of_val(&value) as u32;
+        check(WinHttpQueryHeaders(
+            request.0,
+            QUERY_CUSTOM,
+            name.as_ptr(),
+            value.as_mut_ptr().cast(),
+            &mut length,
+            null_mut(),
+        ))?;
+        if value[..length as usize / 2] != "nx.relay.v1".encode_utf16().collect::<Vec<_>>() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok((request, connection, session))
     }
 }
 

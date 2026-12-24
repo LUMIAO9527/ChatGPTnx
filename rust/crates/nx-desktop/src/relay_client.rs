@@ -336,7 +336,7 @@ impl<C: Counters> Client<C> {
             wire.send(&reply)?;
         }
         self.poll_media(|record, permit| match permit {
-            Some(permit) => permit.write(|| wire.send(&record)),
+            Some(permit) => permit.write_fenced(|commit| commit.submit(|| wire.send(&record))),
             None => wire.send(&record),
         })?;
         Ok(true)
@@ -365,6 +365,10 @@ impl<C: Counters> Client<C> {
             };
             if let Some(pending) = &channel.frame_write {
                 match pending.result() {
+                    None | Some(false) if pending.retiring_in_flight() => {
+                        closed.push(id);
+                        continue;
+                    }
                     Some(written) => {
                         channel.tx += u64::from(written);
                         channel.frame_write = None;

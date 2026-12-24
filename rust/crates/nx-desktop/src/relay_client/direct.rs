@@ -5,10 +5,10 @@ use std::{
     time::{Duration, Instant},
 };
 use str0m::{
-    Candidate, Event, Input, Output, Rtc,
     change::SdpOffer,
     channel::ChannelId,
     net::{Protocol, Receive},
+    Candidate, Event, Input, Output, Rtc,
 };
 type Network = (Ipv4Addr, u32, u32);
 pub(super) type Routes = [Option<Network>; 2];
@@ -144,7 +144,12 @@ impl Peer {
     fn reply(&mut self, value: Json) -> Result<(), ()> {
         self.write(&value.to_bytes().map_err(|_| ())?)
     }
-    fn frame(&mut self, id: u32, data: &[u8]) -> std::io::Result<()> {
+    fn frame(
+        &mut self,
+        id: u32,
+        data: &[u8],
+        commit: &crate::remote_media_channel::MediaCommit<'_>,
+    ) -> std::io::Result<()> {
         if data.is_empty() || data.len() > 524288 {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
@@ -163,18 +168,26 @@ impl Peer {
         if channel.buffered_amount().saturating_add(data.len() + n * 7) > budget {
             return Err(std::io::ErrorKind::WouldBlock.into());
         }
-        for (i, part) in parts.enumerate() {
-            let mut packet = vec![0, i as u8, n as u8];
-            packet.extend_from_slice(&id.to_be_bytes());
-            packet.extend_from_slice(part);
-            if !matches!(channel.write(true, &packet), Ok(true)) {
-                return Err(std::io::ErrorKind::BrokenPipe.into());
+        let packets: Vec<_> = parts
+            .enumerate()
+            .map(|(i, part)| {
+                let mut packet = vec![0, i as u8, n as u8];
+                packet.extend_from_slice(&id.to_be_bytes());
+                packet.extend_from_slice(part);
+                packet
+            })
+            .collect();
+        commit.submit(|| {
+            for packet in packets {
+                if !matches!(channel.write(true, &packet), Ok(true)) {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
-use super::{Desktop, Json, Mobile, RelayChannel, control_list};
+use super::{control_list, Desktop, Json, Mobile, RelayChannel};
 use crate::remote_media_channel::Connection;
 
 pub(crate) struct Session {
@@ -405,7 +418,8 @@ impl Session {
                 return self.closed(id);
             }
             if let Some((data, permit)) = queued {
-                if let Err(error) = permit.write(|| self.peer.frame(id, &data)) {
+                if let Err(error) = permit.write_fenced(|commit| self.peer.frame(id, &data, commit))
+                {
                     if !matches!(
                         error.kind(),
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
