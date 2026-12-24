@@ -185,11 +185,11 @@ export function directory(select,refresh){
   return {clear,snapshot,film,bind(next){
     if(session?.csrf!==next.csrf||session?.hostName!==next.hostName)clear();
     session={hostName:next.hostName,csrf:next.csrf};readOnly=next.write===false;
-  },update(items,selected){
+  },update(items,selected,fallbackTitle=''){
     rows=items;current=selected;
     for(const id of cache.keys())if(!rows.some(w=>key(w.id)===id))expire(id);
     if(!rows.some(w=>key(w.id)===last))last=null;
-    const label=rows.find(w=>w.id===selected)?.label||'';
+    const label=rows.find(w=>w.id===selected)?.label||fallbackTitle;
     $('#cTargetName').textContent=label;
     $('#hubShell').classList.toggle('hidden',!!selected);
     $('#consoleShell').classList.toggle('hidden',!selected);

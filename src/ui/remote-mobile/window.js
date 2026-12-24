@@ -120,6 +120,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
   let acquireTimeouts=0;
   const page=$('#screen'),canvas=$('#plane canvas'),stop=$('#control'),refresh=$('#refresh');
   let closing,leaving=false,frames,frame,lease,seq=0,choices=[],active='',watch;
+  let activeTitle='';
   let versioned=false,mediaEpoch=0,nextMediaEpoch=0,captureEpoch=0,selection,selectionTimer,framePing,restoring=false;
   let claimSerial=0,releasing=false;
   let reconnectTimer,recoverTarget='',failures=0,stableSince=0;
@@ -527,7 +528,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
         },3500);
       }
     }
-    frames=frame=null;active='';setLease(null);reset(disconnected);catalog.update(choices,selected);
+    frames=frame=null;active=activeTitle='';setLease(null);reset(disconnected);updateCatalog();
     clearCanvas();stop.disabled=true;$('#hint').hidden=false;
   }
   function resetBinding(){
@@ -569,12 +570,27 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     }
     retry();
   }
-  function commitSelection(){
-    if(!selection)return;
-    const request=selection;
+  function updateCatalog(){
+    catalog.update(choices,selected,selected===active?activeTitle:undefined);
+  }
+  function commitSelection(binding){
     selection=null;clearTimeout(selectionTimer);
-    resetBinding();
-    active=request.windowId;mediaEpoch=request.media_epoch;
+    if(!binding){
+      retireMedia();selected=active=activeTitle='';
+    }else{
+      const sameCapture=binding.windowId===active&&binding.media_epoch===mediaEpoch&&binding.epoch===captureEpoch;
+      if(!sameCapture){
+        resetBinding();
+        captureEpoch=binding.epoch;
+      }else{
+        attempt=control=rendered=null;requested=false;
+        if(frameReady(frame))painted(frame);
+      }
+      active=selected=binding.windowId;
+      activeTitle=binding.title??choices.find(w=>w.id===active)?.label??'';
+      mediaEpoch=binding.media_epoch;
+    }
+    updateCatalog();
   }
   function present(meta,rtc,image){
     if(!active||masked||!accepts(meta)||meta.protection<control?.protection)return;
@@ -595,7 +611,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
       if(attempt&&attempt.epoch!==meta.epoch)attempt=null;
       setLease(null);
       if(failures)note('画面已恢复');
-      page.classList.remove('choosing');
+      if(!versioned)page.classList.remove('choosing');
     }
     if(frame&&(frame.depth!==meta.depth||frame.viewId!==meta.viewId))keyboardUI.clear();
     frame=meta;drawnAt=performance.now();
@@ -614,7 +630,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
   }
   function open(){
     if(closing||leaving||page.hidden||!selected||frames||restoring||protectedMedia||privateMode||suspended)return;
-    active=selected;stop.disabled=false;catalog.update(choices,active);$('#hint').textContent='正在连接画面…';
+    if(active!==selected)activeTitle='';
+    active=selected;stop.disabled=false;updateCatalog();$('#hint').textContent='正在连接画面…';
     if(versioned)mediaEpoch=++nextMediaEpoch;
     const selectedOffer=offer;
     followId=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
@@ -686,7 +703,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
         if(versioned){
           if(!Number.isSafeInteger(meta.epoch)||meta.epoch<1)return;
           // The new capture and its receipt can arrive on different carriers.
-          if(selection&&meta.media_epoch===selection.media_epoch)commitSelection();
+          if(selection&&meta.media_epoch===selection.media_epoch)
+            commitSelection({...selection,epoch:meta.epoch});
           if(!valid(meta))return;
           if(meta.epoch>captureEpoch){
             resetBinding();captureEpoch=meta.epoch;
@@ -720,13 +738,13 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     if(id===active&&frames&&!selection)return;
     acquireTimeouts=0;recoveryView=false;selected=id;
     if(versioned){
-      catalog.update(choices,selected);
+      updateCatalog();
       if(frames)selectVersioned(id);
       else open();
       return;
     }
     if(active)leave(false,true);
-    else catalog.update(choices,selected);
+    else updateCatalog();
     open();
   }
   refresh.onclick=requestList;
@@ -769,27 +787,30 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
         note('暂时未找到所选窗口，正在重试…');
         return;
       }
-      if(!m.error){commitSelection();return}
-      selection=null;clearTimeout(selectionTimer);
-      selected=active;
-      attempt=control=rendered=null;requested=false;recoveryView=true;
-      catalog.update(choices,selected);
-      if(m.error==='target_gone'){
-        note('所选窗口已关闭，请选择其他窗口');
+      if(!m.error){commitSelection(m);return}
+      const binding=m.binding;
+      const validBinding=typeof binding?.windowId==='string'&&binding.windowId&&
+        Number.isSafeInteger(binding.media_epoch)&&binding.media_epoch>=mediaEpoch&&binding.media_epoch<m.media_epoch&&
+        Number.isSafeInteger(binding.epoch)&&binding.epoch>=Math.max(1,captureEpoch);
+      if(!validBinding){
+        // A later selection must not short-circuit against an obsolete local target.
+        commitSelection(null);
       }else{
-        retireMedia();selected=active='';
-        note('无法连接该窗口，请选择窗口');
+        recoveryView=true;
+        commitSelection(binding);
       }
+      note(m.error==='target_gone'?'所选窗口已关闭，请选择其他窗口':'无法连接该窗口，请选择窗口');
       if(!page.classList.contains('choosing'))$('#pick').click();
       requestList();
       return;
     }
     if(versioned&&m.targetGone===mediaEpoch){
       const pending=selection?.windowId;
-      retireMedia();selected=active='';
+      retireMedia();selected=active=activeTitle='';
       if(pending){selected=pending;scheduleMedia();return}
       note('原窗口已关闭，请选择窗口');
-      $('#pick').click();requestList();
+      if(!page.classList.contains('choosing'))$('#pick').click();
+      requestList();
       return;
     }
     if(versioned&&m.mediaProtected){
@@ -894,7 +915,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
         }else stopRecovery();
       }
       if(!versioned&&!choices.some(w=>w.id===selected))selected='';
-      catalog.update(choices,selected);
+      updateCatalog();
       finishList(!choices.length?(Object.hasOwn(reasons,m.note)?reasons[m.note]:reasons.empty):m.stopped?reasons.stopped:m.supported
         ?m.truncated?'列表过长，仅显示部分内容':'请选择窗口'
         :reasons.console_only);

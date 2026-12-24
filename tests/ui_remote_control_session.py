@@ -88,7 +88,8 @@ def continuity(browser, remote):
             '(canvas)=>[...canvas.getContext("2d").getImageData(5,5,1,1).data]')
 
     def pick(target):
-        page.locator('#pick').click()
+        if not page.locator('#filmstripTray').is_visible():
+            page.locator('#pick').click()
         page.locator(f'.fs-card[data-target={target}]').click()
 
     page.route_web_socket('**/v2/control', control)
@@ -164,14 +165,41 @@ def continuity(browser, remote):
     assert [m.get('automatic') for m in resize_claims()] == [True, False]
     assert 'third' not in background
 
+    # The desktop has committed B, but the phone still shows A when C fails.
+    pick('second')
+    wait_for(lambda: selections()[-1]['windowId'] == 'second')
+    b = selections()[-1]
     pick('closed')
     wait_for(lambda: selections()[-1]['windowId'] == 'closed')
+    c = selections()[-1]
+    late = dict(b, type='targetSelected', epoch=15)
+    send(controls[-1], late)
+    original = pixel()
+    frame(b['media_epoch'], 15, 'green')
+    page.wait_for_timeout(100)
     no_input()
-    send(controls[-1], dict(selections()[-1], type='targetSelected', error='target_gone'))
+    assert pixel() == original
+    send(controls[-1], dict(c, type='targetSelected', error='target_gone',
+                            binding=dict(windowId='second', title='second',
+                                         media_epoch=b['media_epoch'], epoch=15)))
     page.locator('#filmstripTray:visible').wait_for()
-    assert page.locator('#plane canvas').is_visible() and full()
+    assert page.locator('#plane canvas').is_hidden()
+    assert page.locator('#cTargetName').inner_text() == 'second'
+    no_input()
+    send(controls[-1], late)
+    frame(b['media_epoch'], 15, 'green', number=2)
+    page.locator('#keyboard:enabled').wait_for(state='attached')
+    assert pixel() != original
+    assert any(m.get('type') == 'acquire' and m['media_epoch'] == b['media_epoch']
+               and m['windowId'] == 'second' for m in commands)
     assert len(controls) == len(frames) == 1
-    page.locator('#pick').click()
+
+    before = len(selections())
+    pick('third')
+    wait_for(lambda: len(selections()) > before)
+    assert len(selections()) == before + 1 and selections()[-1]['windowId'] == 'third'
+    frame(selections()[-1]['media_epoch'], 16, 'blue')
+    page.locator('#keyboard:enabled').wait_for()
 
     catalogue(controls[-1], [])
     page.wait_for_timeout(120)
@@ -181,21 +209,21 @@ def continuity(browser, remote):
     wait_for(lambda: len(attachments) == 2)
     no_input()
     assert len(controls) == 1 and attachments[-1]['windowId'] == 'third'
-    frame(attachments[-1]['media_epoch'], 15, 'blue')
+    frame(attachments[-1]['media_epoch'], 17, 'blue')
     page.locator('#keyboard:enabled').wait_for()
 
-    send(controls[-1], dict(type='pong', inputPaused='focus_lost', epoch=15,
+    send(controls[-1], dict(type='pong', inputPaused='focus_lost', epoch=17,
                             media_epoch=attachments[-1]['media_epoch']))
     page.locator('#keyboard:disabled').wait_for()
     assert page.locator('#plane canvas').is_visible() and full()
-    frame(attachments[-1]['media_epoch'], 16, 'blue')
+    frame(attachments[-1]['media_epoch'], 18, 'blue')
     page.locator('#keyboard:enabled').wait_for()
 
     controls[-1].close()
     wait_for(lambda: len(attachments) == 3)
     no_input()
     assert len(controls) == 2 and attachments[-1]['windowId'] == 'third'
-    frame(attachments[-1]['media_epoch'], 17, 'blue')
+    frame(attachments[-1]['media_epoch'], 19, 'blue')
     page.locator('#keyboard:enabled').wait_for()
     assert len([m for m in commands if m.get('type') in ('key', 'text', 'click')]) == 0
 
@@ -217,4 +245,4 @@ if __name__ == '__main__':
         with (patch.dict('os.environ', {'NX_BUILD_ROOT': folder}),
               fixture(True) as remote, browser_session(sys.argv[1]) as chrome):
             continuity(chrome, remote)
-    print('Chrome passed catalog gaps, window closure, resize focus safety, route handoff and reconnect.')
+    print('Chrome passed interleaved switch recovery, catalog gaps, resize focus safety and route handoff.')

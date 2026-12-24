@@ -187,6 +187,7 @@ impl Worker {
 
 struct Active {
     window: WindowId,
+    title: String,
     proof: Proof,
     ordered: bool,
     // Fully written predecessors awaiting ordered paint receipts.
@@ -234,7 +235,7 @@ struct State {
     active: Option<Active>,
     selection: Option<Selection>,
     target_gone: Option<u64>,
-    selected_window: Option<(String, WindowId)>,
+    selected_window: Option<(String, WindowEntry)>,
     clock: Instant,
     health: EncoderHealth<()>,
     pause: Arc<AtomicBool>,
@@ -268,7 +269,7 @@ impl State {
 
     fn rebind(
         &mut self,
-        window: WindowId,
+        target: WindowEntry,
         proof: Proof,
         now: u64,
         phone: bool,
@@ -276,14 +277,22 @@ impl State {
         ordered: bool,
         media_epoch: u64,
     ) {
+        let WindowEntry { id: window, title } = target;
+        let title: String = title.chars().take(96).collect();
         self.target_gone = None;
-        self.selected_window = self
-            .control
-            .as_ref()
-            .map(|(owner, _)| (owner.clone(), window));
+        self.selected_window = self.control.as_ref().map(|(owner, _)| {
+            (
+                owner.clone(),
+                WindowEntry {
+                    id: window,
+                    title: title.clone(),
+                },
+            )
+        });
         self.health.reset(&());
         self.active = Some(Active {
             window,
+            title,
             proof,
             ordered,
             phone,
@@ -305,6 +314,26 @@ impl State {
             discarded_through: 0,
             input_paused: None,
         });
+    }
+
+    fn selection_reply(&self, mut reply: Json) -> Json {
+        if reply.get("error").is_some() {
+            let binding = self
+                .active
+                .as_ref()
+                .filter(|active| active.media_epoch != 0)
+                .map(|active| {
+                    Json::object([
+                        ("windowId", window_id(active.window).into()),
+                        ("title", active.title.as_str().into()),
+                        ("media_epoch", Json::Int(active.media_epoch as i64)),
+                        ("epoch", Json::Int(active.proof.session_epoch as i64)),
+                    ])
+                })
+                .unwrap_or(Json::Null);
+            reply.set("binding", binding);
+        }
+        reply
     }
 
     fn now(&self) -> u64 {
@@ -632,14 +661,14 @@ impl State {
                             return Ok(());
                         }
                         Err(error) if active.phone && error.kind() == ErrorKind::Interrupted => {
-                            let (window, annex, ordered, media_epoch) = (
-                                active.window,
-                                active.annex,
-                                active.ordered,
-                                active.media_epoch,
-                            );
-                            let proof = self.media.attach(window, now)?;
-                            self.rebind(window, proof, now, true, annex, ordered, media_epoch);
+                            let target = WindowEntry {
+                                id: active.window,
+                                title: active.title.clone(),
+                            };
+                            let (annex, ordered, media_epoch) =
+                                (active.annex, active.ordered, active.media_epoch);
+                            let proof = self.media.attach(target.id, now)?;
+                            self.rebind(target, proof, now, true, annex, ordered, media_epoch);
                             return Ok(());
                         }
                         Err(_) if annex.is_some() => {
@@ -986,8 +1015,7 @@ impl Connection {
             .windows()
             .unwrap_or_default()
             .into_iter()
-            .find(|entry| window_id(entry.id) == id)
-            .map(|entry| entry.id);
+            .find(|entry| window_id(entry.id) == id);
         let mut state = self.hub.lock();
         if !self.lease.live() || self.control || !state.permitted() {
             return Err(ErrorKind::PermissionDenied.into());
@@ -995,7 +1023,10 @@ impl Connection {
         let target = listed
             .or_else(|| {
                 let (_, previous) = state.selected_window.as_ref()?;
-                (media_epoch != 0 && window_id(*previous) == id).then_some(*previous)
+                (media_epoch != 0 && window_id(previous.id) == id).then(|| WindowEntry {
+                    id: previous.id,
+                    title: previous.title.clone(),
+                })
             })
             .ok_or(ErrorKind::NotFound)?;
         if media_epoch != 0
@@ -1011,7 +1042,7 @@ impl Connection {
         }
         let now = state.now();
         let proof = if state.active.as_ref().is_some_and(|active| !active.phone) && !phone {
-            match state.media.switch_target(target, now) {
+            match state.media.switch_target(target.id, now) {
                 Ok(proof) => proof,
                 Err(error) => {
                     state.stop();
@@ -1019,7 +1050,7 @@ impl Connection {
                 }
             }
         } else {
-            state.media.attach(target, now)?
+            state.media.attach(target.id, now)?
         };
         state.rebind(target, proof, now, phone, annex, ordered, media_epoch);
         Ok(proof)
@@ -1032,25 +1063,33 @@ impl Connection {
             .filter(|id| !id.is_empty() && id.len() <= 64)
             .ok_or(ErrorKind::InvalidData)?;
         let id = message.str_at("windowId").ok_or(ErrorKind::InvalidData)?;
-        let target = parse_window_id(id).ok_or(ErrorKind::InvalidData)?;
+        let target = parse_window_id(id);
         let backend = self.hub.lock().backend.clone();
-        let listed = backend
-            .windows()
-            .unwrap_or_default()
-            .into_iter()
-            .any(|entry| entry.id == target);
-        let destroyed = !listed
-            && backend
-                .verify_target(target)
-                .is_err_and(|error| error.kind() == ErrorKind::NotFound);
+        let listed = target.and_then(|target| {
+            backend
+                .windows()
+                .ok()?
+                .into_iter()
+                .find(|entry| entry.id == target)
+        });
+        let destroyed = listed.is_none()
+            && target.is_some_and(|target| {
+                backend
+                    .verify_target(target)
+                    .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+            });
         let mut state = self.hub.lock();
         if !state
             .control
             .as_ref()
             .is_some_and(|(_, lease)| Arc::ptr_eq(lease, &self.lease))
-            || !state.permitted()
+            || !self.lease.live()
         {
             return Err(ErrorKind::PermissionDenied.into());
+        }
+        let protected = state.paused() || !(state.desktop_available)();
+        if !state.permitted() && state.active.is_some() {
+            state.stop();
         }
         if let Some(previous) = &state.selection {
             if epoch <= previous.epoch {
@@ -1061,13 +1100,31 @@ impl Connection {
                     return Ok(None);
                 }
                 if previous.reply.str_at("error") != Some("target_pending") {
-                    return Ok(Some(previous.reply.clone()));
+                    return Ok(Some(state.selection_reply(previous.reply.clone())));
                 }
             }
         }
+        let mut reply = Json::object([
+            ("type", Json::from("targetSelected")),
+            ("media_epoch", Json::Int(epoch as i64)),
+            ("request_id", Json::from(request_id)),
+            ("windowId", Json::from(id)),
+        ]);
         let Some(active) = &mut state.active else {
-            // No producer is bound yet. The client can retry this exact request.
-            return Ok(None);
+            let error = if protected {
+                "capture_unavailable"
+            } else if target.is_none() {
+                "target_invalid"
+            } else if destroyed {
+                "target_gone"
+            } else if state.target_gone.is_some() {
+                "capture_unavailable"
+            } else {
+                // The initial frame channel might still be attaching.
+                "target_pending"
+            };
+            reply.set("error", error.into());
+            return Ok(Some(state.selection_reply(reply)));
         };
         if active.media_epoch == 0 || epoch <= active.media_epoch {
             return Ok(None);
@@ -1075,15 +1132,9 @@ impl Connection {
         let (annex, ordered) = (active.annex, active.ordered);
         active.lease = None;
         active.gesture = None;
-        let mut reply = Json::object([
-            ("type", Json::from("targetSelected")),
-            ("media_epoch", Json::Int(epoch as i64)),
-            ("request_id", Json::from(request_id)),
-            ("windowId", Json::from(id)),
-        ]);
         let now = state.now();
-        match state.media.release_input() {
-            Ok(()) if listed => match state.media.attach(target, now) {
+        match (state.media.release_input(), listed) {
+            (Ok(()), Some(target)) => match state.media.attach(target.id, now) {
                 Ok(proof) => {
                     state.rebind(target, proof, now, true, annex, ordered, epoch);
                     reply.set("epoch", Json::Int(proof.session_epoch as i64));
@@ -1093,15 +1144,17 @@ impl Connection {
                     reply.set("error", Json::from("capture_unavailable"));
                 }
             },
-            Ok(()) => reply.set(
+            (Ok(()), None) => reply.set(
                 "error",
-                Json::from(if destroyed {
+                Json::from(if target.is_none() {
+                    "target_invalid"
+                } else if destroyed {
                     "target_gone"
                 } else {
                     "target_pending"
                 }),
             ),
-            Err(_) => {
+            (Err(_), _) => {
                 state.stop();
                 reply.set("error", Json::from("cleanup_pending"));
             }
@@ -1112,7 +1165,7 @@ impl Connection {
             target: id.into(),
             reply: reply.clone(),
         });
-        Ok(Some(reply))
+        Ok(Some(state.selection_reply(reply)))
     }
 
     fn command(&self, message: &Json) -> io::Result<bool> {
@@ -2232,6 +2285,52 @@ mod tests {
         assert_eq!(control.reply(&closed).unwrap(), Some(denied));
         assert_eq!(hub.lock().active.as_ref().unwrap().window, WINDOW);
         assert!(control.lease.live() && frames.lease.live());
+    }
+
+    #[test]
+    fn failed_switch_reports_the_latest_committed_binding_even_before_its_receipt_arrives() {
+        struct Catalog;
+        impl MediaBackend for Catalog {
+            fn windows(&self) -> io::Result<Vec<WindowEntry>> {
+                Fixture.windows()
+            }
+            fn open(&self, target: WindowId) -> io::Result<Box<dyn CapturePipeline>> {
+                Fixture.open(target)
+            }
+            fn verify_target(&self, _: WindowId) -> io::Result<()> {
+                Err(ErrorKind::NotFound.into())
+            }
+        }
+
+        let hub = MediaChannels::new(Catalog, Fixture);
+        let (control, _frames, _) = channels(&hub);
+        hub.lock().active.as_mut().unwrap().media_epoch = 1;
+        let late = control.reply(&select(2, SECOND, "b")).unwrap().unwrap();
+        let closed = select(3, WindowId { hwnd: 23, ..WINDOW }, "c");
+        let failed = control.reply(&closed).unwrap().unwrap();
+        assert_eq!(failed.str_at("error"), Some("target_gone"));
+        let binding = failed.get("binding").unwrap();
+        assert_eq!(binding.int_at("media_epoch"), Some(2));
+        assert_eq!(binding.int_at("epoch"), late.int_at("epoch"));
+        assert_eq!(binding.str_at("windowId"), Some(window_id(SECOND).as_str()));
+        assert_eq!(
+            binding.str_at("title"),
+            hub.windows()
+                .unwrap()
+                .iter()
+                .find(|row| row.id == SECOND)
+                .map(|row| row.title.as_str())
+        );
+        assert_eq!(control.reply(&closed).unwrap(), Some(failed));
+
+        let mut invalid = select(4, SECOND, "invalid");
+        invalid.set("windowId", "malformed".into());
+        let reply = control.reply(&invalid).unwrap().unwrap();
+        assert_eq!(reply.str_at("error"), Some("target_invalid"));
+        assert_eq!(reply.get("binding").unwrap().int_at("media_epoch"), Some(2));
+        hub.lock().stop();
+        let replay = control.reply(&invalid).unwrap().unwrap();
+        assert_eq!(replay.get("binding"), Some(&Json::Null));
     }
 
     #[test]
