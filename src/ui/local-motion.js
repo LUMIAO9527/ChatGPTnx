@@ -4,6 +4,7 @@
 'use strict';
 window.NXLocalMotion=(()=>{
   const models=new Map();let frame=0;
+  const loginAnimations=new Map();
   const enabled=()=>window.NXMotion?.enabled();
   const find=(root,selector)=>[...(root.matches?.(selector)?[root]:[]),...root.querySelectorAll(selector)];
   const segmentKey=node=>'segment:'+node.dataset.segment;
@@ -43,6 +44,73 @@ window.NXLocalMotion=(()=>{
   function stop(){
     cancelAnimationFrame(frame);frame=0;
     for(const model of models.values())release(model);models.clear();
+    for(const animation of loginAnimations.values())animation.cancel();
+    loginAnimations.clear();
+  }
+  function animateLogin(node,frames){
+    if(node.__nxMotionOwned)return; // Navigation already owns this element's presentation.
+    loginAnimations.get(node)?.cancel();
+    const animation=node.animate(frames,{duration:180,easing:'cubic-bezier(.2,.7,.25,1)'});
+    loginAnimations.set(node,animation);
+    animation.onfinish=animation.oncancel=()=>{
+      if(loginAnimations.get(node)===animation)loginAnimations.delete(node);
+    };
+  }
+  function loginItems(root){
+    const selectors={
+      prompt:'.codex-download',choice:'.codex-download [data-action="download-codex"]',
+      material:'.login-material',hero:'.login-hero',
+      completion:'.login-body > .confirm-mark',title:'.login-body > .confirm-title',
+      note:'.login-body > .note',actions:'.login-footer'
+    };
+    return Object.entries(selectors).flatMap(([key,selector])=>{
+      const node=root.querySelector(selector);return node?[[key,node]]:[];
+    });
+  }
+  function loginContent(key,node){
+    if(key==='actions')return [...node.querySelectorAll('[data-action]')].filter(button=>
+      !button.closest('[role="menu"]')).map(button=>button.dataset.action+':'+button.textContent.trim()).join('|');
+    return key==='choice'||key==='title'||key==='note'?node.textContent.trim():'';
+  }
+  function loginTop(node){
+    const top=node.getBoundingClientRect().top;
+    const translate=getComputedStyle(node).translate.split(' ');
+    return {top,goal:top-(parseFloat(translate[1])||0)};
+  }
+  function beforeLogin(root){
+    if(!enabled())return null;
+    return new Map(loginItems(root).map(([key,node])=>[key,{
+      node,...loginTop(node),text:loginContent(key,node)
+    }]));
+  }
+  function afterLogin(root,prior){
+    if(!prior||!enabled())return;
+    const items=loginItems(root),found=new Map(items);
+    for(const [key,old] of prior)if(found.get(key)!==old.node)loginAnimations.get(old.node)?.cancel();
+    for(const [key,node] of items){
+      const old=prior.get(key);
+      if(!old){
+        if(key==='prompt')animateLogin(node,[{opacity:.25,clipPath:'inset(0 0 100% 0)'},{opacity:1,clipPath:'inset(0)'}]);
+        else if(key!=='choice'){
+          const opacity=['completion','title','note'].includes(key) ? .85 : .45;
+          animateLogin(node,[{opacity},{opacity:1}]);
+        }
+        continue;
+      }
+      if(old.text!==loginContent(key,node))animateLogin(node,[{opacity:.55},{opacity:1}]);
+      if(key!=='material'&&key!=='hero')continue;
+      const animation=loginAnimations.get(node);
+      // Ignore a poll that kept the target layout. If it changed, retarget
+      // from the rendered position captured before the DOM update.
+      if(Math.abs(old.goal-loginTop(node).goal)<.5)continue;
+      animation?.cancel();
+      const shift=old.top-node.getBoundingClientRect().top;
+      animateLogin(node,[{translate:`0 ${shift}px`},{translate:'0 0'}]);
+    }
+  }
+  function loginStatus(before,after){
+    if(enabled()&&before&&after&&before!==after.textContent)
+      animateLogin(after,[{opacity:.5},{opacity:1}]);
   }
   function bounded(model,pose){
     if(model.kind==='segment'){
@@ -170,5 +238,6 @@ window.NXLocalMotion=(()=>{
     buttons.forEach((node,i)=>{node.classList.toggle('active',i===index);node.setAttribute('aria-pressed',String(i===index));});
     group.style.setProperty('--segment-index',index);afterPatch(group,prior);
   }
-  return {beforePatch,afterPatch,select,stop,active:()=>models.size>0};
+  return {beforePatch,afterPatch,beforeLogin,afterLogin,loginStatus,select,stop,
+    active:()=>models.size+loginAnimations.size>0};
 })();

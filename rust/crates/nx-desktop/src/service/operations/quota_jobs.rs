@@ -1019,7 +1019,7 @@ impl Service {
         }
         jobs.last_tick = Some((now, unix));
         jobs.observe_network(now, online);
-        let blocked = self.quitting || self.switching() || self.login_flow.is_some();
+        let blocked = self.quitting || self.switching() || self.login_flow.borrow().is_some();
         if blocked && !jobs.blocked {
             jobs.cancel();
         }

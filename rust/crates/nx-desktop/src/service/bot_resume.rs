@@ -247,16 +247,18 @@ impl Service {
         }
     }
     pub(crate) fn poll_bot_resume(&mut self) -> bool {
-        if self.login_flow.is_some() {
+        if self.login_flow.borrow().is_some() {
             #[cfg(windows)]
             self.poll_queries();
-            let Some(flow) = self.login_flow.as_mut() else {
-                return true;
-            };
-            if flow.ready(self.ports.clock.monotonic_ms()) {
-                let kind = flow.kind();
+            let now = self.ports.clock.monotonic_ms();
+            let due = self
+                .login_flow
+                .borrow_mut()
+                .as_mut()
+                .and_then(|flow| flow.ready(now).then(|| flow.kind()));
+            if let Some(kind) = due {
                 let result = self.finish_login(kind);
-                if result.bool_at("ok") == Some(false) && self.login_flow.is_none() {
+                if result.bool_at("ok") == Some(false) && self.login_flow.borrow().is_none() {
                     self.extra.error = Some(result);
                 }
             }

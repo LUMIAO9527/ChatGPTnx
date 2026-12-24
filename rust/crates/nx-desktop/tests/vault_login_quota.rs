@@ -3311,3 +3311,170 @@ fn vault_secure_private_path_verifies_identity_and_acl_on_success() {
     // A second pass must also verify the identity and read back the DACL.
     nx_desktop::vault_store::secure_private_path(&file).unwrap();
 }
+
+struct CodexReleaseSource {
+    metadata: Vec<u8>,
+    asset: Vec<u8>,
+    gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl nx_desktop::updater::ReleaseSource for CodexReleaseSource {
+    fn get(
+        &self,
+        request: &HttpRequest,
+        _limit: usize,
+        _cancel: &AtomicBool,
+    ) -> std::io::Result<HttpResponse> {
+        self.calls.lock().unwrap().push(request.url.clone());
+        if request.url == nx_desktop::codex_fetch::RELEASE {
+            if let Some(gate) = &self.gate {
+                let (lock, cond) = gate.as_ref();
+                let guard = lock.lock().unwrap();
+                let _ = cond
+                    .wait_timeout_while(guard, Duration::from_secs(5), |ready| !*ready)
+                    .unwrap();
+            }
+            return Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: self.metadata.clone(),
+            });
+        }
+        if request
+            .url
+            .starts_with("https://github.com/openai/codex/releases/download/")
+        {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: self.asset.clone(),
+            });
+        }
+        Err(std::io::Error::other("unexpected codex download request"))
+    }
+}
+
+const CODEX_TAR_GZ_HEX: &str = "1f8b080090a92c6b02ffedcdb10ac23010c6f1b36b5fc21788b42406471747c1b98b4892c1415b8cda3c81cf6d6817751475f1ff83e33b3e38ceb53e249516766b8dea9ceaf747dff6511de2d5cd420af20155668d19327bcdfa611ffb5acfb59669253f7089e7dd29bf97ffb46edebf5de6d9ac44fc6df2d4775248590800000000000000000000000000e08bee0a12a19300280000";
+
+fn codex_release_source(gate: Option<Arc<(Mutex<bool>, Condvar)>>) -> Arc<CodexReleaseSource> {
+    let asset: Vec<u8> = (0..CODEX_TAR_GZ_HEX.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&CODEX_TAR_GZ_HEX[index..index + 2], 16).unwrap())
+        .collect();
+    let name = "codex-x86_64-pc-windows-msvc.exe.tar.gz";
+    let digest = nx_vault::sha256::digest_hex(&asset);
+    let metadata = Json::object([
+        ("tag_name", Json::from("rust-v0.1.0")),
+        (
+            "assets",
+            Json::Array(vec![Json::object([
+                ("name", Json::from(name)),
+                ("size", Json::Int(asset.len() as i64)),
+                (
+                    "browser_download_url",
+                    Json::from(format!(
+                        "https://github.com/openai/codex/releases/download/rust-v0.1.0/{name}"
+                    )),
+                ),
+                ("digest", Json::from(format!("sha256:{digest}"))),
+            ])]),
+        ),
+    ])
+    .to_compact()
+    .unwrap()
+    .into_bytes();
+    Arc::new(CodexReleaseSource {
+        metadata,
+        asset,
+        gate,
+        calls: Mutex::new(Vec::new()),
+    })
+}
+
+#[test]
+fn service_missing_codex_returns_structured_status_or_downloads_official_component() {
+    let dir = TestDir::new("codex-missing-download");
+    let (store, _raw) = setup_store(&dir, "a@example.com", "ws-a", true, "a");
+    let missing_process = FakeCodexProcess::missing_codex();
+    let mut service =
+        Service::with_ports(login_ports(missing_process, FakeClock::new(1_700_000_000)))
+            .with_store(store.clone());
+    let missing = service.add_start(&[Json::Null, Json::Bool(false), Json::Bool(false)]);
+    assert_eq!(missing.bool_at("ok"), Some(true));
+    assert_eq!(missing.bool_at("accepted"), Some(false));
+    assert_eq!(missing.bool_at("codex_missing"), Some(true));
+    let data = service.get_data(false);
+    assert_eq!(data.str_at("login"), None);
+    assert_eq!(data.bool_at("adding"), Some(false));
+    let missing_reauth = service.reauth_start(&[
+        Json::from("a@example.com"),
+        Json::Bool(false),
+        Json::Bool(false),
+    ]);
+    assert_eq!(missing_reauth.bool_at("codex_missing"), Some(true));
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let source = codex_release_source(Some(gate.clone()));
+    let mut process = FakeCodexProcess::new(login_script(
+        "login-codex",
+        "https://auth.openai.com/oauth/authorize?x=1",
+        "login-codex",
+        true,
+    ));
+    process.codex = Err(PortError::Invalid(
+        "未找到原生 codex.exe（不支持 .cmd 回退）".to_owned(),
+    ));
+    let launches = process.launches.clone();
+    let mut service = Service::with_ports(login_ports(process, FakeClock::new(1_700_000_000)))
+        .with_store(store.clone())
+        .with_codex_source(source.clone());
+    let started = service.add_start(&[Json::Null, Json::Bool(false), Json::Bool(true)]);
+    assert_eq!(started.bool_at("ok"), Some(true));
+    assert_eq!(started.bool_at("accepted"), Some(true));
+    let downloading = service.get_data(false);
+    assert_eq!(
+        downloading
+            .get("login")
+            .and_then(|flow| flow.str_at("phase")),
+        Some("downloading")
+    );
+    assert_eq!(
+        downloading
+            .get("login_progress")
+            .and_then(|progress| progress.str_at("message")),
+        Some("正在下载官方登录组件…")
+    );
+    assert!(!store.data_dir().join("codex").join("codex.exe").exists());
+    set_flag(&gate);
+    let mut waiting = None;
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(25));
+        let data = service.get_data(false);
+        if data.get("login").and_then(|flow| flow.str_at("phase")) == Some("waiting") {
+            waiting = Some(data);
+            break;
+        }
+    }
+    let waiting = waiting.expect("download must transition into waiting login");
+    assert_eq!(
+        waiting
+            .get("login_progress")
+            .and_then(|progress| progress.str_at("message")),
+        Some("等待登录")
+    );
+    let cached = store.data_dir().join("codex").join("codex.exe");
+    assert!(cached.is_file());
+    let launches = launches.lock().unwrap();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].codex, cached);
+    drop(launches);
+    assert!(source
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|url| url.contains("codex-x86_64-pc-windows-msvc.exe.tar.gz")));
+    let cancel = service.add_cancel();
+    assert_eq!(cancel.bool_at("accepted"), Some(true));
+}

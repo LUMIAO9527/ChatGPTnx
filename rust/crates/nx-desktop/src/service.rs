@@ -10,7 +10,8 @@
 use crate::account_switch::{self, SwitchFailure, SwitchOutcome, SwitchRequest};
 use crate::assets::PRODUCT_VERSION;
 use crate::bridge;
-use crate::login::{LoginEngine, LoginFlow, LoginKind};
+use crate::codex_fetch;
+use crate::login::{self, LoginEngine, LoginFlow, LoginKind};
 use crate::panel_focus::{BlurLease, BlurLeases, BlurReason};
 use crate::ports::{empty_agent_usage_report, Ports};
 use crate::quota_net::{QuotaNet, QuotaState};
@@ -20,7 +21,7 @@ use crate::resume_dispatch::{
 use crate::vault_store::{BackupSession, Store};
 use nx_vault::json::Json;
 use nx_vault::settings::default_settings;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
@@ -452,10 +453,14 @@ pub struct Service {
     last_operation_id: Option<String>,
     store: Option<Store>,
     backup: BackupSession,
-    login_flow: Option<LoginFlow>,
-    login_blur: Option<BlurLease>,
+    login_flow: RefCell<Option<LoginFlow>>,
+    login_blur: RefCell<Option<BlurLease>>,
     login_result: Option<Json>,
-    login_progress: Option<Json>,
+    login_progress: RefCell<Option<Json>>,
+    codex_source: Arc<dyn crate::updater::ReleaseSource>,
+    codex_download: RefCell<Option<CodexDownloadJob>>,
+    download_error: RefCell<Option<Json>>,
+    desktop_login: Option<DesktopLogin>,
     quota_state: Option<std::sync::Arc<QuotaState>>,
     notices: notices::Notices,
     switch_notice_sink: Option<SwitchNoticeSink>,
@@ -468,6 +473,28 @@ pub struct Service {
     pauses: PauseHandle,
     switching: bool,
     updates: Option<std::cell::RefCell<crate::update_state::Updates>>,
+}
+
+struct CodexDownloadJob {
+    receiver:
+        std::sync::mpsc::Receiver<std::result::Result<std::path::PathBuf, codex_fetch::FetchError>>,
+    cancel: Arc<AtomicBool>,
+    committed: Arc<AtomicBool>,
+    kind: LoginKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DesktopLoginPhase {
+    Parking,
+    Login,
+}
+
+struct DesktopLogin {
+    id: String,
+    kind: LoginKind,
+    target_email: Option<String>,
+    previous: Option<String>,
+    phase: DesktopLoginPhase,
 }
 
 impl Default for Service {
@@ -677,10 +704,14 @@ impl Service {
             last_operation_id: None,
             store: None,
             backup: BackupSession::default(),
-            login_flow: None,
-            login_blur: None,
+            login_flow: RefCell::new(None),
+            login_blur: RefCell::new(None),
             login_result: None,
-            login_progress: None,
+            login_progress: RefCell::new(None),
+            codex_source: Arc::new(crate::updater::SystemReleaseSource),
+            codex_download: RefCell::new(None),
+            download_error: RefCell::new(None),
+            desktop_login: None,
             quota_state: None,
             notices: Default::default(),
             switch_notice_sink: None,
@@ -744,6 +775,11 @@ impl Service {
         self
     }
 
+    pub fn with_codex_source(mut self, source: Arc<dyn crate::updater::ReleaseSource>) -> Self {
+        self.codex_source = source;
+        self
+    }
+
     fn update_snapshot(&self) -> Json {
         self.updates.as_ref().map_or_else(
             || {
@@ -782,7 +818,7 @@ impl Service {
         let applying = matches!(method, "install_update" | "uninstall_app");
         if applying
             && (self.switching
-                || self.login_flow.is_some()
+                || self.login_flow.borrow().is_some()
                 || self.recovery_needed
                 || updates.busy()
                 || operations_active)
@@ -839,8 +875,8 @@ impl Service {
         self.store.as_ref()
     }
 
-    pub fn login_flow(&mut self) -> Option<&mut LoginFlow> {
-        self.login_flow.as_mut()
+    pub fn login_flow(&mut self) -> Option<std::cell::RefMut<'_, LoginFlow>> {
+        std::cell::RefMut::filter_map(self.login_flow.borrow_mut(), Option::as_mut).ok()
     }
 
     pub fn login_result(&self) -> Option<&Json> {
@@ -989,6 +1025,7 @@ impl Service {
     /// Public state snapshot shared with the UI. Only allow-listed fields are
     /// copied; no vault secret, login token, or raw credential can appear.
     pub fn get_data(&self, initial: bool) -> Json {
+        self.poll_codex_download();
         let (vault, vault_error) = match &self.store {
             Some(store) => match store.vault_public() {
                 Ok(value) => (value, Json::Null),
@@ -1009,13 +1046,43 @@ impl Service {
         let background = false;
         let refreshing =
             self.extra.operation.as_ref().and_then(|o| o.str_at("kind")) == Some("refresh");
-        let flow_json = self.login_flow.as_ref().map_or(Json::Null, login_flow_json);
-        let flow_kind = self.login_flow.as_ref().map(LoginFlow::kind);
-        let retrying = self.login_flow.as_ref().is_some_and(LoginFlow::is_retrying);
+        let (flow_json, flow_kind, retrying) = {
+            let flow = self.login_flow.borrow();
+            (
+                flow.as_ref().map_or(Json::Null, login_flow_json),
+                flow.as_ref().map(LoginFlow::kind),
+                flow.as_ref().is_some_and(LoginFlow::is_retrying),
+            )
+        };
+        let desktop_add = self
+            .desktop_login
+            .as_ref()
+            .filter(|item| item.kind == LoginKind::Add);
+        let desktop_reauth = self
+            .desktop_login
+            .as_ref()
+            .filter(|item| item.kind == LoginKind::Reauth);
         let add_login_status = match (flow_kind, retrying) {
             (Some(LoginKind::Add), false) => "waiting",
             (Some(LoginKind::Add), true) => "retry",
+            _ if desktop_add.is_some() => desktop_add
+                .map(|item| self.desktop_login_status(item))
+                .unwrap_or("inactive"),
             _ => "inactive",
+        };
+        let adding_active = flow_kind == Some(LoginKind::Add) || desktop_add.is_some();
+        let add_state = desktop_add.map_or(Json::Null, desktop_login_json);
+        let login_json = if flow_kind.is_some() {
+            flow_json.clone()
+        } else {
+            Json::Null
+        };
+        let reauth_json = if flow_kind == Some(LoginKind::Reauth) {
+            flow_json
+        } else if let Some(login) = desktop_reauth {
+            desktop_login_json(login)
+        } else {
+            Json::Null
         };
         let mut data = Json::object([
             ("version", Json::from(PRODUCT_VERSION)),
@@ -1030,35 +1097,28 @@ impl Service {
             ("switch_recovery_needed", self.recovery_needed.into()),
             ("refreshing", Json::Bool(refreshing)),
             ("background_refreshing", Json::Bool(background)),
-            (
-                "login",
-                if flow_kind.is_some() {
-                    flow_json.clone()
-                } else {
-                    Json::Null
-                },
-            ),
-            ("adding", Json::Bool(flow_kind == Some(LoginKind::Add))),
-            ("add_state", Json::Null),
+            ("login", login_json),
+            ("adding", Json::Bool(adding_active)),
+            ("add_state", add_state),
             ("add_login_status", Json::from(add_login_status)),
-            (
-                "reauth",
-                if flow_kind == Some(LoginKind::Reauth) {
-                    flow_json
-                } else {
-                    Json::Null
-                },
-            ),
+            ("reauth", reauth_json),
             (
                 "login_progress",
-                self.login_progress.clone().unwrap_or(Json::Null),
+                self.login_progress.borrow().clone().unwrap_or(Json::Null),
             ),
             (
                 "login_result",
                 self.login_result.clone().unwrap_or(Json::Null),
             ),
             ("update", self.update_snapshot()),
-            ("last_error", self.extra.error.clone().unwrap_or(Json::Null)),
+            (
+                "last_error",
+                self.extra
+                    .error
+                    .clone()
+                    .or_else(|| self.download_error.borrow().clone())
+                    .unwrap_or(Json::Null),
+            ),
             (
                 "last_result",
                 self.extra.result.clone().unwrap_or(Json::Null),
@@ -1426,7 +1486,7 @@ impl Service {
         let deadline = std::time::Instant::now() + budget;
         self.quitting = true;
         self.reset_panel_focus();
-        self.login_blur = None;
+        *self.login_blur.borrow_mut() = None;
         #[cfg(windows)]
         self.close_hotkeys();
         #[cfg(windows)]
@@ -1605,10 +1665,10 @@ impl Service {
             "backup_import" => Ok(self.backup_import(args.first())),
             "backup_export" => Ok(self.backup_export(args)),
             "add_start" => Ok(self.add_start(args)),
-            "add_cancel" => Ok(self.add_cancel()),
+            "add_cancel" => Ok(self.add_cancel_args(args)),
             "add_finish" => Ok(self.add_finish()),
             "reauth_start" => Ok(self.reauth_start(args)),
-            "reauth_cancel" => Ok(self.reauth_cancel()),
+            "reauth_cancel" => Ok(self.reauth_cancel_args(args)),
             "reauth_finish" => Ok(self.reauth_finish()),
             "consume_reset" => Ok(self.consume_reset(args)),
             "get_usage" => Ok(self.get_usage(args)),
@@ -2824,16 +2884,14 @@ impl Service {
         ])
     }
 
-    fn login_engine_parts(&self) -> Option<(Store, &Ports)> {
-        let store = self.store.clone()?;
-        Some((store, &self.ports))
-    }
-
     pub fn add_start(&mut self, args: &[Json]) -> Json {
         if self.store.is_none() {
             return Self::login_unavailable();
         }
-        if self.login_flow.is_some() {
+        if self.login_flow.borrow().is_some()
+            || self.desktop_login.is_some()
+            || self.codex_download.borrow().is_some()
+        {
             return Json::object([
                 ("ok", Json::Bool(false)),
                 ("error", Json::from("已在登录流程中")),
@@ -2846,31 +2904,51 @@ impl Service {
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
         let use_existing = matches!(args.get(1), Some(Json::Bool(true)));
-        let Some((store, ports)) = self.login_engine_parts() else {
+        let download = matches!(args.get(2), Some(Json::Bool(true)));
+        let desktop_fallback = matches!(args.get(3), Some(Json::Bool(true)));
+        let Some(store) = self.store.clone() else {
             return Self::login_unavailable();
         };
-        let blur = self.blur_leases.acquire(BlurReason::Login);
-        let engine = LoginEngine::new(&store, &*ports.process, &*ports.clock);
-        match engine.start_add(email.as_deref(), use_existing) {
-            Ok(flow) => {
-                let id = flow.id().to_owned();
-                self.login_result = None;
-                self.login_progress = Some(Json::object([
-                    ("kind", Json::from("add")),
-                    ("status", Json::from("waiting")),
-                    ("message", Json::from("等待登录")),
-                ]));
-                self.login_flow = Some(flow);
-                self.login_blur = Some(blur);
-                self.bump_revision();
-                Json::object([
-                    ("ok", Json::Bool(true)),
-                    ("accepted", Json::Bool(true)),
-                    ("id", Json::from(id)),
-                ])
+        *self.download_error.borrow_mut() = None;
+        let available = login::locate_codex(&*self.ports.process, store.data_dir()).is_ok();
+        if !available && !download {
+            if desktop_fallback {
+                if let Some(target) = email.as_deref() {
+                    if let Some(existing) = store
+                        .read_accounts()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|item| item.eq_ignore_ascii_case(target))
+                    {
+                        return self.reauth_start(&[
+                            Json::from(existing),
+                            Json::Bool(use_existing),
+                            Json::Bool(false),
+                            Json::Bool(true),
+                        ]);
+                    }
+                }
+                return self.start_desktop_login(&store, LoginKind::Add, email);
             }
-            Err(failure) => failure.to_json(),
+            return Json::object([
+                ("ok", Json::Bool(true)),
+                ("accepted", Json::Bool(false)),
+                ("codex_missing", Json::Bool(true)),
+            ]);
         }
+        let engine = LoginEngine::new(&store, &*self.ports.process, &*self.ports.clock);
+        let mut flow = match engine.prepare_add(email.as_deref(), use_existing) {
+            Ok(flow) => flow,
+            Err(failure) => return failure.to_json(),
+        };
+        let blur = self.blur_leases.acquire(BlurReason::Login);
+        if !available {
+            return self.begin_download(LoginKind::Add, flow, blur);
+        }
+        if let Err(failure) = engine.start_prepared(&mut flow) {
+            return failure.to_json();
+        }
+        self.finish_prepared_start(LoginKind::Add, flow, blur)
     }
 
     pub fn reauth_start(&mut self, args: &[Json]) -> Json {
@@ -2883,38 +2961,71 @@ impl Service {
                 ("error", Json::from("账号不在清单中")),
             ]);
         };
-        if self.login_flow.is_some() {
+        if self.login_flow.borrow().is_some()
+            || self.desktop_login.is_some()
+            || self.codex_download.borrow().is_some()
+        {
             return Json::object([
                 ("ok", Json::Bool(false)),
                 ("error", Json::from("已在重新登录流程中")),
             ]);
         }
         let use_existing = matches!(args.get(1), Some(Json::Bool(true)));
-        let Some((store, ports)) = self.login_engine_parts() else {
+        let download = matches!(args.get(2), Some(Json::Bool(true)));
+        let desktop_fallback = matches!(args.get(3), Some(Json::Bool(true)));
+        let Some(store) = self.store.clone() else {
             return Self::login_unavailable();
         };
-        let blur = self.blur_leases.acquire(BlurReason::Login);
-        let engine = LoginEngine::new(&store, &*ports.process, &*ports.clock);
-        match engine.start_reauth(email, use_existing) {
-            Ok(flow) => {
-                let id = flow.id().to_owned();
-                self.login_result = None;
-                self.login_progress = Some(Json::object([
-                    ("kind", Json::from("reauth")),
-                    ("status", Json::from("waiting")),
-                    ("message", Json::from("等待登录")),
-                ]));
-                self.login_flow = Some(flow);
-                self.login_blur = Some(blur);
-                self.bump_revision();
-                Json::object([
-                    ("ok", Json::Bool(true)),
-                    ("accepted", Json::Bool(true)),
-                    ("id", Json::from(id)),
-                ])
+        *self.download_error.borrow_mut() = None;
+        let existing = store
+            .read_accounts()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|item| item.eq_ignore_ascii_case(email.trim()));
+        let Some(existing) = existing else {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("账号不在清单中")),
+            ]);
+        };
+        let available = login::locate_codex(&*self.ports.process, store.data_dir()).is_ok();
+        if !available && !download {
+            if desktop_fallback {
+                let complete = store
+                    .snapshot_path(&existing)
+                    .ok()
+                    .and_then(|path| nx_vault::credential::identity(&path))
+                    .is_some_and(|(who, workspace)| {
+                        workspace.is_some()
+                            && who.is_some_and(|who| who.eq_ignore_ascii_case(&existing))
+                    });
+                if !complete {
+                    return Json::object([
+                        ("ok", Json::Bool(false)),
+                        ("error", Json::from("账号快照不完整，无法安全重新登录")),
+                    ]);
+                }
+                return self.start_desktop_login(&store, LoginKind::Reauth, Some(existing));
             }
-            Err(failure) => failure.to_json(),
+            return Json::object([
+                ("ok", Json::Bool(true)),
+                ("accepted", Json::Bool(false)),
+                ("codex_missing", Json::Bool(true)),
+            ]);
         }
+        let engine = LoginEngine::new(&store, &*self.ports.process, &*self.ports.clock);
+        let mut flow = match engine.prepare_reauth(&existing, use_existing) {
+            Ok(flow) => flow,
+            Err(failure) => return failure.to_json(),
+        };
+        let blur = self.blur_leases.acquire(BlurReason::Login);
+        if !available {
+            return self.begin_download(LoginKind::Reauth, flow, blur);
+        }
+        if let Err(failure) = engine.start_prepared(&mut flow) {
+            return failure.to_json();
+        }
+        self.finish_prepared_start(LoginKind::Reauth, flow, blur)
     }
 
     pub fn add_finish(&mut self) -> Json {
@@ -2925,26 +3036,454 @@ impl Service {
         self.finish_login(LoginKind::Reauth)
     }
 
-    fn finish_login(&mut self, kind: LoginKind) -> Json {
+    fn finish_prepared_start(&mut self, kind: LoginKind, flow: LoginFlow, blur: BlurLease) -> Json {
+        let id = flow.id().to_owned();
+        self.login_result = None;
+        *self.login_progress.borrow_mut() = Some(Json::object([
+            ("kind", Json::from(kind.as_str())),
+            ("status", Json::from("waiting")),
+            ("message", Json::from("等待登录")),
+        ]));
+        *self.login_flow.borrow_mut() = Some(flow);
+        *self.login_blur.borrow_mut() = Some(blur);
+        *self.download_error.borrow_mut() = None;
+        self.bump_revision();
+        Json::object([
+            ("ok", Json::Bool(true)),
+            ("accepted", Json::Bool(true)),
+            ("id", Json::from(id)),
+        ])
+    }
+
+    fn begin_download(&mut self, kind: LoginKind, mut flow: LoginFlow, blur: BlurLease) -> Json {
         let Some(store) = self.store.clone() else {
             return Self::login_unavailable();
         };
-        let missing = match kind {
-            LoginKind::Add => "请先开始添加账号",
-            LoginKind::Reauth => "请先开始重新登录",
-        };
-        let Some(flow) = self.login_flow.as_mut() else {
-            return Json::object([("ok", Json::Bool(false)), ("error", Json::from(missing))]);
-        };
-        if flow.kind() != kind {
-            return Json::object([("ok", Json::Bool(false)), ("error", Json::from(missing))]);
+        flow.set_downloading(true);
+        let id = flow.id().to_owned();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let committed = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let source = self.codex_source.clone();
+        let data_dir = store.data_dir().to_path_buf();
+        let cancel_flag = cancel.clone();
+        let committed_flag = committed.clone();
+        let spawned = std::thread::Builder::new()
+            .name("nx-codex-download".into())
+            .spawn(move || {
+                let result = codex_fetch::download_codex_with_commit(
+                    &data_dir,
+                    source.as_ref(),
+                    &cancel_flag,
+                    codex_fetch::CodexArch::current(),
+                    Some(&committed_flag),
+                );
+                let _ = sender.send(result);
+            });
+        if spawned.is_err() {
+            flow.cleanup();
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("无法开始下载官方登录组件")),
+                ("error_code", Json::from("codex_download")),
+            ]);
         }
-        let _attempt_blur = self.blur_leases.acquire(BlurReason::Login);
+        *self.login_flow.borrow_mut() = Some(flow);
+        *self.login_progress.borrow_mut() = Some(Json::object([
+            ("kind", Json::from(kind.as_str())),
+            ("status", Json::from("downloading")),
+            ("message", Json::from("正在下载官方登录组件…")),
+        ]));
+        self.login_result = None;
+        *self.login_blur.borrow_mut() = Some(blur);
+        *self.codex_download.borrow_mut() = Some(CodexDownloadJob {
+            receiver,
+            cancel,
+            committed,
+            kind,
+        });
+        *self.download_error.borrow_mut() = None;
+        self.bump_revision();
+        Json::object([
+            ("ok", Json::Bool(true)),
+            ("accepted", Json::Bool(true)),
+            ("id", Json::from(id)),
+        ])
+    }
+
+    fn poll_codex_download(&self) {
+        let received = {
+            let jobs = self.codex_download.borrow();
+            let Some(job) = jobs.as_ref() else {
+                return;
+            };
+            match job.receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(codex_fetch::FetchError {
+                        code: "codex_download",
+                        message: "无法准备组件，请重试".to_owned(),
+                    }))
+                }
+            }
+        };
+        let Some(result) = received else {
+            return;
+        };
+        let Some(job) = self.codex_download.borrow_mut().take() else {
+            return;
+        };
+        let committed = job.committed.load(Ordering::SeqCst);
+        let cancelled = job.cancel.load(Ordering::Acquire);
+        match result {
+            Ok(_) if committed || !cancelled => {
+                let Some(mut flow) = self.login_flow.borrow_mut().take() else {
+                    return;
+                };
+                flow.set_downloading(false);
+                let Some(store) = self.store.clone() else {
+                    *self.login_progress.borrow_mut() = None;
+                    return;
+                };
+                let engine = LoginEngine::new(&store, &*self.ports.process, &*self.ports.clock);
+                match engine.start_prepared(&mut flow) {
+                    Ok(()) => {
+                        *self.login_progress.borrow_mut() = Some(Json::object([
+                            ("kind", Json::from(flow.kind().as_str())),
+                            ("status", Json::from("waiting")),
+                            ("message", Json::from("等待登录")),
+                        ]));
+                        *self.download_error.borrow_mut() = None;
+                        *self.login_flow.borrow_mut() = Some(flow);
+                    }
+                    Err(failure) => {
+                        flow.cleanup();
+                        *self.login_progress.borrow_mut() = None;
+                        *self.login_blur.borrow_mut() = None;
+                        *self.download_error.borrow_mut() = Some(failure.to_json());
+                    }
+                }
+            }
+            Ok(_) => {
+                if let Some(mut flow) = self.login_flow.borrow_mut().take() {
+                    flow.cleanup();
+                }
+                *self.login_progress.borrow_mut() = None;
+                *self.login_blur.borrow_mut() = None;
+                *self.download_error.borrow_mut() =
+                    Some(codex_fetch::FetchError::cancelled().to_json());
+            }
+            Err(error) => {
+                if let Some(mut flow) = self.login_flow.borrow_mut().take() {
+                    flow.cleanup();
+                }
+                *self.login_progress.borrow_mut() = None;
+                *self.login_blur.borrow_mut() = None;
+                *self.download_error.borrow_mut() = Some(error.to_json());
+            }
+        }
+    }
+
+    fn desktop_login_status(&self, login: &DesktopLogin) -> &'static str {
+        if login.phase != DesktopLoginPhase::Login {
+            return "waiting";
+        }
+        let Some(store) = self.store.as_ref() else {
+            return "waiting";
+        };
+        let Some((Some(email), Some(_workspace))) =
+            nx_vault::credential::identity(store.auth_path())
+        else {
+            return "waiting";
+        };
+        match login.kind {
+            LoginKind::Add => {
+                if login
+                    .previous
+                    .as_deref()
+                    .is_some_and(|previous| previous.eq_ignore_ascii_case(&email))
+                {
+                    return "unchanged";
+                }
+                if login
+                    .target_email
+                    .as_deref()
+                    .is_some_and(|target| !target.eq_ignore_ascii_case(&email))
+                {
+                    return "waiting";
+                }
+                if store
+                    .read_accounts()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|saved| saved.eq_ignore_ascii_case(&email))
+                {
+                    return "existing";
+                }
+                "ready"
+            }
+            LoginKind::Reauth => {
+                if login
+                    .target_email
+                    .as_deref()
+                    .is_some_and(|target| target.eq_ignore_ascii_case(&email))
+                {
+                    "ready"
+                } else {
+                    "waiting"
+                }
+            }
+        }
+    }
+
+    fn start_desktop_login(
+        &mut self,
+        store: &Store,
+        kind: LoginKind,
+        target_email: Option<String>,
+    ) -> Json {
+        if store.auth_path().is_file()
+            && !nx_vault::credential::identity(store.auth_path())
+                .is_some_and(|(email, workspace)| email.is_some() && workspace.is_some())
+        {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                (
+                    "error",
+                    Json::from("无法验证当前登录凭据，暂不能退出并打开桌面端登录"),
+                ),
+                ("error_code", Json::from("desktop_login")),
+            ]);
+        }
+        let previous = store.current_account();
+        let id = nx_vault::random_hex(16);
+        self.desktop_login = Some(DesktopLogin {
+            id: id.clone(),
+            kind,
+            target_email: target_email.clone(),
+            previous,
+            phase: DesktopLoginPhase::Parking,
+        });
+        *self.login_progress.borrow_mut() = Some(Json::object([
+            ("kind", Json::from(kind.as_str())),
+            ("status", Json::from("parking")),
+            ("message", Json::from("备份当前登录 · 打开桌面端")),
+        ]));
+        self.bump_revision();
+        let request = SwitchRequest::park();
+        let outcome = account_switch::switch_account(
+            store,
+            &*self.ports.process,
+            &*self.ports.clock,
+            &request,
+        );
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(failure) => {
+                self.desktop_login = None;
+                *self.login_progress.borrow_mut() = None;
+                if failure.recovery_needed {
+                    self.set_switch_recovery(true);
+                }
+                let message = if failure.recovery_needed {
+                    "无法打开桌面端登录，请先恢复原账号"
+                } else {
+                    "无法打开桌面端登录，请检查 ChatGPT 桌面端后重试"
+                };
+                self.extra.error = Some(Json::object([
+                    ("id", Json::from(id)),
+                    ("kind", Json::from("login")),
+                    ("message", Json::from(message)),
+                    ("error_code", Json::from("desktop_login")),
+                ]));
+                self.bump_revision();
+                return Json::object([
+                    ("ok", Json::Bool(false)),
+                    ("error", Json::from(message)),
+                    ("error_code", Json::from("desktop_login")),
+                ]);
+            }
+        };
+        if !outcome.desktop_was_running {
+            let launched = self.ports.process.start_desktop().is_ok()
+                && matches!(self.ports.process.wait_desktop_window(25_000), Ok(true));
+            if !launched {
+                let mut restored = true;
+                if outcome.origin_auth_sha.is_some() {
+                    let raw = outcome
+                        .recovery_file
+                        .as_ref()
+                        .and_then(|path| std::fs::read(path).ok())
+                        .and_then(|bytes| Store::decrypt_credential(&bytes).ok());
+                    restored = match raw {
+                        Some(raw) => store.write_live_raw(&raw).is_ok(),
+                        None => false,
+                    };
+                }
+                let _ = self.ports.process.stop_desktop();
+                let message = if restored {
+                    self.desktop_login = None;
+                    "无法打开桌面端登录，请检查 ChatGPT 桌面端后重试"
+                } else {
+                    self.set_switch_recovery(true);
+                    "无法打开桌面端登录，请先恢复原账号"
+                };
+                *self.login_progress.borrow_mut() = None;
+                self.extra.error = Some(Json::object([
+                    ("id", Json::from(id)),
+                    ("kind", Json::from("login")),
+                    ("message", Json::from(message)),
+                    ("error_code", Json::from("desktop_login")),
+                ]));
+                self.bump_revision();
+                return Json::object([
+                    ("ok", Json::Bool(false)),
+                    ("error", Json::from(message)),
+                    ("error_code", Json::from("desktop_login")),
+                ]);
+            }
+        }
+        if let Some(login) = self.desktop_login.as_mut() {
+            login.phase = DesktopLoginPhase::Login;
+            login.previous = store.current_account().or_else(|| login.previous.clone());
+        }
+        *self.login_progress.borrow_mut() = Some(Json::object([
+            ("kind", Json::from(kind.as_str())),
+            ("status", Json::from("waiting")),
+            ("message", Json::from("等待登录")),
+        ]));
+        self.extra.error = None;
+        *self.download_error.borrow_mut() = None;
+        self.bump_revision();
+        Json::object([
+            ("ok", Json::Bool(true)),
+            ("accepted", Json::Bool(true)),
+            ("id", Json::from(id)),
+        ])
+    }
+
+    fn finish_desktop_login(&mut self, kind: LoginKind) -> Json {
+        let Some(store) = self.store.clone() else {
+            return Self::login_unavailable();
+        };
+        let Some(login) = self.desktop_login.as_ref() else {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("请先开始登录")),
+            ]);
+        };
+        if login.phase != DesktopLoginPhase::Login {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("登录窗口尚未准备完成，请先恢复原账号")),
+            ]);
+        }
+        let login = DesktopLogin {
+            id: login.id.clone(),
+            kind: login.kind,
+            target_email: login.target_email.clone(),
+            previous: login.previous.clone(),
+            phase: login.phase,
+        };
+        if login.kind != kind {
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("请先开始登录")),
+            ]);
+        }
+        let raw = match store.read_credential_file(&store.auth_path()) {
+            Ok(raw) => raw,
+            Err(_) => {
+                return Json::object([
+                    ("ok", Json::Bool(false)),
+                    (
+                        "error",
+                        Json::from("未读取到完整登录凭据，请先在桌面端完成登录"),
+                    ),
+                ])
+            }
+        };
+        let (email, _workspace) = match crate::vault_store::strict_login_identity(&raw) {
+            Ok(identity) => identity,
+            Err(_) => {
+                return Json::object([
+                    ("ok", Json::Bool(false)),
+                    (
+                        "error",
+                        Json::from("未读取到完整登录凭据，请先在桌面端完成登录"),
+                    ),
+                ])
+            }
+        };
+        match kind {
+            LoginKind::Add => {
+                if login
+                    .target_email
+                    .as_deref()
+                    .is_some_and(|target| !target.eq_ignore_ascii_case(&email))
+                {
+                    return Json::object([
+                        ("ok", Json::Bool(false)),
+                        (
+                            "error",
+                            Json::from("登录的账号与所选账号不一致，请确认后重试"),
+                        ),
+                    ]);
+                }
+                if login
+                    .previous
+                    .as_deref()
+                    .is_some_and(|previous| previous.eq_ignore_ascii_case(&email))
+                {
+                    return Json::object([
+                        ("ok", Json::Bool(false)),
+                        ("error", Json::from("当前仍是添加前的账号，请先登录新账号")),
+                    ]);
+                }
+                if store
+                    .read_accounts()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|saved| saved.eq_ignore_ascii_case(&email))
+                {
+                    return Json::object([
+                        ("ok", Json::Bool(false)),
+                        ("error", Json::from("这个账号已经在清单里，无需重复添加")),
+                    ]);
+                }
+            }
+            LoginKind::Reauth => {
+                if !login
+                    .target_email
+                    .as_deref()
+                    .is_some_and(|target| target.eq_ignore_ascii_case(&email))
+                {
+                    return Json::object([
+                        ("ok", Json::Bool(false)),
+                        (
+                            "error",
+                            Json::from("登录的不是待修复账号；不会覆盖原账号快照"),
+                        ),
+                    ]);
+                }
+            }
+        }
         let engine = LoginEngine::new(&store, &*self.ports.process, &*self.ports.clock);
+        let prepared = match kind {
+            LoginKind::Add => engine.prepare_add(login.target_email.as_deref(), false),
+            LoginKind::Reauth => engine.prepare_reauth(&email, false),
+        };
+        let mut flow = match prepared {
+            Ok(flow) => flow,
+            Err(failure) => return failure.to_json(),
+        };
+        flow.set_raw(raw);
+        let _attempt_blur = self.blur_leases.acquire(BlurReason::Login);
         let result = match self.quota_state.as_ref() {
             Some(state) => {
                 let net = QuotaNet::new(&*self.ports.http, &*self.ports.clock, state);
-                engine.finish(flow, &net)
+                engine.finish(&mut flow, &net)
             }
             None => {
                 return Json::object([
@@ -2958,15 +3497,117 @@ impl Service {
                 self.quota_results.remove(email);
             }
             self.login_result = Some(result.clone());
-            self.login_progress = None;
-            self.login_flow = None;
-            self.login_blur = None;
+            self.desktop_login = None;
+            *self.login_progress.borrow_mut() = None;
+            *self.login_blur.borrow_mut() = None;
             self.bump_revision();
             return result;
         }
         if result.bool_at("retryable") == Some(true) {
-            self.login_blur = None;
-            self.login_progress = Some(Json::object([
+            *self.login_progress.borrow_mut() = Some(Json::object([
+                ("kind", Json::from(kind.as_str())),
+                ("status", Json::from("retry")),
+                ("message", Json::from("验证未完成，请重试")),
+            ]));
+        }
+        *self.login_blur.borrow_mut() = None;
+        self.bump_revision();
+        result
+    }
+
+    fn cancel_desktop_login(&mut self, kind: LoginKind) -> Json {
+        let Some(store) = self.store.clone() else {
+            return Self::login_unavailable();
+        };
+        let previous = self
+            .desktop_login
+            .as_ref()
+            .filter(|login| login.kind == kind)
+            .and_then(|login| login.previous.clone());
+        if let Some(previous) = previous {
+            let request = SwitchRequest::manual(&previous);
+            if account_switch::switch_account(
+                &store,
+                &*self.ports.process,
+                &*self.ports.clock,
+                &request,
+            )
+            .is_err()
+            {
+                return Json::object([
+                    ("ok", Json::Bool(false)),
+                    (
+                        "error",
+                        Json::from("尚未恢复原账号；请保留添加流程并重试取消"),
+                    ),
+                ]);
+            }
+        }
+        self.desktop_login = None;
+        *self.login_progress.borrow_mut() = None;
+        self.bump_revision();
+        Json::object([("ok", Json::Bool(true)), ("accepted", Json::Bool(true))])
+    }
+
+    fn finish_login(&mut self, kind: LoginKind) -> Json {
+        if self
+            .desktop_login
+            .as_ref()
+            .is_some_and(|login| login.kind == kind)
+        {
+            return self.finish_desktop_login(kind);
+        }
+        let Some(store) = self.store.clone() else {
+            return Self::login_unavailable();
+        };
+        let missing = match kind {
+            LoginKind::Add => "请先开始添加账号",
+            LoginKind::Reauth => "请先开始重新登录",
+        };
+        let Some(flow) = self.login_flow.borrow_mut().take() else {
+            return Json::object([("ok", Json::Bool(false)), ("error", Json::from(missing))]);
+        };
+        if flow.kind() != kind {
+            *self.login_flow.borrow_mut() = Some(flow);
+            return Json::object([("ok", Json::Bool(false)), ("error", Json::from(missing))]);
+        }
+        let mut flow = flow;
+        if flow.is_downloading() {
+            *self.login_flow.borrow_mut() = Some(flow);
+            return Json::object([
+                ("ok", Json::Bool(false)),
+                ("error", Json::from("正在下载官方登录组件，请稍候")),
+            ]);
+        }
+        let _attempt_blur = self.blur_leases.acquire(BlurReason::Login);
+        let result = match self.quota_state.as_ref() {
+            Some(state) => {
+                let net = QuotaNet::new(&*self.ports.http, &*self.ports.clock, state);
+                let engine = LoginEngine::new(&store, &*self.ports.process, &*self.ports.clock);
+                engine.finish(&mut flow, &net)
+            }
+            None => {
+                *self.login_flow.borrow_mut() = Some(flow);
+                return Json::object([
+                    ("ok", Json::Bool(false)),
+                    ("error", Json::from("账号库不可用")),
+                ]);
+            }
+        };
+        if result.contains_key("id") && result.contains_key("quota_ok") {
+            if let Some(email) = result.str_at("email") {
+                self.quota_results.remove(email);
+            }
+            self.login_result = Some(result.clone());
+            *self.login_progress.borrow_mut() = None;
+            *self.login_blur.borrow_mut() = None;
+            self.bump_revision();
+            return result;
+        }
+        if result.bool_at("retryable") == Some(true) {
+            *self.login_flow.borrow_mut() = Some(flow);
+            *self.login_blur.borrow_mut() = None;
+            *self.login_progress.borrow_mut() = Some(Json::object([
                 ("kind", Json::from(kind.as_str())),
                 ("status", Json::from("retry")),
                 ("message", Json::from("验证未完成，请重试")),
@@ -2974,38 +3615,101 @@ impl Service {
             self.bump_revision();
             return result;
         }
-        self.login_progress = None;
-        self.login_flow = None;
-        self.login_blur = None;
+        *self.login_progress.borrow_mut() = None;
+        *self.login_blur.borrow_mut() = None;
         self.bump_revision();
         result
     }
 
     pub fn add_cancel(&mut self) -> Json {
-        self.cancel_login(LoginKind::Add)
+        self.cancel_login_args(LoginKind::Add, false)
+    }
+
+    pub fn add_cancel_args(&mut self, args: &[Json]) -> Json {
+        let download_only = matches!(args.first(), Some(Json::Bool(true)));
+        self.cancel_login_args(LoginKind::Add, download_only)
     }
 
     pub fn reauth_cancel(&mut self) -> Json {
-        self.cancel_login(LoginKind::Reauth)
+        self.cancel_login_args(LoginKind::Reauth, false)
     }
 
-    fn cancel_login(&mut self, kind: LoginKind) -> Json {
+    pub fn reauth_cancel_args(&mut self, args: &[Json]) -> Json {
+        let download_only = matches!(args.first(), Some(Json::Bool(true)));
+        self.cancel_login_args(LoginKind::Reauth, download_only)
+    }
+
+    fn cancel_login_args(&mut self, kind: LoginKind, download_only: bool) -> Json {
+        if self
+            .desktop_login
+            .as_ref()
+            .is_some_and(|login| login.kind == kind)
+        {
+            if download_only {
+                return Json::object([("ok", Json::Bool(true)), ("accepted", Json::Bool(false))]);
+            }
+            return self.cancel_desktop_login(kind);
+        }
         let Some(store) = self.store.clone() else {
             return Self::login_unavailable();
         };
-        let Some(flow) = self.login_flow.as_mut() else {
-            return Json::object([("ok", Json::Bool(true)), ("accepted", Json::Bool(false))]);
+        let mut flow = match self.login_flow.borrow_mut().take() {
+            Some(flow) if flow.kind() == kind => flow,
+            Some(flow) => {
+                *self.login_flow.borrow_mut() = Some(flow);
+                return Json::object([("ok", Json::Bool(true)), ("accepted", Json::Bool(false))]);
+            }
+            None => {
+                return Json::object([("ok", Json::Bool(true)), ("accepted", Json::Bool(false))])
+            }
         };
-        if flow.kind() != kind {
+        if flow.is_downloading() {
+            let committed = self
+                .codex_download
+                .borrow()
+                .as_ref()
+                .filter(|job| job.kind == kind)
+                .is_some_and(|job| job.committed.load(Ordering::SeqCst));
+            if committed {
+                *self.login_flow.borrow_mut() = Some(flow);
+                return Json::object([
+                    ("ok", Json::Bool(true)),
+                    ("accepted", Json::Bool(false)),
+                    ("download_committed", Json::Bool(true)),
+                    ("message", Json::from("官方登录组件已安装")),
+                ]);
+            }
+            flow.cancel_flag().cancel();
+            if let Some(job) = self
+                .codex_download
+                .borrow()
+                .as_ref()
+                .filter(|job| job.kind == kind)
+            {
+                job.cancel.store(true, Ordering::SeqCst);
+            }
+            *self.login_progress.borrow_mut() = Some(Json::object([
+                ("kind", Json::from(kind.as_str())),
+                ("status", Json::from("downloading")),
+                ("message", Json::from("正在取消下载…")),
+            ]));
+            *self.login_flow.borrow_mut() = Some(flow);
+            self.bump_revision();
+            return Json::object([("ok", Json::Bool(true)), ("accepted", Json::Bool(true))]);
+        }
+        if download_only {
+            *self.login_flow.borrow_mut() = Some(flow);
             return Json::object([("ok", Json::Bool(true)), ("accepted", Json::Bool(false))]);
         }
         let engine = LoginEngine::new(&store, &*self.ports.process, &*self.ports.clock);
-        let result = engine.cancel(flow);
+        let result = engine.cancel(&mut flow);
         if result.bool_at("accepted") == Some(true) {
-            self.login_flow = None;
-            self.login_blur = None;
-            self.login_progress = None;
+            flow.cleanup();
+            *self.login_blur.borrow_mut() = None;
+            *self.login_progress.borrow_mut() = None;
             self.bump_revision();
+        } else {
+            *self.login_flow.borrow_mut() = Some(flow);
         }
         result
     }
@@ -3189,7 +3893,7 @@ impl Service {
         let Some(store) = self.store.clone() else {
             return Self::login_unavailable();
         };
-        if self.switching || self.login_flow.is_some() {
+        if self.switching || self.login_flow.borrow().is_some() || self.desktop_login.is_some() {
             return error_result("account_operation_busy");
         }
         match account_switch::recover_switch(&store) {
@@ -3218,7 +3922,7 @@ impl Service {
         let Some(store) = self.store.clone() else {
             return Self::login_unavailable();
         };
-        if self.switching || self.login_flow.is_some() {
+        if self.switching || self.login_flow.borrow().is_some() || self.desktop_login.is_some() {
             self.show_switch_notice(SwitchNotice::Failed("账号正在使用，请稍后重试"));
             return Json::object([
                 ("ok", Json::Bool(false)),
@@ -3430,7 +4134,7 @@ impl Service {
         let Some(store) = self.store.as_ref() else {
             return Self::login_unavailable();
         };
-        if self.switching || self.login_flow.is_some() {
+        if self.switching || self.login_flow.borrow().is_some() || self.desktop_login.is_some() {
             return Json::object([
                 ("ok", Json::Bool(false)),
                 ("error", Json::from("账号操作尚未完成，请稍后重试")),
@@ -3515,7 +4219,8 @@ impl Service {
         let thread_id = args.get(1).and_then(Json::as_str).unwrap_or("");
         let confirm = matches!(args.get(2), Some(Json::Bool(true)));
         if self.switching
-            || self.login_flow.is_some()
+            || self.login_flow.borrow().is_some()
+            || self.desktop_login.is_some()
             || self.recovery_needed
             || !self.resume_dispatch_options().enabled
         {
@@ -3566,7 +4271,7 @@ impl Service {
                 ("error", Json::from("任务编号不合法")),
             ]);
         }
-        if self.switching || self.login_flow.is_some() {
+        if self.switching || self.login_flow.borrow().is_some() || self.desktop_login.is_some() {
             return Json::object([
                 ("ok", Json::Bool(false)),
                 ("error", Json::from("正在切换或接续，请稍后打开")),
@@ -4031,10 +4736,48 @@ fn login_flow_json(flow: &LoginFlow) -> Json {
         ("email", flow.target_email().map_or(Json::Null, Json::from)),
         (
             "phase",
-            Json::from(if flow.is_retrying() {
+            Json::from(if flow.is_downloading() {
+                "downloading"
+            } else if flow.is_retrying() {
                 "retry"
             } else {
                 "waiting"
+            }),
+        ),
+    ])
+}
+
+fn desktop_login_json(login: &DesktopLogin) -> Json {
+    Json::object([
+        ("id", Json::from(login.id.clone())),
+        ("mode", Json::from("desktop")),
+        ("kind", Json::from(login.kind.as_str())),
+        (
+            "email",
+            login
+                .target_email
+                .as_ref()
+                .map_or(Json::Null, |value| Json::from(value.clone())),
+        ),
+        (
+            "target",
+            login
+                .target_email
+                .as_ref()
+                .map_or(Json::Null, |value| Json::from(value.clone())),
+        ),
+        (
+            "previous",
+            login
+                .previous
+                .as_ref()
+                .map_or(Json::Null, |value| Json::from(value.clone())),
+        ),
+        (
+            "phase",
+            Json::from(match login.phase {
+                DesktopLoginPhase::Parking => "parking",
+                DesktopLoginPhase::Login => "login",
             }),
         ),
     ])

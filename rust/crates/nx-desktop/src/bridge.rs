@@ -206,7 +206,12 @@ pub const METHODS: &[MethodSpec] = &[
     },
     MethodSpec {
         name: "add_start",
-        params: &[opt_null_str("email"), opt_bool("use_existing", false)],
+        params: &[
+            opt_null_str("email"),
+            opt_bool("use_existing", false),
+            opt_bool("download", false),
+            opt_bool("desktop_fallback", false),
+        ],
     },
     MethodSpec {
         name: "adopt_current",
@@ -226,7 +231,7 @@ pub const METHODS: &[MethodSpec] = &[
     },
     MethodSpec {
         name: "add_cancel",
-        params: &[],
+        params: &[opt_bool("download_only", false)],
     },
     MethodSpec {
         name: "add_finish",
@@ -234,11 +239,16 @@ pub const METHODS: &[MethodSpec] = &[
     },
     MethodSpec {
         name: "reauth_start",
-        params: &[req_str("email"), opt_bool("use_existing", false)],
+        params: &[
+            req_str("email"),
+            opt_bool("use_existing", false),
+            opt_bool("download", false),
+            opt_bool("desktop_fallback", false),
+        ],
     },
     MethodSpec {
         name: "reauth_cancel",
-        params: &[],
+        params: &[opt_bool("download_only", false)],
     },
     MethodSpec {
         name: "reauth_finish",

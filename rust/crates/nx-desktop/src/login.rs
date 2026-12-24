@@ -7,6 +7,7 @@
 //! dual-file rollback for current-account reauthentication.
 
 use crate::assets::PRODUCT_VERSION;
+use crate::codex_fetch;
 use crate::ports::{
     AppServerConnection, AppServerLaunch, BrowserLaunch, ChildProcess, Clock, PortError,
     ProcessPort,
@@ -338,6 +339,7 @@ pub struct LoginFlow {
     completed: bool,
     raw: Option<Vec<u8>>,
     retry: bool,
+    downloading: bool,
     baseline: Option<SnapshotBaseline>,
     live_baseline: Option<LiveBaseline>,
     manifest: Manifest,
@@ -358,6 +360,9 @@ impl fmt::Debug for LoginFlow {
 
 impl LoginFlow {
     pub(crate) fn ready(&mut self, now: u64) -> bool {
+        if self.downloading {
+            return false;
+        }
         if self.retry {
             return false;
         }
@@ -408,6 +413,18 @@ impl LoginFlow {
 
     pub fn use_existing(&self) -> bool {
         self.use_existing
+    }
+
+    pub fn is_downloading(&self) -> bool {
+        self.downloading
+    }
+
+    pub fn set_downloading(&mut self, downloading: bool) {
+        self.downloading = downloading;
+    }
+
+    pub fn set_raw(&mut self, raw: Vec<u8>) {
+        self.raw = Some(raw);
     }
 
     pub fn root(&self) -> &Path {
@@ -528,6 +545,19 @@ pub struct LoginEngine<'a> {
     io: &'a dyn CommitIo,
 }
 
+/// Resolve the native Codex executable in user-visible priority order: the
+/// injected process locator (PATH and npm shims) wins, then the verified
+/// ChatGPTnx download cache, then the structured missing error.
+pub fn locate_codex(
+    process: &dyn ProcessPort,
+    data_dir: &Path,
+) -> std::result::Result<PathBuf, PortError> {
+    match process.locate_codex() {
+        Ok(path) => Ok(path),
+        Err(error) => codex_fetch::cached_codex(data_dir).ok_or(error),
+    }
+}
+
 impl<'a> LoginEngine<'a> {
     pub fn new(store: &'a Store, process: &'a dyn ProcessPort, clock: &'a dyn Clock) -> Self {
         Self {
@@ -552,7 +582,7 @@ impl<'a> LoginEngine<'a> {
         }
     }
 
-    pub fn start_add(
+    pub fn prepare_add(
         &self,
         email: Option<&str>,
         use_existing: bool,
@@ -578,10 +608,31 @@ impl<'a> LoginEngine<'a> {
             Some(target) => Some(self.login_target(target, false)?),
             None => None,
         };
-        self.start_flow(LoginKind::Add, target, baseline, None, use_existing)
+        self.new_flow(LoginKind::Add, target, baseline, None, use_existing)
     }
 
-    pub fn start_reauth(
+    pub fn start_prepared(&self, flow: &mut LoginFlow) -> std::result::Result<(), LoginFailure> {
+        let browser_dir = flow.root.join("browser");
+        match self.start_flow_inner(flow, &browser_dir) {
+            Ok(()) => Ok(()),
+            Err(failure) => {
+                flow.cleanup();
+                Err(failure)
+            }
+        }
+    }
+
+    pub fn start_add(
+        &self,
+        email: Option<&str>,
+        use_existing: bool,
+    ) -> std::result::Result<LoginFlow, LoginFailure> {
+        let mut flow = self.prepare_add(email, use_existing)?;
+        self.start_prepared(&mut flow)?;
+        Ok(flow)
+    }
+
+    pub fn prepare_reauth(
         &self,
         email: &str,
         use_existing: bool,
@@ -642,13 +693,23 @@ impl<'a> LoginEngine<'a> {
         } else {
             None
         };
-        self.start_flow(
+        self.new_flow(
             LoginKind::Reauth,
             Some(existing),
             Some(baseline),
             live_baseline,
             use_existing,
         )
+    }
+
+    pub fn start_reauth(
+        &self,
+        email: &str,
+        use_existing: bool,
+    ) -> std::result::Result<LoginFlow, LoginFailure> {
+        let mut flow = self.prepare_reauth(email, use_existing)?;
+        self.start_prepared(&mut flow)?;
+        Ok(flow)
     }
 
     fn login_target(
@@ -688,7 +749,7 @@ impl<'a> LoginEngine<'a> {
         })
     }
 
-    fn start_flow(
+    fn new_flow(
         &self,
         kind: LoginKind,
         target_email: Option<String>,
@@ -704,9 +765,8 @@ impl<'a> LoginEngine<'a> {
         let root = data_root.join(&id);
         let home = root.join("home");
         let cwd = root.join("cwd");
-        let browser_dir = root.join("browser");
         let manifest = self.manifest()?;
-        let mut flow = LoginFlow {
+        Ok(LoginFlow {
             id,
             kind,
             target_email,
@@ -729,17 +789,11 @@ impl<'a> LoginEngine<'a> {
             completed: false,
             raw: None,
             retry: false,
+            downloading: false,
             baseline,
             live_baseline,
             manifest,
-        };
-        match self.start_flow_inner(&mut flow, &browser_dir) {
-            Ok(()) => Ok(flow),
-            Err(failure) => {
-                flow.cleanup();
-                Err(failure)
-            }
-        }
+        })
     }
 
     fn start_flow_inner(
@@ -770,16 +824,17 @@ impl<'a> LoginEngine<'a> {
             .map_err(|_| LoginFailure::new("isolated_root", "无法准备私有登录目录", false))?;
         let _ = secure_private_path(&config_path);
         let environment = build_isolated_environment(std::env::vars_os(), &flow.home);
-        let codex = self.process.locate_codex().map_err(|error| match error {
-            PortError::Invalid(message) | PortError::Io(message) => {
-                LoginFailure::new("codex_missing", &message, false)
-            }
-            _ => LoginFailure::new(
-                "codex_missing",
-                "未找到原生 codex.exe（不支持 .cmd 回退）",
-                false,
-            ),
-        })?;
+        let codex =
+            locate_codex(self.process, self.store.data_dir()).map_err(|error| match error {
+                PortError::Invalid(message) | PortError::Io(message) => {
+                    LoginFailure::new("codex_missing", &message, false)
+                }
+                _ => LoginFailure::new(
+                    "codex_missing",
+                    "未找到原生 codex.exe（不支持 .cmd 回退）",
+                    false,
+                ),
+            })?;
         let native = codex
             .file_name()
             .and_then(|value| value.to_str())
@@ -1523,5 +1578,68 @@ pub fn retryable_code(code: &Json) -> bool {
                 && matches!(*value as i64, 429 | 500 | 502 | 503 | 504)
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ports::{PortError, ProcessPort};
+    use std::fs;
+
+    struct LocateProcess {
+        located: std::result::Result<PathBuf, PortError>,
+    }
+
+    impl ProcessPort for LocateProcess {
+        fn chatgpt_running(&self) -> std::result::Result<bool, PortError> {
+            Ok(false)
+        }
+        fn running_names(&self) -> std::result::Result<Vec<String>, PortError> {
+            Ok(Vec::new())
+        }
+        fn locate_codex(&self) -> std::result::Result<PathBuf, PortError> {
+            self.located.clone()
+        }
+    }
+
+    fn pe_fixture() -> Vec<u8> {
+        let mut bytes = vec![0u8; 512];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[60..64].copy_from_slice(&64u32.to_le_bytes());
+        bytes[64..68].copy_from_slice(b"PE\0\0");
+        bytes[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+        bytes[70..72].copy_from_slice(&1u16.to_le_bytes());
+        bytes[84..86].copy_from_slice(&112u16.to_le_bytes());
+        bytes[86..88].copy_from_slice(&0x0002u16.to_le_bytes());
+        bytes[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn locate_codex_prefers_path_then_verified_cache_then_missing() {
+        let root =
+            std::env::temp_dir().join(format!("nx-login-locate-{}", nx_vault::random_hex(8)));
+        let data = root.join("_data");
+        fs::create_dir_all(data.join("codex")).unwrap();
+        let cached = data.join("codex").join("codex.exe");
+
+        let direct = PathBuf::from(r"C:\tools\codex.exe");
+        let process = LocateProcess {
+            located: Ok(direct.clone()),
+        };
+        assert_eq!(locate_codex(&process, &data).unwrap(), direct);
+
+        let missing = LocateProcess {
+            located: Err(PortError::Invalid("未找到原生 codex.exe".to_owned())),
+        };
+        assert!(locate_codex(&missing, &data).is_err());
+
+        fs::write(&cached, b"not a pe").unwrap();
+        assert!(locate_codex(&missing, &data).is_err());
+
+        fs::write(&cached, pe_fixture()).unwrap();
+        assert_eq!(locate_codex(&missing, &data).unwrap(), cached);
+        let _ = fs::remove_dir_all(root);
     }
 }

@@ -68,3 +68,18 @@ test('codex and login window failures map to specific Chinese notices',()=>{
   }
   assert.equal(failure({ok:false,error:'未找到原生 codex.exe',error_code:'codex_missing'}),'未找到 Codex CLI');
 });
+
+test('codex download and desktop fallback failures use concise Chinese notices',()=>{
+  for(const [code,text] of [
+    ['codex_download','下载登录组件失败'],
+    ['codex_download_cancelled','已取消下载官方登录组件'],
+    ['desktop_login','无法打开桌面端登录'],
+    ['desktop_login_failed','无法打开桌面端登录']
+  ]){
+    assert.equal(failure({error_code:code}),text);
+    assert.equal(failure({error:code}),text);
+    assert.equal(failure(new Error(code)),text);
+    assert.notEqual(failure({error_code:code}),'操作失败');
+  }
+  assert.equal(failure({ok:false,error:'SHA-256 校验失败，请重试',error_code:'codex_download'}),'下载登录组件失败');
+});

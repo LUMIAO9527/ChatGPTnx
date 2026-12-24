@@ -1116,16 +1116,37 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
   opacity:0; transform:translateY(4px); visibility:hidden; pointer-events:none;
   transition:opacity 140ms var(--ease),transform 140ms var(--ease),visibility 0s 140ms;
 }
+.login-browser-menu--download { min-width:172px; }
 .login-browser-menu button {
   display:flex; align-items:center; justify-content:space-between; gap:12px;
   min-height:30px; padding:0 8px; border-radius:8px;
   font-size:var(--font-control); white-space:nowrap;
 }
 .login-browser-menu button:focus-visible { outline-offset:-2px; background:var(--control-hover-surface); }
-.login-browser-menu .icon { width:14px; height:14px; visibility:hidden; }
-.login-browser-menu [aria-checked="true"] .icon { visibility:inherit; }
+.login-browser-menu .icon {
+  width:14px; height:14px; opacity:0; scale:.8;
+  transition:opacity 140ms var(--ease),scale 140ms var(--ease);
+}
+.login-browser-menu [aria-checked="true"] .icon { opacity:1; scale:1; }
 @media (prefers-reduced-motion:reduce) {
-  .login-browser-menu, .login-browser-menu[inert] { transition:none; }
+  .login-browser-menu, .login-browser-menu[inert], .login-browser-menu .icon { transition:none; }
+}
+.codex-download {
+  display:grid; gap:4px; margin-top:14px; padding:12px; border-radius:var(--radius-card); background:var(--surface);
+}
+.codex-download p { margin:0; color:var(--ink); font-weight:600; }
+.codex-download small { color:var(--muted); font-size:var(--font-small); }
+.codex-download .control { margin-top:4px; }
+:root:not([data-appearance="dark"]) { --surface-edge:rgb(23 23 23 / 8%); }
+:root:not([data-appearance="dark"]) :is(.card,.login-material,.codex-download,.control-container,
+    .detail-compact .detail-item,.transfer-card,.transfer-facts,.settings-disclosure):not(:focus-visible) {
+  outline:1px solid var(--surface-edge); outline-offset:-1px;
+}
+:root:not([data-appearance="dark"]) :is(.field,.control--field,.menu,.login-browser-menu) {
+  border-color:var(--surface-edge);
+}
+:root:not([data-appearance="dark"]) :is(.control.secondary,.control--large:not(.primary,.control--danger)):not(.control--embedded) {
+  --control-edge:var(--surface-edge);
 }
 .login-material { margin-top:18px; background:var(--surface); border-radius:var(--radius-card); }
 .login-material .confirm-account { margin:0; background:transparent; border-radius:inherit; }

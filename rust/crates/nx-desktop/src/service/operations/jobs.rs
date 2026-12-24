@@ -108,7 +108,7 @@ impl Service {
 
     fn query_conflict(&self) -> Option<&'static str> {
         let active = self.active_operations();
-        match (self.login_flow.is_some(), active) {
+        match (self.login_flow.borrow().is_some(), active) {
             (false, 0) => None,
             (false, 1) if self.extra.operation.is_some() && self.extra.jobs.rx.is_some() => {
                 Some("refresh_in_progress")
@@ -227,7 +227,7 @@ impl Service {
         }
         if self.bot_resume.is_none()
             || self.quota_recovering()
-            || self.login_flow.is_some()
+            || self.login_flow.borrow().is_some()
             || self.active_operations() != 0
             || self.switching()
         {

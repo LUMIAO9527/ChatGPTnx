@@ -32,6 +32,8 @@
   const ui = {page:null, email:null, locationTarget:null, history:[], scope:'all', usagePlatform:'all', agentUsage:null, agentUsageDays:null, agentRefreshing:false, days:30, usage:null, usageRevision:-1, submitted:null, recording:null, switchKind:'manual', quotaMetric:'quota', quotaScope:'relay', resumeDetails:[], resumePage:1, resumeClearConfirm:false, resumeClearPending:false, settingsScrollFloor:0, resumeExpanded:new Set(), resumeCollapsed:new Set(), resetExpanded:new Set(), vaultExpanded:new Set(), vaultReveal:null, vaultDraft:'', vaultEditor:null, disclosures:new Set(), collectionPages:{}, inlineLoading:{archives:'idle'}, inlineRequests:{}, messageDraft:null, metaDrafts:new Map(), fieldRevisions:new Map(),
     useExistingBrowser:false,
     loginBrowserMenuOpen:false,
+    codexPrompt:null,
+    codexBrowserChosen:false,
     binding:null};
   let connected = false, bridgeError = '', acting = false, previousFocus = null, previousFocusKey = null, freshSignature = '', pollTimer = null, panelVisible = !!config.demo;
   let focusFlags=[], focusGuardRevision=0, statementDialog=null, folderPickerPending=false;
@@ -177,7 +179,11 @@
     const event=selectStatus(surface);
     activeStatusKey=event?.key||'';
     const html=event&&!dismissed.has(event.key)?wrapStatus(event.bar,event.temporary?'dismiss-feedback':'dismiss-status'):'';
+    const host=statusDock.host;
+    const loginText=host.parentElement===surface&&!host.hidden&&!host.inert&&['add','reauth'].includes(ui.page)
+      ?host.querySelector('.status-text')?.textContent:null;
     statusDock.paint(surface,html);
+    if(html)window.NXLocalMotion?.loginStatus(loginText,host.querySelector('.status-text'));
     const text=html?statusDock.host.querySelector('.status-text')?.textContent:'';
     const signature=text?activeStatusKey+'|'+text:'';
     if(signature&&signature!==lastAnnouncedStatus)$('#announcer').textContent=text;
@@ -509,6 +515,7 @@
     if(!credentialPages.has(page))ui.vaultExpanded.clear();
     const aliases={automation:null,notifications:'notifications','relay-accounts':'relay',hotkeys:'hotkeys',archives:'archives','resume-message':'message','resume-clear':'resume-history'};
     const initial=page;
+    ui.codexPrompt=null;
     resetLoginBrowser();
     if(Object.hasOwn(aliases,page))page='settings';
     if(page==='edit')page='detail';
@@ -553,6 +560,7 @@
   }
   function closeSheet(animate=true) {
     if(window.NXDataTransfer?.busy(ui.page))return;
+    ui.codexPrompt=null;
     resetLoginBrowser();
     clearCredentialForms();
     ui.vaultReveal=null;
@@ -578,8 +586,8 @@
   function loginHero(symbol,title,subtitle,identity=''){
     return `<div class="login-hero"><div class="confirm-mark">${icon(symbol)}</div>
       <div class="login-hero-copy"><h3 class="confirm-title">${esc(title)}</h3>
-        <p class="note"${identity?` title="${esc(identity)}"`:''}>${identity?`<span>${esc(identity)}</span>`:''}
-          <span>${esc(subtitle)}</span></p></div></div>`;
+        ${subtitle||identity?`<p class="note"${identity?` title="${esc(identity)}"`:''}>${identity?`<span>${esc(identity)}</span>`:''}
+          ${subtitle?`<span>${esc(subtitle)}</span>`:''}</p>`:''}</div></div>`;
   }
   function loginMaterial({symbol,title,meta,id,expanded,toggle,collapsed='展开',attrs='',pasteDisabled=null,details}){
     const identity=`<span class="avatar">${icon(symbol)}</span>
@@ -598,21 +606,23 @@
   function resetLoginBrowser(){
     ui.useExistingBrowser=false;
     ui.loginBrowserMenuOpen=false;
+    ui.codexBrowserChosen=false;
   }
   function openLoginButton(action, attrs='', off=false){
     const selected=Number(ui.useExistingBrowser),expanded=ui.loginBrowserMenuOpen&&!off;
     const disabled=off?' disabled':'';
-    const main=actionButton({content:'打开登录窗口',action,size:'large',className:'login-browser-start',
-      tone:'primary',confirmation:true,label:`打开登录窗口（${loginBrowserModes[selected]}）`,attrs:attrs+disabled});
+    const missing=ui.codexPrompt===ui.page;
+    const main=actionButton({content:missing?'退出后登录':'打开登录窗口',action,size:'large',className:'login-browser-start',
+      tone:'primary',confirmation:true,label:missing?'备份并退出当前账号后登录':`打开登录窗口（${loginBrowserModes[selected]}）`,attrs:attrs+disabled});
     return `<div class="login-browser-split">
       ${main}
       <button type="button" class="control control--large primary login-browser-trigger" data-action="login-browser-menu"
         aria-label="选择登录浏览器" aria-haspopup="menu" aria-expanded="${expanded}" aria-controls="login-browser-menu"${disabled}>
         <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m4.5 6.5 3.5 3.5 3.5-3.5"/></svg>
       </button>
-      <div class="login-browser-menu" id="login-browser-menu" role="menu" aria-label="登录浏览器"${expanded?'':' inert'}>
+      <div class="login-browser-menu${missing?' login-browser-menu--download':''}" id="login-browser-menu" role="menu" aria-label="登录浏览器"${expanded?'':' inert'}>
         ${loginBrowserModes.map((mode,index)=>`<button type="button" role="menuitemradio" tabindex="-1"
-          aria-checked="${index===selected}" data-action="login-browser-select" data-value="${index}"><span>${mode}</span>${icon('check')}</button>`).join('')}
+          aria-checked="${index===selected}" data-action="login-browser-select" data-value="${index}"><span>${mode}${missing?'（需下载组件）':''}</span>${icon('check')}</button>`).join('')}
       </div>
     </div>`;
   }
@@ -712,6 +722,8 @@
     if(oldRail)usageOffset=oldRail.scrollLeft;
     if(preserve&&composingField?.isConnected&&sheet.contains(composingField)){deferredSheet=true;return;}
     const rangePose=preserve&&ui.page==='usage'?window.NXUsageMotion?.beforePatch(sheet,true):null;
+    const loginPose=preserve&&sheet.dataset.page===ui.page&&['add','reauth'].includes(ui.page)
+      ?window.NXLocalMotion?.beforeLogin(sheet):null;
     const position=preserve?captureScroll(sheet):null;
     const key=preserve?focusKey(document.activeElement):null;
     const a=data.accounts.find(a=>a.email===ui.email), attr=`data-email="${esc(a?.email||'')}"`;
@@ -771,10 +783,18 @@
         footClass='login-footer';cls='login-body';
         const flow=data.login?.kind===ui.page?data.login:null;
         const progress=data.login_progress;
+        const downloading=flow?.phase==='downloading';
+        const importCredentials='<button class="control control--large secondary" data-action="import-credential-open">导入已有凭据</button>';
+        const prompt=!flow&&ui.codexPrompt===ui.page?`<div class="codex-download">
+          <p>未检测到 Codex CLI</p>
+          <small>下载后无需退出当前账号，即可打开登录窗口</small>
+          <button class="control control--large secondary" data-action="download-codex" ${disabled()}>${ui.codexBrowserChosen?`确认下载并用${loginBrowserModes[Number(ui.useExistingBrowser)]}登录`:'下载官方登录组件'}</button>
+        </div>`:'';
+        const downloadFooter=downloading?`<button class="control control--large secondary" data-action="cancel-codex-download" ${progress?.message==='正在取消下载…'?'disabled':''}>取消下载</button>`+(ui.page==='add'?importCredentials:''):'';
         const flowStatus=flow?statusRegion(statusBar({
           text:progressText(progress?.message,'等待登录'),tone:data.operation?'progress':'neutral',className:'flow-status'
         })):'';
-        const flowFooter=flow?`<button class="control control--large secondary" data-action="cancel-${flow.kind}" ${flow.phase==='starting'?'disabled':''}>取消登录</button><button class="control control--large primary" data-action="finish-${flow.kind}" ${busy()||progress?.status!=='retry'?'disabled':''}>重试验证</button>`:'';
+        const flowFooter=downloadFooter||(flow?`<button class="control control--large secondary" data-action="cancel-${flow.kind}" ${flow.phase==='starting'?'disabled':''}>取消登录</button><button class="control control--large primary" data-action="finish-${flow.kind}" ${busy()||progress?.status!=='retry'?'disabled':''}>重试验证</button>`:'');
         if(ui.page==='reauth'){
           if(!a){closeSheet();return;}
           title='重新登录';const pending=data.reauth?.email===a.email,started=pending&&data.reauth.phase!=='ready';
@@ -782,7 +802,7 @@
           const entry=window.NXVault.find(data,a.email);
           const expanded=ui.vaultExpanded.has(a.email);
           const identity=a.alias||a.email;
-          body=loginHero('refresh',title,'仅更新此账号',identity)+loginMaterial({
+          body=loginHero('refresh',title,'仅更新此账号',identity)+prompt+loginMaterial({
             symbol:'shield',title:identity,meta:entry?.has_password||entry?.has_secret?'登录资料已保存':'未保存登录资料',
             id:'reauth-fields',expanded,toggle:'toggle-vault',attrs:attr,
             details:expanded?window.NXVault.credentialDetails(viewContext(),a,manage):''
@@ -812,7 +832,7 @@
         const expanded=draft.expanded??!!entry;
         const savingForm=expanded&&!entry&&!data.adding;
         const inlineProblem=expanded&&!entry&&draft.problem&&draft.original;
-        body=loginHero('plus','添加新账号','仅添加此账号。')+loginMaterial({
+        body=loginHero('plus','添加新账号','')+prompt+loginMaterial({
           symbol:'copy',title:email||'从剪贴板导入',
           meta:email?draft.savedNotice||'已存登录资料':'邮箱、密码和 2FA 密钥',
           id:'add-fields',expanded,toggle:'toggle-add-fields',collapsed:entry?'展开':locked?'查看':'填写',
@@ -823,7 +843,7 @@
             tone:draft.problem?'error':data.operation?'progress':ready||ui.email&&!data.adding?'success':'neutral',
             symbol:draft.problem?'info':ready||ui.email&&!data.adding?'check':'clock'})):'')}`;
         foot=flowFooter||(data.adding?button('cancel-add','取消并恢复')+button('finish-add','重试验证','primary',!ready)
-          :button('import-credential-open','导入已有凭据')+(savingForm
+          :button('import-credential-open','导入已有凭据')+(savingForm&&!prompt
             ?button('add-save','保存资料','primary')
             :openLoginButton('start-add','',busy()||!!addPending)));
         break;
@@ -865,6 +885,7 @@
     bindUsageRail(sheet.querySelector('.usage-platform-rail'));
     if(preserve)window.NXMotion?.paint(sheet);
     window.NXUsageMotion?.afterPatch(sheet,rangePose);
+    window.NXLocalMotion?.afterLogin(sheet,loginPose);
   }
   const inlineWrites=new Map();
   async function saveInline(source,{id,key,method,args,value,commit,clear,errorId='form-error'}) {
@@ -964,6 +985,7 @@
       }
       const previousAddStatus=data.add_login_status,revealAdd=workflowResume,recovered=!!bridgeError;
       const prev=JSON.stringify(data);data={...value,settings:{...defaults,...value.settings}};preferences.reconcile(data,settingsTicket);connected=true;bridgeError='';workflowResume=false;
+      if(data.login&&ui.codexPrompt===data.login.kind&&data.login.phase!=='downloading')ui.codexPrompt=null;
       backgroundRefreshKey=data.background_refreshing||(!quotaRefreshOperation()&&data.accounts.some(a=>a.quota_pending))
         ?backgroundRefreshKey??'background-refresh:'+(++sequence):null;
       quotaFailureKeys=new Map(data.accounts.filter(a=>!a.archived&&a.quota_failures>=3)
@@ -1298,6 +1320,8 @@
     if(b.dataset.rootNav==='true'&&ui.page)closeSheet();
     const target=b.dataset.email,val=b.dataset.value;
     const ticket=navigation.ticket(),run=(method,...args)=>actionFrom(b,method,...args);
+    if(b.dataset.action==='import-credential-open'&&data.login?.phase==='downloading')
+      void run(data.login.kind+'_cancel',true);
     if(window.NXDataTransfer?.handle(b,{...viewContext(),show,back,disclose,render:()=>renderSheet()}))return;
     if(ui.page==='remote'&&b.dataset.action.startsWith('remote-')){await window.NXRemote.handle(b,remoteContext(),sheet);return;}
     try { switch(b.dataset.action){
@@ -1401,7 +1425,11 @@
         break;
       case 'login-browser-select':
         ui.useExistingBrowser=val==='1';
-        closeLoginBrowserMenu(true);
+        if(ui.codexPrompt===ui.page){
+          ui.codexBrowserChosen=true;
+          closeLoginBrowserMenu();
+          sheet.querySelector('[data-action="download-codex"]')?.focus();
+        }else closeLoginBrowserMenu(true);
         break;
       case 'toggle-reset-credits':disclose(()=>{resetConfirmation=null;if(ui.resetExpanded.has(target))ui.resetExpanded.delete(target);else {ui.resetExpanded.add(target);ui.vaultExpanded.delete(target);clearCredentialForms();ui.disclosures.delete('meta:'+target);}renderSheet();});break;
       case 'toggle-vault':disclose(()=>{if(ui.vaultExpanded.has(target)){ui.vaultExpanded.delete(target);clearCredentialForms();}else {ui.vaultExpanded.add(target);ui.disclosures.delete('meta:'+target);ui.resetExpanded.delete(target);ui.collectionPages['reset:'+target]=1;}renderSheet();});break;
@@ -1529,8 +1557,12 @@
             addDraft.savedNotice=result.existing?'使用已存资料':'登录资料已保存';
           }
           if(action==='start-add'){
-            const result=await run('add_start',ui.email||null,ui.useExistingBrowser===true);
-            if(result&&ui.page==='add'&&data.reauth?.email)show('reauth',data.reauth.email);
+            const result=await run('add_start',ui.email||null,ui.useExistingBrowser===true,false,ui.codexPrompt==='add');
+            if(navigation.current(ticket)){
+              if(result?.codex_missing)ui.codexPrompt='add';
+              else if(result?.accepted)ui.codexPrompt=null;
+              if(result&&ui.page==='add'&&data.reauth?.email)show('reauth',data.reauth.email);
+            }
           }
         }finally{
           if(addPending===request){addPending=null;if(navigation.current(ticket))renderSheet();}
@@ -1646,7 +1678,23 @@
       case 'finish-add':await run('add_finish');break;
       case 'start-reauth':{
         ui.loginBrowserMenuOpen=false;
-        await run('reauth_start',target,ui.useExistingBrowser===true);
+        const result=await run('reauth_start',target,ui.useExistingBrowser===true,false,ui.codexPrompt==='reauth');
+        if(navigation.current(ticket)){
+          if(result?.codex_missing)ui.codexPrompt='reauth';
+          else if(result?.accepted)ui.codexPrompt=null;
+          renderSheet();
+        }
+        break;}
+      case 'download-codex':{
+        const kind=ui.codexPrompt;
+        if(kind!==ui.page||busy())break;
+        await run(kind+'_start',ui.email||null,ui.useExistingBrowser===true,true);
+        break;}
+      case 'cancel-codex-download':{
+        if(data.login?.phase==='downloading'){
+          const result=await run(data.login.kind+'_cancel',true);
+          if(result?.download_committed&&navigation.current(ticket))notify(result.message);
+        }
         break;}
       case 'cancel-reauth':if(await run('reauth_cancel')&&navigation.current(ticket))closeSheet();break;
       case 'finish-reauth':await run('reauth_finish');break;

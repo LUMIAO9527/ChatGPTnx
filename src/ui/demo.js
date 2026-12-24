@@ -84,7 +84,20 @@ window.NXDemo = (() => {
     state.login={mode:'isolated',kind,email,phase};
     state.login_progress={status:phase,message};
   }
-  function openLogin(kind,email,useExisting=false){
+  function openLogin(kind,email,useExisting=false,download=false,desktopFallback=false){
+    if(state.codex_missing){
+      if(download)state.codex_missing=false;
+      else if(!desktopFallback)return {ok:true,accepted:false,codex_missing:true};
+      else return operation(kind+'_start',email,()=>{
+        previous=state.current;
+        state.current=null;
+        state.login_use_existing=useExisting;
+        if(kind==='add'){
+          state.adding=true;
+          state.add_state={target:email,previous,phase:'login'};
+        }else state.reauth={email,previous,phase:'login'};
+      });
+    }
     state.login_use_existing=useExisting===true;
     const result=operation(kind+'_start',email,()=>isolated(kind,email));
     if(result.accepted)isolated(kind,email,'starting','正在打开登录窗口');
@@ -426,7 +439,7 @@ window.NXDemo = (() => {
       case 'add_start':
         if(email&&state.current&&String(email).toLowerCase()===state.current.toLowerCase())
           return {ok:false,error:'这是当前账号，请使用重新登录'};
-        return openLogin('add',email,args[1]===true);
+        return openLogin('add',email,args[1]===true,args[2]===true,args[3]===true);
       case 'adopt_current':{
         if(!state.pending)return {ok:false,error:'桌面端尚未登录；请先在 ChatGPT 桌面端完成登录'};
         const who=state.pending;return operation('adopt',null,()=>{state.pending=null;
@@ -437,9 +450,10 @@ window.NXDemo = (() => {
       case 'choose_program_folder':return {ok:true,path:'D:\\Apps\\ChatGPTnx'};
       case 'keep_current_location':state.location=null;return {ok:true};
       case 'install_location':if(!state.location)return {ok:false,error:'程序文件夹已确认'};state.location=null;state.last_error=null;return {ok:true,accepted:true};
-      case 'reauth_start':return openLogin('reauth',email,args[1]===true);
+      case 'reauth_start':return openLogin('reauth',email,args[1]===true,args[2]===true,args[3]===true);
       case 'add_cancel':case 'reauth_cancel':return operation(method,null,()=>{
-        if(state.reauth)state.current=previous;
+        if(state.reauth||state.adding)state.current=previous;
+        state.adding=false;state.add_state=null;
         state.login=state.reauth=state.login_progress=null;
         state.login_use_existing=false;
       });
@@ -525,6 +539,7 @@ window.NXDemo = (() => {
   }
   function scenario(which){
     seed();
+    if(which==='codex-missing')state.codex_missing=true;
     if(which.startsWith('update-')){
       const updates={
         'update-checking':{status:'checking',message:'正在检查更新…'},

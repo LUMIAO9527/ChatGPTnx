@@ -70,6 +70,9 @@
   phrases('未找到 Codex CLI', 'codex_missing');
   phrases('无法打开登录窗口', 'browser', 'browser_launch_failed', 'browser_open_failed',
     'open_login_browser_failed', 'login_window_failed');
+  phrases('下载登录组件失败', 'codex_download');
+  phrases('已取消下载官方登录组件', 'codex_download_cancelled');
+  phrases('无法打开桌面端登录', 'desktop_login', 'desktop_login_failed');
   phrases('登录目录不可用', 'isolated_root');
   phrases('登录地址无效', 'invalid_url');
   phrases('登录进程不可用', 'login_process');
