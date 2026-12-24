@@ -71,11 +71,13 @@ class Rescan(unittest.TestCase):
         page.set_default_timeout(10000)
         return page
 
-    def relay(self):
+    def relay(self, missing_asset=None):
         pin = cert(self.root)
         public = self.root / 'public'
         public.mkdir()
         for name in FILES:
+            if name == missing_asset:
+                continue
             source = ROOT / 'src/ui' / ('' if name == 'tokens.css' else 'remote-mobile') / name
             (public / name).write_bytes(source.read_bytes().replace(b'\r\n', b'\n'))
         host = encode(bytes([11]) * 16)
@@ -132,6 +134,67 @@ class Rescan(unittest.TestCase):
         page.goto('about:blank')
         (self.root / 'rescan').touch()
         self.verify_rescan(page, base + '#pair=' + event('rescan'), dict(cookie, url=base), base)
+
+    def test_direct_same_document_scan_survives_retry(self):
+        event = self.host('browser_direct_host')
+        base = event('origin') + '/'
+        page = self.browser()
+        page.goto(base + '#pair=' + event('ticket'))
+        page.wait_for_selector('#link.live')
+        old, = page.context.cookies()
+        page.evaluate('window.sameDocument = true')
+        (self.root / 'rescan').touch()
+        replacement = event('rescan')
+        page.get_by_role('heading', name='授权过期或撤销').wait_for()
+
+        attempts = []
+        def serve_pair(route):
+            request = route.request.post_data_json
+            if 'ticket' in request:
+                attempts.append(request['ticket'] == replacement)
+                if len(attempts) == 1:
+                    route.fulfill(status=503)
+                    return
+            route.continue_()
+
+        page.route(base + 'v2/pair', serve_pair)
+        page.evaluate("(ticket) => {location.hash = 'pair=' + ticket}", replacement)
+        page.get_by_role('heading', name='等待电脑').wait_for()
+        self.assertEqual(attempts, [True])
+        self.assertTrue(page.evaluate("(ticket) => location.hash === '#pair=' + ticket", replacement))
+        page.get_by_role('button', name='重试').click()
+        page.wait_for_selector('#link.live')
+        self.assertEqual(attempts, [True, True])
+        self.assertTrue(page.evaluate('window.sameDocument'))
+        self.assertEqual(page.url, base)
+        self.assertNotEqual(page.context.cookies()[0]['value'], old['value'])
+
+    @unittest.skipUnless(os.environ.get('NX_RESCAN_RELAY', '').endswith('.mjs'), 'requires the Node relay')
+    def test_node_missing_assets_shows_chinese_and_retries(self):
+        origin, host, backend, pin = self.relay(missing_asset='app.js')
+        def unhealthy():
+            with closing(http.client.HTTPConnection('127.0.0.1', backend, timeout=2)) as probe:
+                try:
+                    probe.request('GET', '/healthz')
+                    return probe.getresponse().status == 503
+                except OSError:
+                    return False
+        wait(unhealthy)
+        page = self.browser(pin)
+        address = f'{origin}/h/{host}/{encode(bytes([31]) * 16)}/'
+        fragment = '#pair=fixture'
+        initial = page.goto(address + fragment)
+        self.assertEqual(initial.status, 503)
+        page.get_by_role('heading', name='资源更新中', exact=True).wait_for()
+        retry = page.get_by_role('button', name='重试', exact=True)
+        self.assertTrue(retry.is_enabled())
+        self.assertNotIn('?', page.locator('main').inner_text())
+        self.assertIn('charset=utf-8', initial.header_value('content-type'))
+        with page.expect_navigation() as response:
+            retry.click()
+        self.assertEqual(response.value.status, 503)
+        self.assertEqual(urlsplit(page.url).fragment, 'pair=fixture')
+        page.get_by_role('heading', name='资源更新中', exact=True).wait_for()
 
     def relay_rescan(self, reason):
         origin, host, backend, pin = self.relay()

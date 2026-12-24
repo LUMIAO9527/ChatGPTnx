@@ -325,7 +325,8 @@ class Route:
             path, separator, query = requested.partition('?')
             post = req.method == 'POST'
             channel = path in ('/v2/control','/v2/frames')
-            if separator and (post or path.startswith('/v2/') or not ASSET_QUERY.fullmatch(query)):
+            retry = req.method == 'GET' and path == '/' and not query
+            if separator and not retry and (post or path.startswith('/v2/') or not ASSET_QUERY.fullmatch(query)):
                 raise PermissionError
             if not self.enabled or h['Host'] != self.origin.split('//')[1]:
                 raise PermissionError

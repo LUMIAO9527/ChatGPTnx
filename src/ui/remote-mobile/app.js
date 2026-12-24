@@ -3,10 +3,20 @@ import {surface} from './surface.js?v=__NXV__';
 import {render} from './control.js?v=__NXV__';
 import {windows} from './window.js?v=__NXV__';
 import {relay,request,channel,directLabel,directRequest,savedRoute,recoverSavedRoute,useScanGrant,authorizationError} from './relay.js?v=__NXV__';
-const scan = new URLSearchParams(location.hash.slice(1));
-let ticket=scan.get('pair');
 const boot=window.NXBoot;
-let pairing=false;
+let scan=readScan(),pairing=false;
+function readScan(){
+  const hash=location.hash,params=new URLSearchParams(hash.slice(1));
+  return {hash,ticket:params.get('pair'),key:params.get('k')};
+}
+function updateScan(){
+  if(location.hash===scan.hash)return false;
+  scan=readScan();
+  return true;
+}
+function currentScan(attempt){
+  return scan===attempt&&location.hash===attempt.hash;
+}
 function showWorkspace(){
   boot.mounted();
 }
@@ -15,10 +25,11 @@ function connectionState(error){
     error.status===409?'assets':'network';
   boot.show(state,error.status||'session');
 }
-function clearScan(){
-  if(ticket&&scanProof)updatePairingProof(true).catch(()=>{});
-  ticket=null;
-  if(location.hash)history.replaceState(null,'',location.pathname);
+function clearScan(attempt){
+  if(!currentScan(attempt))return;
+  if(attempt.proof)updatePairingProof(attempt.proof).catch(()=>{});
+  if(attempt.hash)history.replaceState(history.state,'',location.pathname+location.search);
+  scan=readScan();
 }
 const $=s=>document.querySelector(s);
 const {failure}=globalThis.NXNotifications;
@@ -305,14 +316,15 @@ function connect(){
   s.onerror=s.onclose=()=>disconnect(s,true);
 }
 async function recover(){
-  if(document.hidden||ws||!sessionWanted)return;
+  if(document.hidden||ws||pairing||!sessionWanted)return;
   clearTimeout(retry);
-  const epoch=++generation;
+  const epoch=++generation,attempt=scan;
+  const current=()=>epoch===generation&&!document.hidden&&currentScan(attempt);
   try{
-    const previous=ticket&&await recoverSavedRoute();
-    if(epoch!==generation||document.hidden)return;
+    const previous=attempt.ticket&&await recoverSavedRoute();
+    if(!current())return;
     if(previous){
-      clearScan();
+      clearScan(attempt);
       location.replace(previous);
       return;
     }
@@ -321,21 +333,21 @@ async function recover(){
       api('session'),
       new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('连接电脑超时，正在重试…')),15000)})
     ]).finally(()=>clearTimeout(timeout));
-    if(epoch!==generation||document.hidden)return;
-    clearScan();
+    if(!current())return;
+    clearScan(attempt);
     showWorkspace();
     session=next;connect();
   }catch(e){
-    if(epoch!==generation)return;
-    if((e.unpaired||e.terminal) && ticket){
+    if(!current())return;
+    if((e.unpaired||e.terminal) && attempt.ticket){
       sessionWanted=false;
-      if(relay)useScanGrant();
-      await startPairing();
+      if(relay)useScanGrant(attempt.key);
+      await startPairing(attempt);
     }else{
       connectionState(e);
       if(!e.terminal&&!e.unpaired)retry=setTimeout(recover,1500);
       else {
-        if(e.terminal)clearScan();
+        if(e.terminal)clearScan(attempt);
         session=null;sessionWanted=false;$('#link span:last-child').textContent='离线';
       }
     }
@@ -343,7 +355,10 @@ async function recover(){
 }
 function retryConnection(){
   clearTimeout(retry);
-  if(!pairing){sessionWanted=true;recover()}
+  const changed=updateScan();
+  if(changed&&scan.ticket&&ws)disconnect(ws,false);
+  if(changed||!pairing)sessionWanted=true;
+  recover();
 }
 $('#retry').onclick=retryConnection;
 function hide(event){
@@ -368,11 +383,10 @@ addEventListener('pageshow',e=>{if(e.persisted)resume()});
 document.addEventListener('visibilitychange',()=>{if(document.hidden)hide();else resume()});
 // A read/write transaction serializes the first scan across tabs. A browser
 // with disabled storage can still finish a single open pairing.
-let scanProof;
 function createPairingProof(){
   return Array.from(crypto.getRandomValues(new Uint8Array(32)),byte=>byte.toString(16).padStart(2,'0')).join('');
 }
-function updatePairingProof(clear=false){
+function updatePairingProof(consumed){
   return new Promise((resolve,reject)=>{
     const open=indexedDB.open('nx-pairing',1);
     open.onupgradeneeded=()=>open.result.createObjectStore('pending');
@@ -384,8 +398,8 @@ function updatePairingProof(clear=false){
       let proof;
       lookup.onsuccess=()=>{
         const row=lookup.result;
-        if(clear){
-          if(row?.proof===scanProof)rows.delete(route);
+        if(consumed){
+          if(row?.proof===consumed)rows.delete(route);
         }else{
           proof=row?.until>Date.now()?row.proof:createPairingProof();
           rows.put({proof,until:Date.now()+180000},route);
@@ -396,12 +410,14 @@ function updatePairingProof(clear=false){
     };
   });
 }
-async function startPairing(){
+async function startPairing(attempt){
   if(pairing)return;
   pairing=true;
   try{
-    if(!scanProof)scanProof=await updatePairingProof().catch(createPairingProof);
-    const proof=await api('pair',{ticket,proof:scanProof});
+    if(!attempt.proof)attempt.proof=await updatePairingProof().catch(createPairingProof);
+    if(!currentScan(attempt))return;
+    const proof=await api('pair',{ticket:attempt.ticket,proof:attempt.proof});
+    if(!currentScan(attempt))return;
     if(!proof.ok){
       showWorkspace();
       const card=$('#stateCard'),text=$('#stateText'),label=$('#link span:last-child');
@@ -416,10 +432,12 @@ async function startPairing(){
       hint.textContent='打开电脑端「远程连接」，确认两端号码一致后，点击「允许」。';
       text.append(code,hint);
       try {
-        while(true){
+        while(currentScan(attempt)){
           await new Promise(r=>setTimeout(r,900));
+          if(!currentScan(attempt))return;
           if((await api('pair',proof)).ok)break;
         }
+        if(!currentScan(attempt))return;
         note('配对成功，正在连接电脑…',true);
         label.textContent='连接中';
       } finally {
@@ -429,13 +447,15 @@ async function startPairing(){
     }
     sessionWanted=true;
   }catch(e){
+    if(!currentScan(attempt))return;
     connectionState(e);
-    if(e.terminal)clearScan();
+    if(e.terminal)clearScan(attempt);
     else retry=setTimeout(retryConnection,1500);
   }finally{
     pairing=false;
+    if(updateScan())sessionWanted=true;
+    if(sessionWanted)recover();
   }
-  if(sessionWanted)recover();
 }
 // A failed CSS response can still expose an empty sheet. Only start a
 // session after the browser has applied this layout and the shared palette.
@@ -453,9 +473,13 @@ if(boot.ready && /^[0-9a-f]{12}$/.test(revision) && ['app.js','mobile.css','toke
    styles.getPropertyValue('--nx-mobile-version').trim()===revision &&
    ['--bg','--ink'].every(key=>styles.getPropertyValue(key).trim())){
   boot.loaded();
-  const previous=!ticket&&savedRoute();
+  updateScan();
+  const previous=!scan.ticket&&savedRoute();
   if(previous)location.replace(previous);
   else {
+    addEventListener('hashchange',()=>{
+      if(location.hash!==scan.hash)retryConnection();
+    });
     boot.retry(retryConnection);
     retryConnection();
   }

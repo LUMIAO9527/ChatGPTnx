@@ -74,9 +74,8 @@ function forgetGrant(credentials) {
       if (store.get(index) === credentials.path) store.remove(index);
   }
 }
-export function useScanGrant() {
-  active = scanGrant;
-  if (active) active.revoked = false;
+export function useScanGrant(key) {
+  active = validKey(key) ? grant(location.pathname, key) : null;
 }
 export async function recoverSavedRoute() {
   const path = savedRoute();

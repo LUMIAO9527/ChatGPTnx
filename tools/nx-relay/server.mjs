@@ -41,7 +41,7 @@ function loadAssets(folder, reviewed, pin) {
     const bytes = assets.get(name).toString('latin1').replaceAll('\r\n', '\n');
     source.update(name + '\0').update(bytes, 'latin1').update('\0');
   }
-  const complete = reviewed ? source.digest('hex') === '0ff54cb205c954ef7337518799d04bcd112568f3e9931db99e62038fa2748b51' : source.digest('hex') === pin;
+  const complete = reviewed ? source.digest('hex') === '5fa9e0037ba2e50066d353364748021a951f54a95d05092d1a51ac0f07cb53d0' : source.digest('hex') === pin;
   // One digest per asset generation. The page asks for `?v=` and gets its own
   // build injected here, so a phone cannot keep executing stale modules.
   const version = createHash('sha256')
@@ -124,6 +124,7 @@ function rate(key, limit, burst = limit) {
   if (r.left < 1) throw new RateLimit();
   r.left--;
 }
+const slotEntry = /^\/h\/[\w-]{22}\/[\w-]{22}\/$/;
 function verify(req, upgrade = false) {
   const h = req.headers;
   for (const key of ['host', 'origin', 'cookie', 'x-nx-client-ip', 'sec-fetch-site', 'x-nx-box'])
@@ -152,13 +153,16 @@ function verify(req, upgrade = false) {
   }
   check(['none', 'same-origin'].includes(h['sec-fetch-site'] ?? 'none'));
   check(h.origin === origin || (!upgrade && req.method === 'GET' && h.origin === undefined));
-  const [url, asset, extra] = req.url.split('?');
+  const [url, query, extra] = req.url.split('?');
   if (!upgrade && req.method === 'GET' &&
       (url === '/' || (h['sec-fetch-dest'] === 'document' &&
         /^\/(?!_relay(?:\/|$))[\w/-]+$/.test(url) && !/^\/h\/[\w-]{22}\/[\w-]{22}\//.test(url))))
     return { landing: true };
   // A version query belongs to static page assets only: never to the API, and
   // never with a second '?' that would make the two sides read different paths.
+  // The standalone retry form submits an empty query at the document URL.
+  const retry = !upgrade && req.method === 'GET' && query === '' && extra === undefined && slotEntry.test(url);
+  const asset = retry ? undefined : query;
   if (asset !== undefined) {
     if (extra !== undefined || !/^v=[\w.-]{1,32}$/.test(asset)) throw Error('invalid');
     if (!/^\/h\/[\w-]{22}\/[\w-]{22}\/[\w.-]+$/.test(url) || url.endsWith('/v2') ||
@@ -211,8 +215,8 @@ function startup(state) {
     '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">' +
     '<title>ChatGPTnx</title><style>body{color-scheme:light dark;background:Canvas;color:CanvasText;' +
     'font:16px system-ui,sans-serif;padding:24px}button{min-height:44px}</style><main>' +
-    '<strong>ChatGPTnx</strong><h1>?????</h1><p>?????????????</p>' +
-    '<form method="get"><button>??</button></form></main></html>';
+    '<strong>ChatGPTnx</strong><h1>资源更新中</h1><p>页面资源未能加载，请重试。</p>' +
+    '<form method="get"><button>重试</button></form></main></html>';
 }
 const immutable = { 'Cache-Control':'public, max-age=31536000, immutable' };
 function reply(res, status = 503, data = offline, type = 'text/plain', extra = {}) {
@@ -285,7 +289,7 @@ async function request(req, res) {
     }
     const info = verify(req);
     if (info?.landing) return reply(res, 200, startup(complete ? 'missing' : 'assets'), 'text/html');
-    if (!info) return req.method === 'GET' && /^\/h\/[\w-]{22}\/[\w-]{22}\/$/.test(req.url)
+    if (!info) return req.method === 'GET' && slotEntry.test(req.url.replace(/\?$/, ''))
       ? reply(res, 503, complete ? assets.get('index.html') : startup('assets'), 'text/html') : reply(res);
     const { hst, p, path, cookie } = info;
     const file = path || 'index.html';
