@@ -54,7 +54,7 @@ window.NXVault = (() => {
   }
 
   function editor(c) {
-    return `<label class="vault-line credential-field" for="vault-password">
+    return `<label class="form-row vault-line credential-field" for="vault-password">
       <span class="vault-label">密码</span>
       <input class="field field--inline field--regular" id="vault-password" type="password"
         value="${c.esc(c.ui.vaultEditor.password)}" placeholder="账号当前密码"
@@ -62,7 +62,7 @@ window.NXVault = (() => {
     </label>`;
   }
 
-  function credentialDetails(c, account, manage=true) {
+  function credentialDetails(c, account, manage=true, joined=false) {
     const {data, ui, esc, icon, actionButton} = c;
     const entry = find(data, account.email);
     const bindingActive = manage && ui.binding?.email === account.email;
@@ -95,7 +95,7 @@ window.NXVault = (() => {
               <strong>${esc(revealing ? ui.vaultReveal.value : '••••••••')}</strong>
             </button></div>${edit}${copy('password')}`
         : manage ? edit : '<strong>未保存</strong>';
-      password = `<div class="vault-line"><span class="vault-label">密码</span>${value}</div>`;
+      password = `<div class="form-row vault-line"><span class="vault-label">密码</span>${value}</div>`;
     }
     const live = codeWindow(verifier);
     const expiring = live && live.remain <= 5;
@@ -124,12 +124,12 @@ window.NXVault = (() => {
         attrs: editorState.saving || !editorState.password ? 'disabled' : ''
       })}</div><span id="credential-error" class="field-feedback" role="alert"></span>` : '';
     const binding = bindingActive ? `<div id="account-binding-form" class="binding-inline">${window.NXBinding.content(c)}</div>` : '';
-    return `<div id="vault-details" class="vault-details${editing ? ' credential-editor' : ''}"
+    return `<div id="vault-details" class="vault-details${joined ? ' form-list--joined' : ''}${editing ? ' credential-editor' : ''}"
         role="region" aria-label="密码与 2FA">
-      <div class="vault-line"><span class="vault-label">邮箱</span>
+      <div class="form-row vault-line"><span class="vault-label">邮箱</span>
         <strong class="mono" title="${esc(account.email)}">${esc(account.email)}</strong>${copy('email')}</div>
       ${password}
-      <div class="vault-line vault-verifier" ${live ? `data-code-expires-at="${esc(verifier.code_expires_at)}"` : ''}><span class="vault-label">2FA</span>
+      <div class="form-row vault-line vault-verifier" ${live ? `data-code-expires-at="${esc(verifier.code_expires_at)}"` : ''}><span class="vault-label">2FA</span>
         ${codeCell}${authenticator}</div>
       ${actions}${binding}</div>`;
   }

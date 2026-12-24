@@ -13,7 +13,7 @@ window.NXViews.resume = context => {
   const {data,ui,esc,icon,name,now} = context;
   function resumeContent() {
     const sessions=[...(ui.resumeDetails||[])].sort((a,b)=>b.updated_at-a.updated_at);
-    if(!sessions.length)return '<div class="empty"><h3>暂无接续记录</h3></div>';
+    if(!sessions.length)return '<div class="empty surface-card"><h3>暂无接续记录</h3></div>';
     const day=new Date();day.setHours(0,0,0,0);
     const activePhases=['switching','resuming','queued','waiting_account'];
     const groups=[['进行中',sessions.filter(s=>activePhases.includes(s.phase))],

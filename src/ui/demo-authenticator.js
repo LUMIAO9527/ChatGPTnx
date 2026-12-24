@@ -44,9 +44,16 @@ window.NXDemoQR = (() => {
           if (searchParams.has('algorithm') && !/^sha-?1$/i.test(searchParams.get('algorithm'))) return false;
         } else if (!['http:', 'https:'].includes(url.protocol)) return false;
         const secrets = [...url.searchParams].filter(([key]) =>
-          (auth ? ['secret'] : ['secret','key','seed']).includes(key.toLowerCase()));
+          (auth ? ['secret'] : ['secret','key','seed','totp']).includes(key.toLowerCase()));
         if (secrets.length > 1 || (auth && secrets.length !== 1)) return false;
-        candidate = secrets.length ? secrets[0][1] : decodeURIComponent(url.pathname.replace(/\/+$/, '').split('/').at(-1));
+        if (secrets.length) {
+          candidate = secrets[0][1];
+        } else {
+          const segments = url.pathname.replace(/\/+$/, '').split('/');
+          const tail = segments.pop();
+          if (!/^(2fa|totp|otp|tok)$/i.test(segments.at(-1))) return false;
+          candidate = decodeURIComponent(tail);
+        }
       }
       const normalized = candidate.replace(/[\s-]/g, '').replace(/=+$/, '').toUpperCase();
       return /^[A-Z2-7]{16,128}$/.test(normalized) && base32(secretBytes(normalized)) === normalized;

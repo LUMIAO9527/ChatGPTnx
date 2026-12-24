@@ -787,11 +787,11 @@
         const downloading=flow?.phase==='downloading';
         const selectedBrowser=loginBrowserModes[Number(ui.useExistingBrowser)];
         const importCredentials='<button class="control control--large secondary" data-action="import-credential-open">导入已有凭据</button>';
-        const codexCard=!flow&&ui.codexPrompt===ui.page?`<div class="codex-download interaction-row" role="group" aria-label="Codex 登录组件">
+        const codexCard=!flow&&ui.codexPrompt===ui.page?`<div class="codex-download surface-card interaction-row" role="group" aria-label="Codex 登录组件">
           <span class="avatar" aria-hidden="true">${icon('download')}</span>
           <span class="codex-download-copy"><strong>未检测到 Codex CLI</strong><small>${ui.codexBrowserChosen?`将用${selectedBrowser}登录`:'下载后无需退出当前账号'}</small></span>
           <button type="button" class="control secondary codex-download-action" data-action="download-codex" aria-label="${ui.codexBrowserChosen?`确认下载组件并用${selectedBrowser}登录`:'下载官方登录组件'}" ${disabled()}>${ui.codexBrowserChosen?'确认下载':'下载组件'}</button>
-        </div>`:downloading?`<div class="codex-download interaction-row" role="group" aria-label="Codex 登录组件">
+        </div>`:downloading?`<div class="codex-download surface-card interaction-row" role="group" aria-label="Codex 登录组件">
           <span class="avatar" aria-hidden="true">${icon('download')}</span>
           <span class="codex-download-copy"><strong>正在下载组件</strong><small>${esc(progress?.message||'正在下载官方登录组件…')}</small></span>
           <button type="button" class="control secondary codex-download-action" data-action="cancel-codex-download" aria-label="取消下载官方登录组件" ${progress?.message==='正在取消下载…'?'disabled':''}>取消</button>
@@ -811,7 +811,7 @@
           body=loginHero('refresh',title,'仅更新此账号',identity)+codexCard+loginMaterial({
             symbol:'shield',title:identity,meta:entry?.has_password||entry?.has_secret?'登录资料已保存':'未保存登录资料',
             id:'reauth-fields',expanded,toggle:'toggle-vault',attrs:attr,
-            details:expanded?window.NXVault.credentialDetails(viewContext(),a,manage):''
+            details:expanded?window.NXVault.credentialDetails(viewContext(),a,manage,true):''
           })+(flowStatus||statusRegion(started||data.operation?statusBar({text:progressText(data.operation?.phase??progress?.message,'等待登录'),tone:data.operation?'progress':'neutral',className:'flow-status'}):''));
           if(pending&&!started&&!flow)backAction='cancel-reauth';
           foot=flow?flowFooter:(started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:openLoginButton('start-reauth',attr,busy()));break;
@@ -843,7 +843,7 @@
           meta:email?draft.savedNotice||'已存登录资料':'邮箱、密码和 2FA 密钥',
           id:'add-fields',expanded,toggle:'toggle-add-fields',collapsed:entry?'展开':locked?'查看':'填写',
           pasteDisabled:!!(flow||data.adding||busy()||addPending),
-          details:entry?window.NXVault.credentialDetails(viewContext(),entry,false):window.NXVault.addForm(draft,esc,locked)
+          details:entry?window.NXVault.credentialDetails(viewContext(),entry,false,true):window.NXVault.addForm(draft,esc,locked)
         })+`
           ${flowStatus||(data.adding||(draft.problem&&!inlineProblem)||draft.message?statusRegion(statusBar({text:message,className:'flow-status',
             tone:draft.problem?'error':data.operation?'progress':ready||ui.email&&!data.adding?'success':'neutral',

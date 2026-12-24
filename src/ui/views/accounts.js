@@ -21,7 +21,7 @@ window.NXViews.accounts = context => {
     }).join('');
     const metrics=[['quota','额度'],['time','时间']],scopes=[['relay','接力'],['five','5h'],['week','周']];
     const providers=window.NXViews.providerAccounts(context,true);
-    return `<div class="quota-overview-toolbar">${segmented({label:'排序依据',action:'quota-metric',options:metrics,value:ui.quotaMetric,className:'quota-metric'})}${segmented({label:'额度窗口',action:'quota-scope',options:scopes,value:ui.quotaScope,className:'quota-scope'})}</div><div class="quota-overview-list" data-motion-list="quota">${rows||'<div class="empty"><h3>暂无账号</h3></div>'}${providers}</div>`;
+    return `<div class="quota-overview-toolbar">${segmented({label:'排序依据',action:'quota-metric',options:metrics,value:ui.quotaMetric,className:'quota-metric'})}${segmented({label:'额度窗口',action:'quota-scope',options:scopes,value:ui.quotaScope,className:'quota-scope'})}</div><div class="quota-overview-list" data-motion-list="quota">${rows||'<div class="empty surface-card"><h3>暂无账号</h3></div>'}${providers}</div>`;
   }
   return quotaOverviewContent();
 };

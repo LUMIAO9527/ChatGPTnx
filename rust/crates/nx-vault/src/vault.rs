@@ -208,7 +208,7 @@ fn uri_secret(scheme: &str, remainder: &str) -> Result<String> {
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         let key = key.to_ascii_lowercase();
-        if key == "secret" || (!otpauth && matches!(key.as_str(), "key" | "seed")) {
+        if key == "secret" || (!otpauth && matches!(key.as_str(), "key" | "seed" | "totp")) {
             if secret.is_some() || value.is_empty() {
                 return Err(invalid());
             }
@@ -238,12 +238,19 @@ fn uri_secret(scheme: &str, remainder: &str) -> Result<String> {
     if otpauth {
         return Err(invalid());
     }
-    path.trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .filter(|value| !value.is_empty())
-        .map(percent_decode)
-        .ok_or_else(invalid)
+    let (route, candidate) = path
+        .trim_end_matches('/')
+        .rsplit_once('/')
+        .ok_or_else(invalid)?;
+    // A plain page slug can satisfy Base32, so require an explicit OTP route.
+    let route = route.rsplit('/').next().unwrap_or_default();
+    if !["2fa", "totp", "otp", "tok"]
+        .iter()
+        .any(|name| route.eq_ignore_ascii_case(name))
+    {
+        return Err(invalid());
+    }
+    Ok(percent_decode(candidate))
 }
 
 /// Validate the Base32 pairing key from an authenticator or delivery link, or from plain text.
@@ -291,11 +298,16 @@ pub fn normalize_secret(raw: &str) -> Result<String> {
 #[test]
 fn pairing_key_accepts_authenticator_delivery_and_plain_material() {
     let expected = "JBSWY3DPEHPK3PXP";
+    assert_eq!(
+        normalize_secret("OTPAUTHAAAAAAAAA").unwrap(),
+        "OTPAUTHAAAAAAAAA"
+    );
     for material in [
         "otpauth://totp/Example%3Aalice?secret=JBSWY3DP%20EHPK3PXP&digits=6&period=30",
         "https://cards.example.test/redeem?secret=jbswy3dp%2Dehpk3pxp&source=card#code",
         "https://cards.example.test/redeem?secret=jbswy3dp+ehpk3pxp",
-        "https://cards.example.test/pair/jbswy3dp-ehpk3pxp/?source=card",
+        "https://cards.example.test/pair?totp=JBSWY3DPEHPK3PXP",
+        "https://cards.example.test/vendor/2FA/jbswy3dp-ehpk3pxp/?source=card",
         " jbsw-y3dp ehpk 3pxp ",
     ] {
         assert_eq!(normalize_secret(material).unwrap(), expected);
@@ -305,6 +317,10 @@ fn pairing_key_accepts_authenticator_delivery_and_plain_material() {
         "otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP&digits=8",
         "https://cards.example.test/?secret=INVALID&secret=JBSWY3DPEHPK3PXP",
         "https://JBSWY3DPEHPK3PXP",
+        "https://example.test/accountdashboard",
+        "https://example.test/profile/JBSWY3DPEHPK3PXP",
+        "https://example.test/nototp/JBSWY3DPEHPK3PXP",
+        "https://example.test/otp/help/accountdashboard",
     ] {
         assert!(normalize_secret(invalid).is_err());
     }

@@ -27,7 +27,7 @@
   --avatar-size: 40px; --avatar-list-size: 36px; --avatar-small-size: 34px;
   --height-row:42px; --row-gap:8px; --height-compact:24px; --height-small: 28px; --height-icon: 32px; --height-control: 36px;
   --height-form-row:36px; --height-inline-field:28px;
-  --compact-stack-gap:var(--space-2); --height-compact-row:38px;
+  --compact-stack-gap:var(--space-2);
   --status-height:var(--height-action); --toast-gap-above-actions:12px; --toast-bottom-overlay:16px;
   --height-action: 40px; --height-primary: 44px; --height-list: 48px;
   --bg: #fff; --surface-tint: #e9e9e9; --surface-2: #ebebeb;

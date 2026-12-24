@@ -19,8 +19,11 @@ CASES = [
 ('add/pairing-material-formats', 'open=add', r'''async()=>{
       const inputs=['otpauth://totp/Demo?secret=JBSWY3DPEHPK3PXP',
         'https://cards.example.invalid/get?secret=jbswy3dp%2Dehpk3pxp',
-        'https://cards.example.invalid/get/jbswy3dp-ehpk3pxp',
-        'jbsw-y3dp ehpk 3pxp'];
+        'https://cards.example.invalid/get/totp/jbswy3dp-ehpk3pxp',
+        'jbsw-y3dp ehpk 3pxp','OTPAUTHAAAAAAAAA'];
+      const rejected=await NXDemo.call('vault_save',{email:'ordinary@example.invalid',
+        password:'test-password',material:'https://example.test/accountdashboard',create_only:true});
+      if(rejected.ok)return false;
       for(const [index, material] of inputs.entries()){
         await NXPreview.open(new URLSearchParams('open=add'));
         document.querySelector('[data-action="toggle-add-fields"]').click();

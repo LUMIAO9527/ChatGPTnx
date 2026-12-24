@@ -4,7 +4,7 @@ window.NXViews ??= {};
 window.NXSettingsContent = (()=>{
   function disclosure(c,key,label,content,count='',{className='',summaryClass=''}={}) {
     const {ui,esc,icon}=c;
-    return `<details class="settings-disclosure control-container ${className}" data-disclosure="${esc(key)}" ${ui.disclosures.has(key)?'open':''}><summary class="control-header ${summaryClass}" aria-expanded="${ui.disclosures.has(key)}"><span>${esc(label)}</span><span class="disclosure-meta">${esc(count)}</span>${icon('chevron')}</summary><div class="disclosure-body">${content}</div></details>`;
+    return `<details class="settings-disclosure control-container ${className}" data-disclosure="${esc(key)}" ${ui.disclosures.has(key)?'open':''}><summary class="control-header row-standard ${summaryClass}" aria-expanded="${ui.disclosures.has(key)}"><span>${esc(label)}</span><span class="disclosure-meta">${esc(count)}</span>${icon('chevron')}</summary><div class="disclosure-body">${content}</div></details>`;
   }
   function collection(c,key,items,render) {
     return window.NXComponents.pagedList(c,key,items,render);
@@ -125,7 +125,7 @@ window.NXViews.purchase = c => ({
       <p class="purchase-note">添加时请备注“ChatGPTnx”</p>
       <button class="control control--large primary purchase-copy" data-action="copy-purchase-qq" aria-label="复制 QQ 号">${c.icon('copy')}<span>复制 QQ 号</span></button>
     </section>
-    <section class="support-card"><div class="support-copy"><h3>打赏作者</h3>
+    <section class="support-card surface-card"><div class="support-copy"><h3>打赏作者</h3>
       <p>如果这个工具帮到了你，<br>欢迎随意打赏。</p>
       <p class="support-scan">支付宝 · 点击放大</p></div>
       <button class="support-code" data-action="support-qr" aria-label="放大支付宝收款码"><img src="${window.NX_SUPPORT_QR||''}" alt="支付宝收款二维码" width="528" height="528"></button>
