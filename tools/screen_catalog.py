@@ -31,7 +31,7 @@ for key,label,sc in [('home','首页 · 常规',None),('home-single','首页 · 
 
 add('02 · 首页','remote-connection','远程连接 · 已配对设备',route='remote')
 add('02 · 首页','remote-routes','远程连接 · 连接方式',route='remote',
-    steps=[{'waitFor':'.remote-qr-image'}],note='线路用滑块选择，每项带 6px 实时状态圆点。')
+    steps=[{'waitFor':'.remote-routes'}],note='线路用滑块选择，每项带 6px 实时状态圆点。')
 add('02 · 首页','remote-pairing','远程连接 · 扫码配对',route='remote',
     steps=[selector('[data-action="remote-mode"][data-value="tailscale"]')])
 add('02 · 首页','remote-pairing-wifi','远程连接 · 局域网配对',route='remote',

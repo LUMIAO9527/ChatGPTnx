@@ -174,14 +174,16 @@ async def main(browser,output,screenshots=None):
             checks.append({'name':'archive-bulk-checkbox-reflects-partial-selection',
                            'ok':await bulk.get_attribute('aria-checked')=='mixed'})
             row=options.locator('.transfer-option').filter(has_text='用量与额度')
+            resting_fill=await row.evaluate('row=>getComputedStyle(row).backgroundColor')
             await row.hover()
             await page.wait_for_function(
-                "getComputedStyle(document.querySelector('[data-disclosure=export-data] .transfer-option:hover')).boxShadow !== 'none'")
+                "fill=>getComputedStyle(document.querySelector('[data-disclosure=export-data] .transfer-option:hover')).backgroundColor !== fill",
+                arg=resting_fill)
             checks.append({'name':'attachment-hover-uses-the-shared-row-radius',
                            'ok':await row.evaluate('''row=>{
-                             const radius=getComputedStyle(row).borderTopLeftRadius;
+                             const style=getComputedStyle(row), radius=style.borderTopLeftRadius;
                              const header=row.closest('details').querySelector('summary');
-                             return parseFloat(radius)>0&&radius===getComputedStyle(header).borderTopLeftRadius;
+                             return style.boxShadow==='none'&&parseFloat(radius)>0&&radius===getComputedStyle(header).borderTopLeftRadius;
                            }''')})
             save=page.locator('[data-action="export-save"]')
             await page.locator('#backup-password').fill('synthetic-password-2026')

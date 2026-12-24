@@ -6,6 +6,23 @@ ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'tools'))
 from browser_session import browser_session,demo_html
 
 CASES = [
+('surfaces/system-rows-share-fill-and-one-pixel-edge', 'open=settings', r'''()=>{
+      const rows = [document.querySelector('[data-key="autostart"]').closest('.toggle-line'),
+        document.querySelector('.settings-list [data-action="connection"]'),
+        ...document.querySelectorAll('.settings-list > .settings-disclosure')];
+      if (rows.length < 7 || rows.some(row => !row)) return false;
+      const lead = getComputedStyle(rows[0]);
+      return lead.backgroundColor !== getComputedStyle(document.querySelector('#app')).backgroundColor
+        && lead.backgroundColor !== 'rgba(0, 0, 0, 0)'
+        && lead.outlineColor !== 'rgba(0, 0, 0, 0)'
+        && rows.every(row => {
+          const style = getComputedStyle(row);
+          return style.backgroundColor === lead.backgroundColor && style.outlineColor === lead.outlineColor
+            && style.outlineWidth === '1px' && style.outlineOffset === '-1px'
+            && style.borderRadius === lead.borderRadius && style.boxShadow === 'none'
+            && row.offsetHeight === 42;
+        });
+    }'''),
 ('accordion/settings-one-at-a-time-and-reset-on-reopen', 'open=settings', r'''async()=>{const a=document.querySelector('[data-disclosure="appearance"]'),n=document.querySelector('[data-disclosure="notifications"]');a.querySelector('summary').click();n.querySelector('summary').click();if(a.open||!n.open)return false;document.querySelector('#sheet [data-action="back"]').click();document.querySelector('[data-action="settings"]').click();await new Promise(r=>setTimeout(r,20));return [...document.querySelectorAll('.settings-body details')].every(d=>!d.open);}'''),
 ('accordion/detail-one-at-a-time-and-reset-on-reopen', 'open=detail&scenario=banked-partial', r'''async()=>{document.querySelector('.account-editor summary').click();document.querySelector('[data-action="toggle-reset-credits"]').click();if(document.querySelector('.account-editor details').open||!document.querySelector('.reset-credit-details'))return false;document.querySelector('.account-editor summary').click();if(!document.querySelector('.account-editor details').open||document.querySelector('.reset-credit-details'))return false;document.querySelector('#sheet [data-action="back"]').click();document.querySelector('[data-action="detail"]').click();await new Promise(r=>setTimeout(r,20));return !document.querySelector('.account-editor details').open&&!document.querySelector('.reset-credit-details');}'''),
 ('switch/autostart-immediate-and-reversible', 'open=settings', r'''()=>{const sel='[data-key="autostart"][role="switch"]',real=NXDemo.call;NXDemo.call=(m,...a)=>m==='set_preferences'?new Promise(()=>{}):real(m,...a);const before=document.querySelector(sel).getAttribute('aria-checked');document.querySelector(sel).click();const now=document.querySelector(sel),one=now.getAttribute('aria-checked')!==before&&!now.disabled&&!now.hasAttribute('aria-busy');now.click();return one&&document.querySelector(sel).getAttribute('aria-checked')===before&&!document.querySelector(sel).querySelector('.control-feedback');}'''),

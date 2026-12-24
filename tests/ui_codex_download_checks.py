@@ -129,22 +129,20 @@ def main(browser, output, screenshots):
                      });
                    }"""))
             expect(page.get_by_role('menuitemradio', name='默认浏览器（需下载组件）')).to_be_visible()
-            if palette == 'light':
-                edges = page.evaluate("""() => {
-                  const card=document.querySelector('.codex-download');
-                  const button=card.querySelector('.control');
-                  const menu=document.querySelector('.login-browser-menu');
-                  const a=getComputedStyle(card), b=getComputedStyle(button), m=getComputedStyle(menu);
-                  return {
-                    card: [a.outlineWidth, a.outlineColor],
-                    button: [b.borderTopWidth, b.borderTopColor],
-                    menu: [m.borderTopWidth, m.borderTopColor],
-                  };
-                }""")
-                record('light/codex-missing/card-button-and-menu-edges',
-                       edges['card'] == ['1px', 'rgba(23, 23, 23, 0.08)']
-                       and edges['button'] == ['1px', 'rgba(23, 23, 23, 0.08)']
-                       and edges['menu'] == ['1px', 'rgba(23, 23, 23, 0.08)'], edges)
+            edges = page.evaluate("""() => {
+              const card=document.querySelector('.codex-download');
+              const button=card.querySelector('.control');
+              const menu=document.querySelector('.login-browser-menu');
+              const a=getComputedStyle(card), b=getComputedStyle(button), m=getComputedStyle(menu);
+              return {
+                card: [a.outlineWidth, a.outlineColor],
+                button: [b.borderTopWidth, b.borderTopColor],
+                menu: [m.borderTopWidth, m.borderTopColor],
+              };
+            }""")
+            record(palette + '/codex-missing/card-button-and-menu-edges',
+                   edges['card'][0] == '1px' and edges['card'] == edges['button'] == edges['menu']
+                   and edges['card'][1] != 'rgba(0, 0, 0, 0)', edges)
             page.keyboard.press('Escape')
             page.locator('[data-action=start-add]').click()
             page.wait_for_function("NXDemo.state().add_state?.phase === 'login'")

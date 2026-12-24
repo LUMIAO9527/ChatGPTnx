@@ -3,18 +3,14 @@
   --bg: rgb(247 249 253 / .64); --surface: rgb(255 255 255 / .30);
   --surface-2: rgb(207 214 227 / .25); --line: rgb(81 96 119 / .16);
   --muted: #2b3747; --glass-edge: rgb(255 255 255 / .77);
-  --glass-card-edge: rgb(255 255 255 / .52);
-  --glass-card-shadow: 0 3px 14px rgb(26 42 65 / .045);
-  --status-surface: rgb(248 250 255); --status-edge: rgb(109 126 153 / .22);
+  --surface-edge: rgb(62 77 102 / .22); --surface-floating: #f8faff;
   --shadow-window: 0 22px 65px rgb(17 31 53 / .18), 0 2px 10px rgb(17 31 53 / .08);
 }
 :root[data-material="glass"][data-appearance="dark"] {
   --bg: rgb(22 27 35 / .61); --surface: rgb(95 108 127 / .25);
   --surface-2: rgb(121 140 170 / .18); --line: rgb(213 226 248 / .12);
   --muted: #e0e8f4; --ink: #f5f7fc; --glass-edge: rgb(226 237 255 / .23);
-  --glass-card-edge: rgb(221 234 255 / .12);
-  --glass-card-shadow: 0 3px 16px rgb(0 0 0 / .10);
-  --status-surface: rgb(35 42 55); --status-edge: rgb(204 222 250 / .20);
+  --surface-edge: rgb(221 234 255 / .20); --surface-floating: #232a37;
   --shadow-window: 0 22px 65px rgb(0 0 0 / .38), 0 2px 10px rgb(0 0 0 / .15);
 }
 :root[data-material="glass"] body.live { background: transparent; }
@@ -27,9 +23,6 @@
 :root[data-material="glass"] #app::after {
   content: ''; position: absolute; inset: 0; z-index: 1000; pointer-events: none;
   border-radius: var(--radius-window); box-shadow: inset 0 0 0 1px var(--glass-edge);
-}
-:root[data-material="glass"] .card {
-  box-shadow: inset 0 0 0 1px var(--glass-card-edge), var(--glass-card-shadow);
 }
 :root[data-material="glass"] .sheet { background: transparent; }
 :root[data-material="glass"] .footer { background: transparent; }
@@ -54,7 +47,7 @@
 }
 :root[data-material="glass"] body.demo #app { backdrop-filter: blur(25px) saturate(1.22); }
 @media (forced-colors: active) {
-  :root[data-material="glass"] { --bg: Canvas; --surface: Canvas; --surface-2: Canvas; --ink: CanvasText; --muted: CanvasText; --line: ButtonBorder; }
+  :root[data-material="glass"] { --bg: Canvas; --surface: Canvas; --surface-2: Canvas; --ink: CanvasText; --muted: CanvasText; --line: ButtonBorder; --surface-edge: ButtonBorder; --surface-floating: Canvas; }
   :root[data-material="glass"] #app { background: Canvas; backdrop-filter: none !important; }
   :root[data-material="glass"] #app::after { display: none; }
 }

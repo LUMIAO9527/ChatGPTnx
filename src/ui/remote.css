@@ -4,32 +4,8 @@
   --remote-control-radius: calc(var(--height-control) * .375);
   --remote-warn: #a2661a;
   --remote-qr-bg: #ffffff;
-  --remote-qr-shadow: 0 10px 26px rgb(18 32 54 / .09), 0 2px 6px rgb(18 32 54 / .05), inset 0 0 0 1px rgb(255 255 255 / .92);
-  --remote-pill-bg: rgb(255 255 255 / .42);
-  --remote-pill-edge: rgb(81 96 119 / .14);
-  --remote-seg-track: rgb(60 75 97 / .08);
-  --remote-seg-thumb: rgb(255 255 255 / .76);
-  --remote-field-bg: rgb(255 255 255 / .46);
-  --remote-overlay-bg: rgb(255 255 255 / .62);
 }
-
-:root[data-appearance="dark"] .sheet[data-page="remote"] {
-  --remote-warn: #f0c27b;
-  --remote-qr-shadow: 0 12px 30px rgb(0 0 0 / .38), 0 2px 8px rgb(0 0 0 / .22), 0 0 0 1px rgb(255 255 255 / .12);
-  --remote-pill-bg: rgb(255 255 255 / .08);
-  --remote-pill-edge: rgb(221 234 255 / .14);
-  --remote-seg-track: rgb(185 205 233 / .09);
-  --remote-seg-thumb: rgb(210 225 245 / .18);
-  --remote-field-bg: rgb(18 22 30 / .42);
-}
-
-:root[data-material="solid"] .sheet[data-page="remote"] {
-  --remote-seg-track: var(--surface-2);
-  --remote-seg-thumb: var(--bg);
-  --remote-pill-bg: var(--surface);
-  --remote-pill-edge: var(--line);
-  --remote-field-bg: var(--bg);
-}
+:root[data-appearance="dark"] .sheet[data-page="remote"] { --remote-warn: #f0c27b; }
 
 .sheet[data-page="remote"] .sheet-head { height:var(--sheet-header-height); padding:0 12px 0 10px; gap:6px; }
 .sheet[data-page="remote"] .sheet-head h2 { font-weight:640; letter-spacing:-.3px; }
@@ -39,13 +15,12 @@
   transition:background-color 180ms var(--ease), border-color 180ms var(--ease);
   display: inline-flex; align-items: center; gap: 6px;
   border-radius: 9.75px;
-  background: var(--remote-pill-bg);
-  border: 1px solid var(--remote-pill-edge);
+  background: var(--surface);
+  border: var(--surface-stroke);
   font-size: var(--font-small); font-weight: 500; color: var(--ink);
 }
 .remote-power:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--ink) 8%, var(--remote-pill-bg));
-  box-shadow: var(--shadow-selected);
+  background: var(--surface-hover);
 }
 .remote-power:active:not(:disabled) { transform: scale(.97); }
 .remote-power-dot {
@@ -58,8 +33,8 @@
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 22%, transparent);
 }
 .remote-power[data-controlling="true"] {
-  --remote-pill-bg:color-mix(in srgb,var(--ok) 15%,var(--surface));
-  --remote-pill-edge:color-mix(in srgb,var(--ok) 30%,transparent);
+  background:color-mix(in srgb,var(--ok) 15%,var(--surface));
+  border-color:color-mix(in srgb,var(--ok) 30%,transparent);
 }
 @media (prefers-reduced-motion:no-preference) {
   .remote-power[data-controlling="true"] .remote-power-dot { animation:remote-pulse 1.8s ease-in-out infinite; }
@@ -93,9 +68,9 @@
 .sheet[data-page="remote"] .remote-routes.segmented {
   --segment-size:26px; --control-clearance:4px;
   height:var(--height-control); flex:none; border-radius:var(--remote-control-radius);
-  background:var(--remote-seg-track); border:1px solid var(--line);
+  background:var(--surface-2); border:1px solid transparent;
 }
-.sheet[data-page="remote"] .remote-routes.segmented::before { transition:transform 230ms var(--ease); background:var(--remote-seg-thumb); border-radius:10.5px; }
+.sheet[data-page="remote"] .remote-routes.segmented::before { transition:transform 230ms var(--ease); background:var(--surface-field); border-radius:10.5px; }
 .remote-routes .control { padding-inline:4px; gap:5px; font-size:var(--font-body); color:var(--muted); }
 .remote-routes .active { color:var(--ink); font-weight:580; }
 .remote-routes[data-disabled="true"] { opacity:.5; }
@@ -126,9 +101,9 @@
   position: relative; overflow: clip;
   width:var(--remote-qr-size); height:var(--remote-qr-size);
   padding: 12px;
-  border-radius: 18px;
-  background: var(--remote-qr-bg);
-  box-shadow: var(--remote-qr-shadow);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--surface-rim);
   display: grid; place-items: center;
   transition: width 180ms var(--ease), height 180ms var(--ease), padding 180ms var(--ease);
 }
@@ -162,16 +137,14 @@
   position: absolute; inset: 0; border-radius: inherit;
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
   padding: 14px; text-align: center;
-  background: var(--remote-overlay-bg);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
-  color: #181a20;
+  background: var(--surface-floating); box-shadow:var(--surface-rim);
+  color: var(--ink);
 }
 .remote-qr-overlay strong { font-size: var(--font-control); font-weight: 620; }
-.remote-qr-overlay small { font-size: var(--font-small); color: #545b68; line-height: 1.4; }
+.remote-qr-overlay small { font-size: var(--font-small); color: var(--muted); line-height: 1.4; }
 .remote-qr-overlay-btn {
   height: 28px; padding: 0 12px; border-radius: 10.5px;
-  background: #181818; color: #ffffff;
+  background: var(--action); color: var(--action-ink);
   font-size: var(--font-body); font-weight: 500;
   display: inline-flex; align-items: center; gap: 5px;
 }
@@ -196,28 +169,28 @@
 .remote-qr-timer[data-warn="true"] .remote-time-left { color:var(--remote-warn); }
 .remote-pair-tools .icon {width:16px;height:16px;flex:none}
 button.remote-refresh-btn {
-  --interaction-shadow:none; padding:0; border:0; border-radius:var(--remote-control-radius);
+  padding:0; border:0; border-radius:var(--remote-control-radius);
   width:100%;height:100%;background:transparent;box-shadow:none;
   color:var(--ink);font-size:13px;font-weight:400;
   display:grid;place-items:center;
 }
 .remote-refresh-btn::after {display:none}
-.remote-refresh-btn:hover:not(:disabled),.remote-address:hover:not(:disabled) {background:color-mix(in srgb,var(--ink) 6%,transparent)}
-.remote-refresh-btn:active:not(:disabled),.remote-address:active:not(:disabled) {background:color-mix(in srgb,var(--ink) 10%,transparent)}
+.remote-refresh-btn:hover:not(:disabled),.remote-address:hover:not(:disabled) {background:var(--surface-hover)}
+.remote-refresh-btn:active:not(:disabled),.remote-address:active:not(:disabled) {background:var(--surface-active)}
 .remote-refresh-btn:disabled {opacity:.6}
 
 /* All routes share the QR surface, quiet zone and address row. */
 .remote-qr-card.remote-glass-panel {
   display: flex; flex-direction: column; align-items: center; justify-content: center;
-  gap: 8px; text-align: center; color: #181a20;
+  gap: 8px; text-align: center; color: var(--ink);
 }
 .remote-state-icon {
   flex: none; width: 36px; height: 36px; border-radius: 50%;
-  display: grid; place-items: center; background: #f0f2f5;
+  display: grid; place-items: center; background: var(--surface-2);
 }
-.remote-state-icon[data-tone="warn"] { color: #915002; background: #fff1dd; }
+.remote-state-icon[data-tone="warn"] { color: var(--remote-warn); background: color-mix(in srgb,var(--remote-warn) 13%,var(--surface)); }
 .remote-glass-panel h3 { margin: 0; font-size: var(--font-title); font-weight: 640; line-height: 1.3; }
-.remote-glass-panel p { margin: 0; font-size: var(--font-small); color: #545b68; line-height: 1.45; }
+.remote-glass-panel p { margin: 0; font-size: var(--font-small); color: var(--muted); line-height: 1.45; }
 .remote-glass-panel p:empty { display: none; }
 .remote-glass-panel button { flex: none; margin-top: 3px; }
 
@@ -229,22 +202,22 @@ button.remote-refresh-btn {
 .remote-confirmation h3 { margin: 0; font-size: 13px; line-height: 18px; font-weight: 600; }
 .remote-confirmation .remote-pin-code {
   font: 700 18px/32px Consolas, ui-monospace, monospace;
-  white-space: nowrap; color: #111318;
+  white-space: nowrap; color: var(--ink);
 }
-.remote-pin-source { font-size: 12px; line-height: 16px; color: #50545c; }
+.remote-pin-source { font-size: 12px; line-height: 16px; color: var(--muted); }
 .remote-decisions { display: flex; gap: 8px; width: 100%; margin-top: 6px; }
 .remote-decisions button {
   flex: 1; height: 32px; border-radius: 11px; white-space: nowrap;
-  background: #e4e5e8; color: #181818; font-size: 13px; font-weight: 550;
+  background: var(--surface-2); border: var(--surface-stroke); color: var(--ink); font-size: 13px; font-weight: 550;
 }
-.remote-decisions [data-action="remote-allow"] { background: #181818; color: white; }
+.remote-decisions [data-action="remote-allow"] { background: var(--action); color: var(--action-ink); }
 .remote-decisions button:hover { opacity: .85; }
 
 /* 输入框（中继地址配置） */
 .remote-field {
   width: 100%; height: 34px; padding: 0 11px;
-  border-radius: 11px; border: 1px solid var(--line);
-  background: var(--remote-field-bg); color: var(--ink);
+  border-radius: var(--radius-control); border: var(--surface-stroke);
+  background: var(--surface-field); color: var(--ink);
   font-size: var(--font-body); outline: none; text-align: left;
 }
 .remote-field:focus { border-color: var(--ink); }
@@ -261,7 +234,7 @@ button.remote-refresh-btn {
   display:grid; grid-template-columns:minmax(0,1fr) 80px; gap:0;
   width:min(100%,var(--remote-qr-size)); margin-inline:auto;
   border-radius:var(--remote-control-radius); background:var(--surface);
-  box-shadow:inset 0 0 0 1px var(--glass-card-edge);
+  box-shadow:var(--surface-rim);
 }
 .remote-address {
   height:100%; min-width:0; padding:0; border-radius:var(--remote-control-radius);
@@ -281,15 +254,14 @@ button.remote-refresh-btn {
 .remote-device-list {
   list-style: none; margin: 0; padding: 2px;
   border-radius: var(--radius-card);
-  background: var(--surface); border: 1px solid var(--line);
-  box-shadow: inset 0 0 0 1px var(--glass-card-edge), var(--glass-card-shadow);
+  background: var(--surface); border: var(--surface-stroke);
   display: flex; flex-direction: column; gap: 2px;
 }
 
 .remote-device, .remote-device-copy { display:flex; align-items:center; min-width:0; gap:8px; }
 .remote-device { flex:none; }
 .remote-actions-row .control { flex:1; --control-size:var(--height-control); }
-.remote-actions-row .control:not(.primary) { background:var(--surface-2); border:1px solid var(--line); }
+.remote-actions-row .control:not(.primary) { background:var(--surface-2); border:var(--surface-stroke); }
 .remote-pin-source .segment-dot { margin-right:5px; vertical-align:middle; }
 .remote-pin-source { display:block; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .remote-address { position:relative; }
@@ -335,24 +307,18 @@ button.remote-refresh-btn {
 .sheet[data-page="connection"] .sheet-foot { margin:0 14px 14px; gap:8px; }
 .sheet[data-page="connection"] .sheet-foot .control { font-weight:650; }
 .connection-page {
-  --edge:var(--line); --remote-field-bg:var(--bg);
   display:flex; flex-direction:column; gap:10px; height:100%; font-size:12px;
 }
-:root[data-material="glass"] .connection-page {
-  --edge:var(--glass-card-edge);
-  --remote-field-bg:color-mix(in srgb,var(--status-surface) 58%,transparent);
-}
-.connection-page .segmented { --segment-size:30px; height:38px; background:var(--surface-2); border-radius:15px; box-shadow:inset 0 0 0 1px var(--edge); }
+.connection-page .segmented { --segment-size:30px; height:38px; background:var(--surface-2); }
 .connection-page .segmented .control { font-size:12px; font-weight:650; }
-.connection-page .segmented::before { background:color-mix(in srgb,var(--status-surface) 83%,transparent); }
 .connection-page .segmented .control:not(.active) { color:var(--muted); }
 .connection-ready::before,.connection-note[data-ok="true"] output::before {
   content:''; display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--ok);
   box-shadow:0 0 0 2px color-mix(in srgb,var(--ok) 22%,transparent); margin-right:7px;
 }
 .connection-page article,.connection-note {
-  background:var(--surface); border-radius:16px; padding:0 14px;
-  box-shadow:inset 0 0 0 1px var(--edge); backdrop-filter:blur(15px);
+  background:var(--surface); border-radius:var(--radius-card); padding:0 14px;
+  box-shadow:var(--surface-rim);
 }
 .connection-row,.connection-page label span,.connection-note,.connection-page div.remote-field {
   display:flex; align-items:center; justify-content:space-between; gap:6px;
@@ -362,8 +328,8 @@ button.remote-refresh-btn {
 .connection-row strong { font-size:13px; }
 .connection-row small { display:block; color:var(--muted); font-size:11px; margin-top:2px; }
 .connection-page label { display:grid; gap:6px; padding:11px 0 14px; line-height:15px; font-size:11px; font-weight:650; color:var(--muted); }
-.connection-row+label { border-top:1px solid var(--edge); }
-.connection-page .remote-field { height:36px; font-size:12px; font-weight:500; min-width:0; border-color:var(--edge); }
+.connection-row+label { border-top:1px solid var(--line); }
+.connection-page .remote-field { height:36px; font-size:12px; font-weight:500; min-width:0; }
 .connection-page .remote-field:focus { border-color:var(--ink); }
 .connection-page div.remote-field { line-height:14px; }
 .connection-page div.remote-field input { min-width:0; flex:1; background:none; border:0; font:inherit; color:inherit; }
@@ -371,16 +337,16 @@ button.remote-refresh-btn {
 .connection-page option { color:CanvasText; background:Canvas; }
 .connection-page .control { --control-size:24px; --control-padding:8px; font-size:11px; font-weight:600; gap:4px; }
 .connection-page .control svg { width:12px; height:12px; }
-.connection-row [data-value="copy"] { margin-right:auto; background:var(--remote-field-bg); }
+.connection-row [data-value="copy"] { margin-right:auto; background:var(--surface-field); }
 .connection-more,.connection-close { color:var(--muted); --control-padding:0px; }
-.connection-row .connection-more { border-left:1px solid var(--edge); padding:0 0 0 18px; border-radius:0; }
+.connection-row .connection-more { border-left:1px solid var(--line); padding:0 0 0 18px; border-radius:0; }
 .connection-page [data-value="reset"] { align-self:flex-end; }
-.connection-note { margin-top:auto; min-height:36px; padding:6px 10px 6px 12px; background:var(--remote-field-bg); font-size:11.5px; font-weight:600; overflow-wrap:anywhere; }
+.connection-note { margin-top:auto; min-height:36px; padding:6px 10px 6px 12px; background:var(--surface-field); font-size:11.5px; font-weight:600; overflow-wrap:anywhere; }
 .connection-note:has(output:empty) { display:none; }
 .connection-guide article { padding:10px 13px; font-size:11px; line-height:16px; }
 .connection-guide b,.connection-guide code { display:block; }
 .connection-guide b { font-size:12px; margin-bottom:3px; }
-.connection-guide code { user-select:text; word-break:keep-all; padding:5px; margin-top:4px; background:var(--remote-field-bg); border-radius:7px; overflow-wrap:anywhere; }
+.connection-guide code { user-select:text; word-break:keep-all; padding:5px; margin-top:4px; background:var(--surface-field); border-radius:7px; overflow-wrap:anywhere; }
 @media (prefers-reduced-motion:no-preference) {
   .connection-row+label { animation:connection-reveal .18s ease-out; }
   @keyframes connection-reveal { from {opacity:0; transform:translateY(-4px)} }
@@ -394,7 +360,7 @@ button.remote-refresh-btn {
 .remote-body .remote-config-link{width:auto;gap:2px;min-height:32px;color:var(--muted);font-size:12px}
 .connection-overview h3{font-size:11px;color:var(--muted);margin:4px}
 .connection-overview article>*{min-height:44px;padding:0}
-.connection-overview article>*+*{border-top:1px solid var(--edge)}
+.connection-overview article>*+*{border-top:1px solid var(--line)}
 .remote-config-link:hover{color:var(--ink)}
 .remote-state-icon.spinner svg{animation:spin 1s linear infinite}
 .connection-explain{color:var(--muted);margin:0 4px;font-size:var(--font-small)}
