@@ -64,9 +64,11 @@ function load() {
 export function shortcuts(execute) {
   const $ = id => document.getElementById(id);
   const keyPicker = $('combo'), form = $('addShortcut'), name = $('shortcutName'), phrase = $('phrase');
-  const controls = [...$('shortcutModifiers').querySelectorAll('button')];
+  const modifierRow = $('shortcutModifiers'), keyField = keyPicker.closest('.select-control');
+  const controls = [...modifierRow.querySelectorAll('button')];
+  const kinds = [...$('shortcutKind').querySelectorAll('button')];
   const status = $('shortcutStatus');
-  let items = load(), editing = null, caps = {}, enabled = false;
+  let items = load(), editing = null, kind = 'keys', caps = {}, enabled = false;
   const title = item => item.name || item.value;
   const supported = item => item.kind === 'text' || caps.customKeys ||
     (caps.extendedKeys ? legacyKeys : basicKeys).has(item.value);
@@ -131,24 +133,30 @@ export function shortcuts(execute) {
   }
   function edit(item) {
     editing = item?.id ?? null;
-    const text = item?.kind === 'text';
     const keys = item?.kind === 'keys' ? item.value.split('+') : [];
     keyPicker.value = keys.pop() || 'Enter';
     name.value = item?.name || '';
-    phrase.hidden = !text;
-    phrase.value = text ? item.value : '';
-    keyPicker.closest('.select-control').hidden = $('shortcutModifiers').hidden = text;
+    phrase.value = item?.kind === 'text' ? item.value : '';
     for (const b of controls) b.setAttribute('aria-pressed', String(keys.includes(b.textContent)));
     $('saveShortcut').textContent = item ? '保存' : '添加';
     $('clearShortcut').hidden = !item;
+    showKind(item?.kind ?? kind);
+  }
+  function showKind(next) {
+    kind = next;
+    const text = kind === 'text';
+    phrase.hidden = !text;
+    keyField.hidden = modifierRow.hidden = text;
+    for (const b of kinds) b.setAttribute('aria-pressed', String(b.dataset.kind === kind));
     message('');
     preview();
   }
   const selectedKeys = () => [...controls.filter(b => b.getAttribute('aria-pressed') === 'true')
     .map(b => b.textContent), keyPicker.value];
   function preview() {
-    $('shortcutPreview').textContent = phrase.hidden ? selectedKeys().join(' + ') : phrase.value;
+    $('shortcutPreview').textContent = kind === 'keys' ? selectedKeys().join(' + ') : phrase.value;
   }
+  for (const b of kinds) b.onclick = () => showKind(b.dataset.kind);
   for (const b of controls) b.onclick = () => {
     b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true'));
     preview();
@@ -160,11 +168,11 @@ export function shortcuts(execute) {
     e.preventDefault();
     const item = {
       id: editing || crypto.getRandomValues(new Uint32Array(3)).join('-'),
-      kind: phrase.hidden ? 'keys' : 'text',
+      kind,
       name: name.value.trim(),
-      value: phrase.hidden ? selectedKeys().join('+') : phrase.value.trim(),
+      value: kind === 'keys' ? selectedKeys().join('+') : phrase.value.trim(),
     };
-    if (!valid(item)) return message('请输入有效的快捷键');
+    if (!valid(item)) return message(kind === 'keys' ? '请输入有效的快捷键' : '请输入有效的单行短语');
     if (!editing && items.length >= limit) return message('最多保存 40 项');
     if (items.some(entry => entry.id !== editing && entry.kind === item.kind && entry.value === item.value))
       return message('该快捷键已存在');

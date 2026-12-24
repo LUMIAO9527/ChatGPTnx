@@ -302,6 +302,11 @@ small { font-size: 12px; }
 #shortcutPreview { flex: 1; min-width: 0; padding-inline: var(--sp-2); color: var(--accent); font-weight: 650; overflow-wrap: anywhere; }
 .seg button { font-weight: 600; }
 .seg button:is(.active, [aria-pressed="true"]) { background: var(--accent-soft); color: var(--accent); }
+.shortcut-kinds {
+  padding: var(--sp-1); border-radius: var(--radius-pill); background: var(--surface-key);
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+}
+.shortcut-kinds button { color: var(--muted); }
 #addShortcut { display: grid; gap: var(--sp-2); }
 #addShortcut :is(input, select, button) { border-radius: calc(var(--radius-in-sheet) - var(--sp-1)); }
 #addShortcut .seg button { border-radius: var(--radius-pill); }

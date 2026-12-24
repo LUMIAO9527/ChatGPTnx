@@ -184,15 +184,19 @@
       <header class="sh-head"><h2 id="shortcutsTitle">快捷键</h2><button id="restore">恢复默认</button><button class="icon-button" data-close id="dismiss" aria-label="关闭"><i data-icon="close"></i></button></header>
       <div class="sh-body sheet-content">
         <form id="addShortcut" class="inner-surface">
+          <div id="shortcutKind" class="seg shortcut-kinds" role="group" aria-label="快捷项类型">
+            <button type="button" data-kind="keys" aria-pressed="true">组合键</button>
+            <button type="button" data-kind="text" aria-pressed="false">快捷短语</button>
+          </div>
           <div id="shortcutModifiers" class="seg" role="group" aria-label="修饰键">
             <button type="button" aria-pressed="false">Ctrl</button><button type="button" aria-pressed="false">Alt</button><button type="button" aria-pressed="false">Shift</button><button type="button" aria-pressed="false">Win</button>
           </div>
           <div class="shortcut-fields">
             <div class="select-control"><select id="combo" aria-label="主键"></select><i data-icon="down"></i></div>
+            <input hidden id="phrase" maxlength="100" aria-label="短语内容" placeholder="输入短语">
             <input id="shortcutName" maxlength="24" aria-label="名称" placeholder="名称（可选）">
           </div>
-          <input hidden id="phrase" maxlength="100" aria-label="快捷短语" placeholder="快捷短语">
-          <div class="form-actions"><output id="shortcutPreview" aria-label="组合预览"></output><button type="button" id="clearShortcut" hidden>取消编辑</button><button class="btn-brand" id="saveShortcut">添加</button></div>
+          <div class="form-actions"><output id="shortcutPreview" aria-label="预览"></output><button type="button" id="clearShortcut" hidden>取消编辑</button><button class="btn-brand" id="saveShortcut">添加</button></div>
           <p class="inline-error" id="shortcutStatus" role="status" hidden></p>
         </form>
         <div id="items" class="shortcut-list"></div>

@@ -139,6 +139,7 @@ def visual(browser, theme):
     layout(page, theme)
     screenshot(page, '02-stage', theme)
     page.locator('#manageShortcuts').tap()
+    expect(page.get_by_role('button', name='组合键', exact=True)).to_have_attribute('aria-pressed', 'true')
     page.get_by_role('button', name='Ctrl', exact=True).tap()
     page.get_by_role('button', name='Shift', exact=True).tap()
     page.locator('#combo').select_option('P')
@@ -161,6 +162,10 @@ def visual(browser, theme):
     layout(page, theme)
     screenshot(page, '05-narrow-320', theme)
     page.locator('#manageShortcuts').tap()
+    layout(page, theme)
+    page.get_by_role('button', name='快捷短语', exact=True).tap()
+    page.get_by_role('textbox', name='短语内容').fill('A' * 100)
+    expect(page.locator('#shortcutPreview')).to_have_text('A' * 100)
     layout(page, theme)
     page.locator('#dismiss').tap()
     files(page)
@@ -204,6 +209,65 @@ def shortcuts_and_quality(browser):
     context.close()
 
 
+def shortcut_phrases(browser):
+    context, page, errors = setup(browser, 'light')
+    stage(page)
+    page.locator('#manageShortcuts').tap()
+    keys = page.get_by_role('button', name='组合键', exact=True)
+    phrases = page.get_by_role('button', name='快捷短语', exact=True)
+    content = page.get_by_role('textbox', name='短语内容')
+    name = page.get_by_role('textbox', name='名称', exact=True)
+    preview = page.locator('#shortcutPreview')
+    expect(keys).to_have_attribute('aria-pressed', 'true')
+    expect(content).to_be_hidden()
+    phrases.tap()
+    expect(phrases).to_have_attribute('aria-pressed', 'true')
+    expect(page.locator('#shortcutModifiers')).to_be_hidden()
+    expect(page.locator('#combo')).to_be_hidden()
+    page.locator('#saveShortcut').tap()
+    expect(page.locator('#shortcutStatus')).to_have_text('请输入有效的单行短语')
+    original = '请检查本轮改动。'
+    content.fill(original)
+    expect(preview).to_have_text(original)
+    keys.tap()
+    expect(preview).to_have_text('Enter')
+    phrases.tap()
+    expect(preview).to_have_text(original)
+    page.locator('#saveShortcut').tap()
+    expect(page.locator('.row-title').last).to_have_text(original)
+    page.get_by_role('button', name='上移 ' + original).tap()
+    expect(page.locator('.row-title').nth(-2)).to_have_text(original)
+
+    page.reload()
+    page.wait_for_function('() => !!window.ctl')
+    page.evaluate('deliver', CATALOG)
+    stage(page)
+    expect(page.locator('#keys button').nth(-2)).to_have_text(original)
+    page.locator('#manageShortcuts').tap()
+    page.get_by_role('button', name='编辑 ' + original).tap()
+    expect(phrases).to_have_attribute('aria-pressed', 'true')
+    expect(content).to_have_value(original)
+    revised = '请复核最终截图。'
+    label = '复核截图'
+    content.fill(revised)
+    name.fill(label)
+    expect(preview).to_have_text(revised)
+    page.locator('#saveShortcut').tap()
+    expect(page.locator('.row-title').nth(-2)).to_have_text(label)
+    page.locator('#dismiss').tap()
+    page.locator('#keys').get_by_role('button', name=label, exact=True).tap()
+    message = page.wait_for_function("() => commands.find(m => m.type === 'text')").json_value()
+    assert (message['value'], message['leaseId'], message['windowId']) == (revised, 'fixture', 'editor')
+    assert page.evaluate("commands.filter(m => m.type === 'text').length") == 1
+    page.evaluate("m => deliver({type:'ack', seq:m.seq, leaseId:m.leaseId})", message)
+    page.locator('#manageShortcuts').tap()
+    page.get_by_role('button', name='删除 ' + label).tap()
+    expect(page.locator('.row-title')).to_have_count(6)
+    assert page.evaluate('(key)=>JSON.parse(localStorage.getItem(key)).items.every(x=>x.kind==="keys")', STORAGE)
+    assert not errors, errors
+    context.close()
+
+
 def main():
     OUTPUT.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as engine:
@@ -212,8 +276,9 @@ def main():
         for theme in ('light', 'dark'):
             visual(browser, theme)
         shortcuts_and_quality(browser)
+        shortcut_phrases(browser)
         browser.close()
-    print('Phase 4 Chrome: 8 layout screenshots, themes, narrow layouts, targets, shortcut migration and editing, file staging, and three presets passed')
+    print('Phase 4 Chrome: themes, narrow layouts, shortcut migration, phrase lifecycle and send, file staging, and three presets passed')
 
 
 if __name__ == '__main__':
