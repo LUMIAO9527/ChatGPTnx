@@ -48,6 +48,10 @@
 
 https://github.com/user-attachments/assets/e1d24f80-0716-4bba-a024-7058e5c0b2e0
 
+## 2.4.1 更新
+
+修复账号详情与重新登录页 2FA 动态验证码显示与复制。
+
 ## 2.4.0 更新
 
 ChatGPTnx 2.4.0 将 Windows 桌面端迁移到 Rust，修复了接续通知文字缺失和磨砂窗口圆角裁切不完整的问题，并改进了切号后对 Orca 和桌面端原任务的识别。从 2.3.2 或更早版本升级时，请先从托盘退出旧版，下载最新版 ChatGPTnx.exe 覆盖原目录中的同名文件，保留账号和数据目录。
@@ -161,6 +165,6 @@ cargo build --locked --release -p nx-desktop
 
 <div align="center">
 
-[下载最新版](https://github.com/luirai/ChatGPTnx/releases/latest) · [使用说明](USAGE.md) · [自托管云中继](tools/nx-relay/README.md) · [更新记录](CHANGELOG.md) · [离线演示](ChatGPTnx-v2.4.0.html) · [MIT 许可](LICENSE)
+[下载最新版](https://github.com/luirai/ChatGPTnx/releases/latest) · [使用说明](USAGE.md) · [自托管云中继](tools/nx-relay/README.md) · [更新记录](CHANGELOG.md) · [离线演示](ChatGPTnx-v2.4.1.html) · [MIT 许可](LICENSE)
 
 </div>

@@ -50,6 +50,10 @@ Chinese narration and subtitles.
 
 https://github.com/user-attachments/assets/e1d24f80-0716-4bba-a024-7058e5c0b2e0
 
+## What’s new in 2.4.1
+
+Fixed display and copying of 2FA codes in account details and on the sign-in-again page.
+
 ## What’s new in 2.4.0
 
 The Windows app now runs on Rust. This release restores progress text and smooth frosted window corners, and improves identification of interrupted tasks in Orca and the desktop app after account changes. To upgrade from 2.3.2 or earlier, quit the app from the tray and replace only ChatGPTnx.exe in its original folder.
@@ -165,6 +169,6 @@ cargo build --locked --release -p nx-desktop
 
 <div align="center">
 
-[Latest Release](https://github.com/luirai/ChatGPTnx/releases/latest) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Offline Demo](ChatGPTnx-v2.4.0.html) · [MIT License](LICENSE)
+[Latest Release](https://github.com/luirai/ChatGPTnx/releases/latest) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Offline Demo](ChatGPTnx-v2.4.1.html) · [MIT License](LICENSE)
 
 </div>
