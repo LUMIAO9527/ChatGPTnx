@@ -47,21 +47,46 @@ def connection_checks(engine, palette, material='glass'):
         assert power.evaluate("""(button, enabled) => {
             const svg=button.querySelector('svg'), style=getComputedStyle(button);
             const mark=svg.querySelector(enabled ? 'circle:not(.icon-halo)' : 'path');
+            const halo=svg.querySelector('.icon-halo');
             const next=button.nextElementSibling;
             const template=document.createElement('template');
             template.innerHTML=NXComponents.icon(enabled ? 'statusDot' : 'statusTriangle');
-            if(!mark || !svg.isEqualNode(template.content.firstElementChild) || button.textContent.trim() ||
+            if(!mark || !halo || !svg.isEqualNode(template.content.firstElementChild) || button.textContent.trim() ||
                 ![button,next].every(n=>n.matches('.control.control--icon.tool')) ||
                 button.offsetWidth!==next.offsetWidth ||
                 button.offsetHeight!==next.offsetHeight ||
                 style.backgroundColor!=='rgba(0, 0, 0, 0)' || style.borderTopColor!=='rgba(0, 0, 0, 0)')return false;
+            if(!enabled) {
+                const {x,y,width,height}=mark.getBBox();
+                const middleY=y+height/2;
+                const top=mark.getPointAtLength(0);
+                const tip=mark.getPointAtLength(Math.hypot(width,height/2));
+                const bottom=mark.getPointAtLength(mark.getTotalLength()-height);
+                const near=(a,b)=>Math.abs(a-b)<.05;
+                const box=svg.viewBox.baseVal;
+                const markStyle=getComputedStyle(mark);
+                if(!near(top.x,x) || !near(top.y,y) || !near(bottom.x,x) || !near(bottom.y,y+height) ||
+                   !near(tip.x,x+width) || !near(tip.y,middleY) ||
+                   !near(x+width/3,box.x+box.width/2) || !near(middleY,box.y+box.height/2) ||
+                   markStyle.strokeLinejoin!=='round' || parseFloat(markStyle.strokeWidth)<2 ||
+                   markStyle.stroke!==markStyle.fill)return false;
+            }
             const paint=document.createElement('canvas').getContext('2d');
             paint.fillStyle=getComputedStyle(mark).fill;
             const fill=paint.fillStyle;
             paint.fillStyle=style.getPropertyValue(enabled ? '--ok' : '--danger').trim();
-            return fill===paint.fillStyle && svg.querySelectorAll('circle').length===(enabled ? 2 : 0)
-                && svg.querySelectorAll('path').length===(enabled ? 0 : 1);
+            const haloStyle=getComputedStyle(halo);
+            return fill===paint.fillStyle && haloStyle.fill===getComputedStyle(mark).fill &&
+                haloStyle.stroke==='none' && svg.querySelectorAll('circle').length===(enabled ? 2 : 1) &&
+                svg.querySelectorAll('path').length===(enabled ? 0 : 1);
         }""", enabled)
+        halo = power.locator('.icon-halo')
+        opacity = float(halo.evaluate('n=>getComputedStyle(n).opacity'))
+        power.hover()
+        hover_opacity = float(halo.evaluate('n=>getComputedStyle(n).opacity'))
+        assert hover_opacity > opacity > 0
+        return (halo.get_attribute('cx'), halo.get_attribute('cy'), halo.get_attribute('r'),
+                opacity, hover_opacity)
 
     def capture(name, *, full_form=False):
         assert page.evaluate("""() => [...document.querySelectorAll('#app,.sheet-body,.connection-page')]
@@ -148,11 +173,7 @@ def connection_checks(engine, palette, material='glass'):
     assert sliders_path == page.evaluate("""() => new DOMParser()
         .parseFromString(NXComponents.icon('sliders'), 'image/svg+xml').querySelector('path').getAttribute('d')""")
     assert not page.locator('.remote-body [data-action=connection]').count()
-    check_power(True)
-    halo = power.locator('.icon-halo')
-    halo_opacity = float(halo.evaluate('n=>getComputedStyle(n).opacity'))
-    power.hover()
-    assert float(halo.evaluate('n=>getComputedStyle(n).opacity')) > halo_opacity > 0
+    enabled_halo = check_power(True)
     capture('01-remote-private-off')
 
     # The top-bar button opens the overview on the ordinary back stack.
@@ -243,7 +264,8 @@ def connection_checks(engine, palette, material='glass'):
     capture('02-remote-private-listening')
 
     power.click()
-    check_power(False)
+    paused_halo = check_power(False)
+    assert paused_halo == enabled_halo
     page.wait_for_selector('.remote-qr-overlay [data-action=remote-toggle]')
     capture('07-remote-paused')
     settings.click()

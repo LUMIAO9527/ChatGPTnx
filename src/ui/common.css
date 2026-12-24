@@ -21,7 +21,8 @@ input, select, .field, .detail-line, .quota-failure, .mark { border-radius: var(
 .icon--status { fill:currentColor; stroke:none; }
 .icon--status-muted { color:var(--muted); }
 .icon--status-ok { color:var(--ok); }
-.icon--status-danger { color:var(--danger); stroke:currentColor; }
+.icon--status-danger { color:var(--danger); }
+.icon--status-danger path { stroke:currentColor; stroke-width:2.4; }
 .icon-halo { opacity:.22; }
 .control--icon:hover:not(:disabled) .icon-halo { opacity:.36; }
 #app { width: var(--panel-width); height: var(--panel-height); position: relative; overflow: hidden; background: var(--bg); border-radius: var(--window-r);
