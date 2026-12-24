@@ -114,6 +114,37 @@ pub(crate) struct RelayTask {
 }
 
 impl RelayTask {
+    #[cfg(test)]
+    pub(crate) fn test_link(
+        origin: &str,
+        host: &str,
+    ) -> (
+        Self,
+        mpsc::SyncSender<Json>,
+        impl Fn(Duration) -> (Json, Option<DeliveryPermit>),
+    ) {
+        use crate::relay_client::{Client, FileCounters};
+
+        let (inbound, inbox) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let (outbox, outbound) = mpsc::sync_channel::<Outbound>(QUEUE_CAPACITY);
+        let link = Self {
+            client: Client::new(origin.into(), host.into(), FileCounters(Default::default())),
+            origin: origin.into(),
+            host: host.into(),
+            inbox,
+            outbox,
+            alive: Arc::new(ChannelLease::new()),
+            pair_ack: None,
+            renewals: BTreeMap::new(),
+        };
+        (link, inbound, move |timeout| {
+            let message = outbound
+                .recv_timeout(timeout)
+                .expect("timed out waiting for background relay output");
+            (message.record, message.permit)
+        })
+    }
+
     pub fn start(
         origin: String,
         host: String,

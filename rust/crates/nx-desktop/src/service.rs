@@ -44,6 +44,8 @@ mod quota_network;
 pub(crate) use quota_network::{quota_network_online, take_network_change, NetworkChanges};
 mod preferences;
 mod provider_billing;
+#[cfg(all(test, windows))]
+mod media_schedule_tests;
 
 pub const IMPLEMENTED_METHODS: &[&str] = &[
     "retry_query",
@@ -2095,14 +2097,37 @@ impl Service {
     /// Keep configured mobile routes and pending bot handoffs alive without
     /// a window. Exit as soon as neither has work.
     pub fn run_background_until(&mut self, mut stop: impl FnMut() -> bool) {
+        use std::time::{Duration, Instant};
+
+        let idle = Duration::from_millis(50);
+        let mut next_bot_poll = Instant::now();
         while !self.quitting && !stop() {
-            if !self.poll_bot_resume() && !self.mobile_enabled {
-                break;
+            let now = Instant::now();
+            if now >= next_bot_poll {
+                if !self.poll_bot_resume() && !self.mobile_enabled {
+                    break;
+                }
+                next_bot_poll = now + idle;
             }
             self.poll_mobile();
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            #[cfg(windows)]
+            if self.has_pending_mobile_fragments() {
+                // Each turn drains remote control before issuing a fragment. A
+                // slow writer remains on its own thread while we poll its receipt.
+                std::thread::sleep(Duration::from_millis(4));
+                continue;
+            }
+            std::thread::sleep(idle);
         }
         self.shutdown();
+    }
+
+    #[cfg(windows)]
+    fn has_pending_mobile_fragments(&self) -> bool {
+        self.relay_task
+            .as_ref()
+            .is_some_and(|link| link.client.has_pending_fragments())
+            || self.direct_session.as_ref().is_some_and(|session| session.has_pending_fragments())
     }
 
     /// Drain the bounded listener queue and relay link on the service's

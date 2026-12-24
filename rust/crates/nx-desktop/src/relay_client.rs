@@ -348,6 +348,17 @@ impl<C: Counters> Client<C> {
             self.routes = routes;
         }
     }
+
+    #[cfg(windows)]
+    pub(crate) fn has_pending_fragments(&self) -> bool {
+        self.channels.values().any(|channel| {
+            channel
+                .connection
+                .as_ref()
+                .is_some_and(|connection| connection.has_pending_fragments())
+        })
+    }
+
     pub(crate) fn poll_media(
         &mut self,
         mut send: impl FnMut(
@@ -815,6 +826,11 @@ fn extract(salt: &[u8; 16], key: &[u8; 32]) -> [u8; 32] {
 }
 
 impl Slot {
+    #[cfg(all(test, windows))]
+    pub(crate) fn test_cookie(&self, secret: &str) -> String {
+        self.cookie(secret).unwrap()
+    }
+
     pub fn new(
         origin: &str,
         host: &str,

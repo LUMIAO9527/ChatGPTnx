@@ -237,6 +237,13 @@ impl<C: super::Counters> super::Client<C> {
     }
 }
 impl Session {
+    #[cfg(windows)]
+    pub(crate) fn has_pending_fragments(&self) -> bool {
+        self.frames
+            .as_ref()
+            .is_some_and(|(_, connection)| connection.has_pending_fragments())
+    }
+
     pub(crate) fn revoke(&mut self) {
         let _ = self.peer.write(br#"{"type":"revoked"}"#);
         self.peer.poll();

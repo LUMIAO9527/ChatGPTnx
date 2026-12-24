@@ -1154,6 +1154,19 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
+    #[cfg(windows)]
+    pub(crate) fn has_pending_fragments(&self) -> bool {
+        let state = self.hub.lock();
+        state
+            .frames
+            .as_ref()
+            .is_some_and(|frames| Arc::ptr_eq(frames, &self.lease))
+            && state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.fragments.is_some())
+    }
+
     pub(crate) fn attach_phone(
         &self,
         hello: &Json,
