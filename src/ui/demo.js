@@ -3,8 +3,13 @@
 window.NXDemo = (() => {
   const clone=v=>JSON.parse(JSON.stringify(v));
   const recordedPasswords=new Map();
+  const privateAdapters=[
+    {id:'tailscale',name:'Tailscale',ip:'100.78.140.18',network:'100.78.140.18/32'},
+    {id:'private',name:'虚拟网卡',ip:'10.8.0.6',network:'10.8.0.0/24'}
+  ];
   let remote = {enabled:true,reason:'ready',desktop:'connected',pairingReady:true,deviceManagementReady:true,
-    relay_url:'',registration:'',routes:{relay:'relay_empty',tailscale:'ready',wifi:'ready'},
+    preferred_mode:'wifi',auto_path:true,private:null,relay_url:'',registration:'',
+    routes:{relay:'relay_empty',tailscale:'unavailable',wifi:'ready'},
     devices:[{id:'pad',name:'iPhone 16 Pro · Safari',lastActive:'2 分钟前',mode:'relay'},
              {id:'phone',name:'iPad Air · 浏览器',lastActive:'昨天',mode:'tailscale'}],pair:null};
   let holdExpiredPair = false;
@@ -199,31 +204,42 @@ window.NXDemo = (() => {
     const [email,force]=args;
     switch(method){
       case 'remote_connection':{
-        if (email==='toggle' || (email==='enter' && !remote.enabled)) {remote.enabled=!remote.enabled;remote.pairingReady=remote.enabled;remote.reason=remote.enabled?'ready':'paused';remote.desktop=remote.enabled?'connected':'paused';remote.pair=null;}
-        if (email==='enable-tailscale') remote.routes={...remote.routes,tailscale:'ready'};
-        if (email==='recheck') remote.routes={...remote.routes,tailscale:'ready',wifi:'ready'};
-        if(email==='interfaces')return {interfaces:[{id:'private',name:'虚拟网卡',ip:'10.8.0.6',network:'10.8.0.0/24'}]};
+        if(email==='toggle'||(email==='enter'&&!remote.enabled)){
+          remote.enabled=!remote.enabled;
+          remote.pair=null;
+        }
+        if(email==='auto-path')remote.auto_path=force.enabled;
+        if(email==='interfaces')return {interfaces:clone(privateAdapters)};
         if(email==='test-relay')return force.relay_url?{steps:['公网连接正常','证书有效','WSS 正常','电脑待登记']}:{error:'请先配置自建中继地址'};
-        if(email==='test-private')return {steps:force.id?['网卡与地址匹配','端口可用','来源与网段有效']:['desktop.example.ts.net:10000','Serve 端口空闲']};
-        if(email==='configure-private'){remote.private=force.id?force:null;return {steps:['已保存']};}
+        if(email==='test-private'||email==='configure-private'){
+          const valid=privateAdapters.some(row=>row.id===force.id)&&/^\d+$/.test(force.port)&&+force.port>0&&+force.port<=65535;
+          if((email==='test-private'||force.id)&&!valid)return {error:'invalid_or_unavailable_private_route'};
+          if(email==='test-private')return {steps:['网卡、端口与网段已验证']};
+          remote.private=force.id?clone(force):null;
+          if(remote.pair?.mode==='tailscale')remote.pair=null;
+        }
         if(email==='configure-relay'){
           remote.relay_url=force.relay_url;
           remote.registration=remote.relay_url?'demo':'';
-          remote.routes.relay=remote.relay_url?'relay_idle':'relay_empty';
           remote.pair=null;
         }
-        if(email==='pair'&&force.mode==='relay')remote.routes.relay='ready';
+        Object.assign(remote,{pairingReady:remote.enabled,reason:remote.enabled?'ready':'paused',
+          desktop:remote.enabled?'connected':'paused',private_direct:remote.enabled&&remote.auto_path&&!remote.private,
+          routes:{relay:!remote.relay_url?'relay_empty':remote.enabled?'ready':'relay_offline',
+            tailscale:remote.enabled&&remote.private?'ready':'unavailable',wifi:remote.enabled?'ready':'unavailable'}});
         if (email==='pair') {
-          const site=force.mode==='relay'
-            ? remote.relay_url.replace(/\/+$/,'')+'/h/demo-host/demo-slot/'
-            : force.mode==='tailscale'&&remote.private
-              ? 'http://'+(remote.private.host||'10.8.0.6')+':'+remote.private.port+'/'
-              : 'https://remote.example.invalid/';
-          remote.pair={url:site+'#pair=demo-pair-ticket&k=demo-slot-key',qr:window.NX_DEMO_IMAGES[
-            site==='https://relay.example.com/h/demo-host/demo-slot/'?'remote:relay':'remote:pair'],expiresAt:sec()+120,mode:force?.mode||'tailscale'};
+          if(remote.routes[force.mode]!=='ready')return {...clone(remote),error:'线路未就绪'};
+          holdExpiredPair=false;
+          const relaySite=force.mode==='relay'?remote.relay_url.replace(/\/+$/,'')+'/h/demo-host/demo-slot/':'';
+          const privateSite=force.mode==='tailscale'
+            ? 'http://'+(remote.private.host||privateAdapters.find(row=>row.id===remote.private.id).ip)+':'+remote.private.port+'/' : '';
+          const staticPrivate={'http://100.78.140.18:8767/':'remote:tailscale','http://10.8.0.6:8767/':'remote:private'};
+          // The offline preview has QR images for its sample origins.
+          const image=staticPrivate[privateSite]||(relaySite==='https://relay.example.com/h/demo-host/demo-slot/'?'remote:relay':'remote:pair');
+          const site=staticPrivate[privateSite]?privateSite:relaySite||'https://remote.example.invalid/';
+          remote.pair={url:site+'#pair=demo-pair-ticket&k=demo-slot-key',qr:window.NX_DEMO_IMAGES[image],expiresAt:sec()+120,mode:force.mode};
         }
-        remote.routes??={relay:'relay_empty',tailscale:'ready',wifi:'ready'};
-        if(email==='clear'||(email==='pair'&&!force.automatic))remote.preferred_mode=force.mode;
+        if((email==='clear'||email==='pair')&&!force.automatic)remote.preferred_mode=force.mode;
         if (email==='close' || email==='clear' || (!holdExpiredPair && remote.pair?.expiresAt<=sec())) remote.pair=null;
         if (email==='rename') remote.devices=remote.devices.map(device=>device.id===force.deviceId?{...device,name:force.name}:device);
         if (email==='revoke') remote.devices=remote.devices.filter(device=>device.id!==force.deviceId);
@@ -828,6 +844,8 @@ window.NXDemo = (() => {
   }
   seed();
   const params=new URLSearchParams(window.NX_PREVIEW_QUERY??location.search),requested=params.get('scenario');
+  if(params.get('private')==='manual')
+    remote.private={id:'tailscale',port:8767,host:'',cidr:'100.64.0.0/10'};
   if(requested)scenario(requested);
   if(['light','dark'].includes(params.get('appearance')))state.settings.appearance=params.get('appearance');
   if(['glass','solid'].includes(params.get('material')))state.settings.window_material=params.get('material');

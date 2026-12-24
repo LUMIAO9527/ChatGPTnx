@@ -16,90 +16,310 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 from browser_session import browser_session, demo_html
 
-def connection_checks(engine,palette,material='glass'):
-    page = engine.new_page(viewport=dict(width=312,height=458),device_scale_factor=2,
-                           color_scheme=palette,reduced_motion='reduce')
+def connection_checks(engine, palette, material='glass'):
+    page = engine.new_page(viewport=dict(width=360, height=820), device_scale_factor=2,
+                           color_scheme=palette, reduced_motion='reduce')
     page.set_default_timeout(4000)
-    def capture(name):
-        page.wait_for_timeout(320)
+    shots = os.getenv('NX_CONNECTION_SHOTS') if material == 'glass' else None
+    back = page.locator('.sheet-head [data-action=back]')
+    save = page.locator('.sheet-foot [data-value=save]')
+    test = page.locator('.sheet-foot [data-value=test]')
+    warning = page.locator('.private-warning')
+    private = page.locator('[data-action=remote-mode][data-value=tailscale]')
+    wifi = page.locator('[data-action=remote-mode][data-value=wifi]')
+    relay = page.locator('[data-action=remote-mode][data-value=relay]')
+    power = page.locator('.sheet-head .remote-power')
+    settings = page.locator('.sheet-head .remote-power + [data-action=connection]')
+
+    def on(route):
+        page.wait_for_selector(f'.sheet[data-page="{route}"]')
+        if route.startswith('connection') and route != 'connection-guide':
+            page.wait_for_selector(f'.sheet[data-page="{route}"] .connection-page')
+
+    def check_power(enabled):
+        value = str(enabled).lower()
+        power.and_(page.locator(f'[data-enabled={value}]:enabled')).wait_for()
+        page.mouse.move(2, 2)
+        label = '远程连接已开启，点击暂停' if enabled else '远程连接已暂停，点击开启'
+        assert power.get_attribute('title') == label
+        assert power.get_attribute('aria-label') == label
+        assert power.get_attribute('aria-pressed') == value
+        assert power.evaluate("""(button, enabled) => {
+            const svg=button.querySelector('svg'), style=getComputedStyle(button);
+            const shape=enabled ? 'circle' : 'path';
+            const mark=svg.querySelector(shape+':not(.icon-halo)');
+            const halo=svg.querySelector('.icon-halo');
+            const next=button.nextElementSibling;
+            const template=document.createElement('template');
+            template.innerHTML=NXComponents.icon(enabled ? 'statusDot' : 'statusTriangle');
+            if(!mark || !halo?.matches(shape) || svg.children.length!==2 ||
+                !svg.isEqualNode(template.content.firstElementChild) || button.textContent.trim() ||
+                ![button,next].every(n=>n.matches('.control.control--icon.tool')) ||
+                button.offsetWidth!==next.offsetWidth ||
+                button.offsetHeight!==next.offsetHeight ||
+                style.backgroundColor!=='rgba(0, 0, 0, 0)' || style.borderTopColor!=='rgba(0, 0, 0, 0)')return false;
+            if(!enabled) {
+                const {x,y,width,height}=mark.getBBox();
+                const middleY=y+height/2;
+                const near=(a,b)=>Math.abs(a-b)<.05;
+                const box=svg.viewBox.baseVal;
+                const outline=mark.getAttribute('d');
+                const scale=svg.getCTM().inverse().multiply(halo.getCTM());
+                const tipX=x+width-.2;
+                const corners=[...outline.matchAll(/A([0-9.]+) ([0-9.]+)/g)];
+                if(halo.getAttribute('d')!==outline || corners.length!==3 ||
+                   corners.some(([,rx,ry])=>Number(rx)<1.5 || Number(ry)<1.5) ||
+                   scale.a<=1 || !near(scale.a,scale.d) || !near(scale.b,0) || !near(scale.c,0) ||
+                   !near(scale.e/(1-scale.a),box.x+box.width/2) ||
+                   !near(scale.f/(1-scale.d),box.y+box.height/2) ||
+                   !near(mark.getPointAtLength(0).x,x) ||
+                   !near(mark.getPointAtLength(mark.getTotalLength()-1).x,x) ||
+                   !near(middleY,box.y+box.height/2) ||
+                   !mark.isPointInFill(new DOMPoint(tipX,middleY)) ||
+                   mark.isPointInFill(new DOMPoint(tipX,middleY-height/4)))return false;
+            }
+            const paint=document.createElement('canvas').getContext('2d');
+            paint.fillStyle=getComputedStyle(mark).fill;
+            const fill=paint.fillStyle;
+            paint.fillStyle=style.getPropertyValue(enabled ? '--ok' : '--danger').trim();
+            const haloStyle=getComputedStyle(halo);
+            return fill===paint.fillStyle && haloStyle.fill===getComputedStyle(mark).fill &&
+                haloStyle.stroke==='none' && getComputedStyle(mark).stroke==='none';
+        }""", enabled)
+        halo = power.locator('.icon-halo')
+        opacity = float(halo.evaluate('n=>getComputedStyle(n).opacity'))
+        power.hover()
+        hover_opacity = float(halo.evaluate('n=>getComputedStyle(n).opacity'))
+        assert hover_opacity > opacity > 0
+        return opacity, hover_opacity
+
+    def capture(name, *, full_form=False):
         assert page.evaluate("""() => [...document.querySelectorAll('#app,.sheet-body,.connection-page')]
-            .every(n=>n.scrollWidth<=n.clientWidth+1 && (document.querySelector(".remote-body") || n.scrollHeight<=n.clientHeight+1))"""), name
-        if name and (folder := os.getenv('NX_CONNECTION_SHOTS')):
-            page.screenshot(path=Path(folder)/f'{name}-{material}-{palette}.png')
-    def check_layout():
-        problems = page.evaluate('NXPreview.inspectLayout().problems')
-        assert not problems, problems
-    def choose(value):
-        page.click(f'.sheet[data-page=connection] [data-value="{value}"]')
-    page.set_content(demo_html('open=settings&material='+material+'&appearance='+palette))
-    page.click('[data-action=connection]')
-    page.wait_for_selector('.connection-page')
-    assert page.locator('.connection-page .segmented').count()==1
-    assert page.locator('.sheet-foot[data-action-rail] button').count()==2
-    capture('03-cloud-unconfigured' if palette=='light' and material=='glass' else '')
-    check_layout()
-    choose('custom')
+            .every(n=>n.scrollWidth<=n.clientWidth+1)"""), name
+        if shots:
+            # Review all expanded sections at native width. Compact-height
+            # scrolling is exercised separately on the same mounted page.
+            if full_form:
+                page.locator('#app').evaluate("""app=>{
+                    const body=app.querySelector('.sheet-body');
+                    const extra=body.scrollHeight-body.clientHeight;
+                    if(extra>0)app.style.height=(app.clientHeight+extra+2)+'px';
+                    body.scrollTop=0;
+                }""")
+                assert page.locator('.sheet-body').evaluate('n=>n.scrollHeight<=n.clientHeight+1')
+            page.locator('#sheet-title').focus()
+            page.mouse.move(2, 2)
+            page.locator('#app').screenshot(path=Path(shots)/f'{name}-{palette}.png')
+            if full_form:
+                page.locator('#app').evaluate("(app)=>app.style.height='458px'")
+
+    page.set_content(demo_html(f'open=settings&material={material}&appearance={palette}'))
+    page.click('.settings-body [data-action=connection]')
+    on('connection')
+    lanes = page.locator('.connection-lanes')
+    assert lanes.evaluate("""n=>[...n.children].slice(1).every(row=>{
+        const divider=getComputedStyle(row,'::before');
+        return divider.borderTopWidth==='1px' && divider.borderTopLeftRadius==='0px'
+            && getComputedStyle(row.firstElementChild).borderTopWidth==='0px';
+    })""")
+    capture('03-connection-settings')
+    page.click('.connection-lanes [data-action=connection-relay]')
+    on('connection-relay')
+    page.click('[data-value=custom]')
     field = page.locator('[data-connection=url]')
     field.fill('https://relay.example.com')
     page.evaluate('NXPreview.refresh()')
-    assert field.input_value()=='https://relay.example.com'
-    choose('test')
-    page.get_by_text('中继连通正常',exact=False).wait_for()
-    capture(('01' if palette=='light' else '02')+'-cloud-custom' if material=='glass'
-            else ('07' if palette=='light' else '08')+'-cloud-custom')
-    page.evaluate("async()=>{NXDemo.simulate('start-resume');await NXPreview.refresh()}")
-    page.wait_for_function("""() => {
-        const rail=document.querySelector('.sheet-foot[data-action-rail] button');
-        const note=document.querySelector('#sheet .status-dock:not([hidden])');
-        return note && Math.abs(rail.getBoundingClientRect().top-note.getBoundingClientRect().bottom-12)<.75;
-    }""")
-    if material=='solid':
-        page.close()
-        return
-    choose('guide')
-    capture('06-deploy-guide' if palette=='dark' else '')
-    page.click('.sheet-head [data-action=back]')
-    assert field.input_value()=='https://relay.example.com'
-    choose('save')
-    choose('reset')
-    page.get_by_text('已清除中继地址',exact=False).wait_for()
-    assert not page.locator('.connection-page [data-value=reset]').count()
-    choose('custom')
-    field.fill('http://invalid')
-    assert '中继连通正常' not in page.locator('.connection-page output').inner_text()
-    choose('private')
-    choose('test')
-    page.get_by_text('Serve 端口空闲').wait_for()
-    capture('04-private-auto' if palette=='light' else '')
-    choose('manual')
-    page.select_option('[data-connection=id]','private')
-    choose('test')
-    page.get_by_text('网卡、端口与网段正常').wait_for()
-    capture('05-private-manual' if palette=='dark' else '')
-    choose('advanced')
-    page.fill('[data-connection=port]','8768')
-    capture('')
-    choose('advanced')
-    choose('save')
-    choose('reset')
-    page.get_by_text('已恢复自动发现').wait_for()
-    page.keyboard.press('Escape')
-    page.wait_for_selector('[data-action=connection]')
-    page.set_content(demo_html('open=remote&material=glass&appearance='+palette))
+    assert field.input_value() == 'https://relay.example.com'
+    test.click()
+    page.get_by_text('中继连接正常', exact=True).wait_for()
+    page.click('[data-action=connection-guide]')
+    on('connection-guide')
+    back.click()
+    on('connection-relay')
+    assert field.input_value() == 'https://relay.example.com'
+    save.click()
+    on('connection')
+    back.click()
+    on('settings')
+    back.click()
+    gear_path = page.locator('#home [data-action=settings] svg path').get_attribute('d')
+    page.click('#home [data-action=remote]')
+    on('remote')
     page.wait_for_selector('.remote-qr-image')
-    assert page.locator('.remote-routes button').count()==3
-    capture('')
-    check_layout()
+    relay.click()
+    page.wait_for_function("document.querySelector('.remote-address')?.title.startsWith('https://relay.example.com/h/')")
+    # Simulate a late response belonging to the cloud while private pairing
+    # is off. Neither the confirmation nor its QR may follow the selected tab.
+    page.evaluate("""() => {
+        const call=NXDemo.call;
+        window.restoreRemoteDemo=()=>{NXDemo.call=call;};
+        NXDemo.call=async(method,action,...args)=>{
+          const before=method==='remote_connection' ? await call(method,'status') : null;
+          const result=await call(method,action,...args);
+          if(method==='remote_connection' && action==='clear')window.outgoingPair=before.pair;
+          return method==='remote_connection' && ['clear','status'].includes(action) && window.outgoingPair
+            ? {...result,routes:{...result.routes,tailscale:'ready'},pair:window.outgoingPair,issuing:true,
+                pending:[{id:'12345678',ua:'手机',mode:'relay'}]} : result;
+        };
+    }""")
+    private.click()
+    page.get_by_text('手动扫码未开启', exact=True).wait_for()
+    page.wait_for_function("!document.querySelector('.remote-power:disabled')")
+    assert private.locator('.segment-dot').get_attribute('data-state') == 'off'
+    assert not page.locator('.remote-qr-image,.remote-confirmation,.remote-issuing').count()
+    page.evaluate('restoreRemoteDemo()')
+    page.wait_for_function("document.querySelector('[data-value=relay] .segment-dot')?.dataset.state==='ready'")
+    assert settings.is_visible() and settings.get_attribute('title') == '连接设置'
+    assert settings.get_attribute('aria-label') == '连接设置'
+    assert settings.evaluate("""button => button.getBoundingClientRect().left >=
+        button.previousElementSibling.getBoundingClientRect().right""")
+    sliders_path = settings.locator('svg path').get_attribute('d')
+    assert sliders_path != gear_path
+    assert sliders_path == page.evaluate("""() => new DOMParser()
+        .parseFromString(NXComponents.icon('sliders'), 'image/svg+xml').querySelector('path').getAttribute('d')""")
+    assert not page.locator('.remote-body [data-action=connection]').count()
+    enabled_halo = check_power(True)
+    capture('01-remote-private-off')
+
+    # The top-bar button opens the overview on the ordinary back stack.
+    settings.click()
+    on('connection')
+    back.click()
+    on('remote')
+    assert 'active' in private.get_attribute('class').split()
+    assert power.get_attribute('data-enabled') == 'true'
+    # The guidance card reaches the same form directly and returns in one step.
+    page.click('.remote-actions-row [data-action=connection-private]')
+    on('connection-private')
+    assert 'Tailscale · 100.78.140.18/32' in page.locator('.private-status').inner_text()
+    assert page.get_by_role('radio', name='自动直连', exact=False).is_checked()
+    assert save.is_visible()
+    capture('04-private-auto')
+    page.get_by_role('radio', name='手动扫码直连', exact=False).check()
+    assert not page.locator('select').count()
+    adapter = page.get_by_role('radio', name='Tailscale', exact=False)
+    other = page.get_by_role('radio', name='虚拟网卡', exact=False)
+    adapter.check()
+    adapter.press('ArrowDown')
+    assert other.is_checked() and not adapter.is_checked()
+    adapter.check()
+    disclosure = page.get_by_role('button', name='高级选项', exact=False)
+    assert disclosure.get_attribute('aria-expanded') == 'false'
+    capture('05-private-manual', full_form=True)
+    test.click()
+    page.get_by_text('所选网卡为 /32，请填写允许的远端 CIDR', exact=True).wait_for()
+    assert disclosure.get_attribute('aria-expanded') == 'true'
+    page.fill('[data-connection=cidr]', '100.64.0.0/10')
+    test.click()
+    page.get_by_text('私网配置正常', exact=True).wait_for()
+    disclosure.click()
+    assert disclosure.get_attribute('aria-expanded') == 'false'
+    disclosure.click()
+    assert disclosure.get_attribute('aria-expanded') == 'true'
+    port = page.get_by_role('textbox', name='端口', exact=True)
+    port.fill('80000')
+    save.click()
+    page.get_by_text('端口须为 1–65535 的整数').wait_for()
+    assert port.input_value() == '80000'
+    port.fill('8767')
+    page.evaluate("""() => {
+      const call=NXDemo.call;
+      NXDemo.call=async(method,action,...args)=>{
+        if(method==='remote_connection'&&action==='configure-private'){
+          NXDemo.call=call;
+          return {error:'private_route_unavailable'};
+        }
+        return call(method,action,...args);
+      };
+    }""")
+    save.click()
+    page.get_by_text('请检查私网网卡、端口、公布地址与远端 CIDR', exact=True).wait_for()
+    assert page.locator('[data-connection=cidr]').input_value() == '100.64.0.0/10'
+    port.fill('8768')
+    port.fill('8767')
+    warning.scroll_into_view_if_needed()
+    assert warning.evaluate("""n=>{
+        const box=n.getBoundingClientRect(), text=n.querySelector('span').getBoundingClientRect();
+        return text.left>box.left+8 && text.top>=box.top+8 && box.bottom-text.bottom>=8;
+    }""")
+    page.locator('#app .sheet-body').evaluate("n=>n.scrollTop=0")
+    capture('06-private-advanced', full_form=True)
+    disclosure.click()
+    assert port.is_hidden()
+    disclosure.click()
+    assert port.input_value() == '8767'
+
+    # Escape and the back arrow use the panel's existing discard prompt.
+    dialogs = []
+    def dismiss(dialog):
+        dialogs.append(dialog.message)
+        dialog.dismiss()
+    with page.expect_event('dialog'):
+        page.once('dialog', dismiss)
+        page.keyboard.press('Escape')
+    assert page.locator('.sheet[data-page=connection-private]').is_visible()
+    assert dialogs == ['放弃未保存的连接设置？']
+    save.click()
+    on('remote')
+    page.wait_for_selector('.remote-qr-image')
+    assert 'active' in private.get_attribute('class').split()
+    assert private.locator('.segment-dot').get_attribute('data-state') == 'ready'
+    assert page.locator('.remote-address').get_attribute('title') == 'http://100.78.140.18:8767/'
+    page.locator('.status-dismiss:visible').click()
+    capture('02-remote-private-listening')
+
+    power.click()
+    paused_halo = check_power(False)
+    assert paused_halo == enabled_halo
+    page.wait_for_selector('.remote-qr-overlay [data-action=remote-toggle]')
+    capture('07-remote-paused')
+    settings.click()
+    on('connection')
+    back.click()
+    on('remote')
+    assert power.get_attribute('data-enabled') == 'false'
+    assert private.is_disabled() and 'active' in private.get_attribute('class').split()
+    settings.click()
+    on('connection')
+    page.click('.connection-lanes [data-action=connection-private]')
+    on('connection-private')
+    page.get_by_role('radio', name='自动直连', exact=False).check()
+    assert save.is_visible() and test.is_hidden()
+    save.click()
+    on('connection')
+    assert '自动直连' in page.locator('.connection-lanes [data-action=connection-private]').inner_text()
+    back.click()
+    on('remote')
+    assert private.is_disabled() and 'active' in private.get_attribute('class').split()
+    assert page.locator('.remote-power[data-enabled=false]').is_visible()
+    assert not page.locator('.remote-qr-image').count()
+    back.click()
+    page.click('#home [data-action=remote]')
+    page.wait_for_selector('.remote-qr-overlay [data-action=remote-toggle]')
+    assert 'active' in private.get_attribute('class').split()
+    assert page.locator('.remote-power[data-enabled=false]').is_visible()
+    power.click()
+    check_power(True)
+    page.get_by_text('手动扫码未开启', exact=True).wait_for()
+    page.click('.remote-actions-row [data-action=connection-private]')
+    on('connection-private')
+    page.get_by_role('radio', name='手动扫码直连', exact=False).check()
+    page.once('dialog', lambda dialog: dialog.accept())
+    back.click()
+    on('remote')
+    assert 'active' in private.get_attribute('class').split()
+    assert private.locator('.segment-dot').get_attribute('data-state') == 'off'
+    wifi.click()
+    page.wait_for_selector('.remote-qr-image')
     page.close()
 
 
 def configure_cloud(page):
-    page.click('.remote-actions-row [data-action=connection]')
+    page.click('.remote-actions-row [data-action=connection-relay]')
     page.click('.connection-page [data-value=custom]')
-    page.fill('[data-connection=url]','https://relay.example.com')
+    page.fill('[data-connection=url]', 'https://relay.example.com')
     page.click('.sheet-foot [data-value=save]')
-    page.wait_for_function("document.querySelector('.connection-page output')?.textContent==='已保存'")
-    page.click('.sheet-head [data-action=back]')
+    page.wait_for_selector('.sheet[data-page=remote]')
 
 
 CASES = [
@@ -157,10 +377,9 @@ CASES = [
         if(phase==='paused'||phase==='resume')$('.remote-power').click();
         else await NXPreview.refresh();
         await wait(phase==='paused'||phase==='resume'?500:1400);
-        if(phase==='sharing' && (!$('.remote-device:first-child[data-sharing] .remote-sharing-stop')
-          || $('.remote-power').innerText.trim()!=='操控中'
-          || $('.remote-power').title!=='暂停远程连接'))return false;
-        if(phase==='idle' && $('.remote-power').innerText.trim()!=='已开启')return false;
+        if(phase==='sharing' && !$('.remote-device:first-child[data-sharing] .remote-sharing-stop'))return false;
+        if((phase==='sharing'||phase==='idle') && (!$('.remote-power[data-enabled="true"] .icon-halo')
+          || $('.remote-power').title!=='远程连接已开启，点击暂停'))return false;
         if(phase==='pending'){
           const pin=$('.remote-qr-card .remote-pin-code');
           if(image!==$('.remote-qr-image')||!pin||pin.textContent!=='1234 5678'||pin.scrollWidth>148||$('.remote-body').inert||
@@ -220,28 +439,29 @@ CASES = [
       document.querySelector('[data-value="wifi"]').click();await wait();
       document.querySelector('.sheet-head [data-action="back"]').click();
       document.querySelector('#home [data-action="remote"]').click();await wait();
-      return document.querySelector('.remote-routes .active').textContent.includes('Wi-Fi');
+      return document.querySelector('.remote-routes .active').dataset.value==='wifi';
     }'''),
     ('remote/retries-offline-relay-on-entry', 'open=remote', r'''async () => {
       const real=NXDemo.call, attempts=[];
       const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-      const offline={relay:'relay_offline',tailscale:'ready',wifi:'ready'};
+      await real('remote_connection','configure-relay',{relay_url:'https://relay.example.com'});
+      document.querySelector('[data-value="relay"]').click();
+      await wait(200);
+      let recovered=false;
       NXDemo.call=async(method,action,payload)=>{
         if(method!=='remote_connection') return real(method,action,payload);
-        if(action==='pair'){
-          attempts.push(payload.mode);
-          await wait(200);
-        }
+        if(action==='pair')attempts.push(payload.mode);
         const result=await real(method,action,payload);
-        return {...result,preferred_mode:'relay',pair:null,relay_url:'https://relay.example.com',registration:'demo',routes:offline};
+        return recovered ? result : {...result,pair:null,routes:{...result.routes,relay:'relay_offline'}};
       };
       document.querySelector('.sheet-head [data-action="back"]').click();
       document.querySelector('#home [data-action="remote"]').click();
       await wait(100);
-      const connecting=document.querySelector('.remote-stage').textContent.includes('正在连接中继');
+      const offline=document.querySelector('.remote-stage').textContent.includes('电脑与中继已断开');
+      recovered=true;
       await wait(1500);
-      return connecting && attempts.join(',')==='relay'
-        && !!document.querySelector('.remote-actions-row [data-action="remote-pair"]');
+      return offline && attempts.join(',')==='relay'
+        && !!document.querySelector('.remote-qr-image') && document.querySelector('.remote-routes .active').dataset.value==='relay';
     }'''),
     ('remote/relay-configuration-stable-every-frame','open=remote', r"""async () => {
       // Finish the page entrance before measuring every frame of route switches.
@@ -275,13 +495,13 @@ CASES = [
       document.querySelector('[data-value="wifi"]').click();await wait();
       done=true;
       if(heights.size!==1)throw Error([...heights].join(','));
-      return relay && document.querySelector('.remote-routes .active').textContent.includes('Wi-Fi');
+      return relay && document.querySelector('.remote-routes .active').dataset.value==='wifi';
     }"""),
     ('remote/relay-setup-then-full-width-address', 'open=remote', r'''async () => {
       const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
       document.querySelector('[data-value="relay"]').click();await wait(120);
       if(!document.querySelector('.remote-glass-panel').innerText.includes('云中继未开启')
-        || !document.querySelector('.remote-actions-row [data-action=connection][data-value=relay]')?.innerText.includes('打开连接设置'))return false;
+        || !document.querySelector('.remote-actions-row [data-action=connection-relay]')?.innerText.includes('配置云中继'))return false;
       await NXDemo.call('remote_connection','configure-relay',{relay_url:'https://relay.example.com'});
       document.querySelector('[data-value="wifi"]').click();await wait(160);
       document.querySelector('[data-value="relay"]').click();await wait(260);
@@ -293,26 +513,24 @@ CASES = [
         && address.offsetWidth===document.querySelector('.remote-devices').offsetWidth
         && !!document.querySelector('.remote-qr-image');
     }'''),
-    ('remote/disabled-entry-falls-back-on-serve-failure', 'open=remote', r'''async () => {
+    ('remote/disabled-entry-keeps-pause', 'open=remote', r'''async () => {
       const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
       document.querySelector('.sheet-head [data-action="remote-toggle"]').click();
       await wait(150);
       document.querySelector('.sheet-head [data-action="back"]').click();
-      const real=NXDemo.call, modes=[];
+      const real=NXDemo.call, actions=[];
       NXDemo.call=async(method,action,payload)=>{
-        const result=await real(method,action,payload);
-        if(method!=='remote_connection' || action!=='pair') return result;
-        modes.push(payload.mode);
-        if(payload.mode==='tailscale') return {...result,pair:null,routes:{tailscale:'tailscale_offline',wifi:'ready'}};
-        return result;
+        if(method==='remote_connection')actions.push(action);
+        return real(method,action,payload);
       };
       document.querySelector('#home [data-action="remote"]').click();
       await wait(500);
       NXDemo.call=real;
-      return modes.join(',')==='tailscale,wifi' && !!document.querySelector('.remote-qr-image')
-        && document.querySelector('.remote-routes .active').textContent.includes('Wi-Fi');
+      return actions.includes('recheck') && !actions.some(action=>['pair','enter','toggle'].includes(action))
+        && !document.querySelector('.remote-qr-image') && document.querySelector('.remote-power').dataset.enabled==='false'
+        && document.querySelector('.remote-routes .active').dataset.value==='wifi';
     }'''),
-    ('remote/slow-switch-close-reopen-prefers-available-lane', 'open=remote', r'''async () => {
+    ('remote/slow-switch-close-reopen-keeps-selected-lane', 'open=remote&private=manual', r'''async () => {
       const real=NXDemo.call, calls=[];
       const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
       NXDemo.call=async(method,action,...args)=>{
@@ -320,16 +538,16 @@ CASES = [
         calls.push(action);
         if(action==='pair') await wait(120);
         const state=await real(method,action,...args);
-        return {...state,routes:{tailscale:'tailscale_missing',wifi:'ready'}};
+        return state;
       };
-      document.querySelector('[data-action="remote-mode"][data-value="wifi"]').click();
+      document.querySelector('[data-action="remote-mode"][data-value="tailscale"]').click();
       document.querySelector('.sheet-head [data-action="back"]').click();
       document.querySelector('#home [data-action="remote"]').click();
       await wait(600);
       NXDemo.call=real;
-      return calls.filter(x=>x!=='status').join(',')==='pair,close,enter,pair'
-        && document.querySelector('.remote-routes .active').textContent.includes('Wi-Fi')
-        && document.querySelector('.remote-address').title==='https://remote.example.invalid/'
+      return calls.filter(x=>x!=='status').join(',')==='pair,close,recheck,pair'
+        && document.querySelector('.remote-routes .active').dataset.value==='tailscale'
+        && document.querySelector('.remote-address').title==='http://100.78.140.18:8767/'
         && !!document.querySelector('.remote-qr-image');
     }'''),
     ('remote/error-retry-stable-every-frame', 'open=remote', r'''async () => {
@@ -353,7 +571,7 @@ CASES = [
         return failed?{...state,pair:null,routes:{wifi:'wifi_busy',tailscale:'ready'}}:state;
       };
       sample();
-      document.querySelector('[data-action="remote-mode"][data-value="wifi"]').click();
+      document.querySelector('.remote-refresh-btn').click();
       await wait(320);
       const reason=document.querySelector('.remote-stage').innerText.includes('8767');
       document.querySelector('[data-action="remote-check"]').click();
@@ -370,8 +588,8 @@ CASES = [
       if (!qr() || /开始配对|启用|收起/.test(document.querySelector('#sheet').innerText)) return false;
       toggle();
       await new Promise(r => setTimeout(r, 1200));
-      if (!qr() || !document.querySelector('[aria-label="恢复远程连接"]')
-          || getComputedStyle(document.querySelector('.remote-qr-slot')).filter!=='blur(6px)') return false;
+      if (qr() || !document.querySelector('.remote-power[aria-label="远程连接已暂停，点击开启"] .icon--status-danger path')
+          || document.querySelector('.remote-qr-card').dataset.paused!=='true') return false;
       if(!document.querySelector('.remote-bar')||document.querySelector('.remote-power').dataset.enabled!=='false')return false;
       document.querySelector('[data-action="remote-revoke"]').click();
       document.querySelector('[data-action="remote-confirm"]').click();
@@ -390,16 +608,16 @@ CASES = [
       const boxes = buttons.map(button => button.getBoundingClientRect());
       return style.display === 'flex' && buttons.length === 3
         && Math.abs(boxes[0].width - boxes[1].width) < 1
-        && dots.length === 3 && dots[0].dataset.state==='off' && dots.slice(1).every(dot => dot.dataset.state === 'ready'
-             && Math.abs(dot.getBoundingClientRect().width - 5.5) < .2)
-        && buttons[1].getAttribute('aria-pressed') === 'true'
+        && dots.map(dot=>dot.dataset.state).join(',')==='off,off,ready'
+        && dots.every(dot=>Math.abs(dot.getBoundingClientRect().width - 5.5) < .2)
+        && buttons[2].getAttribute('aria-pressed') === 'true'
         && getComputedStyle(group, '::before').transitionDuration.includes('0.23s');
     }'''),
     ('remote/route-dot-reflects-each-lane', 'open=remote&scenario=no-relay', r'''async () => {
       const dots = [...document.querySelectorAll('.remote-routes .segment-dot')].map(dot => dot.dataset.state);
       return dots.length === 3 && dots.every(state => ['ready', 'checking', 'off'].includes(state));
     }'''),
-    ('remote/abnormal-route-can-be-rechecked', 'open=remote', r'''async () => {
+    ('remote/abnormal-route-can-be-rechecked', 'open=remote&private=manual', r'''async () => {
       const real = NXDemo.call;
       NXDemo.call = (method, action, ...rest) => method === 'remote_connection'
         ? real(method, action, ...rest).then(state =>
@@ -425,7 +643,7 @@ CASES = [
       document.querySelector('[data-action="remote-mode"][data-value="wifi"]').click();
       const loading = height();
       await new Promise(r => setTimeout(r, 80));
-      return before === loading && loading === height() && document.querySelector('.remote-routes .active').textContent.includes('Wi-Fi')
+      return before === loading && loading === height() && document.querySelector('.remote-routes .active').dataset.value==='wifi'
         && document.querySelector('.remote-qr-hint').textContent.includes('HTTP 明文')
         && document.querySelector('.remote-address').title==='https://remote.example.invalid/'
         && Math.abs(document.querySelector('.remote-bar').getBoundingClientRect().width
@@ -449,7 +667,7 @@ CASES = [
         if(result.pair&&fail){fail=false;result.pair={...result.pair,qr:''};}
         return result;
       };
-      document.querySelector('[data-action="remote-mode"][data-value="wifi"]').click();
+      document.querySelector('.remote-refresh-btn').click();
       for(let i=0;i<30&&!document.querySelector('.remote-qr-overlay[data-active=true]');i++)await wait(50);
       const slot=document.querySelector('.remote-qr-slot');
       const message=document.querySelector('.remote-qr-overlay strong')?.textContent.trim();
@@ -626,7 +844,7 @@ CASES = [
       const expired=document.querySelector('.remote-qr-card')?.dataset.expired==='true';
       overlay?.click();await wait(320);
       NXDemo.call=real;
-      return !!renewed && calls.length>=2 && calls[0][0]==='tailscale'
+      return !!renewed && calls.length>=2 && calls[0][0]==='wifi'
         && expired && document.querySelector('.remote-qr-card')?.dataset.expired==='false'
         && !!document.querySelector('.remote-qr-image');
     }'''),
@@ -997,7 +1215,7 @@ def main(browser_path: Path, output: Path) -> int:
             errors = []
             try:
                 page.set_default_timeout(4000)
-                page.set_content(demo_html('open=remote&material=glass&appearance=' + palette))
+                page.set_content(demo_html('open=remote&private=manual&material=glass&appearance=' + palette))
                 page.wait_for_selector('.remote-qr-image')
                 refresh = page.locator('.remote-refresh-btn')
                 refresh.hover()

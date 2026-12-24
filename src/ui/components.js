@@ -26,6 +26,7 @@ window.NXComponents = (() => {
     expand:'M3 7V3h4M11 3h4v4M15 11v4h-4M7 15H3v-4', stack:'M9 2l7 4-7 4-7-4 7-4M2 9l7 4 7-4M2 12l7 4 7-4',
     external:'M10 3h5v5M15 3L8 10M7 4H3v11h11v-4', clock:'M9 5v4l3 2M16 9A7 7 0 1 1 2 9a7 7 0 0 1 14 0',
     keyboard:'M2 5h14v9H2zM4 8h1M7 8h1M10 8h1M13 8h1M4 11h7M13 11h1',
+    sliders:'M3 4h4m0-2v4m0-2h8M3 9h8m0-2v4m0-2h4M3 14h4m0-2v4m0-2h8',
     settings:'M8.31 2.03L9.69 2.03L10.60 3.74L11.59 4.15L13.44 3.59L14.41 4.56L13.85 6.41L14.26 7.40L15.97 8.31L15.97 9.69L14.26 10.60L13.85 11.59L14.41 13.44L13.44 14.41L11.59 13.85L10.60 14.26L9.69 15.97L8.31 15.97L7.40 14.26L6.41 13.85L4.56 14.41L3.59 13.44L4.15 11.59L3.74 10.60L2.03 9.69L2.03 8.31L3.74 7.40L4.15 6.41L3.59 4.56L4.56 3.59L6.41 4.15L7.40 3.74ZM11.25 9A2.25 2.25 0 1 1 6.75 9A2.25 2.25 0 0 1 11.25 9Z'
   };
   /* GitHub mark: Primer Octicons, Copyright (c) GitHub, Inc. MIT License.
@@ -64,7 +65,18 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   */
   const refreshIcon = '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>';
   const loaderIcon = '<path d="M21 12a9 9 0 1 1-6.219-8.56"/>';
-  const icon = (n, c='') => n==='refresh'||c==='spinner'
+  const statusDot = '<circle cx="9" cy="9" r="5"/>';
+  const statusDotHalo = '<circle class="icon-halo" cx="9" cy="9" r="8"/>';
+  const statusPlay = 'M5.5 6.45A1.55 1.55 0 0 1 7.72 5.06L13.06 7.6A1.55 1.55 0 0 1 13.06 10.4L7.72 12.94A1.55 1.55 0 0 1 5.5 11.55Z';
+  const statusIcons = {
+    statusDot: ['icon--status-ok', statusDotHalo+statusDot],
+    statusDotMuted: ['icon--status-muted', statusDot],
+    statusTriangle: ['icon--status-danger',
+      `<path class="icon-halo" d="${statusPlay}" transform="translate(9 9) scale(1.5) translate(-9 -9)"/><path d="${statusPlay}"/>`]
+  };
+  const icon = (n, c='') => Object.hasOwn(statusIcons,n)
+    ? `<svg class="icon icon--status ${statusIcons[n][0]} ${c}" viewBox="0 0 18 18" aria-hidden="true">${statusIcons[n][1]}</svg>`
+    : n==='refresh'||c==='spinner'
     ? `<svg class="icon ${c}" viewBox="0 0 24 24" aria-hidden="true" style="stroke-width:2">${c==='spinner'?loaderIcon:refreshIcon}</svg>`
     : n==='github'
     ? `<svg class="icon ${c}" viewBox="0 0 16 16" aria-hidden="true" style="fill:currentColor;stroke:none"><path d="${githubMark}"></path></svg>`
@@ -95,7 +107,11 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     const pager=pagination({page,totalPages,key,label});
     return `<div class="disclosure-list${pager?' has-pagination':''}" data-collection="${esc(key)}" data-item-count="${items.length}"><div class="disclosure-list-pages" data-motion-pages="collection:${esc(key)}" data-page="${page}" data-page-count="${totalPages}"><div class="resume-page-content">${rows||`<div class="inline-empty" role="status">${esc(empty)}</div>`}</div></div>${pager?`<div class="resume-inline-tools">${pager}</div>`:''}</div>`;
   }
-  const tool=(i,action,label,attrs='',iconClass='')=>actionButton({content:icon(i,iconClass),action,label,attrs,iconOnly:true,size:['refresh-one','usage-refresh'].includes(action)?'small':'regular',className:'tool'});
+  const tool=(i,action,label,attrs='',iconClass='',className='')=>actionButton({
+    content:icon(i,iconClass), action,label,attrs,iconOnly:true,
+    size:['refresh-one','usage-refresh'].includes(action)?'small':'regular',
+    className:className?'tool '+className:'tool'
+  });
 
   function selectionButton({label,checked,action,email,disabled=false}) {
     const mixed=checked==='mixed';

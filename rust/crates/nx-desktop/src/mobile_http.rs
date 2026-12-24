@@ -757,6 +757,9 @@ impl Mobile {
     }
     pub fn pending(&mut self, now: u64) -> Json {
         self.expire(now);
+        let Some(ticket) = &self.ticket else {
+            return Json::Array(Vec::new());
+        };
         Json::Array(
             self.pending
                 .iter()
@@ -765,6 +768,7 @@ impl Mobile {
                         ("id", Json::from(id.as_str())),
                         ("ip", Json::from(row.peer.as_str())),
                         ("ua", Json::from(row.name.as_str())),
+                        ("mode", Json::from(ticket.mode.name())),
                     ])
                 })
                 .collect(),

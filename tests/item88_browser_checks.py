@@ -61,7 +61,7 @@ def check(browser, output, theme):
           && document.querySelector('.remote-bar').getBoundingClientRect().bottom<=body.getBoundingClientRect().bottom && !document.querySelector('.remote-qr-badge')
           && ['.remote-routes','.remote-stage','.remote-address','.remote-devices']
             .every(s=>document.querySelector(s).offsetWidth===284)
-          && document.querySelector('.remote-power').textContent.trim()==='已开启';
+          && !!document.querySelector('.remote-power[data-enabled="true"] .icon-halo');
     }""")
     assert page.locator('.remote-qr-card').bounding_box()['width'] == 176
     capture('remote-clean')
