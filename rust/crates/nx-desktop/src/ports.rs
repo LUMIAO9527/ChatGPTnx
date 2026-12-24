@@ -654,6 +654,13 @@ impl CodexArch {
             Self::Arm64 => "aarch64-pc-windows-msvc",
         }
     }
+
+    fn machine(self) -> u16 {
+        match self {
+            Self::X64 => 0x8664,
+            Self::Arm64 => 0xaa64,
+        }
+    }
 }
 
 fn locate_codex_on_path() -> Result<PathBuf, PortError> {
@@ -668,7 +675,7 @@ fn locate_codex_in_path(path: Option<&OsStr>, arch: CodexArch) -> Result<PathBuf
     // A native executable directly on PATH always beats any npm shim.
     for directory in &directories {
         let candidate = directory.join("codex.exe");
-        if candidate.is_file() {
+        if crate::codex_fetch::valid_executable(&candidate, arch.machine()) {
             return Ok(candidate);
         }
     }
@@ -714,7 +721,9 @@ fn locate_codex_from_shim(shim: &Path, arch: CodexArch) -> Option<PathBuf> {
         let Some(name) = candidate.file_name().and_then(|value| value.to_str()) else {
             continue;
         };
-        if name.eq_ignore_ascii_case("codex.exe") && candidate.is_file() {
+        if name.eq_ignore_ascii_case("codex.exe")
+            && crate::codex_fetch::valid_executable(&candidate, arch.machine())
+        {
             return Some(candidate);
         } else if name.eq_ignore_ascii_case("codex.js") && candidate.is_file() {
             let package = candidate.parent()?.parent()?;
@@ -819,7 +828,48 @@ fn resolve_shim_token(token: &str, directory: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         path = directory.join(path);
     }
+    if !shim_target_allowed(&path, directory) {
+        return None;
+    }
     Some(path)
+}
+
+fn normalized_absolute(path: &Path) -> Option<PathBuf> {
+    let absolute = std::path::absolute(path).ok()?;
+    let mut result = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => result.push(prefix.as_os_str()),
+            std::path::Component::RootDir => result.push(component.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !result.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::Normal(part) => result.push(part),
+        }
+    }
+    Some(result)
+}
+
+fn shim_target_allowed(path: &Path, directory: &Path) -> bool {
+    let Some(directory_abs) = normalized_absolute(directory) else {
+        return false;
+    };
+    let Some(path_abs) = normalized_absolute(path) else {
+        return false;
+    };
+    if !path_abs.starts_with(&directory_abs) {
+        return false;
+    }
+    if let (Ok(real_directory), Ok(real_target)) = (
+        std::fs::canonicalize(directory),
+        std::fs::canonicalize(&path_abs),
+    ) {
+        return real_target.starts_with(real_directory);
+    }
+    true
 }
 
 fn locate_npm_codex_in(package: &Path, arch: CodexArch) -> Option<PathBuf> {
@@ -847,7 +897,10 @@ fn locate_npm_codex_in(package: &Path, arch: CodexArch) -> Option<PathBuf> {
                 .join("bin")
                 .join("codex.exe"),
         ];
-        if let Some(found) = candidates.into_iter().find(|path| path.is_file()) {
+        if let Some(found) = candidates
+            .into_iter()
+            .find(|path| crate::codex_fetch::valid_executable(path, candidate_arch.machine()))
+        {
             return Some(found);
         }
     }
@@ -2008,6 +2061,22 @@ mod tests {
         fs::write(path, b"fixture").unwrap();
     }
 
+    fn write_executable(path: &Path, arch: CodexArch) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut bytes = vec![0u8; 512];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[60..64].copy_from_slice(&64u32.to_le_bytes());
+        bytes[64..68].copy_from_slice(b"PE\0\0");
+        bytes[68..70].copy_from_slice(&arch.machine().to_le_bytes());
+        bytes[70..72].copy_from_slice(&1u16.to_le_bytes());
+        bytes[84..86].copy_from_slice(&112u16.to_le_bytes());
+        bytes[86..88].copy_from_slice(&0x0002u16.to_le_bytes());
+        bytes[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
+        fs::write(path, bytes).unwrap();
+    }
+
     fn write_shim(path: &Path, text: &str) {
         fs::write(path, text).unwrap();
     }
@@ -2024,7 +2093,7 @@ mod tests {
             .join(arch.target())
             .join("bin")
             .join("codex.exe");
-        write_file(&executable);
+        write_executable(&executable, arch);
         executable
     }
 
@@ -2044,7 +2113,7 @@ mod tests {
         let shimmed = add_native_package(&npm, CodexArch::X64);
         assert!(shimmed.is_file());
         let expected = direct.join("codex.exe");
-        write_file(&expected);
+        write_executable(&expected, CodexArch::X64);
 
         let path = joined_path(&[&npm, &direct]);
         assert_eq!(
@@ -2109,7 +2178,7 @@ mod tests {
         let fixture = CodexPathFixture::new();
         let npm = fixture.dir("npm");
         let expected = npm.join("vendor").join("codex.exe");
-        write_file(&expected);
+        write_executable(&expected, CodexArch::X64);
         write_shim(&npm.join("codex.cmd"), "\"%~dp0vendor\\codex.exe\" %*\r\n");
 
         let path = joined_path(&[&npm]);
@@ -2136,5 +2205,76 @@ mod tests {
             PortError::Invalid(message) => assert!(message.contains("codex.exe")),
             other => panic!("expected invalid codex error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn locate_codex_on_path_rejects_shim_targets_outside_the_shim_directory() {
+        let fixture = CodexPathFixture::new();
+        let npm = fixture.dir("npm");
+        let outside = fixture.dir("outside");
+        let escaped = outside.join("codex.exe");
+        write_executable(&escaped, CodexArch::X64);
+        write_shim(
+            &npm.join("codex.cmd"),
+            "\"%~dp0..\\outside\\codex.exe\" %*\r\n",
+        );
+        let path = joined_path(&[&npm]);
+        assert!(
+            locate_codex_in_path(Some(&path), CodexArch::X64).is_err(),
+            "a shim may not escape to a sibling directory"
+        );
+
+        write_shim(
+            &npm.join("codex.cmd"),
+            &format!("\"{}\" %*\r\n", escaped.display()),
+        );
+        assert!(
+            locate_codex_in_path(Some(&path), CodexArch::X64).is_err(),
+            "a shim may not reference an absolute executable outside its directory"
+        );
+
+        let escaped_js = outside.join("codex.js");
+        write_file(&escaped_js);
+        write_shim(
+            &npm.join("codex.cmd"),
+            "\"%~dp0..\\outside\\codex.js\" %*\r\n",
+        );
+        assert!(
+            locate_codex_in_path(Some(&path), CodexArch::X64).is_err(),
+            "a shim may not reference a script outside its directory"
+        );
+    }
+
+    #[test]
+    fn locate_codex_on_path_ignores_non_pe_and_wrong_arch_candidates() {
+        let fixture = CodexPathFixture::new();
+        let bad_direct = fixture.dir("bad-direct");
+        write_file(&bad_direct.join("codex.exe"));
+        let wrong_arch_direct = fixture.dir("wrong-arch-direct");
+        write_executable(&wrong_arch_direct.join("codex.exe"), CodexArch::Arm64);
+        let npm = fixture.dir("npm");
+        write_shim(
+            &npm.join("codex.cmd"),
+            "@ECHO off\r\n\"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n",
+        );
+        write_file(&npm.join("node_modules/@openai/codex/bin/codex.js"));
+        let expected = add_native_package(&npm, CodexArch::X64);
+        let path = joined_path(&[&bad_direct, &wrong_arch_direct, &npm]);
+        assert_eq!(
+            locate_codex_in_path(Some(&path), CodexArch::X64).unwrap(),
+            expected
+        );
+
+        let shim_only = fixture.dir("shim-only");
+        write_shim(
+            &shim_only.join("codex.cmd"),
+            "\"%~dp0vendor\\codex.exe\" %*\r\n",
+        );
+        write_file(&shim_only.join("vendor").join("codex.exe"));
+        let path = joined_path(&[&shim_only]);
+        assert!(
+            locate_codex_in_path(Some(&path), CodexArch::X64).is_err(),
+            "non-PE files must never be launched"
+        );
     }
 }

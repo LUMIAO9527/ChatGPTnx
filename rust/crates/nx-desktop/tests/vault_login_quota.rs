@@ -3358,12 +3358,20 @@ impl nx_desktop::updater::ReleaseSource for CodexReleaseSource {
 const CODEX_TAR_GZ_HEX: &str = "1f8b080090a92c6b02ffedcdb10ac23010c6f1b36b5fc21788b42406471747c1b98b4892c1415b8cda3c81cf6d6817751475f1ff83e33b3e38ceb53e249516766b8dea9ceaf747dff6511de2d5cd420af20155668d19327bcdfa611ffb5acfb59669253f7089e7dd29bf97ffb46edebf5de6d9ac44fc6df2d4775248590800000000000000000000000000e08bee0a12a19300280000";
 
 fn codex_release_source(gate: Option<Arc<(Mutex<bool>, Condvar)>>) -> Arc<CodexReleaseSource> {
+    codex_release_source_with_digest(gate, None)
+}
+
+fn codex_release_source_with_digest(
+    gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+    digest_override: Option<String>,
+) -> Arc<CodexReleaseSource> {
     let asset: Vec<u8> = (0..CODEX_TAR_GZ_HEX.len())
         .step_by(2)
         .map(|index| u8::from_str_radix(&CODEX_TAR_GZ_HEX[index..index + 2], 16).unwrap())
         .collect();
     let name = "codex-x86_64-pc-windows-msvc.exe.tar.gz";
-    let digest = nx_vault::sha256::digest_hex(&asset);
+    let digest = digest_override
+        .unwrap_or_else(|| format!("sha256:{}", nx_vault::sha256::digest_hex(&asset)));
     let metadata = Json::object([
         ("tag_name", Json::from("rust-v0.1.0")),
         (
@@ -3377,7 +3385,7 @@ fn codex_release_source(gate: Option<Arc<(Mutex<bool>, Condvar)>>) -> Arc<CodexR
                         "https://github.com/openai/codex/releases/download/rust-v0.1.0/{name}"
                     )),
                 ),
-                ("digest", Json::from(format!("sha256:{digest}"))),
+                ("digest", Json::from(digest)),
             ])]),
         ),
     ])
@@ -3477,4 +3485,94 @@ fn service_missing_codex_returns_structured_status_or_downloads_official_compone
         .any(|url| url.contains("codex-x86_64-pc-windows-msvc.exe.tar.gz")));
     let cancel = service.add_cancel();
     assert_eq!(cancel.bool_at("accepted"), Some(true));
+}
+
+#[test]
+fn service_cancel_during_download_prevents_publish_and_login_start() {
+    let dir = TestDir::new("codex-download-cancel");
+    let (store, _raw) = setup_store(&dir, "a@example.com", "ws-a", true, "a");
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let source = codex_release_source(Some(gate.clone()));
+    let mut process = FakeCodexProcess::new(login_script(
+        "login-cancel",
+        "https://auth.openai.com/oauth/authorize?x=1",
+        "login-cancel",
+        true,
+    ));
+    process.codex = Err(PortError::Invalid(
+        "未找到原生 codex.exe（不支持 .cmd 回退）".to_owned(),
+    ));
+    let launches = process.launches.clone();
+    let mut service = Service::with_ports(login_ports(process, FakeClock::new(1_700_000_000)))
+        .with_store(store.clone())
+        .with_codex_source(source);
+    let started = service.add_start(&[Json::Null, Json::Bool(false), Json::Bool(true)]);
+    assert_eq!(started.bool_at("accepted"), Some(true));
+    let cancel = service.add_cancel();
+    assert_eq!(cancel.bool_at("ok"), Some(true));
+    assert_eq!(cancel.bool_at("accepted"), Some(true));
+    set_flag(&gate);
+    let mut settled = None;
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(25));
+        let data = service.get_data(false);
+        if data.get("login") == Some(&Json::Null) {
+            settled = Some(data);
+            break;
+        }
+    }
+    let data = settled.expect("cancelled download must settle");
+    let error = data.get("last_error").expect("last_error");
+    assert_eq!(error.str_at("error_code"), Some("codex_download_cancelled"));
+    assert!(!store.data_dir().join("codex").join("codex.exe").exists());
+    assert!(launches.lock().unwrap().is_empty());
+}
+
+#[test]
+fn new_download_failure_replaces_stale_desktop_fallback_error() {
+    let dir = TestDir::new("codex-download-error-shadow");
+    let (store, _raw) = setup_store(&dir, "a@example.com", "ws-a", true, "a");
+    let source = codex_release_source_with_digest(None, Some(format!("sha256:{}", "0".repeat(64))));
+    let mut service = Service::with_ports(login_ports(
+        FakeCodexProcess::missing_codex(),
+        FakeClock::new(1_700_000_000),
+    ))
+    .with_store(store.clone())
+    .with_codex_source(source);
+    let fallback = service.add_start(&[
+        Json::Null,
+        Json::Bool(false),
+        Json::Bool(false),
+        Json::Bool(true),
+    ]);
+    assert_eq!(fallback.bool_at("ok"), Some(false));
+    let stale = service.get_data(false);
+    assert_eq!(
+        stale
+            .get("last_error")
+            .and_then(|error| error.str_at("error_code")),
+        Some("desktop_login")
+    );
+    let download = service.add_start(&[Json::Null, Json::Bool(false), Json::Bool(true)]);
+    assert_eq!(download.bool_at("accepted"), Some(true));
+    let mut failed = None;
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(25));
+        let data = service.get_data(false);
+        if data.get("login") == Some(&Json::Null)
+            && data
+                .get("last_error")
+                .and_then(|error| error.str_at("error_code"))
+                == Some("codex_download")
+        {
+            failed = Some(data);
+            break;
+        }
+    }
+    let data = failed.expect("new download error must be visible");
+    let error = data.get("last_error").expect("last_error");
+    assert_eq!(error.str_at("error_code"), Some("codex_download"));
+    assert!(error
+        .str_at("error")
+        .is_some_and(|message| message.contains("SHA-256")));
 }

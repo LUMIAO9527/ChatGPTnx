@@ -480,6 +480,7 @@ struct CodexDownloadJob {
         std::sync::mpsc::Receiver<std::result::Result<std::path::PathBuf, codex_fetch::FetchError>>,
     cancel: Arc<AtomicBool>,
     committed: Arc<AtomicBool>,
+    commit_lock: Arc<std::sync::Mutex<()>>,
     kind: LoginKind,
 }
 
@@ -2909,6 +2910,7 @@ impl Service {
         let Some(store) = self.store.clone() else {
             return Self::login_unavailable();
         };
+        self.extra.error = None;
         *self.download_error.borrow_mut() = None;
         let available = login::locate_codex(&*self.ports.process, store.data_dir()).is_ok();
         if !available && !download {
@@ -2976,6 +2978,7 @@ impl Service {
         let Some(store) = self.store.clone() else {
             return Self::login_unavailable();
         };
+        self.extra.error = None;
         *self.download_error.borrow_mut() = None;
         let existing = store
             .read_accounts()
@@ -3039,6 +3042,7 @@ impl Service {
     fn finish_prepared_start(&mut self, kind: LoginKind, flow: LoginFlow, blur: BlurLease) -> Json {
         let id = flow.id().to_owned();
         self.login_result = None;
+        self.extra.error = None;
         *self.login_progress.borrow_mut() = Some(Json::object([
             ("kind", Json::from(kind.as_str())),
             ("status", Json::from("waiting")),
@@ -3059,24 +3063,32 @@ impl Service {
         let Some(store) = self.store.clone() else {
             return Self::login_unavailable();
         };
+        self.extra.error = None;
         flow.set_downloading(true);
         let id = flow.id().to_owned();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = flow.cancel_flag().shared_atomic();
         let committed = Arc::new(AtomicBool::new(false));
+        let commit_lock = flow.commit_lock_handle();
         let (sender, receiver) = std::sync::mpsc::channel();
         let source = self.codex_source.clone();
         let data_dir = store.data_dir().to_path_buf();
         let cancel_flag = cancel.clone();
         let committed_flag = committed.clone();
+        let worker_lock = commit_lock.clone();
         let spawned = std::thread::Builder::new()
             .name("nx-codex-download".into())
             .spawn(move || {
+                let gate = codex_fetch::DownloadCommit {
+                    lock: &worker_lock,
+                    cancel: &cancel_flag,
+                    committed: &committed_flag,
+                };
                 let result = codex_fetch::download_codex_with_commit(
                     &data_dir,
                     source.as_ref(),
                     &cancel_flag,
                     codex_fetch::CodexArch::current(),
-                    Some(&committed_flag),
+                    Some(&gate),
                 );
                 let _ = sender.send(result);
             });
@@ -3100,6 +3112,7 @@ impl Service {
             receiver,
             cancel,
             committed,
+            commit_lock,
             kind,
         });
         *self.download_error.borrow_mut() = None;
@@ -3135,9 +3148,8 @@ impl Service {
             return;
         };
         let committed = job.committed.load(Ordering::SeqCst);
-        let cancelled = job.cancel.load(Ordering::Acquire);
         match result {
-            Ok(_) if committed || !cancelled => {
+            Ok(_) if committed => {
                 let Some(mut flow) = self.login_flow.borrow_mut().take() else {
                     return;
                 };
@@ -3664,13 +3676,25 @@ impl Service {
             }
         };
         if flow.is_downloading() {
-            let committed = self
+            let job_parts = self
                 .codex_download
                 .borrow()
                 .as_ref()
                 .filter(|job| job.kind == kind)
-                .is_some_and(|job| job.committed.load(Ordering::SeqCst));
-            if committed {
+                .map(|job| {
+                    (
+                        job.cancel.clone(),
+                        job.committed.clone(),
+                        job.commit_lock.clone(),
+                    )
+                });
+            let accepted = if let Some((job_cancel, committed_flag, commit_lock)) = job_parts {
+                codex_fetch::cancel_download(&commit_lock, &job_cancel, &committed_flag)
+            } else {
+                flow.cancel_flag().cancel();
+                true
+            };
+            if !accepted {
                 *self.login_flow.borrow_mut() = Some(flow);
                 return Json::object([
                     ("ok", Json::Bool(true)),
@@ -3678,15 +3702,6 @@ impl Service {
                     ("download_committed", Json::Bool(true)),
                     ("message", Json::from("官方登录组件已安装")),
                 ]);
-            }
-            flow.cancel_flag().cancel();
-            if let Some(job) = self
-                .codex_download
-                .borrow()
-                .as_ref()
-                .filter(|job| job.kind == kind)
-            {
-                job.cancel.store(true, Ordering::SeqCst);
             }
             *self.login_progress.borrow_mut() = Some(Json::object([
                 ("kind", Json::from(kind.as_str())),

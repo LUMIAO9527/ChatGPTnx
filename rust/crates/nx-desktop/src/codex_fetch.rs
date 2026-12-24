@@ -113,6 +113,27 @@ pub(crate) struct Asset {
     pub suffix: String,
 }
 
+pub(crate) struct DownloadCommit<'a> {
+    pub lock: &'a std::sync::Mutex<()>,
+    pub cancel: &'a AtomicBool,
+    pub committed: &'a AtomicBool,
+}
+
+/// Serialize cancellation with the publish critical section. Returns false
+/// when the download already committed, so cancellation must be refused.
+pub(crate) fn cancel_download(
+    lock: &std::sync::Mutex<()>,
+    cancel: &AtomicBool,
+    committed: &AtomicBool,
+) -> bool {
+    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if committed.load(Ordering::SeqCst) {
+        return false;
+    }
+    cancel.store(true, Ordering::SeqCst);
+    true
+}
+
 struct StageGuard(PathBuf);
 
 impl Drop for StageGuard {
@@ -686,7 +707,7 @@ fn download_inner(
     cancel: &AtomicBool,
     arch: CodexArch,
     deadline: Instant,
-    committed: Option<&AtomicBool>,
+    commit: Option<&DownloadCommit<'_>>,
 ) -> Result<PathBuf, FetchError> {
     check_cancel(deadline, cancel)?;
     let destination = atomic::assert_safe_path(&data_dir.join("codex").join("codex.exe"))
@@ -717,11 +738,22 @@ fn download_inner(
     if !valid_executable(&target, arch.machine()) {
         return Err(FetchError::new("组件无有效程序，请重新下载"));
     }
-    check_cancel(deadline, cancel)?;
-    fs::rename(&target, &destination)
-        .map_err(|_| FetchError::new("无法保存组件，请检查空间和权限"))?;
-    if let Some(flag) = committed {
-        flag.store(true, Ordering::SeqCst);
+    if let Some(gate) = commit {
+        let _guard = gate
+            .lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cancel.load(Ordering::Acquire) || gate.cancel.load(Ordering::Acquire) {
+            return Err(FetchError::cancelled());
+        }
+        check_cancel(deadline, cancel)?;
+        fs::rename(&target, &destination)
+            .map_err(|_| FetchError::new("无法保存组件，请检查空间和权限"))?;
+        gate.committed.store(true, Ordering::SeqCst);
+    } else {
+        check_cancel(deadline, cancel)?;
+        fs::rename(&target, &destination)
+            .map_err(|_| FetchError::new("无法保存组件，请检查空间和权限"))?;
     }
     Ok(destination)
 }
@@ -741,10 +773,10 @@ pub(crate) fn download_codex_with_commit(
     source: &dyn ReleaseSource,
     cancel: &AtomicBool,
     arch: CodexArch,
-    committed: Option<&AtomicBool>,
+    commit: Option<&DownloadCommit<'_>>,
 ) -> Result<PathBuf, FetchError> {
     let deadline = Instant::now() + Duration::from_secs(TRANSFER_SECONDS);
-    download_inner(data_dir, source, cancel, arch, deadline, committed)
+    download_inner(data_dir, source, cancel, arch, deadline, commit)
 }
 
 #[cfg(test)]
@@ -752,7 +784,8 @@ mod tests {
     use super::*;
     use crate::ports::HttpResponse;
     use std::collections::VecDeque;
-    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
 
     const TAR_GZ_HEX: &str = "1f8b080090a92c6b02ffedcdb10ac23010c6f1b36b5fc21788b42406471747c1b98b4892c1415b8cda3c81cf6d6817751475f1ff83e33b3e38ceb53e249516766b8dea9ceaf747dff6511de2d5cd420af20155668d19327bcdfa611ffb5acfb59669253f7089e7dd29bf97ffb46edebf5de6d9ac44fc6df2d4775248590800000000000000000000000000e08bee0a12a19300280000";
     const ZIP_HEX: &str = "504b03041400000008007669985d699d8b2c1e0000000002000020000000636f6465782d7838365f36342d70632d77696e646f77732d6d7376632e657865f38d62201b380071802b03434a1b238a78010313033713f9e68e02fa0100504b010214001400000008007669985d699d8b2c1e00000000020000200000000000000000000000800100000000636f6465782d7838365f36342d70632d77696e646f77732d6d7376632e657865504b050600000000010001004e0000005c0000000000";
@@ -1147,5 +1180,128 @@ mod tests {
         output.extend_from_slice(&central_offset.to_le_bytes());
         output.extend_from_slice(&0u16.to_le_bytes());
         output
+    }
+
+    fn wait_for_staging_executable(data_dir: &Path) -> bool {
+        let parent = data_dir.join("codex");
+        for _ in 0..200 {
+            if let Ok(entries) = fs::read_dir(&parent) {
+                for entry in entries.flatten() {
+                    if entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".download-")
+                        && entry.path().join("codex.exe").is_file()
+                    {
+                        return true;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn publish_and_cancel_share_one_critical_section() {
+        let dir = data_dir("commit-race");
+        let body = decode_hex(TAR_GZ_HEX);
+        let source = Arc::new(source_for(".tar.gz", &body, None));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let committed = Arc::new(AtomicBool::new(false));
+        let lock = Arc::new(Mutex::new(()));
+        let guard = lock.lock().unwrap();
+        let worker = {
+            let dir = dir.clone();
+            let source = source.clone();
+            let cancel = cancel.clone();
+            let committed = committed.clone();
+            let lock = lock.clone();
+            std::thread::spawn(move || {
+                let gate = DownloadCommit {
+                    lock: &lock,
+                    cancel: &cancel,
+                    committed: &committed,
+                };
+                download_codex_with_commit(
+                    &dir,
+                    source.as_ref(),
+                    &cancel,
+                    CodexArch::X64,
+                    Some(&gate),
+                )
+            })
+        };
+        assert!(
+            wait_for_staging_executable(&dir),
+            "worker must finish staged extraction before publication"
+        );
+        assert!(!committed.load(Ordering::SeqCst));
+        cancel.store(true, Ordering::SeqCst);
+        drop(guard);
+        let error = worker
+            .join()
+            .unwrap()
+            .expect_err("accepted cancel must prevent publication");
+        assert_eq!(error.code, "codex_download_cancelled");
+        assert!(!committed.load(Ordering::SeqCst));
+        assert!(!dir.join("codex").join("codex.exe").exists());
+        let entries: Vec<_> = fs::read_dir(dir.join("codex"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(entries.is_empty(), "staging must be removed");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancel_helper_refuses_after_commit_and_accepts_before() {
+        let lock = Mutex::new(());
+        let cancel = AtomicBool::new(false);
+        let committed = AtomicBool::new(false);
+        assert!(cancel_download(&lock, &cancel, &committed));
+        assert!(cancel.load(Ordering::SeqCst));
+
+        let cancel = AtomicBool::new(false);
+        let committed = AtomicBool::new(true);
+        assert!(!cancel_download(&lock, &cancel, &committed));
+        assert!(!cancel.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn commit_gate_publishes_and_marks_committed() {
+        let dir = data_dir("commit-ok");
+        let body = decode_hex(TAR_GZ_HEX);
+        let source = Arc::new(source_for(".tar.gz", &body, None));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let committed = Arc::new(AtomicBool::new(false));
+        let lock = Arc::new(Mutex::new(()));
+        let worker = {
+            let dir = dir.clone();
+            let source = source.clone();
+            let cancel = cancel.clone();
+            let committed = committed.clone();
+            let lock = lock.clone();
+            std::thread::spawn(move || {
+                let gate = DownloadCommit {
+                    lock: &lock,
+                    cancel: &cancel,
+                    committed: &committed,
+                };
+                download_codex_with_commit(
+                    &dir,
+                    source.as_ref(),
+                    &cancel,
+                    CodexArch::X64,
+                    Some(&gate),
+                )
+            })
+        };
+        let destination = worker.join().unwrap().expect("committed download");
+        assert!(committed.load(Ordering::SeqCst));
+        assert_eq!(fs::read(destination).unwrap(), exe_bytes());
+        assert!(!cancel_download(&lock, &cancel, &committed));
+        assert!(!cancel.load(Ordering::SeqCst));
+        let _ = fs::remove_dir_all(dir);
     }
 }

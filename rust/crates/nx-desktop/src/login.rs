@@ -130,6 +130,10 @@ impl CancelFlag {
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::SeqCst)
     }
+
+    pub(crate) fn shared_atomic(&self) -> Arc<AtomicBool> {
+        self.flag.clone()
+    }
 }
 
 /// Cancellation handle that serializes against the commit critical section.
@@ -445,6 +449,10 @@ impl LoginFlow {
 
     pub fn cancel_flag(&self) -> CancelFlag {
         self.cancel.clone()
+    }
+
+    pub(crate) fn commit_lock_handle(&self) -> Arc<Mutex<()>> {
+        self.commit_lock.clone()
     }
 
     pub fn cancel_handle(&self) -> LoginCancel {
