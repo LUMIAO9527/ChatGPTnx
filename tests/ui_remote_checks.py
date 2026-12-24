@@ -649,7 +649,7 @@ CASES = [
         && Math.abs(document.querySelector('.remote-bar').getBoundingClientRect().width
           -document.querySelector('.remote-routes').getBoundingClientRect().width)<.5;
     }'''),
-    ('remote/optical-card-and-power', 'open=remote&case=remote-pairing', r'''async () => {
+    ('remote/optical-card-and-power', 'open=remote&case=remote-pairing&private=manual', r'''async () => {
       const card=document.querySelector('.remote-qr-card'), style=getComputedStyle(card);
       const scan=card.querySelector('.remote-qr-slot');
       return !!scan && getComputedStyle(scan).backgroundColor==='rgb(255, 255, 255)'
