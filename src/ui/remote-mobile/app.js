@@ -78,14 +78,14 @@ async function api(path,data,signal){
 }
 async function fetchApi(path,data,signal){
   if(relay){
-    const epoch=generation;
-    if(session&&online&&['status','resume/toggle'].includes(path)){
-      const local=directRequest(path,data,session.csrf);
+    const epoch=generation, bound=session;
+    if(bound&&online&&['status','resume/toggle'].includes(path)){
+      const local=directRequest(path,data,bound.csrf);
       if(local)return local;
     }
-    const challenge=data&&path!=='pair'?(await request('session',undefined,undefined,undefined,signal)).challenge:null;
-    if(challenge&&(epoch!==generation||!online))throw Error('已断开连接');
-    return request(path,data,session?.csrf,challenge,signal);
+    return request(path,data,{csrf:bound?.csrf,signal,validate:()=>{
+      if(epoch!==generation||session!==bound||!online||!bound?.write)throw Error('已断开连接');
+    }});
   }
   const r=await fetch('/v2/'+path,{redirect:'error',cache:'no-store',method:data?'POST':'GET',signal,
     headers:data?{'Content-Type':'application/json','X-NX-CSRF':session?.csrf||''}:{},body:data?JSON.stringify(data):undefined});

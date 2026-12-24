@@ -84,7 +84,7 @@ export async function recoverSavedRoute() {
   if (!path) return null;
   const previous = grant(path, store.get('nx-key:' + location.origin + path));
   try {
-    await lockedRequest(previous, 'session', undefined, undefined, undefined, route[2]);
+    await sessionRequest(previous, {replacement:route[2]});
     return path;
   } catch (error) {
     if (error.unpaired || error.terminal) return null;
@@ -117,17 +117,67 @@ async function crypt(purpose, seq, data, op, salt, credentials = active) {
   else bigEndian(new DataView(iv.buffer), 4, seq);
   return crypto.subtle[op]({ name: 'AES-GCM', iv, additionalData }, k, data);
 }
-export async function request(path, data, csrf, challenge, signal) {
-  if (!active) throw authorizationError({authorization:'missing'}, path);
-  return lockedRequest(active, path, data, csrf, challenge, undefined, signal);
+const queues = new Map();
+function withLock(name, signal, action) {
+  const abortError = () => signal?.reason ?? new DOMException('Aborted','AbortError');
+  const enter = () => {
+    if (signal?.aborted) throw abortError();
+    return action();
+  };
+  if (signal?.aborted) return Promise.reject(abortError());
+  if (navigator.locks) return navigator.locks.request(name, signal ? {signal} : {}, enter);
+
+  // Keep the same ordering within this page on browsers without Web Locks.
+  let stopWaiting;
+  const previous = queues.get(name) ?? Promise.resolve();
+  const result = previous.then(() => {
+    stopWaiting?.();
+    return enter();
+  });
+  const tail = result.catch(() => {});
+  queues.set(name, tail);
+  tail.then(() => { if (queues.get(name) === tail) queues.delete(name); });
+  if (!signal) return result;
+  return new Promise((resolve,reject) => {
+    const abort = () => reject(abortError());
+    stopWaiting = () => signal.removeEventListener('abort', abort);
+    signal.addEventListener('abort', abort, {once:true});
+    result.then(resolve,reject);
+  });
 }
-function lockedRequest(credentials, path, data, csrf, challenge, replacement, signal) {
-  const send = () => sendRequest(credentials, path, data, csrf, challenge, replacement, signal);
-  if(navigator.locks)
-    return navigator.locks.request('nx-request:'+credentials.path,send);
-  return send();
+function withChallengeLock(credentials, signal, action) {
+  return withLock('nx-write:'+credentials.path, signal, action);
 }
-async function sendRequest(credentials, path, data, csrf, challenge, replacement, signal) {
+function sessionRequest(credentials, options = {}) {
+  // Session reads also replace the desktop's single pending write challenge.
+  return withChallengeLock(credentials, options.signal, () =>
+    lockedRequest(credentials, 'session', undefined, options));
+}
+export async function request(path, data, {csrf, signal, validate} = {}) {
+  const credentials = active;
+  if (!credentials) throw authorizationError({authorization:'missing'}, path);
+  if (path === 'session') return sessionRequest(credentials, {signal});
+  if (!data || path === 'pair') return lockedRequest(credentials, path, data, {csrf, signal});
+
+  const check = () => {
+    if (credentials !== active) throw Error('已断开连接');
+    validate?.();
+  };
+  return withChallengeLock(credentials, signal, async () => {
+    check();
+    const {challenge} = await lockedRequest(credentials, 'session', undefined, {signal});
+    return lockedRequest(credentials, path, data, {csrf, challenge, signal, check});
+  });
+}
+function lockedRequest(credentials, path, data, options) {
+  // The wire lock orders sequence numbers per HTTP exchange. Status reads
+  // may run between the two exchanges without taking the challenge lock.
+  return withLock('nx-request:'+credentials.path, options.signal, () => {
+    options.check?.();
+    return sendRequest(credentials, path, data, options);
+  });
+}
+async function sendRequest(credentials, path, data, {csrf, challenge, replacement, signal}) {
   if (signal?.aborted) throw new DOMException('Aborted','AbortError');
   if (credentials.revoked) throw authorizationError({authorization:'ended'}, path);
   const {base, key} = credentials;
