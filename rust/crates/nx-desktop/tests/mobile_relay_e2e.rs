@@ -636,12 +636,18 @@ fn http_pair_status_revision_and_write_routes() {
     let refresh_path = "/v2/providers/refresh";
     let refresh_body = r#"{"providerId":"0123456789abcdef0123456789abcdef"}"#;
     let unauthorized = post(refresh_path, &cookie, refresh_body);
-    assert_eq!(request(&mut state, &mut desktop, &unauthorized, 110).code, 403);
+    assert_eq!(
+        request(&mut state, &mut desktop, &unauthorized, 110).code,
+        403
+    );
     let invalid = post(refresh_path, &auth, r#"{"providerId":"wrong"}"#);
     assert_eq!(request(&mut state, &mut desktop, &invalid, 110).code, 400);
     assert_eq!(desktop.provider_refreshes, 0);
     let refresh = post(refresh_path, &auth, refresh_body);
-    assert_eq!(data(&request(&mut state, &mut desktop, &refresh, 110)).bool_at("ok"), Some(true));
+    assert_eq!(
+        data(&request(&mut state, &mut desktop, &refresh, 110)).bool_at("ok"),
+        Some(true)
+    );
     assert_eq!(desktop.provider_refreshes, 1);
     let switch = |revision, request_id| {
         post(
@@ -1043,6 +1049,7 @@ mod relay {
             env("NX_FIXTURE_TLS").parse::<u16>().unwrap()
         );
         let host = encode(&[11; 16]);
+        let rescan = std::env::var("NX_FIXTURE_RESCAN").ok();
         let mut state = appliance();
         state.load_devices(&root, 101).unwrap();
         let mut desktop = FixtureDesktop::default();
@@ -1086,9 +1093,90 @@ mod relay {
                 if let Some(row) = state.pending(101).as_array().unwrap().first() {
                     assert!(state.decide(row.str_at("id").unwrap(), true, true, 101));
                 }
+                if let Some(reason) = rescan.as_deref().filter(|_| root.join("rescan").is_file()) {
+                    fs::remove_file(root.join("rescan")).unwrap();
+                    if reason != "active" {
+                        revoke_fixture_device(&mut state);
+                        let old = encode(&[31; 16]);
+                        let record = if reason == "expired" {
+                            Json::Array(vec!["bind".into(), old.into(), Json::Int(1)])
+                        } else {
+                            Json::Array(vec!["unbind".into(), old.into()])
+                        };
+                        wire.send(&record).unwrap();
+                    }
+                    let name = encode(&[32; 16]);
+                    let next = Slot::new(&origin, &host, &name, [43; 32], [54; 32]).unwrap();
+                    wire.send(&client.bind(next, 120).unwrap()).unwrap();
+                    let ticket = state.issue(Mode::Relay, &origin, Some(name), 101).unwrap();
+                    println!("fixture-rescan {ticket}");
+                }
             }
         }
         assert!(connected);
+    }
+
+    fn revoke_fixture_device(state: &mut Mobile) {
+        let rows = state.devices(101);
+        let [row] = rows.as_array().unwrap() else {
+            panic!("expected one paired fixture device");
+        };
+        assert!(state.revoke(row.str_at("id").unwrap()));
+    }
+
+    #[test]
+    #[ignore = "requires the loopback Chrome rescan fixture"]
+    fn browser_direct_host() {
+        let root = PathBuf::from(std::env::var("NX_FIXTURE_ROOT").unwrap());
+        assert!(root.join("fixture-only").is_file());
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let mut state = appliance();
+        let mut desktop = FixtureDesktop::default();
+        let ticket = state.issue(Mode::Wifi, &origin, None, 101).unwrap();
+        println!("fixture-origin {origin}");
+        println!("fixture-ticket {ticket}");
+        let end = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < end {
+            if root.join("rescan").is_file() {
+                fs::remove_file(root.join("rescan")).unwrap();
+                revoke_fixture_device(&mut state);
+                let next = state.issue(Mode::Wifi, &origin, None, 101).unwrap();
+                println!("fixture-rescan {next}");
+            }
+            match listener.accept() {
+                Ok((mut stream, peer)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_millis(500)))
+                        .unwrap();
+                    let Ok(req) = Request::read(&mut stream) else {
+                        continue;
+                    };
+                    let response = handle(
+                        &mut state,
+                        &mut desktop,
+                        &req,
+                        Direct {
+                            mode: Mode::Wifi,
+                            origin: &origin,
+                            peer: &peer.ip().to_string(),
+                        },
+                        101,
+                    );
+                    if let Some(row) = state.pending(101).as_array().unwrap().first() {
+                        assert!(state.decide(row.str_at("id").unwrap(), true, true, 101));
+                    }
+                    std::thread::spawn(move || {
+                        let _ = response.serve(stream, Mode::Wifi);
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
     }
 
     #[test]

@@ -48,7 +48,7 @@ def fixture(browser, *, fault=None, init='', replies=None):
             route.fulfill(status=status, json=body, headers={'X-NX': '2'})
         elif path.endswith('/v2/pair'):
             calls.append(('pair', path))
-            route.fulfill(status=400)
+            route.fulfill(status=403, json={'authorization': 'ended'}, headers={'X-NX': '2'})
         elif path.startswith('/assets/'):
             name = path.rsplit('/', 1)[1]
             if fault == 'conflict' and name == 'app.js':
@@ -103,7 +103,7 @@ def main():
             """)
             page.goto(ORIGIN + SCAN + '#pair=fixture&k=' + KEY)
             expect(page.locator('#bootState')).to_have_text('等待电脑' if status == 503 else '网络中断')
-            page.wait_for_function('location.pathname === ' + repr(SAVED))
+            assert page.url == ORIGIN + SCAN + '#pair=fixture&k=' + KEY
             assert page.evaluate("(path)=>localStorage.getItem('nx-key:'+location.origin+path)", SAVED) == KEY
             assert calls and all(call == ('session', SAVED + 'v2/session') for call in calls)
             context.close()
@@ -112,7 +112,7 @@ def main():
         page.goto(ORIGIN + '/#pair=fixture')
         expect(page.locator('#bootState')).to_have_text('授权过期或撤销')
         expect(page.locator('#bootRetry')).to_be_enabled()
-        assert calls == [('session', '/v2/session')]
+        assert calls == [('session', '/v2/session'), ('pair', '/v2/pair')]
         context.close()
 
         context, page, calls = fixture(browser, init='window.AbortController=undefined')

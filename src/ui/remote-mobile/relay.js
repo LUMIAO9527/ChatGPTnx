@@ -41,10 +41,9 @@ const store = {
 const keyName = 'nx-key:' + base;
 const lastSlot = 'nx-last-slot';
 const validKey = value => /^[\w-]{43}$/.test(value);
-const savedKey = store.get(keyName);
 const desktopRoute = relay && 'nx-desktop:' + route[1];
 export function savedRoute() {
-  if (!relay || validKey(savedKey)) return null;
+  if (!relay || validKey(store.get(keyName))) return null;
   const previous = store.get(desktopRoute) || store.get(lastSlot);
   const match = /^\/h\/([\w-]{22})\/[\w-]{22}\/$/.exec(previous);
   if (match?.[1] === route[1] && previous !== location.pathname &&
@@ -52,41 +51,60 @@ export function savedRoute() {
   return null;
 }
 const scanKey = new URLSearchParams(location.hash.slice(1)).get('k');
-const key = validKey(savedKey) ? savedKey : validKey(scanKey) ? scanKey : null;
-let revoked = false;
-let master;
+function grant(path, key) {
+  return {path, base: location.origin + path, slot: path.split('/')[3], key};
+}
+const scanGrant = validKey(scanKey) ? grant(location.pathname, scanKey) : null;
+const savedKey = store.get(keyName);
+let active = validKey(savedKey) ? grant(location.pathname, savedKey) : scanGrant;
 export function authorizationError(value, path) {
   const state = value?.authorization;
   if (path === 'session' && state === 'missing')
     return Object.assign(Error('等待配对'), { unpaired: true });
-  if (state === 'ended' && (path === 'session' || path === 'pair'))
+  if (['ended', 'revoked', 'expired'].includes(state) && (path === 'session' || path === 'pair'))
     return Object.assign(Error('授权过期或撤销'), { terminal: true });
   return Object.assign(Error('连接暂时不可用'), { status: 403 });
 }
-function forgetGrant() {
-  revoked = true;
-  if (store.get(keyName) === key) {
-    store.remove(keyName);
+function forgetGrant(credentials) {
+  credentials.revoked = true;
+  const name = 'nx-key:' + credentials.base;
+  if (store.get(name) === credentials.key) {
+    store.remove(name);
     for (const index of [lastSlot, desktopRoute])
-      if (store.get(index) === location.pathname) store.remove(index);
+      if (store.get(index) === credentials.path) store.remove(index);
+  }
+}
+export function useScanGrant() {
+  active = scanGrant;
+  if (active) active.revoked = false;
+}
+export async function recoverSavedRoute() {
+  const path = savedRoute();
+  if (!path) return null;
+  const previous = grant(path, store.get('nx-key:' + location.origin + path));
+  try {
+    await lockedRequest(previous, 'session', undefined, undefined, undefined, route[2]);
+    return path;
+  } catch (error) {
+    if (error.unpaired || error.terminal) return null;
+    throw error;
   }
 }
 // Request numbers must never repeat, across reloads and PC restarts alike.
-const floor = Number(store.get('nx-seq:' + base)) || 0;
-let count = Math.max(floor, Math.floor(Date.now() / 1000) * 1000);
+const counts = new Map();
 // 64-bit big-endian, matching the desktop's raw[:8] field and AES-GCM nonce.
 const bigEndian = (view, at, value) => {
   if (view.setBigUint64) return view.setBigUint64(at, BigInt(value));
   view.setUint32(at, Math.floor(value / 4294967296));
   view.setUint32(at + 4, value >>> 0);
 };
-async function crypt(purpose, seq, data, op, salt) {
-  const fields = ['nx1', base, purpose, seq];
+async function crypt(purpose, seq, data, op, salt, credentials = active) {
+  const fields = ['nx1', credentials.base, purpose, seq];
   if (salt) fields.push(salt);
   const additionalData = utf.encode(fields.join('|'));
   const k = await crypto.subtle.deriveKey(
-    { name: 'HKDF', hash: 'SHA-256', salt: unpack(route[2]), info: additionalData },
-    await (master ??= crypto.subtle.importKey('raw', unpack(key), 'HKDF', false, ['deriveKey'])),
+    { name: 'HKDF', hash: 'SHA-256', salt: unpack(credentials.slot), info: additionalData },
+    await (credentials.master ??= crypto.subtle.importKey('raw', unpack(credentials.key), 'HKDF', false, ['deriveKey'])),
     { name: 'AES-GCM', length: 256 },
     false,
     [op],
@@ -99,15 +117,21 @@ async function crypt(purpose, seq, data, op, salt) {
   return crypto.subtle[op]({ name: 'AES-GCM', iv, additionalData }, k, data);
 }
 export async function request(path, data, csrf, challenge) {
-  if(navigator.locks)
-    return navigator.locks.request('nx-request:'+location.pathname,()=>sendRequest(path,data,csrf,challenge));
-  return sendRequest(path,data,csrf,challenge);
+  if (!active) throw authorizationError({authorization:'missing'}, path);
+  return lockedRequest(active, path, data, csrf, challenge);
 }
-async function sendRequest(path, data, csrf, challenge) {
-  if (revoked) throw authorizationError({authorization:'ended'}, path);
-  if (!key) throw authorizationError({authorization:'missing'}, path);
-  const seq = count = Math.max(count, Number(store.get('nx-seq:' + base)) || 0,
+function lockedRequest(credentials, path, data, csrf, challenge, replacement) {
+  const send = () => sendRequest(credentials, path, data, csrf, challenge, replacement);
+  if(navigator.locks)
+    return navigator.locks.request('nx-request:'+credentials.path,send);
+  return send();
+}
+async function sendRequest(credentials, path, data, csrf, challenge, replacement) {
+  if (credentials.revoked) throw authorizationError({authorization:'ended'}, path);
+  const {base, key} = credentials;
+  const seq = Math.max(counts.get(base) || 0, Number(store.get('nx-seq:' + base)) || 0,
     Math.floor(Date.now() / 1000) * 1000) + 1;
+  counts.set(base, seq);
   store.set('nx-seq:' + base, String(seq));
   const head = crypto.getRandomValues(new Uint8Array(24));
   bigEndian(new DataView(head.buffer), 0, seq);
@@ -118,24 +142,29 @@ async function sendRequest(path, data, csrf, challenge) {
       seq,
       utf.encode(JSON.stringify([data || {}, csrf, challenge])),
       'encrypt',
+      undefined,
+      credentials,
     ),
   );
   const body = new Uint8Array([...head, ...box]);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 13000);
   try {
+    const headers = data ? { 'Content-Type': 'application/octet-stream' } : { 'X-NX-Box': pack(body) };
+    if (replacement) headers['X-NX-Replacement-Slot'] = replacement;
     const r = await fetch(base + 'v2/' + path, {
       cache: 'no-store',
       redirect: 'error',
       signal: controller.signal,
       method: data ? 'POST' : 'GET',
-      headers: data ? { 'Content-Type': 'application/octet-stream' } : { 'X-NX-Box': pack(body) },
+      headers,
       body: data ? body : undefined,
     });
     if (r.status === 503) throw Object.assign(Error('电脑暂时离线'), { status: 503 });
-    if (r.status === 403 && r.headers.get('X-NX-Authorization') === 'revoked') {
-      if (path === 'session') forgetGrant();
-      throw authorizationError({authorization:'ended'}, path);
+    const authorization = r.headers.get('X-NX-Authorization');
+    if (r.status === 403 && ['revoked', 'expired'].includes(authorization)) {
+      if (path === 'session') forgetGrant(credentials);
+      throw authorizationError({authorization}, path);
     }
     if (r.status !== 403 && !r.ok)
       throw Object.assign(Error('连接暂时不可用'), { status: r.status });
@@ -150,18 +179,19 @@ async function sendRequest(path, data, csrf, challenge) {
       reply.slice(12),
       'decrypt',
       salt,
+      credentials,
     );
     const value = JSON.parse(text.decode(raw));
     if (r.status === 403) {
       const error=authorizationError(value, path);
-      if (path === 'session' && error.terminal) forgetGrant();
+      if (path === 'session' && (error.terminal || error.unpaired)) forgetGrant(credentials);
       throw error;
     }
     // Save after approval sets the session cookie, before the next request.
-    if (!revoked && (path === 'session' || (path === 'pair' && value.ok === true))) {
-      store.set(keyName, key);
-      store.set(lastSlot, location.pathname);
-      store.set(desktopRoute, location.pathname);
+    if (path === 'session' || (path === 'pair' && value.ok === true)) {
+      store.set('nx-key:' + base, key);
+      store.set(lastSlot, credentials.path);
+      store.set(desktopRoute, credentials.path);
     }
     return value;
   } finally {

@@ -41,7 +41,7 @@ function loadAssets(folder, reviewed, pin) {
     const bytes = assets.get(name).toString('latin1').replaceAll('\r\n', '\n');
     source.update(name + '\0').update(bytes, 'latin1').update('\0');
   }
-  const complete = reviewed ? source.digest('hex') === 'dd98d0fdf5bb4787d984f1d3794b634eec05aa24725a9d11356724014746b69b' : source.digest('hex') === pin;
+  const complete = reviewed ? source.digest('hex') === '0ff54cb205c954ef7337518799d04bcd112568f3e9931db99e62038fa2748b51' : source.digest('hex') === pin;
   // One digest per asset generation. The page asks for `?v=` and gets its own
   // build injected here, so a phone cannot keep executing stale modules.
   const version = createHash('sha256')
@@ -173,18 +173,29 @@ function verify(req, upgrade = false) {
   check(!/[?#%]/.test(path) && !path.includes('..') && !path.includes('//'));
   const revoked = revokedSlots.get(id + p) > Date.now();
   if (revoked && upgrade) throw Error('invalid');
-  if (!revoked && !(hst?.slots.get(p) > Date.now())) return null;
+  const replacement = h['x-nx-replacement-slot'];
+  let authorization = revoked ? 'revoked' : null;
+  if (!revoked && !(hst?.slots.get(p) > Date.now())) {
+    if (upgrade || req.method !== 'GET' || path !== 'v2/session' ||
+        !(hst?.slots.get(replacement) > Date.now())) return null;
+    authorization = 'expired';
+  }
   const name = '__Host-nx_' + id;
   const cookies = (h.cookie || '')
     .split(';')
     .map((x) => x.trim())
     .filter((x) => x.startsWith(name + '='));
   check(cookies.length <= 1);
-  const cookie = cookies[0]?.slice(name.length + 1) || '';
+  const value = cookies[0]?.slice(name.length + 1) || '';
+  const dot = value.indexOf('.');
+  const cookie = dot === -1 ? value : value.slice(0, dot) === p ? value.slice(dot + 1) : '';
   if (cookie) bytes(cookie, 71);
   if (path === 'v2/pair') rate('pair' + key, 4, 8);
   if (upgrade || path.startsWith('v2/')) rate('host' + id, 12, 24);
-  return { hst, p, path, cookie, name, asset, revoked };
+  return { hst, p, path, cookie, name, asset, authorization };
+}
+function sessionCookie(name, value, maxAge) {
+  return name + '=' + value + '; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=' + maxAge;
 }
 const offline = '暂时无法连接，请检查电脑上的远程连接。';
 function scriptPolicy(body) {
@@ -289,7 +300,13 @@ async function request(req, res) {
         file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html',
       );
     }
-    if (info.revoked) return reply(res, 403, '', 'text/plain', { 'X-NX-Authorization':'revoked' });
+    if (info.authorization) {
+      const headers = { 'X-NX-Authorization': info.authorization };
+      const box = req.headers['x-nx-box'];
+      if (path === 'v2/session' && req.method === 'GET' && cookie && box && bytes(box).length >= 40)
+        headers['Set-Cookie'] = sessionCookie(info.name, '', 0);
+      return reply(res, 403, '', 'text/plain', headers);
+    }
     const post = req.method === 'POST';
     check(
       post
@@ -382,11 +399,12 @@ function hostMessage(h, b) {
         bytes(data).length <= 32768,
     );
     const headers = {};
-    if (cookie) {
+    if (cookie === '' && s.path === 'v2/session' && value === 403) {
+      headers['Set-Cookie'] = sessionCookie(s.name, '', 0);
+    } else if (cookie || cookie === '') {
       check(s.path === 'v2/pair' && value === 200);
       bytes(cookie, 71);
-      headers['Set-Cookie'] =
-        s.name + '=' + cookie + '; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=34560000';
+      headers['Set-Cookie'] = sessionCookie(s.name, s.p + '.' + cookie, 34560000);
     }
     reply(s.res, value, bytes(data), 'application/octet-stream', headers);
     finish(s, false);

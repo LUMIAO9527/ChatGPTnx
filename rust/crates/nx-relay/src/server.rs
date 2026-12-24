@@ -181,7 +181,7 @@ struct Verified {
     cookie: String,
     name: String,
     asset: Option<String>,
-    revoked: bool,
+    authorization: Option<&'static str>,
     landing: bool,
 }
 
@@ -802,16 +802,30 @@ fn verify(
         return Err(CheckError::Invalid);
     }
     let host_id = state.hosts.get(id).map(|_| id.to_owned());
-    if !revoked {
-        let active = state
+    let active_slot = |slot| {
+        state
             .hosts
             .get(id)
-            .and_then(|host| host.slots.get(p))
-            .is_some_and(|expiry| *expiry > now_ms);
-        if !active {
-            return Ok(None);
-        }
-    }
+            .and_then(|host| host.slots.get(slot))
+            .is_some_and(|expiry| *expiry > now_ms)
+    };
+    let authorization = if revoked {
+        Some("revoked")
+    } else if active_slot(p) {
+        None
+    } else if !upgrade
+        && request.method == "GET"
+        && path == "v2/session"
+        && request
+            .header("x-nx-replacement-slot")
+            .is_some_and(active_slot)
+    {
+        // A newly registered slot proves this host is online. Without it an
+        // absent registration can simply mean the host is still reconnecting.
+        Some("expired")
+    } else {
+        return Ok(None);
+    };
     let name = format!("__Host-nx_{id}");
     let cookie_header = request.header("cookie").unwrap_or("");
     let cookie_prefix = format!("{name}=");
@@ -824,12 +838,17 @@ fn verify(
     if matching.len() > 1 {
         return Err(CheckError::Invalid);
     }
-    let cookie = matching
+    let value = matching
         .first()
-        .map(|value| value[cookie_prefix.len()..].to_owned())
+        .map(|value| &value[cookie_prefix.len()..])
         .unwrap_or_default();
+    let cookie = match value.split_once('.') {
+        Some((slot, sealed)) if slot == p => sealed,
+        Some(_) => "",
+        None => value,
+    };
     if !cookie.is_empty() {
-        decode_wire(&cookie, Some(71))?;
+        decode_wire(cookie, Some(71))?;
     }
     if path == "v2/pair" {
         state.rate(now_ms, &format!("pair{key}"), 4.0, 8.0)?;
@@ -843,12 +862,16 @@ fn verify(
         host_id,
         p: p.to_owned(),
         path: path.to_owned(),
-        cookie,
+        cookie: cookie.to_owned(),
         name,
         asset,
-        revoked,
+        authorization,
         landing: false,
     }))
+}
+
+fn session_cookie(name: &str, value: &str, max_age: u32) -> String {
+    format!("{name}={value}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={max_age}")
 }
 
 fn js_number(text: &str) -> f64 {
@@ -1150,9 +1173,19 @@ fn handle_http(
         let body = assets.get(file).unwrap_or(&[]).to_vec();
         return HttpOutcome::Reply(Reply::bytes(200, body, content_type));
     }
-    if info.revoked {
+    if let Some(authorization) = info.authorization {
         let mut reply = Reply::text(403, "", "text/plain");
-        reply.revoked = true;
+        reply.authorization = Some(authorization);
+        if info.path == "v2/session"
+            && request.method == "GET"
+            && !info.cookie.is_empty()
+            && request
+                .header("x-nx-box")
+                .and_then(crypto::base64url_decode)
+                .is_some_and(|boxed| boxed.len() >= 40)
+        {
+            reply.set_cookie = Some(session_cookie(&info.name, "", 0));
+        }
         return HttpOutcome::Reply(reply);
     }
     let post = request.method == "POST";
@@ -2085,10 +2118,11 @@ fn host_message(
                         stream.has_token(),
                         stream.path.clone(),
                         stream.name.clone(),
+                        stream.p.clone(),
                         slot,
                     )
                 });
-            let Some((is_http, has_token, path, name, http_slot)) = metadata else {
+            let Some((is_http, has_token, path, name, slot_name, http_slot)) = metadata else {
                 return Ok(());
             };
             if op == Some("close") {
@@ -2112,17 +2146,24 @@ fn host_message(
                 }
                 let mut set_cookie = None;
                 let cookie_value = arr.get(4);
-                if cookie_value.is_some_and(Json::truthy) {
-                    let Some(Json::Str(cookie_text)) = cookie_value else {
-                        return Err(());
-                    };
-                    if path != "v2/pair" || status != 200 {
+                match cookie_value {
+                    Some(Json::Str(value))
+                        if value.is_empty() && path == "v2/session" && status == 403 =>
+                    {
+                        set_cookie = Some(session_cookie(&name, "", 0));
+                    }
+                    Some(Json::Str(value)) if path == "v2/pair" && status == 200 => {
+                        decode_wire(value, Some(71)).map_err(|_| ())?;
+                        set_cookie = Some(session_cookie(
+                            &name,
+                            &format!("{slot_name}.{value}"),
+                            34_560_000,
+                        ));
+                    }
+                    Some(value) if value.truthy() || value.as_str().is_some() => {
                         return Err(());
                     }
-                    decode_wire(cookie_text, Some(71)).map_err(|_| ())?;
-                    set_cookie = Some(format!(
-                        "{name}={cookie_text}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=34560000"
-                    ));
+                    _ => {}
                 }
                 slot.set(Reply {
                     status,
@@ -2130,7 +2171,7 @@ fn host_message(
                     content_type: "application/octet-stream",
                     set_cookie,
                     immutable: false,
-                    revoked: false,
+                    authorization: None,
                 });
                 finish_stream(state, host_id, stream_id, false);
                 return Ok(());

@@ -485,7 +485,7 @@ class Task:
         if len(payload)>32720:
             code,payload = 413,b'{}'
         answer = slot.answer(f'res|{code}|'+purpose,seq,payload)
-        self.link.send('result',self.id,code,encode(answer),slot.cookie(secret) if secret else None)
+        self.link.send('result',self.id,code,encode(answer),slot.cookie(secret) if secret else secret)
 
     def channel(self,attach):
         path = self.request.path

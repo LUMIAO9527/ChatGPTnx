@@ -311,8 +311,8 @@ class Route:
                            'Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff',
                            'Content-Security-Policy':"default-src 'self'; "+policy+"style-src 'self' 'unsafe-inline'; "
                            "frame-ancestors 'none'; form-action 'self'; base-uri 'none'; connect-src 'self' "+ws})
-        if secret:
-            headers['Set-Cookie'] = (self.name+'='+secret+'; Path=/v2; Max-Age='+str(COOKIE_MAX_AGE)
+        if secret is not None:
+            headers['Set-Cookie'] = (self.name+'='+secret+'; Path=/v2; Max-Age='+str(COOKIE_MAX_AGE if secret else 0)
                                      +'; HttpOnly; SameSite=Strict'
                                      + ('; Secure' if not self.direct else ''))
         return Response(code, HTTPStatus(code).phrase, headers, body)
@@ -405,9 +405,11 @@ def dispatch(owner, mode, origin, path, post, data, secret, csrf, ip, ua, *, slo
             session = owner.auth.session(mode,secret)
         except PermissionError:
             if path=='/v2/session' and not post:
-                return 403,dict(authorization='ended'),None
+                return 403,dict(authorization='ended'),''
             raise
         if session.get('slot') is not slot:
+            if path=='/v2/session' and not post:
+                return 403,dict(authorization='ended'),''
             raise PermissionError
         if path in ('/v2/control','/v2/frames'):
             return session

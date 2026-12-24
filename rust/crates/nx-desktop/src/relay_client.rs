@@ -1209,6 +1209,7 @@ impl<C: Counters> Client<C> {
         let boxed = slot.answer(result.code, &purpose, seq, &result.body)?;
         let cookie = match result.secret {
             Some(secret) => Json::from(slot.cookie(&secret)?),
+            None if result.clear_cookie => Json::from(""),
             None => Json::Null,
         };
         Ok(Json::Array(vec![

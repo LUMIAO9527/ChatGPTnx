@@ -1028,7 +1028,7 @@ fn encrypted_v2_forwarding_roundtrip_without_decrypting() {
         response.header("set-cookie"),
         Some(
             format!(
-                "__Host-nx_{}={reply_cookie}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=34560000",
+                "__Host-nx_{}={slot}.{reply_cookie}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=34560000",
                 fixture.host_id
             )
             .as_str()
@@ -1072,6 +1072,22 @@ fn encrypted_v2_forwarding_roundtrip_without_decrypting() {
     );
     assert_eq!(revoked.status, 403);
     assert!(revoked.body.is_empty());
+
+    let current_cookie = format!("__Host-nx_{}={slot}.{reply_cookie}", fixture.host_id);
+    let stale_probe = http_request(
+        fixture.addr,
+        "GET",
+        &format!("/h/{}/{revoke_slot}/v2/session", fixture.host_id),
+        &[
+            ("Host", ORIGIN_HOST),
+            ("Origin", ORIGIN),
+            ("X-NX-Box", box_value.as_str()),
+            ("Cookie", current_cookie.as_str()),
+        ],
+        None,
+    );
+    assert_eq!(stale_probe.header("x-nx-authorization"), Some("revoked"));
+    assert!(stale_probe.header("set-cookie").is_none());
 
     // Mobile control channel: encrypted context and payloads pass unchanged.
     let mut control = WsClient::connect(

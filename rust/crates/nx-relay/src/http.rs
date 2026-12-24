@@ -490,7 +490,7 @@ pub struct Reply {
     pub content_type: &'static str,
     pub set_cookie: Option<String>,
     pub immutable: bool,
-    pub revoked: bool,
+    pub authorization: Option<&'static str>,
 }
 
 impl Reply {
@@ -501,7 +501,7 @@ impl Reply {
             content_type,
             set_cookie: None,
             immutable: false,
-            revoked: false,
+            authorization: None,
         }
     }
 
@@ -512,7 +512,7 @@ impl Reply {
             content_type,
             set_cookie: None,
             immutable: false,
-            revoked: false,
+            authorization: None,
         }
     }
 
@@ -596,8 +596,8 @@ pub fn encode_response(
     } else {
         output.extend_from_slice(b"Cache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nExpires: 0\r\n");
     }
-    if reply.revoked {
-        output.extend_from_slice(b"X-NX-Authorization: revoked\r\n");
+    if let Some(authorization) = reply.authorization {
+        output.extend_from_slice(format!("X-NX-Authorization: {authorization}\r\n").as_bytes());
     }
     output.extend_from_slice(b"Referrer-Policy: no-referrer\r\n");
     output.extend_from_slice(b"X-Content-Type-Options: nosniff\r\n");

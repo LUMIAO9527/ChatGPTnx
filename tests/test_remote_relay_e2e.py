@@ -135,11 +135,11 @@ class Loopback(unittest.TestCase):
         page = browser.new_page()
         page.set_default_timeout(10000)
         page.goto(card['url'])
-        self.assertFalse(page.evaluate('location.hash'))
         pending = wait(lambda:r.request()['pending'])
         self.assertFalse(r.auth.sessions)
         r.request('allow',dict(id=pending[0]['id'],write=True))
         page.wait_for_selector('#link.live')
+        self.assertFalse(page.evaluate('location.hash'))
         # Opening the panel fetches a fresh status and replaces the cards.
         # Wait for that render before clicking the synthetic account.
         old_card = page.wait_for_selector('#panel .btn-sw',state='attached')

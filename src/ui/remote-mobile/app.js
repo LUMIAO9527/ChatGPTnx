@@ -2,10 +2,10 @@ import './notifications.js?v=__NXV__';
 import {surface} from './surface.js?v=__NXV__';
 import {render} from './control.js?v=__NXV__';
 import {windows} from './window.js?v=__NXV__';
-import {relay,request,channel,directLabel,directRequest,savedRoute,authorizationError} from './relay.js?v=__NXV__';
+import {relay,request,channel,directLabel,directRequest,savedRoute,recoverSavedRoute,useScanGrant,authorizationError} from './relay.js?v=__NXV__';
 const scan = new URLSearchParams(location.hash.slice(1));
 let ticket=scan.get('pair');
-const boot=window.NXBoot, previous=savedRoute();
+const boot=window.NXBoot;
 let pairing=false;
 function showWorkspace(){
   boot.mounted();
@@ -309,6 +309,13 @@ async function recover(){
   clearTimeout(retry);
   const epoch=++generation;
   try{
+    const previous=ticket&&await recoverSavedRoute();
+    if(epoch!==generation||document.hidden)return;
+    if(previous){
+      clearScan();
+      location.replace(previous);
+      return;
+    }
     let timeout;
     const next=await Promise.race([
       api('session'),
@@ -320,8 +327,9 @@ async function recover(){
     session=next;connect();
   }catch(e){
     if(epoch!==generation)return;
-    if(e.unpaired && ticket){
+    if((e.unpaired||e.terminal) && ticket){
       sessionWanted=false;
+      if(relay)useScanGrant();
       await startPairing();
     }else{
       connectionState(e);
@@ -445,6 +453,7 @@ if(boot.ready && /^[0-9a-f]{12}$/.test(revision) && ['app.js','mobile.css','toke
    styles.getPropertyValue('--nx-mobile-version').trim()===revision &&
    ['--bg','--ink'].every(key=>styles.getPropertyValue(key).trim())){
   boot.loaded();
+  const previous=!ticket&&savedRoute();
   if(previous)location.replace(previous);
   else {
     boot.retry(retryConnection);

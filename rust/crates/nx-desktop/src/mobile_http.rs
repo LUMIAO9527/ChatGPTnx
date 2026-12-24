@@ -167,6 +167,7 @@ pub struct Response {
     pub code: u16,
     pub body: Vec<u8>,
     pub(crate) secret: Option<String>,
+    pub(crate) clear_cookie: bool,
     mime: &'static str,
     immutable: bool,
     pub(crate) upgrade: Option<Channel>,
@@ -177,6 +178,7 @@ impl Response {
             code,
             body: data.to_bytes().unwrap_or_else(|_| b"{}".to_vec()),
             secret: None,
+            clear_cookie: false,
             upgrade: None,
             mime: "application/json",
             immutable: false,
@@ -226,9 +228,11 @@ impl Response {
             "no-store"
         };
         write!(output, "HTTP/1.1 {} {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: {cache}\r\nReferrer-Policy: no-referrer\r\nX-NX: 2\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; {scripts}style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'\r\n", self.code, reason, self.mime, self.body.len())?;
-        if let Some(secret) = &self.secret {
+        if self.secret.is_some() || self.clear_cookie {
+            let secret = self.secret.as_deref().unwrap_or("");
+            let max_age = if self.clear_cookie { 0 } else { MAX_AGE };
             let secure = if mode == Mode::Proxy { "; Secure" } else { "" };
-            write!(output, "Set-Cookie: {}={secret}; Path=/v2; HttpOnly; SameSite=Strict; Max-Age={MAX_AGE}{secure}\r\n", mode.cookie())?;
+            write!(output, "Set-Cookie: {}={secret}; Path=/v2; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}\r\n", mode.cookie())?;
         }
         output.write_all(b"\r\n")?;
         output.write_all(&self.body)
@@ -1488,7 +1492,9 @@ fn dispatch_authenticated(
         .filter(|row| row.mode == input.mode && row.scope == input.scope())
     else {
         if input.path == "/v2/session" {
-            return authorization("ended");
+            let mut response = authorization("ended");
+            response.clear_cookie = true;
+            return response;
         }
         return Response::error(403);
     };
@@ -1695,6 +1701,7 @@ fn asset(name: &str, query: Option<&str>) -> Option<Response> {
         code: 200,
         body: data.into_bytes(),
         secret: None,
+        clear_cookie: false,
         upgrade: None,
         mime,
         immutable: false,
