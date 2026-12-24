@@ -13,7 +13,7 @@ use nx_vault::settings::{
     normalize_settings, normalize_state_document, read_state, valid_setting, write_state,
 };
 use nx_vault::sha256::digest_hex;
-use nx_vault::vault::{looks_like_secret, normalize_secret, PutInput, Vault};
+use nx_vault::vault::{decode_secret, looks_like_secret, normalize_secret, PutInput, Vault};
 use nx_vault::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -667,6 +667,32 @@ fn vault_roundtrip_encrypts_secrets_and_refuses_plaintext_downgrade() {
     let foreign = temp.path().join("foreign.json");
     write_credential_bytes(&foreign, br#"{"schema":"other"}"#, None).unwrap();
     assert!(Vault::open(&foreign).is_err());
+}
+
+#[test]
+fn vault_base32_rejects_impossible_lengths() {
+    for length in [17, 19, 22] {
+        let secret = "A".repeat(length);
+        assert!(normalize_secret(&secret).is_err(), "length {length}");
+        assert!(decode_secret(&secret).is_err(), "length {length}");
+    }
+}
+
+#[test]
+fn vault_base32_requires_zero_padding_bits() {
+    for (length, final_symbol) in [(16, 'B'), (18, 'E'), (20, 'Q'), (21, 'C'), (23, 'I')] {
+        let prefix = "A".repeat(length - 1);
+        let canonical = format!("{prefix}{final_symbol}");
+        assert_eq!(normalize_secret(&canonical).unwrap(), canonical);
+        let mut decoded = vec![0; length * 5 / 8];
+        *decoded.last_mut().unwrap() = 1;
+        assert_eq!(decode_secret(&canonical).unwrap(), decoded);
+        if length != 16 {
+            let noncanonical = format!("{prefix}B");
+            assert!(normalize_secret(&noncanonical).is_err(), "length {length}");
+            assert!(decode_secret(&noncanonical).is_err(), "length {length}");
+        }
+    }
 }
 
 #[test]

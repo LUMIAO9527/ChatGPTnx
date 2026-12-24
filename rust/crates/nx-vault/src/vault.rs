@@ -223,7 +223,18 @@ pub fn normalize_secret(raw: &str) -> Result<String> {
     if cleaned.len() > MAX_SECRET {
         return Err(Error::invalid("2FA 密钥太长"));
     }
-    if cleaned.len() % 8 == 1 {
+    if !matches!(cleaned.len() % 8, 0 | 2 | 4 | 5 | 7) {
+        return Err(Error::invalid("2FA 密钥不是有效的 Base32"));
+    }
+    // RFC 4648 requires the low bits beyond the last complete byte to be zero.
+    let padding_bits = (cleaned.len() * 5) % 8;
+    let padding_mask = (1u8 << padding_bits) - 1;
+    if !cleaned
+        .bytes()
+        .last()
+        .and_then(base32_value)
+        .is_some_and(|value| value & padding_mask == 0)
+    {
         return Err(Error::invalid("2FA 密钥不是有效的 Base32"));
     }
     Ok(cleaned.to_owned())
@@ -513,7 +524,7 @@ fn parse_entry(item: &Json) -> Result<Entry> {
     })
 }
 
-/// Decode a Base32 TOTP secret for future native code generation.
+/// Decode a Base32 TOTP secret after validating its length and padding bits.
 pub fn decode_secret(secret: &str) -> Result<Vec<u8>> {
     let normalized = normalize_secret(secret)?;
     let bytes = normalized.as_bytes();
