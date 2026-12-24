@@ -353,6 +353,18 @@ pub const METHODS: &[MethodSpec] = &[
         params: &[],
     },
     MethodSpec {
+        name: "codex_capability",
+        params: &[],
+    },
+    MethodSpec {
+        name: "observe_update",
+        params: &[],
+    },
+    MethodSpec {
+        name: "get_request_status",
+        params: &[req_str("request_id")],
+    },
+    MethodSpec {
         name: "backup_choose",
         params: &[],
     },
@@ -863,6 +875,7 @@ fn argument_error_code(error: &ArgumentError) -> &'static str {
 pub struct Bridge {
     service: Service,
     navigation_generation: u64,
+    receipts: std::collections::VecDeque<(Json, Json)>,
 }
 
 impl Bridge {
@@ -870,6 +883,7 @@ impl Bridge {
         Self {
             service,
             navigation_generation: 1,
+            receipts: Default::default(),
         }
     }
 
@@ -893,6 +907,7 @@ impl Bridge {
     /// rejected from this point on.
     pub fn begin_navigation(&mut self) -> u64 {
         self.service.reset_panel_focus();
+        self.receipts.clear();
         self.navigation_generation = self.navigation_generation.wrapping_add(1);
         self.navigation_generation
     }
@@ -1036,11 +1051,73 @@ impl Bridge {
                 return error_envelope(id, argument_error_code(&error), &error.to_string())
             }
         };
-        match self.service.dispatch(&method, &resolved) {
-            Ok(result) => Json::object([("id", id), ("result", result)]),
+        if method == "get_request_status" {
+            let receipt = self
+                .receipts
+                .iter()
+                .rev()
+                .find(|(key, _)| key == &resolved[0])
+                .map(|(_, value)| value.clone())
+                .unwrap_or(Json::Null);
+            return Json::object([("id", id), ("result", receipt)]);
+        }
+        let result = self.service.dispatch(&method, &resolved);
+        if let Ok(value) = &result {
+            if let Some(ok) = value.bool_at("ok").filter(|_| tracked_request(&method)) {
+                let mut receipt = Json::object([
+                    ("ok", ok.into()),
+                    (
+                        "operation_id",
+                        value.get("operation_id").cloned().unwrap_or(Json::Null),
+                    ),
+                    (
+                        "committed",
+                        value.get("committed").cloned().unwrap_or(Json::Null),
+                    ),
+                    (
+                        "already_current",
+                        value.get("already_current").cloned().unwrap_or(Json::Null),
+                    ),
+                ]);
+                let extras: &[&str] = match method.as_str() {
+                    "backup_import" => &[
+                        "added",
+                        "merged",
+                        "needs_login",
+                        "usage_count",
+                        "preferences_applied",
+                    ],
+                    "backup_export" => &["cancelled", "filename", "count"],
+                    _ => &[],
+                };
+                for &key in extras {
+                    if let Some(field) = value.get(key) {
+                        receipt.set(key, field.clone());
+                    }
+                }
+                self.receipts.push_back((id.clone(), receipt));
+                if self.receipts.len() > 64 {
+                    self.receipts.pop_front();
+                }
+            }
+        }
+        match result {
+            Ok(value) => Json::object([("id", id), ("result", value)]),
             Err(error) => error_envelope(id, error.code, &error.message),
         }
     }
+}
+
+fn tracked_request(method: &str) -> bool {
+    matches!(
+        method,
+        "switch"
+            | "relay"
+            | "backup_import"
+            | "backup_export"
+            | "credential_import_save"
+            | "remote_connection"
+    )
 }
 
 /// Small document-creation adapter for the desktop panel only. It is never
@@ -1062,6 +1139,7 @@ pub fn bridge_adapter_js() -> String {
     window.chrome?.webview?.postMessage('nx-panel-ready');
   }}, {{once:true}});
   let sequence = 0;
+  let destroyed = false;
   const utf8ByteLength = value => {{
     let bytes = 0;
     for (let index = 0; index < value.length; index++) {{
@@ -1084,6 +1162,10 @@ pub fn bridge_adapter_js() -> String {
   const api = {{}};
   for (const method of methods) {{
     api[method] = (...args) => new Promise((resolve, reject) => {{
+      if (destroyed) {{
+        reject(new Error('bridge_destroyed'));
+        return;
+      }}
       if (!host || typeof host.postMessage !== 'function') {{
         reject(new Error('bridge_unavailable'));
         return;
@@ -1104,11 +1186,23 @@ pub fn bridge_adapter_js() -> String {
         reject(new Error('bridge_busy'));
         return;
       }}
-      pending.set(id, {{resolve, reject}});
+      const read = /^(get_|read_|poll_)/.test(method)
+        || ['backup_info','codex_capability','observe_update'].includes(method)
+        || method === 'remote_connection' && args[0] === 'status';
+      const dialog = ['backup_choose','backup_export','credential_import_choose','choose_program_folder',
+        'account_export_credential','install_location'].includes(method);
+      const timeout = dialog ? 300000 : read ? 12000 : 90000;
+      const timer = setTimeout(() => {{
+        if (!pending.delete(id)) return;
+        const code = read ? 'bridge_timeout' : 'bridge_result_unknown';
+        reject(Object.assign(new Error(code), {{code, requestId:id}}));
+      }}, timeout);
+      pending.set(id, {{resolve, reject, timer}});
       try {{
         host.postMessage(payload);
       }} catch (error) {{
         pending.delete(id);
+        clearTimeout(timer);
         reject(error);
       }}
     }});
@@ -1135,6 +1229,7 @@ pub fn bridge_adapter_js() -> String {
       const entry = pending.get(data.id);
       if (!entry) return;
       pending.delete(data.id);
+      clearTimeout(entry.timer);
       if (Object.prototype.hasOwnProperty.call(data, 'error')) {{
         const error = data.error;
         entry.reject(Object.assign(
@@ -1147,7 +1242,11 @@ pub fn bridge_adapter_js() -> String {
     }});
   }}
   const destroy = () => {{
-    for (const entry of pending.values()) entry.reject(new Error('bridge_destroyed'));
+    destroyed = true;
+    for (const entry of pending.values()) {{
+      clearTimeout(entry.timer);
+      entry.reject(new Error('bridge_destroyed'));
+    }}
     pending.clear();
   }};
   try {{

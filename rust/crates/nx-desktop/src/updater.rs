@@ -153,9 +153,25 @@ pub(crate) fn allow_url(url: &str) -> bool {
         .any(|c| c <= b' ' || matches!(c, b'\\' | b'#' | 127))
 }
 
+pub type DownloadProgress<'a> = &'a (dyn Fn(usize, Option<usize>) + Sync);
+
 pub trait ReleaseSource: Send + Sync {
     fn get(&self, request: &HttpRequest, limit: usize, cancel: &AtomicBool)
         -> Result<HttpResponse>;
+
+    fn get_with_progress(
+        &self,
+        request: &HttpRequest,
+        limit: usize,
+        cancel: &AtomicBool,
+        progress: DownloadProgress<'_>,
+    ) -> Result<HttpResponse> {
+        let response = self.get(request, limit, cancel)?;
+        if response.status == 200 {
+            progress(response.body.len(), None);
+        }
+        Ok(response)
+    }
 }
 pub struct SystemReleaseSource;
 impl ReleaseSource for SystemReleaseSource {
@@ -172,6 +188,25 @@ impl ReleaseSource for SystemReleaseSource {
         port.send_bounded(request, limit, cancel)
             .map_err(|e| err(format!("{e:?}")))
     }
+
+    fn get_with_progress(
+        &self,
+        request: &HttpRequest,
+        limit: usize,
+        cancel: &AtomicBool,
+        progress: DownloadProgress<'_>,
+    ) -> Result<HttpResponse> {
+        #[cfg(windows)]
+        {
+            crate::quota_net::release_with_progress(request, limit, cancel, progress)
+                .map_err(|e| err(format!("{e:?}")))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = progress;
+            self.get(request, limit, cancel)
+        }
+    }
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
@@ -187,13 +222,23 @@ fn fetch(
     limit: usize,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>> {
+    fetch_with_progress(source, start, limit, cancel, &|_, _| {})
+}
+
+fn fetch_with_progress(
+    source: &dyn ReleaseSource,
+    start: &str,
+    limit: usize,
+    cancel: &AtomicBool,
+    progress: DownloadProgress<'_>,
+) -> Result<Vec<u8>> {
     let mut url = start.to_owned();
     for _ in 0..6 {
         check_cancel(cancel)?;
         if !allow_url(&url) {
             return Err(err("release redirect rejected"));
         }
-        let response = source.get(
+        let response = source.get_with_progress(
             &HttpRequest {
                 method: "GET".into(),
                 url,
@@ -202,6 +247,7 @@ fn fetch(
             },
             limit,
             cancel,
+            progress,
         )?;
         check_cancel(cancel)?;
         if response.body.len() > limit {
@@ -354,10 +400,19 @@ pub fn download(
     release: &Release,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>> {
+    download_with_progress(source, release, cancel, &|_, _| {})
+}
+
+pub(crate) fn download_with_progress(
+    source: &dyn ReleaseSource,
+    release: &Release,
+    cancel: &AtomicBool,
+    progress: DownloadProgress<'_>,
+) -> Result<Vec<u8>> {
     if !release.available {
         return Err(err("release is not newer"));
     }
-    let bytes = fetch(source, &release.url, release.image.size, cancel)?;
+    let bytes = fetch_with_progress(source, &release.url, release.image.size, cancel, progress)?;
     release.image.verify(&bytes)?;
     check_cancel(cancel)?;
     Ok(bytes)

@@ -549,6 +549,7 @@ impl<H: WebViewHost> WebViewRuntime<H> {
             if let Some(id) = window::take_hotkey() {
                 self.bridge.service_mut().handle_hotkey(id)
             }
+            self.bridge.service_mut().poll_updates();
             self.bridge.service_mut().poll_agents();
             self.bridge.service_mut().poll_bot_resume();
             self.bridge.service_mut().poll_mobile();

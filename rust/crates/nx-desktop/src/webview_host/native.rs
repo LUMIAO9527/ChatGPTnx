@@ -106,11 +106,13 @@ thread_local! {
     static SWITCH_VIEW: RefCell<Weak<Com>> = const { RefCell::new(Weak::new()) };
 }
 
-fn post_switch_notice(notice: SwitchNotice) {
+fn post_switch_notice(id: Option<&str>, notice: SwitchNotice) {
     let view = SWITCH_VIEW.with(|view| view.borrow().upgrade());
     let Some(view) = view else { return };
     let message = Json::object([
         ("event", "switch_notice".into()),
+        ("operation_id", id.map_or(Json::Null, Json::from)),
+        ("result", notice.is_result().into()),
         ("start", notice.begins().into()),
         ("active", notice.in_progress().into()),
         ("tone", notice.tone().into()),

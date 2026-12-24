@@ -3181,6 +3181,140 @@ fn backup_preview_unlock_import_clear_through_service() {
 }
 
 #[test]
+fn backup_dialog_bridge_roundtrips_legacy_backup_and_preserves_selection_on_cancel() {
+    use nx_desktop::bridge::Bridge;
+    use nx_desktop::panel_focus::{BlurLeases, BlurReason};
+    struct Picker {
+        paths: std::cell::RefCell<VecDeque<Result<Vec<PathBuf>, PortError>>>,
+        leases: std::rc::Rc<std::cell::RefCell<Option<BlurLeases>>>,
+    }
+    impl ProcessPort for Picker {
+        fn chatgpt_running(&self) -> Result<bool, PortError> {
+            Ok(false)
+        }
+        fn running_names(&self) -> Result<Vec<String>, PortError> {
+            Ok(vec![])
+        }
+        fn choose_paths(&self, kind: &str, name: &str) -> Result<Vec<PathBuf>, PortError> {
+            assert_eq!(kind, "backup");
+            assert!(name.is_empty() || name.ends_with(".nxbackup"));
+            assert!(self
+                .leases
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .holds(BlurReason::NativeDialog));
+            self.paths.borrow_mut().pop_front().unwrap()
+        }
+    }
+    let dir = TestDir::new("bridge-backup-dialog");
+    let legacy = dir.path().join("legacy.nxbackup");
+    let saved = dir.path().join("exported.nxbackup");
+    let occupied = dir.path().join("occupied.nxbackup");
+    fs::create_dir(&occupied).unwrap();
+    fs::write(&legacy, base64::decode(BACKUP_B64).unwrap()).unwrap();
+    let dialog_leases = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let mut ports = Ports::headless();
+    ports.process = Box::new(Picker {
+        paths: std::cell::RefCell::new(VecDeque::from([
+            Ok(vec![legacy]),
+            Ok(vec![]),
+            Err(PortError::Unavailable),
+            Ok(vec![]),
+            Ok(vec![occupied]),
+            Ok(vec![saved.clone()]),
+            Ok(vec![saved.clone()]),
+        ])),
+        leases: dialog_leases.clone(),
+    });
+    let store = dir.store();
+    store.ensure_layout().unwrap();
+    let mut bridge = Bridge::new(Service::with_ports(ports).with_store(store.clone()));
+    let leases = bridge.service().blur_leases().clone();
+    *dialog_leases.borrow_mut() = Some(leases.clone());
+    let mut call = |method: &str, args: Vec<Json>| {
+        let id = format!("backup-fixture-{method}");
+        let reply = bridge.dispatch_value(
+            bridge.navigation_generation(),
+            &Json::object([
+                ("id", id.into()),
+                ("method", method.into()),
+                ("args", Json::Array(args)),
+            ]),
+        );
+        assert!(!leases.holds(BlurReason::NativeDialog));
+        reply.get("result").cloned().unwrap()
+    };
+    assert_eq!(
+        call("backup_choose", vec![]).str_at("filename"),
+        Some("legacy.nxbackup")
+    );
+    assert_eq!(
+        call("backup_choose", vec![]).bool_at("cancelled"),
+        Some(true)
+    );
+    assert_eq!(call("backup_choose", vec![]).bool_at("ok"), Some(false));
+    assert_eq!(
+        call("backup_unlock", vec!["wrong password".into()]).bool_at("ok"),
+        Some(false)
+    );
+    assert_eq!(
+        call("backup_unlock", vec![BACKUP_PASSWORD.into()]).bool_at("ok"),
+        Some(true)
+    );
+    let accounts = Json::Array(vec!["backup@example.com".into()]);
+    assert_eq!(
+        call(
+            "backup_import",
+            vec![Json::object([
+                ("merge", "merge".into()),
+                ("accounts", accounts.clone()),
+                ("preferences", true.into()),
+            ])]
+        )
+        .int_at("added"),
+        Some(1)
+    );
+    assert_eq!(
+        call(
+            "get_request_status",
+            vec!["backup-fixture-backup_import".into()]
+        )
+        .int_at("added"),
+        Some(1)
+    );
+    let options = Json::object([("accounts", accounts), ("preferences", true.into())]);
+    let args = vec![options, BACKUP_PASSWORD.into()];
+    assert_eq!(
+        call("backup_export", args.clone()).bool_at("cancelled"),
+        Some(true)
+    );
+    assert_eq!(
+        call("backup_export", args.clone()).bool_at("ok"),
+        Some(false)
+    );
+    assert_eq!(call("backup_export", args).bool_at("ok"), Some(true));
+    assert_eq!(
+        call(
+            "get_request_status",
+            vec!["backup-fixture-backup_export".into()]
+        )
+        .str_at("filename"),
+        Some("exported.nxbackup")
+    );
+    assert!(saved.is_file());
+    assert_eq!(
+        call("backup_choose", vec![]).str_at("filename"),
+        Some("exported.nxbackup")
+    );
+    let preview = call("backup_unlock", vec![BACKUP_PASSWORD.into()]);
+    assert_eq!(
+        preview.get("accounts").unwrap().as_array().unwrap()[0].str_at("email"),
+        Some("backup@example.com")
+    );
+}
+
+#[test]
 fn vault_protect_migrates_plaintext_preserving_times_and_rejects_reparse_point() {
     let dir = TestDir::new("vault-protect");
     let store = dir.store();
@@ -3484,6 +3618,10 @@ fn service_missing_codex_returns_structured_status_or_downloads_official_compone
     let mut service =
         Service::with_ports(login_ports(missing_process, FakeClock::new(1_700_000_000)))
             .with_store(store.clone());
+    assert_eq!(
+        service.dispatch("codex_capability", &[]).unwrap(),
+        Json::object([("state", "missing".into()), ("source", Json::Null)])
+    );
     let missing = service.add_start(&[Json::Null, Json::Bool(false), Json::Bool(false)]);
     assert_eq!(missing.bool_at("ok"), Some(true));
     assert_eq!(missing.bool_at("accepted"), Some(false));
@@ -3549,6 +3687,13 @@ fn service_missing_codex_returns_structured_status_or_downloads_official_compone
     );
     let cached = store.data_dir().join("codex").join("codex.exe");
     assert!(cached.is_file());
+    assert_eq!(
+        service.dispatch("codex_capability", &[]).unwrap(),
+        Json::object([
+            ("state", "available".into()),
+            ("source", "managed_cache".into())
+        ])
+    );
     let launches = launches.lock().unwrap();
     assert_eq!(launches.len(), 1);
     assert_eq!(launches[0].codex, cached);
@@ -3598,10 +3743,38 @@ fn service_cancel_during_download_prevents_publish_and_login_start() {
         }
     }
     let data = settled.expect("cancelled download must settle");
-    let error = data.get("last_error").expect("last_error");
+    let error = data.get("codex_download_result").expect("download result");
     assert_eq!(error.str_at("error_code"), Some("codex_download_cancelled"));
+    assert_eq!(error.str_at("id"), started.str_at("id"));
+    assert_eq!(error.bool_at("cancelled"), Some(true));
+    assert_eq!(data.get("last_error"), Some(&Json::Null));
     assert!(!store.data_dir().join("codex").join("codex.exe").exists());
     assert!(launches.lock().unwrap().is_empty());
+    let mut service = service.with_codex_source(codex_release_source_with_digest(
+        None,
+        Some(format!("sha256:{}", "0".repeat(64))),
+    ));
+    let retried = service.reauth_start(&["a@example.com".into(), false.into(), true.into()]);
+    assert_eq!(retried.bool_at("accepted"), Some(true));
+    assert_ne!(retried.str_at("id"), started.str_at("id"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let snapshot = service.get_data(false);
+        if let Some(error) = snapshot
+            .get("codex_download_result")
+            .filter(|error| !error.is_null())
+        {
+            assert_eq!(error.str_at("id"), retried.str_at("id"));
+            assert_eq!(error.str_at("email"), Some("a@example.com"));
+            assert_eq!(error.str_at("failure_category"), Some("verification"));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "failed download did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]

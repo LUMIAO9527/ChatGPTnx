@@ -618,6 +618,9 @@ fn verify_chat_placement(
         .iter()
         .filter(|place| place.str_at("orcaSessionId") == Some(binding.session_id.as_str()))
         .collect();
+    if matches.is_empty() {
+        return Err(ResumeError::new("orca_no_active_place", "Orca 会话已关闭"));
+    }
     if matches.len() != 1 || !eligible_place(matches[0], &binding.session_id, allow_background) {
         return Err(ResumeError::new(
             "orca_ambiguous_place",
@@ -650,6 +653,9 @@ fn verify_chat_placement(
         .get("places")
         .and_then(Json::as_array)
         .ok_or_else(|| ResumeError::new("orca_schema_drift", "Orca agent show places missing"))?;
+    if places.is_empty() {
+        return Err(ResumeError::new("orca_no_active_place", "Orca 会话已关闭"));
+    }
     if places.len() != 1
         || !eligible_place(&places[0], &binding.session_id, allow_background)
         || places[0].str_at("paneKey") != Some(pane_key.as_str())
@@ -1928,7 +1934,14 @@ impl<'a> ResumeDispatcher<'a> {
                     delegated_changes()
                 } else {
                     Json::object([
-                        ("state", Json::from("blocked")),
+                        (
+                            "state",
+                            Json::from(if reason == "orca_dispatch_ended" {
+                                "skipped"
+                            } else {
+                                "blocked"
+                            }),
+                        ),
                         ("reason", Json::from(reason)),
                         ("note", Json::from(note(reason).unwrap_or("发送条件已变化"))),
                     ])
@@ -2357,6 +2370,9 @@ impl<'a> ResumeDispatcher<'a> {
             )
             .map_err(map_read_error)?;
         let decision = classify_ownership(Some("orca"), Some(&binding.role));
+        if decision.ownership == Ownership::TerminatedDispatch {
+            return Err(ResumeError::new("orca_dispatch_ended", "Orca 派工已结束"));
+        }
         if decision.is_unknown() || binding.role == "unknown" {
             return Err(ResumeError::new(
                 "orca_dispatch_unknown",
@@ -2396,6 +2412,7 @@ impl<'a> ResumeDispatcher<'a> {
         row: &Json,
         before: &SubmissionBinding,
     ) -> Result<(), ResumeError> {
+        self.final_binding_check(row, before)?;
         self.check_host(row, before)?;
         let placement = verify_chat_placement(
             self.runner,
@@ -2429,6 +2446,9 @@ impl<'a> ResumeDispatcher<'a> {
             )
             .map_err(map_read_error)?;
         let decision = classify_ownership(Some("orca"), Some(&after.role));
+        if decision.ownership == Ownership::TerminatedDispatch {
+            return Err(ResumeError::new("orca_dispatch_ended", "Orca 派工已结束"));
+        }
         if decision.is_unknown() || after.role == "unknown" {
             return Err(ResumeError::new(
                 "orca_dispatch_unknown",
@@ -2894,10 +2914,19 @@ impl<'a> ResumeDispatcher<'a> {
                         | "credentials_changed"
                         | "external_managed"
                         | "orca_ambiguous_place"
+                        | "orca_no_active_place"
+                        | "orca_dispatch_ended"
                         | "orca_no_binding"
                 ) {
                     let changes = Json::object([
-                        ("state", Json::from("blocked")),
+                        (
+                            "state",
+                            Json::from(if error.code == "orca_dispatch_ended" {
+                                "skipped"
+                            } else {
+                                "blocked"
+                            }),
+                        ),
                         ("reason", Json::from(error.code.clone())),
                         (
                             "note",

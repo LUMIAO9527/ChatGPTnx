@@ -144,16 +144,22 @@ fn save(s: &Store, path: &Path, bytes: &[u8]) -> Result<Json> {
     ]))
 }
 impl Service {
+    pub(in crate::service) fn choose_native_paths(
+        &self,
+        kind: &str,
+        name: &str,
+    ) -> Result<Vec<std::path::PathBuf>> {
+        let _blur = self.blur_leases.acquire(BlurReason::NativeDialog);
+        self.ports
+            .process
+            .choose_paths(kind, name)
+            .map_err(|_| "无法打开文件选择器")
+    }
+
     pub(super) fn transfer(&mut self, s: &Store, m: &str, p: &Json, email: &str) -> Result<Json> {
         let mut out = ok();
         let mut accounts = s.read_accounts().map_err(|_| "accounts_unavailable")?;
-        let choose = |kind: &str, name: &str| {
-            let _blur = self.blur_leases.acquire(BlurReason::NativeDialog);
-            self.ports
-                .process
-                .choose_paths(kind, name)
-                .map_err(|_| "无法打开文件选择器")
-        };
+        let choose = |kind: &str, name: &str| self.choose_native_paths(kind, name);
         let cancelled = || Json::object([("ok", true.into()), ("cancelled", true.into())]);
         match m {
             "credential_import_clear" => {

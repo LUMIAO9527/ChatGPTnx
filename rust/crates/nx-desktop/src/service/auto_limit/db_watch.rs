@@ -58,6 +58,7 @@ impl Drop for OwnedHandle {
 }
 
 pub(super) type Signal = Arc<Mutex<Option<Instant>>>;
+pub(super) type Health = Arc<Mutex<(bool, i64, Option<Instant>)>>;
 
 #[derive(Clone, Copy)]
 pub(super) enum Database {
@@ -79,19 +80,27 @@ impl Database {
     }
 }
 
-pub(super) fn start(
+pub(super) fn start_with_health(
     path: PathBuf,
     db: Database,
     signal: Signal,
     stop: Arc<AtomicBool>,
+    health: Health,
 ) -> std::io::Result<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("nx-limit-db-watch".into())
         .spawn(move || {
             let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
             while !stop.load(Ordering::Acquire) {
-                watch(&path, db, &signal, &stop);
+                watch(&path, db, &signal, &stop, &health);
                 if !stop.load(Ordering::Acquire) {
+                    if let Ok(mut status) = health.lock() {
+                        *status = (
+                            false,
+                            status.1.saturating_add(1),
+                            Some(Instant::now() + Duration::from_secs(1)),
+                        );
+                    }
                     thread::park_timeout(Duration::from_secs(1));
                 }
             }
@@ -124,7 +133,7 @@ fn relevant(db: Database, mut data: &[u8]) -> bool {
     false
 }
 
-fn watch(path: &[u16], db: Database, signal: &Signal, stop: &AtomicBool) {
+fn watch(path: &[u16], db: Database, signal: &Signal, stop: &AtomicBool, health: &Health) {
     // Directory subscriptions survive SQLite WAL deletion and recreation.
     let dir = unsafe { CreateFileW(path.as_ptr(), 1, 7, null_mut(), 3, 0x42000000, null_mut()) };
     if dir as isize == -1 {
@@ -156,6 +165,9 @@ fn watch(path: &[u16], db: Database, signal: &Signal, stop: &AtomicBool) {
         };
         if queued == 0 {
             return;
+        }
+        if let Ok(mut status) = health.lock() {
+            *status = (true, 0, None);
         }
         let mut bytes = 0;
         loop {

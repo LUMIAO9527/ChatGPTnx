@@ -144,6 +144,19 @@ pub fn ready_account(row: &mut Json, fact: &SwitchFact, now: f64) {
         crate::model::stamp_json(row, &changes, now);
         return;
     }
+    if decision.ownership == crate::model::Ownership::TerminatedDispatch {
+        let reason = "orca_dispatch_ended";
+        let changes = Json::object([
+            ("state", "skipped".into()),
+            ("reason", reason.into()),
+            ("note", note(reason).unwrap_or(reason).into()),
+            ("wake_at", 0.into()),
+            ("recheck_until", 0.into()),
+            ("retry_until", 0.into()),
+        ]);
+        crate::model::stamp_json(row, &changes, now);
+        return;
+    }
     if decision.is_unknown() {
         let changes = Json::object([
             ("state", Json::from("blocked")),

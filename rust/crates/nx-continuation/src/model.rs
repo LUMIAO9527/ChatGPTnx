@@ -4,6 +4,7 @@ use nx_vault::sha256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Ownership {
+    TerminatedDispatch,
     Nx,
     OrcaNative,
     Unknown,
@@ -18,6 +19,8 @@ pub enum ReasonCode {
     SourceChanged,
     OrcaNoBinding,
     OrcaAmbiguousPlace,
+    OrcaDispatchEnded,
+    OrcaNoActivePlace,
     OrcaAccountHome,
     OrcaNoDeathEvidence,
     OrcaLaunchUnknown,
@@ -58,7 +61,7 @@ pub enum ReasonCode {
 }
 
 impl ReasonCode {
-    pub const ALL: [ReasonCode; 44] = [
+    pub const ALL: [ReasonCode; 46] = [
         Self::SourceUnavailable,
         Self::SourceSchemaDrift,
         Self::SourceUnverified,
@@ -66,6 +69,8 @@ impl ReasonCode {
         Self::SourceChanged,
         Self::OrcaNoBinding,
         Self::OrcaAmbiguousPlace,
+        Self::OrcaDispatchEnded,
+        Self::OrcaNoActivePlace,
         Self::OrcaAccountHome,
         Self::OrcaNoDeathEvidence,
         Self::OrcaLaunchUnknown,
@@ -114,6 +119,8 @@ impl ReasonCode {
             Self::SourceChanged => "source_changed",
             Self::OrcaNoBinding => "orca_no_binding",
             Self::OrcaAmbiguousPlace => "orca_ambiguous_place",
+            Self::OrcaDispatchEnded => "orca_dispatch_ended",
+            Self::OrcaNoActivePlace => "orca_no_active_place",
             Self::OrcaAccountHome => "orca_account_home",
             Self::OrcaNoDeathEvidence => "orca_no_death_evidence",
             Self::OrcaLaunchUnknown => "orca_launch_unknown",
@@ -178,6 +185,8 @@ pub fn note(code: &str) -> Option<&'static str> {
         "source_changed" => "任务来源已变化",
         "orca_no_binding" => "未找到对应的 Orca 会话绑定",
         "orca_ambiguous_place" => "Orca 会话位置不唯一或不一致",
+        "orca_dispatch_ended" => "Orca 派工已结束",
+        "orca_no_active_place" => "Orca 会话已关闭，请先打开该会话",
         "orca_account_home" => "Orca 凭据目录与系统账号不符",
         "orca_no_death_evidence" => "Orca 进程交接中，尚未确认原进程退出",
         "orca_launch_unknown" => "未确认 Orca 进程启动时的账号",

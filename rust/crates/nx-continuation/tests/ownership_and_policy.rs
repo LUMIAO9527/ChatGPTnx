@@ -82,7 +82,7 @@ fn dispatch_ownership_and_role_resolution_fail_closed() {
                 status: status.to_owned(),
                 completed_at: None,
             }]),
-            DispatchOwnership::Inactive
+            DispatchOwnership::Terminated
         );
     }
     assert_eq!(
@@ -97,7 +97,7 @@ fn dispatch_ownership_and_role_resolution_fail_closed() {
             status: "dispatched".to_owned(),
             completed_at: Some(12.0),
         }]),
-        DispatchOwnership::Inactive
+        DispatchOwnership::Terminated
     );
 
     struct Source {
@@ -124,6 +124,15 @@ fn dispatch_ownership_and_role_resolution_fail_closed() {
         session: Some("sid".to_owned()),
         ownership: Some(DispatchOwnership::Inactive),
     };
+    let ended = Source {
+        session: Some("sid".to_owned()),
+        ownership: Some(DispatchOwnership::Terminated),
+    };
+    let role = resolve_orca_role(&ended, Some("t"), Some("turn"), Some("ordinary_chat"));
+    assert_eq!(role, "terminated_structworker");
+    let decision = classify_ownership(Some("orca"), Some(&role));
+    assert_eq!(decision.ownership, Ownership::TerminatedDispatch);
+    assert_eq!(decision.reason.as_deref(), Some("orca_dispatch_ended"));
     assert_eq!(
         resolve_orca_role(&inactive, Some("t"), Some("turn"), Some("local_bot_home")),
         "local_bot_home"

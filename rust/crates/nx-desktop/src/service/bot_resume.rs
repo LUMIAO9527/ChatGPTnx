@@ -247,6 +247,12 @@ impl Service {
         }
     }
     pub(crate) fn poll_bot_resume(&mut self) -> bool {
+        self.poll_codex_download();
+        #[cfg(windows)]
+        self.poll_early_anchor();
+        if self.poll_desktop_login() {
+            return true;
+        }
         if self.login_flow.borrow().is_some() {
             #[cfg(windows)]
             self.poll_queries();
@@ -277,8 +283,9 @@ impl Service {
         }
         #[cfg(windows)]
         let watching = {
+            let querying = self.poll_queries();
             let watching = !self.quota_recovering() && self.poll_limit();
-            self.poll_queries() || watching
+            querying || watching
         };
         #[cfg(not(windows))]
         let watching = false;

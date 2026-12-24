@@ -139,12 +139,13 @@ window.NXViews.update = c => {
   const {data,esc,icon}=c,u=data.update||{},status=u.status||'idle';
   const working=['checking','downloading','installing'].includes(status);
   const blocked=!!(data.adding||data.reauth||data.operation||['switching','resuming','queued'].includes(data.resume?.phase));
-  const action=status==='ready'?'install-update':status==='available'||status==='error'&&u.available?'download-update':'check-update';
-  const label={checking:'正在检查…',downloading:`下载中 ${Number(u.progress)||0}%`,installing:'正在重启…',ready:'重启并更新',available:'下载更新'}[status]||(status==='error'?'重试':'检查更新');
+  const action=status==='ready'?'install-update':status==='available'||status==='error'&&u.failure_stage==='download'?'download-update':'check-update';
+  const label={checking:'正在检查…',downloading:u.cancelling?'正在取消…':Number.isFinite(u.progress)?`下载中 ${u.progress}%`:'正在下载…',installing:'正在重启…',ready:'重启并更新',available:'下载更新'}[status]||(status==='error'?'重试':'检查更新');
   const disabled=working||status==='ready'&&blocked||action==='download-update'&&u.installable===false;
   const hasNotes=!!(u.available&&u.notes),notesOpen=hasNotes&&c.ui.disclosures.has('update-notes');
   const stateTitle={idle:'检查是否有新版本',checking:'正在检查更新…',current:'当前已是最新版本',available:'发现可用更新',downloading:'正在下载更新…',ready:'更新已准备好',installing:'正在重启并更新…',error:'更新未完成'}[status]||'检查是否有新版本';
-  const updateError=status==='error'?window.NXNotifications.failure(u,'更新失败'):'';
+  const updateError=status==='error'?window.NXNotifications.failure(u,
+    u.failure_stage==='check'?'检查更新失败，请重试':u.failure_stage==='download'?'下载更新失败，请重试':'更新失败'):'';
   const description=status==='ready'&&blocked?'请完成登录、切号或任务接续后更新。':updateError|| (u.available?`版本 ${u.version}${u.installable===false?' · 内置更新仅适用于独立 EXE':status==='ready'?' · 已通过校验':''}`:'从 GitHub 获取最新正式版。');
   const versionLabel=`版本 ${u.version||''}`;
   const versionEntry=hasNotes?`<button id="update-notes-toggle" class="control control--large update-notes-toggle" data-action="toggle-update-notes" aria-controls="update-notes-body" aria-expanded="${notesOpen}" aria-label="${notesOpen?'收起':'查看'}${esc(versionLabel)}的更新说明">${esc(versionLabel)}${icon('chevron')}</button>`:esc(description);
@@ -157,9 +158,9 @@ window.NXViews.update = c => {
       <div id="update-notes-body" class="update-notes-body" tabindex="0" role="region" aria-label="更新内容" ${notesOpen?'':'hidden'}>${esc(u.notes||'')}</div></div>
       <div class="update-tools" ${status==='downloading'||contextMessage?'':'hidden'}>
       <p id="update-context" class="update-context" aria-live="polite" ${contextMessage?'':'hidden'}>${esc(contextMessage||'')}</p>
-      <progress class="update-progress" max="100" value="${Number(u.progress)||0}" aria-label="更新下载进度" ${status==='downloading'?'':'hidden'}></progress></div></section>
+      <progress class="update-progress" max="100" ${Number.isFinite(u.progress)?`value="${u.progress}"`:''} aria-label="更新下载进度" ${status==='downloading'?'':'hidden'}></progress></div></section>
       <p class="update-preserve">更新后保留账号与设置</p>`,
-    foot:`${status==='downloading'?'<button class="control control--large secondary update-cancel" data-action="cancel-update-download">取消下载</button>':''}
+    foot:`${status==='downloading'&&!u.cancelling?'<button class="control control--large secondary update-cancel" data-action="cancel-update-download">取消下载</button>':''}
       <button id="update-primary" class="control control--large primary update-primary${action==='install-update'?' control--confirmation':''}" data-action="${action}" aria-busy="${working}" aria-describedby="update-description update-context" ${disabled?'disabled':''}>${icon(!working&&action==='download-update'?'download':'refresh',working?'spinner':'')}<span>${esc(label)}</span></button>`,
     footClass:'update-footer'};
 };

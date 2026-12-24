@@ -560,9 +560,18 @@ pub fn locate_codex(
     process: &dyn ProcessPort,
     data_dir: &Path,
 ) -> std::result::Result<PathBuf, PortError> {
+    resolve_codex(process, data_dir).map(|(path, _)| path)
+}
+
+pub(crate) fn resolve_codex(
+    process: &dyn ProcessPort,
+    data_dir: &Path,
+) -> std::result::Result<(PathBuf, &'static str), PortError> {
     match process.locate_codex() {
-        Ok(path) => Ok(path),
-        Err(error) => codex_fetch::cached_codex(data_dir).ok_or(error),
+        Ok(path) => Ok((path, "system")),
+        Err(error) => codex_fetch::cached_codex(data_dir)
+            .map(|path| (path, "managed_cache"))
+            .ok_or(error),
     }
 }
 

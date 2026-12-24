@@ -16,6 +16,14 @@
   phrases('重新扫码', '连接已失效，请重新扫码', '请重新扫码连接', '连接已失效或被拒绝，请重新扫码');
   phrases('权限不足', 'forbidden', 'permission_denied', 'access_denied', 'readonly', 'notallowederror');
   phrases('状态已变化', 'conflict', 'identity_changed', '状态已变化，请刷新');
+  phrases('状态读取超时，请刷新', 'bridge_timeout');
+  phrases('操作结果待确认，请刷新状态', 'bridge_result_unknown');
+  phrases('请选择二维码图片，或按 Ctrl+V 粘贴', 'qr_clipboard_empty');
+  phrases('无法读取剪贴板，请按 Ctrl+V 粘贴', 'qr_clipboard_denied');
+  phrases('图片过大，请裁剪二维码后重试', 'qr_image_too_large');
+  phrases('未识别到验证器二维码，请换一张清晰图片', 'qr_not_recognized');
+  phrases('无法读取图片，请选择 PNG 或 JPEG', 'qr_invalid_image', 'qr_picker_failed');
+  phrases('每次最多选择 50 张图片', 'qr_too_many');
   phrases('操作已取消', 'cancelled', 'canceled', 'aborterror');
   phrases('暂时锁定', 'locked', 'store_locked', 'vault_locked');
   phrases('账号不存在', 'account_not_found', '账号不在清单中');
@@ -71,6 +79,12 @@
   phrases('无法打开登录窗口', 'browser', 'browser_launch_failed', 'browser_open_failed',
     'open_login_browser_failed', 'login_window_failed');
   phrases('下载登录组件失败', 'codex_download');
+  phrases('下载超时，请重试', 'codex_download_timeout');
+  phrases('请检查网络后重试', 'codex_download_network');
+  phrases('请检查磁盘空间和写入权限', 'codex_download_disk');
+  phrases('组件校验失败，请重新下载', 'codex_download_verification');
+  phrases('组件超过大小限制，请稍后重试', 'codex_download_size');
+  phrases('暂无适用组件，请稍后重试', 'codex_download_release');
   phrases('已取消下载官方登录组件', 'codex_download_cancelled');
   phrases('无法打开桌面端登录', 'desktop_login', 'desktop_login_failed');
   phrases('登录目录不可用', 'isolated_root');

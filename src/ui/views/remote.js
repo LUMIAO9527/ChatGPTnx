@@ -478,8 +478,14 @@ window.NXRemote = (() => {
         if (action==='revoke'||action==='rename')
           ctx.notify(action==='revoke'?'已解除设备配对':'设备名称已更新',{tone:'success'});
       }
-    } catch {
-      if (epoch===generation) error='远程操作失败';
+    } catch (failure) {
+      if (epoch===generation) error=window.NXNotifications.failure(failure,'远程操作失败');
+      if (failure?.code==='bridge_result_unknown'&&epoch===generation&&ctx.active()) {
+        try {
+          const next=await ctx.api('remote_connection','status');
+          if(epoch===generation&&ctx.active()&&next)setState(next,ctx);
+        } catch (_) {}
+      }
     } finally {
       if (running===request) running=null;
     }

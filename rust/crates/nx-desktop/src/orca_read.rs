@@ -1250,6 +1250,7 @@ impl OrcaRead {
         let ownership = self.dispatch_ownership(&session)?;
         Ok(match ownership {
             DispatchOwnership::Managed => "structworker".to_owned(),
+            DispatchOwnership::Terminated => "terminated_structworker".to_owned(),
             DispatchOwnership::Inactive => {
                 if is_nx_orca_role(explicit_role) {
                     explicit_role.unwrap_or("ordinary_chat").to_owned()
@@ -1306,6 +1307,13 @@ impl OrcaRead {
         if ownership == DispatchOwnership::Managed {
             return Ok(OrcaRoleInfo {
                 role: "structworker".to_owned(),
+                asleep,
+                ownership,
+            });
+        }
+        if ownership == DispatchOwnership::Terminated {
+            return Ok(OrcaRoleInfo {
+                role: "terminated_structworker".to_owned(),
                 asleep,
                 ownership,
             });
@@ -2415,7 +2423,25 @@ impl OrcaRead {
                 self_managed: true,
             });
         }
-        let (rows, switches, blocked) = self.load_store_rows(details)?;
+        let (mut rows, switches, blocked) = self.load_store_rows(details)?;
+        if details {
+            for row in &mut rows {
+                if row.str_at("route") == Some("orca")
+                    && row.str_at("reason") == Some("orca_ambiguous_place")
+                    && self.resolve_orca_role(row.str_at("thread_id"), row.str_at("turn_id"), None)
+                        == "terminated_structworker"
+                {
+                    row.set("state", "skipped".into());
+                    row.set("reason", "orca_dispatch_ended".into());
+                    row.set(
+                        "note",
+                        nx_continuation::model::note("orca_dispatch_ended")
+                            .unwrap()
+                            .into(),
+                    );
+                }
+            }
+        }
         // External read-only metadata I/O happens after the continuation store
         // lock has been released by ContinuationStore::open.
         let metadata = if details {

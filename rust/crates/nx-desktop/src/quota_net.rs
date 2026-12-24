@@ -544,6 +544,60 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         self.query_with_delivery(email, current, mode, cancel, &mut None)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn early_anchor_quota(
+        &self,
+        email: &str,
+        path: &Path,
+        before: &str,
+        raw: &[u8],
+        cancel: &CancelFlag,
+    ) -> Option<Json> {
+        let document = credential_document(raw).ok()?;
+        let fingerprint = credential_fingerprint(raw).ok()?;
+        if document.email != email
+            || document.workspace != document.account_id
+            || !policy_status(
+                self.state,
+                self.clock.now_unix() as f64,
+                email,
+                &fingerprint,
+                true,
+                "account",
+            )
+            .ok()?
+            .ready
+        {
+            return None;
+        }
+        let result = self.primary_work(
+            email,
+            path,
+            before,
+            &document.access_token,
+            &document.account_id,
+            Some(cancel),
+            self.clock.monotonic_ms().saturating_add(15_000),
+            next_round(),
+        );
+        match result {
+            Ok(value) => {
+                policy_succeeded(self.state, email, &fingerprint).ok()?;
+                Some(value)
+            }
+            Err(failure) => {
+                self.record_failure(
+                    email,
+                    &fingerprint,
+                    &failure,
+                    "account",
+                    self.clock.now_unix() as f64,
+                );
+                None
+            }
+        }
+    }
+
     pub(crate) fn query_with_delivery(
         &self,
         email: &str,
@@ -3836,6 +3890,22 @@ pub(crate) fn dsh_wallet(token: &str) -> Result<HttpResponse, PortError> {
 }
 
 #[cfg(windows)]
+pub(crate) fn release_with_progress(
+    request: &HttpRequest,
+    limit: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: crate::updater::DownloadProgress<'_>,
+) -> Result<HttpResponse, PortError> {
+    if request.method != "GET"
+        || !crate::updater::allow_url(&request.url)
+        || !request.body.is_empty()
+    {
+        return Err(PortError::Io("invalid release request".into()));
+    }
+    winhttp_impl::send_release(request, limit, cancel, Some(progress))
+}
+
+#[cfg(windows)]
 impl HttpPort for WinHttpPort {
     #[cfg(windows)]
     fn probe_relay(
@@ -3857,7 +3927,7 @@ impl HttpPort for WinHttpPort {
         {
             return Err(PortError::Io("invalid release request".into()));
         }
-        winhttp_impl::send_release(request, limit, cancel)
+        winhttp_impl::send_release(request, limit, cancel, None)
     }
 
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, PortError> {
@@ -4424,8 +4494,14 @@ mod winhttp_impl {
         request: &HttpRequest,
         limit: usize,
         cancel: &AtomicBool,
+        progress: Option<crate::updater::DownloadProgress<'_>>,
     ) -> Result<HttpResponse, PortError> {
-        send_with(request, 180_000, &RealWinHttp, Some((limit, cancel)))
+        send_with(
+            request,
+            180_000,
+            &RealWinHttp,
+            Some((limit, cancel, progress)),
+        )
     }
 
     pub(super) fn plan(provider: &str, key: &str) -> Result<HttpResponse, PortError> {
@@ -4458,7 +4534,11 @@ mod winhttp_impl {
         request: &HttpRequest,
         timeout_ms: u64,
         api: &A,
-        release: Option<(usize, &AtomicBool)>,
+        release: Option<(
+            usize,
+            &AtomicBool,
+            Option<crate::updater::DownloadProgress<'_>>,
+        )>,
     ) -> Result<HttpResponse, PortError> {
         send_to(request, timeout_ms, api, release, false)
     }
@@ -4541,7 +4621,11 @@ mod winhttp_impl {
         request: &HttpRequest,
         timeout_ms: u64,
         api: &A,
-        release: Option<(usize, &AtomicBool)>,
+        release: Option<(
+            usize,
+            &AtomicBool,
+            Option<crate::updater::DownloadProgress<'_>>,
+        )>,
         wallet: bool,
     ) -> Result<HttpResponse, PortError> {
         if !matches!(request.method.as_str(), "GET" | "POST") {
@@ -4675,10 +4759,19 @@ mod winhttp_impl {
         let limit = if wallet {
             65536
         } else {
-            release.map_or(MAX_RESPONSE_BYTES, |(limit, _)| limit)
+            release.map_or(MAX_RESPONSE_BYTES, |(limit, _, _)| limit)
         };
+        let progress = release.and_then(|(_, _, progress)| progress);
+        let total = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.parse::<usize>().ok())
+            .filter(|size| *size > 0 && *size <= limit);
+        if let Some(progress) = progress.filter(|_| status == 200) {
+            progress(0, total);
+        }
         while release.is_none() || status == 200 {
-            if release.is_some_and(|(_, cancel)| cancel.load(Ordering::Acquire)) {
+            if release.is_some_and(|(_, cancel, _)| cancel.load(Ordering::Acquire)) {
                 return Err(PortError::Io("release request cancelled".into()));
             }
             let mut read = 0u32;
@@ -4696,6 +4789,9 @@ mod winhttp_impl {
                 break;
             }
             response_body.extend_from_slice(&chunk[..read as usize]);
+            if let Some(progress) = progress {
+                progress(response_body.len(), total);
+            }
             if response_body.len() > limit {
                 response_body.truncate(limit + 1);
                 break;

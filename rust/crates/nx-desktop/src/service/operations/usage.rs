@@ -826,6 +826,8 @@ impl Service {
             return false;
         }
         let Some(row) = saved else { return false };
+        #[cfg(windows)]
+        self.observe_fresh_quota(s, email, &value);
         self.notices.record(
             &self.settings,
             email,

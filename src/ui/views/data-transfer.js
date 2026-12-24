@@ -88,7 +88,7 @@ window.NXDataTransfer = (() => {
     let reviewed=false;
     flow.working='read';flow.error='';c.render();
     try{
-      const result=await c.api('authenticator_choose');
+      const result=await c.browserDialog(()=>c.api('authenticator_choose'));
       if(flow!==authenticator){cancelAuthenticator(c,result);return;}
       if(result?.cancelled)return;
       if(!result?.ok)throw result;
@@ -560,13 +560,23 @@ window.NXDataTransfer = (() => {
     const previous=state[key],current=++ticket;
     state[key]='working';state.error='';c.render();
     try{
-      const result=await c.api(method,...args);
+      const result=await c.api(method,...args).catch(async error=>{
+        if(error?.code==='bridge_result_unknown'&&error.requestId&&['backup_import','backup_export'].includes(method)){
+          const receipt=await c.api('get_request_status',error.requestId).catch(()=>null);
+          if(receipt?.ok)return receipt;
+        }
+        throw error;
+      });
       if(current!==ticket)return;
       if(!result?.ok)throw result;
       if(result.cancelled){state[key]=previous;c.render();return;}
       done?.(result);state[key]='done';
       await c.refresh();
-    }catch(error){if(current!==ticket)return;state[key]=previous;state.error=failure(error,'操作失败');}
+    }catch(error){
+      if(error?.code==='bridge_result_unknown')await c.refresh();
+      if(current!==ticket)return;
+      state[key]=previous;state.error=failure(error,'操作失败');
+    }
     if(c.ui.page===page)c.render();
   }
   async function choose(c){

@@ -33,6 +33,7 @@
     useExistingBrowser:false,
     loginBrowserMenuOpen:false,
     codexPrompt:null,
+    codexCapability:"unknown",
     codexBrowserChosen:false,
     binding:null};
   let connected = false, bridgeError = '', acting = false, previousFocus = null, previousFocusKey = null, freshSignature = '', pollTimer = null, panelVisible = !!config.demo;
@@ -77,6 +78,7 @@
   }
   let notification=null,notificationTimer=null,activeStatusKey='',lastAnnouncedStatus='';
   let switchNotice=null,switchNoticeTimer=null,switchInProgress=false;
+  const switchResults=new Set();
   const pendingSwitchNotices=[];
   let sequence=0,bridgeId=0,refreshId=null;
   let backgroundRefreshKey=null,quotaFailureKeys=new Map();
@@ -117,8 +119,19 @@
   }
   const quotaRefreshOperation=()=>data.operation?.kind==='refresh'?data.operation:null;
   const quotaRefreshRequested=()=>['refresh','refresh_one'].includes(controlOperation?.method);
+  const loginPage=()=>['add','reauth'].includes(ui.page);
+  const codexResult=()=>{
+    const result=data.codex_download_result;
+    return result?.kind===ui.page&&(ui.page!=='reauth'||result.email===ui.email)?result:null;
+  };
+  const codexFailure=result=>failure({code:result.failure_category&&'codex_download_'+result.failure_category,
+    error_code:result.failure_category==='login'?result.error_code:undefined},'下载登录组件失败');
+  const desktopLoginActive=()=>ui.page==='add'?data.adding:!!(data.reauth&&data.reauth.phase!=='ready');
+  const codexCardActive=()=>loginPage()&&(data.login?.phase==='downloading'||
+    (!data.login&&!desktopLoginActive()&&(ui.codexCapability!=='available'||codexResult())));
   function selectStatus(surface){
     if(bridgeError)return {key:'bridge:'+bridgeId,bar:statusBar({text:'本地连接中断 · 点击重新连接',tone:'warning',action:'refresh-state'})};
+    if(codexCardActive())return;
     if(switchNotice)return {key:switchNotice.key,bar:statusBar(switchNotice)};
     const op=data.operation;
     if(quotaRefreshOperation()){
@@ -158,9 +171,13 @@
     if(pendingSwitchNotices.length)advanceSwitchNotice();
   }
 
-  window.chrome?.webview?.addEventListener('message',({data:event})=>{
-    if(event?.event!=='switch_notice'||typeof event.text!=='string'||
-       !['progress','success','warning'].includes(event.tone))return;
+  function presentSwitchNotice(event){
+    const key=event.result&&event.operation_id?'result:'+event.operation_id:'switch-notice:'+(++sequence);
+    if(event.result&&event.operation_id){
+      if(switchResults.has(key))return;
+      switchResults.add(key);
+      if(switchResults.size>64)switchResults.delete(switchResults.values().next().value);
+    }
     switchInProgress=event.active===true;
     if(event.start){
       clearTimeout(switchNoticeTimer);
@@ -170,10 +187,17 @@
       clearTimeout(switchNoticeTimer);
       switchNoticeTimer=null;
     }
-    pendingSwitchNotices.push({key:'switch-notice:'+(++sequence),text:event.text,tone:event.tone,active:switchInProgress});
+    pendingSwitchNotices.push({key,text:event.text,tone:event.tone,active:switchInProgress});
     if(switchNoticeTimer===null)advanceSwitchNotice();
     render();
+  }
+  window.chrome?.webview?.addEventListener('message',({data:event})=>{
+    if(event?.event==='switch_notice'&&typeof event.text==='string'&&
+       ['progress','success','warning'].includes(event.tone))presentSwitchNotice(event);
   });
+  function presentSwitchResult(id,text,tone){
+    presentSwitchNotice({operation_id:id,result:true,text,tone});
+  }
   function paintNotifications() {
     const surface=ui.page&&!sheet.hidden?sheet:home;
     const event=selectStatus(surface);
@@ -293,14 +317,23 @@
   }
   function notice() {
     const entry=(key,bar)=>({key,bar});
-    if(data.login?.phase==='downloading')return '';
+    if(data.login?.phase==='downloading')return entry('codex:'+data.login.id,statusBar({
+      text:progressText(data.login_progress?.message,'正在下载官方登录组件…'),
+      action:data.login.kind,attrs:`data-email="${esc(data.login.email||'')}"`,tone:'progress'
+    }));
     if(data.login)return entry('login:'+data.login.id,statusBar({text:progressText(data.login_progress?.message,'等待登录'),action:data.login.kind,symbol:'user',attrs:`data-email="${esc(data.login.email||'')}"`}));
     if(data.reauth)return entry('reauth:'+(data.reauth.id??data.reauth.email),statusBar({text:progressText(data.login_progress?.message,'等待重新登录'),action:'reauth',symbol:'user',attrs:`data-email="${esc(data.reauth.email)}"`}));
     if(data.adding)return entry('adding',statusBar({text:'正在添加账号，返回完成',action:'add',symbol:'user'}));
     if(data.operation&&data.operation.kind!=='refresh')return entry('operation:'+data.operation.id,statusBar({text:progressText(data.operation.phase,'操作进行中'),tone:'progress'}));
     if(data.monitor_health?.state==='degraded')return entry('monitor',statusBar({text:'任务监控暂不可用 · 正在延迟重试',tone:'warning'}));
     const resume=resumeNotice();if(resume)return entry(resumeKey(),resume);
-    if(data.last_error)return entry('error:'+data.last_error.id,statusBar({text:failure(data.last_error),tone:'error'}));
+    if(data.last_error){
+      const error=data.last_error, isCodex=data.codex_download_result?.id===error.id;
+      return entry('error:'+(error.id||error.error_code||'operation'),statusBar({
+        text:isCodex?codexFailure(error):failure(error),tone:'error',action:isCodex?error.kind:undefined,
+        attrs:isCodex?`data-email="${esc(error.email||'')}"`:''
+      }));
+    }
     if(data.relay_wait&&!(ui.page==='detail'&&ui.email===data.relay_wait.email)){
       const waiting=data.accounts.find(a=>a.email===data.relay_wait.email);
       if(waiting)return entry('wait:'+(data.relay_wait.id??waiting.email),statusBar({text:`${name(waiting)} · 等待额度恢复后接力`,action:'detail',symbol:'clock',attrs:`data-email="${esc(waiting.email)}"`}));
@@ -429,7 +462,8 @@
     const expanded=sheetVisible&&!!details&&!details.closest('[hidden]');
     const remote=sheetVisible&&['remote','connection'].includes(ui.page);
     const modal=sheetVisible&&(['confirm','remove','reauth','data-export','data-import','account-transfer',
-      'account-fill','credential-import','credential-fill','uninstall'].includes(ui.page)||!!(ui.providerForm||ui.providerConfirm||ui.binding||ui.resumeClearConfirm||resetConfirmation)||
+      'account-fill','credential-import','credential-fill','uninstall','authenticator-import'].includes(ui.page)||
+      (ui.page==='detail'&&ui.disclosures.has('meta:'+ui.email))||!!(ui.providerForm||ui.providerConfirm||ui.binding||ui.resumeClearConfirm||resetConfirmation)||
       Boolean(sheet.contains(focused)&&focused?.matches(panelEditorSelector)&&!focused.closest('[hidden]')));
     const flags=[addOpen,expanded,remote,modal,panelVisible&&browserDialogs.size>0];
     if(flags.every((value,index)=>value===focusFlags[index]))return;
@@ -455,18 +489,23 @@
     publishPanelFocus();
   }
 
-  async function confirmInPanel(text){
+  async function browserDialog(open){
     const token=Symbol();
     browserDialogs.add(token);
     try{
       await syncPanelFocusGuard();
-      return window.confirm(text);
-    }catch(error){
-      notifyFailure(error,'无法打开确认窗口');
-      return false;
+      return await open();
     }finally{
       browserDialogs.delete(token);
       publishPanelFocus();
+    }
+  }
+
+  async function confirmInPanel(text){
+    try{return await browserDialog(()=>window.confirm(text));}
+    catch(error){
+      notifyFailure(error,'无法打开确认窗口');
+      return false;
     }
   }
   function revealCredentialActions(selector,isActive) {
@@ -490,7 +529,8 @@
     const ticket=navigation.ticket();
     binding.error='';binding.busy=true;renderSheet();
     try {
-      const result=await api(method,{email:binding.email,...(image?{image}:{})});
+      const read=()=>api(method,{email:binding.email,...(image?{image}:{})});
+      const result=await (method==='mfa_choose'?browserDialog(read):read());
       if(!navigation.current(ticket)||ui.binding!==binding){
         if(result?.token)await api('mfa_cancel',{email:binding.email,token:result.token});
         return;
@@ -508,6 +548,20 @@
       }
     }
   }
+  let codexCheck=0;
+  async function preflightCodex(page, ticket){
+    const check=++codexCheck;
+    try{
+      const result=await api('codex_capability');
+      if(!navigation.current(ticket)||ui.page!==page||check!==codexCheck)return;
+      ui.codexCapability=['available','missing'].includes(result?.state)?result.state:'unknown';
+      ui.codexPrompt=ui.codexCapability==='missing'?page:null;
+    }catch{
+      if(!navigation.current(ticket)||ui.page!==page||check!==codexCheck)return;
+      ui.codexCapability='unknown';
+    }
+    renderSheet();
+  }
   function show(page, target=null, push=true, saved=null, expand='') {
     if(window.NXDataTransfer?.busy(ui.page))return;
     const previous=push&&ui.page?sheetHistory():null;
@@ -517,6 +571,7 @@
     const aliases={automation:null,notifications:'notifications','relay-accounts':'relay',hotkeys:'hotkeys',archives:'archives','resume-message':'message','resume-clear':'resume-history'};
     const initial=page;
     ui.codexPrompt=null;
+    ui.codexCapability=config.demo?'available':'unknown';
     resetLoginBrowser();
     if(Object.hasOwn(aliases,page))page='settings';
     if(page==='edit')page='detail';
@@ -558,10 +613,13 @@
     if(!saved?.focus) $('#sheet-title')?.focus({preventScroll:true});
     window.NXMotion?.paint(sheet);
     if(ui.page==='remote')window.NXRemote.enter(remoteContext());
+    if(loginPage())void preflightCodex(page,navigation.ticket());
+    if(page==='update'&&!config.demo)void api('observe_update').then(()=>poll(true)).catch(()=>{});
   }
   function closeSheet(animate=true) {
     if(window.NXDataTransfer?.busy(ui.page))return;
     ui.codexPrompt=null;
+    ui.codexCapability=config.demo?'available':'unknown';
     resetLoginBrowser();
     clearCredentialForms();
     ui.vaultReveal=null;
@@ -610,11 +668,13 @@
     ui.codexBrowserChosen=false;
   }
   function openLoginButton(action, attrs='', off=false){
+    off=off||ui.codexCapability==='unknown';
     const selected=Number(ui.useExistingBrowser),expanded=ui.loginBrowserMenuOpen&&!off;
     const disabled=off?' disabled':'';
     const missing=ui.codexPrompt===ui.page;
-    const main=actionButton({content:missing?'退出后登录':'打开登录窗口',action,size:'large',className:'login-browser-start',
-      tone:'primary',confirmation:true,label:missing?'备份并退出当前账号后登录':`打开登录窗口（${loginBrowserModes[selected]}）`,attrs:attrs+disabled});
+    const checking=ui.codexCapability==='unknown';
+    const main=actionButton({content:checking?'检测中…':missing?'退出后登录':'打开登录窗口',action,size:'large',className:'login-browser-start',
+      tone:'primary',confirmation:true,label:checking?'正在确认登录组件':missing?'备份并退出当前账号后登录':`打开登录窗口（${loginBrowserModes[selected]}）`,attrs:attrs+disabled});
     return `<div class="login-browser-split">
       ${main}
       <button type="button" class="control control--large primary login-browser-trigger" data-action="login-browser-menu"
@@ -684,7 +744,7 @@
   const statuses={ready:'已计入',pending:'尚未读取',unavailable:'查询失败',missing_total:'未提供累计',duplicate:'重复身份 · 未重复计入',identity_changed:'身份已变 · 请重查'};
   const usageContent=()=>window.NXViews.usage(viewContext());
   function viewContext(){
-    return {data,ui,config,api,refresh:()=>poll(true),esc,icon,tool,name,plan,now,duration,reset,compactReset,quotaValue,resetValue,
+    return {data,ui,config,api,browserDialog,refresh:()=>poll(true),esc,icon,tool,name,plan,now,duration,reset,compactReset,quotaValue,resetValue,
       remaining,resetTitle,segmented,actionButton,selectionButton,switchButton,disabled,scopeUsage,math,metricsRow,countMarkup,short,durText,statuses,
       link,settingsGroup,systemSettings,autoRelaySetting,taskContinuationSetting,
       notificationSettings,quotaSummary,accountChoice,statusBar,statusRegion,hotkeyLabel,dt,resumeContent,
@@ -787,17 +847,25 @@
         const downloading=flow?.phase==='downloading';
         const selectedBrowser=loginBrowserModes[Number(ui.useExistingBrowser)];
         const importCredentials='<button class="control control--large secondary" data-action="import-credential-open">导入已有凭据</button>';
-        const codexCard=!flow&&ui.codexPrompt===ui.page?`<div class="codex-download interaction-row" role="group" aria-label="Codex 登录组件">
+        const downloadResult=codexResult();
+        const problem=downloadResult&&!downloadResult.cancelled?codexFailure(downloadResult):'';
+        const checking=!flow&&!desktopLoginActive()&&ui.codexCapability==='unknown';
+        const cardContent=!flow&&!desktopLoginActive()&&(ui.codexPrompt===ui.page||downloadResult)?`<div class="codex-download interaction-row" role="group" aria-label="Codex 登录组件">
           <span class="avatar" aria-hidden="true">${icon('download')}</span>
-          <span class="codex-download-copy"><strong>未检测到 Codex CLI</strong><small>${ui.codexBrowserChosen?`将用${selectedBrowser}登录`:'下载后无需退出当前账号'}</small></span>
-          <button type="button" class="control secondary codex-download-action" data-action="download-codex" aria-label="${ui.codexBrowserChosen?`确认下载组件并用${selectedBrowser}登录`:'下载官方登录组件'}" ${disabled()}>${ui.codexBrowserChosen?'确认下载':'下载组件'}</button>
+          <span class="codex-download-copy"><strong>${esc(problem||(ui.codexCapability==='available'?'登录组件已可用':'未检测到 Codex CLI'))}</strong><small>${esc(ui.codexBrowserChosen?`将用${selectedBrowser}登录`:downloadResult?.cancelled?'已取消下载':ui.codexCapability==='available'?'可重新打开登录窗口':'下载后无需退出当前账号')}</small></span>
+          ${ui.codexPrompt===ui.page?`<button type="button" class="control secondary codex-download-action" data-action="download-codex" aria-label="${ui.codexBrowserChosen?`确认下载组件并用${selectedBrowser}登录`:'下载官方登录组件'}" ${disabled()}>${ui.codexBrowserChosen?'确认下载':'下载组件'}</button>`:''}
         </div>`:downloading?`<div class="codex-download interaction-row" role="group" aria-label="Codex 登录组件">
           <span class="avatar" aria-hidden="true">${icon('download')}</span>
-          <span class="codex-download-copy"><strong>正在下载组件</strong><small>${esc(progress?.message||'正在下载官方登录组件…')}</small></span>
+          <span class="codex-download-copy"><strong>正在下载组件</strong><small aria-live="polite">${esc(progress?.message||'正在下载官方登录组件…')}</small></span>
           <button type="button" class="control secondary codex-download-action" data-action="cancel-codex-download" aria-label="取消下载官方登录组件" ${progress?.message==='正在取消下载…'?'disabled':''}>取消</button>
+        </div>`:checking?`<div class="codex-download interaction-row" role="status">
+          <span class="avatar" aria-hidden="true">${icon('download')}</span>
+          <span class="codex-download-copy"><strong>${esc(problem||'正在确认登录组件')}</strong></span>
+          ${checking?`<button type="button" class="control secondary" data-action="retry-codex-check">重新检测</button>`:''}
         </div>`:'';
+        const codexCard=`<div data-codex-slot>${cardContent}</div>`;
         const downloadFooter=downloading&&ui.page==='add'?importCredentials:'';
-        const flowStatus=flow&&!downloading?statusRegion(statusBar({
+        const flowStatus=flow&&!codexCardActive()?statusRegion(statusBar({
           text:progressText(progress?.message,'等待登录'),tone:data.operation?'progress':'neutral',className:'flow-status'
         })):'';
         const flowFooter=downloading?downloadFooter:(flow?`<button class="control control--large secondary" data-action="cancel-${flow.kind}" ${flow.phase==='starting'?'disabled':''}>取消登录</button><button class="control control--large primary" data-action="finish-${flow.kind}" ${busy()||progress?.status!=='retry'?'disabled':''}>重试验证</button>`:'');
@@ -812,7 +880,7 @@
             symbol:'shield',title:identity,meta:entry?.has_password||entry?.has_secret?'登录资料已保存':'未保存登录资料',
             id:'reauth-fields',expanded,toggle:'toggle-vault',attrs:attr,
             details:expanded?window.NXVault.credentialDetails(viewContext(),a,manage):''
-          })+(flowStatus||statusRegion(started||data.operation?statusBar({text:progressText(data.operation?.phase??progress?.message,'等待登录'),tone:data.operation?'progress':'neutral',className:'flow-status'}):''));
+          })+(flowStatus||statusRegion(!codexCardActive()&&(started||data.operation)?statusBar({text:progressText(data.operation?.phase??progress?.message,'等待登录'),tone:data.operation?'progress':'neutral',className:'flow-status'}):''));
           if(pending&&!started&&!flow)backAction='cancel-reauth';
           foot=flow?flowFooter:(started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:openLoginButton('start-reauth',attr,busy()));break;
         }
@@ -845,11 +913,11 @@
           pasteDisabled:!!(flow||data.adding||busy()||addPending),
           details:entry?window.NXVault.credentialDetails(viewContext(),entry,false):window.NXVault.addForm(draft,esc,locked)
         })+`
-          ${flowStatus||(data.adding||(draft.problem&&!inlineProblem)||draft.message?statusRegion(statusBar({text:message,className:'flow-status',
+          ${flowStatus||(!codexCardActive()&&(data.adding||(draft.problem&&!inlineProblem)||draft.message)?statusRegion(statusBar({text:message,className:'flow-status',
             tone:draft.problem?'error':data.operation?'progress':ready||ui.email&&!data.adding?'success':'neutral',
             symbol:draft.problem?'info':ready||ui.email&&!data.adding?'check':'clock'})):'')}`;
         foot=flow?flowFooter:(data.adding?button('cancel-add','取消并恢复')+button('finish-add','重试验证','primary',!ready)
-          :button('import-credential-open','导入已有凭据')+(savingForm&&!codexCard
+          :button('import-credential-open','导入已有凭据')+(savingForm&&!cardContent
             ?button('add-save','保存资料','primary')
             :openLoginButton('start-add','',busy()||!!addPending)));
         break;
@@ -962,14 +1030,24 @@
       feedback.finish(token,{text:actionResults[method]||''});
       return result;
     } catch(error) {
-      if(switchingAccount){
+      if(switchingAccount&&error?.code==='bridge_result_unknown'&&error.requestId){
+        const receipt=await api('get_request_status',error.requestId).catch(()=>null);
+        if(receipt?.ok&&receipt.operation_id){
+          await poll(true);
+          return receipt;
+        }
+      }
+      if(switchingAccount||error?.code==='bridge_result_unknown'){
         await poll(true);
         if(!data.switching&&data.operation?.kind!=='switch')clearSwitchProgress();
       }
       feedback.finish(token);
       if(navigation.current(ticket)) {
         if($('#form-error')&&['set_account_meta','set_preferences'].includes(method))formError(failure(error,'保存失败'));
-        else notifyFailure(error);
+        else if(switchingAccount&&error?.operation_id){
+          dismiss('error:'+error.operation_id);
+          presentSwitchResult(error.operation_id,failure(error,'账号切换失败'),'warning');
+        }else if(!error?.id||!['add','reauth'].includes(error.kind))notifyFailure(error);
       }
       return null;
     } finally {
@@ -991,7 +1069,11 @@
       }
       const previousAddStatus=data.add_login_status,revealAdd=workflowResume,recovered=!!bridgeError;
       const prev=JSON.stringify(data);data={...value,settings:{...defaults,...value.settings}};preferences.reconcile(data,settingsTicket);connected=true;bridgeError='';workflowResume=false;
-      if(data.login&&ui.codexPrompt===data.login.kind&&data.login.phase!=='downloading')ui.codexPrompt=null;
+      if(data.login?.kind===ui.page&&data.login.phase==='waiting'){
+        if(ui.codexCapability!=='available')codexCheck++;
+        ui.codexCapability='available';
+        ui.codexPrompt=null;
+      }
       backgroundRefreshKey=data.background_refreshing||(!quotaRefreshOperation()&&data.accounts.some(a=>a.quota_pending))
         ?backgroundRefreshKey??'background-refresh:'+(++sequence):null;
       quotaFailureKeys=new Map(data.accounts.filter(a=>!a.archived&&a.quota_failures>=3)
@@ -1050,10 +1132,13 @@
       if(terminal){
         const done=terminal;ui.submitted=null;
         if(switchInProgress)clearSwitchProgress();
-        if(done.ok && data.current===done.target){if(navigation.current(ui.submittedEpoch))closeSheet();notify('已切换到 '+name(current()),{tone:'success'});}
+        if(done.ok && data.current===done.target){
+          if(navigation.current(ui.submittedEpoch))closeSheet();
+          presentSwitchResult(done.id,'账号已切换','success');
+        }
         else if(!done.ok){
           dismiss('error:'+done.id);
-          notify(failure(data.last_error?.id===done.id?data.last_error:done,'账号切换失败'),{key:'result:'+done.id,tone:'error'});
+          presentSwitchResult(done.id,failure(data.last_error?.id===done.id?data.last_error:done,'账号切换失败'),'warning');
         }
       }
       const resetDone=resetSubmission&&((data.recent_results||[]).find(r=>r.id===resetSubmission)||(data.last_result?.id===resetSubmission?data.last_result:null));
@@ -1264,6 +1349,7 @@
       if(key==='hotkeys')ui.recording=null;
     }
     statusDock.refresh();
+    publishPanelFocus();
   }
   // Native toggle events are queued. Record clicks synchronously so a fast
   // save or refresh cannot rebuild an accordion using its previous state.
@@ -1280,7 +1366,7 @@
     if(r?.already_current||r?.committed){
       clearSwitchProgress();
       if(navigation.current(ui.submittedEpoch))closeSheet();
-      if(r.committed)notify('已切换到 '+name(current()),{tone:'success'});
+      if(r.committed)presentSwitchResult(r.operation_id,'账号已切换','success');
       return;
     }
     if(r?.operation_id){ui.submitted=r.operation_id;await poll();}
@@ -1565,7 +1651,7 @@
           if(action==='start-add'){
             const result=await run('add_start',ui.email||null,ui.useExistingBrowser===true,false,ui.codexPrompt==='add');
             if(navigation.current(ticket)){
-              if(result?.codex_missing)ui.codexPrompt='add';
+              if(result?.codex_missing){ui.codexCapability='missing';ui.codexPrompt='add';}
               else if(result?.accepted)ui.codexPrompt=null;
               if(result&&ui.page==='add'&&data.reauth?.email)show('reauth',data.reauth.email);
             }
@@ -1686,11 +1772,12 @@
         ui.loginBrowserMenuOpen=false;
         const result=await run('reauth_start',target,ui.useExistingBrowser===true,false,ui.codexPrompt==='reauth');
         if(navigation.current(ticket)){
-          if(result?.codex_missing)ui.codexPrompt='reauth';
+          if(result?.codex_missing){ui.codexCapability='missing';ui.codexPrompt='reauth';}
           else if(result?.accepted)ui.codexPrompt=null;
           renderSheet();
         }
         break;}
+      case 'retry-codex-check':void preflightCodex(ui.page,ticket);break;
       case 'download-codex':{
         const kind=ui.codexPrompt;
         if(kind!==ui.page||busy())break;
@@ -1698,8 +1785,7 @@
         break;}
       case 'cancel-codex-download':{
         if(data.login?.phase==='downloading'){
-          const result=await run(data.login.kind+'_cancel',true);
-          if(result?.download_committed&&navigation.current(ticket))notify(result.message);
+          await run(data.login.kind+'_cancel',true);
         }
         break;}
       case 'cancel-reauth':if(await run('reauth_cancel')&&navigation.current(ticket))closeSheet();break;

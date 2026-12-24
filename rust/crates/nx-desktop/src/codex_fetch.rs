@@ -65,13 +65,15 @@ impl CodexArch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchError {
     pub code: &'static str,
+    pub category: &'static str,
     pub message: String,
 }
 
 impl FetchError {
-    fn new(message: &str) -> Self {
+    fn new(category: &'static str, message: &str) -> Self {
         Self {
             code: "codex_download",
+            category,
             message: message.to_owned(),
         }
     }
@@ -79,12 +81,13 @@ impl FetchError {
     pub(crate) fn cancelled() -> Self {
         Self {
             code: "codex_download_cancelled",
+            category: "cancelled",
             message: "已取消下载官方登录组件".to_owned(),
         }
     }
 
     fn format() -> Self {
-        Self::new("组件格式无效，请重新下载")
+        Self::new("verification", "组件格式无效，请重新下载")
     }
 
     pub fn to_json(&self) -> Json {
@@ -92,6 +95,7 @@ impl FetchError {
             ("ok", Json::Bool(false)),
             ("error", Json::from(self.message.clone())),
             ("error_code", Json::from(self.code)),
+            ("failure_category", Json::from(self.category)),
         ])
     }
 }
@@ -147,7 +151,7 @@ fn check_cancel(deadline: Instant, cancel: &AtomicBool) -> Result<(), FetchError
         return Err(FetchError::cancelled());
     }
     if Instant::now() >= deadline {
-        return Err(FetchError::new("下载超时，请重试"));
+        return Err(FetchError::new("timeout", "下载超时，请重试"));
     }
     Ok(())
 }
@@ -158,12 +162,12 @@ fn check_url(url: &str) -> Result<(), FetchError> {
         || url.contains('#')
         || !url.starts_with("https://")
     {
-        return Err(FetchError::new("下载地址无效，请稍后重试"));
+        return Err(FetchError::new("release", "下载地址无效，请稍后重试"));
     }
     let rest = &url["https://".len()..];
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if !HOSTS.contains(&authority) {
-        return Err(FetchError::new("下载地址无效，请稍后重试"));
+        return Err(FetchError::new("release", "下载地址无效，请稍后重试"));
     }
     Ok(())
 }
@@ -272,11 +276,11 @@ pub(crate) fn select_asset(release: &Json, arch: CodexArch) -> Result<Asset, Fet
     let tag = release
         .str_at("tag_name")
         .filter(|tag| valid_tag(tag))
-        .ok_or_else(|| FetchError::new("发布信息无效，请稍后重试"))?;
+        .ok_or_else(|| FetchError::new("release", "发布信息无效，请稍后重试"))?;
     let assets = release
         .get("assets")
         .and_then(Json::as_array)
-        .ok_or_else(|| FetchError::new("发布信息无效，请稍后重试"))?;
+        .ok_or_else(|| FetchError::new("release", "发布信息无效，请稍后重试"))?;
     let executable = format!("codex-{}-pc-windows-msvc.exe", arch.asset_arch());
     for suffix in [".tar.gz", ".zip", ""] {
         let name = format!("{executable}{suffix}");
@@ -298,12 +302,12 @@ pub(crate) fn select_asset(release: &Json, arch: CodexArch) -> Result<Asset, Fet
         }
         let url = format!("https://github.com/openai/codex/releases/download/{tag}/{name}");
         if asset.str_at("browser_download_url") != Some(url.as_str()) {
-            return Err(FetchError::new("下载地址无效，请稍后重试"));
+            return Err(FetchError::new("release", "下载地址无效，请稍后重试"));
         }
         let digest = asset
             .str_at("digest")
             .and_then(valid_digest)
-            .ok_or_else(|| FetchError::new("校验信息无效，请稍后重试"))?;
+            .ok_or_else(|| FetchError::new("verification", "校验信息无效，请稍后重试"))?;
         return Ok(Asset {
             url,
             size,
@@ -312,7 +316,7 @@ pub(crate) fn select_asset(release: &Json, arch: CodexArch) -> Result<Asset, Fet
             suffix: suffix.to_owned(),
         });
     }
-    Err(FetchError::new("暂无适用组件，请稍后重试"))
+    Err(FetchError::new("release", "暂无适用组件，请稍后重试"))
 }
 
 fn is_timeout(error: &std::io::Error) -> bool {
@@ -369,13 +373,13 @@ fn receive(
                         return Err(FetchError::cancelled());
                     }
                     if Instant::now() >= deadline {
-                        return Err(FetchError::new("下载超时，请重试"));
+                        return Err(FetchError::new("timeout", "下载超时，请重试"));
                     }
                     if !is_timeout(&error) {
-                        return Err(FetchError::new("无法连接 GitHub，请检查网络"));
+                        return Err(FetchError::new("network", "无法连接 GitHub，请检查网络"));
                     }
                     if attempt >= RETRY_LIMIT {
-                        return Err(FetchError::new("连接 GitHub 超时，请重试"));
+                        return Err(FetchError::new("timeout", "连接 GitHub 超时，请重试"));
                     }
                     attempt += 1;
                     wait_retry(deadline, cancel, RETRY_DELAY_SECONDS * u64::from(attempt))?;
@@ -383,7 +387,7 @@ fn receive(
             }
         };
         if response.body.len() > cap {
-            return Err(FetchError::new("组件超过大小限制，请稍后重试"));
+            return Err(FetchError::new("size", "组件超过大小限制，请稍后重试"));
         }
         for (name, value) in &response.headers {
             if name.eq_ignore_ascii_case("content-length")
@@ -392,7 +396,7 @@ fn receive(
                     .parse::<usize>()
                     .is_ok_and(|length| length > cap)
             {
-                return Err(FetchError::new("组件超过大小限制，请稍后重试"));
+                return Err(FetchError::new("size", "组件超过大小限制，请稍后重试"));
             }
         }
         match response.status {
@@ -406,14 +410,14 @@ fn receive(
                     .next()
                     .filter(|_| locations.next().is_none())
                     .map(|(_, value)| value.trim().to_owned())
-                    .ok_or_else(|| FetchError::new("下载地址无效，请稍后重试"))?;
+                    .ok_or_else(|| FetchError::new("release", "下载地址无效，请稍后重试"))?;
                 check_url(&next)?;
                 url = next;
             }
-            _ => return Err(FetchError::new("无法连接 GitHub，请检查网络")),
+            _ => return Err(FetchError::new("network", "无法连接 GitHub，请检查网络")),
         }
     }
-    Err(FetchError::new("无法连接 GitHub，请检查网络"))
+    Err(FetchError::new("network", "无法连接 GitHub，请检查网络"))
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<(), FetchError> {
@@ -421,10 +425,10 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), FetchError> {
         .write(true)
         .create_new(true)
         .open(path)
-        .map_err(|_| FetchError::new("无法保存组件，请检查空间和权限"))?;
+        .map_err(|_| FetchError::new("disk", "无法保存组件，请检查空间和权限"))?;
     file.write_all(bytes)
         .and_then(|_| file.flush())
-        .map_err(|_| FetchError::new("无法保存组件，请检查空间和权限"))
+        .map_err(|_| FetchError::new("disk", "无法保存组件，请检查空间和权限"))
 }
 
 fn gunzip(input: &[u8], limit: usize) -> Result<Vec<u8>, FetchError> {
@@ -685,7 +689,7 @@ fn extract_archive(
     check: &dyn Fn() -> Result<(), FetchError>,
 ) -> Result<(), FetchError> {
     if archive.len() > DOWNLOAD_LIMIT {
-        return Err(FetchError::new("组件超过大小限制，请稍后重试"));
+        return Err(FetchError::new("size", "组件超过大小限制，请稍后重试"));
     }
     match suffix {
         ".tar.gz" => extract_tar_gz(archive, target, executable, check),
@@ -711,32 +715,37 @@ fn download_inner(
 ) -> Result<PathBuf, FetchError> {
     check_cancel(deadline, cancel)?;
     let destination = atomic::assert_safe_path(&data_dir.join("codex").join("codex.exe"))
-        .map_err(|_| FetchError::new("无法保存组件，请检查空间和权限"))?;
+        .map_err(|_| FetchError::new("disk", "无法保存组件，请检查空间和权限"))?;
     let parent = destination
         .parent()
-        .ok_or_else(|| FetchError::new("无法保存组件，请检查空间和权限"))?;
-    fs::create_dir_all(parent).map_err(|_| FetchError::new("无法保存组件，请检查空间和权限"))?;
+        .ok_or_else(|| FetchError::new("disk", "无法保存组件，请检查空间和权限"))?;
+    fs::create_dir_all(parent)
+        .map_err(|_| FetchError::new("disk", "无法保存组件，请检查空间和权限"))?;
     let _ = crate::vault_store::secure_private_path(parent);
     let stage = parent.join(format!(".download-{}", nx_vault::random_hex(12)));
-    fs::create_dir(&stage).map_err(|_| FetchError::new("无法保存组件，请检查空间和权限"))?;
+    fs::create_dir(&stage)
+        .map_err(|_| FetchError::new("disk", "无法保存组件，请检查空间和权限"))?;
     let _ = crate::vault_store::secure_private_path(&stage);
     let _guard = StageGuard(stage.clone());
     let metadata = receive(source, RELEASE, METADATA_LIMIT, cancel, deadline)?;
-    let release =
-        Json::parse_bytes(&metadata).map_err(|_| FetchError::new("发布信息无效，请稍后重试"))?;
+    let release = Json::parse_bytes(&metadata)
+        .map_err(|_| FetchError::new("release", "发布信息无效，请稍后重试"))?;
     let asset = select_asset(&release, arch)?;
     let archive = receive(source, &asset.url, asset.size, cancel, deadline)?;
     if archive.len() != asset.size {
-        return Err(FetchError::new("SHA-256 校验失败，请重试"));
+        return Err(FetchError::new("verification", "SHA-256 校验失败，请重试"));
     }
     if sha256::digest_hex(&archive) != asset.digest {
-        return Err(FetchError::new("SHA-256 校验失败，请重试"));
+        return Err(FetchError::new("verification", "SHA-256 校验失败，请重试"));
     }
     let target = stage.join("codex.exe");
     let check = || check_cancel(deadline, cancel);
     extract_archive(&archive, &target, &asset.executable, &asset.suffix, &check)?;
     if !valid_executable(&target, arch.machine()) {
-        return Err(FetchError::new("组件无有效程序，请重新下载"));
+        return Err(FetchError::new(
+            "verification",
+            "组件无有效程序，请重新下载",
+        ));
     }
     if let Some(gate) = commit {
         let _guard = gate
@@ -748,12 +757,12 @@ fn download_inner(
         }
         check_cancel(deadline, cancel)?;
         fs::rename(&target, &destination)
-            .map_err(|_| FetchError::new("无法保存组件，请检查空间和权限"))?;
+            .map_err(|_| FetchError::new("disk", "无法保存组件，请检查空间和权限"))?;
         gate.committed.store(true, Ordering::SeqCst);
     } else {
         check_cancel(deadline, cancel)?;
         fs::rename(&target, &destination)
-            .map_err(|_| FetchError::new("无法保存组件，请检查空间和权限"))?;
+            .map_err(|_| FetchError::new("disk", "无法保存组件，请检查空间和权限"))?;
     }
     Ok(destination)
 }

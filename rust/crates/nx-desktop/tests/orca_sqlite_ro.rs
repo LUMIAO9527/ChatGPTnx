@@ -577,7 +577,7 @@ fn unified_shadow_scans_exact_same_name_hosts_and_orca_roles_without_writes() {
 
     write_profile_index(temp.path(), "alpha", false);
     write_profile(temp.path(), "alpha", "{}", "[]", "[]", "{}");
-    write_orchestration(temp.path(), SESSION, "completed", Some(1));
+    write_orchestration(temp.path(), "another-session", "completed", Some(1));
     let domain_path = temp.path().join("agent-session-domain.db");
     let db = create_domain(&domain_path);
     insert_base_domain(&db, SESSION, "ep", THREADS[2], TURN, 2);
@@ -757,7 +757,13 @@ fn unified_shadow_scans_exact_same_name_hosts_and_orca_roles_without_writes() {
     let bots = format!(r#"[{{"chatSessionId":"{SESSION}","hostId":"local","id":"bot-a"}}]"#);
     write_profile(temp.path(), "alpha", "{}", &bots, "[]", "{}");
     assert_eq!(inspect_orca().role.as_deref(), Some("local_bot_home"));
-    orch.exec("UPDATE dispatch_contexts SET status='dispatched',completed_at=NULL;");
+    orch.exec(&format!(
+        "INSERT INTO dispatch_contexts VALUES ('{SESSION}','stopped',1);"
+    ));
+    let stopped = inspect_orca();
+    assert_eq!(stopped.role.as_deref(), Some("terminated_structworker"));
+    assert_eq!(stopped.assessment.state, State::Cancelled);
+    orch.exec("UPDATE dispatch_contexts SET status='dispatched',completed_at=NULL WHERE status='stopped';");
     let worker = inspect_orca();
     assert_eq!(worker.role.as_deref(), Some("structworker"));
     assert_eq!(worker.assessment.state, State::Delegated);
@@ -2031,7 +2037,7 @@ mod db_watch;
 
 #[test]
 fn switch_watch_observes_sqlite_commits_and_wal_recreation() {
-    use db_watch::{Database, Schedule, Signal, Wake, RETRY};
+    use db_watch::{Database, Health, Schedule, Signal, Wake, RETRY};
     use std::sync::{atomic::AtomicBool, Arc};
 
     for (name, kind) in [
@@ -2044,11 +2050,13 @@ fn switch_watch_observes_sqlite_commits_and_wal_recreation() {
         let path = temp.path().join(name);
         let signal = Signal::default();
         let stop = Arc::new(AtomicBool::new(false));
-        let watcher = db_watch::start(
+        let health = Health::default();
+        let watcher = db_watch::start_with_health(
             temp.path().to_path_buf(),
             kind,
             signal.clone(),
             stop.clone(),
+            health.clone(),
         )
         .expect("watcher thread");
         let mut schedule = Schedule {
@@ -2075,6 +2083,7 @@ fn switch_watch_observes_sqlite_commits_and_wal_recreation() {
             writer.exec("INSERT INTO fixture VALUES (0);");
             std::thread::sleep(Duration::from_millis(20));
         }
+        assert_eq!(*health.lock().unwrap(), (true, 0, None));
         let mut expected = count().unwrap();
         let mut samples = Vec::new();
         for _ in 0..20 {

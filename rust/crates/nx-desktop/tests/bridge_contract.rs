@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SPEC_METHODS: [&str; 93] = [
+const SPEC_METHODS: [&str; 96] = [
     "get_data",
     "get_diagnostics",
     "retry_query",
@@ -65,6 +65,9 @@ const SPEC_METHODS: [&str; 93] = [
     "install_update",
     "backup_info",
     "backup_choose",
+    "codex_capability",
+    "observe_update",
+    "get_request_status",
     "backup_unlock",
     "backup_clear",
     "backup_import",
@@ -305,7 +308,11 @@ fn registers_exactly_the_spec_methods_and_matches_ui_calls() {
     assert_eq!(METHODS.len(), SPEC_METHODS.len());
     let spec: HashSet<&str> = SPEC_METHODS.into_iter().collect();
     let contract: HashSet<&str> = METHODS.iter().map(|method| method.name).collect();
-    assert_eq!(contract.len(), SPEC_METHODS.len(), "duplicate method names in contract");
+    assert_eq!(
+        contract.len(),
+        SPEC_METHODS.len(),
+        "duplicate method names in contract"
+    );
     assert_eq!(contract, spec);
     for name in SPEC_METHODS {
         let spec_entry = bridge::method_spec(name).unwrap_or_else(|| panic!("missing {name}"));

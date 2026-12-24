@@ -364,7 +364,10 @@ pub struct Assessment {
 
 impl Snapshot {
     pub fn assess(&self) -> Assessment {
-        let (state, reason) = if self.cancelled || self.condition == TurnCondition::UserStopped {
+        let (state, reason) = if self.cancelled
+            || self.condition == TurnCondition::UserStopped
+            || self.ownership == Ownership::TerminatedDispatch
+        {
             (State::Cancelled, Ineligible::Cancelled)
         } else if self.condition == TurnCondition::NewInput {
             (State::Superseded, Ineligible::StaleTarget)

@@ -15,9 +15,15 @@ pub enum SwitchNotice {
     ResumeNeedsReview,
 }
 
-pub type SwitchNoticeSink = Arc<dyn Fn(SwitchNotice) + Send + Sync>;
+pub type SwitchNoticeSink = Arc<dyn Fn(Option<&str>, SwitchNotice) + Send + Sync>;
 
 impl SwitchNotice {
+    pub(crate) fn is_result(self) -> bool {
+        matches!(
+            self,
+            Self::Switched | Self::AlreadyCurrent | Self::Failed(_)
+        )
+    }
     pub(crate) fn begins(self) -> bool {
         matches!(self, Self::Switching | Self::Relaying)
     }
@@ -162,12 +168,21 @@ mod tests {
         ports.process = Box::new(FakeProcess::new(true));
         let mut service = Service::with_ports(ports).with_store(store);
         let (send, receive) = std::sync::mpsc::channel();
-        service.set_switch_notice_sink(Some(Arc::new(move |notice| send.send(notice).unwrap())));
+        service.set_switch_notice_sink(Some(Arc::new(move |id, notice| {
+            send.send((id.map(str::to_owned), notice)).unwrap();
+        })));
         let result =
             service.switch_automatic(from, to, &live_hash, &target_hash, 1_736_000_060, false);
         assert_eq!(result.bool_at("committed"), Some(true), "{result:?}");
+        let notices = receive.try_iter().collect::<Vec<_>>();
+        assert!(notices
+            .iter()
+            .all(|(id, _)| id.as_deref() == result.str_at("operation_id")));
         assert_eq!(
-            receive.try_iter().collect::<Vec<_>>(),
+            notices
+                .into_iter()
+                .map(|(_, notice)| notice)
+                .collect::<Vec<_>>(),
             [
                 SwitchNotice::Relaying,
                 SwitchNotice::Stage(SwitchStage::CheckingTarget),

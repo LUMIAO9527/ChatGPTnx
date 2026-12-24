@@ -39,6 +39,14 @@ async def equal_footer(page, selector):
             && buttons[0].classList.contains('secondary') && buttons[1].classList.contains('primary');
     }''')
 
+async def add_footer_clear(page):
+    return await page.locator('.sheet-foot').evaluate('''footer => {
+        const importButton = footer.querySelector('[data-action="import-credential-open"]');
+        const login = footer.querySelector('.login-browser-split');
+        const first = importButton?.getBoundingClientRect(), second = login?.getBoundingClientRect();
+        return first && second && first.top === second.top && first.right <= second.left
+            && first.height === 40 && second.height === 40;
+    }''')
 
 async def main(browser,output,screenshots=None):
     checks=[];errors=[];services=[];calls=[]
@@ -73,6 +81,8 @@ async def main(browser,output,screenshots=None):
                 page.on('pageerror',lambda e:errors.append(str(e)))
                 async def native(method,args):
                     calls.append(method)
+                    if method == 'codex_capability':
+                        return {'state': 'available', 'source': 'system'}
                     return await asyncio.to_thread(getattr(bridge,method),*args)
                 await page.expose_function('nativeCall',native)
                 html=panel(demo=False).replace('window.NX_CONFIG=','window.pywebview={api:new Proxy({},{get:(_,method)=>(...args)=>window.nativeCall(method,args)})};window.NX_CONFIG=',1)
@@ -208,7 +218,7 @@ async def main(browser,output,screenshots=None):
             entry = page.locator('.sheet-foot [data-action="import-credential-open"]')
             checks.append({'name':'credential-entry-replaces-footer-back',
                            'ok':await entry.inner_text()=='导入已有凭据' and await page.locator('.sheet-foot [data-action="back"]').count()==0})
-            checks.append({'name':'add-account-equal-footer','ok':await equal_footer(page,'.add-footer > .control')})
+            checks.append({'name':'add-account-clear-footer','ok':await add_footer_clear(page)})
             if screenshots:
                 await page.locator('#app').screenshot(path=screenshots/'add-account-light.png')
             await entry.click()

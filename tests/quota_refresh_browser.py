@@ -19,11 +19,21 @@ def check_focus_reasons(browser):
     try:
         html = panel(demo=False).replace('<head>', '''<head><script>
           window.focusCalls=[];
+          window.dialogCalls=[];
+          window.update={status:'error',available:true,installable:true,version:'3.0.0',failure_stage:'check'};
+          window.updateObservations=0;
           const account={email:'work@example.invalid',plan:'plus',windows:[],ok:true};
           window.pywebview={api:new Proxy({}, {get:(_,method)=>async(...args)=>{
-            if(method==='get_data')return {accounts:[account],current:account.email,settings:{appearance:'light'}};
+            if(method==='get_data')return {accounts:[account],current:account.email,settings:{appearance:'light'},update};
+            if(method==='codex_capability')return {state:'available',source:'system'};
             if(method==='remote_connection')return {enabled:false,devices:[],pair:null};
             if(method==='set_panel_focus_guard')focusCalls.push(args);
+            if(method==='observe_update')updateObservations++;
+            if(method==='authenticator_choose'){
+              dialogCalls.push(focusCalls.at(-1)?.[5]);
+              if(dialogCalls.length===1)return {ok:true,cancelled:true};
+              throw Object.assign(new Error('fixture'),{code:'qr_picker_failed'});
+            }
             return {ok:true};
           }})};
         </script>''', 1)
@@ -59,6 +69,37 @@ def check_focus_reasons(browser):
         page.wait_for_function('focusCalls.at(-1)?.[0]===true')
         page.evaluate('nxHidden()')
         page.wait_for_function('focusCalls.at(-1)?.every((value,index)=>index===2||value===false)')
+        page.evaluate('nxShown()')
+        page.locator('#home [data-action=detail]').first.click()
+        page.locator('.account-editor summary').click()
+        page.locator('#alias').focus()
+        page.wait_for_function('focusCalls.at(-1)?.[4]===true')
+        page.locator('#alias').blur()
+        assert page.evaluate('focusCalls.at(-1)?.[4]===true')
+        page.locator('.account-editor summary').click()
+        page.wait_for_function('focusCalls.at(-1)?.[4]===false')
+        page.evaluate('nxShown()')
+        page.locator('#home [data-action=settings]').click()
+        page.locator('#sheet [data-action=transfer-open]').click()
+        page.locator('[data-disclosure=authenticator-import] summary').click()
+        choose = page.locator('[data-action=authenticator-choose]')
+        for count in (1, 2):
+            choose.click()
+            page.wait_for_function('(count)=>dialogCalls.length===count && focusCalls.at(-1)?.[5]===false',arg=count)
+        assert page.evaluate('dialogCalls.every(Boolean)')
+        expect(page.locator('.authenticator-import')).to_contain_text('无法读取图片')
+        page.evaluate('nxOpenUpdate()')
+        primary = page.locator('#update-primary')
+        expect(primary).to_have_attribute('data-action','check-update')
+        page.wait_for_function('updateObservations===1')
+        page.evaluate("update={...update,status:'downloading',progress:null};nxOpenUpdate()")
+        progress = page.locator('.update-progress')
+        expect(progress).to_be_visible()
+        assert progress.get_attribute('value') is None
+        page.evaluate("update={...update,progress:37};nxOpenUpdate()")
+        expect(progress).to_have_attribute('value','37')
+        page.evaluate("update={...update,status:'error',failure_stage:'download'};nxOpenUpdate()")
+        expect(primary).to_have_attribute('data-action','download-update')
         assert not errors, errors
     finally:
         page.close()
@@ -207,9 +248,9 @@ def check_full_refresh_and_switch(browser, theme, output):
           window.fixture={completed:0,refreshes:0,operation:null,ready:false,switches:0,seen:[]};
           window.stages=['正在核验目标账号凭据…','正在停止客户端…','正在保存当前账号凭据…',
             '正在更换账号凭据…','正在核验新账号凭据…','正在重启客户端…','账号已切换'];
-          window.sendStage=(text,{start=false,active=true,tone='progress'}={})=>
+          window.sendStage=(text,{start=false,active=true,tone='progress',result=false,id}={})=>
             chrome.webview.dispatchEvent(new MessageEvent('message',{
-              data:{event:'switch_notice',text,start,active,tone}
+              data:{event:'switch_notice',text,start,active,tone,result,operation_id:id}
             }));
           new MutationObserver(()=>{
             const node=document.querySelector('.status-notification .status-text');
@@ -226,7 +267,7 @@ def check_full_refresh_and_switch(browser, theme, output):
               fixture.switches++;
               sendStage('正在准备切换账号…',{start:true});
               await new Promise(resolve=>fixture.completeSwitch=resolve);
-              return {ok:true};
+              return {ok:true,committed:true,operation_id:'switch-1'};
             }
             const value=await call(method,...args);
             if(method!=='get_data')return value;
@@ -316,7 +357,7 @@ def check_full_refresh_and_switch(browser, theme, output):
         expect(status).to_have_text('正在重启客户端…', timeout=5000)
         page.locator('#app').screenshot(path=output / f'manual-switch-{theme}.png')
         page.evaluate("""()=>{
-          sendStage(stages.at(-1),{active:false,tone:'success'});fixture.completeSwitch();
+          sendStage(stages.at(-1),{active:false,tone:'success',result:true,id:'switch-1'});fixture.completeSwitch();
         }""")
         expect(status).to_have_text('账号已切换')
         assert page.evaluate('fixture.seen') == page.evaluate("['正在准备切换账号…',...stages]")

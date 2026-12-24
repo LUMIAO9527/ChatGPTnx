@@ -1964,7 +1964,9 @@ fn switch_notice_and_panel_result_use_the_same_transaction() {
     impl WebViewHost for RecordingHost {
         fn switch_notice_sink(&self) -> Option<SwitchNoticeSink> {
             let notices = self.0.clone();
-            Some(Arc::new(move |notice| notices.lock().unwrap().push(notice)))
+            Some(Arc::new(move |_, notice| {
+                notices.lock().unwrap().push(notice)
+            }))
         }
         fn create(&mut self, _: &WebViewConfig) -> Result<(), WebViewError> {
             Ok(())
@@ -2769,7 +2771,12 @@ impl ResumeFixture {
         if managed {
             write_orchestration(&orca_root, &session_id, "pending", None);
         } else {
-            write_orchestration(&orca_root, &session_id, "completed", Some(1_700_000_000));
+            write_orchestration(
+                &orca_root,
+                "another-session",
+                "completed",
+                Some(1_700_000_000),
+            );
         }
         let db = create_domain(&orca_root.join("agent-session-domain.db"));
         insert_initial_domain(
@@ -3010,6 +3017,75 @@ impl OrcaCliRunner for FakeCli {
             timed_out: false,
             request_id: None,
         })
+    }
+}
+
+#[test]
+fn terminated_structworker_is_skipped_before_orca_cli_can_send() {
+    let fixture = ResumeFixture::new("terminated-structworker", false);
+    write_orchestration(
+        &fixture.orca_root,
+        &fixture.session_id,
+        "stopped",
+        Some(1_700_000_000),
+    );
+    let reader = fixture.reader();
+    let cli = FakeCli::new(&fixture.session_id, &fixture.epoch);
+    let clock = FakeClock::new(1_700_000_000);
+    let dispatcher = ResumeDispatcher::new(
+        &reader,
+        &cli,
+        &clock,
+        &fixture.continuation_dir,
+        &fixture.codex_home,
+    );
+    let row = read_work_row(&fixture.continuation_dir, &fixture.thread_id);
+    let outcome = dispatcher
+        .dispatch(&row, "continue", &ResumeDispatchOptions::default())
+        .unwrap();
+    assert_eq!(outcome.reason.as_deref(), Some("orca_dispatch_ended"));
+    let stored = read_work_row(&fixture.continuation_dir, &fixture.thread_id);
+    assert_eq!(stored.str_at("state"), Some("skipped"));
+    assert!(cli.calls.borrow().is_empty());
+}
+
+#[test]
+fn orca_placement_distinguishes_zero_from_duplicate_live_candidates() {
+    struct Places<'a>(&'a FakeCli, usize, usize);
+    impl OrcaCliRunner for Places<'_> {
+        fn run(&self, args: &[&str]) -> Result<Json, CliFailure> {
+            let mut reply = self.0.run(args)?;
+            let result = reply.get_mut("result").unwrap();
+            if args.starts_with(&["agent", "list"]) {
+                result.set("agents", Json::Array(vec![self.0.place(); self.1]));
+            }
+            if args.starts_with(&["agent", "show"]) {
+                result.set("places", Json::Array(vec![self.0.place(); self.2]));
+            }
+            Ok(reply)
+        }
+    }
+    let fixture = ResumeFixture::new("orca-placement-count", false);
+    let row = read_work_row(&fixture.continuation_dir, &fixture.thread_id);
+    let binding = fixture
+        .reader()
+        .submission_binding(
+            &fixture.thread_id,
+            row.str_at("turn_id").unwrap(),
+            None,
+            Some(&fixture.codex_home),
+        )
+        .unwrap();
+    let cli = FakeCli::new(&fixture.session_id, &fixture.epoch);
+    for (list, show, expected) in [
+        (0, 1, "orca_no_active_place"),
+        (1, 0, "orca_no_active_place"),
+        (2, 1, "orca_ambiguous_place"),
+        (1, 2, "orca_ambiguous_place"),
+    ] {
+        let runner = Places(&cli, list, show);
+        let error = nx_desktop::resume_dispatch::verify_placement(&runner, &binding).unwrap_err();
+        assert_eq!(error.code, expected);
     }
 }
 

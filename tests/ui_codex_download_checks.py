@@ -59,9 +59,45 @@ def main(browser, output, screenshots):
     if screenshots:
         screenshots.mkdir(parents=True, exist_ok=True)
     with browser_session(browser) as engine:
+        page = engine.new_page(viewport={'width': 312, 'height': 458}, reduced_motion='reduce')
+        page.set_default_timeout(8000)
+        errors = []
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        fixture = """<head><script>
+          window.codexFixture={checks:0,starts:0};
+          const account={email:'active@example.invalid',plan:'plus',windows:[],ok:true};
+          window.pywebview={api:new Proxy({}, {get:(_,method)=>async()=>{
+            if(method==='get_data')return {accounts:[account],current:account.email,settings:{}};
+            if(method==='codex_capability'){
+              codexFixture.checks++;
+              return new Promise(resolve=>{codexFixture.resolve=resolve;});
+            }
+            if(method==='add_start')codexFixture.starts++;
+            return {ok:true};
+          }})};
+        </script>"""
+        page.set_content(panel(demo=False).replace('<head>', fixture, 1))
+        page.evaluate('nxShown()')
+        page.locator('#home [data-action=add]').click()
+        page.wait_for_function('codexFixture.checks===1')
+        expect(page.locator('[data-action=start-add]')).to_be_disabled()
+        slot = page.locator('[data-codex-slot]')
+        expect(slot).to_contain_text('正在确认登录组件')
+        page.locator('[data-action=toggle-add-fields]').click()
+        page.locator('#add-email').fill('draft@example.invalid')
+        page.locator('#add-password').fill('example test value')
+        page.evaluate("codexFixture.resolve({state:'missing',source:null})")
+        expect(slot).to_contain_text('未检测到 Codex CLI')
+        expect(page.locator('#add-email')).to_have_value('draft@example.invalid')
+        expect(page.locator('#add-password')).to_have_value('example test value')
+        expect(page.locator('[data-action=start-add]')).to_have_text('退出后登录')
+        expect(page.locator('.status-dock .status-notification:visible')).to_have_count(0)
+        record('production/preflight-preserves-draft-before-any-login-request',
+               page.evaluate('codexFixture.starts===0'))
+        close_page(page, errors, 'production/preflight')
+
         for palette in ('light', 'dark'):
             page, errors = open_page(engine, palette, 'open=add&scenario=codex-missing')
-            page.locator('[data-action=start-add]').click()
             card = page.locator('.codex-download')
             expect(card).to_contain_text('未检测到 Codex CLI')
             expect(card).to_contain_text('下载后无需退出当前账号')
@@ -153,7 +189,7 @@ def main(browser, output, screenshots):
             close_page(page, errors, palette + '/codex-missing')
 
             page, errors = open_page(engine, palette, 'open=add&scenario=codex-missing')
-            page.locator('[data-action=start-add]').click()
+            expect(page.locator('.codex-download')).to_be_visible()
             page.locator(TRIGGER).click()
             selected = '默认浏览器' if palette == 'dark' else '空白浏览器'
             page.get_by_role('menuitemradio', name=selected + '（需下载组件）').click()
@@ -187,7 +223,6 @@ def main(browser, output, screenshots):
                 palette,
                 'open=reauth&scenario=codex-missing&email=work-02%40example.com',
             )
-            page.locator('[data-action=start-reauth]').click()
             expect(page.locator('.codex-download')).to_be_visible()
             expect(page.locator('.codex-download-copy strong')).to_have_text('未检测到 Codex CLI')
             expect(page.locator('[data-action=start-reauth]')).to_have_text('退出后登录')

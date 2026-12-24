@@ -31,6 +31,8 @@ use std::sync::Arc;
 #[cfg(windows)]
 mod auto_limit;
 pub(crate) mod bot_resume;
+#[cfg(windows)]
+mod early_anchor;
 mod notices;
 mod switch_notice;
 pub use switch_notice::{SwitchNotice, SwitchNoticeSink};
@@ -112,6 +114,9 @@ pub const IMPLEMENTED_METHODS: &[&str] = &[
     "vault_fill_apply",
     "backup_info",
     "backup_choose",
+    "codex_capability",
+    "observe_update",
+    "get_request_status",
     "backup_unlock",
     "backup_clear",
     "backup_import",
@@ -412,6 +417,8 @@ pub struct Service {
     bot_resume: Option<bot_resume::BotPoll>,
     #[cfg(windows)]
     auto_limit: Option<auto_limit::Watcher>,
+    #[cfg(windows)]
+    early_anchor: early_anchor::Scheduler,
     mobile: Option<crate::mobile_http::Mobile>,
     mobile_listeners: Vec<crate::mobile_listener::ListenerTask>,
     wifi_adapter: Option<String>,
@@ -461,6 +468,7 @@ pub struct Service {
     codex_download: RefCell<Option<CodexDownloadJob>>,
     download_error: RefCell<Option<Json>>,
     desktop_login: Option<DesktopLogin>,
+    desktop_login_observation: Option<(String, u64)>,
     quota_state: Option<std::sync::Arc<QuotaState>>,
     notices: notices::Notices,
     switch_notice_sink: Option<SwitchNoticeSink>,
@@ -476,6 +484,8 @@ pub struct Service {
 }
 
 struct CodexDownloadJob {
+    id: String,
+    email: Option<String>,
     receiver:
         std::sync::mpsc::Receiver<std::result::Result<std::path::PathBuf, codex_fetch::FetchError>>,
     cancel: Arc<AtomicBool>,
@@ -484,6 +494,11 @@ struct CodexDownloadJob {
     kind: LoginKind,
 }
 
+impl CodexDownloadJob {
+    fn result(&self, value: Json) -> Json {
+        download_result(&self.id, self.kind, self.email.as_deref(), value)
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DesktopLoginPhase {
     Parking,
@@ -665,6 +680,8 @@ impl Service {
             bot_resume: None,
             #[cfg(windows)]
             auto_limit: None,
+            #[cfg(windows)]
+            early_anchor: early_anchor::Scheduler::default(),
             mobile: None,
             mobile_listeners: Vec::new(),
             wifi_adapter: None,
@@ -713,6 +730,7 @@ impl Service {
             codex_download: RefCell::new(None),
             download_error: RefCell::new(None),
             desktop_login: None,
+            desktop_login_observation: None,
             quota_state: None,
             notices: Default::default(),
             switch_notice_sink: None,
@@ -781,7 +799,16 @@ impl Service {
         self
     }
 
+    pub(crate) fn poll_updates(&self) {
+        if let Some(updates) = &self.updates {
+            updates
+                .borrow_mut()
+                .tick(self.ports.clock.now_unix(), !self.quitting);
+        }
+    }
+
     fn update_snapshot(&self) -> Json {
+        self.poll_updates();
         self.updates.as_ref().map_or_else(
             || {
                 Json::object([
@@ -792,11 +819,7 @@ impl Service {
                     ("progress", Json::Int(0)),
                 ])
             },
-            |updates| {
-                let mut updates = updates.borrow_mut();
-                updates.tick(self.ports.clock.now_unix(), !self.quitting);
-                updates.snapshot()
-            },
+            |updates| updates.borrow().snapshot(),
         )
     }
 
@@ -820,6 +843,7 @@ impl Service {
         if applying
             && (self.switching
                 || self.login_flow.borrow().is_some()
+                || self.desktop_login.is_some()
                 || self.recovery_needed
                 || updates.busy()
                 || operations_active)
@@ -840,13 +864,14 @@ impl Service {
             self.pauses.set_remote_input_paused(true);
         }
         let result = match method {
-            "check_update" => updates.start(true),
-            "download_update" => updates.start(false),
+            "check_update" if updates.protect_check(&self.blur_leases) => Ok(()),
+            "check_update" => updates.start(true, Some(&self.blur_leases)),
+            "download_update" => updates.start(false, Some(&self.blur_leases)),
             "cancel_update_download" => {
                 updates.cancel();
                 Ok(())
             }
-            "install_update" => updates.install(quit),
+            "install_update" => updates.install(&self.blur_leases, quit),
             "uninstall_app" => crate::uninstaller::prepare(&updates.executable, keep, quit),
             _ => return error_result("unknown_method"),
         };
@@ -952,9 +977,9 @@ impl Service {
         self.switch_notice_sink = sink;
     }
 
-    fn show_switch_notice(&self, notice: SwitchNotice) {
+    fn show_switch_notice(&self, id: Option<&str>, notice: SwitchNotice) {
         if let Some(sink) = &self.switch_notice_sink {
-            sink(notice);
+            sink(id, notice);
         }
     }
 
@@ -1113,11 +1138,20 @@ impl Service {
             ),
             ("update", self.update_snapshot()),
             (
+                "codex_download_result",
+                self.download_error.borrow().clone().unwrap_or(Json::Null),
+            ),
+            (
                 "last_error",
                 self.extra
                     .error
                     .clone()
-                    .or_else(|| self.download_error.borrow().clone())
+                    .or_else(|| {
+                        self.download_error
+                            .borrow()
+                            .clone()
+                            .filter(|item| item.bool_at("cancelled") != Some(true))
+                    })
                     .unwrap_or(Json::Null),
             ),
             (
@@ -1131,7 +1165,7 @@ impl Service {
             ("hotkeys", self.hotkey_rows()),
             ("settings", self.settings.clone()),
             ("relay_wait", self.relay_wait()),
-            ("terminal_relay", Json::Object(Vec::new())),
+            ("terminal_relay", self.terminal_relay()),
             ("relay_email", recommended),
             ("auto_relay_email", automatic),
             ("relay_order", order),
@@ -1151,14 +1185,7 @@ impl Service {
                     .flatten()
                     .unwrap_or(Json::Null),
             ),
-            (
-                "monitor_health",
-                Json::object([
-                    ("state", Json::from("starting")),
-                    ("failures", Json::Int(0)),
-                    ("retry_at", Json::Null),
-                ]),
-            ),
+            ("monitor_health", self.monitor_health()),
         ]);
         data.set("provider_accounts", self.billing_accounts());
         if initial {
@@ -1196,14 +1223,7 @@ impl Service {
             ("generated_at", Json::Int(self.ports.clock.now_unix())),
             ("auto_relay", Json::Bool(auto_relay)),
             ("task_continuation", Json::Bool(task_continuation)),
-            (
-                "monitor",
-                Json::object([
-                    ("state", Json::from("starting")),
-                    ("failures", Json::Int(0)),
-                    ("retry_at", Json::Null),
-                ]),
-            ),
+            ("monitor", self.monitor_health()),
             ("events", Json::Array(Vec::new())),
             ("accounts", Json::Array(Vec::new())),
         ]);
@@ -1226,6 +1246,52 @@ impl Service {
                 details
             })
             .unwrap_or_else(|_| Json::Array(Vec::new()))
+    }
+
+    fn monitor_health(&self) -> Json {
+        let enabled = self.settings.bool_at("auto_relay") == Some(true) && !self.quitting;
+        #[cfg(windows)]
+        if enabled {
+            if let Some(watcher) = &self.auto_limit {
+                return watcher.health(self.ports.clock.now_unix());
+            }
+        }
+        monitor_status(if enabled { "starting" } else { "disabled" }, 0, None)
+    }
+
+    fn terminal_relay(&self) -> Json {
+        let now = self.ports.clock.now_unix() as f64;
+        let recent = self
+            .store
+            .as_ref()
+            .and_then(|store| {
+                nx_continuation::store::ContinuationStore::open(store.data_dir(), now).ok()
+            })
+            .filter(|ledger| !ledger.blocked)
+            .and_then(|ledger| {
+                ledger
+                    .work_rows()
+                    .into_iter()
+                    .filter(|row| {
+                        matches!(
+                            row.str_at("reason"),
+                            Some(
+                                "owned_by_orca_native"
+                                    | "external_managed"
+                                    | "orca_dispatch_unknown"
+                            )
+                        ) && row
+                            .number_at("updated_at")
+                            .is_some_and(|at| 0.0 <= now - at && now - at < 300.0)
+                            && !row.get("seen").is_some_and(Json::truthy)
+                    })
+                    .max_by(|left, right| {
+                        left.number_at("updated_at")
+                            .partial_cmp(&right.number_at("updated_at"))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            });
+        terminal_relay_notice(recent.as_ref().and_then(|row| row.str_at("reason")))
     }
 
     /// Explicit shadow entry point for diagnostics. Scheduling and host
@@ -1486,6 +1552,8 @@ impl Service {
         }
         let deadline = std::time::Instant::now() + budget;
         self.quitting = true;
+        #[cfg(windows)]
+        self.early_anchor.cancel();
         self.reset_panel_focus();
         *self.login_blur.borrow_mut() = None;
         #[cfg(windows)]
@@ -1657,10 +1725,18 @@ impl Service {
             "vault_fill_preview" => Ok(self.vault_fill(args.first(), false)),
             "vault_fill_apply" => Ok(self.vault_fill(args.first(), true)),
             "backup_info" => Ok(self.backup_info()),
-            "backup_choose" => Ok(error_result_with_method(
-                "file_dialog_unavailable",
-                "backup_choose",
-            )),
+            "backup_choose" => Ok(self.backup_choose()),
+            "codex_capability" => Ok(self.codex_capability()),
+            "get_request_status" => Ok(Json::Null),
+            "observe_update" => {
+                self.poll_updates();
+                if self.panel_focus_visible {
+                    if let Some(updates) = &mut self.updates {
+                        updates.get_mut().protect_check(&self.blur_leases);
+                    }
+                }
+                Ok(Json::object([("ok", true.into())]))
+            }
             "backup_unlock" => Ok(self.backup_unlock(args.first())),
             "backup_clear" => Ok(self.backup_clear()),
             "backup_import" => Ok(self.backup_import(args.first())),
@@ -2207,6 +2283,8 @@ impl Service {
     }
 
     fn revoke_for_identity_change(&mut self) {
+        #[cfg(windows)]
+        self.early_anchor.cancel();
         #[cfg(windows)]
         if let (Some(mobile), Some(link)) = (self.mobile.as_mut(), self.relay_task.as_mut()) {
             link.client.identity_changed(mobile);
@@ -2792,6 +2870,27 @@ impl Service {
         store.vault_fill(text, replace, commit)
     }
 
+    fn codex_capability(&self) -> Json {
+        let (state, source) = match &self.store {
+            None => ("unknown", Json::Null),
+            Some(store) => match login::resolve_codex(&*self.ports.process, store.data_dir()) {
+                Ok((_, source)) => ("available", source.into()),
+                Err(_) => ("missing", Json::Null),
+            },
+        };
+        Json::object([("state", state.into()), ("source", source)])
+    }
+
+    fn backup_choose(&mut self) -> Json {
+        match self.choose_native_paths("backup", "") {
+            Ok(paths) => match paths.first() {
+                Some(path) => self.backup_select_path(path),
+                None => backup_picker_cancelled(),
+            },
+            Err(error) => error_result(error),
+        }
+    }
+
     pub fn backup_select_bytes(&mut self, raw: Vec<u8>, name: &str) -> Json {
         match self.backup.select_bytes(raw, name) {
             Ok(()) => Json::object([
@@ -2863,16 +2962,14 @@ impl Service {
             ]);
         };
         let password = args.get(1).and_then(Json::as_str).unwrap_or("");
-        let Some(path) = options.str_at("path") else {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("文件选择不可用")),
-            ]);
+        let paths = match self.choose_native_paths("backup", "ChatGPTnx.nxbackup") {
+            Ok(paths) => paths,
+            Err(error) => return error_result(error),
         };
-        match self
-            .backup
-            .export(store, options, password, std::path::Path::new(path))
-        {
+        let Some(path) = paths.first() else {
+            return backup_picker_cancelled();
+        };
+        match self.backup.export(store, options, password, path) {
             Ok(result) => result,
             Err(error) => Json::object([("ok", Json::Bool(false)), ("error", Json::from(error.0))]),
         }
@@ -3066,6 +3163,7 @@ impl Service {
         self.extra.error = None;
         flow.set_downloading(true);
         let id = flow.id().to_owned();
+        let email = flow.target_email().map(str::to_owned);
         let cancel = flow.cancel_flag().shared_atomic();
         let committed = Arc::new(AtomicBool::new(false));
         let commit_lock = flow.commit_lock_handle();
@@ -3094,21 +3192,31 @@ impl Service {
             });
         if spawned.is_err() {
             flow.cleanup();
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("无法开始下载官方登录组件")),
-                ("error_code", Json::from("codex_download")),
-            ]);
+            let result = download_result(
+                &id,
+                kind,
+                email.as_deref(),
+                Json::object([
+                    ("ok", Json::Bool(false)),
+                    ("error", Json::from("无法开始下载官方登录组件")),
+                    ("error_code", Json::from("codex_download")),
+                ]),
+            );
+            *self.download_error.borrow_mut() = Some(result.clone());
+            return result;
         }
         *self.login_flow.borrow_mut() = Some(flow);
         *self.login_progress.borrow_mut() = Some(Json::object([
             ("kind", Json::from(kind.as_str())),
             ("status", Json::from("downloading")),
+            ("id", id.as_str().into()),
             ("message", Json::from("正在下载官方登录组件…")),
         ]));
         self.login_result = None;
         *self.login_blur.borrow_mut() = Some(blur);
         *self.codex_download.borrow_mut() = Some(CodexDownloadJob {
+            id: id.clone(),
+            email,
             receiver,
             cancel,
             committed,
@@ -3136,6 +3244,7 @@ impl Service {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     Some(Err(codex_fetch::FetchError {
                         code: "codex_download",
+                        category: "worker",
                         message: "无法准备组件，请重试".to_owned(),
                     }))
                 }
@@ -3173,7 +3282,7 @@ impl Service {
                         flow.cleanup();
                         *self.login_progress.borrow_mut() = None;
                         *self.login_blur.borrow_mut() = None;
-                        *self.download_error.borrow_mut() = Some(failure.to_json());
+                        *self.download_error.borrow_mut() = Some(job.result(failure.to_json()));
                     }
                 }
             }
@@ -3184,7 +3293,7 @@ impl Service {
                 *self.login_progress.borrow_mut() = None;
                 *self.login_blur.borrow_mut() = None;
                 *self.download_error.borrow_mut() =
-                    Some(codex_fetch::FetchError::cancelled().to_json());
+                    Some(job.result(codex_fetch::FetchError::cancelled().to_json()));
             }
             Err(error) => {
                 if let Some(mut flow) = self.login_flow.borrow_mut().take() {
@@ -3192,9 +3301,58 @@ impl Service {
                 }
                 *self.login_progress.borrow_mut() = None;
                 *self.login_blur.borrow_mut() = None;
-                *self.download_error.borrow_mut() = Some(error.to_json());
+                *self.download_error.borrow_mut() = Some(job.result(error.to_json()));
             }
         }
+    }
+
+    fn poll_desktop_login(&mut self) -> bool {
+        let Some(login) = self.desktop_login.as_ref() else {
+            return false;
+        };
+        let retrying = self
+            .login_progress
+            .borrow()
+            .as_ref()
+            .and_then(|value| value.str_at("status"))
+            == Some("retry");
+        if self.desktop_login_status(login) != "ready" {
+            self.desktop_login_observation = None;
+            return true;
+        }
+        let Some(store) = self.store.as_ref() else {
+            return true;
+        };
+        let Some(signature) = nx_vault::credential::content_fingerprint(&store.auth_path()) else {
+            return true;
+        };
+        let now = self.ports.clock.monotonic_ms();
+        match &self.desktop_login_observation {
+            Some((previous, at)) if *previous == signature => {
+                if !retrying && now.saturating_sub(*at) >= 600 {
+                    let kind = login.kind;
+                    let result = self.finish_desktop_login(kind);
+                    if self.desktop_login.is_some() && result.bool_at("ok") == Some(false) {
+                        *self.login_progress.borrow_mut() = Some(Json::object([
+                            ("kind", kind.as_str().into()),
+                            ("status", "retry".into()),
+                            ("message", "验证未完成，请重试".into()),
+                        ]));
+                    }
+                }
+            }
+            _ => {
+                if retrying && self.desktop_login_observation.is_some() {
+                    *self.login_progress.borrow_mut() = Some(Json::object([
+                        ("kind", login.kind.as_str().into()),
+                        ("status", "waiting".into()),
+                        ("message", "正在验证账号".into()),
+                    ]));
+                }
+                self.desktop_login_observation = Some((signature, now));
+            }
+        }
+        true
     }
 
     fn desktop_login_status(&self, login: &DesktopLogin) -> &'static str {
@@ -3268,8 +3426,11 @@ impl Service {
                 ("error_code", Json::from("desktop_login")),
             ]);
         }
-        let previous = store.current_account();
+        let previous =
+            nx_vault::credential::identity(store.auth_path()).and_then(|(email, _)| email);
         let id = nx_vault::random_hex(16);
+        self.desktop_login_observation = None;
+        *self.login_blur.borrow_mut() = Some(self.blur_leases.acquire(BlurReason::Login));
         self.desktop_login = Some(DesktopLogin {
             id: id.clone(),
             kind,
@@ -3293,10 +3454,12 @@ impl Service {
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(failure) => {
-                self.desktop_login = None;
                 *self.login_progress.borrow_mut() = None;
                 if failure.recovery_needed {
                     self.set_switch_recovery(true);
+                } else {
+                    self.desktop_login = None;
+                    *self.login_blur.borrow_mut() = None;
                 }
                 let message = if failure.recovery_needed {
                     "无法打开桌面端登录，请先恢复原账号"
@@ -3336,6 +3499,7 @@ impl Service {
                 let _ = self.ports.process.stop_desktop();
                 let message = if restored {
                     self.desktop_login = None;
+                    *self.login_blur.borrow_mut() = None;
                     "无法打开桌面端登录，请检查 ChatGPT 桌面端后重试"
                 } else {
                     self.set_switch_recovery(true);
@@ -3358,7 +3522,7 @@ impl Service {
         }
         if let Some(login) = self.desktop_login.as_mut() {
             login.phase = DesktopLoginPhase::Login;
-            login.previous = store.current_account().or_else(|| login.previous.clone());
+            login.previous = outcome.origin;
         }
         *self.login_progress.borrow_mut() = Some(Json::object([
             ("kind", Json::from(kind.as_str())),
@@ -3522,7 +3686,6 @@ impl Service {
                 ("message", Json::from("验证未完成，请重试")),
             ]));
         }
-        *self.login_blur.borrow_mut() = None;
         self.bump_revision();
         result
     }
@@ -3536,27 +3699,36 @@ impl Service {
             .as_ref()
             .filter(|login| login.kind == kind)
             .and_then(|login| login.previous.clone());
-        if let Some(previous) = previous {
-            let request = SwitchRequest::manual(&previous);
-            if account_switch::switch_account(
+        let restore_failed = || {
+            Json::object([
+                ("ok", false.into()),
+                ("error", "尚未恢复原账号，请重试取消".into()),
+            ])
+        };
+        if self.recovery_needed && account_switch::recover_switch(&store).is_err() {
+            return restore_failed();
+        }
+        let request = previous
+            .as_deref()
+            .map(SwitchRequest::manual)
+            .or_else(|| store.auth_path().is_file().then(SwitchRequest::park));
+        if let Some(mut request) = request {
+            request.task_continuation = false;
+            if let Err(error) = account_switch::switch_account(
                 &store,
                 &*self.ports.process,
                 &*self.ports.clock,
                 &request,
-            )
-            .is_err()
-            {
-                return Json::object([
-                    ("ok", Json::Bool(false)),
-                    (
-                        "error",
-                        Json::from("尚未恢复原账号；请保留添加流程并重试取消"),
-                    ),
-                ]);
+            ) {
+                self.set_switch_recovery(error.recovery_needed);
+                return restore_failed();
             }
         }
         self.desktop_login = None;
+        self.desktop_login_observation = None;
         *self.login_progress.borrow_mut() = None;
+        *self.login_blur.borrow_mut() = None;
+        self.set_switch_recovery(false);
         self.bump_revision();
         Json::object([("ok", Json::Bool(true)), ("accepted", Json::Bool(true))])
     }
@@ -3618,7 +3790,6 @@ impl Service {
         }
         if result.bool_at("retryable") == Some(true) {
             *self.login_flow.borrow_mut() = Some(flow);
-            *self.login_blur.borrow_mut() = None;
             *self.login_progress.borrow_mut() = Some(Json::object([
                 ("kind", Json::from(kind.as_str())),
                 ("status", Json::from("retry")),
@@ -3695,11 +3866,13 @@ impl Service {
                 true
             };
             if !accepted {
+                let id = flow.id().to_owned();
                 *self.login_flow.borrow_mut() = Some(flow);
                 return Json::object([
                     ("ok", Json::Bool(true)),
                     ("accepted", Json::Bool(false)),
                     ("download_committed", Json::Bool(true)),
+                    ("id", id.into()),
                     ("message", Json::from("官方登录组件已安装")),
                 ]);
             }
@@ -3707,6 +3880,7 @@ impl Service {
                 ("kind", Json::from(kind.as_str())),
                 ("status", Json::from("downloading")),
                 ("message", Json::from("正在取消下载…")),
+                ("id", flow.id().into()),
             ]));
             *self.login_flow.borrow_mut() = Some(flow);
             self.bump_revision();
@@ -3938,7 +4112,6 @@ impl Service {
             return Self::login_unavailable();
         };
         if self.switching || self.login_flow.borrow().is_some() || self.desktop_login.is_some() {
-            self.show_switch_notice(SwitchNotice::Failed("账号正在使用，请稍后重试"));
             return Json::object([
                 ("ok", Json::Bool(false)),
                 ("error", Json::from("账号操作尚未完成，请稍后重试")),
@@ -3947,7 +4120,6 @@ impl Service {
         }
         if self.recovery_needed || account_switch::journal_requires_recovery(&store).unwrap_or(true)
         {
-            self.show_switch_notice(SwitchNotice::Failed("切换未完成，请先恢复账号"));
             self.set_switch_recovery(true);
             return Json::object([
                 ("ok", Json::Bool(false)),
@@ -3977,11 +4149,14 @@ impl Service {
         let target = request.target.clone();
 
         self.switch_notice_resume = None;
-        self.show_switch_notice(if request.kind.is_automatic() {
-            SwitchNotice::Relaying
-        } else {
-            SwitchNotice::Switching
-        });
+        self.show_switch_notice(
+            Some(&operation_id),
+            if request.kind.is_automatic() {
+                SwitchNotice::Relaying
+            } else {
+                SwitchNotice::Switching
+            },
+        );
         // Pause continuation and remote input for the whole switch window.
         self.revoke_for_identity_change();
         self.cancel_bot_poll();
@@ -3992,7 +4167,7 @@ impl Service {
             &*self.ports.process,
             &*self.ports.clock,
             &request,
-            &|stage| self.show_switch_notice(SwitchNotice::Stage(stage)),
+            &|stage| self.show_switch_notice(Some(&operation_id), SwitchNotice::Stage(stage)),
             &|identity, raw| {
                 self.quota_state.as_ref().is_some_and(|state| {
                     crate::quota_net::QuotaNet::new(&*self.ports.http, &*self.ports.clock, state)
@@ -4017,7 +4192,9 @@ impl Service {
         let result_json = match result {
             Ok(outcome) => {
                 if outcome.committed {
-                    self.show_switch_notice(SwitchNotice::Switched);
+                    #[cfg(windows)]
+                    self.note_relay_switch();
+                    self.show_switch_notice(Some(&operation_id), SwitchNotice::Switched);
                     if request.task_continuation && self.switch_notice_sink.is_some() {
                         self.switch_notice_resume =
                             Some((operation_id.clone(), SwitchNotice::Switched));
@@ -4037,16 +4214,20 @@ impl Service {
                         self.settings.set("relay_pick", Json::Null);
                     }
                 } else if outcome.already_current {
-                    self.show_switch_notice(SwitchNotice::AlreadyCurrent);
+                    self.show_switch_notice(Some(&operation_id), SwitchNotice::AlreadyCurrent);
                 } else {
-                    self.show_switch_notice(SwitchNotice::Failed("状态已变化，切换已取消"));
+                    self.show_switch_notice(
+                        Some(&operation_id),
+                        SwitchNotice::Failed("状态已变化，切换已取消"),
+                    );
                 }
                 Self::switch_outcome_json(&outcome, &operation_id)
             }
             Err(failure) => {
-                self.show_switch_notice(SwitchNotice::Failed(switch_notice::failure_message(
-                    &failure,
-                )));
+                self.show_switch_notice(
+                    Some(&operation_id),
+                    SwitchNotice::Failed(switch_notice::failure_message(&failure)),
+                );
                 let mut value = Self::switch_failure_json(&failure);
                 value.set("operation_id", Json::from(operation_id.clone()));
                 value
@@ -4110,7 +4291,7 @@ impl Service {
             return;
         };
         if next != *previous {
-            self.show_switch_notice(next);
+            self.show_switch_notice(Some(id), next);
             self.switch_notice_resume = Some((id.clone(), next));
         }
     }
@@ -4762,6 +4943,46 @@ fn login_flow_json(flow: &LoginFlow) -> Json {
     ])
 }
 
+fn monitor_status(state: &str, failures: i64, retry: Option<i64>) -> Json {
+    Json::object([
+        ("state", state.into()),
+        ("failures", failures.into()),
+        ("retry_at", retry.map_or(Json::Null, Json::Int)),
+    ])
+}
+
+fn terminal_relay_notice(reason: Option<&str>) -> Json {
+    let notice = match reason {
+        Some("owned_by_orca_native") => "Orca 正在管理此派工，ChatGPTnx 已避让",
+        Some("external_managed") => "外部工具正在管理此任务，ChatGPTnx 已避让",
+        Some("orca_dispatch_unknown") => "Orca 派工归属待确认，已暂停接续",
+        _ => return Json::Object(Vec::new()),
+    };
+    Json::object([("notice", notice.into())])
+}
+
+fn download_result(id: &str, kind: LoginKind, email: Option<&str>, mut result: Json) -> Json {
+    if result.str_at("error_code") == Some("codex_download_cancelled") {
+        result.set("cancelled", true.into());
+    }
+    result.set("id", id.into());
+    result.set("kind", kind.as_str().into());
+    result.set("email", email.map_or(Json::Null, Json::from));
+    if !result.contains_key("failure_category") {
+        let category = if result.str_at("error_code") == Some("codex_download") {
+            "worker"
+        } else {
+            "login"
+        };
+        result.set("failure_category", category.into());
+    }
+    result
+}
+
+fn backup_picker_cancelled() -> Json {
+    Json::object([("ok", true.into()), ("cancelled", true.into())])
+}
+
 fn desktop_login_json(login: &DesktopLogin) -> Json {
     Json::object([
         ("id", Json::from(login.id.clone())),
@@ -5223,6 +5444,98 @@ fn error_result_with_method(error: &str, method: &str) -> Json {
         ("error", Json::from(error)),
         ("method", Json::from(method)),
     ])
+}
+
+#[cfg(test)]
+mod login_flow_tests {
+    use super::*;
+    use crate::ports::{FakeClock, FakeHttp, FakeProcess, HttpResponse, PortError};
+
+    #[test]
+    fn cancelling_desktop_login_restores_an_original_account_outside_the_roster() {
+        let root =
+            std::env::temp_dir().join(format!("nx-desktop-cancel-{}", nx_vault::random_hex(8)));
+        let store = Store::new(root.join("store"), root.join("codex")).unwrap();
+        store.ensure_layout().unwrap();
+        let auth = |email: &str| {
+            let claims = nx_vault::base64::encode_url_nopad(
+                format!(r#"{{"sub":"{email}","email":"{email}"}}"#).as_bytes(),
+            );
+            format!(
+                r#"{{"tokens":{{"account_id":"{email}","access_token":"fixture","id_token":"e30.{claims}.fixture"}}}}"#
+            )
+        };
+        let original = auth("original@example.invalid");
+        store.write_live_raw(original.as_bytes()).unwrap();
+        assert!(store.current_account().is_none());
+        let ports = Ports {
+            clock: Box::new(FakeClock::new(1000)),
+            process: Box::new(FakeProcess::new(false)),
+            ..Ports::headless()
+        };
+        let mut service = Service::with_ports(ports).with_store(store.clone());
+        let started = service.start_desktop_login(&store, LoginKind::Add, None);
+        assert_eq!(started.bool_at("accepted"), Some(true), "{started:?}");
+        store
+            .write_live_raw(auth("pending@example.invalid").as_bytes())
+            .unwrap();
+        let cancelled = service.cancel_desktop_login(LoginKind::Add);
+        assert_eq!(cancelled.bool_at("ok"), Some(true), "{cancelled:?}");
+        assert_eq!(store.read_live_raw().unwrap(), original.as_bytes());
+        assert!(!service.blur_leases.holds(BlurReason::Login));
+        drop(service);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn desktop_login_lease_survives_hidden_validation_retry_until_commit() {
+        let root =
+            std::env::temp_dir().join(format!("nx-desktop-login-{}", nx_vault::random_hex(8)));
+        let store = Store::new(root.join("store"), root.join("codex")).unwrap();
+        store.ensure_layout().unwrap();
+        let email = "pending@example.invalid";
+        let auth = format!(r#"{{"tokens":{{"account_id":"ws","access_token":"fixture","id_token":"e30.{}.fixture"}}}}"#,
+            nx_vault::base64::encode_url_nopad(format!(r#"{{"sub":"user","email":"{email}","https://api.openai.com/auth":{{"chatgpt_account_id":"ws"}}}}"#).as_bytes()));
+        let clock = FakeClock::new(1000);
+        let http = FakeHttp::new();
+        http.push_error(PortError::Timeout);
+        let ports = Ports {
+            clock: Box::new(clock.clone()),
+            process: Box::new(FakeProcess::new(false)),
+            http: Box::new(http.clone()),
+            ..Ports::headless()
+        };
+        let mut service = Service::with_ports(ports).with_store(store.clone());
+        let started = service.start_desktop_login(&store, LoginKind::Add, Some(email.into()));
+        assert_eq!(started.bool_at("accepted"), Some(true), "{started:?}");
+        assert!(service.blur_leases.holds(BlurReason::Login));
+        service.set_panel_focus_visible(false);
+        store.write_live_raw(auth.as_bytes()).unwrap();
+        assert!(service.poll_bot_resume());
+        clock.set_monotonic(300);
+        assert!(service.poll_bot_resume());
+        assert!(http.requests().is_empty());
+        clock.set_monotonic(1000);
+        assert!(service.poll_bot_resume());
+        assert_eq!(
+            service
+                .get_data(false)
+                .get_path(&["login_progress", "status"])
+                .and_then(Json::as_str),
+            Some("retry")
+        );
+        assert!(service.blur_leases.holds(BlurReason::Login));
+        http.push_response(HttpResponse {
+            status: 200, headers: vec![],
+            body: format!(r#"{{"email":"{email}","account_id":"ws","plan_type":"plus","rate_limit":{{"allowed":true,"primary_window":{{"used_percent":1,"limit_window_seconds":18000,"reset_at":18000}}}}}}"#).into_bytes(),
+        });
+        let completed = service.add_finish();
+        assert!(completed.contains_key("quota_ok"), "{completed:?}");
+        assert!(!service.blur_leases.holds(BlurReason::Login));
+        assert!(store.read_accounts().unwrap().contains(&email.to_owned()));
+        drop(service);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[cfg(test)]

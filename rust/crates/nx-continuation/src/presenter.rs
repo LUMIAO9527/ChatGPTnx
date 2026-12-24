@@ -294,6 +294,8 @@ pub fn build_groups(
         let state = row.str_at("state").unwrap_or("");
         let counter = if ACTIVE.contains(&state) {
             "waiting"
+        } else if state == "skipped" {
+            "blocked"
         } else {
             state
         };

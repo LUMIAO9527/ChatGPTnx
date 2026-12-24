@@ -11,11 +11,12 @@ pub enum BlurReason {
     Remote,
     Modal,
     BrowserDialog,
+    Update,
 }
 
 #[derive(Default)]
 struct State {
-    counts: [Cell<usize>; BlurReason::BrowserDialog as usize + 1],
+    counts: [Cell<usize>; BlurReason::Update as usize + 1],
     revision: Cell<u64>,
 }
 

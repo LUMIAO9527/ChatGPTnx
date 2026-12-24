@@ -37,6 +37,13 @@ pub fn is_nx_orca_role(orca_role: Option<&str>) -> bool {
 /// Classify continuation ownership for any route and Orca role.
 pub fn classify_ownership(route: Option<&str>, orca_role: Option<&str>) -> OwnershipDecision {
     if route == Some("orca") {
+        if orca_role == Some("terminated_structworker") {
+            return OwnershipDecision {
+                ownership: Ownership::TerminatedDispatch,
+                role: orca_role.map(str::to_owned),
+                reason: Some(ReasonCode::OrcaDispatchEnded.as_str().to_owned()),
+            };
+        }
         if is_native_role(orca_role) {
             return OwnershipDecision {
                 ownership: Ownership::OrcaNative,
@@ -84,6 +91,7 @@ pub const TERMINAL_DISPATCH: [&str; 7] = [
 pub enum DispatchOwnership {
     Managed,
     Inactive,
+    Terminated,
     Unknown,
 }
 
@@ -110,7 +118,7 @@ pub fn dispatch_ownership(rows: &[DispatchContextRow]) -> DispatchOwnership {
     {
         return DispatchOwnership::Unknown;
     }
-    DispatchOwnership::Inactive
+    DispatchOwnership::Terminated
 }
 
 /// Read-only lookup surface supplied by the native Orca state reader.
@@ -121,8 +129,8 @@ pub trait OrcaDispatchSource {
 
 /// Resolve factual Orca dispatch ownership from a read-only source.
 ///
-/// Returns `structworker` only for an active managed dispatch assignee, a
-/// known NX role when dispatch ownership is confirmed inactive, and `unknown`
+/// Returns `structworker` for active dispatches, `terminated_structworker` for
+/// ended assignments, a known NX role when no dispatch exists, and `unknown`
 /// on any missing/ambiguous binding or read error (fail-closed).
 pub fn resolve_orca_role(
     source: &dyn OrcaDispatchSource,
@@ -141,6 +149,7 @@ pub fn resolve_orca_role(
     };
     match source.dispatch_ownership(&session) {
         Some(DispatchOwnership::Managed) => "structworker".to_owned(),
+        Some(DispatchOwnership::Terminated) => "terminated_structworker".to_owned(),
         Some(DispatchOwnership::Inactive) => {
             if is_nx_orca_role(explicit_role) {
                 explicit_role.unwrap_or("ordinary_chat").to_owned()
@@ -198,6 +207,8 @@ pub fn split_client_owned_events(
             handled[index] = true;
         } else if decision.is_unknown() {
             unknown.push(index);
+            handled[index] = true;
+        } else if decision.ownership == Ownership::TerminatedDispatch {
             handled[index] = true;
         }
     }
