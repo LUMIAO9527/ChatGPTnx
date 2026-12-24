@@ -17,7 +17,8 @@ async function supported(videoConfig){
   }catch{return false}
 }
 async function capability(){
-  if(!relay||!isSecureContext||!window.VideoDecoder||!window.EncodedVideoChunk)return;
+  if(!relay||!isSecureContext||typeof window.VideoDecoder?.isConfigSupported!=='function'||
+    typeof window.EncodedVideoChunk!=='function')return;
   const baseline={...config,codec:baselineCodec,codedWidth:352,codedHeight:256};
   const hd={...config,codec:hdCodec,codedWidth:1280,codedHeight:720};
   const [v1,v2,vhd]=await Promise.all([supported(config),supported(baseline),supported(hd)]);

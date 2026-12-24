@@ -181,7 +181,7 @@ struct Verified {
     cookie: String,
     name: String,
     asset: Option<String>,
-    revoked: bool,
+    authorization: Option<&'static str>,
     landing: bool,
 }
 
@@ -323,6 +323,7 @@ impl State {
 struct Context {
     config: Config,
     assets: Assets,
+    previous_assets: Option<Assets>,
     state: Mutex<State>,
 }
 
@@ -379,6 +380,7 @@ impl Relay {
     pub fn bind(config: Config) -> Result<Running, String> {
         let allowed = load_registry(&config.hosts_path)?;
         let assets = Assets::load(&config.public_path);
+        let previous_assets = Assets::previous(&config.public_path);
         let listener = TcpListener::bind((config.bind.as_str(), config.port))
             .map_err(|error| format!("bind failed: {error}"))?;
         let addr = listener
@@ -387,6 +389,7 @@ impl Relay {
         let context = Arc::new(Context {
             config,
             assets,
+            previous_assets,
             state: Mutex::new(State {
                 allowed,
                 hosts: HashMap::new(),
@@ -799,16 +802,30 @@ fn verify(
         return Err(CheckError::Invalid);
     }
     let host_id = state.hosts.get(id).map(|_| id.to_owned());
-    if !revoked {
-        let active = state
+    let active_slot = |slot| {
+        state
             .hosts
             .get(id)
-            .and_then(|host| host.slots.get(p))
-            .is_some_and(|expiry| *expiry > now_ms);
-        if !active {
-            return Ok(None);
-        }
-    }
+            .and_then(|host| host.slots.get(slot))
+            .is_some_and(|expiry| *expiry > now_ms)
+    };
+    let authorization = if revoked {
+        Some("revoked")
+    } else if active_slot(p) {
+        None
+    } else if !upgrade
+        && request.method == "GET"
+        && path == "v2/session"
+        && request
+            .header("x-nx-replacement-slot")
+            .is_some_and(active_slot)
+    {
+        // A newly registered slot proves this host is online. Without it an
+        // absent registration can simply mean the host is still reconnecting.
+        Some("expired")
+    } else {
+        return Ok(None);
+    };
     let name = format!("__Host-nx_{id}");
     let cookie_header = request.header("cookie").unwrap_or("");
     let cookie_prefix = format!("{name}=");
@@ -821,12 +838,17 @@ fn verify(
     if matching.len() > 1 {
         return Err(CheckError::Invalid);
     }
-    let cookie = matching
+    let value = matching
         .first()
-        .map(|value| value[cookie_prefix.len()..].to_owned())
+        .map(|value| &value[cookie_prefix.len()..])
         .unwrap_or_default();
+    let cookie = match value.split_once('.') {
+        Some((slot, sealed)) if slot == p => sealed,
+        Some(_) => "",
+        None => value,
+    };
     if !cookie.is_empty() {
-        decode_wire(&cookie, Some(71))?;
+        decode_wire(cookie, Some(71))?;
     }
     if path == "v2/pair" {
         state.rate(now_ms, &format!("pair{key}"), 4.0, 8.0)?;
@@ -840,12 +862,16 @@ fn verify(
         host_id,
         p: p.to_owned(),
         path: path.to_owned(),
-        cookie,
+        cookie: cookie.to_owned(),
         name,
         asset,
-        revoked,
+        authorization,
         landing: false,
     }))
+}
+
+fn session_cookie(name: &str, value: &str, max_age: u32) -> String {
+    format!("{name}={value}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={max_age}")
 }
 
 fn js_number(text: &str) -> f64 {
@@ -1057,6 +1083,32 @@ fn handle_http(
             Reply::text(503, "invalid assets", "text/plain")
         });
     }
+    if request.method == "GET" {
+        if let Some((version, name, query)) = crate::assets::public_path(&request.target) {
+            let Some(assets) = mobile_generation(context, version) else {
+                return HttpOutcome::Reply(Reply::text(
+                    if context.assets.is_complete() {
+                        409
+                    } else {
+                        503
+                    },
+                    "",
+                    "text/plain",
+                ));
+            };
+            if query.is_some_and(|q| q != format!("v={version}")) {
+                return HttpOutcome::Reply(Reply::text(409, "", "text/plain"));
+            }
+            let mime = if name.ends_with(".js") {
+                "text/javascript"
+            } else {
+                "text/css"
+            };
+            let mut reply = Reply::bytes(200, assets.get(name).unwrap_or_default().to_vec(), mime);
+            reply.immutable = true;
+            return HttpOutcome::Reply(reply);
+        }
+    }
     let now_ms = current_ms();
     let verified = {
         let mut state = context
@@ -1068,12 +1120,12 @@ fn handle_http(
     let info = match verified {
         Ok(Some(info)) => info,
         Ok(None) => {
-            return HttpOutcome::Reply(if request.target.contains("/v2/") {
-                Reply::offline()
-            } else {
-                Reply::text(503, &pages::waiting(), "text/html")
-                    .with_scripts(pages::resume_policy())
-            });
+            if request.method == "GET"
+                && parse_slot_url(&request.target).is_some_and(|(_, _, path)| path.is_empty())
+            {
+                return HttpOutcome::Reply(mobile_entry(context, 503));
+            }
+            return HttpOutcome::Reply(Reply::offline());
         }
         Err(CheckError::RateLimit) => {
             return HttpOutcome::Reply(Reply::text(429, pages::OFFLINE, "text/plain"));
@@ -1083,9 +1135,11 @@ fn handle_http(
         }
     };
     if info.landing {
-        return HttpOutcome::Reply(
-            Reply::text(200, &pages::landing(), "text/html").with_scripts(pages::resume_policy()),
-        );
+        return HttpOutcome::Reply(Reply::text(
+            200,
+            &pages::startup("missing", context.assets.version()),
+            "text/html",
+        ));
     }
     let file = if info.path.is_empty() {
         "index.html"
@@ -1095,17 +1149,20 @@ fn handle_http(
     if context.assets.contains(file) && request.method == "GET" {
         if !context.assets.is_complete() {
             return HttpOutcome::Reply(if file == "index.html" {
-                Reply::text(503, pages::ASSET_ERROR, "text/html")
+                mobile_entry(context, 503)
             } else {
                 Reply::text(503, "", "text/html")
             });
         }
-        let expected_version = format!("v={}", context.assets.version());
-        if (info.asset.is_some() || file != "index.html")
-            && info.asset.as_deref() != Some(expected_version.as_str())
-        {
+        let generation = info.asset.as_deref().and_then(|q| q.strip_prefix("v="));
+        let assets = if file == "index.html" && generation.is_none() {
+            Some(&context.assets)
+        } else {
+            generation.and_then(|version| mobile_generation(context, version))
+        };
+        let Some(assets) = assets else {
             return HttpOutcome::Reply(Reply::text(409, "", "text/plain"));
-        }
+        };
         let content_type = if file.ends_with(".js") {
             "text/javascript"
         } else if file.ends_with(".css") {
@@ -1113,11 +1170,23 @@ fn handle_http(
         } else {
             "text/html"
         };
-        let body = context.assets.get(file).unwrap_or(&[]).to_vec();
+        let body = assets.get(file).unwrap_or(&[]).to_vec();
         return HttpOutcome::Reply(Reply::bytes(200, body, content_type));
     }
-    if info.revoked {
-        return HttpOutcome::Reply(Reply::text(403, "", "text/plain"));
+    if let Some(authorization) = info.authorization {
+        let mut reply = Reply::text(403, "", "text/plain");
+        reply.authorization = Some(authorization);
+        if info.path == "v2/session"
+            && request.method == "GET"
+            && !info.cookie.is_empty()
+            && request
+                .header("x-nx-box")
+                .and_then(crypto::base64url_decode)
+                .is_some_and(|boxed| boxed.len() >= 40)
+        {
+            reply.set_cookie = Some(session_cookie(&info.name, "", 0));
+        }
+        return HttpOutcome::Reply(reply);
     }
     let post = request.method == "POST";
     let route_ok = if post {
@@ -1258,6 +1327,32 @@ fn handle_http(
             finish_stream(&mut state, &host_id, stream_id, true);
             return HttpOutcome::Abort;
         }
+    }
+}
+
+fn mobile_generation<'a>(context: &'a Context, version: &str) -> Option<&'a Assets> {
+    std::iter::once(&context.assets)
+        .chain(context.previous_assets.iter())
+        .find(|assets| assets.is_complete() && assets.version() == version)
+}
+
+fn mobile_entry(context: &Context, status: u16) -> Reply {
+    if context.assets.is_complete() {
+        Reply::bytes(
+            status,
+            context
+                .assets
+                .get("index.html")
+                .unwrap_or_default()
+                .to_vec(),
+            "text/html",
+        )
+    } else {
+        Reply::text(
+            503,
+            &pages::startup("assets", context.assets.version()),
+            "text/html",
+        )
     }
 }
 
@@ -2023,10 +2118,11 @@ fn host_message(
                         stream.has_token(),
                         stream.path.clone(),
                         stream.name.clone(),
+                        stream.p.clone(),
                         slot,
                     )
                 });
-            let Some((is_http, has_token, path, name, http_slot)) = metadata else {
+            let Some((is_http, has_token, path, name, slot_name, http_slot)) = metadata else {
                 return Ok(());
             };
             if op == Some("close") {
@@ -2050,24 +2146,32 @@ fn host_message(
                 }
                 let mut set_cookie = None;
                 let cookie_value = arr.get(4);
-                if cookie_value.is_some_and(Json::truthy) {
-                    let Some(Json::Str(cookie_text)) = cookie_value else {
-                        return Err(());
-                    };
-                    if path != "v2/pair" || status != 200 {
+                match cookie_value {
+                    Some(Json::Str(value))
+                        if value.is_empty() && path == "v2/session" && status == 403 =>
+                    {
+                        set_cookie = Some(session_cookie(&name, "", 0));
+                    }
+                    Some(Json::Str(value)) if path == "v2/pair" && status == 200 => {
+                        decode_wire(value, Some(71)).map_err(|_| ())?;
+                        set_cookie = Some(session_cookie(
+                            &name,
+                            &format!("{slot_name}.{value}"),
+                            34_560_000,
+                        ));
+                    }
+                    Some(value) if value.truthy() || value.as_str().is_some() => {
                         return Err(());
                     }
-                    decode_wire(cookie_text, Some(71)).map_err(|_| ())?;
-                    set_cookie = Some(format!(
-                        "{name}={cookie_text}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=34560000"
-                    ));
+                    _ => {}
                 }
                 slot.set(Reply {
                     status,
                     body: data,
                     content_type: "application/octet-stream",
                     set_cookie,
-                    scripts: String::new(),
+                    immutable: false,
+                    authorization: None,
                 });
                 finish_stream(state, host_id, stream_id, false);
                 return Ok(());

@@ -1,4 +1,4 @@
-//! The fixed eleven mobile assets and their reviewed source digest.
+//! The fixed mobile assets and their reviewed source digest.
 use crate::crypto::{self, Sha256};
 use std::fs;
 use std::path::Path;
@@ -20,7 +20,7 @@ pub const NAMES: [&str; 12] = [
 
 /// Reviewed source pin shared with the desktop asset loader. It is never
 /// refreshed from deployment files at startup.
-pub const SOURCE_SHA256: &str = "7665b454a013c97e460fd45ab80b0f6f0a385b4d090ef12fc88f4f029bfca60d";
+pub const SOURCE_SHA256: &str = "50f9969200b941026cc1da3c90df335f657c842483cbeff3291fbed508cb00a2";
 
 fn sorted_names() -> Vec<&'static str> {
     let mut names = NAMES.to_vec();
@@ -91,6 +91,21 @@ pub struct Assets {
 
 impl Assets {
     pub fn load(public: &Path) -> Self {
+        Self::load_pinned(public, SOURCE_SHA256)
+    }
+
+    pub fn previous(public: &Path) -> Option<Self> {
+        let folder = public.parent()?;
+        let pin = fs::read_to_string(folder.join("previous-source.sha256")).ok()?;
+        let pin = pin.trim();
+        if pin.len() != 64 || !pin.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let assets = Self::load_pinned(&folder.join("previous-public"), pin);
+        assets.is_complete().then_some(assets)
+    }
+
+    fn load_pinned(public: &Path, pin: &str) -> Self {
         let mut raw: Vec<(&'static str, Vec<u8>)> = NAMES
             .iter()
             .map(|name| {
@@ -102,7 +117,7 @@ impl Assets {
             .iter()
             .map(|(name, bytes)| (*name, bytes.as_slice()))
             .collect();
-        let complete = source_digest(&source_entries) == SOURCE_SHA256;
+        let complete = source_digest(&source_entries) == pin;
 
         let order = sorted_names();
         let mut hasher = Sha256::new();
@@ -135,6 +150,10 @@ impl Assets {
             let mut text = String::from_utf8_lossy(index).into_owned();
             for (name, hash) in &sri {
                 text = text.replace(&format!("__SRI_{name}__"), hash);
+                text = text.replace(
+                    &format!("\"./{name}?"),
+                    &format!("\"/assets/{version}/{name}?"),
+                );
             }
             *index = text.into_bytes();
         }
@@ -163,6 +182,17 @@ impl Assets {
             .find(|(candidate, _)| *candidate == name)
             .map(|(_, bytes)| bytes.as_slice())
     }
+}
+
+pub fn public_path(target: &str) -> Option<(&str, &str, Option<&str>)> {
+    let (version, resource) = target.strip_prefix("/assets/")?.split_once('/')?;
+    if version.len() != 12 || !version.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let (name, query) = resource
+        .split_once('?')
+        .map_or((resource, None), |(n, q)| (n, Some(q)));
+    (name != "index.html" && NAMES.contains(&name)).then_some((version, name, query))
 }
 
 #[cfg(test)]

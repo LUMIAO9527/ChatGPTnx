@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 from websockets.sync.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
+from cryptography.exceptions import InvalidTag
 
 from .remote_relay_crypto import Slot, decode, encode
 from .remote_routes import dispatch, resolve
@@ -433,7 +434,13 @@ class Task:
         require(path in ('/v2/pair','/v2/session','/v2/status','/v2/resume/toggle',
                          '/v2/accounts/switch','/v2/control','/v2/frames'))
         post = path in ('/v2/pair','/v2/accounts/switch','/v2/resume/toggle')
-        secret = None if path=='/v2/pair' else self.slot.unseal(self.cookie)
+        secret = None
+        if path!='/v2/pair' and self.cookie:
+            try:
+                secret = self.slot.unseal(self.cookie)
+            except (InvalidTag, PermissionError, ValueError):
+                if path!='/v2/session':
+                    raise
         # Pairing proof is scoped to the authenticated slot, not a carrier IP.
         return dispatch(self.owner,'relay',self.link.route.origin,path,post,data,secret,csrf,
                         self.slot.name,ua,slot=self.slot,current=self.current)
@@ -478,7 +485,7 @@ class Task:
         if len(payload)>32720:
             code,payload = 413,b'{}'
         answer = slot.answer(f'res|{code}|'+purpose,seq,payload)
-        self.link.send('result',self.id,code,encode(answer),slot.cookie(secret) if secret else None)
+        self.link.send('result',self.id,code,encode(answer),slot.cookie(secret) if secret else secret)
 
     def channel(self,attach):
         path = self.request.path

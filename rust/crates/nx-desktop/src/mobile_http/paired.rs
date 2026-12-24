@@ -40,6 +40,18 @@ impl Session {
             ("end", Json::Int(self.end as i64)),
             ("seen", Json::Int(self.seen as i64)),
             ("relay", self.relay.clone().unwrap_or(Json::Null)),
+            (
+                "receipt",
+                self.receipt.as_ref().map_or(Json::Null, |receipt| {
+                    Json::object([
+                        ("id", Json::from(receipt.id.as_str())),
+                        ("ticket", Json::from(receipt.ticket.as_str())),
+                        ("proof", Json::from(receipt.proof.as_str())),
+                        ("secret", Json::from(receipt.secret.as_str())),
+                        ("until", Json::Int(receipt.until as i64)),
+                    ])
+                }),
+            ),
         ])
     }
     fn restore(row: &Json) -> Option<([u8; 32], Self)> {
@@ -73,6 +85,33 @@ impl Session {
         if end <= seen || end - seen > MAX_AGE {
             return None;
         }
+        let receipt = match row.get("receipt") {
+            None | Some(Json::Null) => None,
+            Some(row) => {
+                let id = row.str_at("id")?;
+                let ticket = row.str_at("ticket")?;
+                let proof = row.str_at("proof")?;
+                let secret = row.str_at("secret")?;
+                let until = u64::try_from(row.int_at("until")?).ok()?;
+                if decode(id).ok()?.len() != 8
+                    || decode(secret).ok()?.len() != 32
+                    || sha256(secret.as_bytes()) != digest
+                    || [ticket, proof].iter().any(|hash| {
+                        hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                    || until > end
+                {
+                    return None;
+                }
+                Some(PairReceipt {
+                    id: id.into(),
+                    ticket: ticket.into(),
+                    proof: proof.into(),
+                    secret: secret.into(),
+                    until,
+                })
+            }
+        };
         Some((
             digest,
             Self {
@@ -88,6 +127,7 @@ impl Session {
                 saved_seen: seen,
                 results: VecDeque::new(),
                 channels: BTreeMap::new(),
+                receipt,
             },
         ))
     }
@@ -233,6 +273,93 @@ mod tests {
         }
     }
     #[test]
+    fn pairing_replays_one_grant_across_tabs_delivery_loss_and_restore() {
+        let origin = "http://127.0.0.1:8767";
+        let mut mobile = Mobile::new([1; 32]);
+        mobile.enabled = true;
+        let ticket = mobile.issue(Mode::Wifi, origin, None, 1).unwrap();
+        let begin = Json::object([
+            ("ticket", Json::from(ticket)),
+            ("proof", Json::from("a".repeat(64))),
+        ]);
+        let call = |mobile: &mut Mobile, data: &Json, secret: Option<&str>, now| {
+            dispatch(
+                mobile,
+                &mut NoDesktop,
+                Dispatch {
+                    mode: Mode::Wifi,
+                    origin,
+                    path: "/v2/pair",
+                    post: true,
+                    data,
+                    secret,
+                    csrf: None,
+                    peer: "fixture",
+                    ua: "Android",
+                },
+                now,
+            )
+        };
+        let first = call(&mut mobile, &begin, None, 2);
+        assert_eq!(first.code, 202);
+        let poll = Json::parse_bytes(&first.body).unwrap();
+        assert_eq!(call(&mut mobile, &begin, None, 3).body, first.body);
+        assert_eq!(mobile.pending.len(), 1);
+        assert!(mobile.decide(poll.str_at("id").unwrap(), true, false, 4));
+        let delivered = call(&mut mobile, &poll, None, 5);
+        assert_eq!(delivered.code, 200);
+        assert_eq!(call(&mut mobile, &poll, None, 6).secret, delivered.secret);
+        assert_eq!(call(&mut mobile, &begin, None, 7).secret, delivered.secret);
+        assert_eq!(mobile.sessions.len(), 1);
+        let (digest, row) = mobile.sessions.first_key_value().unwrap();
+        let document = row.document(digest);
+        let (digest, restored) = Session::restore(&document).unwrap();
+        let id = restored.id.clone();
+        assert!(!restored.write);
+        mobile.sessions = BTreeMap::from([(digest, restored)]);
+        assert_eq!(call(&mut mobile, &poll, None, 8).secret, delivered.secret);
+        let secret = delivered.secret.as_deref().unwrap();
+        assert_eq!(call(&mut mobile, &object(), Some(secret), 9).code, 200);
+        let other_port = Dispatch {
+            mode: Mode::Wifi,
+            origin: "http://127.0.0.1:8768",
+            path: "/v2/session",
+            post: false,
+            data: &Json::Null,
+            secret: Some(secret),
+            csrf: None,
+            peer: "fixture",
+            ua: "",
+        };
+        assert_eq!(
+            dispatch(&mut mobile, &mut NoDesktop, other_port, 10).code,
+            200
+        );
+        assert_eq!(mobile.sessions.len(), 1);
+        assert!(mobile.revoke(&id));
+        assert_eq!(call(&mut mobile, &poll, None, 11).code, 403);
+    }
+
+    #[test]
+    fn legacy_grant_without_receipt_keeps_the_same_identity_and_scope() {
+        let token = token::<32>().unwrap();
+        let mut legacy = Json::object([
+            ("digest", Json::from(encode(&sha256(token.as_bytes())))),
+            ("device", Json::from(&*token)),
+            ("name", Json::from("手机")),
+            ("mode", Json::from("wifi")),
+            ("scope", Json::from("http://127.0.0.1:8767")),
+            ("write", Json::Bool(false)),
+            ("seen", Json::Int(1)),
+            ("end", Json::Int(100)),
+        ]);
+        let (_, row) = Session::restore(&legacy).unwrap();
+        assert_eq!(row.id, token);
+        assert!(row.receipt.is_none());
+        legacy.set("receipt", Json::Null);
+        assert_eq!(Session::restore(&legacy).unwrap().1.scope, row.scope);
+    }
+    #[test]
     fn locked_device_retries_only_valid_sessions() {
         let mut mobile = Mobile::new([1; 32]);
         mobile.enabled = true;
@@ -269,6 +396,7 @@ mod tests {
                 saved_seen: 1,
                 results: VecDeque::new(),
                 channels: BTreeMap::new(),
+                receipt: None,
             },
         );
         assert_eq!(request(&mut mobile, &secret), 503);

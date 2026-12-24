@@ -135,11 +135,11 @@ class Loopback(unittest.TestCase):
         page = browser.new_page()
         page.set_default_timeout(10000)
         page.goto(card['url'])
-        self.assertFalse(page.evaluate('location.hash'))
         pending = wait(lambda:r.request()['pending'])
         self.assertFalse(r.auth.sessions)
         r.request('allow',dict(id=pending[0]['id'],write=True))
         page.wait_for_selector('#link.live')
+        self.assertFalse(page.evaluate('location.hash'))
         # Opening the panel fetches a fresh status and replaces the cards.
         # Wait for that render before clicking the synthetic account.
         old_card = page.wait_for_selector('#panel .btn-sw',state='attached')
@@ -181,23 +181,23 @@ class Loopback(unittest.TestCase):
             page.wait_for_selector('#link.live')
 
         remote.request('revoke', {'deviceId':session['device']})
-        page.wait_for_selector('#stateText:text("连接已失效，请重新扫码")')
+        page.wait_for_selector('#bootState:text("授权过期或撤销")')
         self.assertIsNone(page.evaluate('key => localStorage.getItem(key)', key_name))
         self.assertIsNone(page.evaluate('localStorage.getItem("nx-last-slot")'))
         page.goto(origin+'/')
-        page.get_by_text('请重新扫码连接').wait_for()
+        page.get_by_text('等待配对').wait_for()
         self.assertEqual(page.url,origin+'/')
         # A stale link must not trap the user in a full-page refresh loop.
         stale = origin + '/h/' + 'A'*22 + '/' + 'A'*22 + '/'
         self.assertEqual(page.goto(stale).status, 503)
-        page.wait_for_selector('body[data-mode=waiting]')
+        page.get_by_text('等待配对').wait_for()
         self.assertFalse(page.locator('meta[http-equiv=refresh]').count())
         page.evaluate('window.sameDocument = true')
-        page.get_by_role('button',name='立即重试').click()
-        page.wait_for_selector('body[data-mode=paused]')
+        page.get_by_role('button',name='重试').click()
+        page.get_by_text('等待配对').wait_for()
         self.assertTrue(page.evaluate('window.sameDocument'))
         self.assertEqual(page.url,stale)
-        self.assertTrue(page.get_by_role('button',name='重新连接').is_enabled())
+        self.assertTrue(page.get_by_role('button',name='重试').is_enabled())
 
     def assert_canvas_cleared(self,page):
         page.wait_for_selector('#plane canvas',state='hidden')

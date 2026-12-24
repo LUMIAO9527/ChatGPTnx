@@ -634,6 +634,16 @@ fn healthz_and_asset_digest_verification_fail_closed() {
             "text/javascript; charset=utf-8"
         };
         assert_eq!(asset.header("content-type"), Some(content_type), "{name}");
+        let public = simple_get(
+            fixture.addr,
+            &format!("/assets/{version}/{name}"),
+            Some(ORIGIN_HOST),
+        );
+        assert_eq!(public.body, asset.body, "{name}");
+        assert_eq!(
+            public.header("cache-control"),
+            Some("public, max-age=31536000, immutable")
+        );
     }
     for name in [
         "relay.js",
@@ -691,8 +701,9 @@ fn healthz_and_asset_digest_verification_fail_closed() {
             Some("text/html; charset=utf-8")
         );
         let text = String::from_utf8_lossy(&index.body);
-        assert!(text.contains("href=\"./\""));
-        assert!(!text.contains("<script"));
+        assert!(text.contains("data-state=\"assets\""));
+        assert!(text.contains(">重试</button>"));
+        assert!(!text.contains("type=\"module\""));
         let asset = simple_get(
             broken.addr,
             &format!("{base}app.js?v={}", expected_version(&broken.public)),
@@ -702,6 +713,54 @@ fn healthz_and_asset_digest_verification_fail_closed() {
         assert!(asset.body.is_empty());
         host.close_clean();
     }
+}
+
+#[test]
+fn public_assets_keep_the_reviewed_previous_generation_without_a_slot() {
+    let fixture = Fixture::with_config("previous-assets", |config| {
+        let folder = config.public_path.parent().unwrap();
+        let previous = folder.join("previous-public");
+        copy_assets(&previous);
+        let file = previous.join("app.js");
+        let mut app = fs::read(&file).unwrap();
+        app.extend_from_slice(b"\n// Prior generation fixture.\n");
+        fs::write(&file, app).unwrap();
+        let raw: Vec<_> = ASSET_FILES
+            .iter()
+            .map(|name| (*name, fs::read(previous.join(name)).unwrap()))
+            .collect();
+        let entries: Vec<_> = raw
+            .iter()
+            .map(|(name, bytes)| (*name, bytes.as_slice()))
+            .collect();
+        fs::write(
+            folder.join("previous-source.sha256"),
+            nx_relay::assets::source_digest(&entries),
+        )
+        .unwrap();
+    });
+    let previous = fixture.public.parent().unwrap().join("previous-public");
+    let version = expected_version(&previous);
+    let response = simple_get(
+        fixture.addr,
+        &format!("/assets/{version}/app.js?v={version}"),
+        Some(ORIGIN_HOST),
+    );
+    assert_eq!(response.status, 200);
+    assert!(response.body.ends_with(b"\n// Prior generation fixture.\n"));
+    assert_eq!(
+        response.header("cache-control"),
+        Some("public, max-age=31536000, immutable")
+    );
+    assert_eq!(
+        simple_get(
+            fixture.addr,
+            &format!("/assets/{version}/app.js?v=stale"),
+            Some(ORIGIN_HOST)
+        )
+        .status,
+        409
+    );
 }
 
 #[test]
@@ -969,7 +1028,7 @@ fn encrypted_v2_forwarding_roundtrip_without_decrypting() {
         response.header("set-cookie"),
         Some(
             format!(
-                "__Host-nx_{}={reply_cookie}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=34560000",
+                "__Host-nx_{}={slot}.{reply_cookie}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=34560000",
                 fixture.host_id
             )
             .as_str()
@@ -1013,6 +1072,22 @@ fn encrypted_v2_forwarding_roundtrip_without_decrypting() {
     );
     assert_eq!(revoked.status, 403);
     assert!(revoked.body.is_empty());
+
+    let current_cookie = format!("__Host-nx_{}={slot}.{reply_cookie}", fixture.host_id);
+    let stale_probe = http_request(
+        fixture.addr,
+        "GET",
+        &format!("/h/{}/{revoke_slot}/v2/session", fixture.host_id),
+        &[
+            ("Host", ORIGIN_HOST),
+            ("Origin", ORIGIN),
+            ("X-NX-Box", box_value.as_str()),
+            ("Cookie", current_cookie.as_str()),
+        ],
+        None,
+    );
+    assert_eq!(stale_probe.header("x-nx-authorization"), Some("revoked"));
+    assert!(stale_probe.header("set-cookie").is_none());
 
     // Mobile control channel: encrypted context and payloads pass unchanged.
     let mut control = WsClient::connect(
