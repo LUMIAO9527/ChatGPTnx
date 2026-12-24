@@ -149,17 +149,13 @@ button.control--embedded:focus-visible { outline-offset:-2px; }
 /* Standalone shells keep their existing box geometry. Joined rows share the
    group's edge, and keyboard focus can replace a control's resting edge. */
 :where(.card, .settings-list > :is(.toggle-line,.setting-choice,.link-row),
-    .control-container, .detail-compact .detail-item, .transfer-card, .transfer-facts,
+    .control-container, .detail-compact .detail-item:not(.detail-usage), .transfer-card, .transfer-facts,
     .transfer-file-note, .login-material, .codex-download, .support-card, .quote, .empty,
     .metrics-row:not(.disclosure-body *,.usage-account-details *,.usage-breakdown *),
     .confirm-account:not(.login-material .confirm-account), .location-row,
-    .relay-account-list:not(.disclosure-body *), .hotkey-list:not(.disclosure-body *),
-    .quota-overview-row, .account-list > .row, .account-usage-row:not(.provider-section *),
-    .footer.slim > .control, .section-link):not(:focus-visible) {
+    .relay-account-list:not(.disclosure-body *), .hotkey-list:not(.disclosure-body *)):not(:focus-visible) {
   outline:var(--surface-stroke); outline-offset:-1px;
 }
-.account-list > .row, .account-usage-row:not(.provider-section *) { background:var(--surface); }
-.footer.slim > .control, .section-link { --control-surface:var(--surface); }
 .relay { border-color:color-mix(in srgb,var(--action-ink) 15%,transparent); }
 .fill { width: 100%; }
 .sheet-body.purchase-body { display: flex; flex-direction: column; gap: 0; padding: var(--content-top) 20px 20px; }
@@ -560,7 +556,7 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .provider-import input { position: absolute; inset: 0; opacity: 0; width: 100%; cursor: pointer; }
 .provider-import:focus-within { outline: 2px solid var(--ink); }
 
-.detail-body { padding: 4px 16px 6px; display: flex; flex-direction: column; gap: 3px; overflow-y: auto; overscroll-behavior: contain; }
+.detail-body { --detail-gap:6px; padding: 4px 16px 6px; display: flex; flex-direction: column; gap: var(--detail-gap); overflow-y: auto; overscroll-behavior: contain; }
 .detail-body > * { flex: 0 0 auto; }
 .detail-overview { margin-bottom: 7px; }
 .detail-profile { display: flex; align-items: center; gap: 8px; border: 1px solid transparent; }
@@ -580,10 +576,10 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .current-status { opacity: 1; }
 .detail-body .link-row { min-height: 46px; margin: 3px 0 2px; padding: 10px; }
 .sheet:has(> .detail-body) { --detail-row-size:var(--height-action); --detail-row-radius:calc(var(--detail-row-size) * var(--control-radius-ratio)); }
-.detail-compact { position:relative; display:grid; gap:6px; margin:0; }
+.detail-compact { position:relative; display:grid; gap:var(--detail-gap); margin:0; }
 .detail-compact .detail-item, .detail-compact .detail-line { width:100%; height:var(--detail-row-size); min-height:var(--detail-row-size); padding:6px 10px; border:0; border-radius:var(--detail-row-radius); background:var(--surface); font-size:var(--font-body); }
 .detail-compact .detail-item:is(.detail-disclosure,.detail-reset) { position:relative; padding:0; }
-.detail-compact .control-header { background:transparent; }
+.detail-compact :is(.control-header,.detail-usage) { background:transparent; }
 .detail-compact .detail-usage { font-size:var(--font-title); }
 .detail-compact .detail-usage > .icon:first-child { width:19px; height:19px; }
 .detail-compact .account-editor { display:contents; }
@@ -851,7 +847,7 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .sheet-body.usage-report {
   padding: var(--content-top) var(--panel-edge) 6px;
 }
-.detail-body .detail-overview { margin-bottom: 5px; }
+.detail-body .detail-overview { margin-bottom: 2px; }
 .detail-actions:not(.is-current) { grid-template-columns: 1.4fr 1fr; }
 .detail-actions .control { --control-size:var(--height-row); }
 .detail-actions .secondary { --control-padding:6px; --control-icon-size:16px; gap:4px; }
@@ -1163,8 +1159,11 @@ button.login-material-identity, .login-material-toggle { background:transparent;
 .add-fields { padding:0; margin:0; min-width:0; border:0; }
 .add-fields label { display:flex; align-items:center; min-height:30px; border-top:1px solid var(--line); gap:8px; font-size:var(--font-body); }
 .add-fields label > span { flex:0 0 55px; }
-.add-fields input.field { min-width:0; flex:1; height:27px; min-height:27px; padding:3px 6px; background:var(--surface-field); border:var(--surface-stroke); border-radius:var(--radius-compact); font-size:var(--font-body); }
-.add-fields input.field:focus-visible { background:var(--surface); border-color:var(--muted); outline:none; }
+.add-fields input.field { min-width:0; flex:1; height:27px; min-height:27px; padding:3px 6px; border-radius:var(--radius-compact); font-size:var(--font-body); }
+.detail-compact :is(.inline-field,.credential-field) .field,
+.add-fields input.field { background:transparent; border:1px solid transparent; }
+.detail-compact :is(.inline-field,.credential-field) .field:focus,
+.add-fields input.field:focus { background:var(--surface-hover); border-color:var(--muted); outline:none; }
 .add-fields input::placeholder { color:var(--muted); }
 .add-original { padding:8px 0 10px; border-top:1px solid var(--line); }
 .add-original p { margin:0 0 6px; color:var(--muted); font-size:var(--font-caption); }
