@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import '../src/ui/remote-mobile/notifications.js';
 
-const {failure,tone}=globalThis.NXNotifications;
+const {failure,progress,tone}=globalThis.NXNotifications;
 for(const [code,text] of [
   ['busy','操作进行中'],['refresh_in_progress','正在刷新'],['timeout','请求超时'],
   ['network','网络异常'],['unauthorized','登录已失效'],['forbidden','权限不足'],
@@ -82,4 +82,9 @@ test('codex download and desktop fallback failures use concise Chinese notices',
     assert.notEqual(failure({error_code:code}),'操作失败');
   }
   assert.equal(failure({ok:false,error:'SHA-256 校验失败，请重试',error_code:'codex_download'}),'下载登录组件失败');
+});
+
+test('codex download progress messages stay verbatim',()=>{
+  assert.equal(progress('正在下载官方登录组件…','等待登录'),'正在下载官方登录组件…');
+  assert.equal(progress('正在取消下载…','等待登录'),'正在取消下载…');
 });

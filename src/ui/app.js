@@ -293,6 +293,7 @@
   }
   function notice() {
     const entry=(key,bar)=>({key,bar});
+    if(data.login?.phase==='downloading')return '';
     if(data.login)return entry('login:'+data.login.id,statusBar({text:progressText(data.login_progress?.message,'等待登录'),action:data.login.kind,symbol:'user',attrs:`data-email="${esc(data.login.email||'')}"`}));
     if(data.reauth)return entry('reauth:'+(data.reauth.id??data.reauth.email),statusBar({text:progressText(data.login_progress?.message,'等待重新登录'),action:'reauth',symbol:'user',attrs:`data-email="${esc(data.reauth.email)}"`}));
     if(data.adding)return entry('adding',statusBar({text:'正在添加账号，返回完成',action:'add',symbol:'user'}));
@@ -784,17 +785,22 @@
         const flow=data.login?.kind===ui.page?data.login:null;
         const progress=data.login_progress;
         const downloading=flow?.phase==='downloading';
+        const selectedBrowser=loginBrowserModes[Number(ui.useExistingBrowser)];
         const importCredentials='<button class="control control--large secondary" data-action="import-credential-open">导入已有凭据</button>';
-        const prompt=!flow&&ui.codexPrompt===ui.page?`<div class="codex-download">
-          <p>未检测到 Codex CLI</p>
-          <small>下载后无需退出当前账号，即可打开登录窗口</small>
-          <button class="control control--large secondary" data-action="download-codex" ${disabled()}>${ui.codexBrowserChosen?`确认下载并用${loginBrowserModes[Number(ui.useExistingBrowser)]}登录`:'下载官方登录组件'}</button>
+        const codexCard=!flow&&ui.codexPrompt===ui.page?`<div class="codex-download interaction-row" role="group" aria-label="Codex 登录组件">
+          <span class="avatar" aria-hidden="true">${icon('download')}</span>
+          <span class="codex-download-copy"><strong>未检测到 Codex CLI</strong><small>${ui.codexBrowserChosen?`将用${selectedBrowser}登录`:'下载后无需退出当前账号'}</small></span>
+          <button type="button" class="control secondary codex-download-action" data-action="download-codex" aria-label="${ui.codexBrowserChosen?`确认下载组件并用${selectedBrowser}登录`:'下载官方登录组件'}" ${disabled()}>${ui.codexBrowserChosen?'确认下载':'下载组件'}</button>
+        </div>`:downloading?`<div class="codex-download interaction-row" role="group" aria-label="Codex 登录组件">
+          <span class="avatar" aria-hidden="true">${icon('download')}</span>
+          <span class="codex-download-copy"><strong>正在下载组件</strong><small>${esc(progress?.message||'正在下载官方登录组件…')}</small></span>
+          <button type="button" class="control secondary codex-download-action" data-action="cancel-codex-download" aria-label="取消下载官方登录组件" ${progress?.message==='正在取消下载…'?'disabled':''}>取消</button>
         </div>`:'';
-        const downloadFooter=downloading?`<button class="control control--large secondary" data-action="cancel-codex-download" ${progress?.message==='正在取消下载…'?'disabled':''}>取消下载</button>`+(ui.page==='add'?importCredentials:''):'';
-        const flowStatus=flow?statusRegion(statusBar({
+        const downloadFooter=downloading&&ui.page==='add'?importCredentials:'';
+        const flowStatus=flow&&!downloading?statusRegion(statusBar({
           text:progressText(progress?.message,'等待登录'),tone:data.operation?'progress':'neutral',className:'flow-status'
         })):'';
-        const flowFooter=downloadFooter||(flow?`<button class="control control--large secondary" data-action="cancel-${flow.kind}" ${flow.phase==='starting'?'disabled':''}>取消登录</button><button class="control control--large primary" data-action="finish-${flow.kind}" ${busy()||progress?.status!=='retry'?'disabled':''}>重试验证</button>`:'');
+        const flowFooter=downloading?downloadFooter:(flow?`<button class="control control--large secondary" data-action="cancel-${flow.kind}" ${flow.phase==='starting'?'disabled':''}>取消登录</button><button class="control control--large primary" data-action="finish-${flow.kind}" ${busy()||progress?.status!=='retry'?'disabled':''}>重试验证</button>`:'');
         if(ui.page==='reauth'){
           if(!a){closeSheet();return;}
           title='重新登录';const pending=data.reauth?.email===a.email,started=pending&&data.reauth.phase!=='ready';
@@ -802,13 +808,13 @@
           const entry=window.NXVault.find(data,a.email);
           const expanded=ui.vaultExpanded.has(a.email);
           const identity=a.alias||a.email;
-          body=loginHero('refresh',title,'仅更新此账号',identity)+prompt+loginMaterial({
+          body=loginHero('refresh',title,'仅更新此账号',identity)+codexCard+loginMaterial({
             symbol:'shield',title:identity,meta:entry?.has_password||entry?.has_secret?'登录资料已保存':'未保存登录资料',
             id:'reauth-fields',expanded,toggle:'toggle-vault',attrs:attr,
             details:expanded?window.NXVault.credentialDetails(viewContext(),a,manage):''
           })+(flowStatus||statusRegion(started||data.operation?statusBar({text:progressText(data.operation?.phase??progress?.message,'等待登录'),tone:data.operation?'progress':'neutral',className:'flow-status'}):''));
           if(pending&&!started&&!flow)backAction='cancel-reauth';
-          foot=flowFooter||(started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:openLoginButton('start-reauth',attr,busy()));break;
+          foot=flow?flowFooter:(started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:openLoginButton('start-reauth',attr,busy()));break;
         }
         title='添加账号';
         const button=(action,label,tone='secondary',off=false)=>actionButton({
@@ -832,7 +838,7 @@
         const expanded=draft.expanded??!!entry;
         const savingForm=expanded&&!entry&&!data.adding;
         const inlineProblem=expanded&&!entry&&draft.problem&&draft.original;
-        body=loginHero('plus','添加新账号','')+prompt+loginMaterial({
+        body=loginHero('plus','添加新账号','')+codexCard+loginMaterial({
           symbol:'copy',title:email||'从剪贴板导入',
           meta:email?draft.savedNotice||'已存登录资料':'邮箱、密码和 2FA 密钥',
           id:'add-fields',expanded,toggle:'toggle-add-fields',collapsed:entry?'展开':locked?'查看':'填写',
@@ -842,8 +848,8 @@
           ${flowStatus||(data.adding||(draft.problem&&!inlineProblem)||draft.message?statusRegion(statusBar({text:message,className:'flow-status',
             tone:draft.problem?'error':data.operation?'progress':ready||ui.email&&!data.adding?'success':'neutral',
             symbol:draft.problem?'info':ready||ui.email&&!data.adding?'check':'clock'})):'')}`;
-        foot=flowFooter||(data.adding?button('cancel-add','取消并恢复')+button('finish-add','重试验证','primary',!ready)
-          :button('import-credential-open','导入已有凭据')+(savingForm&&!prompt
+        foot=flow?flowFooter:(data.adding?button('cancel-add','取消并恢复')+button('finish-add','重试验证','primary',!ready)
+          :button('import-credential-open','导入已有凭据')+(savingForm&&!codexCard
             ?button('add-save','保存资料','primary')
             :openLoginButton('start-add','',busy()||!!addPending)));
         break;

@@ -540,6 +540,10 @@ window.NXDemo = (() => {
   function scenario(which){
     seed();
     if(which==='codex-missing')state.codex_missing=true;
+    if(which==='codex-downloading'){
+      state.login={mode:'isolated',kind:'add',email:null,phase:'downloading'};
+      state.login_progress={status:'downloading',message:'正在下载官方登录组件…'};
+    }
     if(which.startsWith('update-')){
       const updates={
         'update-checking':{status:'checking',message:'正在检查更新…'},

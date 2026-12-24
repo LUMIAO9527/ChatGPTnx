@@ -28,8 +28,12 @@ def main(browser, output, screenshots):
             page.wait_for_function("""() => {
               const foot=document.querySelector('.sheet-foot');
               const menu=document.querySelector('.login-browser-menu:not([inert])');
-              return !document.querySelector('.sheet-head button')?.__nxMotionOwned
-                && !document.querySelector('.codex-download [data-action="download-codex"]')?.getAnimations().length
+              const card=document.querySelector('.codex-download');
+              const material=document.querySelector('.login-material');
+              const stable=node=>!node||getComputedStyle(node).opacity==='1';
+              return !document.getAnimations().some(animation=>animation.playState==='running')
+                && !document.querySelector('.sheet-head button')?.__nxMotionOwned
+                && stable(card) && stable(material)
                 && (!foot || getComputedStyle(foot).opacity === '1')
                 && (!menu || getComputedStyle(menu).opacity === '1');
             }""")
@@ -59,12 +63,40 @@ def main(browser, output, screenshots):
             page, errors = open_page(engine, palette, 'open=add&scenario=codex-missing')
             page.locator('[data-action=start-add]').click()
             card = page.locator('.codex-download')
-            expect(card).to_contain_text('下载后无需退出当前账号，即可打开登录窗口')
+            expect(card).to_contain_text('未检测到 Codex CLI')
+            expect(card).to_contain_text('下载后无需退出当前账号')
+            expect(card).not_to_contain_text('即可打开登录窗口')
             expect(page.locator('.login-hero')).not_to_contain_text('仅添加此账号')
             expect(card.get_by_role('button')).to_have_count(1)
-            expect(card.get_by_role('button')).to_have_text('下载官方登录组件')
+            expect(card.get_by_role('button')).to_have_text('下载组件')
             expect(page.locator('.sheet-foot [data-action=import-credential-open]')).to_be_visible()
             expect(page.locator('[data-action=start-add]')).to_have_text('退出后登录')
+            compact = page.evaluate("""() => {
+              const card=document.querySelector('.codex-download');
+              const material=document.querySelector('.login-material');
+              const avatar=card.querySelector('.avatar');
+              const copy=card.querySelector('.codex-download-copy');
+              const title=copy.querySelector('strong');
+              const subtitle=copy.querySelector('small');
+              const button=card.querySelector('.codex-download-action');
+              const rect=node=>node.getBoundingClientRect();
+              const c=rect(card), m=rect(material), a=rect(avatar), b=rect(button);
+              const t=rect(title), s=rect(subtitle), body=rect(document.querySelector('.sheet-body'));
+              return {
+                height:c.height, materialHeight:m.height,
+                row: a.left>=c.left && a.right<=copy.getBoundingClientRect().left+0.5
+                  && copy.getBoundingClientRect().right<=b.left+0.5
+                  && b.right<=c.right && b.top>=c.top && b.bottom<=c.bottom,
+                singleLine: t.height<=18 && s.height<=16
+                  && title.scrollWidth<=title.clientWidth && subtitle.scrollWidth<=subtitle.clientWidth,
+                compact: b.width < c.width*0.45,
+                materialVisible: m.bottom<=body.bottom+0.5,
+              };
+            }""")
+            record(palette + '/codex-missing/compact-card-matches-neighbor',
+                   abs(compact['height'] - 64) < 0.5 and abs(compact['materialHeight'] - 64) < 0.5
+                   and compact['row'] and compact['singleLine'] and compact['compact']
+                   and compact['materialVisible'], compact)
             geometry = page.evaluate("""() => {
               const foot=document.querySelector('.sheet-foot');
               const body=document.querySelector('.sheet-body');
@@ -126,7 +158,19 @@ def main(browser, output, screenshots):
             selected = '默认浏览器' if palette == 'dark' else '空白浏览器'
             page.get_by_role('menuitemradio', name=selected + '（需下载组件）').click()
             confirm = page.locator('[data-action=download-codex]')
-            expect(confirm).to_have_text('确认下载并用' + selected + '登录')
+            expect(confirm).to_have_text('确认下载')
+            expect(page.locator('.codex-download-copy small')).to_have_text('将用' + selected + '登录')
+            confirm_state = page.evaluate("""() => {
+              const card=document.querySelector('.codex-download');
+              const subtitle=card.querySelector('small');
+              return {
+                height:card.getBoundingClientRect().height,
+                singleLine: subtitle.scrollWidth<=subtitle.clientWidth
+                  && subtitle.getBoundingClientRect().height<=16,
+              };
+            }""")
+            record(palette + '/codex-download/confirmation-keeps-card-height',
+                   abs(confirm_state['height'] - 64) < 0.5 and confirm_state['singleLine'], confirm_state)
             if screenshots:
                 capture(page, f'codex-download-confirm-{palette}')
             record(palette + '/codex-download/browser-pick-does-not-start-before-confirmation',
@@ -145,11 +189,46 @@ def main(browser, output, screenshots):
             )
             page.locator('[data-action=start-reauth]').click()
             expect(page.locator('.codex-download')).to_be_visible()
+            expect(page.locator('.codex-download-copy strong')).to_have_text('未检测到 Codex CLI')
             expect(page.locator('[data-action=start-reauth]')).to_have_text('退出后登录')
+            reauth_fit = page.evaluate("""() => {
+              const card=document.querySelector('.codex-download').getBoundingClientRect();
+              const material=document.querySelector('.login-material').getBoundingClientRect();
+              const body=document.querySelector('.sheet-body').getBoundingClientRect();
+              return {cardHeight:card.height, materialVisible:material.bottom<=body.bottom+0.5};
+            }""")
+            record(palette + '/codex-missing-reauth/compact-card-keeps-credentials-in-view',
+                   abs(reauth_fit['cardHeight'] - 64) < 0.5 and reauth_fit['materialVisible'], reauth_fit)
             if screenshots:
                 capture(page, f'codex-missing-reauth-{palette}')
             record(palette + '/codex-missing-reauth/prompt-and-fallback-entry', True)
             close_page(page, errors, palette + '/codex-missing-reauth')
+
+            page, errors = open_page(engine, palette, 'open=add&scenario=codex-downloading')
+            card = page.locator('.codex-download')
+            expect(card).to_be_visible()
+            expect(card.locator('strong')).to_have_text('正在下载组件')
+            expect(card.locator('small')).to_have_text('正在下载官方登录组件…')
+            expect(card.get_by_role('button')).to_have_text('取消')
+            expect(page.locator('.sheet-foot [data-action=cancel-codex-download]')).to_have_count(0)
+            expect(page.locator('.status-dock .status-notification:visible')).to_have_count(0)
+            downloading_state = page.evaluate("""() => {
+              const card=document.querySelector('.codex-download');
+              const button=card.querySelector('.codex-download-action');
+              const copy=card.querySelector('.codex-download-copy');
+              return {
+                height:card.getBoundingClientRect().height,
+                singleLine: copy.querySelector('strong').scrollWidth<=copy.querySelector('strong').clientWidth
+                  && copy.querySelector('small').scrollWidth<=copy.querySelector('small').clientWidth,
+                compact: button.getBoundingClientRect().width < card.getBoundingClientRect().width*0.45,
+              };
+            }""")
+            record(palette + '/codex-downloading/compact-progress-card',
+                   abs(downloading_state['height'] - 64) < 0.5 and downloading_state['singleLine']
+                   and downloading_state['compact'], downloading_state)
+            if screenshots:
+                capture(page, f'codex-downloading-{palette}')
+            close_page(page, errors, palette + '/codex-downloading')
 
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding='utf-8')
