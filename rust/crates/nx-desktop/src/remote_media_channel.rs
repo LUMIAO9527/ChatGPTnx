@@ -13,11 +13,14 @@ use crate::remote_input::{Event, Held, InputController, InputGuard};
 use crate::remote_media::{RemoteMedia, WindowId};
 
 mod phone;
+mod quality;
 pub(crate) use phone::annex_offered;
 #[cfg(windows)]
 use phone::annex_packet;
 pub use phone::AnnexMode;
 use phone::{bind_packet, phone_button, phone_events, phone_packet};
+use quality::Fragments;
+pub use quality::Viewport;
 
 pub(crate) struct ChannelLease(Mutex<bool>);
 
@@ -44,6 +47,14 @@ impl ChannelLease {
 }
 
 pub trait CapturePipeline {
+    fn viewport_frame(&mut self, request: ViewportCapture) -> io::Result<Frame> {
+        if let Some(mode) = request.annex {
+            self.annex(request.proof, request.now, request.idr, request.tier, mode)
+        } else {
+            phone_packet(self.jpeg(request.proof, request.now, request.tier)?)
+        }
+    }
+
     fn jpeg(&mut self, _proof: Proof, _now: u64, _tier: Tier) -> io::Result<(Frame, [i64; 2])> {
         Err(ErrorKind::Unsupported.into())
     }
@@ -68,6 +79,16 @@ pub trait MediaBackend: Send + Sync {
     }
 }
 
+pub struct ViewportCapture {
+    pub proof: Proof,
+    pub now: u64,
+    pub idr: bool,
+    pub tier: Tier,
+    pub annex: Option<AnnexMode>,
+    pub viewport: Viewport,
+    pub previous: Option<u64>,
+}
+
 struct Request {
     window: WindowId,
     proof: Proof,
@@ -77,6 +98,8 @@ struct Request {
     annex: Option<AnnexMode>,
     tier: Tier,
     media_epoch: u64,
+    viewport: Option<Viewport>,
+    previous: Option<u64>,
 }
 struct Captured {
     proof: Proof,
@@ -124,6 +147,19 @@ impl Worker {
                             pipeline = Some(backend.open(request.window)?);
                         }
                         let pipeline = pipeline.as_mut().ok_or(ErrorKind::NotConnected)?;
+                        if let Some(viewport) = request.viewport {
+                            return pipeline
+                                .viewport_frame(ViewportCapture {
+                                    viewport,
+                                    proof: request.proof,
+                                    now: request.now,
+                                    idr: request.idr || reopen,
+                                    tier: request.tier,
+                                    annex: request.annex,
+                                    previous: request.previous,
+                                })
+                                .and_then(|frame| bind_packet(frame, request.media_epoch, true));
+                        }
                         if let Some(mode) = request.annex {
                             return pipeline
                                 .annex(
@@ -133,13 +169,13 @@ impl Worker {
                                     request.tier,
                                     mode,
                                 )
-                                .and_then(|frame| bind_packet(frame, request.media_epoch));
+                                .and_then(|frame| bind_packet(frame, request.media_epoch, false));
                         }
                         if request.phone {
                             return pipeline
                                 .jpeg(request.proof, request.now, request.tier)
                                 .and_then(phone_packet)
-                                .and_then(|frame| bind_packet(frame, request.media_epoch));
+                                .and_then(|frame| bind_packet(frame, request.media_epoch, false));
                         }
                         pipeline.frame(
                             request.proof,
@@ -209,6 +245,8 @@ struct Active {
     media_epoch: u64,
     discarded_through: u64,
     input_paused: Option<&'static str>,
+    viewport: Option<Viewport>,
+    fragments: Option<Fragments>,
 }
 
 struct Selection {
@@ -278,6 +316,8 @@ impl State {
         media_epoch: u64,
     ) {
         let WindowEntry { id: window, title } = target;
+        let viewport = self.active.as_ref().and_then(|active| active.viewport);
+
         let title: String = title.chars().take(96).collect();
         self.target_gone = None;
         self.selected_window = self.control.as_ref().map(|(owner, _)| {
@@ -313,6 +353,8 @@ impl State {
             gesture: None,
             discarded_through: 0,
             input_paused: None,
+            viewport,
+            fragments: None,
         });
     }
 
@@ -571,7 +613,12 @@ impl State {
             return Ok(());
         };
         let oldest = active.prior.front().map(|entry| entry.2).or(active.sent_at);
-        if oldest.is_some_and(|sent| now.saturating_sub(sent) >= 1_500_000) {
+        let timed_out = oldest.is_some_and(|sent| now.saturating_sub(sent) >= 1_500_000);
+        let fragment_expired = active.fragments.is_some()
+            && active.delivered.is_some_and(|(_, sampled)| {
+                now.saturating_sub(sampled) >= crate::remote_media::MAX_AGE_US
+            });
+        if timed_out || fragment_expired {
             if !active.phone {
                 self.stop();
                 if let Some(frames) = self.frames.take() {
@@ -591,6 +638,7 @@ impl State {
         };
         active.discarded_through = active.proof.seq.saturating_sub(1);
         active.prior.clear();
+        active.fragments = None;
         active.sent_at = None;
         active.delivered = None;
         active.written = false;
@@ -701,19 +749,25 @@ impl State {
         // Bootstrap JPEG must finish before a second capture. Otherwise
         // a queued JPEG can race the first hardware-decoded H.264 frame.
         let bootstrap = active.phone && active.annex.is_some() && active.presented.is_none();
+        let fragmented_busy = active.viewport.is_some() && (submitted || active.sent_at.is_some());
         if !self.waiting
+            && !fragmented_busy
             && !(bootstrap && (submitted || active.sent_at.is_some()))
             && !buffered
             && !active.draining
             && now >= active.next_at
             && self.health.available(&(), now)
         {
-            let delay = match active.tier {
-                Tier::Medium | Tier::High if active.ordered && active.annex.is_some() => 33_333,
-                Tier::Low => 125_000,
-                Tier::Medium if active.phone => 55_556,
-                Tier::Medium => 80_000,
-                Tier::High => 55_556,
+            let delay = if let Some(view) = active.viewport {
+                view.plan(active.tier, active.annex.is_some()).2
+            } else {
+                match active.tier {
+                    Tier::Medium | Tier::High if active.ordered && active.annex.is_some() => 33_333,
+                    Tier::Low => 125_000,
+                    Tier::Medium if active.phone => 55_556,
+                    Tier::Medium => 80_000,
+                    Tier::High => 55_556,
+                }
             };
             // Absorb timer quantization without accumulating a catch-up burst.
             active.next_at = active
@@ -731,6 +785,8 @@ impl State {
                     annex: active.annex.filter(|_| active.presented.is_some()),
                     tier: active.tier,
                     media_epoch: active.media_epoch,
+                    viewport: active.viewport,
+                    previous: active.presented.map(|(proof, _)| proof.seq),
                 })
                 .map_err(io::Error::other)?;
             self.waiting = true;
@@ -874,6 +930,7 @@ impl MediaChannels {
             frames: frames.lease.clone(),
             proof,
             completion: None,
+            final_chunk: true,
         };
         (control, frames, permit)
     }
@@ -990,6 +1047,10 @@ impl Connection {
             annex,
             ordered,
             media_epoch,
+            hello
+                .get("viewport")
+                .and_then(Viewport::parse)
+                .filter(|_| hello.str_at("mediaFragments") == Some("frame-v1") && media_epoch != 0),
         )
     }
 
@@ -999,7 +1060,7 @@ impl Connection {
         phone: bool,
         annex: Option<AnnexMode>,
     ) -> io::Result<Proof> {
-        self.attach_target(id, phone, annex, false, 0)
+        self.attach_target(id, phone, annex, false, 0, None)
     }
 
     fn attach_target(
@@ -1009,6 +1070,7 @@ impl Connection {
         annex: Option<AnnexMode>,
         ordered: bool,
         media_epoch: u64,
+        viewport: Option<Viewport>,
     ) -> io::Result<Proof> {
         let listed = self
             .hub
@@ -1053,6 +1115,7 @@ impl Connection {
             state.media.attach(target.id, now)?
         };
         state.rebind(target, proof, now, phone, annex, ordered, media_epoch);
+        state.active.as_mut().unwrap().viewport = viewport;
         Ok(proof)
     }
 
@@ -1241,6 +1304,35 @@ impl Connection {
         if self.control && kind == "selectTarget" {
             return self.select_target(message);
         }
+        if self.control && kind == "viewport" {
+            let epoch = media_epoch(message)?;
+            let Some(view) = message.get("viewport").and_then(Viewport::parse) else {
+                return Ok(None);
+            };
+            let mut state = self.hub.lock();
+            if self.lease.live()
+                && state.permitted()
+                && state
+                    .control
+                    .as_ref()
+                    .is_some_and(|(_, lease)| Arc::ptr_eq(lease, &self.lease))
+            {
+                if let Some(active) = state
+                    .active
+                    .as_mut()
+                    .filter(|active| active.media_epoch == epoch)
+                {
+                    if active
+                        .viewport
+                        .is_some_and(|previous| view.revision > previous.revision)
+                    {
+                        active.viewport = Some(view);
+                        active.next_at = 0;
+                    }
+                }
+            }
+            return Ok(None);
+        }
         if self.control && matches!(kind, "ping" | "windows" | "hideWindows") {
             let mut reply = response("pong");
             let mut state = self.hub.lock();
@@ -1419,13 +1511,32 @@ impl Connection {
         }
         let result = (|| {
             state.pump(now)?;
-            let Some(active) = state.active.as_ref() else {
+            let Some(active) = state.active.as_mut() else {
                 return Ok(());
             };
+            if let Some(fragments) = &active.fragments {
+                let proof = active.delivered.ok_or(ErrorKind::InvalidData)?.0;
+                let (packet, final_chunk) =
+                    fragments.chunk(active.media_epoch, proof.session_epoch, proof.seq);
+                return send(
+                    &packet,
+                    DeliveryPermit {
+                        hub: self.hub.clone(),
+                        frames: self.lease.clone(),
+                        proof,
+                        completion: None,
+                        final_chunk,
+                    },
+                );
+            }
             if active.draining || (active.sent_at.is_some() && !active.written) {
                 return Ok(());
             }
-            let depth = if active.ordered && active.presented.is_some() && active.annex.is_some() {
+            let depth = if active.viewport.is_none()
+                && active.ordered
+                && active.presented.is_some()
+                && active.annex.is_some()
+            {
                 3
             } else {
                 1
@@ -1441,15 +1552,33 @@ impl Connection {
                         .encode()
                         .map_err(|_| ErrorKind::InvalidData)?
                 };
-                send(
-                    &payload,
-                    DeliveryPermit {
-                        hub: self.hub.clone(),
-                        frames: self.lease.clone(),
-                        proof,
-                        completion: None,
-                    },
-                )?;
+                if active.viewport.is_some() {
+                    let fragments = Fragments { payload, index: 0 };
+                    let (packet, final_chunk) =
+                        fragments.chunk(active.media_epoch, proof.session_epoch, proof.seq);
+                    send(
+                        &packet,
+                        DeliveryPermit {
+                            hub: self.hub.clone(),
+                            frames: self.lease.clone(),
+                            proof,
+                            completion: None,
+                            final_chunk,
+                        },
+                    )?;
+                    active.fragments = Some(fragments);
+                } else {
+                    send(
+                        &payload,
+                        DeliveryPermit {
+                            hub: self.hub.clone(),
+                            frames: self.lease.clone(),
+                            proof,
+                            completion: None,
+                            final_chunk: true,
+                        },
+                    )?;
+                }
                 if let Some(sent) = active.sent_at {
                     let (previous, at) = active.delivered.ok_or(ErrorKind::InvalidData)?;
                     active.prior.push_back((previous, at, sent));
@@ -1500,6 +1629,7 @@ pub(crate) struct DeliveryPermit {
     frames: Arc<ChannelLease>,
     proof: Proof,
     completion: Option<Arc<AtomicU8>>,
+    final_chunk: bool,
 }
 
 #[derive(Default)]
@@ -1590,8 +1720,15 @@ impl DeliveryPermit {
         })?;
         let sent = state.now();
         let active = state.active.as_mut().ok_or(ErrorKind::NotConnected)?;
-        active.written = true;
-        active.sent_at = Some(sent);
+        if self.final_chunk {
+            active.fragments = None;
+            active.written = true;
+            if active.viewport.is_none() {
+                active.sent_at = Some(sent);
+            }
+        } else if let Some(fragments) = &mut active.fragments {
+            fragments.index += 1;
+        }
         if let Some(completion) = &self.completion {
             completion.store(1, Ordering::Release);
         }
@@ -1720,6 +1857,10 @@ struct NativePipeline {
     encoder: nx_win::in_process::MftEncoder,
     source: nx_win::in_process::WgcSource,
     jpeg: Option<nx_win::in_process::JpegEncoder>,
+    retained: Option<(nx_win::in_process::Surface, u64)>,
+    stillness: quality::Stillness,
+    sharp: Option<(u64, i64, u64, u64)>,
+    reset_video: bool,
 }
 
 #[cfg(windows)]
@@ -1738,12 +1879,173 @@ impl MediaBackend for Native {
             encoder: nx_win::in_process::MftEncoder::default(),
             source: nx_win::in_process::WgcSource::open(target)?,
             jpeg: None,
+            retained: None,
+            stillness: Default::default(),
+            sharp: None,
+            reset_video: false,
         }))
     }
 }
 
 #[cfg(windows)]
 impl CapturePipeline for NativePipeline {
+    fn viewport_frame(&mut self, request: ViewportCapture) -> io::Result<Frame> {
+        use nx_win::{in_process::Surface, CaptureSource};
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let ViewportCapture {
+            proof,
+            now,
+            idr,
+            tier,
+            annex,
+            viewport,
+            previous,
+        } = request;
+        let fresh = match self.source.capture(proof.target_rev, proof.seq) {
+            Ok(surface) => {
+                let mut hash = DefaultHasher::new();
+                [surface.width, surface.height].hash(&mut hash);
+                surface.bgra.hash(&mut hash);
+                self.retained = Some((surface, hash.finish()));
+                true
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock && self.retained.is_some() => false,
+            Err(error) => return Err(error),
+        };
+        let (source, digest) = self.retained.as_ref().ok_or(ErrorKind::WouldBlock)?;
+        let digest = *digest;
+        let dimensions = [source.width, source.height];
+        let size = dimensions.map(|n| n as i64);
+        let still = self.stillness.ready(digest, viewport.revision, now) && previous.is_some();
+        let (edge, bitrate, _) = viewport.plan(tier, annex.is_some());
+        let visible = viewport.crop(dimensions);
+        let sampled = source.sample_us;
+        if !fresh && now.saturating_sub(sampled) >= 650_000 {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let output = |payload, image| {
+            phone::encode_phone_packet(
+                Frame {
+                    proof,
+                    sample_qpc_us: sampled,
+                    config_rev: 1,
+                    is_keyframe: true,
+                    payload,
+                },
+                size,
+                None,
+                image,
+                quality::FRAME_BYTES,
+            )
+        };
+        if !still {
+            self.sharp = None;
+        }
+        if let Some((_, _, seq, sent)) = self.sharp.filter(|(pixels, rev, seq, _)| {
+            *pixels == digest && *rev == viewport.revision && previous == Some(*seq)
+        }) {
+            if now.saturating_sub(sent) < 350_000 {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            let packet = output(
+                Vec::new(),
+                Json::object([
+                    ("kind", "repeat".into()),
+                    ("revision", Json::Int(viewport.revision)),
+                    ("base", Json::Int(seq as i64)),
+                    ("fallback", Json::Bool(annex.is_none())),
+                ]),
+            )?;
+            self.sharp = Some((digest, viewport.revision, proof.seq, now));
+            return Ok(packet);
+        }
+        if !fresh && !still {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        if still || annex.is_none() {
+            if self.jpeg.is_none() {
+                self.jpeg = Some(nx_win::in_process::JpegEncoder::new()?);
+            }
+            let crop = visible.filter(|_| still);
+            let region = crop.map(|[left, top, width, height]| {
+                let mut bgra = Vec::with_capacity(width * height * 4);
+                for row in top..top + height {
+                    let offset = (row * source.width + left) * 4;
+                    bgra.extend_from_slice(&source.bgra[offset..offset + width * 4]);
+                }
+                Surface {
+                    width,
+                    height,
+                    sample_us: source.sample_us,
+                    bgra,
+                }
+            });
+            let raster = region.as_ref().unwrap_or(source);
+            let encoder = self.jpeg.as_ref().unwrap();
+            let mut edge = viewport.fit([raster.width, raster.height], edge);
+            let budget = quality::FRAME_BYTES - 4096;
+            let payload = loop {
+                match encoder.encode_bounded(raster, edge, budget, still) {
+                    Err(error) if error.kind() == ErrorKind::InvalidData && edge > 480 => {
+                        edge = (edge * 4 / 5).max(480);
+                    }
+                    result => break result?,
+                }
+            };
+            let mut image = Json::object([
+                ("kind", if still { "png" } else { "jpeg" }.into()),
+                ("revision", Json::Int(viewport.revision)),
+                ("fallback", Json::Bool(annex.is_none())),
+            ]);
+            if let Some(crop) = crop {
+                image.set(
+                    "roi",
+                    Json::Array(crop.map(|n| Json::Int(n as i64)).to_vec()),
+                );
+            }
+            self.reset_video = true;
+            if still {
+                self.sharp = Some((digest, viewport.revision, proof.seq, now));
+            }
+            return output(payload, image);
+        }
+        let mode = annex.ok_or(ErrorKind::Unsupported)?;
+        let (level, limit, macroblocks) = match mode {
+            AnnexMode::FullHd => (40, 1920, 8192),
+            AnnexMode::Hd => (31, 1280, 3600),
+            _ => return Err(ErrorKind::Unsupported.into()),
+        };
+        let mut edge = viewport.fit(dimensions, edge.min(limit));
+        while (dimensions[0] * edge / dimensions[0].max(dimensions[1]))
+            .max(16)
+            .div_ceil(16)
+            * (dimensions[1] * edge / dimensions[0].max(dimensions[1]))
+                .max(16)
+                .div_ceil(16)
+            > macroblocks
+        {
+            edge -= 16;
+        }
+        self.encoder.h264_level(Some(level));
+        self.encoder.quality(edge, bitrate);
+        let reset = std::mem::take(&mut self.reset_video);
+        let mut frame = self.encoder.encode_surface(source, proof, idr || reset)?;
+        while frame.payload.len() > quality::FRAME_BYTES - 4096 && edge > 640 {
+            edge = (edge * 4 / 5).max(640);
+            self.encoder.quality(edge, bitrate);
+            frame = self.encoder.encode_surface(source, proof, true)?;
+        }
+        let (width, height) = self.encoder.encoded_size();
+        phone::annex_packet_bounded(
+            frame,
+            size,
+            [width as i64, height as i64],
+            mode,
+            quality::FRAME_BYTES,
+        )
+    }
+
     fn jpeg(&mut self, proof: Proof, _now: u64, tier: Tier) -> io::Result<(Frame, [i64; 2])> {
         use nx_win::CaptureSource;
         let edge = match tier {
@@ -1797,9 +2099,6 @@ impl CapturePipeline for NativePipeline {
         };
         if mode == AnnexMode::Hd {
             self.encoder.h264_level(Some(31));
-        } else if mode == AnnexMode::Baseline {
-            self.encoder.quality(352, bitrate.min(750_000));
-            self.encoder.h264_level(Some(13));
         } else {
             self.encoder.quality(edge, bitrate);
             self.encoder.h264_level(None);
@@ -1929,8 +2228,100 @@ mod tests {
             frames: frames.lease.clone(),
             proof,
             completion: None,
+            final_chunk: true,
         };
         (control, frames, permit)
+    }
+
+    #[test]
+    fn fragmented_delivery_keeps_control_available_and_expires_the_old_frame() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, frames, _) = channels(&hub);
+        let payload = vec![0x71; 800 * 1024];
+        let seed = || {
+            let mut state = hub.lock();
+            let now = state.now();
+            let active = state.active.as_mut().unwrap();
+            active.media_epoch = 1;
+            active.sent_at = Some(now);
+            active.written = false;
+            active.delivered = Some((active.proof, now));
+            active.fragments = Some(Fragments {
+                payload: payload.clone(),
+                index: 0,
+            });
+            active.next_at = u64::MAX;
+        };
+        seed();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut phone = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut direct, _) = listener.accept().unwrap();
+        let mut receiver = crate::mobile_ws::Frames::new(false, quality::CHUNK_BYTES + 34);
+        let mut joined = Vec::new();
+        while joined.len() < payload.len() {
+            frames.send_frame(&mut direct).unwrap();
+            let ping = Json::object([("type", "ping".into())]);
+            assert_eq!(
+                control.reply(&ping).unwrap().unwrap().str_at("type"),
+                Some("pong")
+            );
+            let chunk = receiver
+                .recv(
+                    &mut phone,
+                    std::time::Instant::now() + std::time::Duration::from_secs(1),
+                )
+                .unwrap();
+            assert_eq!(chunk.opcode, 2);
+            assert_eq!(&chunk.body[..4], b"NXF1");
+            joined.extend_from_slice(&chunk.body[34..]);
+        }
+        assert_eq!(joined, payload);
+        assert!(hub.lock().active.as_ref().unwrap().written);
+
+        seed();
+        let mut stale = None;
+        frames
+            .deliver(|_, permit| {
+                stale = Some(permit);
+                Ok(())
+            })
+            .unwrap();
+        {
+            let mut state = hub.lock();
+            let expired = state.now() + crate::remote_media::MAX_AGE_US;
+            state.check_deadline(expired).unwrap();
+            assert!(state.active.as_ref().unwrap().fragments.is_none());
+        }
+        assert_eq!(
+            stale
+                .take()
+                .unwrap()
+                .write(|| panic!("expired fragment was sent"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Interrupted
+        );
+        assert!(control.lease.live() && frames.lease.live());
+
+        seed();
+        frames
+            .deliver(|_, permit| {
+                stale = Some(permit);
+                Ok(())
+            })
+            .unwrap();
+        control
+            .reply(&select(2, SECOND, "fragment-switch"))
+            .unwrap();
+        assert_eq!(
+            stale
+                .unwrap()
+                .write(|| panic!("old epoch was sent"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Interrupted
+        );
+        assert!(control.lease.live() && frames.lease.live());
     }
 
     #[test]

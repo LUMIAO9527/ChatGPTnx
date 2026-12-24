@@ -1,4 +1,4 @@
-use super::{guid, Com, Guid, Hr, Raw, Surface};
+use super::{Com, Guid, Hr, Raw, Surface, guid};
 use std::{
     ffi::c_void,
     io,
@@ -26,7 +26,7 @@ unsafe extern "system" {
         image: *mut Raw,
     ) -> i32;
     fn GdipSaveImageToStream(image: Raw, stream: Raw, encoder: *const Guid, parameters: Raw)
-        -> i32;
+    -> i32;
     fn GdipDisposeImage(image: Raw) -> i32;
 }
 
@@ -55,7 +55,9 @@ fn check(status: i32) -> io::Result<()> {
     if status == 0 {
         Ok(())
     } else {
-        Err(io::Error::other(format!("JPEG encoding failed ({status})")))
+        Err(io::Error::other(format!(
+            "Image encoding failed ({status})"
+        )))
     }
 }
 
@@ -76,13 +78,23 @@ impl JpegEncoder {
     }
 
     pub fn encode(&self, surface: &Surface, edge: usize) -> io::Result<Vec<u8>> {
+        self.encode_bounded(surface, edge, 255 * 1024, false)
+    }
+
+    pub fn encode_bounded(
+        &self,
+        surface: &Surface,
+        edge: usize,
+        budget: usize,
+        lossless: bool,
+    ) -> io::Result<Vec<u8>> {
         let _startup = &self.0;
         let largest = surface.width.max(surface.height);
         if surface.width == 0
             || surface.height == 0
             || largest > 16384
             || surface.bgra.len() != surface.width * surface.height * 4
-            || !(1..=1280).contains(&edge)
+            || !(1..=3840).contains(&edge)
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -104,16 +116,20 @@ impl JpegEncoder {
         let bitmap = Bitmap(bitmap);
         // SAFETY: a null initial source creates an owned, empty IStream.
         let stream = Com::take(unsafe { SHCreateMemStream(null(), 0) })?;
-        let jpeg = guid(0x557cf4011a0411d39a730000f81ef32e);
-        // SAFETY: bitmap and stream are live and the CLSID selects the installed JPEG encoder.
-        check(unsafe { GdipSaveImageToStream(bitmap.0, stream.raw(), &jpeg, null_mut()) })?;
+        let encoder = guid(if lossless {
+            0x557cf4061a0411d39a730000f81ef32e
+        } else {
+            0x557cf4011a0411d39a730000f81ef32e
+        });
+        // SAFETY: bitmap and stream are live and the CLSID selects the installed image encoder.
+        check(unsafe { GdipSaveImageToStream(bitmap.0, stream.raw(), &encoder, null_mut()) })?;
         let mut len = 0u64;
         // SAFETY: IStream::Seek is slot five, with a 64-bit offset and optional new position.
         super::check(
             unsafe { com!(stream.raw(), 5, (i64, u32, *mut u64) -> Hr, 0, 2, &mut len) },
             "JPEG size",
         )?;
-        if len > 255 * 1024 {
+        if len > budget as u64 {
             return Err(io::ErrorKind::InvalidData.into());
         }
         // SAFETY: rewind the same IStream before reading its contents.

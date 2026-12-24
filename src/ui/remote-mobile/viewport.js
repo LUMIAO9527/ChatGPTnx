@@ -1,6 +1,6 @@
 const $=s=>document.querySelector(s);
 const clamp=(v,limit)=>Math.max(0,Math.min(limit,v));
-export function viewport(send,discardMove,release,inputLease){
+export function viewport(send,discardMove,release,inputLease,changed){
   const area=$('#pad'),plane=$('#plane'),cursor=$('#pointer'),mode=$('#mode');
   let direct=false,controlled=false,zoom=1,x=0,y=0,hold,start,multi,moved,meta,px=.5,py=.5;
   const fingers=new Map(),track=$('#trackpad'),stage=$('#screen'),work=$('#work');
@@ -30,6 +30,22 @@ export function viewport(send,discardMove,release,inputLease){
     const k=Math.min(a.width/w,a.height/h);
     return {cx:a.left+a.width/2,cy:a.top+a.height/2,w:w*k,h:h*k};
   }
+  function geometry(){
+    const box=area.getBoundingClientRect(),b=bounds();
+    const w=b.w*zoom,h=b.h*zoom;
+    const left=b.cx+x-w/2,top=b.cy+y-h/2;
+    const rect=[clamp((box.left-left)/w,1),clamp((box.top-top)/h,1),
+      clamp((box.right-left)/w,1),clamp((box.bottom-top)/h,1)];
+    const [l,t,r,d]=rect;
+    const cssWidth=(r-l)*w,cssHeight=(d-t)*h;
+    if(!(cssWidth>=1&&cssHeight>=1))return;
+    const dpr=Math.max(.25,Math.min(8,window.devicePixelRatio||1));
+    const physical=[cssWidth,cssHeight].map(n=>Math.max(1,Math.min(3072,Math.round(n*dpr))));
+    return {rect,physical,cssWidth:Math.round(cssWidth),cssHeight:Math.round(cssHeight),
+      dpr:Math.round(dpr*100),zoom:zoom>1.05?Math.max(106,Math.round(zoom*100)):100,
+      orientation:innerWidth>innerHeight?'landscape':'portrait',
+      roi:zoom>1.05?rect.map(n=>Math.round(n*10000)):undefined};
+  }
   function zoomHome(){zoom=1;x=y=0;draw()}
   $('#zoomPill').onclick=zoomHome;
   const marker=document.createElement('span');
@@ -57,6 +73,7 @@ export function viewport(send,discardMove,release,inputLease){
       marker.style.left=cursor.style.left;marker.style.top=cursor.style.top;
       marker.style.transform='translate(-50%,-50%) '+cursor.style.transform;
     }
+    if(changed)changed(geometry());
   }
   function point(e){
     if(!meta)return;
@@ -343,7 +360,8 @@ export function viewport(send,discardMove,release,inputLease){
     const resize=new ResizeObserver(resizeView);
     resize.observe(area);
     resize.observe(track);
-  }else addEventListener('resize',resizeView);
+  }
+  addEventListener('resize',resizeView);
   function correct(u,v){
     if(!controlled||anchor||fingers.size||meta?.overlay!==true)return;
     px=u;py=v;draw();
@@ -355,7 +373,7 @@ export function viewport(send,discardMove,release,inputLease){
     controlled=value;
     visibility();
   }
-  return {cancel,reset,remember,correct,control,frame(m){
+  return {cancel,reset,remember,correct,control,geometry,frame(m){
     const [width,height]=m.size;
     const ratio=width+' / '+height;
     if(work.style.getPropertyValue('--frame-ratio')!==ratio)

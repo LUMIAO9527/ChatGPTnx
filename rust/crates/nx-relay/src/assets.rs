@@ -3,7 +3,7 @@ use crate::crypto::{self, Sha256};
 use std::fs;
 use std::path::Path;
 
-pub const NAMES: [&str; 12] = [
+pub const NAMES: [&str; 13] = [
     "index.html",
     "app.js",
     "relay.js",
@@ -12,6 +12,7 @@ pub const NAMES: [&str; 12] = [
     "keyboard.js",
     "notifications.js",
     "window.js",
+    "media.js",
     "rtc.js",
     "viewport.js",
     "surface.js",
@@ -20,13 +21,7 @@ pub const NAMES: [&str; 12] = [
 
 /// Reviewed source pin shared with the desktop asset loader. It is never
 /// refreshed from deployment files at startup.
-pub const SOURCE_SHA256: &str = "6a8cd1dd735f8c8c5852a4ea7c3828ff758f813385cd101d43a28a63e432cef8";
-
-fn sorted_names() -> Vec<&'static str> {
-    let mut names = NAMES.to_vec();
-    names.sort_unstable();
-    names
-}
+pub const SOURCE_SHA256: &str = "ec70446639b4041b22eab1fe16bd2e662547df3f73bc7888e29f250153bb2703";
 
 fn replace_all(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
     if needle.is_empty() || haystack.len() < needle.len() {
@@ -91,7 +86,7 @@ pub struct Assets {
 
 impl Assets {
     pub fn load(public: &Path) -> Self {
-        Self::load_pinned(public, SOURCE_SHA256)
+        Self::load_pinned(public, SOURCE_SHA256, false)
     }
 
     pub fn previous(public: &Path) -> Option<Self> {
@@ -101,13 +96,15 @@ impl Assets {
         if pin.len() != 64 || !pin.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }
-        let assets = Self::load_pinned(&folder.join("previous-public"), pin);
+        let assets = Self::load_pinned(&folder.join("previous-public"), pin, true);
         assets.is_complete().then_some(assets)
     }
 
-    fn load_pinned(public: &Path, pin: &str) -> Self {
+    fn load_pinned(public: &Path, pin: &str, previous: bool) -> Self {
+        let old_manifest = previous && !public.join("media.js").exists();
         let mut raw: Vec<(&'static str, Vec<u8>)> = NAMES
             .iter()
+            .filter(|name| !old_manifest || **name != "media.js")
             .map(|name| {
                 let bytes = fs::read(public.join(name)).unwrap_or_default();
                 (*name, bytes)
@@ -119,14 +116,9 @@ impl Assets {
             .collect();
         let complete = source_digest(&source_entries) == pin;
 
-        let order = sorted_names();
+        raw.sort_unstable_by_key(|(name, _)| *name);
         let mut hasher = Sha256::new();
-        for name in &order {
-            let bytes = raw
-                .iter()
-                .find(|(candidate, _)| candidate == name)
-                .map(|(_, bytes)| bytes.as_slice())
-                .unwrap_or(&[]);
+        for (_, bytes) in &raw {
             hasher.update(bytes);
         }
         let version = crypto::hex(&hasher.finalize())[..12].to_owned();

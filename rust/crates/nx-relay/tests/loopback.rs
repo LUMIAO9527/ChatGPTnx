@@ -12,7 +12,7 @@ use std::time::Duration;
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 const ORIGIN: &str = "https://relay.example.com";
 const ORIGIN_HOST: &str = "relay.example.com";
-const ASSET_FILES: [&str; 12] = [
+const ASSET_FILES: [&str; 13] = [
     "index.html",
     "app.js",
     "relay.js",
@@ -20,6 +20,7 @@ const ASSET_FILES: [&str; 12] = [
     "control.js",
     "keyboard.js",
     "notifications.js",
+    "media.js",
     "window.js",
     "rtc.js",
     "viewport.js",
@@ -586,10 +587,12 @@ fn healthz_and_asset_digest_verification_fail_closed() {
     assert_eq!(health.header("referrer-policy"), Some("no-referrer"));
     assert_eq!(health.header("x-content-type-options"), Some("nosniff"));
     assert_eq!(health.header("x-nx"), Some("2"));
-    assert!(health
-        .header("content-security-policy")
-        .unwrap()
-        .contains("connect-src 'self' wss://relay.example.com"));
+    assert!(
+        health
+            .header("content-security-policy")
+            .unwrap()
+            .contains("connect-src 'self' wss://relay.example.com")
+    );
     assert_eq!(health.header("transfer-encoding"), Some("chunked"));
 
     let mut host = connect_host(&fixture);
@@ -721,12 +724,14 @@ fn public_assets_keep_the_reviewed_previous_generation_without_a_slot() {
         let folder = config.public_path.parent().unwrap();
         let previous = folder.join("previous-public");
         copy_assets(&previous);
+        fs::remove_file(previous.join("media.js")).unwrap();
         let file = previous.join("app.js");
         let mut app = fs::read(&file).unwrap();
         app.extend_from_slice(b"\n// Prior generation fixture.\n");
         fs::write(&file, app).unwrap();
         let raw: Vec<_> = ASSET_FILES
             .iter()
+            .filter(|name| **name != "media.js")
             .map(|name| (*name, fs::read(previous.join(name)).unwrap()))
             .collect();
         let entries: Vec<_> = raw
@@ -1191,7 +1196,14 @@ fn encrypted_v2_forwarding_roundtrip_without_decrypting() {
     );
     assert_eq!(frames_id, control_id + 1);
 
-    // Ping/pong on the mobile control channel.
+    // A maximal fragmented frame may queue while the phone handles control.
+    let mut high_resolution = Vec::new();
+    for (index, size) in (0..1536 * 1024).step_by(48 * 1024).enumerate() {
+        let len = (1536 * 1024 - size).min(48 * 1024) + 50;
+        let chunk = vec![index as u8; len];
+        host_frames.send_binary(&chunk);
+        high_resolution.push(chunk);
+    }
     control.send_frame(9, b"ping-check");
     loop {
         match control.recv_event(Duration::from_secs(2)).unwrap() {
@@ -1202,6 +1214,12 @@ fn encrypted_v2_forwarding_roundtrip_without_decrypting() {
             WsEvent::Ping(payload) => control.send_frame(10, &payload),
             other => panic!("unexpected event {other:?}"),
         }
+    }
+    for chunk in high_resolution {
+        assert_eq!(
+            phone_frames.recv_binary(Duration::from_secs(2)).unwrap(),
+            chunk
+        );
     }
     // Closing the host frame attachment notifies the host and closes phones.
     host_frames.close_clean();

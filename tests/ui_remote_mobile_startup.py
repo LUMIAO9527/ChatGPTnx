@@ -21,12 +21,13 @@ def sha(content):
     return base64.b64encode(hashlib.sha256(content).digest()).decode()
 
 
-def fixture(browser, *, fault=None, init='', replies=None):
+def fixture(browser, *, fault=None, init='', replies=None, dpr=2, mock_socket=True):
     context = browser.new_context(viewport={'width': 390, 'height': 844}, is_mobile=True,
-                                  device_scale_factor=2, color_scheme='dark')
+                                  device_scale_factor=dpr, has_touch=True, color_scheme='dark')
     context.add_init_script(init)
     page = context.new_page()
-    page.route_web_socket(re.compile('/v2/control'), lambda socket: None)
+    if mock_socket:
+        page.route_web_socket(re.compile('/v2/control'), lambda socket: None)
     assets = {file.name: file.read_bytes().replace(b'__NXV__', BUILD.encode())
               for file in (UI / 'remote-mobile').iterdir() if file.suffix in ('.js', '.css', '.html')}
     assets['tokens.css'] = (UI / 'tokens.css').read_bytes()

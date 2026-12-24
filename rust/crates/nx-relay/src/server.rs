@@ -1988,7 +1988,7 @@ fn forward_frames(state: &mut State, host_id: &str, stream_id: u64, data: &[u8])
         StreamKind::Frames { phone, .. } => phone.clone(),
         _ => return Err(()),
     };
-    let _ = phone.send_binary(data);
+    let _ = phone.send_media(data);
     Ok(())
 }
 

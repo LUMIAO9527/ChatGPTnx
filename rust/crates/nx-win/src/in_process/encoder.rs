@@ -1,6 +1,6 @@
 use super::*;
 use crate::VideoEncoder;
-use nx_proto::{Frame, Proof, MAX_FRAME};
+use nx_proto::{Frame, MAX_FRAME, Proof};
 
 const MAJOR: Guid = guid(0x48eba18ef8c94687bf110a74c9f96a8f);
 const SUBTYPE: Guid = guid(0xf7e34c9a42e84714b74bcb29d72c35e5);
@@ -385,17 +385,13 @@ impl MftEncoder {
     }
 
     pub fn quality(&mut self, edge: usize, bitrate: u32) {
-        self.edge = edge.clamp(320, 1280);
-        self.bitrate = bitrate.clamp(200_000, 4_000_000);
+        self.edge = edge.clamp(16, 1920);
+        self.bitrate = bitrate.clamp(200_000, 8_000_000);
     }
-}
-
-impl VideoEncoder<Surface> for MftEncoder {
-    fn encode(
+    pub fn encode_surface(
         &mut self,
-        surface: Surface,
+        surface: &Surface,
         proof: Proof,
-        _sample_us: u64,
         force_idr: bool,
     ) -> io::Result<Frame> {
         let largest = surface.width.max(surface.height);
@@ -429,7 +425,7 @@ impl VideoEncoder<Surface> for MftEncoder {
             .transform
             .as_mut()
             .ok_or(io::ErrorKind::NotConnected)?
-            .encode(&nv12(&surface, width, height), surface.sample_us)?;
+            .encode(&nv12(surface, width, height), surface.sample_us)?;
         let is_keyframe = nal_present(&payload, 5);
         Ok(Frame {
             proof,
@@ -438,6 +434,18 @@ impl VideoEncoder<Surface> for MftEncoder {
             is_keyframe,
             payload,
         })
+    }
+}
+
+impl VideoEncoder<Surface> for MftEncoder {
+    fn encode(
+        &mut self,
+        surface: Surface,
+        proof: Proof,
+        _: u64,
+        force_idr: bool,
+    ) -> io::Result<Frame> {
+        self.encode_surface(&surface, proof, force_idr)
     }
 }
 

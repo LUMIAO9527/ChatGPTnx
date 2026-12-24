@@ -1,6 +1,6 @@
 // Single-process relay. Only the operator's allowlist and fixed mobile assets are read.
 import { createServer } from 'node:http';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { randomBytes, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -25,6 +25,7 @@ function loadAssets(folder, reviewed, pin) {
       'keyboard.js',
       'notifications.js',
       'window.js',
+      'media.js',
       'rtc.js',
       'viewport.js',
       'surface.js',
@@ -34,6 +35,7 @@ function loadAssets(folder, reviewed, pin) {
       catch { return [n, Buffer.alloc(0)]; }
     }),
   );
+  if (!reviewed && !existsSync(join(folder, 'media.js'))) assets.delete('media.js');
   // Match the reviewed source pin in src/nx/remote_assets.py, before
   // generating versioned URLs or SRI from the local copy.
   const source = createHash('sha256');
@@ -41,7 +43,7 @@ function loadAssets(folder, reviewed, pin) {
     const bytes = assets.get(name).toString('latin1').replaceAll('\r\n', '\n');
     source.update(name + '\0').update(bytes, 'latin1').update('\0');
   }
-  const complete = reviewed ? source.digest('hex') === '6a8cd1dd735f8c8c5852a4ea7c3828ff758f813385cd101d43a28a63e432cef8' : source.digest('hex') === pin;
+  const complete = reviewed ? source.digest('hex') === 'ec70446639b4041b22eab1fe16bd2e662547df3f73bc7888e29f250153bb2703' : source.digest('hex') === pin;
   // One digest per asset generation. The page asks for `?v=` and gets its own
   // build injected here, so a phone cannot keep executing stale modules.
   const version = createHash('sha256')
@@ -237,8 +239,14 @@ function reply(res, status = 503, data = offline, type = 'text/plain', extra = {
   });
   res.end(data);
 }
-function send(ws, body) {
-  if (ws.readyState !== 1 || ws.bufferedAmount + body.length > 262144) {
+// One full media unit plus framing. The separate control socket keeps its own budget.
+const mediaQueueBytes = 1536 * 1024 + 4096;
+function send(ws, body, media = false) {
+  if (ws.readyState !== 1) {
+    ws.terminate();
+    return;
+  }
+  if (ws.bufferedAmount + body.length + 10 > (media ? mediaQueueBytes : 262144 + 10)) {
     ws.terminate();
     return;
   }
@@ -427,7 +435,7 @@ function forward(s, b) {
     clearTimeout(s.timer);
     s.ready = true;
   } else check(b.length <= (s.token ? 262144 : 32768));
-  send(s.phone, b);
+  send(s.phone, b, Boolean(s.token));
 }
 function authenticate(ws, req, key) {
   pending++;

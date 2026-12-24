@@ -5,10 +5,10 @@ use std::{
     time::{Duration, Instant},
 };
 use str0m::{
+    Candidate, Event, Input, Output, Rtc,
     change::SdpOffer,
     channel::ChannelId,
     net::{Protocol, Receive},
-    Candidate, Event, Input, Output, Rtc,
 };
 type Network = (Ipv4Addr, u32, u32);
 pub(super) type Routes = [Option<Network>; 2];
@@ -18,6 +18,7 @@ pub(super) struct Peer {
     socket: UdpSocket,
     network: Network,
     channel: Option<ChannelId>,
+    media_channel: Option<ChannelId>,
     until: Instant,
     inbox: std::collections::VecDeque<Json>,
 }
@@ -43,6 +44,7 @@ impl Peer {
                 socket,
                 network,
                 channel: None,
+                media_channel: None,
                 inbox: Default::default(),
                 until: now + Duration::from_secs(8),
             },
@@ -73,6 +75,12 @@ impl Peer {
                         return false;
                     }
                     self.channel = Some(id);
+                }
+                Ok(Output::Event(Event::ChannelOpen(id, label))) if label == "nx-media-v1" => {
+                    self.media_channel = Some(id);
+                }
+                Ok(Output::Event(Event::ChannelClose(id))) if self.media_channel == Some(id) => {
+                    self.media_channel = None;
                 }
                 Ok(Output::Event(Event::ChannelClose(_))) | Err(_) => return false,
                 Ok(Output::Event(Event::ChannelData(data))) => {
@@ -142,26 +150,31 @@ impl Peer {
         }
         let parts = data.chunks(14000);
         let n = parts.len();
-        let available = self
-            .channel
+        let budget = if self.media_channel.is_some() {
+            256 * 1024 + 1024
+        } else {
+            768 * 1024
+        };
+        let mut channel = self
+            .media_channel
+            .or(self.channel)
             .and_then(|id| self.rtc.channel(id))
-            .is_some_and(|mut ch| {
-                ch.buffered_amount().saturating_add(data.len() + n * 7) < 768 * 1024
-            });
-        if !available {
+            .ok_or(std::io::ErrorKind::WouldBlock)?;
+        if channel.buffered_amount().saturating_add(data.len() + n * 7) > budget {
             return Err(std::io::ErrorKind::WouldBlock.into());
         }
         for (i, part) in parts.enumerate() {
             let mut packet = vec![0, i as u8, n as u8];
             packet.extend_from_slice(&id.to_be_bytes());
             packet.extend_from_slice(part);
-            self.write(&packet)
-                .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+            if !matches!(channel.write(true, &packet), Ok(true)) {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
         }
         Ok(())
     }
 }
-use super::{control_list, Desktop, Json, Mobile, RelayChannel};
+use super::{Desktop, Json, Mobile, RelayChannel, control_list};
 use crate::remote_media_channel::Connection;
 
 pub(crate) struct Session {

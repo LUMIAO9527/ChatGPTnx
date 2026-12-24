@@ -19,6 +19,7 @@ pub const OP_PONG: u8 = 10;
 const MAX_QUEUED: usize = 262_144;
 const MAX_FRAME_OVERHEAD: usize = 10;
 const QUEUE_LIMIT: usize = MAX_QUEUED + MAX_FRAME_OVERHEAD;
+const MEDIA_QUEUE_LIMIT: usize = 1536 * 1024 + 4096;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
@@ -56,6 +57,7 @@ struct WsShared {
     open: AtomicBool,
     terminated: AtomicBool,
     queued: AtomicUsize,
+    media: AtomicBool,
     stream: TcpStream,
 }
 
@@ -124,6 +126,7 @@ impl WsConn {
             open: AtomicBool::new(true),
             terminated: AtomicBool::new(false),
             queued: AtomicUsize::new(0),
+            media: AtomicBool::new(false),
             stream: writer_stream,
         });
         let (sender, receiver) = mpsc::channel();
@@ -192,13 +195,30 @@ impl WsConn {
     }
 
     pub fn send_binary(&self, payload: &[u8]) -> bool {
+        self.send_binary_bounded(payload, QUEUE_LIMIT)
+    }
+
+    pub fn send_media(&self, payload: &[u8]) -> bool {
+        self.shared.media.store(true, Ordering::Release);
+        self.send_binary_bounded(payload, MEDIA_QUEUE_LIMIT)
+    }
+
+    fn queue_limit(&self) -> usize {
+        if self.shared.media.load(Ordering::Acquire) {
+            MEDIA_QUEUE_LIMIT
+        } else {
+            QUEUE_LIMIT
+        }
+    }
+
+    fn send_binary_bounded(&self, payload: &[u8], limit: usize) -> bool {
         if !self.shared.open.load(Ordering::Acquire) {
             self.terminate();
             return false;
         }
         let length = payload.len();
         let accounted = encoded_len(length);
-        if !reserve_queued(&self.shared, accounted) {
+        if !reserve_queued(&self.shared, accounted, limit) {
             self.terminate();
             return false;
         }
@@ -224,7 +244,7 @@ impl WsConn {
             return false;
         }
         let accounted = encoded_len(payload.len());
-        if !reserve_queued(&self.shared, accounted) {
+        if !reserve_queued(&self.shared, accounted, self.queue_limit()) {
             self.terminate();
             return false;
         }
@@ -263,7 +283,7 @@ impl WsConn {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + CLOSE_GRACE);
         let accounted = encoded_len(payload.len());
-        if !reserve_queued(&self.shared, accounted) {
+        if !reserve_queued(&self.shared, accounted, self.queue_limit()) {
             self.terminate();
             return;
         }
@@ -565,8 +585,8 @@ fn encoded_len(payload_len: usize) -> usize {
         }
 }
 
-fn reserve_queued(shared: &WsShared, amount: usize) -> bool {
-    if amount == 0 || amount > QUEUE_LIMIT {
+fn reserve_queued(shared: &WsShared, amount: usize, limit: usize) -> bool {
+    if amount == 0 || amount > limit {
         return false;
     }
     let mut queued = shared.queued.load(Ordering::Acquire);
@@ -574,7 +594,7 @@ fn reserve_queued(shared: &WsShared, amount: usize) -> bool {
         let Some(next) = queued.checked_add(amount) else {
             return false;
         };
-        if next > QUEUE_LIMIT {
+        if next > limit {
             return false;
         }
         match shared
@@ -602,6 +622,7 @@ mod tests {
             open: AtomicBool::new(true),
             terminated: AtomicBool::new(false),
             queued: AtomicUsize::new(0),
+            media: AtomicBool::new(false),
             stream: server,
         });
         let (sender, receiver) = mpsc::channel();

@@ -451,7 +451,7 @@ impl Channel {
             } else {
                 channel.attach_phone(
                     hello,
-                    None,
+                    crate::remote_media_channel::annex_offered(hello),
                     hello.get("media_epoch").is_some()
                         && hello.str_at("paintOrder") == Some("control-v1"),
                 )?;

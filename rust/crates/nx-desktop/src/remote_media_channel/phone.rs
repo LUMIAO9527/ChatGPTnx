@@ -7,7 +7,7 @@ use crate::remote_input::{Event, Held};
 
 const ANNEX_PROTOCOL: &str = "annexb-v1";
 const ANNEX_CODEC: &str = "avc1.42401F";
-const MAX_PHONE_PAYLOAD: usize = 262_144 - 16;
+pub(super) const MAX_PHONE_PAYLOAD: usize = 262_144 - 16;
 // Leave room for the logical media version added by the capture worker.
 const PHONE_VERSION_HEADER: usize = 32;
 
@@ -22,12 +22,14 @@ pub enum AnnexMode {
     V1,
     Baseline,
     Hd,
+    FullHd,
 }
 
 impl AnnexMode {
     fn format(self) -> (&'static str, &'static str, [u8; 3]) {
         match self {
             Self::V1 => (ANNEX_PROTOCOL, ANNEX_CODEC, [0x42, 0x40, 0x1f]),
+            Self::FullHd => (BASELINE_PROTOCOL, "avc1.42C028", [0x42, 0xc0, 0x28]),
             Self::Hd => (BASELINE_PROTOCOL, "avc1.42C01F", [0x42, 0xc0, 0x1f]),
             Self::Baseline => (BASELINE_PROTOCOL, BASELINE_CODEC, [0x42, 0xc0, 0x0d]),
         }
@@ -53,12 +55,15 @@ pub(crate) fn annex_offered(hello: &Json) -> Option<AnnexMode> {
     if std::env::var("NX_WSS_H264").as_deref() == Ok("0") {
         return None;
     }
+    let fragmented = hello.str_at("mediaFragments") == Some("frame-v1");
+    if fragmented && hello.str_at("annexFullHD") == Some("avc1.42C028") {
+        return Some(AnnexMode::FullHd);
+    }
     if hello.str_at("annexHD") == Some("avc1.42C01F") {
         return Some(AnnexMode::Hd);
     }
-    if hello.str_at("annexV2") == Some(BASELINE_CODEC) {
-        Some(AnnexMode::Baseline)
-    } else if hello.str_at("video") == Some(ANNEX_PROTOCOL)
+    if !fragmented
+        && hello.str_at("video") == Some(ANNEX_PROTOCOL)
         && hello.str_at("codec") == Some(ANNEX_CODEC)
     {
         Some(AnnexMode::V1)
@@ -71,10 +76,14 @@ pub(super) fn phone_packet((frame, source): (Frame, [i64; 2])) -> io::Result<Fra
     jpeg_size(&frame.payload).ok_or(ErrorKind::InvalidData)?;
     // JPEG is scaled and rounded. Touch layout and hit testing must use
     // the same capture bounds as subsequent H.264 frames.
-    encode_phone_packet(frame, source, None)
+    encode_phone_packet(frame, source, None, Json::Null, MAX_PHONE_PAYLOAD)
 }
 
-pub(super) fn bind_packet(mut frame: Frame, media_epoch: u64) -> io::Result<Frame> {
+pub(super) fn bind_packet(
+    mut frame: Frame,
+    media_epoch: u64,
+    fragmented: bool,
+) -> io::Result<Frame> {
     if media_epoch == 0 {
         return Ok(frame);
     }
@@ -94,7 +103,13 @@ pub(super) fn bind_packet(mut frame: Frame, media_epoch: u64) -> io::Result<Fram
     meta.set("media_epoch", Json::Int(media_epoch as i64));
     let meta = meta.to_bytes().map_err(io::Error::other)?;
     let payload = frame.payload.split_off(4 + len);
-    if 4 + meta.len() + payload.len() > MAX_PHONE_PAYLOAD {
+    if 4 + meta.len() + payload.len()
+        > if fragmented {
+            super::quality::FRAME_BYTES
+        } else {
+            MAX_PHONE_PAYLOAD
+        }
+    {
         return Err(ErrorKind::InvalidData.into());
     }
     frame.payload.clear();
@@ -106,10 +121,12 @@ pub(super) fn bind_packet(mut frame: Frame, media_epoch: u64) -> io::Result<Fram
     Ok(frame)
 }
 
-fn encode_phone_packet(
+pub(super) fn encode_phone_packet(
     mut frame: Frame,
     size: [i64; 2],
     encoded: Option<([i64; 2], AnnexMode)>,
+    image: Json,
+    budget: usize,
 ) -> io::Result<Frame> {
     let [width, height] = size;
     let epoch = Json::Int(frame.proof.session_epoch as i64);
@@ -139,9 +156,12 @@ fn encode_phone_packet(
         meta.set("encoded", array(&encoded));
         meta.set("contentRect", array(&[0, 0, encoded[0], encoded[1]]));
     }
+    if image != Json::Null {
+        meta.set("image", image);
+    }
     let meta = meta.to_bytes().map_err(io::Error::other)?;
     let len = 4 + meta.len() + frame.payload.len();
-    if len > MAX_PHONE_PAYLOAD - PHONE_VERSION_HEADER {
+    if len > budget - PHONE_VERSION_HEADER {
         return Err(ErrorKind::InvalidData.into());
     }
     let mut packet = Vec::with_capacity(len);
@@ -154,12 +174,28 @@ fn encode_phone_packet(
 
 #[cfg(windows)]
 pub(super) fn annex_packet(
-    mut frame: Frame,
+    frame: Frame,
     size: [i64; 2],
     encoded: [i64; 2],
     mode: AnnexMode,
 ) -> io::Result<Frame> {
-    if frame.payload.len() >= MAX_PHONE_PAYLOAD || frame.payload.is_empty() {
+    let budget = if mode == AnnexMode::FullHd {
+        super::quality::FRAME_BYTES
+    } else {
+        MAX_PHONE_PAYLOAD
+    };
+    annex_packet_bounded(frame, size, encoded, mode, budget)
+}
+
+#[cfg(windows)]
+pub(super) fn annex_packet_bounded(
+    mut frame: Frame,
+    size: [i64; 2],
+    encoded: [i64; 2],
+    mode: AnnexMode,
+    budget: usize,
+) -> io::Result<Frame> {
+    if frame.payload.len() >= budget || frame.payload.is_empty() {
         return Err(ErrorKind::InvalidData.into());
     }
     let (_, _, profile) = mode.format();
@@ -195,7 +231,7 @@ pub(super) fn annex_packet(
         return Err(ErrorKind::Unsupported.into());
     }
     if mode != AnnexMode::V1 {
-        baseline::validate(&units, encoded, key, mode == AnnexMode::Hd)?;
+        baseline::validate(&units, encoded, key, profile[2])?;
     }
     if let Some(index) = aud.filter(|index| *index > 0) {
         let unit = units.remove(index);
@@ -207,7 +243,7 @@ pub(super) fn annex_packet(
         }
         frame.payload = payload;
     }
-    encode_phone_packet(frame, size, Some((encoded, mode)))
+    encode_phone_packet(frame, size, Some((encoded, mode)), Json::Null, budget)
 }
 
 pub(super) fn phone_button(value: Option<&str>) -> io::Result<u8> {
@@ -476,14 +512,74 @@ mod tests {
             annex_offered(&parse(r#"{"video":"annexb-v1","codec":"avc1.42401F"}"#)),
             Some(AnnexMode::V1)
         );
-        assert_eq!(
-            annex_offered(&parse(r#"{"annexV2":"avc1.42C00D"}"#)),
-            Some(AnnexMode::Baseline)
-        );
+        assert_eq!(annex_offered(&parse(r#"{"annexV2":"avc1.42C00D"}"#)), None);
         assert_eq!(
             annex_offered(&parse(r#"{"video":"annexb-v2","codec":"avc1.42C00D"}"#)),
             None
         );
         assert_eq!(annex_offered(&parse(r#"{"annexV2":"avc1.42C01F"}"#)), None);
+        assert_eq!(
+            annex_offered(&parse(
+                r#"{"mediaFragments":"frame-v1","annexFullHD":"avc1.42C028"}"#
+            )),
+            Some(AnnexMode::FullHd)
+        );
+        assert_eq!(
+            annex_offered(&parse(
+                r#"{"mediaFragments":"frame-v1","annexV2":"avc1.42C00D"}"#
+            )),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_full_hd_text_frame_encodes_as_lossless_and_annex_b() {
+        use nx_win::in_process::{JpegEncoder, MftEncoder, Surface};
+        let [width, height] = [1920, 1080];
+        let glyphs = [[31, 16, 16, 30, 16, 16, 31], [30, 17, 17, 30, 20, 18, 17]];
+        let mut bgra = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let glyph = glyphs[(x / 6) % 2];
+                let ink = y % 12 < 7 && x % 6 < 5 && glyph[y % 12] & (16 >> (x % 6)) != 0;
+                bgra.extend(if ink {
+                    [244, 196, 56, 255]
+                } else {
+                    [26, 26, 31, 255]
+                });
+            }
+        }
+        let surface = Surface {
+            width,
+            height,
+            sample_us: 123_000,
+            bgra,
+        };
+        let png = JpegEncoder::new()
+            .unwrap()
+            .encode_bounded(&surface, width, 1024 * 1024, true)
+            .unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 1920);
+        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 1080);
+
+        let mut encoder = MftEncoder::default();
+        encoder.h264_level(Some(40));
+        encoder.quality(width, 8_000_000);
+        let proof = Proof {
+            seq: 1,
+            session_epoch: 1,
+            target_rev: 1,
+        };
+        let encoded = encoder.encode_surface(&surface, proof, true).unwrap();
+        let packet = annex_packet(encoded, [1920, 1080], [1920, 1080], AnnexMode::FullHd).unwrap();
+        assert_eq!(encoder.encoded_size(), (1920, 1080));
+        assert!(packet.payload.len() > MAX_PHONE_PAYLOAD);
+        eprintln!(
+            "1920×1080 text raster: PNG {} B, Annex-B packet {} B",
+            png.len(),
+            packet.payload.len()
+        );
     }
 }

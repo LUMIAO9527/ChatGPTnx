@@ -1,3 +1,5 @@
+import {FRAME_BYTES} from './media.js?v=__NXV__';
+
 // The scan delivers the slot key once. It is kept on this device so reopening
 // the same address reconnects without a new code, even after the PC restarts.
 const route = /^\/h\/([\w-]{22})\/([\w-]{22})\/$/.exec(location.pathname);
@@ -228,6 +230,7 @@ function negotiate(control,csrf,retire,fail){
       const pc=new RTCPeerConnection({iceServers:[]});
       const b=backup={pc,lane:lane==='wifi'?'private':'wifi',id:++serial};
       const ch=b.ch=pc.createDataChannel('nx-control-v2');
+      b.media=wireMedia(pc);
       ch.binaryType='arraybuffer';
       ch.onopen=()=>{
         if(backup!==b)return;
@@ -269,7 +272,7 @@ function negotiate(control,csrf,retire,fail){
   }
   function retry(){
     if(closed||changing)return;
-    if(live===api&&backup?.ch.readyState==='open'){
+    if(live===api&&backup?.ch.readyState==='open'&&backup.media.readyState==='open'){
       changing=true;
       clearInterval(beat);
       // Keep the frame facade until the replacement can acknowledge leave.
@@ -347,6 +350,16 @@ function negotiate(control,csrf,retire,fail){
       ch.onclose=ch.onerror=()=>{if(pc===peer)retry()};
       pc.onconnectionstatechange=()=>{if(pc===peer&&['failed','disconnected'].includes(pc.connectionState))retry()};
   }
+  function wireMedia(pc){
+    const media=pc.createDataChannel('nx-media-v1');
+    media.binaryType='arraybuffer';
+    media.onmessage=e=>{
+      if(pc!==peer||changing)return;
+      try{receive(new Uint8Array(e.data))}catch{frame?.close()}
+    };
+    media.onclose=media.onerror=()=>{if(pc===peer&&!changing)retry()};
+    return media;
+  }
   async function start(next){
     if(closed||peer||!window.RTCPeerConnection)return;
     lane=next;
@@ -354,9 +367,10 @@ function negotiate(control,csrf,retire,fail){
     try{
       pc=peer=new RTCPeerConnection({iceServers:[]});
       const ch=dc=pc.createDataChannel('nx-control-v2');
+      const media=wireMedia(pc);
       ch.binaryType='arraybuffer';
-      ch.onopen=()=>{
-        if(pc!==peer)return;
+      ch.onopen=media.onopen=()=>{
+        if(pc!==peer||taking||ch.readyState!=='open'||media.readyState!=='open')return;
         taking=true;send({op:'take',csrf});
         if(pc===peer)beat=setInterval(()=>send({op:'beat'}),900);
       };
@@ -371,7 +385,7 @@ function negotiate(control,csrf,retire,fail){
     get lane(){return lane},
     recover(){
       if(changing)return true;
-      if(backup?.ch.readyState!=='open')return false;
+      if(backup?.ch.readyState!=='open'||backup?.media.readyState!=='open')return false;
       retry();return true;
     },
     get taking(){return taking&&!closed},
@@ -439,7 +453,8 @@ export function channel(path) {
     out = Promise.resolve(),
     incoming = Promise.resolve(),
     pending = 0,
-    waiting = 0;
+    waiting = 0,
+    waitingBytes = 0;
   const fail = () => {
     client.close();
     client.onerror?.();
@@ -488,10 +503,12 @@ export function channel(path) {
   ws.onerror = ()=>{if(!retired&&!direct?.taking)fail()};
   ws.onmessage = (e) => {
     if(retired)return;
-    if (++waiting > 8) return fail();
+    waitingBytes+=e.data.byteLength;
+    if (++waiting > (path==='frames'?36:8)||waitingBytes>(path==='frames'?FRAME_BYTES+4096:262144))return fail();
     incoming = incoming
       .then(async () => {
         waiting--;
+        waitingBytes-=e.data.byteLength;
         if (client.readyState === 3) return;
         if (!context) {
           if (e.data.byteLength !== 16) return fail();

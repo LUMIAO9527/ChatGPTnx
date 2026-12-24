@@ -4,11 +4,12 @@ const $=s=>document.querySelector(s);
 import {viewport,tools} from './viewport.js?v=__NXV__';
 import {playback} from './rtc.js?v=__NXV__';
 import {relay} from './relay.js?v=__NXV__';
+import {frameFragments,fragmentsProtocol,physicalPicture} from './media.js?v=__NXV__';
 
 const protocol='annexb-v1',frameBinding='protection-v1';
 const config={codec:'avc1.42401F',codedWidth:1056,codedHeight:704,
   hardwareAcceleration:'prefer-hardware',optimizeForLatency:true};
-const baselineProtocol='annexb-v2',baselineCodec='avc1.42C00D',hdCodec='avc1.42C01F';
+const baselineProtocol='annexb-v2',hdCodec='avc1.42C01F',fullHdCodec='avc1.42C028';
 async function supported(videoConfig){
   try{
     if((await VideoDecoder.isConfigSupported(videoConfig)).supported)return true;
@@ -17,24 +18,25 @@ async function supported(videoConfig){
   }catch{return false}
 }
 async function capability(){
-  if(!relay||!isSecureContext||typeof window.VideoDecoder?.isConfigSupported!=='function'||
+  if(!isSecureContext||typeof window.VideoDecoder?.isConfigSupported!=='function'||
     typeof window.EncodedVideoChunk!=='function')return;
-  const baseline={...config,codec:baselineCodec,codedWidth:352,codedHeight:256};
+  const full={...config,codec:fullHdCodec,codedWidth:1920,codedHeight:1080};
   const hd={...config,codec:hdCodec,codedWidth:1280,codedHeight:720};
-  const [v1,v2,vhd]=await Promise.all([supported(config),supported(baseline),supported(hd)]);
+  const [v1,vhd,vfull]=await Promise.all([supported({...config}),supported(hd),supported(full)]);
+  if(vfull)return {annexFullHD:fullHdCodec,annexHD:hdCodec,...(v1?{video:protocol,codec:config.codec}:{})};
   if(vhd)return {annexHD:hdCodec};
-  if(v1)return {video:protocol,codec:config.codec};
-  if(v2)return {annexV2:baselineCodec};
+  if(v1&&relay)return {video:protocol,codec:config.codec};
 }
 
 function baselineConfig(meta,offer){
   const hd=meta.codec===hdCodec&&offer?.annexHD===hdCodec;
-  if((!hd&&(offer?.annexV2!==baselineCodec||meta.codec!==baselineCodec))||meta.version!==2||
+  const full=meta.codec===fullHdCodec&&offer?.annexFullHD===fullHdCodec;
+  if((!hd&&!full)||meta.version!==2||
     !Array.isArray(meta.encoded)||meta.encoded.length!==2||
     !Number.isSafeInteger(meta.configRev)||meta.configRev<1)return;
   const [w,h]=meta.encoded;
-  if(![w,h].every(n=>Number.isInteger(n)&&n>=16&&n<=(hd?1280:352)&&n%2===0)||
-    Math.ceil(w/16)*Math.ceil(h/16)>(hd?3600:396))return;
+  if(![w,h].every(n=>Number.isInteger(n)&&n>=16&&n<=(full?1920:1280)&&n%2===0)||
+    Math.ceil(w/16)*Math.ceil(h/16)>(full?8192:3600))return;
   return {...config,codec:meta.codec,codedWidth:w,codedHeight:h,hardwareAcceleration:'no-preference'};
 }
 
@@ -42,6 +44,7 @@ function baselineConfig(meta,offer){
 // callbacks when an authority boundary changes, even on a stalled background tab.
 export function annexPlayer(ack,valid,draw,offer){
   let decoder,last,epoch,protection,format,revision,width,height,disabled=false,timer;
+  let stalls=0;
   const pending=new Map();
   function reset(action){
     clearTimeout(timer);
@@ -58,7 +61,7 @@ export function annexPlayer(ack,valid,draw,offer){
     clearTimeout(timer);
     if(!pending.size)return;
     const versioned=Number.isSafeInteger(pending.values().next().value.meta.media_epoch);
-    timer=setTimeout(()=>reset(versioned?'idr':'jpeg'),versioned?1000:750);
+    timer=setTimeout(()=>reset(versioned&&++stalls<2?'idr':'jpeg'),versioned?1000:750);
   }
   function init(meta,videoConfig){
     const current=new VideoDecoder({
@@ -77,7 +80,7 @@ export function annexPlayer(ack,valid,draw,offer){
           if(pending.keys().next().value!==id){reset('jpeg');return}
           try{draw(row.meta,image)}
           catch{reset('jpeg');return}
-          image.close();pending.delete(id);ack(id,undefined,row.meta);watchdog();
+          image.close();pending.delete(id);stalls=0;ack(id,undefined,row.meta);watchdog();
         });
       }
     });
@@ -119,6 +122,23 @@ export function annexPlayer(ack,valid,draw,offer){
 export function windows(socket,command,note,requestWindows,reconnectControl){
   let acquireTimeouts=0;
   const page=$('#screen'),canvas=$('#plane canvas'),stop=$('#control'),refresh=$('#refresh');
+  const picture=physicalPicture(canvas),preset=$('#qualityPreset'),qualityStatus=$('#qualityStatus');
+  let viewportRevision=0,viewportKey,viewportReport,viewportTimer,fragments,hdPicture=false;
+  function viewportChanged(layout){
+    if(!layout)return;
+    const {cssWidth,cssHeight,dpr,zoom,orientation,roi}=layout;
+    const report={cssWidth,cssHeight,dpr,zoom,orientation,roi,preset:preset.value};
+    const key=JSON.stringify(report),changed=key!==viewportKey;
+    if(changed){
+      viewportKey=key;
+      viewportReport={...report,revision:++viewportRevision};
+      clearTimeout(viewportTimer);
+      if(versioned&&frames)viewportTimer=setTimeout(()=>{
+        if(frames&&!selection)command({type:'viewport',...mediaVersion(),viewport:viewportReport});
+      },40);
+    }
+    if(hdPicture&&changed)picture.viewport(layout,true);
+  }
   let closing,leaving=false,frames,frame,lease,seq=0,choices=[],active='',watch;
   let activeTitle='';
   let versioned=false,mediaEpoch=0,nextMediaEpoch=0,captureEpoch=0,selection,selectionTimer,framePing,restoring=false;
@@ -158,7 +178,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
   };
 
   let moving=0,rtcLive=false,annex,offer;
-  capability().then(value=>offer=value);
+  const videoCapability=capability().then(value=>offer=value);
   const player=playback(video,command,(m,image)=>present(m,true,image),m=>api.message(m),()=>{
     if(rtcLive){frame=null;setLease(null)}
     rtcLive=false;
@@ -270,7 +290,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
 
   }
   let screenLease;
-  const keyboardUI=keyboard(send,canType,note,capabilities),view=viewport(send,()=>takeMove()?.before,release,inputLease),reset=view.reset;
+  const keyboardUI=keyboard(send,canType,note,capabilities),view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged),reset=view.reset;
+  preset.onchange=()=>viewportChanged(view.geometry());
   const {close,openOptions}=tools(()=>view.cancel(),catalog.film,keyboardUI);
   function enableInput(enabled){
     permitted=enabled=enabled&&!selection&&!privateMode&&!suspended;
@@ -319,6 +340,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
   let control,masked=false,protectedMedia=false;
   const mediaVersion=()=>versioned?{media_epoch:mediaEpoch}:{};
   function clearCanvas(){
+    fragments?.clear();
+    picture.reset();hdPicture=false;qualityStatus.hidden=true;
     canvas.hidden=true;
     canvas.getContext('2d').clearRect(0,0,canvas.width,canvas.height);
   }
@@ -529,7 +552,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
       }
     }
     frames=frame=null;active=activeTitle='';setLease(null);reset(disconnected);updateCatalog();
-    clearCanvas();stop.disabled=true;$('#hint').hidden=false;
+    clearCanvas();fragments=undefined;stop.disabled=true;$('#hint').hidden=false;
   }
   function resetBinding(){
     view.remember();setLease(null);takeMove();
@@ -545,6 +568,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     selection=null;
     const previous=frames;frames=null;
     resetBinding();
+    fragments=undefined;
     if(previous){previous.onerror=previous.onclose=null;previous.close()}
   }
   function scheduleMedia(){
@@ -558,6 +582,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
       crypto.getRandomValues(new Uint32Array(4)).join('-'),media_epoch:++nextMediaEpoch};
     clearTimeout(selectionTimer);
     selection=request;
+    fragments?.clear();
     setLease(null);takeMove();
     attempt=null;requested=false;
     clearFocusNotice();
@@ -589,6 +614,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
       active=selected=binding.windowId;
       activeTitle=binding.title??choices.find(w=>w.id===active)?.label??'';
       mediaEpoch=binding.media_epoch;
+      if(viewportReport)command({type:'viewport',...mediaVersion(),viewport:viewportReport});
     }
     updateCatalog();
   }
@@ -620,7 +646,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     view.frame({...meta,viewId:meta.depth?meta.viewId:active,depth:meta.depth||0});
     view.control(permitted);
     if(!privateMode&&!suspended&&control?.state!=='TERMINATED'&&(!control||control.protection===meta.protection))
-      catalog.snapshot(canvas,{...meta,contentRect:null});
+      catalog.snapshot(hdPicture?picture.base()||canvas:canvas,{...meta,contentRect:null});
     if(first)badge();
     if(meta.targetId||versioned){
       if(!lease)painted(meta);
@@ -628,14 +654,29 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     }
     claimControl();
   }
+  let probingVideo=false,videoReady=false;
   function open(){
     if(closing||leaving||page.hidden||!selected||frames||restoring||protectedMedia||privateMode||suspended)return;
+    if(versioned&&!videoReady){
+      if(!probingVideo){
+        probingVideo=true;
+        Promise.race([videoCapability,new Promise(resolve=>setTimeout(resolve,200))]).then(()=>{
+          videoReady=true;open();
+        });
+      }
+      return;
+    }
     if(active!==selected)activeTitle='';
     active=selected;stop.disabled=false;updateCatalog();$('#hint').textContent='正在连接画面…';
     if(versioned)mediaEpoch=++nextMediaEpoch;
     const selectedOffer=offer;
+    viewportChanged(view.geometry());
+    // A hidden or just-mounted stage can have a zero layout until the next paint.
+    const initialViewport=viewportReport??{cssWidth:Math.max(1,innerWidth),cssHeight:Math.max(1,innerHeight),
+      dpr:Math.round(Math.max(1,Math.min(8,devicePixelRatio||1))*100),zoom:100,orientation:innerWidth>innerHeight?'landscape':'portrait',preset:preset.value,revision:++viewportRevision};
     followId=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
-    const ws=frames=socket('frames',{...selectedOffer,paintOrder:relay||versioned?'control-v1':undefined,frameBinding,follow:'picker-v1',followId,pointer:'overlay-v1',cursor:relay?'cursor-v1':undefined,windowId:active,rtc:!versioned&&window.RTCPeerConnection?'rtc-v1':undefined,...mediaVersion()});
+    const ws=frames=socket('frames',{...selectedOffer,paintOrder:relay||versioned?'control-v1':undefined,frameBinding,follow:'picker-v1',followId,pointer:'overlay-v1',cursor:relay?'cursor-v1':undefined,windowId:active,rtc:!versioned&&window.RTCPeerConnection?'rtc-v1':undefined,...mediaVersion(),
+      ...(versioned?{mediaFragments:fragmentsProtocol,viewport:initialViewport}:{})});
     ws.binaryType='arraybuffer';
     const lost=()=>{
       if(ws!==frames)return;
@@ -666,7 +707,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     watch=setTimeout(lost,18000);
     ws.onerror=ws.onclose=lost;
     const valid=meta=>ws===frames&&accepts(meta)&&!masked&&!rtcLive&&control?.state!=='TERMINATED'&&
-      !(meta.protection<control?.protection);
+      !(meta.protection<control?.protection)&&(!meta.fragmented||assembler.current(meta.media_epoch,meta.epoch,meta.frameId));
     let orderedEpoch,lastPing=-Infinity;
     const ackFrame=(ack,video,meta)=>{
       if(ws!==frames)return;
@@ -687,19 +728,45 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
          (frame?.epoch===meta.epoch&&frame.frameId>=meta.frameId)))return;
       if(!stableSince)stableSince=performance.now();
       if(failures&&performance.now()-stableSince>5000){failures=0;note('')}
-      const [l,t,w,h]=meta.contentRect||[0,0,image.width,image.height];
-      if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
-      canvas.getContext('2d').drawImage(image,l,t,w,h,0,0,w,h);
+      if(meta.fragmented){
+        hdPicture=true;
+        view.frame({...meta,viewId:active,depth:0});
+        picture.viewport(view.geometry(),false);
+        picture.draw(meta,image);
+        qualityStatus.hidden=!meta.image?.fallback;
+      }else{
+        const [l,t,w,h]=meta.contentRect||[0,0,image.width,image.height];
+        if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
+        canvas.getContext('2d').drawImage(image,l,t,w,h,0,0,w,h);
+      }
       present({...meta,size:meta.size||meta.encoded},false);
       clearTimeout(watch);
       if(!versioned)watch=setTimeout(lost,10000);
     }
     const decoder=annex=annexPlayer(ackFrame,valid,paint,selectedOffer);
+    const assembler=fragments=frameFragments((media,epoch)=>ws===frames&&versioned&&!masked&&
+      (selection?media===selection.media_epoch:media===mediaEpoch&&epoch>=captureEpoch));
+    let latest;
     ws.onmessage=async e=>{
       if(ws!==frames)return;
       try{
-        const len=new DataView(e.data).getUint32(0);
-        const meta=JSON.parse(new TextDecoder().decode(new Uint8Array(e.data,4,len)));
+        const record=assembler.push(e.data);
+        if(!record)return;
+        const {buffer,frameId,epoch,mediaEpoch:logicalEpoch}=record;
+        const len=new DataView(buffer).getUint32(0);
+        if(len<2||len>4096||len+4>buffer.byteLength)return;
+        const meta=JSON.parse(new TextDecoder().decode(new Uint8Array(buffer,4,len)));
+        if(frameId!==undefined){
+          if(meta.frameId!==frameId||meta.epoch!==epoch||meta.media_epoch!==logicalEpoch)return;
+          if(!Array.isArray(meta.size)||meta.size.length!==2||!meta.size.every(n=>Number.isInteger(n)&&n>=1&&n<=3840))return;
+          const roi=meta.image?.roi;
+          if(roi){
+            if(meta.image.kind!=='png'||!Array.isArray(roi)||roi.length!==4||!roi.every(Number.isSafeInteger))return;
+            const [x,y,w,h]=roi;
+            if(x<0||y<0||w<1||h<1||x+w>meta.size[0]||y+h>meta.size[1])return;
+          }
+          meta.fragmented=true;
+        }
         if(versioned){
           if(!Number.isSafeInteger(meta.epoch)||meta.epoch<1)return;
           // The new capture and its receipt can arrive on different carriers.
@@ -708,19 +775,30 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
           if(!valid(meta))return;
           if(meta.epoch>captureEpoch){
             resetBinding();captureEpoch=meta.epoch;
+            annex=decoder;
           }
         }
         if(relay&&meta.paintOrder==='control-v1')orderedEpoch=meta.epoch;
         if(valid(meta))boundary(meta);
         if(meta.video){
           if(!selectedOffer){ackFrame(meta.frameId,'jpeg',meta);return}
-          decoder.push(meta,new Uint8Array(e.data,4+len));return;
+          latest=meta;decoder.push(meta,new Uint8Array(buffer,4+len));return;
         }
-        decoder.reset();
-        const image=await createImageBitmap(new Blob([e.data.slice(4+len)],{type:'image/jpeg'}));
+        decoder.reset('idr');latest=meta;
+        const kind=meta.image?.kind;
+        if(kind==='repeat'){
+          const shown=frame?.fragmented&&frame.frameId===meta.image.base&&frame.epoch===meta.epoch&&
+            frame.media_epoch===meta.media_epoch&&meta.image.revision===viewportReport?.revision;
+          if(shown)paint(meta,null);
+          ackFrame(meta.frameId,shown?undefined:'idr',meta);
+          return;
+        }
+        const isStill=kind==='png';
+        const image=await createImageBitmap(new Blob([buffer.slice(4+len)],{type:isStill?'image/png':'image/jpeg'}));
         if(ws!==frames){image.close();return}
-        if(!valid(meta)){
-          image.close();ackFrame(meta.frameId,orderedEpoch===undefined?undefined:'idr',meta);return;
+        if(!valid(meta)||(meta.fragmented&&latest!==meta)||
+           (isStill&&meta.image.revision!==viewportReport?.revision)){
+          image.close();ackFrame(meta.frameId,versioned||orderedEpoch!==undefined?'idr':undefined,meta);return;
         }
         try{paint(meta,image)}finally{image.close()}
         ackFrame(meta.frameId,undefined,meta);
