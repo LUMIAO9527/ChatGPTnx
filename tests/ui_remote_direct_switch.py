@@ -24,12 +24,13 @@ with sync_playwright() as pw:
  const {windows}=await import('./window.js?v=__NXV__');
  const {channel,negotiate,directLabel}=await import('./relay.js?v=__NXV__');
  document.querySelector('#screen').hidden=false;
- window.report=[];window.dirs=[];window.label=directLabel;window.attachments=[];
+ window.report=[];window.dirs=[];window.transportPairs=[];window.label=directLabel;window.attachments=[];
  const list={type:'list',supported:true,mediaSessions:true,windows:[{id:'test',title:'test',label:'test',kind:'window'}]};
  const deliver=(ch,m)=>queueMicrotask(()=>ch.onmessage({data:new TextEncoder().encode(JSON.stringify(m)).buffer}));
  window.RTCPeerConnection=class{
-   createDataChannel(){
-    const ch=this.ch={readyState:'open',bufferedAmount:0,send(s){
+   constructor(){this.channels={};transportPairs.push(this.channels)}
+   createDataChannel(name){
+    const ch=this.channels[name]={readyState:'connecting',bufferedAmount:0,send(s){
      const m=JSON.parse(s);
      if(m.op==='beat')return;
      report.push(m.op==='control'?m.body.type:m.op);
@@ -39,11 +40,20 @@ with sync_playwright() as pw:
      if(m.body?.type==='windows')deliver(ch,list);
      if(m.body?.type==='leave')deliver(ch,{type:'released',left:true});
     }};
-    dirs.push(ch);return ch;
+    if(name==='nx-control-v2')dirs.push(ch);
+    return ch;
    }
    createOffer(){return {sdp:'ok'}}
    async setLocalDescription(){}
-   async setRemoteDescription(){queueMicrotask(()=>this.ch.onopen())}
+   async setRemoteDescription(){
+    queueMicrotask(()=>{
+      for(const name of ['nx-control-v2','nx-media-v1']){
+        const channel=this.channels[name];
+        channel.readyState='open';
+        channel.onopen?.();
+      }
+    });
+   }
    close(){}
  };
  const command=m=>api.command(JSON.stringify(m));
@@ -56,8 +66,8 @@ with sync_playwright() as pw:
  }""")
  page.wait_for_function('dirs.length===2 && document.querySelector("[data-target=test]")',timeout=3500)
  page.evaluate("document.querySelector('[data-target=test]').click()")
- page.wait_for_function('attachments.length===1')
- page.evaluate('dirs[0].onclose()')
+ page.wait_for_function('attachments.length===1 && transportPairs.length===2 && transportPairs[1]["nx-media-v1"].readyState==="open"')
+ page.evaluate('transportPairs[0]["nx-media-v1"].onclose()')
  page.wait_for_function('attachments.length===2',timeout=4200)
  print(page.evaluate('[report,label()]'))
  assert page.evaluate("""attachments.every(m=>m.windowId==='test') &&

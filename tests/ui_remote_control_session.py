@@ -108,7 +108,7 @@ def continuity(browser, remote):
     wait_for(lambda: len(attachments) == 1)
     frame(attachments[-1]['media_epoch'], 11, 'red')
     page.locator('#keyboard:enabled').wait_for()
-    page.locator('[aria-controls=overlaySheet]:visible').click()
+    page.locator('#more').click()
     page.locator('#full').click()
     page.wait_for_function("document.fullscreenElement===document.querySelector('#screen')")
 
@@ -154,6 +154,7 @@ def continuity(browser, remote):
     # Move the desktop foreground without sending a focus event, then resize.
     background.add('third')
     frame(third['media_epoch'], 14, 'blue', size=(128, 72))
+    page.locator('#more').click()
     page.locator('#retryFocus:visible').wait_for()
     no_input()
     assert page.locator('#plane canvas').is_visible()

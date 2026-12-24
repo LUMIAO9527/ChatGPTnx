@@ -6,6 +6,7 @@ export function el(cls,text='',tag='div'){
 }
 export function button(cls,text,click){
   const node=el(cls,text,'button');
+  node.type='button';
   node.onclick=click;
   return node;
 }
@@ -176,7 +177,7 @@ export function render(s,write,post,refresh){
       const compact=el('glass-panel quota-strip'),row=el('qs-top'),bars=el('qs-bars');
       row.append(el('qs-avatar',Array.from(a?.name||'—')[0]),el('qs-name',a?.name||'暂无账号'));
       if(a?.plan)row.append(el('qs-plan',a.plan));
-      row.append(button('qs-switch','切号  ›',()=>$('#home').click()));
+      row.append(button('qs-switch','切号',()=>$('#home').click()));
       for(const label of ['5h','周']){
         const w=a?.windows?.find(item=>item.label===label);
         const metric=el('qs-metric'),head=el('qs-metric-row'),track=el('qs-track'),fill=el('qs-fill');
@@ -185,7 +186,7 @@ export function render(s,write,post,refresh){
         track.append(fill);metric.append(head,track);bars.append(metric);
       }
       compact.append(row,bars);
-      $('#primary').replaceChildren(compact);
+      $('#primary').replaceChildren(el('section-label','账号额度','h2'),compact);
     }
   }
   dashboard($('#panel'),true);dashboard($('#ovBodyAcct'),false);

@@ -41,6 +41,12 @@ class Rescan(unittest.TestCase):
         self.addCleanup(stop, child)
         return child
 
+    def signal_rescan(self):
+        # Publish a closed marker. The Windows host may remove it immediately.
+        marker = self.root / 'rescan.pending'
+        marker.touch()
+        marker.rename(self.root / 'rescan')
+
     def host(self, name):
         binary = Path(os.environ['NX_RESCAN_HOST'])
         child = self.start([binary, '--ignored', '--exact', 'relay::' + name, '--nocapture'],
@@ -123,27 +129,27 @@ class Rescan(unittest.TestCase):
         page.wait_for_selector('#link.live')
 
     def test_direct_revoked_device_can_scan_again(self):
+        page = self.browser()
         event = self.host('browser_direct_host')
         base = event('origin') + '/'
         ticket = event('ticket')
-        page = self.browser()
         page.goto(base + '#pair=' + ticket)
         page.wait_for_selector('#link.live')
         cookie, = page.context.cookies()
         self.assertTrue(cookie['httpOnly'])
         page.goto('about:blank')
-        (self.root / 'rescan').touch()
+        self.signal_rescan()
         self.verify_rescan(page, base + '#pair=' + event('rescan'), dict(cookie, url=base), base)
 
     def test_direct_same_document_scan_survives_retry(self):
+        page = self.browser()
         event = self.host('browser_direct_host')
         base = event('origin') + '/'
-        page = self.browser()
         page.goto(base + '#pair=' + event('ticket'))
         page.wait_for_selector('#link.live')
         old, = page.context.cookies()
         page.evaluate('window.sameDocument = true')
-        (self.root / 'rescan').touch()
+        self.signal_rescan()
         replacement = event('rescan')
         page.get_by_role('heading', name='授权过期或撤销').wait_for()
 
@@ -198,13 +204,13 @@ class Rescan(unittest.TestCase):
 
     def relay_rescan(self, reason):
         origin, host, backend, pin = self.relay()
+        page = self.browser(pin)
         self.env['NX_FIXTURE_RESCAN'] = reason
         event = self.host('browser_restart_host')
         ticket = event('ticket')
         event('ready')
         old_path = f'/h/{host}/{encode(bytes([31]) * 16)}/'
         new = f'{origin}/h/{host}/{encode(bytes([32]) * 16)}/'
-        page = self.browser(pin)
         page.goto(origin + old_path + '#pair=' + ticket + '&k=' + encode(bytes([42]) * 32))
         page.wait_for_selector('#link.live')
         cookie, = page.context.cookies()
@@ -214,7 +220,7 @@ class Rescan(unittest.TestCase):
             cookie['value'] = cookie['value'].split('.', 1)[1]
             page.context.add_cookies([cookie])
         page.goto('about:blank')
-        (self.root / 'rescan').touch()
+        self.signal_rescan()
         # Wake the isolated host's relay receive loop after leaving the page.
         with closing(http.client.HTTPConnection('127.0.0.1', backend, timeout=6)) as wake:
             wake.request('GET', old_path + 'v2/session', headers={

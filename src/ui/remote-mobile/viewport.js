@@ -1,3 +1,4 @@
+import {icon} from './icons.js?v=__NXV__';
 const $=s=>document.querySelector(s);
 const clamp=(v,limit)=>Math.max(0,Math.min(limit,v));
 export function viewport(send,discardMove,release,inputLease,changed){
@@ -11,6 +12,11 @@ export function viewport(send,discardMove,release,inputLease,changed){
     mode.classList.toggle('active',!isDirect());
     $('#mDirect').classList.toggle('active',isDirect());
     work.classList.toggle('direct',isDirect());
+    const touch=$('#touchMode'),directMode=isDirect();
+    touch.setAttribute('aria-pressed',String(directMode));
+    touch.replaceChildren(icon(directMode?'touch':'trackpad'),Object.assign(document.createElement('span'),{
+      textContent:directMode?'直触':'触控板',
+    }));
     visibility();
   }
   function syncMode(){
@@ -127,6 +133,7 @@ export function viewport(send,discardMove,release,inputLease,changed){
     updateMode();
   }
 
+  $('#touchMode').onclick=()=>setMode(!isDirect());
   mode.onclick=()=>setMode(false);
   $('#mDirect').onclick=()=>setMode(true);
   let anchor,slow=false;
@@ -399,75 +406,85 @@ export function viewport(send,discardMove,release,inputLease,changed){
 }
 
 export function tools(cancel,film,keyboard){
-  const page=$('#screen'),layers={pick:'filmstripTray',shortcuts:'shortcutSheet'};
-  function close(){
+  const page=$('#screen'),backdrop=$('.sheet-backdrop'),deck=$('#work'),header=$('.c-top');
+  let dialog,opener;
+  function close(restore=false){
     cancel();keyboard.cancelVoice();
-    for(const [btn,id] of Object.entries(layers)){
-      $('#'+btn).classList.remove('active');
-      $('#'+id).classList.add('hidden');
+    if(dialog){
+      dialog.classList.add('hidden');
+      opener?.setAttribute('aria-expanded','false');
+      dialog=null;
+      backdrop.hidden=true;
+      header.inert=deck.inert=false;
+      if(restore===true)opener?.focus({preventScroll:true});
+      opener=null;
     }
-    $('#overlaySheet').classList.add('hidden');
     page.classList.remove('choosing');
     keyboard.toggle(false);
     for(const b of document.querySelectorAll('.confirm-bar'))b.hidden=true;
   }
-  for(const [btn,id] of Object.entries(layers))$('#'+btn).onclick=()=>{
-    const open=!$('#'+btn).classList.contains('active');
+  function open(id,from){
+    if(dialog?.id===id){close(true);return}
     close();
-    if(!open)return;
-    $('#'+id).classList.remove('hidden');$('#'+btn).classList.add('active');
-    if(btn==='pick'){page.classList.add('choosing');film()}
-  };
-  $('#dismiss').onclick=close;
-  $('#keyboard').onclick=()=>{
-    const open=$('#kbdSheet').inert;
-    close();
-    if(open){
-      collapse(false);
-      keyboard.toggle(true);
-    }
-  };
-  const grip=$('#grip');
-  let startY,lastTap=-Infinity;
-  function collapse(value){
-    cancel();page.classList.toggle('collapsed',value);
-    grip.setAttribute('aria-expanded',String(!value));
+    dialog=$('#'+id);opener=from;
+    backdrop.hidden=false;
+    dialog.classList.remove('hidden');
+    opener?.setAttribute('aria-expanded','true');
+    header.inert=deck.inert=true;
+    if(id==='filmstripTray'){page.classList.add('choosing');film()}
+    dialog.querySelector('[data-close]').focus({preventScroll:true});
   }
-  grip.onpointerdown=e=>{startY=e.clientY;grip.setPointerCapture(e.pointerId)};
-  grip.onpointercancel=()=>{startY=null};
-  grip.onpointerup=e=>{
-    if(startY==null)return;
-    const delta=e.clientY-startY;
-    startY=null;
-    if(Math.abs(delta)>10)collapse(delta>0);
-    else if(e.timeStamp-lastTap>300)collapse(!page.classList.contains('collapsed'));
-    lastTap=e.timeStamp;
+  $('#pick').onclick=()=>open('filmstripTray',$('#pick'));
+  $('#stageTarget').onclick=()=>open('filmstripTray',$('#stageTarget'));
+  $('#more').onclick=()=>{open('overlaySheet',$('#more'));$('#ovTabDiag').click()};
+  $('#files').onclick=()=>open('fileSheet',$('#files'));
+  backdrop.onclick=()=>close(true);
+  page.addEventListener('click',e=>{
+    const source=e.target.closest('[data-open]');
+    if(source)open(source.dataset.open,source);
+    if(e.target.closest('[data-close]'))close(true);
+  });
+  page.addEventListener('keydown',e=>{
+    if(!dialog)return;
+    if(e.key==='Escape'){e.preventDefault();close(true)}
+    if(e.key!=='Tab')return;
+    const stops=[...dialog.querySelectorAll('button, select, input, a[href]')]
+      .filter(el=>!el.disabled&&el.getClientRects().length);
+    if(!stops.length)return;
+    const edge=e.shiftKey?stops[0]:stops.at(-1);
+    if(document.activeElement===edge){
+      e.preventDefault();(e.shiftKey?stops.at(-1):stops[0]).focus();
+    }
+  });
+  $('#shortcuts').onclick=()=>{
+    const quick=$('#quickBar');
+    const show=quick.hidden;
+    close();
+    quick.hidden=!show;
+    $('#shortcuts').setAttribute('aria-expanded',String(show));
   };
-  grip.onclick=e=>{if(!e.detail)collapse(!page.classList.contains('collapsed'))};
+  $('#keyboard').onclick=()=>{
+    const show=$('#kbdSheet').inert;
+    close();
+    if(show)keyboard.toggle(true);
+  };
   $('#voice').onclick=()=>{
     if(keyboard.listening())return keyboard.stopVoice();
     keyboard.dictate();
   };
-  function openOptions(){
-    close();
-    $('#overlaySheet').classList.remove('hidden');
-    $('#ovTabDiag').click();
-  }
-  $('.sh-close').onclick=close;
-  for(const id of ['mode','mDirect','zoomPill'])$('#'+id).addEventListener('click',close);
+  for(const id of ['mode','mDirect','zoomPill'])$('#'+id).addEventListener('click',()=>close(true));
   for(const tab of ['Diag','Acct'])$('#ovTab'+tab).onclick=()=>{
     for(const name of ['Diag','Acct']){
       $('#ovTab'+name).classList.toggle('active',name===tab);
       $('#ovBody'+name).classList.toggle('hidden',name!==tab);
     }
   };
-
   $('#full').onclick=async()=>{
-    close();
+    close(true);
     if(document.fullscreenElement){await document.exitFullscreen();return}
     if(page.classList.contains('immersive')){page.classList.remove('immersive');return}
     try{await page.requestFullscreen()}
     catch{page.classList.add('immersive')}
   };
-  return {close,openOptions};
+  return {close};
 }

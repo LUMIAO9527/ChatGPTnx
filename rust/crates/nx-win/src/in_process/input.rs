@@ -269,7 +269,7 @@ pub fn keyboard(window: Option<WindowId>, vk: u16, down: bool) -> io::Result<()>
     if !(0x08..=0xfe).contains(&vk) || matches!(vk, 0x5b | 0x5c) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let extended = u32::from(matches!(vk, 0x21..=0x28 | 0x2d..=0x2e | 0x6f | 0xa3 | 0xa5));
+    let extended = u32::from(matches!(vk, 0x21..=0x28 | 0x2d..=0x2e | 0x5b | 0x6f | 0xa3 | 0xa5));
     send(&[key(vk, 0, extended | if down { 0 } else { 2 })])
 }
 

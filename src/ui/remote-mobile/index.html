@@ -3,23 +3,6 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
 <title>ChatGPTnx</title>
 <body>
-<!-- Lucide refresh-cw and loader-circle
-ISC License
-
-Copyright (c) 2026 Lucide Icons and Contributors
-
-Permission to use, copy, modify, and/or distribute this software for any
-purpose with or without fee is hereby granted, provided that the above
-copyright notice and this permission notice appear in all copies.
-
-THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
-WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
-ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
-OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
--->
 <!-- nx-startup -->
 <style>
 #startup{box-sizing:border-box;position:fixed;z-index:10000;inset:0;overflow:auto;padding:24px;padding:calc(24px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left));background:#f3f5f8;color:#162132;font:16px/1.55 system-ui,sans-serif}
@@ -109,156 +92,154 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 <!-- /nx-startup -->
 <link rel="stylesheet" href="./tokens.css?v=__NXV__" integrity="sha256-__SRI_tokens.css__"><link rel="stylesheet" href="./mobile.css?v=__NXV__" integrity="sha256-__SRI_mobile.css__">
 <main id="screen" hidden>
-      <section class="shell" id="hubShell">
-        <header class="hub-head">
-          <button id="view" hidden class="nav-back" aria-label="返回"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5.5 8.5 12 15 18.5"/></svg></button>
-          <div class="hub-brand">
-            <svg class="nx-mark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-              <rect width="32" height="32" rx="10" fill="#171717"/>
-              <g stroke="#ffffff" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" fill="none">
-                <path d="M6.5 22V14.2a4.8 4.8 0 0 1 9.6 0V22M20 13.6l6.4 6.4m0-6.4L20 20"/>
-              </g>
-            </svg>
-            <div style="min-width:0">
-              <div class="device-title-row"><div class="hub-h1" id="hubTitle">ChatGPTnx</div><span id="permission" class="perm-pill" hidden></span></div>
-              <span id="link"><span class="dot"></span><span>连接中</span></span>
-            </div>
-          </div>
-          <span id="consoleTitle" class="hub-h1" hidden>控台</span>
-          <button id="refresh" hidden class="btn-refresh" aria-label="刷新窗口列表">
-            <svg class="ico ico-16 refresh-icon" viewBox="0 0 24 24" aria-hidden="true"><g class="sync-action"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></g><g class="sync-loading"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></g></svg>
-          </button>
-          <button id="home" class="hub-action" aria-label="控台"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/></svg></button>
-        </header>
-
-        <div id="stateCard" class="card" role="status"><span id="stateText">正在连接电脑…</span><button id="retry" class="btn-soft" hidden>重试</button></div>
-        <div class="hub-scroll" id="viewHubHome">
-
-          <div id="choices"><div id="resumeCard" class="resume-card" hidden></div><div id="switchList"></div></div>
-          <div id="primary"></div>
-
+  <section class="shell" id="hubShell">
+    <header class="hub-head">
+      <button id="view" class="icon-button" aria-label="返回总览" hidden><i data-icon="back"></i></button>
+      <div class="hub-brand">
+        <span class="brand-mark" aria-hidden="true">nx</span>
+        <div class="brand-copy">
+          <div class="device-title-row"><strong>ChatGPTnx</strong></div>
+          <span id="link"><span class="dot"></span><span>连接中</span></span>
         </div>
-        <div class="hub-scroll hidden" id="panel"></div>
-        <template id="mark-app"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/></svg></template>
-        <template id="mark-arrow"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></template>
-        <template id="mark-chevron"><svg class="row-chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></template>
-        <div hidden id="screenIcon"><svg class="ico" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="13" rx="2.5"/><path d="M8.5 20h7M12 17v3"/></svg></div>
-      </section>
-
-      <section class="console-shell hidden" id="consoleShell">
-        <header class="c-top">
-          <button id="end" class="nav-back" aria-label="返回"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5.5 8.5 12 15 18.5"/></svg></button>
-          <button class="c-target" aria-controls="overlaySheet"><span class="dot"></span><span id="cTargetName"></span></button>
-          <button id="retryFocus" hidden>尝试控制</button>
-          <button class="c-stop-btn" id="control">停止</button>
-        </header>
-        <div class="c-main" id="work">
-          <div class="stage" id="stage">
-    <div id="plane"><div id="videoStage"><canvas hidden></canvas><video playsinline muted autoplay hidden></video></div>
-      <svg id="pointer" hidden width="21" height="26" viewBox="0 0 21 26"><path d="M2 2L2 21 7 16 11 24 15 22 11 14 19 14Z" fill="#fff" stroke="#17212d" stroke-width="1.6"/></svg>
+      </div>
+      <strong id="consoleTitle" hidden>账号</strong>
+      <button id="refresh" class="icon-button" aria-label="刷新窗口" hidden><i data-icon="refresh"></i></button>
+      <button id="home" class="icon-button" aria-label="账号"><i data-icon="account"></i></button>
+      <button id="theme" class="icon-button" aria-label="切换主题"><i data-icon="theme"></i></button>
+    </header>
+    <div id="stateCard" class="card" role="status"><span id="stateText">正在连接电脑…</span><button id="retry" class="btn-soft" hidden>重试</button></div>
+    <div class="hub-scroll" id="viewHubHome">
+      <div id="choices">
+        <div class="section-heading"><h2 id="hubTitle">电脑</h2><span id="permission" class="tag" hidden></span></div>
+        <div id="resumeCard" class="card resume-card" hidden></div>
+        <div id="switchList"></div>
+      </div>
+      <div id="primary"></div>
     </div>
-    <small id="hint" role="status">请选择窗口</small>
-    <div id="pad" aria-label="点按画面，双指缩放"></div>
-            <div class="privacy-curtain hidden" id="privacyCurtain">
-              <svg class="ico" style="width:28px;height:28px;color:#9b9b9b" viewBox="0 0 24 24"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 20C7 20 2.73 16.89 1 12c.73-2.06 2-3.89 3.64-5.27M9.9 4.24A10.94 10.94 0 0 1 12 4c5 0 9.27 3.11 11 8a11.06 11.06 0 0 1-2.16 3.19M1 1l22 22"/></svg>
-              <div style="font-size:14px;font-weight:700">隐私遮罩已开启</div>
-              <div class="pc-sub">画面已遮蔽并锁定输入 · 轻点此处恢复</div>
-            </div>
-          </div>
+    <div class="hub-scroll hidden" id="panel"></div>
+  </section>
 
-          <button id="grip" aria-label="折叠或展开操控台" aria-expanded="true"></button>
-          <div id="bar">
-            <button id="pick" aria-label="切窗"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M5 9h14M1.5 7v10m21-10v10"/></svg></button>
-            <button class="dock-btn" id="keyboard" aria-label="键盘" aria-expanded="false" aria-controls="kbdSheet">
-                <svg class="ico" viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="2.5"/><path d="M6.5 9.5h.01M10 9.5h.01M13.5 9.5h.01M17 9.5h.01M7 15h10"/></svg>
-                <span>键盘</span>
-              </button>
-            <span id="inputUpdate" role="status" hidden>直输停用，更新电脑端后刷新</span>
-            <div id="keys"></div>
-            <button id="shortcuts" aria-label="管理快捷键">+</button>
-            <div class="hidden" id="filmstripTray"><div class="filmstrip-rail"></div></div>
-          </div>
-          <div class="pad-field" id="trackpad" role="group" aria-label="触控板，轻点单击，滑动移动，双指上下滚动">
-            <button class="micro-anchor-hit" id="anchorDrag" aria-label="拖动，按住后用另一指移动"></button>
-            <button class="micro-anchor-hit" id="anchorScroll" aria-label="滚轮，上下滑动滚动"></button>
-          </div>
+  <section class="console-shell hidden" id="consoleShell">
+    <header class="c-top">
+      <button id="end" class="icon-button" aria-label="返回总览"><i data-icon="back"></i></button>
+      <button id="stageTarget" class="c-target" aria-controls="filmstripTray">
+        <strong id="cTargetName"></strong><span class="stage-link"><span class="dot"></span><span id="stageStatus">仅观看</span></span>
+      </button>
+      <div class="quality-control">
+        <select id="qualityPreset" aria-label="画质"><option value="auto">自动</option><option value="hd">清晰</option><option value="smooth">流畅</option></select>
+        <i data-icon="down"></i>
+      </div>
+      <button id="pick" class="icon-button" aria-label="选择窗口" aria-controls="filmstripTray" aria-expanded="false"><i data-icon="window"></i></button>
+    </header>
+    <div class="c-main" id="work">
+      <div class="stage" id="stage">
+        <div id="plane">
+          <div id="videoStage"><canvas hidden></canvas><video playsinline muted autoplay hidden></video></div>
+          <svg id="pointer" hidden width="21" height="26" viewBox="0 0 21 26"><path d="M2 2L2 21 7 16 11 24 15 22 11 14 19 14Z" fill="#fff" stroke="#17212d" stroke-width="1.6"/></svg>
         </div>
-        <div class="overlay-sheet hidden" id="shortcutSheet">
-          <div class="sh-head"><strong>自定义快捷键</strong><button id="restore">恢复默认</button><button id="dismiss" aria-label="关闭">×</button></div>
-          <div class="sh-body" id="items"></div>
-          <form id="addShortcut">
-            <select id="kind" aria-label="类型"><option value="keys">组合键</option><option value="text">快捷短语</option></select>
-            <select id="combo" aria-label="组合键"></select><input hidden id="phrase" maxlength="100" aria-label="快捷短语" placeholder="输入短语">
-            <button class="btn-brand">添加</button>
-          </form>
+        <div id="pad" aria-label="点按画面，双指缩放"></div>
+        <small id="hint" role="status">请选择窗口</small>
+        <small id="qualityStatus" role="status" hidden>静帧模式</small>
+        <button class="privacy-curtain hidden" id="privacyCurtain"><i data-icon="privacy"></i>恢复画面</button>
+      </div>
+      <div class="pad-field" id="trackpad" role="group" aria-label="触控板，轻点单击，滑动移动，双指滚动">
+        <button class="micro-anchor-hit" id="anchorDrag" aria-label="按住拖动"><i data-icon="touch"></i></button>
+        <span class="pad-label">触控板</span>
+        <button class="micro-anchor-hit" id="anchorScroll" aria-label="滑动滚动"><i data-icon="list"></i></button>
+      </div>
+      <div id="kbdSheet" class="kbd-sheet" inert>
+        <div id="systemBar">
+          <input id="systemText" type="text" inputmode="text" lang="zh-CN" autocomplete="off" autocorrect="on" spellcheck="true" enterkeyhint="done" aria-label="系统键盘输入" placeholder="输入文字">
+          <button id="commitText" class="btn-brand" disabled>输入</button>
+          <button id="fallbackKeys">备用</button>
         </div>
-        <div class="kbd-sheet" id="kbdSheet" inert>
-          <div id="systemBar">
-            <input id="systemText" type="text" inputmode="text" lang="zh-CN" autocomplete="off" autocorrect="on" spellcheck="true" enterkeyhint="done" aria-label="系统键盘输入" placeholder="输入文字">
-            <button id="commitText" disabled>输入</button>
-            <button id="fallbackKeys">备用</button>
-          </div>
-          <div id="candidateBar">
-            <button id="systemKeys">系统</button>
-            <div id="suggestions"></div>
-            <button class="dock-btn" id="voice" aria-label="语音" aria-pressed="false">
-                <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4m-4 0h8"/></svg>
-                <span>语音</span>
-              </button>
-          </div>
-          <div id="keyRows"></div>
+        <div id="candidateBar">
+          <button id="systemKeys">系统</button>
+          <div id="suggestions"></div>
+          <button id="voice" class="icon-button" aria-label="语音" aria-pressed="false"><i data-icon="voice"></i><span class="sr-only">语音</span></button>
         </div>
-        <div class="overlay-sheet hidden" id="overlaySheet">
-          <div class="sh-handle"></div>
-          <div class="sh-head">
-            <div class="seg">
-              <button class="seg-btn active" id="ovTabDiag">操控选项</button>
-              <button class="seg-btn" id="ovTabAcct">快速切号</button>
-            </div>
-            <button class="sh-close" aria-label="关闭">
-              <svg class="ico ico-18" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-            </button>
+        <div id="keyRows"></div>
+      </div>
+      <span id="inputUpdate" role="status" hidden>直输停用，请更新电脑端</span>
+      <div id="quickBar" class="quick-bar" hidden><div id="keys" aria-label="快捷键"></div></div>
+      <nav id="bar" aria-label="远控工具">
+        <button class="dock-btn" id="keyboard" aria-label="键盘" aria-expanded="false" aria-controls="kbdSheet"><i data-icon="keyboard"></i><span>键盘</span></button>
+        <button class="dock-btn" id="touchMode" aria-label="切换触控模式" aria-pressed="false"><i data-icon="trackpad"></i><span>触控板</span></button>
+        <button class="dock-btn" id="shortcuts" aria-expanded="false" aria-controls="quickBar"><i data-icon="shortcuts"></i><span>快捷键</span></button>
+        <button class="dock-btn" id="files" aria-controls="fileSheet" aria-expanded="false"><i data-icon="file"></i><span>文件</span></button>
+        <button class="dock-btn" id="more" aria-controls="overlaySheet" aria-expanded="false"><i data-icon="more"></i><span>更多</span></button>
+      </nav>
+    </div>
+    <div class="sheet-backdrop" hidden></div>
+    <section class="overlay-sheet hidden" id="filmstripTray" role="dialog" aria-modal="true" aria-labelledby="windowsTitle">
+      <div class="sh-handle"></div>
+      <header class="sh-head"><h2 id="windowsTitle">选择窗口</h2><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
+      <div class="sh-body filmstrip-rail"></div>
+    </section>
+    <section class="overlay-sheet hidden" id="shortcutSheet" role="dialog" aria-modal="true" aria-labelledby="shortcutsTitle">
+      <div class="sh-handle"></div>
+      <header class="sh-head"><h2 id="shortcutsTitle">快捷键</h2><button id="restore">恢复默认</button><button class="icon-button" data-close id="dismiss" aria-label="关闭"><i data-icon="close"></i></button></header>
+      <div class="sh-body sheet-content">
+        <form id="addShortcut" class="inner-surface">
+          <div id="shortcutModifiers" class="seg" role="group" aria-label="修饰键">
+            <button type="button" aria-pressed="false">Ctrl</button><button type="button" aria-pressed="false">Alt</button><button type="button" aria-pressed="false">Shift</button><button type="button" aria-pressed="false">Win</button>
           </div>
-
-          <div class="sh-body" id="ovBodyDiag">
-            <label>画质 <select id="qualityPreset"><option value="auto">自动</option><option value="hd">清晰</option><option value="smooth">流畅</option></select></label>
-            <small id="qualityStatus" role="status" hidden>高清静帧 · 低帧率交互</small>
-            <div class="pad-bar">
-              <div class="seg">
-                <button class="seg-btn active" id="mode">触控板</button>
-                <button class="seg-btn" id="mDirect">直触</button>
-                <button class="seg-btn" id="zoomPill"><span>复原</span></button>
-              </div>
-              <div class="aux-strip">
-                <button class="aux-btn">双击</button>
-                <button class="aux-btn">右键</button>
-                <button class="aux-btn">中键</button>
-                <button class="aux-btn">后退</button>
-                <button class="aux-btn" id="slowBtn">慢速</button>
-              </div>
-            </div>
-
-                        <div class="diag-actions">
-              <button class="btn-diag-act">
-                <svg class="ico ico-16 refresh-icon" viewBox="0 0 24 24" aria-hidden="true"><g class="sync-action"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></g><g class="sync-loading"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></g></svg>
-                <span>清晰重拉</span>
-              </button>
-              <button class="btn-diag-act primary">
-                <svg class="ico ico-16" viewBox="0 0 24 24"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 20C7 20 2.73 16.89 1 12c.73-2.06 2-3.89 3.64-5.27M1 1l22 22"/></svg>
-                <span>隐私遮罩</span>
-              </button>
-              <button class="btn-diag-act" id="full">
-                <svg class="ico" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
-                <span>全屏</span>
-              </button>
-            </div>
-            <div class="pool-main">触控板左侧按住拖动，右侧上下滑动滚动</div>
-            <div id="accountPeek" class="card"></div>
+          <div class="shortcut-fields">
+            <select id="combo" aria-label="主键"></select>
+            <input id="shortcutName" maxlength="24" aria-label="名称" placeholder="名称（可选）">
           </div>
-          <div class="sh-body hidden" id="ovBodyAcct"></div>
+          <input hidden id="phrase" maxlength="100" aria-label="快捷短语" placeholder="快捷短语">
+          <div class="form-actions"><button type="button" id="clearShortcut" hidden>取消编辑</button><button class="btn-brand" id="saveShortcut">添加</button></div>
+          <p class="inline-error" id="shortcutStatus" role="status" hidden></p>
+        </form>
+        <div id="items" class="shortcut-list"></div>
+      </div>
+    </section>
+    <section class="overlay-sheet hidden" id="fileSheet" role="dialog" aria-modal="true" aria-labelledby="filesTitle">
+      <div class="sh-handle"></div>
+      <header class="sh-head"><h2 id="filesTitle">文件传输</h2><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
+      <div class="sh-body sheet-content">
+        <div id="fileTarget" class="file-target"></div>
+        <input id="fileInput" type="file" multiple hidden>
+        <div class="inner-surface file-picker">
+          <button id="chooseFiles"><i data-icon="file"></i><span>选择文件</span><i data-icon="add"></i></button>
+          <div id="selectedFiles"></div>
         </div>
-      </section>
-      <div class="toast" id="notice" role="status"></div>
+        <p id="fileStatus" role="status" hidden></p>
+        <div class="form-actions">
+          <button id="cancelFiles" hidden>取消</button>
+          <button class="btn-brand" id="sendFiles" disabled>发送到电脑</button>
+        </div>
+      </div>
+    </section>
+    <section class="overlay-sheet hidden" id="overlaySheet" role="dialog" aria-modal="true" aria-labelledby="optionsTitle">
+      <div class="sh-handle"></div>
+      <header class="sh-head"><h2 id="optionsTitle">操控选项</h2><button class="sh-close icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
+      <div class="sh-body sheet-content">
+        <div class="seg" aria-label="选项">
+          <button class="active" id="ovTabDiag">工具</button><button id="ovTabAcct">快速切号</button>
+        </div>
+        <div id="ovBodyDiag">
+          <div class="more-actions">
+            <button id="retryFocus" hidden>接管控制</button>
+            <button id="releaseControl" hidden>释放控制</button>
+            <button id="reconnectStage">重新连接</button><button id="stagePaste">发送剪贴板</button>
+            <button id="mode">触控板</button><button id="mDirect">直触</button>
+            <button id="zoomPill"><span>缩放复原</span></button>
+            <button class="btn-diag-act"><i data-icon="refresh"></i><span>刷新画面</span></button>
+            <button class="btn-diag-act primary"><i data-icon="privacy"></i><span>隐私遮罩</span></button>
+            <button class="btn-diag-act" id="full"><i data-icon="full"></i><span>全屏</span></button>
+            <button class="aux-btn">双击</button><button class="aux-btn">右键</button>
+            <button class="aux-btn">中键</button><button class="aux-btn">后退</button><button class="aux-btn" id="slowBtn">慢速</button>
+            <button class="c-stop-btn" id="control">结束远控</button>
+          </div>
+          <div id="accountPeek" class="inner-surface"></div>
+        </div>
+        <div class="hidden" id="ovBodyAcct"></div>
+      </div>
+    </section>
+  </section>
+  <div class="toast" id="notice" role="status"></div>
 </main>
 <script type="module" src="./app.js?v=__NXV__" integrity="sha256-__SRI_app.js__"></script>
 </body></html>

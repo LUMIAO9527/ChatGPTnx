@@ -1,5 +1,5 @@
 import {el,button} from './control.js?v=__NXV__';
-export function keyboard(send,can,note,refreshKeys){
+export function keyboard(send,can,note){
   const voice=document.querySelector('#voice');
   let recognition,finishing;
   function indicator(active){
@@ -58,76 +58,7 @@ export function keyboard(send,can,note,refreshKeys){
     }catch{cancelVoice();note('无法启动语音，请使用键盘听写')}
   }
   const $=id=>document.getElementById(id);
-  const storage='chatgptnx.remote.shortcuts.v1';
-  const keys=['Esc','Ctrl+C','Ctrl+V','Tab','Enter','Backspace','Delete','Ctrl+Z','Ctrl+Y','Ctrl+X','Ctrl+A','Ctrl+S','Alt+Tab',
-    'PageUp','PageDown','Home','End','ArrowLeft','ArrowUp','ArrowDown','ArrowRight'];
-  const chord=label=>label.split('+').map(k=>k==='Esc'?'Escape':k==='Ctrl'?'Control':k.length===1?k.toLowerCase():k);
-  const entry=(label,kind='keys')=>({id:crypto.getRandomValues(new Uint32Array(3)).join('-'),label,kind,
-    ...(kind==='keys'?{keys:chord(label)}:{text:label})});
-  const defaults=()=>[...keys.slice(0,4).map(k=>entry(k)),entry('继续','text')];
-  const valid=item=>typeof item?.id==='string'&&typeof item.label==='string'&&item.label.trim()&&
-    item.label.length<=100&&!/[\x00-\x1f]/.test(item.label)&&
-    (item.kind==='text'?item.text===item.label:item.kind==='keys'&&keys.includes(item.label)&&
-      JSON.stringify(item.keys)===JSON.stringify(chord(item.label)));
-  let entries=defaults();
-  try{
-    const saved=JSON.parse(localStorage.getItem(storage));
-    if(saved?.version===1&&Array.isArray(saved.items)&&saved.items.length<=40&&saved.items.every(valid))entries=saved.items;
-  }catch{}
-  // Keep partial shortcut labels out of view without removing their scroll space.
-  const visibleKeys=typeof IntersectionObserver==='function'&&new IntersectionObserver(changes=>{
-    for(const change of changes){
-      change.target.style.visibility=change.intersectionRatio>=.99?'visible':'hidden';
-    }
-  },{root:$('keys'),threshold:.99});
-  function draw(save=true){
-    if(visibleKeys)visibleKeys.disconnect();
-    if(save)try{localStorage.setItem(storage,JSON.stringify({version:1,items:entries}))}
-    catch{note('浏览器未保存快捷键')}
-    $('items').replaceChildren();$('keys').replaceChildren();
-    entries.forEach((item,i)=>{
-      const cap=button('',item.label,e=>{
-        if(!available()||uncertain||blocked&&e.detail)return;
-        cancelVoice();
-        if(raw){
-          if(item.label==='Backspace'&&item.kind==='keys')return erase();
-          return note('请先选字或清除拼音');
-        }
-        input(item.kind==='keys'?'key':'text',item.label,true);
-      });
-      if(item.kind==='keys')cap.dataset.key=item.label;
-      if(visibleKeys)cap.style.visibility='hidden';
-      $('keys').append(cap);if(visibleKeys)visibleKeys.observe(cap);
-      const row=el('shortcut-row');
-      row.append(el('',item.label,'span'));
-      for(const [label,delta] of [['↑',-1],['↓',1],['删除',0]]){
-        const action=button('',label,()=>{
-          entries.splice(i,1);
-          if(delta)entries.splice(i+delta,0,item);
-          draw();
-        });
-        action.disabled=i+delta<0||i+delta>=entries.length;
-        row.append(action);
-      }
-      $('items').append(row);
-    });
-    if(save)refreshKeys();
-  }
-  for(const k of keys)$('combo').append(new Option(k,k));
-  $('kind').onchange=()=>{
-    $('phrase').hidden=$('kind').value!=='text';
-    $('combo').hidden=!$('phrase').hidden;
-  };
-  $('restore').onclick=()=>{entries=defaults();draw()};
-  $('addShortcut').onsubmit=e=>{
-    e.preventDefault();
-    const item=entry($('phrase').hidden?$('combo').value:$('phrase').value,$('kind').value);
-    if(!valid(item)||entries.length>=40)return note('请输入有效快捷项，最多 40 项');
-    entries.push(item);draw();$('phrase').value='';
-    $('items').scrollTop=$('items').scrollHeight;
-  };
-  draw(false);
-  // Only unconfirmed pinyin stays local.
+  // Composition and drafts stay on the phone until explicitly submitted.
   const sheet=$('kbdSheet'),suggest=$('suggestions'),rows=$('keyRows');
   const segmenter=typeof Intl!=='undefined'&&typeof Intl.Segmenter==='function'&&
     new Intl.Segmenter('zh',{granularity:'grapheme'});
@@ -162,6 +93,7 @@ export function keyboard(send,can,note,refreshKeys){
       if(flight!==item)return;
       if(!ok||!available())return failed();
       flight=null;
+      item.accepted?.();
       if(item.kind==='text'&&item.value==='继续')note(continued);
       pump();
     }}))failed();
@@ -170,24 +102,34 @@ export function keyboard(send,can,note,refreshKeys){
     // Dropping the overflowing key alone would let the tail start another command.
     interrupt();
   }
-  function input(kind,value,shortcut=false){
+  function input(kind,value,shortcut=false,accepted){
     if(uncertain||!(shortcut?available():enabled()))return false;
     if(shortcut&&(composing||field.value)){note('请先输入或清空文字');return false}
     if(kind==='text'&&(!value||/(?![ \u200d])[\p{C}\p{Z}]/u.test(value)||Array.from(value).length>256)){
       note('仅支持单行文字，每次最多 256 字');return false;
     }
     if(pending.length>=32){failed();return false}
-    pending.push({kind,value,at:performance.now()});
+    pending.push({kind,value,accepted,at:performance.now()});
     pump();
     return true;
   }
-  async function paste(){
-    if(!enabled()||raw)return;
+  function runShortcut(item,e){
+    if(!available()||uncertain||blocked&&e.detail&&e.target.closest('#keys'))return;
+    cancelVoice();
+    if(raw){
+      if(item.kind==='keys'&&item.value==='Backspace')return erase();
+      return note('请先选字或清除拼音');
+    }
+    return input(item.kind==='keys'?'key':'text',item.value,true);
+  }
+  async function paste(shortcut=false){
+    const allowed=shortcut?available:enabled;
+    if(!allowed()||raw)return;
     const token=revision;
     try{
       const text=await navigator.clipboard.readText();
-      if(token===revision&&enabled()&&!raw&&text)input('text',text);
-    }catch{if(token===revision&&enabled())note('当前浏览器无法读取剪贴板')}
+      if(token===revision&&allowed()&&!raw&&text)input('text',text,shortcut);
+    }catch{if(token===revision&&allowed())note('当前浏览器无法读取剪贴板')}
   }
   function candidates(){
     suggest.replaceChildren();
@@ -264,13 +206,25 @@ export function keyboard(send,can,note,refreshKeys){
     cancelVoice();
   }
   const field=$('systemText'),commit=$('commitText');
-  let composing=false;
-  function resetField(){
+  let composing=false,draftTarget='',draftSession='',submitting=false;
+  const drafts=new Map();
+  function targetDraft(target,session=draftSession){
+    if(target===draftTarget&&session===draftSession)return;
+    if(session!==draftSession)drafts.clear();
+    else if(draftTarget){
+      if(drafts.size>=16)drafts.delete(drafts.keys().next().value);
+      drafts.set(draftTarget,field.value);
+    }
+    draftSession=session;
+    draftTarget=target;
     field.blur();
-    composing=false;field.value='';commit.disabled=true;
+    composing=false;
+    submitting=false;
+    field.value=drafts.get(target)||'';
+    syncField();
   }
   function syncField(){
-    commit.disabled=composing||!field.value||!enabled();
+    commit.disabled=submitting||composing||!field.value||!enabled();
   }
   field.addEventListener('compositionstart',()=>{composing=true;syncField()});
   field.addEventListener('compositionend',()=>{composing=false;syncField()});
@@ -279,11 +233,18 @@ export function keyboard(send,can,note,refreshKeys){
   // selects a candidate locally and never presses Enter on the PC.
   commit.onpointerdown=e=>e.preventDefault();
   commit.onclick=()=>{
-    if(composing||!enabled()||!sheet.classList.contains('native'))return;
-    if(input('text',field.value)){field.value='';syncField()}
+    if(submitting||composing||!enabled()||!sheet.classList.contains('native'))return;
+    const value=field.value,target=draftTarget,session=draftSession;
+    submitting=true;
+    if(!input('text',value,false,()=>{
+      if(target!==draftTarget||session!==draftSession)return;
+      if(field.value===value)field.value='';
+      submitting=false;syncField();
+    }))submitting=false;
+    syncField();
   };
   function nativeMode(on){
-    resetField();
+    field.blur();composing=false;syncField();
     sheet.classList.toggle('native',on);
     if(on&&!sheet.inert&&enabled())field.focus({preventScroll:true});
   }
@@ -297,25 +258,26 @@ export function keyboard(send,can,note,refreshKeys){
   $('fallbackKeys').onclick=()=>chooseMode(false);
   $('systemKeys').onclick=()=>chooseMode(true);
   function interrupt(){
-    resetField();
+    field.blur();composing=false;submitting=false;syncField();
     stopLocal();
     const interrupted=flight||pending.length;
     if(interrupted){
       pending.length=0;flight=null;
-      uncertain=true;
+      uncertain=true;syncField();
     }
     if(raw){raw='';page=0;candidates()}
     refreshGuard();
   }
   const continued='已输入「继续」，未提交。可点 Enter 提交';
   function refreshGuard(){
+    syncField();
     confirmButton?.remove();
     confirmButton=null;
     if(!uncertain||!available())return;
     const local=confirmButton=button('current','输入中断 · 核对后恢复',e=>{
       if(local!==confirmButton||!available()||flight||pending.length||blocked&&e.detail)return;
       uncertain=false;
-      clearWarning();
+      clearWarning();syncField();
       refreshGuard();
     });
     local.id='resumeInput';
@@ -334,7 +296,8 @@ export function keyboard(send,can,note,refreshKeys){
   function toggle(open){
     stopLocal();
     sheet.inert=!open;
-    if(!open)resetField();
+    syncField();
+    if(!open)field.blur();
     else if(sheet.classList.contains('native')&&enabled())field.focus({preventScroll:true});
     $('keyboard').setAttribute('aria-expanded',String(open));
     $('keyboard').classList.toggle('active',open);
@@ -345,6 +308,7 @@ export function keyboard(send,can,note,refreshKeys){
       blocked=true;interrupt();e.preventDefault();e.stopPropagation();return;
     }
     const shortcut=e.target.closest('#keys button,#resumeInput');
+    if(e.target.closest('#shortcutSheet,[data-open]'))return;
     if(!sheet.contains(e.target)&&!shortcut){
       if(e.target.closest('#keyboard,#keys'))return;
       interrupt();
@@ -396,7 +360,7 @@ export function keyboard(send,can,note,refreshKeys){
   addEventListener('offline',interrupt);
   document.addEventListener('visibilitychange',()=>{if(document.hidden)interrupt();else refreshGuard()});
   return {dictate,cancelVoice,stopVoice,listening:()=>voice.getAttribute('aria-pressed')==='true',
-    toggle,refreshGuard,clear};
+    toggle,refreshGuard,clear,runShortcut,targetDraft,paste:()=>paste(true)};
 }
 
 // Generated by tools/build_pinyin.py

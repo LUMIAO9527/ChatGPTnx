@@ -1,3 +1,4 @@
+import {icon} from './icons.js?v=__NXV__';
 import {el,button} from './control.js?v=__NXV__';
 export function surface(){
   const $=id=>document.getElementById(id);
@@ -101,11 +102,10 @@ export function directory(select,refresh){
   function enter(w){
     if(rows.includes(w)&&!document.hidden)select(w.id);
   }
-  const mark=id=>$('#mark-'+id).content.firstElementChild.cloneNode(true);
   const base=w=>name(w).replace(/ · \d+$/,'');
   function identity(w){
-    const title=base(w),icon=el('win-icon');
-    icon.append(isScreen(w)?$('#screenIcon svg').cloneNode(true):mark('app'));
+    const title=base(w),badge=el('win-icon');
+    badge.append(icon(isScreen(w)?'desktop':'window'));
     if(!isScreen(w)&&typeof w.iconPng==='string'&&w.iconPng.length<=3200&&w.iconPng.startsWith('iVBORw0KGgo')){
       try{
         const bytes=Uint8Array.from(atob(w.iconPng),c=>c.charCodeAt(0));
@@ -115,13 +115,13 @@ export function directory(select,refresh){
             const canvas=document.createElement('canvas');
             canvas.width=canvas.height=24;
             canvas.getContext('2d').drawImage(image,0,0);
-            image.close();icon.replaceChildren(canvas);
+            image.close();badge.replaceChildren(canvas);
           }).catch(()=>{});
         }
       }catch{}
     }
     const duplicate=rows.filter(item=>base(item)===base(w)).length>1;
-    return [icon,el('target-name',duplicate?name(w):title,'span')];
+    return [badge,el('target-name',duplicate?name(w):title,'span')];
   }
   function target(w,cls){
     const b=button('target-item '+cls,'',()=>enter(w));
@@ -148,12 +148,12 @@ export function directory(select,refresh){
       const info=el('hero-meta-row'),actions=el('hero-actions');
       info.append(...identity(focus));
       const main=target(focus,'cta-continue');
-      main.append(el('target-name',isScreen(focus)?(readOnly?'观看整屏':'进入整屏'):readOnly?'进入观看':previous?'继续远控':'开始远控','span'),mark('arrow'));
+      main.append(el('target-name',isScreen(focus)?(readOnly?'观看整屏':'进入整屏'):readOnly?'进入观看':previous?'继续远控':'开始远控','span'),icon('arrow'));
       main.setAttribute('aria-label',main.textContent+' '+name(focus));
       actions.append(main);
       if(desktop&&desktop!==focus){
         const full=target(desktop,'cta-fullscreen');
-        full.append($('#screenIcon svg').cloneNode(true),el('target-name','整屏','span'));
+        full.append(icon('desktop'),el('target-name','整屏','span'));
         full.setAttribute('aria-label','整屏 '+name(desktop));
         actions.append(full);
       }
@@ -165,9 +165,9 @@ export function directory(select,refresh){
       const section=el('win-section'),card=el('glass-panel win-list');
       for(const w of others){
         const b=target(w,'win-row');
-        b.append(...identity(w),mark('chevron'));card.append(b);
+        b.append(...identity(w),icon('next'));card.append(b);
       }
-      section.append(el('section-label',group===apps?'切换窗口':'其他屏幕'),card);list.append(section);
+      section.append(el('section-label',group===apps?'其他窗口':'其他屏幕'),card);list.append(section);
     }
     if(!$('#filmstripTray').classList.contains('hidden'))film();
   }

@@ -97,7 +97,7 @@ class MobileAssetTests(unittest.TestCase):
             self.assertIn(f'id="{control}"', html)
         for token in ('__NXV__', '__SRI_tokens.css__', '__SRI_mobile.css__', '__SRI_app.js__'):
             self.assertIn(token, html)
-        order = ['work', 'stage', 'grip', 'bar', 'pick', 'keyboard', 'shortcuts', 'filmstripTray', 'trackpad']
+        order = ['pick', 'work', 'stage', 'trackpad', 'bar', 'keyboard', 'touchMode', 'shortcuts', 'files', 'more', 'filmstripTray']
         positions = [html.index(f'id="{name}"') for name in order]
         self.assertEqual(positions, sorted(positions))
         self.assertIn('id="shortcutSheet"', html)
@@ -121,12 +121,12 @@ class MobileAssetTests(unittest.TestCase):
         for token in ('env(safe-area-inset-top)', 'env(safe-area-inset-right)',
                       'env(safe-area-inset-bottom)', 'env(safe-area-inset-left)'):
             self.assertIn(token, css)
-        for token in ('button:active:not(:disabled)', 'prefers-reduced-motion',
-                      'aspect-ratio > 6/5', '#screen:is(:fullscreen,.immersive)',
-                      'text-wrap:balance', 'min-height:44px', 'position:absolute',
-                      '(aspect-ratio > 6/5) and (width >= 400px)', 'clamp(268px,48cqw,410px)', '218px',
-                      '.drag-on #anchorDrag', 'var(--surface-stroke)',
-                      'var(--surface-rim)', 'var(--surface-floating)', 'height: 55%'):
+        for token in ('button:enabled:active', 'prefers-reduced-motion',
+                      '#screen:is(:fullscreen, .immersive)', '--tap: 44px',
+                      '--radius-in-card: calc(var(--radius-card) - var(--sp-3))',
+                      '--radius-in-sheet: calc(var(--radius-sheet) - var(--sp-4))',
+                      '--bg-canvas', '--surface-card', '--border-subtle',
+                      '.drag-on #anchorDrag', 'data-appearance="dark"'):
             self.assertIn(token, css)
         self.assertNotIn('url(data:', css)  # CSP default-src 'self'
 

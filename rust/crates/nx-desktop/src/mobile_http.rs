@@ -1551,6 +1551,7 @@ fn dispatch_authenticated(
                         [
                             "sustainedMouse",
                             "extendedKeys",
+                            "customKeys",
                             "middleButton",
                             "xButtons",
                             "horizontalWheel",

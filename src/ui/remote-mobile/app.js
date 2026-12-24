@@ -49,7 +49,18 @@ function note(message,persistent=false){
   if(toast.textContent)noticeTimer=setTimeout(()=>toast.textContent='',3500);
 }
 const theme=matchMedia('(prefers-color-scheme: dark)');
-(theme.onchange=()=>document.documentElement.dataset.appearance=theme.matches?'dark':'light')();
+let appearance;
+try{appearance=localStorage.getItem('nx-mobile-appearance')}catch{}
+function syncTheme(){
+  document.documentElement.dataset.appearance=appearance||(theme.matches?'dark':'light');
+}
+theme.onchange=syncTheme;
+syncTheme();
+$('#theme').onclick=()=>{
+  appearance=document.documentElement.dataset.appearance==='dark'?'light':'dark';
+  try{localStorage.setItem('nx-mobile-appearance',appearance)}catch{}
+  syncTheme();
+};
 let session,ws,online=false,writing=false,switching=false,retry,ping,last,billingTimer;
 async function api(path,data){
   const epoch=generation;

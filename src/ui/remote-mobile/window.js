@@ -1,9 +1,12 @@
+import {mountIcons} from './icons.js?v=__NXV__';
+import {shortcuts} from './shortcuts.js?v=__NXV__';
+import {files} from './files.js?v=__NXV__';
 import {directory} from './surface.js?v=__NXV__';
 import {keyboard} from './keyboard.js?v=__NXV__';
 const $=s=>document.querySelector(s);
 import {viewport,tools} from './viewport.js?v=__NXV__';
 import {playback} from './rtc.js?v=__NXV__';
-import {relay} from './relay.js?v=__NXV__';
+import {relay,directLabel} from './relay.js?v=__NXV__';
 import {frameFragments,fragmentsProtocol,physicalPicture} from './media.js?v=__NXV__';
 
 const protocol='annexb-v1',frameBinding='protection-v1';
@@ -120,7 +123,8 @@ export function annexPlayer(ack,valid,draw,offer){
 }
 
 export function windows(socket,command,note,requestWindows,reconnectControl){
-  let acquireTimeouts=0;
+  mountIcons();
+  let acquireTimeouts=0,viewOnly=false,routeName='',draftSession='';
   const page=$('#screen'),canvas=$('#plane canvas'),stop=$('#control'),refresh=$('#refresh');
   const picture=physicalPicture(canvas),preset=$('#qualityPreset'),qualityStatus=$('#qualityStatus');
   let viewportRevision=0,viewportKey,viewportReport,viewportTimer,fragments,hdPicture=false;
@@ -151,11 +155,11 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
   const video=$('video'),catalog=directory(select,refresh),receipts=new Map();
   function badge(){
     const text=privateMode?'隐私遮罩':masked?'隐私遮罩':frame?.depth?'文件对话框':permitted?'操控中':'仅观看';
-    for(const b of document.querySelectorAll('[aria-controls=overlaySheet]')){
-      b.title=text;
-      b.firstElementChild.className='dot '+(permitted?'ok pulse':'warn');
-      b.onclick=openOptions;
-    }
+    const link=directLabel()||routeName;
+    $('#stageStatus').textContent=restoring?'重新连接中':link?text+' · '+link:text;
+    $('.stage-link .dot').classList.toggle('ok',permitted);
+    $('#releaseControl').hidden=!lease;
+    $('#stagePaste').disabled=!canType();
   }
   function privacy(value){
     privateMode=value;
@@ -275,28 +279,36 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
   let inputAck=false;
   const canType=()=>permitted&&inputAck;
   function capabilities(){
-    for(const b of document.querySelectorAll('#keys button'))b.disabled=!canType();
+    shortcutUI.capabilities(caps,canType());
     $('#anchorDrag').hidden=!caps.sustainedMouse;
     const needed=['multiClick',null,'middleButton','xButtons'];
     document.querySelectorAll('.aux-btn:not(#slowBtn)').forEach((b,i)=>{
       b.disabled=!permitted||!!needed[i]&&!caps[needed[i]];
     });
-    for(const b of document.querySelectorAll('[data-key]')){
-      const unsupported=!caps.extendedKeys&&!['Esc','Tab','Enter','Ctrl+C'].includes(b.dataset.key);
-      b.disabled=!canType()||unsupported;
-      if(unsupported)b.title='电脑端暂不支持';
-      else b.removeAttribute('title');
-    }
-
   }
   let screenLease;
-  const keyboardUI=keyboard(send,canType,note,capabilities),view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged),reset=view.reset;
+  const keyboardUI=keyboard(send,canType,note);
+  const shortcutUI=shortcuts(keyboardUI.runShortcut),fileUI=files();
+  const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged),reset=view.reset;
   preset.onchange=()=>viewportChanged(view.geometry());
-  const {close,openOptions}=tools(()=>view.cancel(),catalog.film,keyboardUI);
+  const {close}=tools(()=>view.cancel(),catalog.film,keyboardUI);
+  $('#stagePaste').onclick=()=>{close(true);keyboardUI.paste()};
+  $('#reconnectStage').onclick=()=>{close(true);reconnectControl()};
+  $('#releaseControl').onclick=()=>{
+    const current=inputLease();
+    if(!current)return;
+    viewOnly=true;
+    close(true);
+    if(versioned)command({type:'releaseTargetInput',...mediaVersion(),epoch:frame.epoch});
+    else player.send({type:'release',leaseId:current,windowId:active,epoch:frame.epoch});
+    setLease(null);
+    attempt={epoch:frame.epoch,generation:frame.generation,frameId:frame.frameId};
+    retryFocus.hidden=false;
+  };
   function enableInput(enabled){
     permitted=enabled=enabled&&!selection&&!privateMode&&!suspended;
     view.control(enabled);badge();capabilities();
-    $('#voice').disabled=$('#keyboard').disabled=$('#shortcuts').disabled=!canType();
+    $('#voice').disabled=$('#keyboard').disabled=!canType();
     $('#inputUpdate').hidden=!enabled||inputAck;
     for(const b of document.querySelectorAll('.micro-anchor-hit'))b.disabled=!enabled;
     if(!enabled)for(const n of receipts.keys())settle(n,false);
@@ -396,10 +408,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
   function retryControl(){
     if(!active||target||lease||!attempt||!frameReady(frame)||privateMode||suspended)
       return note('等待最新画面后重试');
-    recoveryView=false;attempt=null;claimControl(true);
+    viewOnly=false;recoveryView=false;attempt=null;close(true);claimControl(true);
   }
   function claimControl(explicit=false){
-    if(selection||lease||releasing||privateMode||suspended||!frameReady(frame))return;
+    if(viewOnly||selection||lease||releasing||privateMode||suspended||!frameReady(frame))return;
     const proof=target||versioned?rendered:frame;
     if(!proof||(target&&(proof.targetId!==target.targetId||proof.epoch!==frame.epoch||
        proof.protection!==frame.protection||performance.now()-renderedAt>=2000)))return;
@@ -515,7 +527,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     clearInterval(framePing);clearTimeout(selectionTimer);selection=null;
     protectedMedia=restoring=releasing=false;
     close();view.remember();
-    if(!switching){selected='';privateMode=false;$('#privacyCurtain').classList.add('hidden')}
+    if(!switching){selected='';viewOnly=false;$('#quickBar').hidden=true;$('#shortcuts').setAttribute('aria-expanded','false');privateMode=false;$('#privacyCurtain').classList.add('hidden')}
     if(disconnected){catalog.clear();choices=[]}
     annex?.reset();annex=null;
     player.close();rtcLive=false;page.classList.remove('immersive','choosing');
@@ -596,6 +608,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     retry();
   }
   function updateCatalog(){
+    keyboardUI.targetDraft(selected,draftSession);
     catalog.update(choices,selected,selected===active?activeTitle:undefined);
   }
   function commitSelection(binding){
@@ -819,7 +832,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
       $('#keys').animate([{transform:'translateY(5px)',opacity:.55},{transform:'none',opacity:1}],
         {duration:130,easing:'ease-out'});
     if(id===active&&frames&&!selection)return;
-    acquireTimeouts=0;recoveryView=false;selected=id;
+    acquireTimeouts=0;recoveryView=viewOnly=false;selected=id;
     if(versioned){
       updateCatalog();
       if(frames)selectVersioned(id);
@@ -831,7 +844,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     open();
   }
   refresh.onclick=requestList;
-  $('#end').onclick=()=>stop.click();
+  $('#end').onclick=()=>{selected='';leave();listHint('请选择窗口')};
   stop.onclick=()=>{selected='';leave();listHint('请选择窗口')};
   setLease(null);
   function correct(m){
@@ -852,11 +865,15 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
   const api={get mediaSessions(){return versioned},transport(ready){
     if(!versioned){if(!ready)leave(true);return}
     if(restoring===!ready)return;
-    restoring=!ready;
+    restoring=!ready;badge();
     if(!ready){stopRecovery();retireMedia();return}
     recoveryView=true;open();
   },bind(session){
-    catalog.bind(session);caps=session.capabilities||{};capabilities();
+    catalog.bind(session);fileUI.bind(session);
+    draftSession=session.csrf;
+    keyboardUI.targetDraft(selected,draftSession);
+    routeName={relay:'云中继',tailscale:'私网',wifi:'局域网'}[session.route]||'';
+    caps=session.capabilities||{};capabilities();badge();
   },suspend(value){
     suspended=value;
     if(value){stopRecovery();view.cancel();}

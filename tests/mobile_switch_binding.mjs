@@ -16,7 +16,8 @@ function fixture(){
   return runInNewContext(`
     let active='a',activeTitle='A',selected='a',selection,selectionTimer,
       mediaEpoch=1,nextMediaEpoch=1,captureEpoch=11,frames={},acquireTimeouts=0,
-      recoveryView=false,requested=false,frame={},attempt,control,rendered,fragments,viewportReport;
+      recoveryView=false,requested=false,frame={},attempt,control,rendered,fragments,viewportReport,
+      viewOnly=false,draftSession='';
     const versioned=true,choices=[{id:'a',label:'A'},{id:'b',label:'B'},{id:'c',label:'C'}];
     function resetBinding(){captureEpoch=0;frame=null}
     function retireMedia(){frames=null;resetBinding()}
@@ -32,6 +33,7 @@ function fixture(){
     sent,updates,opened,
     $:()=>element,page:element,crypto:{randomUUID:()=>String(sent.length)},command:m=>sent.push(m),
     catalog:{update:(_,id,title)=>updates.push([id,title])},
+    keyboardUI:{targetDraft(){}},
     setTimeout(){},clearTimeout(){},setLease(){},takeMove(){},clearFocusNotice(){},
     frameReady:()=>false,note(){},requestList(){},stopRecovery(){},close(){}
   });

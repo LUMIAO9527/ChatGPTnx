@@ -12,13 +12,16 @@ use std::time::Duration;
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 const ORIGIN: &str = "https://relay.example.com";
 const ORIGIN_HOST: &str = "relay.example.com";
-const ASSET_FILES: [&str; 13] = [
+const ASSET_FILES: [&str; 16] = [
     "index.html",
     "app.js",
     "relay.js",
     "tokens.css",
     "control.js",
     "keyboard.js",
+    "icons.js",
+    "shortcuts.js",
+    "files.js",
     "notifications.js",
     "media.js",
     "window.js",
@@ -724,14 +727,17 @@ fn public_assets_keep_the_reviewed_previous_generation_without_a_slot() {
         let folder = config.public_path.parent().unwrap();
         let previous = folder.join("previous-public");
         copy_assets(&previous);
-        fs::remove_file(previous.join("media.js")).unwrap();
+        let added = ["media.js", "icons.js", "shortcuts.js", "files.js"];
+        for name in added {
+            fs::remove_file(previous.join(name)).unwrap();
+        }
         let file = previous.join("app.js");
         let mut app = fs::read(&file).unwrap();
         app.extend_from_slice(b"\n// Prior generation fixture.\n");
         fs::write(&file, app).unwrap();
         let raw: Vec<_> = ASSET_FILES
             .iter()
-            .filter(|name| **name != "media.js")
+            .filter(|name| !added.contains(name))
             .map(|name| (*name, fs::read(previous.join(name)).unwrap()))
             .collect();
         let entries: Vec<_> = raw

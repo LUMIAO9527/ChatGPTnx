@@ -1055,6 +1055,7 @@ mod relay {
         let mut desktop = FixtureDesktop::default();
         let mut fresh = env("NX_FIXTURE_FRESH") == "1";
         let mut connected = false;
+        let mut rescanned = false;
         for _ in 0..180 {
             let Ok(mut wire) = LoopbackWire::connect(addr, &origin) else {
                 std::thread::sleep(Duration::from_millis(100));
@@ -1093,8 +1094,11 @@ mod relay {
                 if let Some(row) = state.pending(101).as_array().unwrap().first() {
                     assert!(state.decide(row.str_at("id").unwrap(), true, true, 101));
                 }
-                if let Some(reason) = rescan.as_deref().filter(|_| root.join("rescan").is_file()) {
-                    fs::remove_file(root.join("rescan")).unwrap();
+                if let Some(reason) = rescan
+                    .as_deref()
+                    .filter(|_| !rescanned && root.join("rescan").is_file())
+                {
+                    rescanned = true;
                     if reason != "active" {
                         revoke_fixture_device(&mut state);
                         let old = encode(&[31; 16]);
@@ -1138,15 +1142,17 @@ mod relay {
         println!("fixture-origin {origin}");
         println!("fixture-ticket {ticket}");
         let end = Instant::now() + Duration::from_secs(60);
+        let mut rescanned = false;
         while Instant::now() < end {
-            if root.join("rescan").is_file() {
-                fs::remove_file(root.join("rescan")).unwrap();
+            if !rescanned && root.join("rescan").is_file() {
+                rescanned = true;
                 revoke_fixture_device(&mut state);
                 let next = state.issue(Mode::Wifi, &origin, None, 101).unwrap();
                 println!("fixture-rescan {next}");
             }
             match listener.accept() {
                 Ok((mut stream, peer)) => {
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_millis(500)))
                         .unwrap();

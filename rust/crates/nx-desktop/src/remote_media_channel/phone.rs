@@ -255,6 +255,69 @@ pub(super) fn phone_button(value: Option<&str>) -> io::Result<u8> {
     }
 }
 
+fn phone_chord(value: &str) -> Option<Vec<u16>> {
+    let mut parts = value.rsplit('+');
+    let key = parts.next()?;
+    let key_code = match key {
+        "Enter" => 13,
+        "Esc" => 27,
+        "Tab" => 9,
+        "Backspace" => 8,
+        "Delete" => 46,
+        "Space" => 32,
+        "Home" => 36,
+        "End" => 35,
+        "PageUp" => 33,
+        "PageDown" => 34,
+        "ArrowLeft" => 37,
+        "ArrowUp" => 38,
+        "ArrowRight" => 39,
+        "ArrowDown" => 40,
+        _ => match key.as_bytes() {
+            [letter @ (b'A'..=b'Z' | b'0'..=b'9')] => u16::from(*letter),
+            [b'F', digit @ b'1'..=b'9'] => 111 + u16::from(*digit - b'0'),
+            [b'F', b'1', digit @ b'0'..=b'2'] => 121 + u16::from(*digit - b'0'),
+            _ => return None,
+        },
+    };
+    let mut chord = Vec::with_capacity(5);
+    chord.push(key_code);
+    let mut previous = 4;
+    for part in parts {
+        let (order, code) = match part {
+            "Ctrl" => (0, 17),
+            "Alt" => (1, 18),
+            "Shift" => (2, 16),
+            "Win" => (3, 0x5b),
+            _ => return None,
+        };
+        if order >= previous {
+            return None;
+        }
+        previous = order;
+        chord.push(code);
+    }
+    chord.reverse();
+    Some(chord)
+}
+
+#[test]
+fn phone_chords_are_bounded_and_canonical() {
+    assert_eq!(phone_chord("Ctrl+Shift+P"), Some(vec![17, 16, 80]));
+    assert_eq!(phone_chord("Alt+Win+F12"), Some(vec![18, 0x5b, 123]));
+    assert_eq!(phone_chord("Alt+Tab"), Some(vec![18, 9]));
+    for invalid in [
+        "Ctrl+Ctrl+P",
+        "Shift+Ctrl+P",
+        "Ctrl+",
+        "Ctrl+Shift",
+        "F13",
+        "Ctrl+VK_01",
+    ] {
+        assert_eq!(phone_chord(invalid), None);
+    }
+}
+
 pub(super) fn phone_events(value: &Json) -> io::Result<Vec<Event>> {
     let invalid = ErrorKind::InvalidData;
     let coordinate = |name| {
@@ -309,30 +372,7 @@ pub(super) fn phone_events(value: &Json) -> io::Result<Vec<Event>> {
             _ => return Err(invalid.into()),
         })),
         "key" => {
-            let chord: &[u16] = match value.str_at("value").ok_or(invalid)? {
-                "Enter" => &[13],
-                "Esc" => &[27],
-                "Tab" => &[9],
-                "Backspace" => &[8],
-                "Delete" => &[46],
-                "Home" => &[36],
-                "End" => &[35],
-                "PageUp" => &[33],
-                "PageDown" => &[34],
-                "ArrowLeft" => &[37],
-                "ArrowUp" => &[38],
-                "ArrowRight" => &[39],
-                "ArrowDown" => &[40],
-                "Alt+Tab" => &[18, 9],
-                "Ctrl+C" => &[17, 67],
-                "Ctrl+V" => &[17, 86],
-                "Ctrl+Z" => &[17, 90],
-                "Ctrl+Y" => &[17, 89],
-                "Ctrl+A" => &[17, 65],
-                "Ctrl+S" => &[17, 83],
-                "Ctrl+X" => &[17, 88],
-                _ => return Err(invalid.into()),
-            };
+            let chord = phone_chord(value.str_at("value").ok_or(invalid)?).ok_or(invalid)?;
             events.extend(chord.iter().map(|key| Event::Down(Held::Key(*key))));
             events.extend(chord.iter().rev().map(|key| Event::Up(Held::Key(*key))));
         }

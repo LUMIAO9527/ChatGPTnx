@@ -111,10 +111,9 @@ def main():
             const claim=commands.find(m=>m.type==='acquire');
             deliver({...claim,type:'acquired',state:'CONTROLLING',revision:1,leaseId:'fixture',inputAck:'lease-v1'});
         }''')
-        page.locator('[aria-controls=overlaySheet]:visible').first.tap()
         expect(page.locator('#qualityStatus')).to_be_visible()
         page.locator('#qualityPreset').select_option('hd')
-        page.locator('#mDirect').tap()
+        page.locator('#touchMode').tap()
         expect(page.locator('#overlaySheet')).to_be_hidden()
         box = page.locator('#pad').bounding_box()
         x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2

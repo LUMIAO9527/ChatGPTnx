@@ -23,6 +23,9 @@ function loadAssets(folder, reviewed, pin) {
       'tokens.css',
       'control.js',
       'keyboard.js',
+      'icons.js',
+      'shortcuts.js',
+      'files.js',
       'notifications.js',
       'window.js',
       'media.js',
@@ -35,7 +38,11 @@ function loadAssets(folder, reviewed, pin) {
       catch { return [n, Buffer.alloc(0)]; }
     }),
   );
-  if (!reviewed && !existsSync(join(folder, 'media.js'))) assets.delete('media.js');
+  if (!reviewed) {
+    for (const name of ['media.js', 'icons.js', 'shortcuts.js', 'files.js']) {
+      if (!existsSync(join(folder, name))) assets.delete(name);
+    }
+  }
   // Match the reviewed source pin in src/nx/remote_assets.py, before
   // generating versioned URLs or SRI from the local copy.
   const source = createHash('sha256');
@@ -43,7 +50,7 @@ function loadAssets(folder, reviewed, pin) {
     const bytes = assets.get(name).toString('latin1').replaceAll('\r\n', '\n');
     source.update(name + '\0').update(bytes, 'latin1').update('\0');
   }
-  const complete = reviewed ? source.digest('hex') === '773792fd242c6d77f2417d602a4489ca57fb756d91ec32d7ddfdc162bb2982ca' : source.digest('hex') === pin;
+  const complete = reviewed ? source.digest('hex') === 'aaa6e2057f5050ad7fea90380e1b77ca5093d2b6c395980bf8d90b2ced39c182' : source.digest('hex') === pin;
   // One digest per asset generation. The page asks for `?v=` and gets its own
   // build injected here, so a phone cannot keep executing stale modules.
   const version = createHash('sha256')
