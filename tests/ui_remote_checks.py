@@ -33,8 +33,19 @@ def connection_checks(engine, palette, material='glass'):
 
     def on(route):
         page.wait_for_selector(f'.sheet[data-page="{route}"]')
-        if route.startswith('connection') and route != 'connection-guide':
-            page.wait_for_selector(f'.sheet[data-page="{route}"] .connection-page')
+        if route.startswith('connection'):
+            content = page.locator(f'.sheet[data-page="{route}"] .connection-page')
+            content.wait_for()
+            assert content.evaluate("""content => {
+                const cards = [...content.querySelectorAll('article')];
+                const reference = getComputedStyle(document.querySelector('#home .current-card'));
+                return cards.length > 0 && reference.boxShadow.includes('1px inset') && cards.every(card => {
+                    const style = getComputedStyle(card);
+                    return style.backgroundColor === reference.backgroundColor
+                        && style.boxShadow === reference.boxShadow
+                        && style.borderRadius === reference.borderRadius;
+                });
+            }""")
 
     def check_power(enabled):
         value = str(enabled).lower()
@@ -125,6 +136,9 @@ def connection_checks(engine, palette, material='glass'):
     capture('03-connection-settings')
     page.click('.connection-lanes [data-action=connection-relay]')
     on('connection-relay')
+    disclosure = page.get_by_role('button', name='部署说明')
+    steps = page.locator('#relay-deployment-steps')
+    assert disclosure.get_attribute('aria-expanded') == 'false' and not steps.is_visible()
     page.click('[data-value=custom]')
     field = page.locator('[data-connection=url]')
     field.fill('https://relay.example.com')
@@ -132,10 +146,26 @@ def connection_checks(engine, palette, material='glass'):
     assert field.input_value() == 'https://relay.example.com'
     test.click()
     page.get_by_text('中继连接正常', exact=True).wait_for()
-    page.click('[data-action=connection-guide]')
-    on('connection-guide')
-    back.click()
+    disclosure.focus()
+    page.keyboard.press('Enter')
+    assert disclosure.get_attribute('aria-expanded') == 'true'
+    assert disclosure.evaluate('button => button === document.activeElement')
     on('connection-relay')
+    assert steps.locator('li').count() == 3
+    assert steps.locator('code').all_text_contents() == [
+        'sudo sh tools/nx-relay/install.sh https://relay.example.com',
+        'sudo systemctl kill --kill-whom=main --signal=HUP nx-relay',
+        'curl -fsS http://127.0.0.1:18767/healthz',
+    ]
+    steps.locator('code').last.scroll_into_view_if_needed()
+    assert steps.locator('code').last.evaluate("""code => {
+        const body = code.closest('.sheet-body').getBoundingClientRect();
+        const command = code.getBoundingClientRect();
+        return command.top >= body.top && command.bottom <= body.bottom;
+    }""")
+    capture('04-relay-deployment', full_form=True)
+    disclosure.click()
+    assert disclosure.get_attribute('aria-expanded') == 'false' and not steps.is_visible()
     assert field.input_value() == 'https://relay.example.com'
     save.click()
     on('connection')
@@ -652,8 +682,11 @@ CASES = [
     ('remote/optical-card-and-power', 'open=remote&case=remote-pairing&private=manual', r'''async () => {
       const card=document.querySelector('.remote-qr-card'), style=getComputedStyle(card);
       const scan=card.querySelector('.remote-qr-slot');
+      const slotStyle=getComputedStyle(scan);
       return !!scan && getComputedStyle(scan).backgroundColor==='rgb(255, 255, 255)'
         && style.backgroundColor!==getComputedStyle(scan).backgroundColor && style.boxShadow.includes('inset')
+        && parseFloat(slotStyle.borderRadius)>0
+        && parseFloat(slotStyle.borderRadius)+parseFloat(style.paddingTop)===parseFloat(style.borderRadius)
         && !document.querySelector('.remote-qr-badge,.remote-desktop,.remote-session')
         && !card.querySelector('[data-remote-seconds]') && !!document.querySelector('.remote-qr-meta [data-remote-seconds]')
         && document.querySelector('.remote-power').getAttribute('aria-pressed')==='true';

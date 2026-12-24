@@ -3,14 +3,14 @@
   --bg: rgb(247 249 253 / .64); --surface-tint: #fff; --surface-opacity: .23;
   --surface-2: rgb(207 214 227 / .25); --line: rgb(81 96 119 / .16);
   --muted: #2b3747; --glass-edge: rgb(255 255 255 / .77);
-  --surface-edge: rgb(62 77 102 / .22); --surface-floating: #f8faff;
+  --surface-edge: rgb(62 77 102 / .27); --surface-floating: #f8faff;
   --shadow-window: 0 22px 65px rgb(17 31 53 / .18), 0 2px 10px rgb(17 31 53 / .08);
 }
 :root[data-material="glass"][data-appearance="dark"] {
   --bg: rgb(22 27 35 / .61); --surface-tint: rgb(95 108 127); --surface-opacity: .19;
   --surface-2: rgb(121 140 170 / .18); --line: rgb(213 226 248 / .12);
   --muted: #e0e8f4; --ink: #f5f7fc; --glass-edge: rgb(226 237 255 / .23);
-  --surface-edge: rgb(221 234 255 / .20); --surface-floating: #232a37;
+  --surface-edge: rgb(221 234 255 / .24); --surface-floating: #232a37;
   --shadow-window: 0 22px 65px rgb(0 0 0 / .38), 0 2px 10px rgb(0 0 0 / .15);
 }
 :root[data-material="glass"] body.live { background: transparent; }

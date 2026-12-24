@@ -39,7 +39,7 @@ for (const name of [...assets.keys()].sort()) {
   const bytes = assets.get(name).toString('latin1').replaceAll('\r\n', '\n');
   source.update(name + '\0').update(bytes, 'latin1').update('\0');
 }
-const complete = source.digest('hex') === '500e347b6e618ced7f3deaf75628e3154ce58a240149171331de5c3cfdf9fb6a';
+const complete = source.digest('hex') === '7665b454a013c97e460fd45ab80b0f6f0a385b4d090ef12fc88f4f029bfca60d';
 // One digest per asset generation. The page asks for `?v=` and gets its own
 // build injected here, so a phone cannot keep executing stale modules.
 const version = createHash('sha256')

@@ -26,6 +26,7 @@
   --line-tight: 1.2; --line-normal: 1.5; --line-relaxed: 1.8;
   --avatar-size: 40px; --avatar-list-size: 36px; --avatar-small-size: 34px;
   --height-row:42px; --row-gap:8px; --height-compact:24px; --height-small: 28px; --height-icon: 32px; --height-control: 36px;
+  --radius-row:calc(var(--height-row) * var(--control-radius-ratio));
   --height-form-row:36px; --height-inline-field:28px;
   --compact-stack-gap:var(--space-2);
   --status-height:var(--height-action); --toast-gap-above-actions:12px; --toast-bottom-overlay:16px;
@@ -36,8 +37,9 @@
   --surface-field: color-mix(in srgb, var(--bg) 72%, var(--surface-2));
   --surface-floating: #fafafa;
   --surface-edge: color-mix(in srgb, var(--ink) 13%, transparent);
-  --surface-stroke: 1px solid var(--surface-edge);
-  --surface-rim: inset 0 0 0 1px var(--surface-edge);
+  --surface-edge-width: 1px;
+  --surface-stroke: var(--surface-edge-width) solid var(--surface-edge);
+  --surface-rim: inset 0 0 0 var(--surface-edge-width) var(--surface-edge);
   --surface-hover-opacity: .07; --surface-active-opacity: .13;
   --surface-hover: color-mix(in srgb, var(--ink) calc(var(--surface-hover-opacity) * 100%), var(--surface));
   --surface-active: color-mix(in srgb, var(--ink) calc(var(--surface-active-opacity) * 100%), var(--surface));

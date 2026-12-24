@@ -83,14 +83,9 @@ def qr_image(value):
     pixels = memoryview(bitmap)
     data = io.BytesIO()
     with Image.frombytes('L', (pixels.shape[1], pixels.shape[0]), bytes(pixels)) as image:
-        # The pairing card supplies one clean white quiet zone; keep the PNG
-        # itself borderless so the slot does not stack a second white margin.
-        mask = image.point(lambda pixel: 255 if pixel < 128 else 0)
-        bounds = mask.getbbox()
-        mask.close()
-        if not bounds:
+        # Keep the generator's four-module quiet zone inside the white slot.
+        if image.getextrema()[0] >= 128:
             raise ValueError('empty qr image')
-        image = image.crop(bounds)
         image.save(data, format='PNG')
     return 'data:image/png;base64,' + base64.b64encode(data.getvalue()).decode('ascii')
 

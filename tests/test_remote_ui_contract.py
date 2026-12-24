@@ -61,9 +61,12 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         css = (ROOT / 'src/ui/remote.css').read_text(encoding='utf-8')
         card = css.split('.remote-qr-card {', 1)[1].split('}', 1)[0]
         slot = css.split('.remote-qr-slot {', 1)[1].split('}', 1)[0]
+        view = (ROOT / 'src/ui/views/remote.js').read_text(encoding='utf-8')
         self.assertIn('--remote-qr-size: 176px', css)
-        for marker in ('var(--remote-qr-size)', 'padding: 12px', 'var(--surface-rim)', 'var(--surface)'):
+        for marker in ('var(--remote-qr-size)', '--qr-inset:var(--space-6)', 'padding:var(--qr-inset)'):
             self.assertIn(marker, card)
+        self.assertEqual(view.count('class="remote-qr-card surface-card'), 2)
+        self.assertIn('border-radius:calc(var(--surface-radius) - var(--qr-inset))', slot)
         self.assertIn('background: var(--remote-qr-bg)', slot)
         self.assertIn('--remote-qr-bg: #ffffff', css)
         self.assertNotIn('border:', card)
@@ -94,7 +97,7 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         for marker in ("r.phase==='queued'", '暂无可用接力账号', "['switching','resuming','queued','waiting_account']"):
             self.assertIn(marker, app)
 
-    def test_pairing_qr_image_is_borderless_and_decodes(self):
+    def test_pairing_qr_image_has_four_module_quiet_zone_and_decodes(self):
         import base64
         import io
         from PIL import Image
@@ -109,7 +112,9 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         pixels = gray.load()
         xs = [x for y in range(height) for x in range(width) if pixels[x, y] < 128]
         ys = [y for y in range(height) for x in range(width) if pixels[x, y] < 128]
-        self.assertEqual((min(xs), min(ys), max(xs), max(ys)), (0, 0, width - 1, height - 1))
+        quiet_zone = 4 * 12
+        self.assertEqual((min(xs), min(ys), max(xs), max(ys)),
+                         (quiet_zone, quiet_zone, width - quiet_zone - 1, height - quiet_zone - 1))
         self.assertEqual(zxingcpp.read_barcodes(gray)[0].text, url)
 
     def test_pairing_qr_image_rejects_all_white_bitmap(self):

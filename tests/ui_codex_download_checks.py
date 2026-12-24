@@ -171,14 +171,15 @@ def main(browser, output, screenshots):
               const menu=document.querySelector('.login-browser-menu');
               const a=getComputedStyle(card), b=getComputedStyle(button), m=getComputedStyle(menu);
               return {
-                card: [a.outlineWidth, a.outlineColor],
+                card: a.boxShadow,
                 button: [b.borderTopWidth, b.borderTopColor],
                 menu: [m.borderTopWidth, m.borderTopColor],
               };
             }""")
             record(palette + '/codex-missing/card-button-and-menu-edges',
-                   edges['card'][0] == '1px' and edges['card'] == edges['button'] == edges['menu']
-                   and edges['card'][1] != 'rgba(0, 0, 0, 0)', edges)
+                   edges['button'] == edges['menu'] and edges['button'][0] == '1px'
+                   and edges['button'][1] != 'rgba(0, 0, 0, 0)'
+                   and edges['card'] == f"{edges['button'][1]} 0px 0px 0px 1px inset", edges)
             page.keyboard.press('Escape')
             page.locator('[data-action=start-add]').click()
             page.wait_for_function("NXDemo.state().add_state?.phase === 'login'")

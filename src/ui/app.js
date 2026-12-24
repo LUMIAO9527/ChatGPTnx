@@ -609,8 +609,7 @@
     ui.page=page;ui.email=target;
     if(page!=='quota-overview'){ui.providerForm=false;ui.providerConfirm=null;}
     if(page==='usage'&&ui.scope!=='all')void loadProviderSavings(ui.scope);
-    ui.connectionForm=saved?.connectionForm||
-      (Object.hasOwn(NXConnection.titles,page)&&page!=='connection-guide'?{page}:null);
+    ui.connectionForm=saved?.connectionForm||(Object.hasOwn(NXConnection.titles,page)?{page}:null);
     home.inert=true;sheet.hidden=false;
     setSize('workspace');renderSheet(false);
     if(saved){restoreScroll(sheet,saved.scroll);restoreFocus(sheet,saved.focus);}
@@ -845,7 +844,6 @@
       case 'connection':
       case 'connection-private':
       case 'connection-relay':
-      case 'connection-guide':
         ({title,body,foot}=NXConnection.view(ui.page,ui.connectionForm));break;
       case 'remote':
         ({title,body,cls,headActions,backAction}=window.NXRemote.view());break;
@@ -1456,8 +1454,7 @@
       case 'feedback-details':{clearNotification();break;}
       case 'connection':
       case 'connection-private':
-      case 'connection-relay':
-      case 'connection-guide':show(b.dataset.action);break;
+      case 'connection-relay':show(b.dataset.action);break;
       case 'connection-action':{
         const form=ui.connectionForm;
         await NXConnection.act(form,val,{api,copy:remoteContext().copy,
@@ -1831,7 +1828,7 @@
       case 'error':if(data.last_error?.id)await run('dismiss_error',data.last_error.id);else {clearNotification();render();}break;
     }} catch(error){if(navigation.current(ticket))notifyFailure(error);}
   });
-  app.addEventListener('compositionstart',event=>{if(event.target.matches('.field,.remote-field[data-connection]'))composingField=event.target;});
+  app.addEventListener('compositionstart',event=>{if(event.target.matches('.field'))composingField=event.target;});
   app.addEventListener('compositionend',()=>{composingField=null;if(deferredSheet){deferredSheet=false;renderSheet();}});
   if(config.demo||window.chrome?.webview)app.addEventListener('paste',event=>{
     if(!credentialPages.has(ui.page)||!ui.binding||ui.binding.busy||ui.binding.pending||event.target.closest?.('input,textarea'))return;
