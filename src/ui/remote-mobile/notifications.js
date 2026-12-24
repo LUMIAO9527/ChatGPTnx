@@ -67,6 +67,13 @@
   phrases('接续设置失败', 'resume_readback_mismatch');
   phrases('剪贴板为空', '剪贴板里没有文字', '没有可复制的内容');
   phrases('文件选择失败', 'file_dialog_unavailable');
+  phrases('未找到 Codex CLI', 'codex_missing');
+  phrases('无法打开登录窗口', 'browser', 'browser_launch_failed', 'browser_open_failed',
+    'open_login_browser_failed', 'login_window_failed');
+  phrases('登录目录不可用', 'isolated_root');
+  phrases('登录地址无效', 'invalid_url');
+  phrases('登录进程不可用', 'login_process');
+  phrases('登录未完成', 'login_start', 'login_failed');
   phrases('重登其他账号', 'identity_mismatch', '登录的账号与目标账号不一致');
   phrases('需要重新配对', 'pair_expired', 'pair_invalid');
   phrases('请允许麦克风', 'not-allowed');

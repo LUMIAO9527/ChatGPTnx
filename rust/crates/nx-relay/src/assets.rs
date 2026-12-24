@@ -20,7 +20,7 @@ pub const NAMES: [&str; 12] = [
 
 /// Reviewed source pin shared with the desktop asset loader. It is never
 /// refreshed from deployment files at startup.
-pub const SOURCE_SHA256: &str = "5ec473f3e76a4edbbc217e0257fbbb8b03678a88db68e46df4f1e73f86b638e0";
+pub const SOURCE_SHA256: &str = "6ce8d1f3d3228e4d734212cd4acca316c069f737348dfd1b6bed11e39af36044";
 
 fn sorted_names() -> Vec<&'static str> {
     let mut names = NAMES.to_vec();

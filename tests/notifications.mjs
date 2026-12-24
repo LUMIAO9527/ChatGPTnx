@@ -45,3 +45,26 @@ test('native switch messages retain the same approved wording on the web',()=>{
   assert.equal(failure({code:'lock_busy',error:'账号正在使用，请稍后重试'}),'操作进行中');
   assert.equal(failure({code:'switch_rejected'}),'切换失败');
 });
+
+test('codex and login window failures map to specific Chinese notices',()=>{
+  for(const [code,text] of [
+    ['codex_missing','未找到 Codex CLI'],
+    ['browser','无法打开登录窗口'],
+    ['browser_launch_failed','无法打开登录窗口'],
+    ['browser_open_failed','无法打开登录窗口'],
+    ['open_login_browser_failed','无法打开登录窗口'],
+    ['login_window_failed','无法打开登录窗口'],
+    ['isolated_root','登录目录不可用'],
+    ['invalid_url','登录地址无效'],
+    ['login_process','登录进程不可用'],
+    ['login_start','登录未完成'],
+    ['login_failed','登录未完成']
+  ]){
+    assert.equal(failure({error_code:code}),text);
+    assert.equal(failure({error:code}),text);
+    assert.equal(failure(new Error(code)),text);
+    assert.notEqual(failure({error_code:code}),'操作失败');
+    assert.ok(!failure({error_code:code}).toLowerCase().includes(code));
+  }
+  assert.equal(failure({ok:false,error:'未找到原生 codex.exe',error_code:'codex_missing'}),'未找到 Codex CLI');
+});

@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
@@ -610,34 +610,248 @@ impl ProcessPort for FakeProcess {
 
 /// Real Windows process implementation used by native login wiring.
 ///
-/// It only launches `codex.exe` directly (never a shell or `.cmd` shim) and
-/// opens browser URLs through the OS association or a private browser
-/// profile. Lifecycle/tray observation for other methods arrives later.
+/// It only launches a native `codex.exe` directly (never a shell or `.cmd`
+/// shim); npm-installed shims are resolved to the native binary beside them.
+/// Browser URLs open through the OS association or a private browser profile.
+/// Lifecycle/tray observation for other methods arrives later.
 pub struct NativeProcess;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CodexArch {
+    X64,
+    Arm64,
+}
+
+impl CodexArch {
+    fn current() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        {
+            Self::Arm64
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            Self::X64
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::X64 => Self::Arm64,
+            Self::Arm64 => Self::X64,
+        }
+    }
+
+    fn package(self) -> &'static str {
+        match self {
+            Self::X64 => "codex-win32-x64",
+            Self::Arm64 => "codex-win32-arm64",
+        }
+    }
+
+    fn target(self) -> &'static str {
+        match self {
+            Self::X64 => "x86_64-pc-windows-msvc",
+            Self::Arm64 => "aarch64-pc-windows-msvc",
+        }
+    }
+}
+
 fn locate_codex_on_path() -> Result<PathBuf, PortError> {
-    let Some(path) = std::env::var_os("PATH") else {
-        return Err(PortError::Invalid(
-            "未找到原生 codex.exe（不支持 .cmd 回退）".to_owned(),
-        ));
+    locate_codex_in_path(std::env::var_os("PATH").as_deref(), CodexArch::current())
+}
+
+fn locate_codex_in_path(path: Option<&OsStr>, arch: CodexArch) -> Result<PathBuf, PortError> {
+    let Some(path) = path else {
+        return Err(PortError::Invalid("未找到原生 codex.exe".to_owned()));
     };
-    let mut saw_cmd = false;
-    for directory in std::env::split_paths(&path) {
+    let directories: Vec<PathBuf> = std::env::split_paths(path).collect();
+    // A native executable directly on PATH always beats any npm shim.
+    for directory in &directories {
         let candidate = directory.join("codex.exe");
         if candidate.is_file() {
             return Ok(candidate);
         }
-        let shim = directory.join("codex.cmd");
-        if shim.is_file() {
-            saw_cmd = true;
+    }
+    let mut saw_shim = false;
+    for directory in &directories {
+        for name in ["codex.cmd", "codex.ps1"] {
+            let shim = directory.join(name);
+            if shim.is_file() {
+                saw_shim = true;
+                if let Some(found) = locate_codex_from_shim(&shim, arch) {
+                    return Ok(found);
+                }
+            }
+        }
+        // npm's global bin directory can still hold the package when its
+        // shim is missing, renamed or linked from elsewhere.
+        let package = directory.join("node_modules").join("@openai").join("codex");
+        if let Some(found) = locate_npm_codex_in(&package, arch) {
+            return Ok(found);
         }
     }
-    let message = if saw_cmd {
+    let message = if saw_shim {
         "未找到原生 codex.exe（不支持 .cmd 回退）"
     } else {
         "未找到原生 codex.exe"
     };
     Err(PortError::Invalid(message.to_owned()))
+}
+
+/// Resolve the native binary referenced by an npm `codex.cmd` / `codex.ps1`
+/// shim. The shim is only read as text; nothing from it is passed to a shell.
+fn locate_codex_from_shim(shim: &Path, arch: CodexArch) -> Option<PathBuf> {
+    use std::io::Read;
+    let file = std::fs::File::open(shim).ok()?;
+    let mut bytes = Vec::new();
+    file.take(64 * 1024).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let directory = shim.parent()?;
+    for token in shim_tokens(&text) {
+        let Some(candidate) = resolve_shim_token(&token, directory) else {
+            continue;
+        };
+        let Some(name) = candidate.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("codex.exe") && candidate.is_file() {
+            return Some(candidate);
+        } else if name.eq_ignore_ascii_case("codex.js") && candidate.is_file() {
+            let package = candidate.parent()?.parent()?;
+            if let Some(found) = locate_npm_codex_in(package, arch) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn shim_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    for ch in text.chars() {
+        match quote {
+            Some(delimiter) => {
+                if ch == delimiter || ch == '\n' || ch == '\r' {
+                    if !current.is_empty() {
+                        tokens.push(std::mem::take(&mut current));
+                    }
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    if !current.is_empty() {
+                        tokens.push(std::mem::take(&mut current));
+                    }
+                    quote = Some(ch);
+                } else if ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')' | ',') {
+                    if !current.is_empty() {
+                        tokens.push(std::mem::take(&mut current));
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn replace_ascii_case_insensitive(text: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let needle = needle.as_bytes();
+    let mut output = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if index + needle.len() <= bytes.len()
+            && bytes[index..index + needle.len()]
+                .iter()
+                .zip(needle)
+                .all(|(left, right)| left.eq_ignore_ascii_case(right))
+        {
+            output.push_str(replacement);
+            index += needle.len();
+        } else {
+            let ch = text[index..].chars().next().expect("valid UTF-8 boundary");
+            output.push(ch);
+            index += ch.len_utf8();
+        }
+    }
+    output
+}
+
+fn resolve_shim_token(token: &str, directory: &Path) -> Option<PathBuf> {
+    let mut text = token.trim().to_owned();
+    if text.is_empty() {
+        return None;
+    }
+    let base = directory.to_string_lossy().into_owned();
+    let base_with_separator = format!("{base}{}", std::path::MAIN_SEPARATOR);
+    for (marker, replacement) in [
+        ("%~dp0", base_with_separator.as_str()),
+        ("%dp0%", base.as_str()),
+        ("${basedir}", base.as_str()),
+        ("$basedir", base.as_str()),
+        ("${PSScriptRoot}", base.as_str()),
+        ("$PSScriptRoot", base.as_str()),
+    ] {
+        text = replace_ascii_case_insensitive(&text, marker, replacement);
+    }
+    if text.is_empty() || text.contains('%') || text.starts_with('$') {
+        return None;
+    }
+    let normalized = if std::path::MAIN_SEPARATOR == '\\' {
+        text.replace('/', "\\")
+    } else {
+        text.replace('\\', "/")
+    };
+    let mut path = PathBuf::from(normalized);
+    if !path.is_absolute() {
+        path = directory.join(path);
+    }
+    Some(path)
+}
+
+fn locate_npm_codex_in(package: &Path, arch: CodexArch) -> Option<PathBuf> {
+    let nested = package.join("node_modules").join("@openai");
+    let sibling = package.parent()?;
+    for candidate_arch in [arch, arch.other()] {
+        let platform = candidate_arch.package();
+        let target = candidate_arch.target();
+        let candidates = [
+            nested
+                .join(platform)
+                .join("vendor")
+                .join(target)
+                .join("bin")
+                .join("codex.exe"),
+            package
+                .join("vendor")
+                .join(target)
+                .join("bin")
+                .join("codex.exe"),
+            sibling
+                .join(platform)
+                .join("vendor")
+                .join(target)
+                .join("bin")
+                .join("codex.exe"),
+        ];
+        if let Some(found) = candidates.into_iter().find(|path| path.is_file()) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -1755,5 +1969,172 @@ impl Ports {
 impl Default for Ports {
     fn default() -> Self {
         Self::headless()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+
+    struct CodexPathFixture(PathBuf);
+
+    impl CodexPathFixture {
+        fn new() -> Self {
+            let root =
+                std::env::temp_dir().join(format!("nx-codex-locate-{}", nx_vault::random_hex(8)));
+            fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+
+        fn dir(&self, name: &str) -> PathBuf {
+            let directory = self.0.join(name);
+            fs::create_dir_all(&directory).unwrap();
+            directory
+        }
+    }
+
+    impl Drop for CodexPathFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_file(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, b"fixture").unwrap();
+    }
+
+    fn write_shim(path: &Path, text: &str) {
+        fs::write(path, text).unwrap();
+    }
+
+    fn add_native_package(prefix: &Path, arch: CodexArch) -> PathBuf {
+        let executable = prefix
+            .join("node_modules")
+            .join("@openai")
+            .join("codex")
+            .join("node_modules")
+            .join("@openai")
+            .join(arch.package())
+            .join("vendor")
+            .join(arch.target())
+            .join("bin")
+            .join("codex.exe");
+        write_file(&executable);
+        executable
+    }
+
+    fn joined_path(directories: &[&Path]) -> OsString {
+        std::env::join_paths(directories.iter().copied()).unwrap()
+    }
+
+    #[test]
+    fn locate_codex_on_path_prefers_direct_exe_over_npm_shim() {
+        let fixture = CodexPathFixture::new();
+        let npm = fixture.dir("npm");
+        let direct = fixture.dir("direct");
+        write_shim(
+            &npm.join("codex.cmd"),
+            "@ECHO off\r\n\"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n",
+        );
+        let shimmed = add_native_package(&npm, CodexArch::X64);
+        assert!(shimmed.is_file());
+        let expected = direct.join("codex.exe");
+        write_file(&expected);
+
+        let path = joined_path(&[&npm, &direct]);
+        assert_eq!(
+            locate_codex_in_path(Some(&path), CodexArch::X64).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn locate_codex_on_path_resolves_cmd_shim_to_current_arch_native_exe() {
+        let fixture = CodexPathFixture::new();
+        let npm = fixture.dir("npm");
+        write_shim(
+            &npm.join("codex.cmd"),
+            "@ECHO off\r\n\"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n",
+        );
+        write_file(&npm.join("node_modules/@openai/codex/bin/codex.js"));
+        let arm64 = add_native_package(&npm, CodexArch::Arm64);
+        let x64 = add_native_package(&npm, CodexArch::X64);
+        assert_ne!(arm64, x64);
+        let path = joined_path(&[&npm]);
+
+        assert_eq!(
+            locate_codex_in_path(Some(&path), CodexArch::X64).unwrap(),
+            x64
+        );
+        assert_eq!(
+            locate_codex_in_path(Some(&path), CodexArch::Arm64).unwrap(),
+            arm64
+        );
+    }
+
+    #[test]
+    fn locate_codex_on_path_resolves_ps1_shim_and_npm_directory() {
+        let fixture = CodexPathFixture::new();
+        let ps1 = fixture.dir("ps1");
+        write_shim(
+            &ps1.join("codex.ps1"),
+            "$basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent\n\
+             & \"$basedir/node_modules/@openai/codex/bin/codex.js\" $args\n",
+        );
+        write_file(&ps1.join("node_modules/@openai/codex/bin/codex.js"));
+        let expected = add_native_package(&ps1, CodexArch::X64);
+        let path = joined_path(&[&ps1]);
+        assert_eq!(
+            locate_codex_in_path(Some(&path), CodexArch::X64).unwrap(),
+            expected
+        );
+
+        // The npm package beside a PATH directory resolves even without a shim.
+        let package_dir = fixture.dir("global");
+        let expected = add_native_package(&package_dir, CodexArch::X64);
+        let path = joined_path(&[&package_dir]);
+        assert_eq!(
+            locate_codex_in_path(Some(&path), CodexArch::X64).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn locate_codex_on_path_resolves_native_exe_referenced_by_shim() {
+        let fixture = CodexPathFixture::new();
+        let npm = fixture.dir("npm");
+        let expected = npm.join("vendor").join("codex.exe");
+        write_file(&expected);
+        write_shim(&npm.join("codex.cmd"), "\"%~dp0vendor\\codex.exe\" %*\r\n");
+
+        let path = joined_path(&[&npm]);
+        assert_eq!(
+            locate_codex_in_path(Some(&path), CodexArch::X64).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn locate_codex_on_path_reports_missing_native_exe_for_shim_only() {
+        let fixture = CodexPathFixture::new();
+        let npm = fixture.dir("npm");
+        write_shim(
+            &npm.join("codex.cmd"),
+            "@ECHO off\r\n\"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n",
+        );
+        write_file(&npm.join("node_modules/@openai/codex/bin/codex.js"));
+        let path = joined_path(&[&npm]);
+
+        let error = locate_codex_in_path(Some(&path), CodexArch::X64)
+            .expect_err("shim without a native binary must fail");
+        match error {
+            PortError::Invalid(message) => assert!(message.contains("codex.exe")),
+            other => panic!("expected invalid codex error, got {other:?}"),
+        }
     }
 }
