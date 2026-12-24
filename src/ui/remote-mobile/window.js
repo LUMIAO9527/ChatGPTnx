@@ -17,7 +17,8 @@ async function supported(videoConfig){
   }catch{return false}
 }
 async function capability(){
-  if(!relay||!isSecureContext||!window.VideoDecoder||!window.EncodedVideoChunk)return;
+  if(!relay||!isSecureContext||typeof window.VideoDecoder?.isConfigSupported!=='function'||
+    typeof window.EncodedVideoChunk!=='function')return;
   const baseline={...config,codec:baselineCodec,codedWidth:352,codedHeight:256};
   const hd={...config,codec:hdCodec,codedWidth:1280,codedHeight:720};
   const [v1,v2,vhd]=await Promise.all([supported(config),supported(baseline),supported(hd)]);
@@ -119,7 +120,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
   let acquireTimeouts=0;
   const page=$('#screen'),canvas=$('#plane canvas'),stop=$('#control'),refresh=$('#refresh');
   let closing,leaving=false,frames,frame,lease,seq=0,choices=[],active='',watch;
-  let versioned=false,mediaEpoch=0,captureEpoch=0,selection,selectionTimer,framePing,restoring=false;
+  let versioned=false,mediaEpoch=0,nextMediaEpoch=0,captureEpoch=0,selection,selectionTimer,framePing,restoring=false;
   let claimSerial=0,releasing=false;
   let reconnectTimer,recoverTarget='',failures=0,stableSince=0;
   function stopRecovery(){
@@ -206,7 +207,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     if(batch){lastMove=performance.now();transmit('move',null,batch.args)}
   }
   function inputLease(){
-    return !privateMode&&!suspended&&lease&&frameReady(frame)&&!screenLease?.paused?lease:null;
+    return !selection&&!privateMode&&!suspended&&lease&&frameReady(frame)&&!screenLease?.paused?lease:null;
   }
   function send(type,value,extras={},before){
     if(!inputLease())return;
@@ -271,7 +272,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
   const keyboardUI=keyboard(send,canType,note,capabilities),view=viewport(send,()=>takeMove()?.before,release,inputLease),reset=view.reset;
   const {close,openOptions}=tools(()=>view.cancel(),catalog.film,keyboardUI);
   function enableInput(enabled){
-    permitted=enabled=enabled&&!privateMode&&!suspended;
+    permitted=enabled=enabled&&!selection&&!privateMode&&!suspended;
     view.control(enabled);badge();capabilities();
     $('#voice').disabled=$('#keyboard').disabled=$('#shortcuts').disabled=!canType();
     $('#inputUpdate').hidden=!enabled||inputAck;
@@ -374,7 +375,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     recoveryView=false;attempt=null;claimControl(true);
   }
   function claimControl(explicit=false){
-    if(lease||releasing||privateMode||suspended||!frameReady(frame))return;
+    if(selection||lease||releasing||privateMode||suspended||!frameReady(frame))return;
     const proof=target||versioned?rendered:frame;
     if(!proof||(target&&(proof.targetId!==target.targetId||proof.epoch!==frame.epoch||
        proof.protection!==frame.protection||performance.now()-renderedAt>=2000)))return;
@@ -553,16 +554,27 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
   }
   function selectVersioned(id){
     const request={type:'selectTarget',windowId:id,request_id:crypto.randomUUID?.()??
-      crypto.getRandomValues(new Uint32Array(4)).join('-'),media_epoch:++mediaEpoch};
-    resetBinding();active=id;selection=request;
+      crypto.getRandomValues(new Uint32Array(4)).join('-'),media_epoch:++nextMediaEpoch};
+    clearTimeout(selectionTimer);
+    selection=request;
+    setLease(null);takeMove();
+    attempt=null;requested=false;
+    clearFocusNotice();
     let tries=0;
     function retry(){
       if(selection!==request)return;
-      if(++tries>4){retireMedia();scheduleMedia();return}
+      if(++tries>4){note('仍在等待所选窗口，可以重新选择');return}
       command(request);
       selectionTimer=setTimeout(retry,Math.min(4000,500*2**(tries-1)));
     }
     retry();
+  }
+  function commitSelection(){
+    if(!selection)return;
+    const request=selection;
+    selection=null;clearTimeout(selectionTimer);
+    resetBinding();
+    active=request.windowId;mediaEpoch=request.media_epoch;
   }
   function present(meta,rtc,image){
     if(!active||masked||!accepts(meta)||meta.protection<control?.protection)return;
@@ -603,7 +615,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
   function open(){
     if(closing||leaving||page.hidden||!selected||frames||restoring||protectedMedia||privateMode||suspended)return;
     active=selected;stop.disabled=false;catalog.update(choices,active);$('#hint').textContent='正在连接画面…';
-    if(versioned)++mediaEpoch;
+    if(versioned)mediaEpoch=++nextMediaEpoch;
     const selectedOffer=offer;
     followId=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
     const ws=frames=socket('frames',{...selectedOffer,paintOrder:relay||versioned?'control-v1':undefined,frameBinding,follow:'picker-v1',followId,pointer:'overlay-v1',cursor:relay?'cursor-v1':undefined,windowId:active,rtc:!versioned&&window.RTCPeerConnection?'rtc-v1':undefined,...mediaVersion()});
@@ -672,7 +684,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
         const len=new DataView(e.data).getUint32(0);
         const meta=JSON.parse(new TextDecoder().decode(new Uint8Array(e.data,4,len)));
         if(versioned){
-          if(!valid(meta)||!Number.isSafeInteger(meta.epoch)||meta.epoch<1)return;
+          if(!Number.isSafeInteger(meta.epoch)||meta.epoch<1)return;
+          // The new capture and its receipt can arrive on different carriers.
+          if(selection&&meta.media_epoch===selection.media_epoch)commitSelection();
+          if(!valid(meta))return;
           if(meta.epoch>captureEpoch){
             resetBinding();captureEpoch=meta.epoch;
           }
@@ -702,7 +717,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     if(picking&&!matchMedia('(prefers-reduced-motion: reduce)').matches)
       $('#keys').animate([{transform:'translateY(5px)',opacity:.55},{transform:'none',opacity:1}],
         {duration:130,easing:'ease-out'});
-    if(id===active&&frames)return;
+    if(id===active&&frames&&!selection)return;
     acquireTimeouts=0;recoveryView=false;selected=id;
     if(versioned){
       catalog.update(choices,selected);
@@ -749,17 +764,30 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
   },refresh:requestList,listTimeout(){stopRecovery();finishList('读取超时，请刷新重试')},
   open(){requestList();open()},leave,message(m){
     if(m.type==='targetSelected'){
-      if(!selection||m.request_id!==selection.request_id||m.media_epoch!==mediaEpoch||m.windowId!==active)return;
+      if(!selection||m.request_id!==selection.request_id||m.media_epoch!==selection.media_epoch||m.windowId!==selection.windowId)return;
+      if(m.error==='target_pending'){
+        note('暂时未找到所选窗口，正在重试…');
+        return;
+      }
+      if(!m.error){commitSelection();return}
       selection=null;clearTimeout(selectionTimer);
-      if(m.error){
+      selected=active;
+      attempt=control=rendered=null;requested=false;recoveryView=true;
+      catalog.update(choices,selected);
+      if(m.error==='target_gone'){
+        note('所选窗口已关闭，请选择其他窗口');
+      }else{
         retireMedia();selected=active='';
         note('无法连接该窗口，请选择窗口');
-        $('#pick').click();requestList();
       }
+      if(!page.classList.contains('choosing'))$('#pick').click();
+      requestList();
       return;
     }
     if(versioned&&m.targetGone===mediaEpoch){
+      const pending=selection?.windowId;
       retireMedia();selected=active='';
+      if(pending){selected=pending;scheduleMedia();return}
       note('原窗口已关闭，请选择窗口');
       $('#pick').click();requestList();
       return;

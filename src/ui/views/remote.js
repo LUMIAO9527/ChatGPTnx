@@ -161,16 +161,16 @@ window.NXRemote = (() => {
     const first = sharing ? deviceRow(active || {...sharing,id:sharing.id || 'live'},false,sharing) : '';
     const rows = first + devices.filter(d=>d!==active).map(d=>deviceRow(d,state.deviceManagementReady&&!locked)).join('');
     const list = `<section class="remote-devices" aria-labelledby="remote-devices-title">
-      <h3 id="remote-devices-title" tabindex="-1">已配对设备<span>${devices.length} 台</span></h3>
-      ${state.stopSave==='pending'?'<p class="remote-stop-save" role="status">共享已停止，状态尚未保存。重试期间请勿重启。</p>':''}
-      <ul class="remote-device-list">${rows||'<li class="remote-device remote-empty">暂无已配对设备</li>'}</ul>
+      <h3 id="remote-devices-title" class="section-heading" tabindex="-1">已配对设备<span>${devices.length} 台</span></h3>
+      ${state.stopSave==='pending'?'<p class="section-note remote-stop-save" role="status">共享已停止，状态尚未保存。重试期间请勿重启。</p>':''}
+      <ul class="remote-device-list surface-card">${rows||'<li class="remote-device remote-empty">暂无已配对设备</li>'}</ul>
     </section>`;
     return {...base, title:'远程连接', body:routeChoices(locked)+pairingPanel(locked)+list};
   }
 
   function panel(symbol,title,content,actions='') {
     return `<div class="remote-stage"><div class="remote-qr-wrap">
-      <div class="remote-qr-card remote-glass-panel" role="status">
+      <div class="remote-qr-card surface-card remote-glass-panel" role="status">
         <span class="remote-state-icon ${symbol==='refresh'?'spinner':''}" data-tone="${symbol==='warning'?'warn':''}">${icon(symbol)}</span>
         <h3>${esc(title)}</h3>${content}
       </div>
@@ -281,12 +281,12 @@ window.NXRemote = (() => {
       <button type="button" class="remote-qr-overlay-btn" data-action="remote-pair" ${locked}>
         ${icon('refresh')}${failed?'重新生成':'刷新二维码'}</button>`;
     return `<div class="remote-stage"><div class="remote-qr-wrap">
-      <div class="remote-qr-card" data-motion-identity="remote-qr:${mode}" data-paused="${!state.enabled}" data-expired="${expired}" data-issuing="${state.enabled&&!pair&&!limit&&!ready}">
+      <div class="remote-qr-card surface-card" data-motion-identity="remote-qr:${mode}" data-paused="${!state.enabled}" data-expired="${expired}" data-issuing="${state.enabled&&!pair&&!limit&&!ready}">
         <div class="remote-qr-slot">${qr?`<img class="remote-qr-image" alt="配对二维码" src="${esc(qr)}">`:''}</div>
         <div class="remote-qr-overlay" role="status" data-active="${!!overlay}" aria-hidden="${!overlay}">${overlay}</div>
       </div>
     </div></div>
-      ${limit?'':`<div class="remote-bar remote-qr-meta"><div class="remote-pair-tools">
+      ${limit?'':`<div class="remote-bar remote-qr-meta"><div class="remote-pair-tools surface-card">
         <button type="button" class="remote-address" data-action="remote-copy" data-key="${expired?'expired':address||'empty'}"
           aria-label="${address?'复制配对链接 '+esc(address):'复制配对链接'}"${address?` title="${esc(address)}"`:''} ${address&&copyReady&&!expired&&!failed?locked:'disabled'}${address?'':' data-empty'}>
           <span class="remote-address-copy" aria-hidden="true">${icon('copy')}复制链接</span>

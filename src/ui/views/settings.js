@@ -11,7 +11,7 @@ window.NXSettingsContent = (()=>{
   }
   function relayNotice(c) {
     const text=c.data.terminal_relay?.notice;
-    return text?`<p class="relay-terminal-notice" role="status">${c.esc(text)}</p>`:'';
+    return text?`<p class="section-note relay-terminal-notice" role="status">${c.esc(text)}</p>`:'';
   }
   function relay(c) {
     const {data,esc,name,plan,icon}=c,excluded=new Set(data.settings.auto_relay_excluded||[]);
@@ -25,7 +25,7 @@ window.NXSettingsContent = (()=>{
       const label=recording?'请按组合键':hotkeyLabel(h.shortcut);
       const hint=recording?'按组合键设置；Backspace 清除，Esc 取消':conflict?'快捷键已被占用，点击重新设置':'点击修改快捷键';
       return `<div class="hotkey-row collection-row"><strong class="collection-name" title="${esc(a.email)}">${esc(name(a))}</strong><button type="button" class="keycap control control--small control--field ${recording?'recording':conflict?'conflict':!h.shortcut?'unset':''}" data-action="record-hotkey" data-email="${esc(a.email)}" aria-label="${esc(name(a)+'，'+label+'，'+hint)}" aria-describedby="hotkey-instructions"${conflict?' title="快捷键已被占用"':''}>${esc(label)}</button></div>`;
-    })}</div><p id="hotkey-instructions" class="inline-help" aria-live="polite">${ui.recording?'按组合键 · Backspace 清除 · Esc 取消':'点击快捷键修改'}</p>`;
+    })}</div><p id="hotkey-instructions" class="section-note" aria-live="polite">${ui.recording?'按组合键 · Backspace 清除 · Esc 取消':'点击快捷键修改'}</p>`;
   }
   function earlyAnchor(c) {
     const {data,esc,name,plan,icon}=c,selected=new Set(data.settings.early_anchor_accounts||[]);
@@ -40,7 +40,7 @@ window.NXSettingsContent = (()=>{
     return `<div class="archive-list">${collection(c,'archives',ui.archives||[],x=>`<div class="archive-row collection-row"><strong class="collection-name" title="${esc(x.email)} · ${dt(x.archived_at)}">${esc(x.email)}</strong><button class="control secondary small-action control--small" data-action="restore" data-value="${esc(x.key)}">恢复</button></div>`)}</div>`;
   }
   function message(c) {
-    return '<p class="resume-scope-note">支持桌面端、Codex 终端与 Orca 对话</p>'
+    return '<p class="section-note resume-scope-note">支持桌面端、Codex 终端与 Orca 对话</p>'
       +window.NXEditors.row({id:'resume-message',label:'接续消息',value:String(c.ui.messageDraft??c.data.settings.resume_message).replace(/\r\n?|\n/g,' '),action:'save-resume-message',max:200,visibleLabel:true})
       +'<span id="form-error" class="field-feedback" role="alert"></span>';
   }
@@ -153,7 +153,7 @@ window.NXViews.update = c => {
   return {title:'版本更新',cls:'update-body',
     body:`<section class="update-identity">${c.brandMark('update-mark')}<h3 class="update-brand">ChatGPTnx</h3><p class="update-version">当前版本 ${esc(data.version||window.NX_CONFIG.version)}</p>
       <button class="control control--large update-github" data-action="open-github" title="github.com/luirai/ChatGPTnx">${icon('github')}<span>GitHub 项目</span>${icon('external')}</button></section>
-      <section class="update-state" aria-live="polite"><h3 class="update-message">${esc(stateTitle)}</h3>
+      <section class="update-state surface-card" aria-live="polite"><h3 class="update-message">${esc(stateTitle)}</h3>
       <div class="update-release" data-disclosure="update-notes"><div id="update-description" class="update-description">${versionEntry}</div>
       <div id="update-notes-body" class="update-notes-body" tabindex="0" role="region" aria-label="更新内容" ${notesOpen?'':'hidden'}>${esc(u.notes||'')}</div></div>
       <div class="update-tools" ${status==='downloading'||contextMessage?'':'hidden'}>
@@ -167,16 +167,31 @@ window.NXViews.update = c => {
 
 window.NXConnection=(()=>{
   const {esc,icon}=window.NXComponents;
-  const titles={connection:'连接设置','connection-relay':'云中继','connection-private':'私网','connection-guide':'部署说明'};
+  const titles={connection:'连接设置','connection-relay':'云中继','connection-private':'私网'};
   const button=(value,label,style='secondary',attrs='')=>`<button class="control ${style}" data-action="connection-action" data-value="${value}" ${attrs}>${label}</button>`;
-  const field=(d,key,label,placeholder)=>`<input id="connection-${key}" class="remote-field" data-connection="${key}" aria-label="${label}" maxlength="267" value="${esc(String(d[key]))}" placeholder="${placeholder}">`;
-  const option=(group,value,checked,title,detail)=>`<label class="connection-choice">
+  const field=(d,key,label,placeholder)=>`<input id="connection-${key}" class="field field--inline field--regular" data-connection="${key}" aria-label="${label}" maxlength="267" value="${esc(String(d[key]))}" placeholder="${placeholder}">`;
+  const option=(group,value,checked,title,detail)=>`<label class="connection-choice surface-card">
     <input type="radio" name="${group}" value="${esc(value)}" data-connection="${group}" ${checked?'checked':''}>
     <span><strong>${esc(title)}</strong><small>${esc(detail)}</small></span></label>`;
   const privatePayload=d=>d.manual?{id:d.id,port:String(d.port),host:d.host.trim(),cidr:d.cidr.trim()}:{};
   const needsRemoteSubnet=d=>!d.cidr.trim()&&d.rows.some(r=>r.id===d.id&&r.network.endsWith('/32'));
   const relayPayload=d=>({relay_url:d.custom?d.url.trim():'',profile:!d.custom&&d.hasDefault?'default':'custom'});
   const fingerprint=d=>JSON.stringify(d.page==='connection-private'?privatePayload(d):relayPayload(d));
+  function disclosure(d,id,label,content,note='') {
+    return `<article class="connection-disclosure control-container">
+      <button type="button" class="remote-config-link control-header" data-action="connection-action" data-value="disclosure" aria-expanded="${!!d.disclosureOpen}" aria-controls="${id}">
+        <strong>${label}</strong>${note?`<small>${note}</small>`:''}${icon('chevron')}</button>
+      <div id="${id}" class="connection-disclosure-body" ${d.disclosureOpen?'':'hidden'}>${content}</div>
+    </article>`;
+  }
+  const deploymentSteps=`<ol class="relay-deployment">
+    <li><strong class="section-heading">安装中继</strong><p class="section-note">在 Linux（systemd）准备 Node 22、npm、curl、ss 和 runuser。在源码根目录执行，替换示例域名。</p>
+      <code>sudo sh tools/nx-relay/install.sh https://relay.example.com</code></li>
+    <li><strong class="section-heading">登记电脑</strong><p class="section-note">保存中继地址，将电脑登记信息合入 /opt/nx-relay/etc/hosts.json，保持 root:nx-relay、0640。</p>
+      <code>sudo systemctl kill --kill-whom=main --signal=HUP nx-relay</code></li>
+    <li><strong class="section-heading">配置入口</strong><p class="section-note">设置 DNS 和可信证书，按 nginx.example 配置 443 反代，仅开放 443。在中继主机运行下列命令，返回 ok 后扫码配对。</p>
+      <code>curl -fsS http://127.0.0.1:18767/healthz</code></li>
+  </ol>`;
 
   async function load(d,api,render){
     try{
@@ -197,22 +212,15 @@ window.NXConnection=(()=>{
 
   function view(page,d){
     const title=titles[page];
-    if(page==='connection-guide')return {title,body:`<section class="connection-page connection-guide">
-      <article><b>1　安装中继</b>在 Linux（systemd）准备 Node 22、npm、curl、ss 和 runuser。在源码根目录执行，替换示例域名。
-        <code>sudo sh tools/nx-relay/install.sh https://relay.example.com</code></article>
-      <article><b>2　登记电脑</b>保存地址，将电脑登记信息合入 /opt/nx-relay/etc/hosts.json，保持 root:nx-relay、0640。
-        <code>sudo systemctl kill --kill-whom=main --signal=HUP nx-relay</code></article>
-      <article><b>3　配置入口</b>设置 DNS 和可信证书，按 nginx.example 配置 443 反代。确认本机 127.0.0.1:18767/healthz 返回 ok，仅开放 443。测试通过后扫码配对。</article>
-    </section>`};
-    if(!d?.loaded)return {title,body:`<p class="connection-explain" role="status">${esc(d?.result||'正在读取连接设置…')}</p>`};
-    const feedback=`<output class="connection-note" data-ok="${!!d.ok}" aria-live="polite">${esc(d.result||'')}</output>`;
+    if(!d?.loaded)return {title,body:`<p class="section-note" role="status">${esc(d?.result||'正在读取连接设置…')}</p>`};
+    const feedback=`<output class="connection-note surface-card" data-ok="${!!d.ok}" aria-live="polite">${esc(d.result||'')}</output>`;
     if(page==='connection'){
       const row=(route,name,summary)=>`<div class="connection-lane"><button class="remote-config-link" data-action="${route}"><strong>${name}</strong><small>${summary}</small>${icon('chevron')}</button></div>`;
       return {title,body:`<section class="connection-page connection-overview">
-        <section><h3>远程控制</h3><article><div class="connection-row"><div><strong>自动切换线路</strong><small>局域网优先，其次私网，最后云中继</small></div>
+        <section><h3 class="section-heading">远程控制</h3><article class="surface-card"><div class="connection-row"><div><strong>自动切换线路</strong><small>局域网优先，其次私网，最后云中继</small></div>
         <button class="switch" role="switch" aria-label="自动切换线路" aria-checked="${d.autoPath}" data-action="connection-action" data-value="auto-path" ${d.saving?'disabled':''}><i></i></button></div></article></section>
-        <p class="connection-explain">云中继配对后，切换到直连可继续操控。</p>
-        <section><h3>配对线路</h3><article class="connection-lanes">
+        <p class="section-note">云中继配对后，切换到直连可继续操控。</p>
+        <section><h3 class="section-heading">配对线路</h3><article class="connection-lanes surface-card">
           ${row('connection-relay','云中继',d.routes.relay==='ready'?'已连接':d.savedUrl?'已配置':'未配置')}
           ${row('connection-private','私网',d.manual?'手动扫码监听':'自动直连')}
           <div class="connection-lane"><div class="connection-row"><strong>局域网</strong><small>${d.routes.wifi==='ready'?'可直连':'未就绪'}</small></div></div>
@@ -222,14 +230,14 @@ window.NXConnection=(()=>{
     }
     const attrs=d.saving?'disabled':'';
     const cloud=page==='connection-relay';
-    const content=cloud?`<article>
+    const content=cloud?`<article class="surface-card">
       <div class="connection-row"><div><strong>自建中继</strong><small>${d.hasDefault?'可切换到本机登记的默认中继':'填写 HTTPS 中继地址'}</small></div>
         <button class="switch" role="switch" aria-label="自建中继" aria-checked="${d.custom}" data-action="connection-action" data-value="custom"><i></i></button></div>
       ${d.custom?`<label class="connection-field">中继地址${field(d,'url','中继地址','https://relay.example.com')}</label>`:''}
     </article>
-    <article class="connection-row connection-registration"><strong>电脑登记信息</strong>
-      ${button('copy',icon('copy')+'复制','secondary','aria-label="复制电脑登记信息"')}
-      <button class="control connection-more" data-action="connection-guide">部署说明${icon('chevron')}</button></article>
+    <article class="connection-row connection-registration surface-card"><strong>电脑登记信息</strong>
+      ${button('copy',icon('copy')+'复制','secondary','aria-label="复制电脑登记信息"')}</article>
+    ${disclosure(d,'relay-deployment-steps','部署说明',deploymentSteps)}
     ${d.savedUrl?button('reset','清除中继地址','connection-reset'):''}`:privateContent(d);
     return {title,body:`<section class="connection-page ${cloud?'':'private-settings'}" ${d.saving?'inert':''}>${content}</section>`,
       foot:`${feedback}${cloud||d.manual?button('test','测试连接','secondary',d.testing?'disabled':attrs):''}${button('save',d.saving?'正在保存…':'保存','primary',attrs)}`};
@@ -238,26 +246,23 @@ window.NXConnection=(()=>{
   function privateContent(d){
     const detected=d.rows.find(r=>r.name.toLowerCase()==='tailscale')||d.rows.find(r=>r.id===d.id)||d.rows[0];
     const address=r=>`${r.ip}/${r.network.split('/')[1]}`;
-    return `<article class="private-status"><div class="private-status-icon">${icon('desktop')}</div>
+    return `<article class="private-status surface-card"><div class="private-status-icon">${icon('desktop')}</div>
       <div><strong>${detected?'已检测到私网网卡':'未检测到私网网卡'}</strong>
       <small>${detected?esc(detected.name+' · '+address(detected)):'连接私网后重新打开此页。'}</small></div>
       <span class="private-status-mode">${d.savedManual!==d.manual?'已保存 · ':''}${d.savedManual?'手动监听':'自动直连'}</span></article>
-    <fieldset class="private-choices"><legend>私网连接模式</legend>
+    <fieldset class="private-choices"><legend class="section-heading">私网连接模式</legend>
       ${option('mode','auto',!d.manual,'自动直连',d.autoPath?'云中继配对后，自动切换到可用私网。':'在连接设置中开启自动切换线路后生效。')}
       ${option('mode','manual',d.manual,'手动扫码直连','在所选私网网卡上监听，通过二维码配对。')}
     </fieldset>
-    ${d.manual?`<fieldset class="private-choices"><legend>私网网卡</legend>
-      ${d.rows.map(r=>option('id',r.id,d.id===r.id,r.name,address(r))).join('')||'<p class="connection-explain">暂无可用网卡</p>'}
+    ${d.manual?`<fieldset class="private-choices"><legend class="section-heading">私网网卡</legend>
+      ${d.rows.map(r=>option('id',r.id,d.id===r.id,r.name,address(r))).join('')||'<p class="section-note">暂无可用网卡</p>'}
     </fieldset>
-    <article class="private-advanced"><button class="remote-config-link" data-action="connection-action" data-value="disclosure" aria-expanded="${!!d.showAdvanced}" aria-controls="private-advanced-fields">
-      <strong>高级选项</strong>${needsRemoteSubnet(d)?'<small>需指定远端 CIDR</small>':''}${icon('chevron')}</button>
-      <div id="private-advanced-fields" ${d.showAdvanced?'':'hidden'}>
-        <label class="connection-field">端口${field(d,'port','端口','8767')}</label>
-        <label class="connection-field">公布地址${field(d,'host','公布地址','默认使用所选 IP')}</label>
-        <label class="connection-field">允许的远端 CIDR${field(d,'cidr','远端 CIDR','默认同网段，/32 需指定')}</label>
-      </div>
-    </article>
-    <p class="private-warning">${icon('info')}<span>HTTP 明文传输，仅限可信私网。</span></p>`:''}`;
+    ${disclosure(d,'private-advanced-fields','高级选项',`
+      <label class="connection-field">端口${field(d,'port','端口','8767')}</label>
+      <label class="connection-field">公布地址${field(d,'host','公布地址','默认使用所选 IP')}</label>
+      <label class="connection-field">允许的远端 CIDR${field(d,'cidr','远端 CIDR','默认同网段，/32 需指定')}</label>`,
+      needsRemoteSubnet(d)?'需指定远端 CIDR':'')}
+    <p class="section-note private-warning surface-card">${icon('info')}<span>HTTP 明文传输，仅限可信私网。</span></p>`:''}`;
   }
 
   function edit(d,input,phase,root,render){
@@ -278,7 +283,7 @@ window.NXConnection=(()=>{
 
   async function act(d,value,{api,copy,render,saved},node){
     if(!d?.loaded||d.saving)return;
-    if(value==='disclosure'){d.showAdvanced=!d.showAdvanced;render();return;}
+    if(value==='disclosure'){d.disclosureOpen=!d.disclosureOpen;render();return;}
     const rev=d.revision=(d.revision||0)+1;
     d.result='';d.ok=false;d.testing=false;
     if(value==='custom'){d.custom=!d.custom;render();return;}
@@ -295,7 +300,7 @@ window.NXConnection=(()=>{
     else if(!autoPath&&!cloud&&d.manual&&(!/^\d+$/.test(payload.port)||+payload.port<1||+payload.port>65535))
       d.result='端口须为 1–65535 的整数';
     else if(!autoPath&&!cloud&&d.manual&&needsRemoteSubnet(d)){
-      d.showAdvanced=true;
+      d.disclosureOpen=true;
       d.result='所选网卡为 /32，请填写允许的远端 CIDR';
     }
     if(d.result){render();return;}

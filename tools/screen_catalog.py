@@ -89,7 +89,8 @@ G='06 · 设置与参与账号'
 add(G,'settings','设置 · 三个一级分组',route='settings')
 add(G,'settings-connection','设置 · 连接设置',route='connection')
 add(G,'settings-connection-relay','连接设置 · 云中继',route='connection-relay')
-add(G,'settings-connection-guide','云中继 · 部署说明',route='connection-guide')
+add(G,'settings-relay-deployment','云中继 · 展开部署说明',route='connection-relay',
+    steps=[selector('[data-value="disclosure"]')])
 add(G,'settings-private-auto','私网 · 自动直连',route='connection-private')
 add(G,'settings-private-manual','私网 · 手动扫码直连',route='connection-private',private='manual')
 add(G,'settings-private-advanced','私网 · 高级选项',route='connection-private',private='manual',

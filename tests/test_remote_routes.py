@@ -149,11 +149,16 @@ class AssetTests(unittest.TestCase):
                     code,headers,body = self.get('/')
                     self.assertEqual(code,503)
                     self.assertIn('no-store',headers['Cache-Control'])
-                    self.assertIn(b'href="./"',body)
+                    self.assertIn(b'<style>body{color-scheme:light dark',body)
+                    self.assertIn(b'button{min-height:44px}',body)
+                    self.assertIn('<main id="startup"><strong>ChatGPTnx</strong><h1>资源更新中</h1>'.encode(),body)
+                    self.assertIn('<form method="get"><button>重试</button></form>'.encode(),body)
+                    self.assertEqual(self.get('/?')[::2],(503,body))
                     self.assertNotIn(b'<script',body)
                     self.assertEqual(self.get('/app.js?v=0123456789ab')[::2],(503,b''))
                     path.write_bytes(data)
         self.assertEqual(self.get('/')[0],200)
+        self.assertEqual(self.get('/?')[0],200)
 
     def test_assets_are_uncacheable_and_versioned_by_content(self):
         code,headers,body = self.get('/')

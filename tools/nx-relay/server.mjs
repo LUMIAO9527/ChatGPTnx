@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { randomBytes, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
+import { dirname, join } from 'node:path';
 import { WebSocketServer } from 'ws';
 
 const {
@@ -13,50 +14,65 @@ const {
   NX_BIND = '127.0.0.1',
 } = process.env;
 if (new URL(origin).origin !== origin || !origin.startsWith('https://')) throw Error('Invalid origin');
-const assets = new Map(
-  [
-    'index.html',
-    'app.js',
-    'relay.js',
-    'tokens.css',
-    'control.js',
-    'keyboard.js',
-    'notifications.js',
-    'window.js',
-    'rtc.js',
-    'viewport.js',
-    'surface.js',
-    'mobile.css',
-  ].map((n) => {
-    try { return [n, readFileSync(NX_PUBLIC + '/' + n)]; }
-    catch { return [n, Buffer.alloc(0)]; }
-  }),
-);
-// Match the reviewed source pin in src/nx/remote_assets.py, before
-// generating versioned URLs or SRI from the local copy.
-const source = createHash('sha256');
-for (const name of [...assets.keys()].sort()) {
-  const bytes = assets.get(name).toString('latin1').replaceAll('\r\n', '\n');
-  source.update(name + '\0').update(bytes, 'latin1').update('\0');
+function loadAssets(folder, reviewed, pin) {
+  const assets = new Map(
+    [
+      'index.html',
+      'app.js',
+      'relay.js',
+      'tokens.css',
+      'control.js',
+      'keyboard.js',
+      'notifications.js',
+      'window.js',
+      'rtc.js',
+      'viewport.js',
+      'surface.js',
+      'mobile.css',
+    ].map((n) => {
+      try { return [n, readFileSync(join(folder,n))]; }
+      catch { return [n, Buffer.alloc(0)]; }
+    }),
+  );
+  // Match the reviewed source pin in src/nx/remote_assets.py, before
+  // generating versioned URLs or SRI from the local copy.
+  const source = createHash('sha256');
+  for (const name of [...assets.keys()].sort()) {
+    const bytes = assets.get(name).toString('latin1').replaceAll('\r\n', '\n');
+    source.update(name + '\0').update(bytes, 'latin1').update('\0');
+  }
+  const complete = reviewed ? source.digest('hex') === 'ca57c9c626a95b61c7e46cae5498ff286db781f104e36bc9febc6bc5898b39a3' : source.digest('hex') === pin;
+  // One digest per asset generation. The page asks for `?v=` and gets its own
+  // build injected here, so a phone cannot keep executing stale modules.
+  const version = createHash('sha256')
+    .update(Buffer.concat([...assets.keys()].sort().map((n) => assets.get(n))))
+    .digest('hex')
+    .slice(0, 12);
+  for (const [name, body] of assets) {
+    const text = body.toString('latin1').replaceAll('__NXV__', version);
+    assets.set(name, Buffer.from(text, 'latin1'));
+  }
+  // Match the desktop route. Hash the exact bytes after version injection.
+  let index = assets.get('index.html').toString('utf8');
+  for (const name of ['app.js', 'tokens.css', 'mobile.css']) {
+    const hash = createHash('sha256').update(assets.get(name)).digest('base64');
+    index = index.replaceAll('__SRI_' + name + '__', hash);
+    index = index.replace('"./' + name + '?', '"/assets/' + version + '/' + name + '?');
+  }
+  assets.set('index.html', Buffer.from(index));
+  return { assets, complete, version, index };
 }
-const complete = source.digest('hex') === '944fd866ed191ff5356676261b8565e28ceef214e4e2e9003741fb8fcbbd6b24';
-// One digest per asset generation. The page asks for `?v=` and gets its own
-// build injected here, so a phone cannot keep executing stale modules.
-const version = createHash('sha256')
-  .update(Buffer.concat([...assets.keys()].sort().map((n) => assets.get(n))))
-  .digest('hex')
-  .slice(0, 12);
-for (const [name, body] of assets) {
-  const text = body.toString('latin1').replaceAll('__NXV__', version);
-  assets.set(name, Buffer.from(text, 'latin1'));
+const { assets, complete, version, index } = loadAssets(NX_PUBLIC, true);
+let previous;
+try {
+  const folder = dirname(NX_PUBLIC);
+  const pin = readFileSync(join(folder,'previous-source.sha256'),'utf8').trim();
+  if (/^[a-f0-9]{64}$/.test(pin)) previous = loadAssets(join(folder,'previous-public'),false,pin);
+} catch { /* the first release has no preceding generation */ }
+function generationFor(build) {
+  if (complete && build === version) return assets;
+  if (previous?.complete && previous.version === build) return previous.assets;
 }
-// Match the desktop route. Hash the exact bytes after version injection.
-let index = assets.get('index.html').toString('utf8');
-for (const name of ['app.js', 'tokens.css', 'mobile.css']) {
-  const hash = createHash('sha256').update(assets.get(name)).digest('base64');
-  index = index.replaceAll('__SRI_' + name + '__', hash);
-}
-assets.set('index.html', Buffer.from(index));
 const hosts = new Map(),
   attachments = new Map(),
   rates = new Map(),
@@ -108,6 +124,7 @@ function rate(key, limit, burst = limit) {
   if (r.left < 1) throw new RateLimit();
   r.left--;
 }
+const slotEntry = /^\/h\/[\w-]{22}\/[\w-]{22}\/$/;
 function verify(req, upgrade = false) {
   const h = req.headers;
   for (const key of ['host', 'origin', 'cookie', 'x-nx-client-ip', 'sec-fetch-site', 'x-nx-box'])
@@ -136,13 +153,16 @@ function verify(req, upgrade = false) {
   }
   check(['none', 'same-origin'].includes(h['sec-fetch-site'] ?? 'none'));
   check(h.origin === origin || (!upgrade && req.method === 'GET' && h.origin === undefined));
-  const [url, asset, extra] = req.url.split('?');
+  const [url, query, extra] = req.url.split('?');
   if (!upgrade && req.method === 'GET' &&
       (url === '/' || (h['sec-fetch-dest'] === 'document' &&
         /^\/(?!_relay(?:\/|$))[\w/-]+$/.test(url) && !/^\/h\/[\w-]{22}\/[\w-]{22}\//.test(url))))
     return { landing: true };
   // A version query belongs to static page assets only: never to the API, and
   // never with a second '?' that would make the two sides read different paths.
+  // The standalone retry form submits an empty query at the document URL.
+  const retry = !upgrade && req.method === 'GET' && query === '' && extra === undefined && slotEntry.test(url);
+  const asset = retry ? undefined : query;
   if (asset !== undefined) {
     if (extra !== undefined || !/^v=[\w.-]{1,32}$/.test(asset)) throw Error('invalid');
     if (!/^\/h\/[\w-]{22}\/[\w-]{22}\/[\w.-]+$/.test(url) || url.endsWith('/v2') ||
@@ -157,151 +177,62 @@ function verify(req, upgrade = false) {
   check(!/[?#%]/.test(path) && !path.includes('..') && !path.includes('//'));
   const revoked = revokedSlots.get(id + p) > Date.now();
   if (revoked && upgrade) throw Error('invalid');
-  if (!revoked && !(hst?.slots.get(p) > Date.now())) return null;
+  const replacement = h['x-nx-replacement-slot'];
+  let authorization = revoked ? 'revoked' : null;
+  if (!revoked && !(hst?.slots.get(p) > Date.now())) {
+    if (upgrade || req.method !== 'GET' || path !== 'v2/session' ||
+        !(hst?.slots.get(replacement) > Date.now())) return null;
+    authorization = 'expired';
+  }
   const name = '__Host-nx_' + id;
   const cookies = (h.cookie || '')
     .split(';')
     .map((x) => x.trim())
     .filter((x) => x.startsWith(name + '='));
   check(cookies.length <= 1);
-  const cookie = cookies[0]?.slice(name.length + 1) || '';
+  const value = cookies[0]?.slice(name.length + 1) || '';
+  const dot = value.indexOf('.');
+  const cookie = dot === -1 ? value : value.slice(0, dot) === p ? value.slice(dot + 1) : '';
   if (cookie) bytes(cookie, 71);
   if (path === 'v2/pair') rate('pair' + key, 4, 8);
   if (upgrade || path.startsWith('v2/')) rate('host' + id, 12, 24);
-  return { hst, p, path, cookie, name, asset, revoked };
+  return { hst, p, path, cookie, name, asset, authorization };
+}
+function sessionCookie(name, value, maxAge) {
+  return name + '=' + value + '; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=' + maxAge;
 }
 const offline = '暂时无法连接，请检查电脑上的远程连接。';
-// Only resume saved routes on this origin. A scan fragment always takes priority.
-function reconnect() {
-  const mode = document.body.dataset.mode;
-  const slot = /^\/h\/[\w-]{22}\/[\w-]{22}\/$/;
-  let known = false;
-  if (!location.hash && mode !== 'assets') {
-    try {
-      const saved = localStorage.getItem('nx-last-slot');
-      const paired = path => /^[\w-]{43}$/.test(localStorage.getItem('nx-key:' + location.origin + path));
-      known = slot.test(location.pathname) && paired(location.pathname);
-      if (slot.test(saved) && saved !== location.pathname && !known && paired(saved))
-        return location.replace(saved);
-    } catch {}
-  }
-  if (mode === 'landing') return;
-  const retry = document.querySelector('button');
-  const title = document.querySelector('h1');
-  const message = document.querySelector('#message');
-  const status = document.querySelector('#status');
-  if (mode === 'assets') {
-    retry.onclick = () => location.reload();
-    return;
-  }
-  if (known) {
-    document.querySelector('ol').hidden = true;
-    message.textContent = '已保存配对。电脑上线后会自动连接。';
-  }
-  let timer, busy = false, left = 4;
-  function schedule() {
-    clearTimeout(timer);
-    if ((known || left) && !document.hidden) timer = setTimeout(check, left ? 3000 : 15000);
-  }
-  async function check() {
-    if (busy || document.hidden) return;
-    clearTimeout(timer);
-    busy = retry.disabled = true;
-    retry.textContent = '正在检查…';
-    const controller = new AbortController();
-    const deadline = setTimeout(() => controller.abort(), 4500);
-    let network = false;
-    try {
-      const response = await fetch(location.pathname, {
-        cache: 'no-store', redirect: 'error', signal: controller.signal,
-      });
-      await response.body?.cancel();
-      if (response.ok && response.headers.get('X-NX') === '2') return location.reload();
-      if (response.status === 403) known = false;
-      if (response.status !== 503) left = 1;
-    } catch { network = true; }
-    finally { clearTimeout(deadline); }
-    busy = retry.disabled = false;
-    retry.textContent = '重新连接';
-    if (--left > 0) return schedule();
-    left = 0;
-    if (known) {
-      title.textContent = network ? '正在等待网络恢复' : '正在等待电脑上线';
-      message.textContent = '配对已保存。请确认电脑已启动 ChatGPTnx 并开启云中继。';
-      return schedule();
-    }
-    document.querySelector('ol').hidden = false;
-    title.textContent = network ? '网络连接中断' : '暂时无法恢复连接';
-    message.textContent = network ? '请检查手机网络，再试一次。' : '请确认云中继已开启。如果配对已失效，请扫描新的二维码。';
-    status.textContent = network ? '网络异常' : '未连接';
-    document.body.dataset.mode = 'paused';
-  }
-  retry.onclick = () => { left = 1; check(); };
-  document.addEventListener('visibilitychange', schedule);
-  window.addEventListener('online', () => { if (known || left) check(); });
-  schedule();
+function scriptPolicy(body) {
+  const script = /<script id="nx-bootstrap">([\s\S]*?)<\/script>/.exec(String(body))?.[1];
+  return script ? "script-src 'self' 'sha256-" +
+    createHash('sha256').update(script.replaceAll('\r\n','\n')).digest('base64') + "'; " : '';
 }
-const resume = '(' + reconnect.toString().replaceAll('\r\n', '\n') + ')()';
-const resumePolicy = "script-src 'sha256-" + createHash('sha256').update(resume).digest('base64') + "'; ";
-function connectionPage(mode, status, title, message, action) {
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>ChatGPTnx · 远程连接</title>
-<style>
-:root{color-scheme:light dark;--bg:#f5f6f7;--paper:#fff;--ink:#191a1c;--sub:#60646b;--line:#e2e4e7}
-@media(prefers-color-scheme:dark){:root{--bg:#111214;--paper:#1e2023;--ink:#f5f6f7;--sub:#b6bac0;--line:#34363a}}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,sans-serif;min-height:100vh;min-height:100svh;display:flex;flex-direction:column;padding:calc(16px + env(safe-area-inset-top)) 20px calc(24px + env(safe-area-inset-bottom))}
-header,main{width:min(100%,400px);margin-inline:auto}
-header,span,li{display:flex;align-items:center;gap:10px}
-header{font-weight:650;font-size:17px;letter-spacing:-.4px}
-#status{margin-left:auto;color:var(--sub);font-size:13px;font-weight:500;gap:6px}
-#status:before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
-[data-mode=waiting] #status:before{background:#da921c}
-main{margin-block:auto;text-align:center;padding:36px 0}
-.hero{display:block;margin:auto;width:146px;color:var(--ink)}
-h1{font-size:23px;line-height:1.35;margin:20px 0 8px;letter-spacing:-.5px}
-p{margin:0 auto;max-width:21em;color:var(--sub);text-wrap:balance}
-ol{margin:26px 0 16px;background:var(--paper);border:1px solid var(--line);border-radius:20px;padding:3px 16px;counter-reset:step;text-align:left}
-li{min-height:56px;padding:12px 0;counter-increment:step;font-size:14px}
-li+li{border-top:1px solid var(--line)}
-li:before{content:counter(step);display:grid;place-items:center;flex:none;border-radius:50%;width:24px;height:24px;background:var(--bg);font-size:13px;font-weight:600}
-button{display:block;width:100%;border:0;border-radius:16px;background:var(--ink);color:var(--bg);font:600 16px/1.4 system-ui;padding:14px;margin-top:16px;cursor:pointer}
-button:active,button:disabled{opacity:.72}
-[data-mode=waiting] circle{animation:pulse 1.5s ease-in-out infinite alternate}
-circle:nth-of-type(2){animation-delay:.25s}circle:nth-of-type(3){animation-delay:.5s}
-@keyframes pulse{from{opacity:.2}to{opacity:1}}
-@media(prefers-reduced-motion:reduce){circle{animation:none!important}}
-@media(max-height:550px){main{padding:18px 0}.hero{width:96px}h1{margin-top:10px}ol{margin-top:16px}}
-</style></head>
-<body data-mode="${mode}">
-<header><svg width="36" height="36" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="10" fill="#171717"/><path d="M6.5 22V14.2a4.8 4.8 0 0 1 9.6 0V22M20 13.6l6.4 6.4m0-6.4L20 20" fill="none" stroke="white" stroke-width="2.8" stroke-linecap="round"/></svg>ChatGPTnx<span id="status">${status}</span></header>
-<main id="startup">
-<svg class="hero" viewBox="0 0 146 76" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round">
-<rect x="4" y="16" width="62" height="42" rx="6"/><path d="M35 58v9m-13 0h26M5 49h60"/>
-<rect x="109" y="9" width="33" height="58" rx="7"/><path d="M121 60h9"/>
-<g fill="currentColor" stroke="none"><circle cx="77" cy="37" r="2.5"/><circle cx="87" cy="37" r="2.5"/><circle cx="97" cy="37" r="2.5"/></g></svg>
-<div aria-live="polite"><h1>${title}</h1><p id="message">${message}</p></div>
-${mode === 'assets' ? '' : '<ol><li>在电脑端打开「远程连接」</li><li>选择「云中继」并刷新二维码</li><li>用手机扫码，在电脑上确认配对</li></ol>'}
-${action ? '<button type="button">' + action + '</button>' : ''}</main><script>${resume}</script></body></html>`;
+function startup(state) {
+  const shell = complete && index.split('<!-- nx-startup -->')[1]?.split('<!-- /nx-startup -->')[0];
+  if (shell) return index.split('<body>')[0] + '<body>' +
+    shell.replace('data-state="boot"', 'data-state="' + state + '"') + '</body></html>';
+  return '<!doctype html><html lang="zh-CN"><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">' +
+    '<title>ChatGPTnx</title><style>body{color-scheme:light dark;background:Canvas;color:CanvasText;' +
+    'font:16px system-ui,sans-serif;padding:24px}button{min-height:44px}</style><main>' +
+    '<strong>ChatGPTnx</strong><h1>资源更新中</h1><p>页面资源未能加载，请重试。</p>' +
+    '<form method="get"><button>重试</button></form></main></html>';
 }
-const landing = connectionPage('landing', '未配对', '请重新扫码连接', '使用这台手机扫描电脑上的二维码。');
-const waiting = connectionPage('waiting', '正在重连', '正在恢复连接', '正在检查原连接，稍后会自动重试。', '立即重试');
-const assetError = connectionPage('assets', '加载失败', '页面未能加载', '远程连接组件暂时不可用，请稍后重试。', '重新加载');
-function reply(res, status = 503, data = offline, type = 'text/plain', extra = {}, scripts = '') {
+const immutable = { 'Cache-Control':'public, max-age=31536000, immutable' };
+function reply(res, status = 503, data = offline, type = 'text/plain', extra = {}) {
   if (res.destroyed || res.writableEnded) return;
   res.writeHead(status, {
     'Content-Type': type + '; charset=utf-8',
-    'Cache-Control': 'no-store, no-cache, must-revalidate',
-    Pragma: 'no-cache',
-    Expires: '0',
+    ...(extra['Cache-Control'] ? {} : {
+      'Cache-Control': 'no-store, no-cache, must-revalidate', Pragma: 'no-cache', Expires: '0',
+    }),
     'Referrer-Policy': 'no-referrer',
     'X-Content-Type-Options': 'nosniff',
     'X-NX': '2',
     'Content-Security-Policy':
-      "default-src 'self'; " + scripts + "style-src 'self' 'unsafe-inline'; connect-src 'self' " +
+      "default-src 'self'; " + (type === 'text/html' ? scriptPolicy(data) : '') + "style-src 'self' 'unsafe-inline'; connect-src 'self' " +
       origin.replace('https:', 'wss:') +
-      "; object-src 'none'; worker-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'",
+      "; object-src 'none'; worker-src 'none'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
     ...extra,
   });
   res.end(data);
@@ -348,24 +279,38 @@ async function request(req, res) {
   res.setTimeout(15000, () => res.destroy());
   try {
     if (req.url === '/healthz' && req.method === 'GET') return complete ? reply(res, 200, 'ok') : reply(res, 503, 'invalid assets');
+    const published = /^\/assets\/([a-f0-9]{12})\/([\w.-]+)(?:\?v=([a-f0-9]{12}))?$/.exec(req.url);
+    if (req.method === 'GET' && published && published[2] !== 'index.html' && assets.has(published[2])) {
+      const [, generation, file, query] = published;
+      const files = generationFor(generation);
+      if (!files) return reply(res, complete ? 409 : 503, '');
+      if (query && query !== generation) return reply(res, 409, '');
+      return reply(res, 200, files.get(file), file.endsWith('.js') ? 'text/javascript' : 'text/css', immutable);
+    }
     const info = verify(req);
-    if (info?.landing) return reply(res, 200, landing, 'text/html', {}, resumePolicy);
-    if (!info) return req.method === 'GET' && /^\/h\/[\w-]{22}\/[\w-]{22}\/$/.test(req.url)
-      ? reply(res, 503, waiting, 'text/html', {}, resumePolicy) : reply(res);
+    if (info?.landing) return reply(res, 200, startup(complete ? 'missing' : 'assets'), 'text/html');
+    if (!info) return req.method === 'GET' && slotEntry.test(req.url.replace(/\?$/, ''))
+      ? reply(res, 503, complete ? assets.get('index.html') : startup('assets'), 'text/html') : reply(res);
     const { hst, p, path, cookie } = info;
     const file = path || 'index.html';
     if (assets.has(file) && req.method === 'GET') {
-      if (!complete) return reply(res, 503, file === 'index.html' ? assetError : '', 'text/html', {}, resumePolicy);
-      if ((info.asset !== undefined || file !== 'index.html') && info.asset !== 'v=' + version)
-        return reply(res, 409, '');
+      if (!complete) return reply(res, 503, file === 'index.html' ? startup('assets') : '', 'text/html');
+      const files = file === 'index.html' && info.asset === undefined ? assets : generationFor(info.asset?.slice(2));
+      if (!files) return reply(res, 409, '');
       return reply(
         res,
         200,
-        assets.get(file),
+        files.get(file),
         file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html',
       );
     }
-    if (info.revoked) return reply(res, 403, '');
+    if (info.authorization) {
+      const headers = { 'X-NX-Authorization': info.authorization };
+      const box = req.headers['x-nx-box'];
+      if (path === 'v2/session' && req.method === 'GET' && cookie && box && bytes(box).length >= 40)
+        headers['Set-Cookie'] = sessionCookie(info.name, '', 0);
+      return reply(res, 403, '', 'text/plain', headers);
+    }
     const post = req.method === 'POST';
     check(
       post
@@ -458,11 +403,12 @@ function hostMessage(h, b) {
         bytes(data).length <= 32768,
     );
     const headers = {};
-    if (cookie) {
+    if (cookie === '' && s.path === 'v2/session' && value === 403) {
+      headers['Set-Cookie'] = sessionCookie(s.name, '', 0);
+    } else if (cookie || cookie === '') {
       check(s.path === 'v2/pair' && value === 200);
       bytes(cookie, 71);
-      headers['Set-Cookie'] =
-        s.name + '=' + cookie + '; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=34560000';
+      headers['Set-Cookie'] = sessionCookie(s.name, s.p + '.' + cookie, 34560000);
     }
     reply(s.res, value, bytes(data), 'application/octet-stream', headers);
     finish(s, false);

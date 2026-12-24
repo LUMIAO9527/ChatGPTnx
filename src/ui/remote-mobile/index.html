@@ -2,7 +2,6 @@
 <html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
 <title>ChatGPTnx</title>
-<link rel="stylesheet" href="./tokens.css?v=__NXV__" integrity="sha256-__SRI_tokens.css__"><link rel="stylesheet" href="./mobile.css?v=__NXV__" integrity="sha256-__SRI_mobile.css__">
 <body>
 <!-- Lucide refresh-cw and loader-circle
 ISC License
@@ -21,11 +20,94 @@ WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 -->
-<div id="startup" role="status" style="padding:32px 20px;font:16px/1.6 system-ui,sans-serif">
+<!-- nx-startup -->
+<style>
+#startup{box-sizing:border-box;position:fixed;z-index:10000;inset:0;overflow:auto;padding:24px;padding:calc(24px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left));background:#f3f5f8;color:#162132;font:16px/1.55 system-ui,sans-serif}
+#startup[hidden],#screen[hidden]{display:none!important}
+#startup section{max-width:360px;margin:8vh auto;padding:24px;background:#fff;border:1px solid #cbd4df;border-radius:18px}
+#startup h1{margin:12px 0;font-size:24px}
+#startup button{min-height:44px;padding:8px 20px;border:0;border-radius:10px;background:#174d89;color:#fff;font:inherit;cursor:pointer}
+#startup small{display:block;margin-top:12px;overflow-wrap:anywhere}
+@media(prefers-color-scheme:dark){#startup{background:#111820;color:#edf3fb}#startup section{background:#1a2531;border-color:#485769}#startup button{background:#8dc2ff;color:#102438}}
+</style>
+<div id="startup" data-build="__NXV__" data-state="boot">
+  <section>
   <strong>ChatGPTnx</strong>
-  <p>若远控页未能加载，请刷新页面。首次连接可重新扫码。</p>
-  <a href="./" style="display:inline-block;padding:10px 0">重新打开远控页</a>
+  <div role="status" aria-live="polite">
+    <h1 id="bootState">启动中</h1>
+    <p id="bootHint">正在准备远程连接。</p>
+    <small id="bootCode"></small>
+  </div>
+  <form method="get"><button id="bootRetry" type="submit">重试</button></form>
+  </section>
 </div>
+<script id="nx-bootstrap">(function(){
+  var shell=document.getElementById('startup'), retry=document.getElementById('bootRetry');
+  var states={
+    boot:['启动中','正在准备远程连接。'],
+    waiting:['等待电脑','电脑上线后会自动连接。'],
+    network:['网络中断','请检查网络，或点击重试。'],
+    assets:['资源更新中','页面资源未能加载，请重试。'],
+    capability:['浏览器能力缺失','请使用支持远程连接的浏览器。'],
+    ended:['授权过期或撤销','如需连接，请在电脑端生成新的二维码。'],
+    missing:['等待配对','使用手机扫描电脑端的连接二维码。']
+  };
+  var mode=shell.getAttribute('data-state'), timer, loaded=false;
+  function show(state,code){
+    var value=states[state];
+    shell.hidden=false;
+    document.getElementById('bootState').textContent=value[0];
+    document.getElementById('bootHint').textContent=value[1];
+    var build=shell.getAttribute('data-build');
+    document.getElementById('bootCode').textContent=code?
+      (/^[a-f0-9]{12}$/.test(build)?build:'unavailable')+' / '+state+' / '+code:'';
+  }
+  function resource(target){
+    if(loaded)return;
+    clearTimeout(timer);
+    show('assets','load');
+    var url=target && (target.src || target.href);
+    if(url && typeof fetch==='function')fetch(url,{cache:'no-store'}).then(function(r){
+      if(!loaded && !r.ok)show('assets',r.status);
+    }).catch(function(){if(!loaded && navigator.onLine===false)show('network','offline')});
+  }
+  retry.form.onsubmit=function(event){event.preventDefault();location.reload()};
+  window.NXBoot={
+    show:show,
+    retry:function(action){retry.form.onsubmit=function(event){event.preventDefault();action()}},
+    loaded:function(){loaded=true;clearTimeout(timer)},
+    mounted:function(){shell.hidden=true;document.getElementById('screen').hidden=false}
+  };
+  if(mode!=='boot'){
+    show(mode,mode==='assets'?503:mode==='waiting'?503:'');
+    if(mode==='waiting')setTimeout(function(){location.reload()},3000);
+    if(mode==='missing'){
+      try{
+        var route=localStorage.getItem('nx-last-slot');
+        if(/^\/h\/[\w-]{22}\/[\w-]{22}\/$/.test(route) &&
+          /^[\w-]{43}$/.test(localStorage.getItem('nx-key:'+location.origin+route)))location.replace(route);
+      }catch(error){}
+    }
+    return;
+  }
+  if(!('noModule' in document.createElement('script'))||!window.fetch||!window.Promise||
+    !window.URLSearchParams||!window.WebSocket||!window.AbortController||!window.crypto||
+    (/^\/h\//.test(location.pathname)&&(!crypto.subtle||!window.TextEncoder||!window.TextDecoder))){
+    show('capability','api');return;
+  }
+  window.NXBoot.ready=true;
+  window.addEventListener('error',function(event){
+    var target=event.target;
+    if(target && (target.tagName==='SCRIPT'||target.tagName==='LINK'))resource(target);
+    else if(!loaded){clearTimeout(timer);show('capability','runtime')}
+  },true);
+  window.addEventListener('unhandledrejection',function(){
+    if(!loaded){clearTimeout(timer);show('capability','module')}
+  });
+  timer=setTimeout(function(){show(navigator.onLine===false?'network':'assets','timeout')},4000);
+})();</script>
+<!-- /nx-startup -->
+<link rel="stylesheet" href="./tokens.css?v=__NXV__" integrity="sha256-__SRI_tokens.css__"><link rel="stylesheet" href="./mobile.css?v=__NXV__" integrity="sha256-__SRI_mobile.css__">
 <main id="screen" hidden>
       <section class="shell" id="hubShell">
         <header class="hub-head">

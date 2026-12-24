@@ -106,7 +106,7 @@
     if(footer&&!footer.__nxMotionOwned&&!footer.querySelector('[style*="position: fixed"]')){
       const panel=app.getBoundingClientRect(), actions=[...footer.querySelectorAll(':scope > button:not([hidden])')];
       const boxes=actions.map(button=>button.getBoundingClientRect()), css=getComputedStyle(footer);
-      const edge=surface.dataset.page==='connection'?14:20;
+      const edge=parseFloat(css.marginInlineStart);
       const width=(panel.width-2*edge-Math.max(0,boxes.length-1)*8)/boxes.length;
       if(!boxes.length||parseFloat(css.borderTopWidth)!==0||
         boxes.some((box,i)=>Math.abs(box.bottom-panel.bottom+edge)>.5||Math.abs(box.height-40)>.5||
@@ -136,8 +136,10 @@
       const family=button.matches('.control')?'action':button.matches('.switch')?'switch':button.matches('.control--embedded')?'joined':button.matches('.support-code')?'media':button.matches('.status-bar')?'notification':'row';
       const proportionalRow=button.closest('.detail-compact')||button.matches('.settings-disclosure > summary,.settings-list > .link-row,.settings-list > .toggle-line,.settings-list > .setting-choice,.row,#home .current-card > .current-identity');
       const notification=button.closest('.status-notification');
-      const expected=button.matches('.remote-refresh-btn')?height*.375:button.matches('.connection-more')?0:
-        button.matches('.remote-address')?height*.375:family==='action'||family==='switch'?height*.375:family==='joined'?0:family==='media'?12:family==='notification'?parseFloat(getComputedStyle(notification||button).height)*.375:button.matches('.section-link')?12:proportionalRow?height*.375:16;
+      const innerRadius=button.matches('.remote-config-link')?
+        parseFloat(getComputedStyle(button.closest('article')).borderTopLeftRadius)-parseFloat(css.getPropertyValue('--connection-inset')):null;
+      const expected=innerRadius??(button.matches('.remote-refresh-btn,.remote-address,.remote-qr-overlay-btn,.remote-decisions button')?
+        height*.375:family==='action'||family==='switch'?height*.375:family==='joined'?0:family==='media'?12:family==='notification'?parseFloat(getComputedStyle(notification||button).height)*.375:button.matches('.section-link')?12:proportionalRow?height*.375:16);
       if(Math.abs(radius-expected)>.1)problems.push('控件圆角比例不一致：'+label);
       if(family==='action') {
         const icon=button.querySelector('.icon'),contentHeight=icon?parseFloat(getComputedStyle(icon).height):parseFloat(css.lineHeight);

@@ -63,6 +63,9 @@ pub trait CapturePipeline {
 pub trait MediaBackend: Send + Sync {
     fn windows(&self) -> io::Result<Vec<WindowEntry>>;
     fn open(&self, target: WindowId) -> io::Result<Box<dyn CapturePipeline>>;
+    fn verify_target(&self, _: WindowId) -> io::Result<()> {
+        Err(ErrorKind::WouldBlock.into())
+    }
 }
 
 struct Request {
@@ -1029,12 +1032,17 @@ impl Connection {
             .filter(|id| !id.is_empty() && id.len() <= 64)
             .ok_or(ErrorKind::InvalidData)?;
         let id = message.str_at("windowId").ok_or(ErrorKind::InvalidData)?;
-        let listed = self
-            .hub
+        let target = parse_window_id(id).ok_or(ErrorKind::InvalidData)?;
+        let backend = self.hub.lock().backend.clone();
+        let listed = backend
             .windows()
             .unwrap_or_default()
             .into_iter()
-            .find(|entry| window_id(entry.id) == id);
+            .any(|entry| entry.id == target);
+        let destroyed = !listed
+            && backend
+                .verify_target(target)
+                .is_err_and(|error| error.kind() == ErrorKind::NotFound);
         let mut state = self.hub.lock();
         if !state
             .control
@@ -1046,10 +1054,15 @@ impl Connection {
         }
         if let Some(previous) = &state.selection {
             if epoch <= previous.epoch {
-                return Ok((epoch == previous.epoch
-                    && request_id == previous.request_id
-                    && id == previous.target)
-                    .then(|| previous.reply.clone()));
+                if epoch != previous.epoch
+                    || request_id != previous.request_id
+                    || id != previous.target
+                {
+                    return Ok(None);
+                }
+                if previous.reply.str_at("error") != Some("target_pending") {
+                    return Ok(Some(previous.reply.clone()));
+                }
             }
         }
         let Some(active) = &mut state.active else {
@@ -1069,10 +1082,10 @@ impl Connection {
             ("windowId", Json::from(id)),
         ]);
         let now = state.now();
-        match (state.media.release_input(), listed) {
-            (Ok(()), Some(target)) => match state.media.attach(target.id, now) {
+        match state.media.release_input() {
+            Ok(()) if listed => match state.media.attach(target, now) {
                 Ok(proof) => {
-                    state.rebind(target.id, proof, now, true, annex, ordered, epoch);
+                    state.rebind(target, proof, now, true, annex, ordered, epoch);
                     reply.set("epoch", Json::Int(proof.session_epoch as i64));
                 }
                 Err(_) => {
@@ -1080,8 +1093,15 @@ impl Connection {
                     reply.set("error", Json::from("capture_unavailable"));
                 }
             },
-            (Ok(()), None) => reply.set("error", Json::from("target_unavailable")),
-            (Err(_), _) => {
+            Ok(()) => reply.set(
+                "error",
+                Json::from(if destroyed {
+                    "target_gone"
+                } else {
+                    "target_pending"
+                }),
+            ),
+            Err(_) => {
                 state.stop();
                 reply.set("error", Json::from("cleanup_pending"));
             }
@@ -1559,6 +1579,17 @@ pub(crate) fn window_id(window: WindowId) -> String {
     )
 }
 
+fn parse_window_id(id: &str) -> Option<WindowId> {
+    let (hwnd, rest) = id.split_once('-')?;
+    let (pid, created) = rest.split_once('-')?;
+    let target = WindowId {
+        hwnd: usize::from_str_radix(hwnd, 16).ok()? as isize,
+        pid: u32::from_str_radix(pid, 16).ok()?,
+        created_filetime: u64::from_str_radix(created, 16).ok()?,
+    };
+    (window_id(target) == id).then_some(target)
+}
+
 fn response(kind: &str) -> Json {
     Json::object([("type", Json::from(kind))])
 }
@@ -1643,6 +1674,10 @@ impl MediaBackend for Native {
     fn windows(&self) -> io::Result<Vec<WindowEntry>> {
         use nx_win::WindowCatalog;
         nx_win::Desktop.enumerate()
+    }
+
+    fn verify_target(&self, target: WindowId) -> io::Result<()> {
+        nx_win::in_process::verify_window(target)
     }
 
     fn open(&self, target: WindowId) -> io::Result<Box<dyn CapturePipeline>> {
@@ -2142,6 +2177,60 @@ mod tests {
         let active = state.active.as_ref().unwrap();
         assert_eq!(active.window, SECOND);
         assert!(active.lease.is_none() && active.gesture.is_none() && active.presented.is_none());
+        assert!(control.lease.live() && frames.lease.live());
+    }
+
+    #[test]
+    fn selection_retries_a_live_catalog_gap_and_only_commits_confirmed_destruction() {
+        struct Catalog(Arc<AtomicU8>);
+        impl MediaBackend for Catalog {
+            fn windows(&self) -> io::Result<Vec<WindowEntry>> {
+                Ok(Fixture
+                    .windows()?
+                    .into_iter()
+                    .filter(|entry| entry.id != SECOND || self.0.load(Ordering::Acquire) == 1)
+                    .collect())
+            }
+
+            fn open(&self, target: WindowId) -> io::Result<Box<dyn CapturePipeline>> {
+                Fixture.open(target)
+            }
+
+            fn verify_target(&self, target: WindowId) -> io::Result<()> {
+                assert_eq!(target, SECOND);
+                match self.0.load(Ordering::Acquire) {
+                    2 => Err(ErrorKind::NotFound.into()),
+                    3 => Err(ErrorKind::PermissionDenied.into()),
+                    _ => Ok(()),
+                }
+            }
+        }
+
+        let catalog = Arc::new(AtomicU8::new(0));
+        let hub = MediaChannels::new(Catalog(catalog.clone()), Fixture);
+        let (control, frames, old) = channels(&hub);
+        hub.lock().active.as_mut().unwrap().media_epoch = 1;
+        let change = select(3, SECOND, "switch");
+        let retry = || control.reply(&change).unwrap().unwrap();
+        assert_eq!(retry().str_at("error"), Some("target_pending"));
+        assert!(control.reply(&select(2, WINDOW, "late")).unwrap().is_none());
+        assert_eq!(hub.lock().active.as_ref().unwrap().window, WINDOW);
+        old.write(|| Ok(())).unwrap();
+        catalog.store(3, Ordering::Release);
+        assert_eq!(retry().str_at("error"), Some("target_pending"));
+        catalog.store(1, Ordering::Release);
+        let committed = retry();
+        assert!(committed.get("error").is_none());
+        assert_eq!(committed, retry());
+        assert_eq!(hub.lock().active.as_ref().unwrap().window, SECOND);
+
+        control.reply(&select(4, WINDOW, "back")).unwrap();
+        catalog.store(2, Ordering::Release);
+        let closed = select(5, SECOND, "closed");
+        let denied = control.reply(&closed).unwrap().unwrap();
+        assert_eq!(denied.str_at("error"), Some("target_gone"));
+        assert_eq!(control.reply(&closed).unwrap(), Some(denied));
+        assert_eq!(hub.lock().active.as_ref().unwrap().window, WINDOW);
         assert!(control.lease.live() && frames.lease.live());
     }
 

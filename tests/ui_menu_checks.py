@@ -31,12 +31,13 @@ def check(browser, theme, material, output):
           const controls=groups.flatMap(group=>[...group.children]);
           const bounds=node=>node.getBoundingClientRect();
           const menuItems=root.querySelectorAll('.settings-list > .link-row, .settings-list > details > summary');
-          const axis=bounds(root.querySelector('.settings-heading')).left;
+          const heading=root.querySelector('.section-heading');
+          const axis=bounds(heading).left+parseFloat(getComputedStyle(heading).paddingInlineStart);
           return {
             aligned:[...menuItems].every(item=>bounds(item.firstElementChild).left===axis &&
               (!item.lastElementChild.matches('.icon') || bounds(item.lastElementChild).right===bounds(row).right-12)),
             head:sample(head,'padding gap height'),
-            heading:sample(root.querySelector('.settings-heading'),'margin fontSize fontWeight color'),
+            heading:sample(heading,'margin paddingInlineStart fontSize fontWeight color'),
             group:sample(list,'gap backgroundColor boxShadow'),
             row:sample(row,'height fontSize padding borderRadius backgroundColor color'),
             arrow:sample(row.lastElementChild,'width height color'),

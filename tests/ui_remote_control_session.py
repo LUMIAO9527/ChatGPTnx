@@ -22,7 +22,7 @@ def continuity(browser, remote):
     controls, frames, attachments, commands, errors = [], [], [], [], []
     background = set()
     page.on('pageerror', lambda error: errors.append(str(error)))
-    rows = [dict(id=name, title=name) for name in ('first', 'second', 'third')]
+    rows = [dict(id=name, title=name) for name in ('first', 'second', 'third', 'closed')]
 
     def send(route, message):
         route.send(json.dumps(message))
@@ -83,6 +83,10 @@ def continuity(browser, remote):
         assert page.locator('#keyboard').is_disabled()
         assert full()
 
+    def pixel():
+        return page.locator('#plane canvas').evaluate(
+            '(canvas)=>[...canvas.getContext("2d").getImageData(5,5,1,1).data]')
+
     def pick(target):
         page.locator('#pick').click()
         page.locator(f'.fs-card[data-target={target}]').click()
@@ -114,20 +118,32 @@ def continuity(browser, remote):
     wait_for(lambda: len(selections()) == 1)
     second = selections()[-1]
     no_input()
-    # Intentionally withhold the return receipt through the first retry.
+    original = pixel()
+    send(controls[-1], dict(second, type='targetSelected', error='target_pending'))
+    catalogue(controls[-1], [row for row in rows if row['id'] != 'second'])
     wait_for(lambda: len(selections()) >= 2)
     assert selections()[-1] == second
+    assert pixel() == original and page.locator('#plane canvas').is_visible()
+    no_input()
+    catalogue(controls[-1], rows)
+    send(controls[-1], dict(second, type='targetSelected', epoch=12))
+    frame(second['media_epoch'], 12, 'green')
+    page.locator('#keyboard:enabled').wait_for()
+    current_pixel = pixel()
+    assert current_pixel != original
+
     pick('third')
     wait_for(lambda: selections()[-1]['windowId'] == 'third')
     third = selections()[-1]
     send(controls[-1], dict(second, type='targetSelected', epoch=12))
-    frame(second['media_epoch'], 12, 'green')
+    frame(attachments[0]['media_epoch'], 11, 'red', number=2)
     page.wait_for_timeout(120)
     no_input()
-    assert page.locator('#plane canvas').is_hidden()
-    send(controls[-1], dict(third, type='targetSelected', epoch=13))
+    assert pixel() == current_pixel and page.locator('#plane canvas').is_visible()
+    # The replacement frame can beat its receipt on the separate carrier.
     frame(third['media_epoch'], 13, 'blue')
     page.locator('#keyboard:enabled').wait_for()
+    send(controls[-1], dict(third, type='targetSelected', epoch=13))
     assert len(controls) == len(frames) == 1 and full()
     assert not any(m.get('type') == 'leave' for m in commands)
     paint, claim = [m for m in commands if m.get('media_epoch') == third['media_epoch']
@@ -147,6 +163,15 @@ def continuity(browser, remote):
     page.locator('#keyboard:enabled').wait_for()
     assert [m.get('automatic') for m in resize_claims()] == [True, False]
     assert 'third' not in background
+
+    pick('closed')
+    wait_for(lambda: selections()[-1]['windowId'] == 'closed')
+    no_input()
+    send(controls[-1], dict(selections()[-1], type='targetSelected', error='target_gone'))
+    page.locator('#filmstripTray:visible').wait_for()
+    assert page.locator('#plane canvas').is_visible() and full()
+    assert len(controls) == len(frames) == 1
+    page.locator('#pick').click()
 
     catalogue(controls[-1], [])
     page.wait_for_timeout(120)
@@ -192,4 +217,4 @@ if __name__ == '__main__':
         with (patch.dict('os.environ', {'NX_BUILD_ROOT': folder}),
               fixture(True) as remote, browser_session(sys.argv[1]) as chrome):
             continuity(chrome, remote)
-    print('Chrome passed resize focus safety, explicit takeover, switching, route handoff and reconnect.')
+    print('Chrome passed catalog gaps, window closure, resize focus safety, route handoff and reconnect.')

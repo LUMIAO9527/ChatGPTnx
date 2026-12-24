@@ -18,6 +18,7 @@ extern "system" {
 extern "system" {
     fn EnumWindows(callback: unsafe extern "system" fn(isize, isize) -> i32, data: isize) -> i32;
     fn GetShellWindow() -> isize;
+    #[cfg(test)]
     fn GetAncestor(hwnd: isize, flags: u32) -> isize;
     fn GetDesktopWindow() -> isize;
     fn IsWindowVisible(hwnd: isize) -> i32;
@@ -43,10 +44,7 @@ impl Desktop {
     pub(crate) fn identity(hwnd: isize) -> io::Result<WindowId> {
         let mut pid = 0;
         // SAFETY: User32 validates the handle and writes to this PID slot.
-        if hwnd == 0
-            || unsafe { GetAncestor(hwnd, 2) } != hwnd
-            || unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } == 0
-        {
+        if hwnd == 0 || unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } == 0 {
             return Err(io::ErrorKind::NotFound.into());
         }
         // SAFETY: all FILETIME outputs have eight bytes, and the handle is closed once.

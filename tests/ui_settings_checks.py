@@ -43,19 +43,23 @@ CASES = [
       return true;
     }'''),
 ('surfaces/system-rows-share-fill-and-one-pixel-edge', 'open=settings', r'''()=>{
-      const rows = [document.querySelector('[data-key="autostart"]').closest('.toggle-line'),
-        document.querySelector('.settings-list [data-action="connection"]'),
-        ...document.querySelectorAll('.settings-list > .settings-disclosure')];
-      if (rows.length < 7 || rows.some(row => !row)) return false;
+      const rows = [...document.querySelectorAll('.settings-list > *')];
+      if (rows.length < 12) return false;
       const lead = getComputedStyle(rows[0]);
+      const edge = document.createElement('i');
+      edge.style.border = 'var(--surface-stroke)';
+      document.body.append(edge);
+      const {borderTopColor, borderTopWidth} = getComputedStyle(edge);
+      edge.remove();
       return lead.backgroundColor !== getComputedStyle(document.querySelector('#app')).backgroundColor
         && lead.backgroundColor !== 'rgba(0, 0, 0, 0)'
-        && lead.outlineColor !== 'rgba(0, 0, 0, 0)'
+        && borderTopWidth === '1px'
+        && [...document.querySelectorAll('.section-heading')].every(heading => getComputedStyle(heading).boxShadow === 'none')
         && rows.every(row => {
           const style = getComputedStyle(row);
-          return style.backgroundColor === lead.backgroundColor && style.outlineColor === lead.outlineColor
-            && style.outlineWidth === '1px' && style.outlineOffset === '-1px'
-            && style.borderRadius === lead.borderRadius && style.boxShadow === 'none'
+          return style.backgroundColor === lead.backgroundColor
+            && style.borderRadius === lead.borderRadius
+            && style.boxShadow === `${borderTopColor} 0px 0px 0px 1px inset`
             && row.offsetHeight === 42;
         });
     }'''),
@@ -171,7 +175,10 @@ def main(browser,output):
  results=[]
  with browser_session(browser) as engine:
   for palette in ['light','dark']:
-   for name,query,script in CASES:
+   cases = [(name, query, script) for name, query, script in CASES] + [
+       (name + '/solid', query + '&material=solid', script)
+       for name, query, script in CASES if name.startswith('surfaces/')]
+   for name,query,script in cases:
     context=engine.new_context(viewport={'width':520,'height':700},reduced_motion='reduce',color_scheme=palette);page=context.new_page();errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
     try:
      page.set_content(demo_html(query+'&appearance='+palette));page.wait_for_function('window.NX_CASE_READY',timeout=5000);passed=page.evaluate("() => Promise.race([Promise.resolve().then(() => ("+script+")()),new Promise((_,reject)=>setTimeout(()=>reject(new Error('Behavior assertion timed out')),4000))])") is True

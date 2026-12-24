@@ -167,7 +167,9 @@ pub struct Response {
     pub code: u16,
     pub body: Vec<u8>,
     pub(crate) secret: Option<String>,
+    pub(crate) clear_cookie: bool,
     mime: &'static str,
+    immutable: bool,
     pub(crate) upgrade: Option<Channel>,
 }
 impl Response {
@@ -176,8 +178,10 @@ impl Response {
             code,
             body: data.to_bytes().unwrap_or_else(|_| b"{}".to_vec()),
             secret: None,
+            clear_cookie: false,
             upgrade: None,
             mime: "application/json",
+            immutable: false,
         }
     }
     pub fn error(code: u16) -> Self {
@@ -203,10 +207,32 @@ impl Response {
             415 => "Unsupported Media Type",
             _ => "Service Unavailable",
         };
-        write!(output, "HTTP/1.1 {} {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'\r\n", self.code, reason, self.mime, self.body.len())?;
-        if let Some(secret) = &self.secret {
+        let scripts = if self.mime == "text/html" {
+            std::str::from_utf8(&self.body)
+                .ok()
+                .and_then(|html| html.split_once("<script id=\"nx-bootstrap\">"))
+                .and_then(|(_, tail)| tail.split_once("</script>"))
+                .map(|(script, _)| {
+                    format!(
+                        "script-src 'self' 'sha256-{}'; ",
+                        base64::encode(&sha256(script.replace("\r\n", "\n").as_bytes()))
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let cache = if self.immutable {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-store"
+        };
+        write!(output, "HTTP/1.1 {} {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: {cache}\r\nReferrer-Policy: no-referrer\r\nX-NX: 2\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; {scripts}style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'\r\n", self.code, reason, self.mime, self.body.len())?;
+        if self.secret.is_some() || self.clear_cookie {
+            let secret = self.secret.as_deref().unwrap_or("");
+            let max_age = if self.clear_cookie { 0 } else { MAX_AGE };
             let secure = if mode == Mode::Proxy { "; Secure" } else { "" };
-            write!(output, "Set-Cookie: {}={secret}; Path=/v2; HttpOnly; SameSite=Strict; Max-Age={MAX_AGE}{secure}\r\n", mode.cookie())?;
+            write!(output, "Set-Cookie: {}={secret}; Path=/v2; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}\r\n", mode.cookie())?;
         }
         output.write_all(b"\r\n")?;
         output.write_all(&self.body)
@@ -221,9 +247,17 @@ struct Ticket {
 }
 struct Pending {
     peer: String,
+    scope: String,
     name: String,
     proof: [u8; 32],
     approved: Option<bool>,
+}
+struct PairReceipt {
+    id: String,
+    ticket: String,
+    proof: String,
+    secret: String,
+    until: u64,
 }
 struct Session {
     relay: Option<Json>,
@@ -238,6 +272,7 @@ struct Session {
     seen: u64,
     results: VecDeque<(String, Json)>,
     channels: BTreeMap<&'static str, Weak<ChannelLease>>,
+    receipt: Option<PairReceipt>,
 }
 impl Session {
     fn revoke_channels(&mut self) {
@@ -866,7 +901,18 @@ impl Mobile {
         let before = self.sessions.len();
         self.sessions
             .retain(|_, row| row.end > now && now.saturating_sub(row.seen) < IDLE);
-        if before != self.sessions.len() {
+        let mut cleaned = before != self.sessions.len();
+        for row in self.sessions.values_mut() {
+            if row
+                .receipt
+                .as_ref()
+                .is_some_and(|receipt| receipt.until <= now)
+            {
+                row.receipt = None;
+                cleaned = true;
+            }
+        }
+        if cleaned {
             self.save_devices();
         }
         self.checkpoint(now);
@@ -881,8 +927,43 @@ impl Mobile {
         slot: Option<&crate::relay_client::Slot>,
     ) -> Response {
         let data = input.data;
+        let valid_scope = |row: &Session| row.mode == input.mode && row.scope == input.scope();
+        if input.secret.is_some_and(|secret| {
+            self.sessions
+                .get(&sha256(secret.as_bytes()))
+                .is_some_and(valid_scope)
+        }) {
+            return paired_response(None);
+        }
+        let polling = data.str_at("id").filter(|_| fields(data, 2));
+        let scanning = data
+            .str_at("ticket")
+            .filter(|_| fields(data, 1) || fields(data, 2));
+        let proof_hash = data
+            .str_at("proof")
+            .map(|proof| hex(&sha256(proof.as_bytes())));
+        if let Some(proof) = &proof_hash {
+            for receipt in self
+                .sessions
+                .values()
+                .filter(|row| valid_scope(row))
+                .filter_map(|row| row.receipt.as_ref())
+            {
+                if equal(receipt.proof.as_bytes(), proof.as_bytes())
+                    && (polling == Some(receipt.id.as_str())
+                        || scanning.is_some_and(|secret| {
+                            equal(
+                                receipt.ticket.as_bytes(),
+                                hex(&sha256(secret.as_bytes())).as_bytes(),
+                            )
+                        }))
+                {
+                    return paired_response(Some(receipt.secret.clone()));
+                }
+            }
+        }
         let Some(ticket) = &self.ticket else {
-            return Response::error(403);
+            return authorization("ended");
         };
         if ticket.mode != input.mode
             || ticket.origin != input.origin
@@ -891,9 +972,32 @@ impl Mobile {
                 .as_deref()
                 .is_some_and(|slot| slot != input.peer)
         {
-            return Response::error(403);
+            return authorization("ended");
         }
-        if let Some(secret) = data.str_at("ticket").filter(|_| fields(data, 1)) {
+        if let Some(secret) = scanning {
+            if !equal(&ticket.digest, &sha256(secret.as_bytes())) {
+                return authorization("ended");
+            }
+            let proof = match data.str_at("proof") {
+                Some(proof)
+                    if proof.len() == 64 && proof.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+                {
+                    proof.to_owned()
+                }
+                None if fields(data, 1) => match token::<32>() {
+                    Some(proof) => proof,
+                    None => return Response::error(503),
+                },
+                _ => return authorization("ended"),
+            };
+            let digest = sha256(proof.as_bytes());
+            if let Some((id, _)) = self
+                .pending
+                .iter()
+                .find(|(_, row)| row.scope == input.scope() && equal(&row.proof, &digest))
+            {
+                return pair_pending(id, proof);
+            }
             self.attempts.retain(|_, times| {
                 times.retain(|at| now.saturating_sub(*at) < 60);
                 !times.is_empty()
@@ -906,16 +1010,10 @@ impl Mobile {
                 return Response::error(403);
             }
             attempts.push_back(now);
-            if self.pending.len() >= 6
-                || self.pending.values().any(|row| row.approved.is_some())
-                || !equal(&ticket.digest, &sha256(secret.as_bytes()))
-            {
+            if self.pending.len() >= 6 || self.pending.values().any(|row| row.approved.is_some()) {
                 return Response::error(403);
             }
             let Some(id) = token::<8>() else {
-                return Response::error(503);
-            };
-            let Some(proof) = token::<32>() else {
                 return Response::error(503);
             };
             let agent = input.ua.to_ascii_lowercase();
@@ -934,34 +1032,31 @@ impl Mobile {
                 id.clone(),
                 Pending {
                     peer: input.peer.into(),
+                    scope: input.scope().into(),
                     name: name.into(),
-                    proof: sha256(proof.as_bytes()),
+                    proof: digest,
                     approved: None,
                 },
             );
-            return Response::json(
-                202,
-                Json::object([("id", Json::from(id)), ("proof", Json::from(proof))]),
-            );
+            return pair_pending(&id, proof);
         }
-        let (Some(id), Some(proof)) = (data.str_at("id"), data.str_at("proof")) else {
-            return Response::error(403);
+        let (Some(transaction), Some(proof)) = (polling, data.str_at("proof")) else {
+            return authorization("ended");
         };
-        let Some(row) = self.pending.get(id).filter(|row| {
-            fields(data, 2)
-                && row.peer == input.peer
-                && equal(&row.proof, &sha256(proof.as_bytes()))
+        let Some(row) = self.pending.get(transaction).filter(|row| {
+            row.scope == input.scope() && equal(&row.proof, &sha256(proof.as_bytes()))
         }) else {
-            return Response::error(403);
+            return authorization("ended");
         };
         let Some(write) = row.approved else {
-            return Response::json(202, Json::object([("id", Json::from(id))]));
+            return Response::json(202, Json::object([("id", Json::from(transaction))]));
         };
         let (Some(secret), Some(id), Some(csrf)) = (token::<32>(), token::<32>(), token::<32>())
         else {
             return Response::error(503);
         };
         if self.sessions.len() >= 64
+            || (input.mode == Mode::Relay && self.sessions.values().any(valid_scope))
             || (self.paired.is_some()
                 && input.mode == Mode::Relay
                 && !slot.is_some_and(|s| s.name() == input.scope()))
@@ -984,6 +1079,13 @@ impl Mobile {
                 seen: now,
                 results: VecDeque::new(),
                 channels: BTreeMap::new(),
+                receipt: Some(PairReceipt {
+                    id: transaction.to_owned(),
+                    ticket: hex(&ticket.digest),
+                    proof: proof_hash.unwrap(),
+                    secret: secret.clone(),
+                    until: now.saturating_add(180),
+                }),
             },
         );
         if !self.save_devices() {
@@ -991,9 +1093,7 @@ impl Mobile {
             return Response::error(503);
         }
         self.cancel();
-        let mut response = Response::json(200, Json::object([("ok", Json::Bool(true))]));
-        response.secret = Some(secret);
-        response
+        paired_response(Some(secret))
     }
     fn id(&self, email: &str) -> String {
         if email.is_empty() {
@@ -1002,6 +1102,20 @@ impl Mobile {
             hex(&hmac(&self.key, email.as_bytes())[..8])
         }
     }
+}
+fn authorization(state: &str) -> Response {
+    Response::json(403, Json::object([("authorization", Json::from(state))]))
+}
+fn paired_response(secret: Option<String>) -> Response {
+    let mut response = Response::json(200, Json::object([("ok", Json::Bool(true))]));
+    response.secret = secret;
+    response
+}
+fn pair_pending(id: &str, proof: String) -> Response {
+    Response::json(
+        202,
+        Json::object([("id", Json::from(id)), ("proof", Json::from(proof))]),
+    )
 }
 fn fields(data: &Json, count: usize) -> bool {
     data.as_object().is_some_and(|value| value.len() == count)
@@ -1027,7 +1141,9 @@ impl Dispatch<'_> {
 }
 fn endpoint(path: &str) -> Option<bool> {
     match path {
-        "/v2/pair" | "/v2/accounts/switch" | "/v2/resume/toggle" | "/v2/providers/refresh" => Some(true),
+        "/v2/pair" | "/v2/accounts/switch" | "/v2/resume/toggle" | "/v2/providers/refresh" => {
+            Some(true)
+        }
         "/v2/session" | "/v2/status" | "/v2/control" | "/v2/frames" => Some(false),
         _ => None,
     }
@@ -1215,8 +1331,20 @@ pub(crate) fn snapshot(mobile: &mut Mobile, source: &Json, now: u64) -> Json {
     }
     result.set("revision", Json::Int(mobile.status_revision));
     // Billing updates do not invalidate a pending account-switch confirmation.
-    result.set("provider_accounts", source.get("provider_accounts").cloned().unwrap_or_else(|| Json::Array(vec![])));
-    result.set("provider_savings", source.get("provider_savings").cloned().unwrap_or(Json::Null));
+    result.set(
+        "provider_accounts",
+        source
+            .get("provider_accounts")
+            .cloned()
+            .unwrap_or_else(|| Json::Array(vec![])),
+    );
+    result.set(
+        "provider_savings",
+        source
+            .get("provider_savings")
+            .cloned()
+            .unwrap_or(Json::Null),
+    );
     result
 }
 // Session metadata only. Do not put the machine name in the public relay URL.
@@ -1267,7 +1395,11 @@ pub(crate) fn dispatch_with_slot(
         return Response::error(405);
     }
     let available = mobile.available();
-    if !available && !(mobile.enabled && input.path == "/v2/session") {
+    if !available && (input.path == "/v2/pair" || (!mobile.enabled && input.path == "/v2/session"))
+    {
+        return Response::error(503);
+    }
+    if !available && input.path != "/v2/session" {
         return Response::error(403);
     }
     mobile.expire(now);
@@ -1275,8 +1407,36 @@ pub(crate) fn dispatch_with_slot(
         return mobile.pair(&input, now, slot);
     }
     let Some(key) = input.secret.map(|secret| sha256(secret.as_bytes())) else {
+        if input.path == "/v2/session" {
+            return if available {
+                authorization("missing")
+            } else {
+                Response::error(503)
+            };
+        }
         return Response::error(403);
     };
+    if available && input.path == "/v2/session" && matches!(input.mode, Mode::Wifi | Mode::Private)
+    {
+        if let Some(row) = mobile.sessions.get_mut(&key).filter(|row| {
+            row.mode == input.mode
+                && row.scope != input.scope()
+                && row
+                    .scope
+                    .rsplit_once(':')
+                    .zip(input.scope().rsplit_once(':'))
+                    .is_some_and(|((old_host, _), (new_host, _))| old_host == new_host)
+        }) {
+            // Cookies already follow this host across listener ports. Keep the
+            // proven device and commit its new binding before accepting input.
+            let old = std::mem::replace(&mut row.scope, input.scope().into());
+            if !mobile.save_devices() {
+                mobile.sessions.get_mut(&key).unwrap().scope = old;
+                return Response::error(503);
+            }
+            mobile.sessions.get_mut(&key).unwrap().revoke_channels();
+        }
+    }
     dispatch_authenticated(mobile, desktop, input, now, key, available)
 }
 
@@ -1341,6 +1501,11 @@ fn dispatch_authenticated(
         .get_mut(&key)
         .filter(|row| row.mode == input.mode && row.scope == input.scope())
     else {
+        if input.path == "/v2/session" {
+            let mut response = authorization("ended");
+            response.clear_cookie = true;
+            return response;
+        }
         return Response::error(403);
     };
     if !available {
@@ -1389,7 +1554,9 @@ fn dispatch_authenticated(
         "/v2/status" => Response::json(200, snapshot(mobile, &desktop.snapshot(), now)),
         "/v2/providers/refresh" => {
             let Some(id) = input.data.str_at("providerId").filter(|id| {
-                fields(input.data, 1) && id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                fields(input.data, 1)
+                    && id.len() == 32
+                    && id.bytes().all(|byte| byte.is_ascii_hexdigit())
             }) else {
                 return Response::error(400);
             };
@@ -1494,13 +1661,18 @@ fn dispatch_authenticated(
     }
 }
 pub fn asset_version() -> String {
-    let mut assets = crate::assets::mobile_assets().iter().collect::<Vec<_>>();
-    assets.sort_unstable_by_key(|asset| asset.name);
-    let raw: Vec<_> = assets
-        .into_iter()
-        .flat_map(|asset| asset.bytes.iter().copied())
-        .collect();
-    hex(&sha256(&raw)[..6])
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            let mut assets = crate::assets::mobile_assets().iter().collect::<Vec<_>>();
+            assets.sort_unstable_by_key(|asset| asset.name);
+            let raw: Vec<_> = assets
+                .into_iter()
+                .flat_map(|asset| asset.bytes.iter().copied())
+                .collect();
+            hex(&sha256(&raw)[..6])
+        })
+        .clone()
 }
 fn asset(name: &str, query: Option<&str>) -> Option<Response> {
     let file = crate::assets::mobile_asset(name)?;
@@ -1522,6 +1694,10 @@ fn asset(name: &str, query: Option<&str>) -> Option<Response> {
             };
             let digest = base64::encode(&sha256(text.replace("__NXV__", &version).as_bytes()));
             data = data.replace(&format!("__SRI_{name}__"), &digest);
+            data = data.replace(
+                &format!("\"./{name}?"),
+                &format!("\"/assets/{version}/{name}?"),
+            );
         }
     }
     let mime = if name.ends_with(".html") {
@@ -1535,8 +1711,10 @@ fn asset(name: &str, query: Option<&str>) -> Option<Response> {
         code: 200,
         body: data.into_bytes(),
         secret: None,
+        clear_cookie: false,
         upgrade: None,
         mime,
+        immutable: false,
     })
 }
 pub struct Direct<'a> {
@@ -1589,11 +1767,24 @@ pub fn handle(
     {
         return Response::error(403);
     }
-    if !mobile.available() && (post || path != "/v2/session") {
-        return Response::error(403);
-    }
     if query.is_some() && (post || path.starts_with("/v2/")) {
         return Response::error(400);
+    }
+    if !post {
+        if let Some((version, name)) = path
+            .strip_prefix("/assets/")
+            .and_then(|p| p.split_once('/'))
+        {
+            if name != "index.html" && crate::assets::mobile_asset(name).is_some() {
+                if version != asset_version() || query.is_some_and(|q| q != format!("v={version}"))
+                {
+                    return Response::error(409);
+                }
+                let mut response = asset(name, Some(&format!("v={version}"))).unwrap();
+                response.immutable = response.code == 200;
+                return response;
+            }
+        }
     }
     let name = if path == "/" {
         "index.html"
@@ -1680,6 +1871,7 @@ fn direct_calls_require_the_original_live_write_lease() {
             seen: 100,
             results: VecDeque::new(),
             channels: BTreeMap::new(),
+            receipt: None,
         },
     );
     let control = mobile
