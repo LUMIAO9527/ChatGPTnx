@@ -28,6 +28,8 @@ def connection_checks(engine, palette, material='glass'):
     private = page.locator('[data-action=remote-mode][data-value=tailscale]')
     wifi = page.locator('[data-action=remote-mode][data-value=wifi]')
     relay = page.locator('[data-action=remote-mode][data-value=relay]')
+    power = page.locator('.sheet-head .remote-power')
+    settings = page.locator('.sheet-head .remote-power + [data-action=connection]')
 
     def on(route):
         page.wait_for_selector(f'.sheet[data-page="{route}"]')
@@ -83,6 +85,7 @@ def connection_checks(engine, palette, material='glass'):
     back.click()
     on('settings')
     back.click()
+    gear_path = page.locator('#home [data-action=settings] svg path').get_attribute('d')
     page.click('#home [data-action=remote]')
     on('remote')
     page.wait_for_selector('.remote-qr-image')
@@ -109,14 +112,24 @@ def connection_checks(engine, palette, material='glass'):
     assert not page.locator('.remote-qr-image,.remote-confirmation,.remote-issuing').count()
     page.evaluate('restoreRemoteDemo()')
     page.wait_for_function("document.querySelector('[data-value=relay] .segment-dot')?.dataset.state==='ready'")
+    assert settings.is_visible() and settings.get_attribute('title') == '连接设置'
+    assert settings.get_attribute('aria-label') == '连接设置'
+    assert settings.evaluate("""button => button.getBoundingClientRect().left >=
+        button.previousElementSibling.getBoundingClientRect().right""")
+    sliders_path = settings.locator('svg path').get_attribute('d')
+    assert sliders_path != gear_path
+    assert sliders_path == page.evaluate("""() => new DOMParser()
+        .parseFromString(NXComponents.icon('sliders'), 'image/svg+xml').querySelector('path').getAttribute('d')""")
+    assert not page.locator('.remote-body [data-action=connection]').count()
     capture('01-remote-private-off')
 
-    # The device-list link opens the overview with the ordinary back stack.
-    page.click('.remote-device-head [data-action=connection]')
+    # The top-bar button opens the overview on the ordinary back stack.
+    settings.click()
     on('connection')
     back.click()
     on('remote')
     assert 'active' in private.get_attribute('class').split()
+    assert power.get_attribute('data-enabled') == 'true'
     # The guidance card reaches the same form directly and returns in one step.
     page.click('.remote-actions-row [data-action=connection-private]')
     on('connection-private')
@@ -197,9 +210,15 @@ def connection_checks(engine, palette, material='glass'):
     page.locator('.status-dismiss:visible').click()
     capture('02-remote-private-listening')
 
-    page.click('.sheet-head [data-action=remote-toggle]')
+    power.click()
     page.wait_for_selector('.remote-power[data-enabled=false]')
-    page.click('.remote-device-head [data-action=connection]')
+    settings.click()
+    on('connection')
+    back.click()
+    on('remote')
+    assert power.get_attribute('data-enabled') == 'false'
+    assert private.is_disabled() and 'active' in private.get_attribute('class').split()
+    settings.click()
     on('connection')
     page.click('.connection-lanes [data-action=connection-private]')
     on('connection-private')

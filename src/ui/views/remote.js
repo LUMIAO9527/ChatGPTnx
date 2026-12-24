@@ -154,14 +154,14 @@ window.NXRemote = (() => {
     const headActions = `<button type="button" class="remote-power" data-action="remote-toggle"
       data-enabled="${enabled}" aria-pressed="${enabled}" aria-label="${enabled?'暂停':'恢复'}远程连接"
       data-controlling="${controlling}" title="${enabled?'暂停':'恢复'}远程连接" ${locked}>
-      <i class="remote-power-dot" aria-hidden="true"></i>${!loaded?'正在读取':controlling?'操控中':enabled?'已开启':'已暂停'}</button>`;
+      <i class="remote-power-dot" aria-hidden="true"></i>${!loaded?'正在读取':controlling?'操控中':enabled?'已开启':'已暂停'}</button>`
+      +tool('sliders','connection','连接设置',`title="连接设置" ${locked}`);
     const base = {headActions, cls:'remote-body'};
     const active = sharing && devices.find(d=>sharing.id ? d.id===sharing.id : d.name===sharing.name);
     const first = sharing ? deviceRow(active || {...sharing,id:sharing.id || 'live'},false,sharing) : '';
     const rows = first + devices.filter(d=>d!==active).map(d=>deviceRow(d,state.deviceManagementReady&&!locked)).join('');
     const list = `<section class="remote-devices" aria-labelledby="remote-devices-title">
-      <div class="remote-device-head"><h3 id="remote-devices-title" tabindex="-1">已配对设备<span>${devices.length} 台</span></h3>
-        <button class="remote-config-link" data-action="connection" ${locked}>连接设置${icon('chevron')}</button></div>
+      <h3 id="remote-devices-title" tabindex="-1">已配对设备<span>${devices.length} 台</span></h3>
       ${state.stopSave==='pending'?'<p class="remote-stop-save" role="status">共享已停止，状态尚未保存。重试期间请勿重启。</p>':''}
       <ul class="remote-device-list">${rows||'<li class="remote-device remote-empty">暂无已配对设备</li>'}</ul>
     </section>`;

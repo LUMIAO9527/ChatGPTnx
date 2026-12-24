@@ -278,7 +278,7 @@ button.remote-refresh-btn {
 /* Keep the scroll range stable as the last two rows are removed. */
 
 .remote-devices h3 {
-  display: flex; align-items: center; justify-content: space-between;
+  display: flex; align-items: center; gap: 6px;
   margin: 4px 4px 8px; font-size: var(--font-body); font-weight: 600;
 }
 .remote-devices h3 span { color: var(--muted); font-size: var(--font-small); font-weight: 400; }
@@ -384,9 +384,6 @@ button.remote-config-link {
 .remote-config-link:hover:not(:disabled) { background:var(--surface-2); }
 .remote-config-link svg { flex:none; width:14px; height:14px; color:var(--muted); }
 .remote-config-link small { margin-left:auto; }
-.remote-device-head { display:flex; align-items:center; justify-content:space-between; margin:-5px 0 1px; }
-.remote-device-head h3 { margin:0 4px; gap:6px; }
-.remote-body .remote-config-link { width:auto; gap:2px; min-height:32px; color:var(--muted); font-size:var(--font-small); }
 .connection-overview article.connection-lanes { padding:0 4px; }
 .connection-lane { position:relative; padding:2px 0; }
 .connection-lane+.connection-lane::before {

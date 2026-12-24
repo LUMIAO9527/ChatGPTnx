@@ -15,7 +15,7 @@ class RemoteDesktopPageContracts(unittest.TestCase):
     def test_settings_entry(self):
         main = (ROOT/'src/ui/views/remote.js').read_text(encoding='utf-8')
         self.assertNotIn('relay-url',main)
-        self.assertIn('data-action="connection"', main)
+        self.assertIn("tool('sliders','connection','连接设置'", main)
         self.assertIn("content:'配置私网',action:'connection-private'", main)
         settings = (ROOT/'src/ui/views/settings.js').read_text(encoding='utf-8')
         for marker in ('复制电脑登记信息','连接设置','手动扫码直连','测试连接','高级选项'):
