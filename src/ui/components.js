@@ -66,11 +66,13 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   const refreshIcon = '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>';
   const loaderIcon = '<path d="M21 12a9 9 0 1 1-6.219-8.56"/>';
   const statusDot = '<circle cx="9" cy="9" r="5"/>';
-  const statusHalo = '<circle class="icon-halo" cx="9" cy="9" r="8"/>';
+  const statusDotHalo = '<circle class="icon-halo" cx="9" cy="9" r="8"/>';
+  const statusPlay = 'M5.5 6.45A1.55 1.55 0 0 1 7.72 5.06L13.06 7.6A1.55 1.55 0 0 1 13.06 10.4L7.72 12.94A1.55 1.55 0 0 1 5.5 11.55Z';
   const statusIcons = {
-    statusDot: ['icon--status-ok', statusHalo+statusDot],
+    statusDot: ['icon--status-ok', statusDotHalo+statusDot],
     statusDotMuted: ['icon--status-muted', statusDot],
-    statusTriangle: ['icon--status-danger', statusHalo+'<path d="M6.5 5 14 9 6.5 13Z"/>']
+    statusTriangle: ['icon--status-danger',
+      `<path class="icon-halo" d="${statusPlay}" transform="translate(9 9) scale(1.5) translate(-9 -9)"/><path d="${statusPlay}"/>`]
   };
   const icon = (n, c='') => Object.hasOwn(statusIcons,n)
     ? `<svg class="icon icon--status ${statusIcons[n][0]} ${c}" viewBox="0 0 18 18" aria-hidden="true">${statusIcons[n][1]}</svg>`

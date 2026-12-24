@@ -46,12 +46,14 @@ def connection_checks(engine, palette, material='glass'):
         assert power.get_attribute('aria-pressed') == value
         assert power.evaluate("""(button, enabled) => {
             const svg=button.querySelector('svg'), style=getComputedStyle(button);
-            const mark=svg.querySelector(enabled ? 'circle:not(.icon-halo)' : 'path');
+            const shape=enabled ? 'circle' : 'path';
+            const mark=svg.querySelector(shape+':not(.icon-halo)');
             const halo=svg.querySelector('.icon-halo');
             const next=button.nextElementSibling;
             const template=document.createElement('template');
             template.innerHTML=NXComponents.icon(enabled ? 'statusDot' : 'statusTriangle');
-            if(!mark || !halo || !svg.isEqualNode(template.content.firstElementChild) || button.textContent.trim() ||
+            if(!mark || !halo?.matches(shape) || svg.children.length!==2 ||
+                !svg.isEqualNode(template.content.firstElementChild) || button.textContent.trim() ||
                 ![button,next].every(n=>n.matches('.control.control--icon.tool')) ||
                 button.offsetWidth!==next.offsetWidth ||
                 button.offsetHeight!==next.offsetHeight ||
@@ -59,17 +61,22 @@ def connection_checks(engine, palette, material='glass'):
             if(!enabled) {
                 const {x,y,width,height}=mark.getBBox();
                 const middleY=y+height/2;
-                const top=mark.getPointAtLength(0);
-                const tip=mark.getPointAtLength(Math.hypot(width,height/2));
-                const bottom=mark.getPointAtLength(mark.getTotalLength()-height);
                 const near=(a,b)=>Math.abs(a-b)<.05;
                 const box=svg.viewBox.baseVal;
-                const markStyle=getComputedStyle(mark);
-                if(!near(top.x,x) || !near(top.y,y) || !near(bottom.x,x) || !near(bottom.y,y+height) ||
-                   !near(tip.x,x+width) || !near(tip.y,middleY) ||
-                   !near(x+width/3,box.x+box.width/2) || !near(middleY,box.y+box.height/2) ||
-                   markStyle.strokeLinejoin!=='round' || parseFloat(markStyle.strokeWidth)<2 ||
-                   markStyle.stroke!==markStyle.fill)return false;
+                const outline=mark.getAttribute('d');
+                const scale=svg.getCTM().inverse().multiply(halo.getCTM());
+                const tipX=x+width-.2;
+                const corners=[...outline.matchAll(/A([0-9.]+) ([0-9.]+)/g)];
+                if(halo.getAttribute('d')!==outline || corners.length!==3 ||
+                   corners.some(([,rx,ry])=>Number(rx)<1.5 || Number(ry)<1.5) ||
+                   scale.a<=1 || !near(scale.a,scale.d) || !near(scale.b,0) || !near(scale.c,0) ||
+                   !near(scale.e/(1-scale.a),box.x+box.width/2) ||
+                   !near(scale.f/(1-scale.d),box.y+box.height/2) ||
+                   !near(mark.getPointAtLength(0).x,x) ||
+                   !near(mark.getPointAtLength(mark.getTotalLength()-1).x,x) ||
+                   !near(middleY,box.y+box.height/2) ||
+                   !mark.isPointInFill(new DOMPoint(tipX,middleY)) ||
+                   mark.isPointInFill(new DOMPoint(tipX,middleY-height/4)))return false;
             }
             const paint=document.createElement('canvas').getContext('2d');
             paint.fillStyle=getComputedStyle(mark).fill;
@@ -77,16 +84,14 @@ def connection_checks(engine, palette, material='glass'):
             paint.fillStyle=style.getPropertyValue(enabled ? '--ok' : '--danger').trim();
             const haloStyle=getComputedStyle(halo);
             return fill===paint.fillStyle && haloStyle.fill===getComputedStyle(mark).fill &&
-                haloStyle.stroke==='none' && svg.querySelectorAll('circle').length===(enabled ? 2 : 1) &&
-                svg.querySelectorAll('path').length===(enabled ? 0 : 1);
+                haloStyle.stroke==='none' && getComputedStyle(mark).stroke==='none';
         }""", enabled)
         halo = power.locator('.icon-halo')
         opacity = float(halo.evaluate('n=>getComputedStyle(n).opacity'))
         power.hover()
         hover_opacity = float(halo.evaluate('n=>getComputedStyle(n).opacity'))
         assert hover_opacity > opacity > 0
-        return (halo.get_attribute('cx'), halo.get_attribute('cy'), halo.get_attribute('r'),
-                opacity, hover_opacity)
+        return opacity, hover_opacity
 
     def capture(name, *, full_form=False):
         assert page.evaluate("""() => [...document.querySelectorAll('#app,.sheet-body,.connection-page')]
