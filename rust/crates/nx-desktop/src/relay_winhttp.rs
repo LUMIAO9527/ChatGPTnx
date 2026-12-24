@@ -442,12 +442,14 @@ fn start_frames(
         .spawn(move || {
             let run = || -> io::Result<()> {
                 let mut wire = Wss::connect_path(&origin, "/_relay/frames")?;
-                carrier.while_live(|| {
-                    worker_route.while_live(|| {
-                        wire.send(&attach)?;
-                        wire.send_binary(&nonce)
-                    })
-                })?;
+                if !carrier.live() || !worker_route.live() {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                wire.send(&attach)?;
+                if !carrier.live() || !worker_route.live() {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                wire.send_binary(&nonce)?;
                 let socket = &wire.socket;
                 std::thread::scope(|scope| {
                     let route = &worker_route;
@@ -501,11 +503,10 @@ pub(crate) fn write_frames(
     while carrier.live() && route.live() {
         match outgoing.recv_timeout(WRITER_STOP_POLL) {
             Ok(frame) => {
-                // Lock order is carrier, route, media topology and channel leases.
-                // Expiry is checked under all these locks immediately before send.
-                if let Err(error) = carrier
-                    .while_live(|| route.while_live(|| frame.permit.write(|| send(&frame.raw))))
-                {
+                if let Err(error) = frame.permit.write_if(
+                    || carrier.live() && route.live(),
+                    || send(&frame.raw),
+                ) {
                     if error.kind() != io::ErrorKind::Interrupted {
                         break;
                     }

@@ -5872,7 +5872,10 @@ mod shutdown_tests {
             let releases: Vec<_> = release_events.try_iter().collect();
             let paused = media.admission_stopped();
             finish.send(()).unwrap();
-            writer.join().unwrap().unwrap();
+            assert_eq!(
+                writer.join().unwrap().unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
             assert!(cleaned && paused);
             assert_eq!(releases, [Held::Key(17), Held::Mouse(0)]);
             assert!(queued

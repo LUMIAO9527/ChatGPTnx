@@ -769,7 +769,7 @@ fn failed_cleanup_blocks_input_and_retries_before_reacquiring() {
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }
 #[test]
-fn ack_timeout_closes_phone_frames_and_rejects_old_control() {
+fn ack_timeout_resumes_phone_frames_and_rejects_old_control() {
     let events = Recorded::default();
     let mut mobile = Mobile::new([4; 32]);
     mobile.enabled = true;
@@ -798,11 +798,11 @@ fn ack_timeout_closes_phone_frames_and_rejects_old_control() {
     control.send(&format!(r#"{{"type":"acquire",{binding}}}"#));
     let receipt = Json::parse_bytes(&control.packet().body).unwrap();
     let lease = receipt.str_at("leaseId").unwrap();
-    assert_eq!(
-        frames.packet().opcode,
-        8,
-        "phone must observe the frame channel closing"
-    );
+    let recovered = frames.packet();
+    assert_eq!(recovered.opcode, 2, "phone media resumes on the same carrier");
+    let recovered = phone_metadata(&recovered.body);
+    assert_eq!(recovered.int_at("epoch"), Some(epoch));
+    assert!(recovered.int_at("frameId").unwrap() > id);
     control.send(&format!(
         r#"{{"type":"text","value":"stale","leaseId":"{lease}","seq":1,{binding}}}"#
     ));

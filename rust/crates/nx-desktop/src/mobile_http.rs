@@ -485,7 +485,18 @@ impl Channel {
                 if !control && !self.auth.live() {
                     break;
                 }
-                channel.send_frame(stream)?;
+                if let Err(error) = channel.send_frame(stream) {
+                    // Release the input lease before notifying the peer, even if
+                    // the failed write discovered a desktop lock or pause.
+                    drop(connection);
+                    let code = if error.kind() == io::ErrorKind::PermissionDenied {
+                        1008u16
+                    } else {
+                        1011
+                    };
+                    let _ = send(stream, 8, &code.to_be_bytes(), false);
+                    return Err(error);
+                }
             }
             let deadline = now + Duration::from_millis(if control { 100 } else { 16 });
             match frames.recv(stream, deadline) {

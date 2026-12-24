@@ -401,7 +401,10 @@ impl<C: Counters> Client<C> {
             } else if let Some((record, mut permit)) = queued {
                 channel.frame_write = Some(permit.track());
                 if let Err(error) = send(record, Some(permit)) {
-                    if error.kind() != io::ErrorKind::WouldBlock {
+                    if !matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) {
                         closed.push(id);
                     }
                 }
