@@ -526,7 +526,7 @@ html,body,:root[data-appearance="dark"] body {background:var(--bg)}
 .console-shell {padding:0 12px 12px;--deck:min(calc(218px + 10px),32cqh)}
 
 
-.c-target {flex:1;height:100%;padding-inline:8px;background:var(--surface);border-radius:var(--radius-control)}
+.c-target {flex:1;height:100%;background:var(--surface);border-radius:var(--radius-control)}
 .c-stop-btn {background:var(--surface-2);color:inherit}
 .c-main {flex:1;display:grid;grid-template-rows:minmax(0,1fr) 16px 42px var(--deck);transition:grid-template-rows .25s}
 .stage {min-height:0;border-radius:var(--radius-card);box-shadow:var(--surface-rim)}
