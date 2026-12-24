@@ -137,7 +137,7 @@
       const proportionalRow=button.closest('.detail-compact')||button.matches('.settings-disclosure > summary,.settings-list > .link-row,.settings-list > .toggle-line,.settings-list > .setting-choice,.row,#home .current-card > .current-identity');
       const notification=button.closest('.status-notification');
       const expected=button.matches('.remote-refresh-btn')?height*.375:button.matches('.connection-more')?0:
-        button.matches('.remote-power,.remote-address')?height*.375:family==='action'||family==='switch'?height*.375:family==='joined'?0:family==='media'?12:family==='notification'?parseFloat(getComputedStyle(notification||button).height)*.375:button.matches('.section-link')?12:proportionalRow?height*.375:16;
+        button.matches('.remote-address')?height*.375:family==='action'||family==='switch'?height*.375:family==='joined'?0:family==='media'?12:family==='notification'?parseFloat(getComputedStyle(notification||button).height)*.375:button.matches('.section-link')?12:proportionalRow?height*.375:16;
       if(Math.abs(radius-expected)>.1)problems.push('控件圆角比例不一致：'+label);
       if(family==='action') {
         const icon=button.querySelector('.icon'),contentHeight=icon?parseFloat(getComputedStyle(icon).height):parseFloat(css.lineHeight);
@@ -151,7 +151,7 @@
       const operation=button.dataset.action||'';
       const content=(button.querySelector(':scope > .control-content')||button).textContent.trim();
       const confirmation=['execute-switch','execute-remove','adopt','start-add','start-reauth','install-update'].includes(operation)||['import-start','uninstall-start'].includes(operation)&&!content.startsWith('正在')||['use-reset','resume-clear'].includes(operation)&&content==='确认';
-      const expectedWeight=button.matches('.remote-power')?500:button.matches('.remote-routes .active')?580:
+      const expectedWeight=button.matches('.remote-routes .active')?580:
         button.matches('.connection-page .segmented .control,[data-page="connection"] .sheet-foot .control')?650:
         button.matches('.connection-page .control')?600:confirmation?550:400;
       if(Number(css.fontWeight)!==expectedWeight)problems.push('操作按钮字重不一致：'+label);

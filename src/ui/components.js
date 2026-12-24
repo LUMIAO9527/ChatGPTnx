@@ -65,7 +65,15 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   */
   const refreshIcon = '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>';
   const loaderIcon = '<path d="M21 12a9 9 0 1 1-6.219-8.56"/>';
-  const icon = (n, c='') => n==='refresh'||c==='spinner'
+  const statusDot = '<circle cx="9" cy="9" r="5"/>';
+  const statusIcons = {
+    statusDot: ['icon--status-ok', '<circle class="icon-halo" cx="9" cy="9" r="8"/>'+statusDot],
+    statusDotMuted: ['icon--status-muted', statusDot],
+    statusTriangle: ['icon--status-danger', '<path d="M9 3.5 15 14H3Z"/>']
+  };
+  const icon = (n, c='') => Object.hasOwn(statusIcons,n)
+    ? `<svg class="icon icon--status ${statusIcons[n][0]} ${c}" viewBox="0 0 18 18" aria-hidden="true">${statusIcons[n][1]}</svg>`
+    : n==='refresh'||c==='spinner'
     ? `<svg class="icon ${c}" viewBox="0 0 24 24" aria-hidden="true" style="stroke-width:2">${c==='spinner'?loaderIcon:refreshIcon}</svg>`
     : n==='github'
     ? `<svg class="icon ${c}" viewBox="0 0 16 16" aria-hidden="true" style="fill:currentColor;stroke:none"><path d="${githubMark}"></path></svg>`
@@ -96,7 +104,11 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     const pager=pagination({page,totalPages,key,label});
     return `<div class="disclosure-list${pager?' has-pagination':''}" data-collection="${esc(key)}" data-item-count="${items.length}"><div class="disclosure-list-pages" data-motion-pages="collection:${esc(key)}" data-page="${page}" data-page-count="${totalPages}"><div class="resume-page-content">${rows||`<div class="inline-empty" role="status">${esc(empty)}</div>`}</div></div>${pager?`<div class="resume-inline-tools">${pager}</div>`:''}</div>`;
   }
-  const tool=(i,action,label,attrs='',iconClass='')=>actionButton({content:icon(i,iconClass),action,label,attrs,iconOnly:true,size:['refresh-one','usage-refresh'].includes(action)?'small':'regular',className:'tool'});
+  const tool=(i,action,label,attrs='',iconClass='',className='')=>actionButton({
+    content:icon(i,iconClass), action,label,attrs,iconOnly:true,
+    size:['refresh-one','usage-refresh'].includes(action)?'small':'regular',
+    className:className?'tool '+className:'tool'
+  });
 
   function selectionButton({label,checked,action,email,disabled=false}) {
     const mixed=checked==='mixed';

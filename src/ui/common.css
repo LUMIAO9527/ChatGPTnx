@@ -18,6 +18,12 @@ input, select, .field, .detail-line, .quota-failure, .mark { border-radius: var(
 .badge, .current-chip, .coverage, .track { border-radius: var(--radius-pill); }
 [hidden] { display: none !important; }
 .icon { width: 19px; height: 19px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
+.icon--status { fill:currentColor; stroke:none; }
+.icon--status-muted { color:var(--muted); }
+.icon--status-ok { color:var(--ok); }
+.icon--status-danger { color:var(--danger); stroke:currentColor; }
+.icon-halo { opacity:.22; }
+.control--icon:hover:not(:disabled) .icon-halo { opacity:.36; }
 #app { width: var(--panel-width); height: var(--panel-height); position: relative; overflow: hidden; background: var(--bg); border-radius: var(--window-r);
   box-shadow: var(--shadow-window); isolation: isolate; contain: paint; }
 body:not(.demo) #app {

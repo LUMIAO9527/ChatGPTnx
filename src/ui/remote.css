@@ -5,8 +5,6 @@
   --remote-warn: #a2661a;
   --remote-qr-bg: #ffffff;
   --remote-qr-shadow: 0 10px 26px rgb(18 32 54 / .09), 0 2px 6px rgb(18 32 54 / .05), inset 0 0 0 1px rgb(255 255 255 / .92);
-  --remote-pill-bg: rgb(255 255 255 / .42);
-  --remote-pill-edge: rgb(81 96 119 / .14);
   --remote-seg-track: rgb(60 75 97 / .08);
   --remote-seg-thumb: rgb(255 255 255 / .76);
   --remote-field-bg: rgb(255 255 255 / .46);
@@ -16,8 +14,6 @@
 :root[data-appearance="dark"] .sheet[data-page="remote"] {
   --remote-warn: #f0c27b;
   --remote-qr-shadow: 0 12px 30px rgb(0 0 0 / .38), 0 2px 8px rgb(0 0 0 / .22), 0 0 0 1px rgb(255 255 255 / .12);
-  --remote-pill-bg: rgb(255 255 255 / .08);
-  --remote-pill-edge: rgb(221 234 255 / .14);
   --remote-seg-track: rgb(185 205 233 / .09);
   --remote-seg-thumb: rgb(210 225 245 / .18);
   --remote-field-bg: rgb(18 22 30 / .42);
@@ -26,46 +22,12 @@
 :root[data-material="solid"] .sheet[data-page="remote"] {
   --remote-seg-track: var(--surface-2);
   --remote-seg-thumb: var(--bg);
-  --remote-pill-bg: var(--surface);
-  --remote-pill-edge: var(--line);
   --remote-field-bg: var(--bg);
 }
 
 .sheet[data-page="remote"] .sheet-head { height:var(--sheet-header-height); padding:0 12px 0 10px; gap:6px; }
 .sheet[data-page="remote"] .sheet-head h2 { font-weight:640; letter-spacing:-.3px; }
 .sheet[data-page="remote"] .demo-tag { display:none; }
-.remote-power {
-  height: 26px; padding: 0 9px 0 8px;
-  transition:background-color 180ms var(--ease), border-color 180ms var(--ease);
-  display: inline-flex; align-items: center; gap: 6px;
-  border-radius: 9.75px;
-  background: var(--remote-pill-bg);
-  border: 1px solid var(--remote-pill-edge);
-  font-size: var(--font-small); font-weight: 500; color: var(--ink);
-}
-.remote-power:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--ink) 8%, var(--remote-pill-bg));
-  box-shadow: var(--shadow-selected);
-}
-.remote-power:active:not(:disabled) { transform: scale(.97); }
-.remote-power-dot {
-  width: 6px; height: 6px; border-radius: 50%; flex: 0 0 6px;
-  background: var(--muted); opacity: .55;
-  transition: background 180ms var(--ease), box-shadow 180ms var(--ease);
-}
-.remote-power[data-enabled="true"] .remote-power-dot {
-  background: var(--ok); opacity: 1;
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 22%, transparent);
-}
-.remote-power[data-controlling="true"] {
-  --remote-pill-bg:color-mix(in srgb,var(--ok) 15%,var(--surface));
-  --remote-pill-edge:color-mix(in srgb,var(--ok) 30%,transparent);
-}
-@media (prefers-reduced-motion:no-preference) {
-  .remote-power[data-controlling="true"] .remote-power-dot { animation:remote-pulse 1.8s ease-in-out infinite; }
-}
-.remote-power[data-enabled="false"] { color: var(--muted); }
-
 /* 4.2 主体容器：单层通透布局，零多余嵌套，严格 14px 边线 */
 .sheet-body.remote-body {
   flex: 1; min-height: 0;

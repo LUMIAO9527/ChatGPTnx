@@ -149,13 +149,13 @@ window.NXRemote = (() => {
   }
   function view() {
     const {enabled, devices, sharing} = state;
-    const controlling = !!sharing?.control;
     const locked = running || !loaded || desktopStatus()==='switching' ? 'disabled' : '';
-    const headActions = `<button type="button" class="remote-power" data-action="remote-toggle"
-      data-enabled="${enabled}" aria-pressed="${enabled}" aria-label="${enabled?'暂停':'恢复'}远程连接"
-      data-controlling="${controlling}" title="${enabled?'暂停':'恢复'}远程连接" ${locked}>
-      <i class="remote-power-dot" aria-hidden="true"></i>${!loaded?'正在读取':controlling?'操控中':enabled?'已开启':'已暂停'}</button>`
-      +tool('sliders','connection','连接设置',`title="连接设置" ${locked}`);
+    const powerLabel = !loaded ? '正在读取远程连接状态'
+      : enabled ? '远程连接已开启，点击暂停' : '远程连接已暂停，点击开启';
+    const powerIcon = !loaded ? 'statusDotMuted' : enabled ? 'statusDot' : 'statusTriangle';
+    const power = tool(powerIcon,'remote-toggle',powerLabel,
+      `title="${powerLabel}" data-enabled="${enabled}" aria-pressed="${enabled}" ${locked}`,'','remote-power');
+    const headActions = power+tool('sliders','connection','连接设置',`title="连接设置" ${locked}`);
     const base = {headActions, cls:'remote-body'};
     const active = sharing && devices.find(d=>sharing.id ? d.id===sharing.id : d.name===sharing.name);
     const first = sharing ? deviceRow(active || {...sharing,id:sharing.id || 'live'},false,sharing) : '';

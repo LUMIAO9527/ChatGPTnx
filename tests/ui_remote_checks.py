@@ -36,6 +36,33 @@ def connection_checks(engine, palette, material='glass'):
         if route.startswith('connection') and route != 'connection-guide':
             page.wait_for_selector(f'.sheet[data-page="{route}"] .connection-page')
 
+    def check_power(enabled):
+        value = str(enabled).lower()
+        power.and_(page.locator(f'[data-enabled={value}]:enabled')).wait_for()
+        page.mouse.move(2, 2)
+        label = '远程连接已开启，点击暂停' if enabled else '远程连接已暂停，点击开启'
+        assert power.get_attribute('title') == label
+        assert power.get_attribute('aria-label') == label
+        assert power.get_attribute('aria-pressed') == value
+        assert power.evaluate("""(button, enabled) => {
+            const svg=button.querySelector('svg'), style=getComputedStyle(button);
+            const mark=svg.querySelector(enabled ? 'circle:not(.icon-halo)' : 'path');
+            const next=button.nextElementSibling;
+            const template=document.createElement('template');
+            template.innerHTML=NXComponents.icon(enabled ? 'statusDot' : 'statusTriangle');
+            if(!mark || !svg.isEqualNode(template.content.firstElementChild) || button.textContent.trim() ||
+                ![button,next].every(n=>n.matches('.control.control--icon.tool')) ||
+                button.offsetWidth!==next.offsetWidth ||
+                button.offsetHeight!==next.offsetHeight ||
+                style.backgroundColor!=='rgba(0, 0, 0, 0)' || style.borderTopColor!=='rgba(0, 0, 0, 0)')return false;
+            const paint=document.createElement('canvas').getContext('2d');
+            paint.fillStyle=getComputedStyle(mark).fill;
+            const fill=paint.fillStyle;
+            paint.fillStyle=style.getPropertyValue(enabled ? '--ok' : '--danger').trim();
+            return fill===paint.fillStyle && svg.querySelectorAll('circle').length===(enabled ? 2 : 0)
+                && svg.querySelectorAll('path').length===(enabled ? 0 : 1);
+        }""", enabled)
+
     def capture(name, *, full_form=False):
         assert page.evaluate("""() => [...document.querySelectorAll('#app,.sheet-body,.connection-page')]
             .every(n=>n.scrollWidth<=n.clientWidth+1)"""), name
@@ -121,6 +148,11 @@ def connection_checks(engine, palette, material='glass'):
     assert sliders_path == page.evaluate("""() => new DOMParser()
         .parseFromString(NXComponents.icon('sliders'), 'image/svg+xml').querySelector('path').getAttribute('d')""")
     assert not page.locator('.remote-body [data-action=connection]').count()
+    check_power(True)
+    halo = power.locator('.icon-halo')
+    halo_opacity = float(halo.evaluate('n=>getComputedStyle(n).opacity'))
+    power.hover()
+    assert float(halo.evaluate('n=>getComputedStyle(n).opacity')) > halo_opacity > 0
     capture('01-remote-private-off')
 
     # The top-bar button opens the overview on the ordinary back stack.
@@ -211,7 +243,9 @@ def connection_checks(engine, palette, material='glass'):
     capture('02-remote-private-listening')
 
     power.click()
-    page.wait_for_selector('.remote-power[data-enabled=false]')
+    check_power(False)
+    page.wait_for_selector('.remote-qr-overlay [data-action=remote-toggle]')
+    capture('07-remote-paused')
     settings.click()
     on('connection')
     back.click()
@@ -237,7 +271,8 @@ def connection_checks(engine, palette, material='glass'):
     page.wait_for_selector('.remote-qr-overlay [data-action=remote-toggle]')
     assert 'active' in private.get_attribute('class').split()
     assert page.locator('.remote-power[data-enabled=false]').is_visible()
-    page.click('.remote-qr-overlay [data-action=remote-toggle]')
+    power.click()
+    check_power(True)
     page.get_by_text('手动扫码未开启', exact=True).wait_for()
     page.click('.remote-actions-row [data-action=connection-private]')
     on('connection-private')
@@ -315,10 +350,9 @@ CASES = [
         if(phase==='paused'||phase==='resume')$('.remote-power').click();
         else await NXPreview.refresh();
         await wait(phase==='paused'||phase==='resume'?500:1400);
-        if(phase==='sharing' && (!$('.remote-device:first-child[data-sharing] .remote-sharing-stop')
-          || $('.remote-power').innerText.trim()!=='操控中'
-          || $('.remote-power').title!=='暂停远程连接'))return false;
-        if(phase==='idle' && $('.remote-power').innerText.trim()!=='已开启')return false;
+        if(phase==='sharing' && !$('.remote-device:first-child[data-sharing] .remote-sharing-stop'))return false;
+        if((phase==='sharing'||phase==='idle') && (!$('.remote-power[data-enabled="true"] .icon-halo')
+          || $('.remote-power').title!=='远程连接已开启，点击暂停'))return false;
         if(phase==='pending'){
           const pin=$('.remote-qr-card .remote-pin-code');
           if(image!==$('.remote-qr-image')||!pin||pin.textContent!=='1234 5678'||pin.scrollWidth>148||$('.remote-body').inert||
@@ -527,7 +561,7 @@ CASES = [
       if (!qr() || /开始配对|启用|收起/.test(document.querySelector('#sheet').innerText)) return false;
       toggle();
       await new Promise(r => setTimeout(r, 1200));
-      if (qr() || !document.querySelector('[aria-label="恢复远程连接"]')
+      if (qr() || !document.querySelector('.remote-power[aria-label="远程连接已暂停，点击开启"] .icon--status-danger path')
           || document.querySelector('.remote-qr-card').dataset.paused!=='true') return false;
       if(!document.querySelector('.remote-bar')||document.querySelector('.remote-power').dataset.enabled!=='false')return false;
       document.querySelector('[data-action="remote-revoke"]').click();
