@@ -32,12 +32,14 @@ for key,label,sc in [('home','首页 · 常规',None),('home-single','首页 · 
 add('02 · 首页','remote-connection','远程连接 · 已配对设备',route='remote')
 add('02 · 首页','remote-routes','远程连接 · 连接方式',route='remote',
     steps=[{'waitFor':'.remote-qr-image'}],note='线路用滑块选择，每项带 6px 实时状态圆点。')
-add('02 · 首页','remote-pairing','远程连接 · 扫码配对',route='remote',
+add('02 · 首页','remote-private-auto','远程连接 · 私网未开启扫码',route='remote',
+    steps=[selector('[data-action="remote-mode"][data-value="tailscale"]')])
+add('02 · 首页','remote-pairing','远程连接 · 私网扫码配对',route='remote',private='manual',
     steps=[selector('[data-action="remote-mode"][data-value="tailscale"]')])
 add('02 · 首页','remote-pairing-wifi','远程连接 · 局域网配对',route='remote',
     steps=[selector('[data-action="remote-mode"][data-value="wifi"]')],
     note='Wi-Fi 使用 HTTP 明文，仅限可信局域网。')
-add('02 · 首页','remote-pairing-expired','远程连接 · 配对码过期',route='remote',
+add('02 · 首页','remote-pairing-expired','远程连接 · 配对码过期',route='remote',private='manual',
     steps=[selector('[data-action="remote-mode"][data-value="tailscale"]'),
            {'simulate':'expire-pair'},{'waitFor':'.remote-qr-card[data-expired="true"]','wait':260}],
     note='归零后覆盖毛玻璃遮罩，点击即可刷新。')
@@ -85,7 +87,13 @@ add(G,'usage-identity-changed','个人用量 · 身份变化',route='usage',scen
 
 G='06 · 设置与参与账号'
 add(G,'settings','设置 · 三个一级分组',route='settings')
-add(G,'settings-connection','设置 · 远程连接',route='connection')
+add(G,'settings-connection','设置 · 连接设置',route='connection')
+add(G,'settings-connection-relay','连接设置 · 云中继',route='connection-relay')
+add(G,'settings-connection-guide','云中继 · 部署说明',route='connection-guide')
+add(G,'settings-private-auto','私网 · 自动直连',route='connection-private')
+add(G,'settings-private-manual','私网 · 手动扫码直连',route='connection-private',private='manual')
+add(G,'settings-private-advanced','私网 · 高级选项',route='connection-private',private='manual',
+    steps=[selector('[data-value="disclosure"]')])
 add(G,'query-forbidden','权限拒绝 · 暂停查询',scenario='query-forbidden')
 add(G,'query-cooling','请求过频 · 等待冷却',scenario='query-cooling')
 add(G,'monitor-degraded','任务监控 · 延迟重试',scenario='monitor-degraded')

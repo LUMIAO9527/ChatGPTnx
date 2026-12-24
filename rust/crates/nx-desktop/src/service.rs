@@ -503,7 +503,77 @@ impl Default for Service {
         Self::new()
     }
 }
-fn private_listener(data: Option<&Json>) -> std::io::Result<crate::mobile_ws::Listener> {
+struct PrivateBinding {
+    address: std::net::SocketAddrV4,
+    network: std::net::Ipv4Addr,
+    prefix: u32,
+    origin: String,
+}
+
+impl PrivateBinding {
+    fn listen(&self) -> std::io::Result<crate::mobile_ws::Listener> {
+        crate::mobile_ws::Listener::bind(
+            crate::mobile_http::Mode::Private,
+            self.address,
+            self.network,
+            self.prefix,
+            &self.origin,
+        )
+    }
+
+    fn install(
+        self,
+        listeners: &mut Vec<crate::mobile_listener::ListenerTask>,
+    ) -> std::io::Result<bool> {
+        use crate::{mobile_http::Mode, mobile_listener::ListenerTask};
+        let previous = listeners
+            .iter()
+            .position(|listener| listener.mode == Mode::Private);
+        if previous.is_some_and(|index| {
+            let listener = &listeners[index];
+            listener.address == self.address.into()
+                && listener.origin == self.origin
+                && listener.network.is_some_and(|(_, network, mask)| {
+                    network == u32::from(self.network) && mask.count_ones() == self.prefix
+                })
+        }) {
+            return Ok(false);
+        }
+        let previous = previous
+            .filter(|index| listeners[*index].address == self.address.into())
+            .map(|index| {
+                let listener = listeners.remove(index);
+                let (_, network, mask) = listener
+                    .network
+                    .expect("private listener has an IPv4 network");
+                let binding = Self {
+                    address: self.address,
+                    network: network.into(),
+                    prefix: mask.count_ones(),
+                    origin: listener.origin.clone(),
+                };
+                listener.release_socket();
+                binding
+            });
+        match self.listen().and_then(ListenerTask::start) {
+            Ok(listener) => {
+                listeners.retain(|current| current.mode != Mode::Private);
+                listeners.push(listener);
+                Ok(true)
+            }
+            Err(error) => {
+                if let Some(restored) =
+                    previous.and_then(|binding| binding.listen().and_then(ListenerTask::start).ok())
+                {
+                    listeners.push(restored);
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+fn private_binding(data: Option<&Json>) -> std::io::Result<PrivateBinding> {
     use crate::mobile_adapters::{adapters, mask, private_network};
     use std::net::{Ipv4Addr, ToSocketAddrs};
     let parse = || {
@@ -549,21 +619,14 @@ fn private_listener(data: Option<&Json>) -> std::io::Result<crate::mobile_ws::Li
         {
             return None;
         }
-        Some((
-            std::net::SocketAddrV4::new(adapter.ip, port),
+        Some(PrivateBinding {
+            address: std::net::SocketAddrV4::new(adapter.ip, port),
             network,
             prefix,
-            format!("http://{host}:{port}"),
-        ))
+            origin: format!("http://{host}:{port}"),
+        })
     };
-    let (address, network, prefix, origin) = parse().ok_or(std::io::ErrorKind::InvalidInput)?;
-    crate::mobile_ws::Listener::bind(
-        crate::mobile_http::Mode::Private,
-        address,
-        network,
-        prefix,
-        &origin,
-    )
+    parse().ok_or(std::io::ErrorKind::InvalidInput.into())
 }
 
 fn relay_identity_in(
@@ -1871,7 +1934,9 @@ impl Service {
                 .any(|route| route.mode == Mode::Private)
                 && self.mobile_private.is_some()
             {
-                if let Ok(listener) = private_listener(self.mobile_private.as_ref()) {
+                if let Ok(listener) = private_binding(self.mobile_private.as_ref())
+                    .and_then(|binding| binding.listen())
+                {
                     let _ = self.attach_mobile_listener(listener);
                 }
             }
@@ -2267,33 +2332,17 @@ impl Service {
                 ),
             )]);
         }
-        // Rebinding a listener we already own would fail with address in use.
-        let same_private = self
-            .mobile_private
-            .as_ref()
-            .zip(data)
-            .is_some_and(|(saved, next)| {
-                ["id", "port", "cidr", "host"].iter().all(|key| {
-                    let value = |j: &Json| {
-                        j.str_at(key)
-                            .map(str::to_owned)
-                            .or_else(|| j.int_at(key).map(|x| x.to_string()))
-                            .unwrap_or_default()
-                    };
-                    value(saved) == value(next)
-                }) && crate::mobile_adapters::adapters()
-                    .iter()
-                    .any(|a| Some(a.id.as_str()) == saved.str_at("id"))
-            })
-            && self
-                .mobile_listeners
-                .iter()
-                .any(|l| l.mode == Mode::Private);
-        if action == "test-private" && same_private {
-            return Json::object([("steps", Json::Array(vec![Json::from("私网已在监听")]))]);
-        }
         if action == "test-private" {
-            return match private_listener(data) {
+            let result = private_binding(data).and_then(|binding| {
+                if self.mobile_listeners.iter().any(|listener| {
+                    listener.mode == Mode::Private && listener.address == binding.address.into()
+                }) {
+                    Ok(())
+                } else {
+                    binding.listen().map(drop)
+                }
+            });
+            return match result {
                 Ok(_) => Json::object([(
                     "steps",
                     Json::Array(vec![Json::from("网卡、端口与网段已验证")]),
@@ -2518,39 +2567,38 @@ impl Service {
                         error = "invalid_relay_url";
                     }
                 }
-                "configure-private"
-                    if same_private || (self.mobile_private.is_none() && text("id").is_empty()) =>
-                {
-                    ()
-                }
+                "configure-private" if self.mobile_private.is_none() && text("id").is_empty() => (),
                 "configure-private" => {
-                    if text("id").is_empty() {
-                        self.mobile_private = None;
-                        mobile.cancel_mode(Mode::Private);
-                        mobile.revoke_control();
+                    let result = if text("id").is_empty() {
                         self.mobile_listeners
                             .retain(|route| route.mode != Mode::Private);
-                        persist_state = true;
+                        Ok((None, true))
                     } else {
-                        let listener = private_listener(data);
-                        match listener {
-                            Ok(listener) => {
+                        private_binding(data).and_then(|binding| {
+                            let changed = if mobile.enabled {
+                                binding.install(&mut self.mobile_listeners)?
+                            } else {
+                                binding.listen()?;
+                                false
+                            };
+                            Ok((data.cloned(), changed))
+                        })
+                    };
+                    match result {
+                        Ok((config, changed)) => {
+                            if changed {
                                 mobile.cancel_mode(Mode::Private);
-                                mobile.revoke_control();
-                                self.mobile_pair = None;
-                                self.mobile_private = data.cloned();
-                                self.mobile_listeners
-                                    .retain(|existing| existing.mode != listener.mode);
-                                if mobile.enabled {
-                                    match crate::mobile_listener::ListenerTask::start(listener) {
-                                        Ok(listener) => self.mobile_listeners.push(listener),
-                                        Err(_) => error = "private_route_unavailable",
-                                    }
+                                mobile.revoke_route(Mode::Private);
+                                if self.mobile_pair.as_ref().and_then(|row| row.str_at("mode"))
+                                    == Some("tailscale")
+                                {
+                                    self.mobile_pair = None;
                                 }
-                                persist_state = true;
                             }
-                            Err(_) => error = "invalid_or_unavailable_private_route",
+                            self.mobile_private = config;
+                            persist_state = true;
                         }
+                        Err(_) => error = "invalid_or_unavailable_private_route",
                     }
                 }
                 _ => error = "unknown_remote_action",
@@ -2656,7 +2704,7 @@ impl Service {
                     ),
                     (
                         "tailscale",
-                        Json::from(if ready(Mode::Proxy) || ready(Mode::Private) {
+                        Json::from(if self.mobile_private.is_some() && ready(Mode::Private) {
                             "ready"
                         } else {
                             "unavailable"
@@ -5223,6 +5271,73 @@ fn error_result_with_method(error: &str, method: &str) -> Json {
         ("error", Json::from(error)),
         ("method", Json::from(method)),
     ])
+}
+
+#[cfg(test)]
+mod private_connection_tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
+
+    #[test]
+    fn rechecking_and_clearing_private_settings_keeps_remote_paused() {
+        let mut service = Service::new();
+        service.mobile_private = Some(Json::object([("id", Json::from("test-private"))]));
+        let status = service.remote_connection(&[Json::from("recheck")]);
+        assert_eq!(status.bool_at("enabled"), Some(false));
+        assert_eq!(
+            status.get("routes").unwrap().str_at("tailscale"),
+            Some("unavailable")
+        );
+
+        let saved = service.remote_connection(&[Json::from("configure-private"), Json::Null]);
+        assert_eq!(saved.str_at("error"), Some(""));
+        assert_eq!(saved.bool_at("enabled"), Some(false));
+        assert_eq!(saved.get("private"), Some(&Json::Null));
+        assert!(service.mobile_listeners.is_empty());
+    }
+
+    #[test]
+    fn editing_private_cidr_reuses_the_port_and_unavailable_port_keeps_the_listener() {
+        let available = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let SocketAddr::V4(address) = available.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let SocketAddr::V4(other) = occupied.local_addr().unwrap() else {
+            unreachable!()
+        };
+        drop(available);
+        let bind = |address: SocketAddrV4, network, prefix| PrivateBinding {
+            address,
+            network,
+            prefix,
+            origin: format!("http://{address}"),
+        };
+        let mut listeners = Vec::new();
+        assert!(
+            bind(address, Ipv4Addr::LOCALHOST, 32)
+                .install(&mut listeners)
+                .unwrap()
+        );
+        assert!(
+            !bind(address, Ipv4Addr::LOCALHOST, 32)
+                .install(&mut listeners)
+                .unwrap()
+        );
+        assert!(
+            bind(address, Ipv4Addr::new(127, 0, 0, 0), 24)
+                .install(&mut listeners)
+                .unwrap()
+        );
+        assert!(
+            bind(other, Ipv4Addr::LOCALHOST, 32)
+                .install(&mut listeners)
+                .is_err()
+        );
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(listeners[0].address, address.into());
+        assert_eq!(listeners[0].network.unwrap().2.count_ones(), 24);
+    }
 }
 
 #[cfg(test)]

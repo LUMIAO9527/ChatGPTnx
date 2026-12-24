@@ -577,6 +577,7 @@ fn pairing_prefers_platform_markers_over_android_compatibility() {
         assert_eq!(first.code, 202);
         let pending = state.pending(102);
         assert_eq!(pending.as_array().unwrap()[0].str_at("ua"), Some(expected));
+        assert_eq!(pending.as_array().unwrap()[0].str_at("mode"), Some("wifi"));
     }
 }
 

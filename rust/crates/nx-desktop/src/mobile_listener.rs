@@ -1,7 +1,7 @@
 use std::io;
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -10,7 +10,9 @@ use crate::mobile_ws::Listener;
 
 pub struct ListenerTask {
     stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
     requests: mpsc::Receiver<Incoming>,
+    pub(crate) address: SocketAddr,
     pub origin: String,
     pub mode: Mode,
     pub(crate) network: Option<(std::net::Ipv4Addr, u32, u32)>,
@@ -29,10 +31,11 @@ impl ListenerTask {
         let (send, requests) = mpsc::sync_channel(4);
         let stop = Arc::new(AtomicBool::new(false));
         let running = stop.clone();
+        let address = listener.addr()?;
         let origin = listener.origin.clone();
         let mode = listener.mode;
         let network = listener.direct_network();
-        thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("nx-mobile-listener".into())
             .spawn(move || {
                 let active = Arc::new(AtomicUsize::new(0));
@@ -63,7 +66,9 @@ impl ListenerTask {
             })?;
         Ok(Self {
             stop,
+            thread: Some(thread),
             requests,
+            address,
             network,
             origin,
             mode,
@@ -72,6 +77,13 @@ impl ListenerTask {
 
     pub(crate) fn receive(&self) -> Option<Incoming> {
         self.requests.try_recv().ok()
+    }
+
+    pub(crate) fn release_socket(mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 impl Drop for ListenerTask {

@@ -34,7 +34,7 @@
     loginBrowserMenuOpen:false,
     codexPrompt:null,
     codexBrowserChosen:false,
-    binding:null};
+    binding:null,connectionForm:null};
   let connected = false, bridgeError = '', acting = false, previousFocus = null, previousFocusKey = null, freshSignature = '', pollTimer = null, panelVisible = !!config.demo;
   let focusFlags=[], focusGuardRevision=0, statementDialog=null, folderPickerPending=false;
   const panelEditorSelector='input:not([type=checkbox],[type=radio],[type=file]),textarea,select,[contenteditable=true]';
@@ -42,6 +42,8 @@
   const app = $('#app');
   app.innerHTML = '<main id="home"></main><section id="sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden></section><div id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>';
   const home = $('#home'), sheet = $('#sheet');
+  for(const phase of ['input','change'])sheet.addEventListener(phase,event=>
+    NXConnection.edit(ui.connectionForm,event.target,phase,sheet,()=>renderSheet()));
   window.NXRuntime.installScrollFades(app);
   // Pages that show one account's own saved password and 2FA through the vault.
   const credentialPages = new Set(['detail', 'reauth']);
@@ -388,6 +390,7 @@
       saved.collectionPages={...ui.collectionPages};
     }
     if(ui.page==='settings')saved.settingsScrollFloor=ui.settingsScrollFloor;
+    if(ui.page==='connection-relay')saved.connectionForm=ui.connectionForm;
     if(credentialPages.has(ui.page))saved.vaultOpen=ui.vaultExpanded.has(ui.email);
     if(ui.page==='detail'){
       saved.resetOpen=ui.resetExpanded.has(ui.email);
@@ -427,7 +430,7 @@
     const sheetVisible=panelVisible&&!sheet.hidden;
     const addOpen=sheetVisible&&ui.page==='add';
     const expanded=sheetVisible&&!!details&&!details.closest('[hidden]');
-    const remote=sheetVisible&&['remote','connection'].includes(ui.page);
+    const remote=sheetVisible&&(ui.page==='remote'||Object.hasOwn(NXConnection.titles,ui.page));
     const modal=sheetVisible&&(['confirm','remove','reauth','data-export','data-import','account-transfer',
       'account-fill','credential-import','credential-fill','uninstall'].includes(ui.page)||!!(ui.providerForm||ui.providerConfirm||ui.binding||ui.resumeClearConfirm||resetConfirmation)||
       Boolean(sheet.contains(focused)&&focused?.matches(panelEditorSelector)&&!focused.closest('[hidden]')));
@@ -551,13 +554,20 @@
     ui.page=page;ui.email=target;
     if(page!=='quota-overview'){ui.providerForm=false;ui.providerConfirm=null;}
     if(page==='usage'&&ui.scope!=='all')void loadProviderSavings(ui.scope);
-    if(page==='connection')NXConnection.enter(api,target,()=>{if(ui.page==='connection')renderSheet();});
+    ui.connectionForm=saved?.connectionForm||
+      (Object.hasOwn(NXConnection.titles,page)&&page!=='connection-guide'?{page}:null);
     home.inert=true;sheet.hidden=false;
     setSize('workspace');renderSheet(false);
     if(saved){restoreScroll(sheet,saved.scroll);restoreFocus(sheet,saved.focus);}
-    if(!saved?.focus) $('#sheet-title')?.focus({preventScroll:true});
+    if(!saved?.focus||!sheet.contains(document.activeElement)) $('#sheet-title')?.focus({preventScroll:true});
     window.NXMotion?.paint(sheet);
     if(ui.page==='remote')window.NXRemote.enter(remoteContext());
+    const form=ui.connectionForm;
+    if(form&&!form.loaded)void NXConnection.load(form,api,()=>{
+      if(ui.connectionForm!==form)return;
+      renderSheet();
+      if(document.activeElement===$('#sheet-title'))restoreFocus(sheet,saved?.focus);
+    });
   }
   function closeSheet(animate=true) {
     if(window.NXDataTransfer?.busy(ui.page))return;
@@ -571,15 +581,22 @@
     else window.NXMotion?.stop();
     resetConfirmation=null;ui.resumeClearConfirm=false;
     feedback.clear();clearNotification();navigation.invalidate();ui.recording=null;
-    ui.vaultExpanded.clear();ui.vaultDraft='';ui.page=null;ui.email=null;ui.history=[];sheet.hidden=true;home.inert=false;
+    ui.vaultExpanded.clear();ui.vaultDraft='';ui.page=null;ui.email=null;ui.connectionForm=null;ui.history=[];sheet.hidden=true;home.inert=false;
     publishPanelFocus();
     setSize('home');renderHome();
     restoreFocus(home,previousFocusKey);
     if(!home.contains(document.activeElement))home.querySelector('button')?.focus({preventScroll:true});
   }
-  function back() {
-    if(ui.page==='connection'&&NXConnection.back())return;
-    if(window.NXDataTransfer?.busy(ui.page))return;
+  let confirmingConnectionBack=false;
+  async function back() {
+    if(window.NXDataTransfer?.busy(ui.page)||ui.connectionForm?.saving||confirmingConnectionBack)return;
+    const form=ui.connectionForm;
+    if(NXConnection.dirty(form)){
+      confirmingConnectionBack=true;
+      try{
+        if(!await confirmInPanel('放弃未保存的连接设置？')||ui.connectionForm!==form)return;
+      }finally{confirmingConnectionBack=false;}
+    }
     const saved=ui.history.pop();if(!saved){closeSheet();return;}
     ui.scope=saved.scope;ui.usagePlatform=saved.usagePlatform||'all';show(saved.page,saved.email,false,saved);
   }
@@ -766,7 +783,10 @@
         foot=`<button class="control control--large secondary" data-action="back" ${data.switching?'disabled':''}>返回</button>${data.switch_recovery_needed?recoveryButton():`<button class="control control--large primary control--confirmation" data-action="execute-switch" ${attr} ${disabled()}>${ui.switchKind==='relay'?'开始接力':'确认切换'} ${icon('arrow')}</button>`}`;break;
       }
       case 'connection':
-        ({title,body,foot}=NXConnection.view(esc,segmented,icon));break;
+      case 'connection-private':
+      case 'connection-relay':
+      case 'connection-guide':
+        ({title,body,foot}=NXConnection.view(ui.page,ui.connectionForm));break;
       case 'remote':
         ({title,body,cls,headActions,backAction}=window.NXRemote.view());break;
       case 'settings':
@@ -878,7 +898,7 @@
     if (outgoing?.isConnected && outgoing.dataset.active==='false')
       window.NXRemote.fadeOut(outgoing,content);
 
-    if(window.NXDataTransfer?.busy(ui.page))sheet.querySelector('.sheet-head [data-action="back"]').disabled=true;
+    if(window.NXDataTransfer?.busy(ui.page)||ui.connectionForm?.saving)sheet.querySelector('.sheet-head [data-action="back"]').disabled=true;
     if(!preserve){const body=sheet.querySelector('.sheet-body');if(body)body.scrollTop=0;}
     if(preserve)for(const saved of oldFields){const node=document.getElementById(saved.id);if(node&&sheet.contains(node)){if(node!==saved.node)node.replaceWith(saved.node);const live=saved.node;live.value=saved.value;if(saved.invalid)live.setAttribute('aria-invalid',saved.invalid);if(saved.focused){live.focus({preventScroll:true});try{live.setSelectionRange(saved.start,saved.end);}catch{}}}}
     if(ui.page==='add'&&addDraft)for(const [field,value] of Object.entries(addDraft.fields)){
@@ -1348,8 +1368,22 @@
         break;
       case 'dismiss-feedback':clearNotification();break;
       case 'feedback-details':{clearNotification();break;}
-      case 'connection':show('connection',val);break;
-      case 'connection-action':await NXConnection.act(val,api,remoteContext().copy,b);break;
+      case 'connection':
+      case 'connection-private':
+      case 'connection-relay':
+      case 'connection-guide':show(b.dataset.action);break;
+      case 'connection-action':{
+        const form=ui.connectionForm;
+        await NXConnection.act(form,val,{api,copy:remoteContext().copy,
+          render:()=>{if(ui.connectionForm===form)renderSheet();},
+          saved:()=>{
+            if(ui.connectionForm!==form)return;
+            form.saving=false;
+            void back();
+            notify('连接设置已保存',{tone:'success'});
+          }},b);
+        break;
+      }
       case 'remote':show('remote');break;
       case 'settings':show('settings');break;
       case 'purchase-account':show('purchase');break;
@@ -1711,7 +1745,7 @@
       case 'error':if(data.last_error?.id)await run('dismiss_error',data.last_error.id);else {clearNotification();render();}break;
     }} catch(error){if(navigation.current(ticket))notifyFailure(error);}
   });
-  app.addEventListener('compositionstart',event=>{if(event.target.matches('.field'))composingField=event.target;});
+  app.addEventListener('compositionstart',event=>{if(event.target.matches('.field,.remote-field[data-connection]'))composingField=event.target;});
   app.addEventListener('compositionend',()=>{composingField=null;if(deferredSheet){deferredSheet=false;renderSheet();}});
   if(config.demo||window.chrome?.webview)app.addEventListener('paste',event=>{
     if(!credentialPages.has(ui.page)||!ui.binding||ui.binding.busy||ui.binding.pending||event.target.closest?.('input,textarea'))return;
