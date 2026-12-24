@@ -429,11 +429,13 @@ impl State {
                     receipt.set("error", Json::from("stale_frame"));
                     return Ok(receipt);
                 }
-                if self
-                    .media
-                    .acquire_input(message.bool_at("automatic") == Some(true))
-                    .is_err()
-                {
+                // Versioned clients must explicitly opt in to foreground activation.
+                let automatic = if active.media_epoch != 0 {
+                    message.bool_at("automatic") != Some(false)
+                } else {
+                    message.bool_at("automatic") == Some(true)
+                };
+                if self.media.acquire_input(automatic).is_err() {
                     receipt.set("type", Json::from("focus"));
                     return Ok(receipt);
                 }
@@ -2218,9 +2220,31 @@ mod tests {
 
     #[test]
     fn capture_resize_rebinds_in_place_but_target_destruction_is_reported() {
-        let hub = MediaChannels::new(Fixture, Fixture);
+        struct Foreground(Arc<Mutex<(WindowId, Vec<bool>)>>);
+        impl InputController for Foreground {
+            fn acquire(&mut self, target: WindowId, automatic: bool) -> io::Result<()> {
+                let mut desktop = self.0.lock().unwrap();
+                desktop.1.push(automatic);
+                if automatic && desktop.0 != target {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                desktop.0 = target;
+                Ok(())
+            }
+
+            fn execute(&mut self, _: WindowId, _: &Event) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn release(&mut self, _: Held) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let desktop = Arc::new(Mutex::new((SECOND, Vec::new())));
+        let hub = MediaChannels::new(Fixture, Foreground(desktop.clone()));
         let (control, frames, _) = channels(&hub);
-        {
+        let (output, resized) = {
             let mut state = hub.lock();
             let active = state.active.as_mut().unwrap();
             active.media_epoch = 1;
@@ -2245,13 +2269,64 @@ mod tests {
             assert_eq!(active.window, WINDOW);
             assert_eq!(active.media_epoch, 1);
             assert!(active.proof.session_epoch > old.session_epoch && active.lease.is_none());
+            let resized = active.proof;
+            assert!(state.media.submit(
+                Frame {
+                    proof: resized,
+                    sample_qpc_us: now,
+                    config_rev: 1,
+                    is_keyframe: true,
+                    payload: vec![1],
+                },
+                now
+            ));
+            assert!(state.media.next_frame(now).is_some());
+            assert!(state.media.presented(resized));
+            state.active.as_mut().unwrap().presented = Some((resized, now));
+            (output, resized)
+        };
+        // There has been no focus or heartbeat message since the resize.
+        let epoch = Json::Int(resized.session_epoch as i64);
+        let mut acquire = Json::object([
+            ("type", "acquire".into()),
+            ("windowId", window_id(WINDOW).into()),
+            ("media_epoch", Json::Int(1)),
+            ("epoch", epoch.clone()),
+            ("generation", epoch.clone()),
+            ("protection", epoch),
+            ("frameId", Json::Int(resized.seq as i64)),
+            ("claim_id", Json::Int(1)),
+        ]);
+        assert_eq!(
+            control.reply(&acquire).unwrap().unwrap().str_at("type"),
+            Some("focus")
+        );
+        acquire.set("automatic", Json::Bool(true));
+        acquire.set("claim_id", Json::Int(2));
+        assert_eq!(
+            control.reply(&acquire).unwrap().unwrap().str_at("type"),
+            Some("focus")
+        );
+        assert!(hub.lock().active.as_ref().unwrap().lease.is_none());
+        assert_eq!(*desktop.lock().unwrap(), (SECOND, vec![true, true]));
+        acquire.set("automatic", Json::Bool(false));
+        acquire.set("claim_id", Json::Int(3));
+        assert_eq!(
+            control.reply(&acquire).unwrap().unwrap().str_at("type"),
+            Some("acquired")
+        );
+        assert_eq!(*desktop.lock().unwrap(), (WINDOW, vec![true, true, false]));
+
+        {
+            let mut state = hub.lock();
             output
                 .send(Captured {
-                    proof: active.proof,
+                    proof: resized,
                     annex: None,
                     result: Err(ErrorKind::NotFound.into()),
                 })
                 .unwrap();
+            let now = state.now();
             state.pump(now).unwrap();
             assert!(state.active.is_none());
         }

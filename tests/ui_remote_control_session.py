@@ -20,6 +20,7 @@ def continuity(browser, remote):
     page = browser.new_page(viewport={'width': 390, 'height': 820}, has_touch=True)
     page.set_default_timeout(8000)
     controls, frames, attachments, commands, errors = [], [], [], [], []
+    background = set()
     page.on('pageerror', lambda error: errors.append(str(error)))
     rows = [dict(id=name, title=name) for name in ('first', 'second', 'third')]
 
@@ -43,6 +44,11 @@ def continuity(browser, remote):
             elif message['type'] == 'acquire':
                 scope = ('windowId', 'epoch', 'media_epoch', 'generation', 'protection', 'claim_id')
                 receipt = {key: message[key] for key in scope}
+                if message['windowId'] in background:
+                    if message.get('automatic') is True:
+                        send(route, dict(receipt, type='focus'))
+                        return
+                    background.remove(message['windowId'])
                 send(route, dict(receipt, type='acquired', state='CONTROLLING',
                                  leaseId='fixture', inputAck='lease-v1', masked=False))
 
@@ -65,10 +71,10 @@ def continuity(browser, remote):
             page.wait_for_timeout(40)
         raise AssertionError(f'Expected event missing, commands {[m.get("type") for m in commands]}')
 
-    def frame(version, epoch, colour, number=1):
-        meta = dict(media_epoch=version, epoch=epoch, frameId=number, size=[96, 64],
+    def frame(version, epoch, colour, number=1, size=(96, 64)):
+        meta = dict(media_epoch=version, epoch=epoch, frameId=number, size=size,
                     protection=epoch, generation=epoch, frameBinding='protection-v1')
-        frames[-1].send(packet(Image.new('RGB', (96, 64), colour), meta, 960))
+        frames[-1].send(packet(Image.new('RGB', size, colour), meta, 960))
 
     def full():
         return page.evaluate("document.fullscreenElement===document.querySelector('#screen')")
@@ -128,6 +134,20 @@ def continuity(browser, remote):
                     and m['type'] in ('painted', 'acquire')]
     assert paint['type'] == 'painted' and paint['ack'] == claim['frameId']
 
+    # Move the desktop foreground without sending a focus event, then resize.
+    background.add('third')
+    frame(third['media_epoch'], 14, 'blue', size=(128, 72))
+    page.locator('#retryFocus:visible').wait_for()
+    no_input()
+    assert page.locator('#plane canvas').is_visible()
+    assert 'third' in background and len(controls) == len(frames) == 1
+    resize_claims = lambda: [m for m in commands if m.get('type') == 'acquire' and m['epoch'] == 14]
+    assert [m.get('automatic') for m in resize_claims()] == [True]
+    page.locator('#retryFocus').click()
+    page.locator('#keyboard:enabled').wait_for()
+    assert [m.get('automatic') for m in resize_claims()] == [True, False]
+    assert 'third' not in background
+
     catalogue(controls[-1], [])
     page.wait_for_timeout(120)
     assert full() and page.locator('#plane canvas').is_visible()
@@ -136,21 +156,21 @@ def continuity(browser, remote):
     wait_for(lambda: len(attachments) == 2)
     no_input()
     assert len(controls) == 1 and attachments[-1]['windowId'] == 'third'
-    frame(attachments[-1]['media_epoch'], 14, 'blue')
+    frame(attachments[-1]['media_epoch'], 15, 'blue')
     page.locator('#keyboard:enabled').wait_for()
 
-    send(controls[-1], dict(type='pong', inputPaused='focus_lost', epoch=14,
+    send(controls[-1], dict(type='pong', inputPaused='focus_lost', epoch=15,
                             media_epoch=attachments[-1]['media_epoch']))
     page.locator('#keyboard:disabled').wait_for()
     assert page.locator('#plane canvas').is_visible() and full()
-    frame(attachments[-1]['media_epoch'], 15, 'blue')
+    frame(attachments[-1]['media_epoch'], 16, 'blue')
     page.locator('#keyboard:enabled').wait_for()
 
     controls[-1].close()
     wait_for(lambda: len(attachments) == 3)
     no_input()
     assert len(controls) == 2 and attachments[-1]['windowId'] == 'third'
-    frame(attachments[-1]['media_epoch'], 16, 'blue')
+    frame(attachments[-1]['media_epoch'], 17, 'blue')
     page.locator('#keyboard:enabled').wait_for()
     assert len([m for m in commands if m.get('type') in ('key', 'text', 'click')]) == 0
 
@@ -172,4 +192,4 @@ if __name__ == '__main__':
         with (patch.dict('os.environ', {'NX_BUILD_ROOT': folder}),
               fixture(True) as remote, browser_session(sys.argv[1]) as chrome):
             continuity(chrome, remote)
-    print('Chrome passed versioned switching, late events, catalog gaps, route handoff, reconnect and target closure.')
+    print('Chrome passed resize focus safety, explicit takeover, switching, route handoff and reconnect.')

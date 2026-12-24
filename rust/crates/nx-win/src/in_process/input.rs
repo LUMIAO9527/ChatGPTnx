@@ -129,8 +129,11 @@ fn foreground(window: WindowId) -> io::Result<()> {
 }
 
 pub fn acquire(window: WindowId, automatic: bool) -> io::Result<()> {
-    if automatic || foreground(window).is_ok() {
+    if automatic {
         return foreground(window);
+    }
+    if foreground(window).is_ok() {
+        return Ok(());
     }
     verify_window(window)?;
     // Do not interrupt a local drag. Match the original explicit selection

@@ -371,9 +371,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
   function retryControl(){
     if(!active||target||lease||!attempt||!frameReady(frame)||privateMode||suspended)
       return note('等待最新画面后重试');
-    recoveryView=false;attempt=null;claimControl();
+    recoveryView=false;attempt=null;claimControl(true);
   }
-  function claimControl(){
+  function claimControl(explicit=false){
     if(lease||releasing||privateMode||suspended||!frameReady(frame))return;
     const proof=target||versioned?rendered:frame;
     if(!proof||(target&&(proof.targetId!==target.targetId||proof.epoch!==frame.epoch||
@@ -389,7 +389,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
     const previous=sameAttempt({...proof,generation});
     if(previous&&(!attempt.retry||attempt.frameId===proof.frameId))return;
     const resume=m?.state==='LOCAL_READY';
-    const automatic=recoveryView||resume||m?.confirm||proof.confirm||attempt?.retry;
+    // Only the takeover button carries activation intent across the wire.
+    const automatic=versioned?!explicit:recoveryView||resume||m?.confirm||proof.confirm||attempt?.retry;
     const evidence=target||bound?{protection:proof.protection,frameId:proof.frameId}:{};
     attempt={epoch:proof.epoch,targetId:proof.targetId,generation,frameId:proof.frameId,retry:false,claimId:++claimSerial};
     retryFocus.hidden=true;
@@ -418,7 +419,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl){
       },versioned?8000:2500);
     }
     const sent=player.send({type:resume?'resume':'acquire',windowId:active,epoch:proof.epoch,generation,
-      ...(automatic?{automatic:true}:{}),...evidence,...binding(proof),...mediaVersion(),
+      ...(versioned||automatic?{automatic}:{}),...evidence,...binding(proof),...mediaVersion(),
       ...(versioned?{claim_id:attempt.claimId}:{}),shown:proof.shown});
     if(sent===false){attempt=null;requested=false}
   }
