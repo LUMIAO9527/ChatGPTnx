@@ -13,6 +13,11 @@ const READ_COMPLETE: u32 = 0x8_0000;
 const REQUEST_ERROR: u32 = 0x20_0000;
 const SEND_COMPLETE: u32 = 0x40_0000;
 const CHUNK: usize = 16 * 1024;
+const EARLY_ANCHOR_BUDGET_MS: u64 = 10_000;
+const EARLY_ANCHOR_BODY_LIMIT: usize = 16 * 1024;
+const DISABLE_COOKIES: u32 = 1;
+const DISABLE_AUTHENTICATION: u32 = 4;
+const DISABLE_KEEP_ALIVE: u32 = 8;
 
 type Callback = extern "system" fn(*mut c_void, usize, u32, *mut c_void, u32);
 #[link(name = "winhttp")]
@@ -44,6 +49,7 @@ struct RequestContext {
     received: std::sync::atomic::AtomicU32,
     read: Mutex<Box<[u8; CHUNK]>>,
     headers: Vec<u16>,
+    body: Vec<u8>,
 }
 
 extern "system" fn callback(
@@ -151,22 +157,29 @@ fn wait(
 }
 
 fn initiated(result: i32, context: &RequestContext) -> Result<(), PortError> {
-    if result != 0 {
-        return Ok(());
+    initiate(result, context, None)
+}
+
+fn initiate(
+    result: i32,
+    context: &RequestContext,
+    on_dispatch: Option<&mut dyn FnMut()>,
+) -> Result<(), PortError> {
+    let error = if result == 0 { last_code() } else { 0 };
+    // WinHttpSendRequest can also work synchronously. Only a definite local
+    // parameter, URL or handle rejection proves that no POST could be sent.
+    if let Some(on_dispatch) = on_dispatch {
+        if !matches!(error, 6 | 87 | 12005 | 12006 | 12018 | 12019) {
+            on_dispatch();
+        }
     }
-    let error = last_code();
-    if error == 997 {
+    if result != 0 || error == 997 {
         return Ok(());
     } // ERROR_IO_PENDING
     Err(request_error(error, context))
 }
 
-pub(in crate::quota_net) fn send_quota(
-    request: &HttpRequest,
-    budget: u64,
-    cancel: Option<&CancelFlag>,
-    on_send: &mut dyn FnMut(),
-) -> Result<HttpResponse, PortError> {
+fn quota_path(request: &HttpRequest) -> Result<&str, PortError> {
     let Some(path) = request.url.strip_prefix("https://chatgpt.com") else {
         return Err(invalid_request());
     };
@@ -179,15 +192,70 @@ pub(in crate::quota_net) fn send_quota(
     {
         return Err(invalid_request());
     }
+    Ok(path)
+}
+
+pub(in crate::quota_net) fn send_quota(
+    request: &HttpRequest,
+    budget: u64,
+    cancel: Option<&CancelFlag>,
+    on_send: &mut dyn FnMut(),
+) -> Result<HttpResponse, PortError> {
     send_to(
         request,
         "chatgpt.com",
         443,
-        path,
+        quota_path(request)?,
         true,
         budget,
         cancel,
         on_send,
+    )
+}
+
+fn early_anchor_path(request: &HttpRequest) -> Result<&str, PortError> {
+    const ALLOWED_HEADERS: &[&str] = &[
+        "authorization",
+        "chatgpt-account-id",
+        "user-agent",
+        "originator",
+        "content-type",
+        "accept",
+    ];
+    if request.method != "POST"
+        || request.url != crate::quota_net::EARLY_ANCHOR_URL
+        || !(1..=EARLY_ANCHOR_BODY_LIMIT).contains(&request.body.len())
+        || request.headers.iter().any(|(name, value)| {
+            !ALLOWED_HEADERS
+                .iter()
+                .any(|allowed| name.eq_ignore_ascii_case(allowed))
+                || value.chars().any(char::is_control)
+        })
+    {
+        return Err(invalid_request());
+    }
+    request
+        .url
+        .strip_prefix("https://chatgpt.com")
+        .ok_or_else(invalid_request)
+}
+
+/// Signal dispatch once WinHTTP accepts the send, or when an immediate I/O
+/// failure leaves delivery unknown.
+pub(crate) fn send_early_anchor(
+    request: &HttpRequest,
+    cancel: &CancelFlag,
+    on_dispatch: &mut dyn FnMut(),
+) -> Result<HttpResponse, PortError> {
+    send_to(
+        request,
+        "chatgpt.com",
+        443,
+        early_anchor_path(request)?,
+        true,
+        EARLY_ANCHOR_BUDGET_MS,
+        Some(cancel),
+        on_dispatch,
     )
 }
 
@@ -199,19 +267,34 @@ pub(crate) fn send_quota_loopback(
     cancel: Option<&CancelFlag>,
     on_send: &mut dyn FnMut(),
 ) -> Result<HttpResponse, PortError> {
-    let path = request
-        .url
-        .strip_prefix("https://chatgpt.com")
-        .ok_or_else(invalid_request)?;
     send_to(
         request,
         "127.0.0.1",
         port,
-        path,
+        quota_path(request)?,
         false,
         budget,
         cancel,
         on_send,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn send_early_anchor_loopback(
+    request: &HttpRequest,
+    port: u16,
+    cancel: &CancelFlag,
+    on_dispatch: &mut dyn FnMut(),
+) -> Result<HttpResponse, PortError> {
+    send_to(
+        request,
+        "127.0.0.1",
+        port,
+        early_anchor_path(request)?,
+        false,
+        EARLY_ANCHOR_BUDGET_MS,
+        Some(cancel),
+        on_dispatch,
     )
 }
 
@@ -229,6 +312,7 @@ fn send_to(
     if cancel.is_some_and(CancelFlag::is_cancelled) {
         return Err(PortError::Cancelled);
     }
+    let early_anchor = request.method == "POST";
     let deadline = Instant::now() + Duration::from_millis(budget);
     let agent = wide(&format!("ChatGPTnx/{}", crate::assets::PRODUCT_VERSION));
     let (tx, rx) = mpsc::channel();
@@ -238,6 +322,7 @@ fn send_to(
         received: Default::default(),
         read: Mutex::new(Box::new([0; CHUNK])),
         headers: request_headers(request)?,
+        body: request.body.clone(),
     });
     // SAFETY: handles are owned by guards, each asynchronous operation finishes
     // before the next starts, and WinHTTP owns a context reference through close.
@@ -261,7 +346,7 @@ fn send_to(
         }
         let handle = Handle(WinHttpOpenRequest(
             connection.0,
-            wide("GET").as_ptr(),
+            wide(&request.method).as_ptr(),
             wide(path).as_ptr(),
             null(),
             null(),
@@ -280,6 +365,18 @@ fn send_to(
         ) == 0
         {
             return Err(transport_error(last_code(), 0));
+        }
+        if early_anchor {
+            let mut disabled = DISABLE_COOKIES | DISABLE_AUTHENTICATION | DISABLE_KEEP_ALIVE;
+            if WinHttpSetOption(
+                handle.0,
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                (&mut disabled as *mut u32).cast(),
+                4,
+            ) == 0
+            {
+                return Err(transport_error(last_code(), 0));
+            }
         }
         let flags = HANDLE_CLOSING
             | RESPONSE_RECEIVED
@@ -307,10 +404,27 @@ fn send_to(
         } else {
             (context.headers.as_ptr(), u32::MAX)
         };
-        on_send();
-        initiated(
-            WinHttpSendRequest(handle.0, headers, len, null_mut(), 0, 0, reference),
+        let (body, body_len) = if early_anchor {
+            if cancel.is_some_and(CancelFlag::is_cancelled) {
+                return Err(PortError::Cancelled);
+            }
+            if Instant::now() >= deadline {
+                return Err(PortError::Timeout);
+            }
+            // WinHTTP only reads the body. The context's Arc retains it until HANDLE_CLOSING,
+            // including when cancellation closes the handle with a send still in flight.
+            (
+                context.body.as_ptr().cast_mut().cast(),
+                context.body.len() as u32,
+            )
+        } else {
+            on_send();
+            (null_mut(), 0)
+        };
+        initiate(
+            WinHttpSendRequest(handle.0, headers, len, body, body_len, body_len, reference),
             &context,
+            early_anchor.then_some(on_send),
         )?;
         if !matches!(wait(&rx, &context, deadline, cancel)?, Event::Sent) {
             return Err(PortError::Transport(TransportError::Protocol));
@@ -343,6 +457,9 @@ fn send_to(
                 }
                 body.extend_from_slice(&chunk);
                 if body.len() > MAX_RESPONSE_BYTES {
+                    if early_anchor {
+                        return Err(PortError::Io("early anchor response too large".into()));
+                    }
                     body.truncate(MAX_RESPONSE_BYTES + 1);
                     break;
                 }
@@ -381,5 +498,71 @@ fn quota_winhttp_distinguishes_certificate_from_tls_and_reset() {
     assert_eq!(
         transport_error(12030, 0),
         PortError::Transport(TransportError::Reset)
+    );
+}
+
+#[test]
+fn winhttp_quota_keeps_the_early_anchor_post_on_its_own_allowlist() {
+    let post = HttpRequest {
+        method: "POST".into(),
+        url: crate::quota_net::EARLY_ANCHOR_URL.into(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: b"{}".to_vec(),
+    };
+    assert_eq!(
+        early_anchor_path(&post).unwrap(),
+        "/backend-api/codex/responses"
+    );
+    assert!(quota_path(&post).is_err());
+    for target in [
+        "http://chatgpt.com/backend-api/codex/responses",
+        "https://chatgpt.com.example.invalid/backend-api/codex/responses",
+        "https://chatgpt.com/backend-api/codex/responses?next=other",
+        "https://chatgpt.com/backend-api/wham/usage",
+    ] {
+        let wrong_target = HttpRequest {
+            url: target.into(),
+            ..post.clone()
+        };
+        assert!(early_anchor_path(&wrong_target).is_err());
+    }
+    for request in [
+        HttpRequest {
+            method: "GET".into(),
+            ..post.clone()
+        },
+        HttpRequest {
+            body: Vec::new(),
+            ..post.clone()
+        },
+        HttpRequest {
+            body: vec![0; EARLY_ANCHOR_BODY_LIMIT + 1],
+            ..post.clone()
+        },
+        HttpRequest {
+            headers: vec![("Transfer-Encoding".into(), "chunked".into())],
+            ..post.clone()
+        },
+    ] {
+        assert!(early_anchor_path(&request).is_err());
+    }
+    let get = HttpRequest {
+        method: "GET".into(),
+        url: format!(
+            "{}{}",
+            crate::quota_net::BASE_URL,
+            crate::quota_net::PRIMARY_ENDPOINT
+        ),
+        headers: vec![],
+        body: vec![],
+    };
+    assert!(quota_path(&get).is_ok());
+    let cancelled = CancelFlag::new();
+    cancelled.cancel();
+    assert_eq!(
+        send_early_anchor(&post, &cancelled, &mut || panic!(
+            "cancelled request was dispatched"
+        )),
+        Err(PortError::Cancelled)
     );
 }

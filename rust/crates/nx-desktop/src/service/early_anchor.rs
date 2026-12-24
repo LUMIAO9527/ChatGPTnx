@@ -1,8 +1,8 @@
 use super::{Json, Service, Store};
 use crate::{
     login::CancelFlag,
-    ports::{Clock, HttpPort, HttpRequest, NativeProcess, ProcessPort, SystemClock},
-    quota_net::{QuotaNet, QuotaState, WinHttpPort, BASE_URL},
+    ports::{Clock, HttpRequest, HttpResponse, NativeProcess, PortError, ProcessPort, SystemClock},
+    quota_net::{send_early_anchor, QuotaNet, QuotaState, WinHttpPort, EARLY_ANCHOR_URL},
     vault_store::{credential_document, token_claims},
 };
 use nx_vault::{atomic, credential};
@@ -108,7 +108,7 @@ impl Service {
                         &email,
                         active,
                         &SystemClock,
-                        &WinHttpPort,
+                        send_early_anchor,
                         &cancel,
                         |path, before, raw| {
                             net.early_anchor_quota(&email, path, before, raw, &cancel)
@@ -195,7 +195,7 @@ fn run(
     email: &str,
     active: &str,
     clock: &dyn Clock,
-    http: &dyn HttpPort,
+    send: impl FnOnce(&HttpRequest, &CancelFlag, &mut dyn FnMut()) -> Result<HttpResponse, PortError>,
     cancel: &CancelFlag,
     quota: impl FnOnce(&std::path::Path, &str, &[u8]) -> Option<Json>,
     still_working: &dyn Fn() -> bool,
@@ -246,20 +246,11 @@ fn run(
     if reserved(&data, now) {
         return None;
     }
-    data.set(
-        &key,
-        Json::object([
-            ("status", "pending".into()),
-            ("at", now.into()),
-            ("attempt_until", reset.into()),
-        ]),
-    );
-    atomic::atomic_replace(&record_path, &data.to_bytes().ok()?, true).ok()?;
     let mut body = Json::parse(r#"{"model":"gpt-6-luna","stream":true,"store":false,"input":[{"role":"user","type":"message","content":[{"type":"input_text","text":"Reply only OK."}]}],"tool_choice":"auto","parallel_tool_calls":false,"reasoning":{"effort":"low"}}"#).ok()?;
     body.set("prompt_cache_key", nx_vault::random_hex(16).into());
     let request = HttpRequest {
         method: "POST".into(),
-        url: format!("{BASE_URL}/codex/responses"),
+        url: EARLY_ANCHOR_URL.into(),
         body: body.to_bytes().ok()?,
         headers: vec![
             (
@@ -276,9 +267,23 @@ fn run(
             ("Accept".into(), "text/event-stream".into()),
         ],
     };
-    let result = http.send_quota(&request, 10_000, Some(cancel), &mut || drop(gate.take()));
+    data.set(
+        &key,
+        Json::object([
+            ("status", "pending".into()),
+            ("at", now.into()),
+            ("attempt_until", reset.into()),
+        ]),
+    );
+    atomic::atomic_replace(&record_path, &data.to_bytes().ok()?, true).ok()?;
+    let mut dispatched = false;
+    let result = send(&request, cancel, &mut || {
+        dispatched = true;
+        drop(gate.take());
+    });
     drop(gate);
     let status = match result {
+        Err(_) if !dispatched => "not_sent",
         Ok(reply) if reply.status == 200 => "sent",
         Ok(reply) if matches!(reply.status, 400 | 401 | 403 | 404 | 422 | 429) => "not_sent",
         _ => "uncertain",
@@ -297,17 +302,48 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::{FakeClock, FakeHttp, HttpResponse};
+    use crate::ports::{FakeClock, FakeHttp, HttpPort};
+    use crate::quota_net::send_early_anchor_loopback;
+    use std::{
+        io::{BufRead, BufReader},
+        net::TcpListener,
+        time::{Duration, Instant},
+    };
 
-    #[test]
-    fn preheat_dispatch_requires_opt_in_active_work_and_unopened_quota_and_is_deduplicated() {
-        let root =
-            std::env::temp_dir().join(format!("nx-early-anchor-{}", nx_vault::random_hex(8)));
-        let store = Store::new(root.join("store"), root.join("codex")).unwrap();
-        store.ensure_layout().unwrap();
-        let active = "active@example.invalid";
-        let standby = "standby@example.invalid";
-        let auth = |email: &str| {
+    const ACTIVE: &str = "active@example.invalid";
+    const STANDBY: &str = "standby@example.invalid";
+
+    struct Fixture {
+        root: std::path::PathBuf,
+        store: Store,
+        clock: FakeClock,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root =
+                std::env::temp_dir().join(format!("nx-early-anchor-{}", nx_vault::random_hex(8)));
+            let store = Store::new(root.join("store"), root.join("codex")).unwrap();
+            store.ensure_layout().unwrap();
+            store.write_live_raw(Self::auth(ACTIVE).as_bytes()).unwrap();
+            for email in [ACTIVE, STANDBY] {
+                store
+                    .write_snapshot(email, Self::auth(email).as_bytes())
+                    .unwrap();
+            }
+            nx_vault::accounts::write_accounts(
+                store.order_path(),
+                &[ACTIVE.into(), STANDBY.into()],
+            )
+            .unwrap();
+            Self {
+                root,
+                store,
+                clock: FakeClock::new(100),
+            }
+        }
+
+        fn auth(email: &str) -> String {
             let claims = Json::object([
                 ("sub", email.into()),
                 ("email", email.into()),
@@ -323,51 +359,73 @@ mod tests {
             format!(
                 r#"{{"tokens":{{"account_id":"{email}","access_token":"fixture","id_token":"e30.{claims}.fixture"}}}}"#
             )
-        };
-        store.write_live_raw(auth(active).as_bytes()).unwrap();
-        store
-            .write_snapshot(active, auth(active).as_bytes())
+        }
+
+        fn enable(&self) {
+            super::super::operations::update_state(&self.store, |state| {
+                state.set(
+                    "settings",
+                    Json::object([
+                        ("early_anchor", true.into()),
+                        ("early_anchor_accounts", Json::Array(vec![STANDBY.into()])),
+                    ]),
+                );
+                Ok(())
+            })
             .unwrap();
-        store
-            .write_snapshot(standby, auth(standby).as_bytes())
-            .unwrap();
-        nx_vault::accounts::write_accounts(store.order_path(), &[active.into(), standby.into()])
-            .unwrap();
-        let clock = FakeClock::new(100);
+        }
+
+        fn status(&self) -> String {
+            let key = credential::account_identity_key(
+                &self.store.snapshot_path(STANDBY).unwrap(),
+                STANDBY,
+            );
+            records(&self.store.data_dir().join("early-anchor.json"))
+                .unwrap()
+                .get(&key)
+                .unwrap()
+                .str_at("status")
+                .unwrap()
+                .to_owned()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn quota() -> Json {
+        Json::parse(r#"{"plan_type":"plus","rate_limit":{"allowed":true,"primary_window":{"limit_window_seconds":18000,"reset_after_seconds":18000,"used_percent":0,"reset_at":18100},"secondary_window":{"used_percent":25}}}"#).unwrap()
+    }
+
+    #[test]
+    fn preheat_dispatch_requires_opt_in_active_work_and_unopened_quota_and_is_deduplicated() {
+        let fixture = Fixture::new();
         let http = FakeHttp::new();
         http.push_response(HttpResponse {
             status: 200,
             headers: vec![],
             body: vec![],
         });
-        let quota = || {
-            Json::parse(r#"{"plan_type":"plus","rate_limit":{"allowed":true,"primary_window":{"limit_window_seconds":18000,"reset_after_seconds":18000,"used_percent":0,"reset_at":18100},"secondary_window":{"used_percent":25}}}"#).unwrap()
-        };
         let cancel = CancelFlag::new();
         let attempt = |working, value| {
             run(
-                &store,
-                standby,
-                active,
-                &clock,
-                &http,
+                &fixture.store,
+                STANDBY,
+                ACTIVE,
+                &fixture.clock,
+                |request, cancel, on_dispatch| {
+                    http.send_quota(request, 1000, Some(cancel), on_dispatch)
+                },
                 &cancel,
                 |_, _, _| value,
                 &|| working,
             )
         };
         assert!(attempt(true, Some(quota())).is_none());
-        super::super::operations::update_state(&store, |state| {
-            state.set(
-                "settings",
-                Json::object([
-                    ("early_anchor", true.into()),
-                    ("early_anchor_accounts", Json::Array(vec![standby.into()])),
-                ]),
-            );
-            Ok(())
-        })
-        .unwrap();
+        fixture.enable();
         assert!(attempt(false, Some(quota())).is_none());
         assert!(attempt(true, None).is_none());
         let mut running = quota();
@@ -379,10 +437,116 @@ mod tests {
             .set("reset_after_seconds", 17_999.into());
         assert!(attempt(true, Some(running)).is_none());
         assert!(attempt(true, Some(quota())).is_some());
+        assert_eq!(fixture.status(), "sent");
         assert!(attempt(true, Some(quota())).is_none());
         assert_eq!(http.requests().len(), 1);
         assert_eq!(http.requests()[0].method, "POST");
-        drop(store);
-        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn early_anchor_winhttp_rejected_request_can_retry_but_lost_post_is_deduplicated() {
+        let fixture = Fixture::new();
+        fixture.enable();
+        let cancel = CancelFlag::new();
+        let rejected = run(
+            &fixture.store,
+            STANDBY,
+            ACTIVE,
+            &fixture.clock,
+            |request, cancel, _| {
+                let mut rejected = request.clone();
+                rejected
+                    .headers
+                    .push(("Host".into(), "unapproved.invalid".into()));
+                let result = send_early_anchor(&rejected, cancel, &mut || {
+                    panic!("invalid POST was dispatched")
+                });
+                assert!(matches!(result, Err(PortError::Invalid(_))));
+                result
+            },
+            &cancel,
+            |_, _, _| Some(quota()),
+            &|| true,
+        );
+        assert!(rejected.is_some());
+        assert_eq!(fixture.status(), "not_sent");
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "POST did not reach WinHTTP loopback"
+                        );
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(error) => panic!("{error:?}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            assert!(request_line.starts_with("POST /backend-api/codex/responses HTTP/"));
+            let mut length = None;
+            let mut authorization = false;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                let (key, value) = line.split_once(':').unwrap();
+                if key.eq_ignore_ascii_case("content-length") {
+                    length = Some(value.trim().parse().unwrap());
+                }
+                if key.eq_ignore_ascii_case("authorization") {
+                    authorization = value.trim() == "Bearer fixture";
+                }
+            }
+            assert!(authorization);
+            let mut body = vec![0; length.unwrap()];
+            reader.read_exact(&mut body).unwrap();
+            body // Drop the socket after receiving the complete POST without returning headers.
+        });
+        let attempted = run(
+            &fixture.store,
+            STANDBY,
+            ACTIVE,
+            &fixture.clock,
+            |request, cancel, on_dispatch| {
+                let result = send_early_anchor_loopback(request, port, cancel, on_dispatch);
+                assert!(result.is_err());
+                result
+            },
+            &cancel,
+            |_, _, _| Some(quota()),
+            &|| true,
+        );
+        assert!(attempted.is_some());
+        let body = Json::parse_bytes(&server.join().unwrap()).unwrap();
+        assert_eq!(body.bool_at("store"), Some(false));
+        assert_eq!(body.bool_at("stream"), Some(true));
+        assert_eq!(fixture.status(), "uncertain");
+        assert!(run(
+            &fixture.store,
+            STANDBY,
+            ACTIVE,
+            &fixture.clock,
+            |_, _, _| panic!("uncertain POST was retried"),
+            &cancel,
+            |_, _, _| panic!("uncertain POST was admitted again"),
+            &|| true,
+        )
+        .is_none());
     }
 }

@@ -22,6 +22,8 @@ pub const PRIMARY_ENDPOINT: &str = "/wham/usage";
 pub const PROFILE_ENDPOINT: &str = "/wham/profiles/me";
 pub const RESET_DETAIL_ENDPOINT: &str = "/wham/rate-limit-reset-credits";
 pub const RESET_CONSUME_ENDPOINT: &str = "/wham/rate-limit-reset-credits/consume";
+#[cfg(windows)]
+pub(crate) const EARLY_ANCHOR_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 const OAUTH_ISSUER: &str = "https://auth.openai.com";
 const OAUTH_REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
 const OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -3962,7 +3964,10 @@ pub fn winhttp_probe_request_phase_timeouts(
 }
 
 #[cfg(all(test, windows))]
-pub(crate) use winhttp_impl::send_quota_loopback;
+pub(crate) use winhttp_impl::{send_early_anchor_loopback, send_quota_loopback};
+
+#[cfg(windows)]
+pub(crate) use winhttp_impl::send_early_anchor;
 
 #[cfg(windows)]
 mod winhttp_impl {
@@ -3976,9 +3981,10 @@ mod winhttp_impl {
     mod quota {
         include!("quota_net/winhttp_quota.rs");
     }
+    pub(crate) use quota::send_early_anchor;
     pub(super) use quota::send_quota;
     #[cfg(test)]
-    pub(crate) use quota::send_quota_loopback;
+    pub(crate) use quota::{send_early_anchor_loopback, send_quota_loopback};
 
     const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
