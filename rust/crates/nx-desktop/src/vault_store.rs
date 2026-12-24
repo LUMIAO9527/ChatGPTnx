@@ -361,6 +361,73 @@ impl Store {
         Ok(accounts::read_accounts(&self.order)?)
     }
 
+    pub(crate) fn snapshot_created_at(&self, email: &str) -> Option<f64> {
+        let path = atomic::assert_safe_path(&self.snapshot_path(email).ok()?).ok()?;
+        Self::file_created_at(&path)
+    }
+
+    fn file_created_at(path: &Path) -> Option<f64> {
+        let metadata = fs::metadata(path).ok()?;
+        [metadata.created().ok(), metadata.modified().ok()]
+            .into_iter()
+            .flatten()
+            .min()?
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_secs_f64())
+    }
+
+    pub(crate) fn account_created_at(&self, email: &str, meta: &Json) -> Option<f64> {
+        nx_vault::account_date::created_at(meta)
+            .or_else(|| self.snapshot_created_at(email))
+            .or_else(|| Self::file_created_at(&self.order))
+    }
+
+    pub(crate) fn membership_expiry(&self, email: &str, meta: &Json) -> Json {
+        use nx_vault::account_date::{local_day, membership_expiry};
+        let recorded_on = self
+            .account_created_at(email, meta)
+            .map(|time| local_day(time as i64));
+        membership_expiry(meta.str_at("subscription_date"), recorded_on.as_deref())
+            .map(Json::from)
+            .unwrap_or(Json::Null)
+    }
+
+    pub(crate) fn remember_account_dates(&self, emails: &[String]) -> Result<()> {
+        let path = self.state_path();
+        let _lock = nx_vault::exclusive_file_lock(&path.with_extension("mobile-settings.lock"))?;
+        atomic::assert_safe_path(&path)?;
+        let mut state = match fs::read(&path) {
+            Ok(raw) => Json::parse_bytes(&raw).map_err(nx_vault::Error::from)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Json::Object(vec![]),
+            Err(error) => return Err(error.into()),
+        };
+        let mut all = state
+            .get("account_meta")
+            .cloned()
+            .unwrap_or(Json::Object(vec![]));
+        if state.as_object().is_none() || all.as_object().is_none() {
+            return Err(VaultError::new("账号资料格式不正确"));
+        }
+        let mut changed = false;
+        for email in emails {
+            let mut meta = all.get(email).cloned().unwrap_or(Json::Object(vec![]));
+            if meta.as_object().is_none() || nx_vault::account_date::created_at(&meta).is_some() {
+                continue;
+            }
+            if let Some(timestamp) = self.account_created_at(email, &meta) {
+                meta.set("created_at", Json::Float(timestamp));
+                all.set(email, meta);
+                changed = true;
+            }
+        }
+        if changed {
+            state.set("account_meta", all);
+            settings::write_state(&path, &state)?;
+        }
+        Ok(())
+    }
+
     pub fn current_account(&self) -> Option<String> {
         let emails = self.read_accounts().ok()?;
         accounts::current_account(&self.snapshots, &self.auth, &emails)
@@ -368,6 +435,8 @@ impl Store {
 
     pub fn activate_account(&self, email: &str) -> Result<()> {
         accounts::append_account(&self.order, email)?;
+        // A snapshot can still supply the date if metadata is temporarily unwritable.
+        let _ = self.remember_account_dates(&[email.to_owned()]);
         if let Ok(entries) = fs::read_dir(self.removed_dir()) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -803,26 +872,6 @@ fn clean_vault_url(value: &str) -> Result<String> {
     Ok(text.to_owned())
 }
 
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let high = (bytes[index + 1] as char).to_digit(16);
-            let low = (bytes[index + 2] as char).to_digit(16);
-            if let (Some(high), Some(low)) = (high, low) {
-                output.push(((high << 4) | low) as u8);
-                index += 3;
-                continue;
-            }
-        }
-        output.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&output).into_owned()
-}
-
 pub fn material_fields(material: &str, exchange_url: &str) -> Result<MaterialFields> {
     if material.chars().count() > 4096 {
         return Err(VaultError::new("账号资料格式不正确"));
@@ -833,32 +882,7 @@ pub fn material_fields(material: &str, exchange_url: &str) -> Result<MaterialFie
     let lower = text.to_lowercase();
     if lower.starts_with("https://") || lower.starts_with("http://") {
         link = clean_vault_url(text)?;
-        let rest = link
-            .strip_prefix("https://")
-            .or_else(|| link.strip_prefix("http://"))
-            .unwrap_or("");
-        let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
-        let mut candidate: Option<String> = None;
-        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
-            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            if matches!(key, "secret" | "key" | "seed") && !value.is_empty() && candidate.is_none()
-            {
-                candidate = Some(percent_decode(value));
-            }
-        }
-        if candidate.is_none() && (path.starts_with("/tok/") || path.starts_with("/totp/")) {
-            let trimmed = path.trim_end_matches('/');
-            if let Some(segment) = trimmed.rsplit('/').next() {
-                if !segment.is_empty() {
-                    candidate = Some(percent_decode(segment));
-                }
-            }
-        }
-        if let Some(candidate) = candidate {
-            if vault::looks_like_secret(&candidate) {
-                fields.secret = Some(vault::normalize_secret(&candidate)?);
-            }
-        }
+        fields.secret = vault::normalize_secret(text).ok();
     } else if lower.starts_with("otpauth://")
         || (!text.is_empty() && vault::looks_like_secret(text))
     {
@@ -1745,12 +1769,17 @@ impl BackupSession {
                     merged_meta.set(key, chosen);
                 }
             }
-            if let Some(meta) = state.get_mut("account_meta") {
-                if !matches!(meta, Json::Object(_)) {
-                    *meta = Json::Object(Vec::new());
-                }
-                meta.set(&final_email, merged_meta);
-            }
+            let created = nx_vault::account_date::created_at(&old_meta)
+                .or_else(|| nx_vault::account_date::created_at(&incoming_meta))
+                .or_else(|| store.snapshot_created_at(&final_email))
+                .unwrap_or(now as f64);
+            merged_meta.set("created_at", Json::Float(created));
+            let mut all_meta = state
+                .get("account_meta")
+                .cloned()
+                .unwrap_or(Json::Object(Vec::new()));
+            all_meta.set(&final_email, merged_meta);
+            state.set("account_meta", all_meta);
             if bound && options.bool_at("usage") == Some(true) {
                 if let Some(quota) = row
                     .get("quota")

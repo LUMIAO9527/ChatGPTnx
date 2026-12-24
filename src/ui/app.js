@@ -222,8 +222,8 @@
     const minutes=Math.ceil(seconds/60),hours=Math.floor(minutes/60);
     return hours>=24?`${Math.floor(hours/24)}天${hours%24}时`:hours?`${hours}时${minutes%60?`${minutes%60}分`:''}`:`${minutes}分`;
   }
-  const dt=ts=>ts?new Date(ts*1000).toLocaleDateString('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit'}):'未提供';
   const resetTitle=ts=>Number.isFinite(ts)?`重置时间 ${dateTime(ts)}`:'';
+  const dt=ts=>ts?new Date(ts*1000).toLocaleDateString('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit'}):'未提供';
   const recordedDate=value=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value)?value.replaceAll('-','/'):null;
   const dateTime=ts=>new Date(ts*1000).toLocaleString('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
   function quotaFailure(a) {
@@ -594,7 +594,7 @@
     const identity=`<span class="avatar">${icon(symbol)}</span>
       <span class="confirm-account-copy"><span class="identity-title"><strong title="${esc(title)}">${esc(title)}</strong></span>
         <span class="confirm-account-quota"><span class="unavailable">${esc(meta)}</span></span></span>`;
-    return `<section class="login-material" aria-label="账号资料">
+    return `<section class="login-material surface-card" aria-label="账号资料">
       <div class="confirm-account interaction-row">
         ${pasteDisabled!==null?`<button class="login-material-identity control--embedded" data-action="add-paste"
           aria-label="从剪贴板导入账号资料" ${pasteDisabled?'disabled':''}>${identity}</button>`
@@ -662,7 +662,7 @@
     }
     if(a.query_warning?.scope==='reset_credits'&&a.query_warning.paused) entries.push(`<div class="reset-credit collection-row"><span title="重置详情查询已暂停，主额度查询正常">详情查询已暂停</span><button class="control secondary control--small" data-action="retry-query" data-email="${esc(a.email)}">恢复查询</button></div>`);
     const content=expanded?window.NXComponents.pagedList(viewContext(),'reset:'+a.email,entries,markup=>markup,{label:'重置次数',empty}):'';
-    return `<div class="detail-reset detail-item control-container" data-disclosure="reset:${esc(a.email)}"><button class="detail-line detail-action reset-summary control-header" data-action="toggle-reset-credits" data-email="${esc(a.email)}" aria-expanded="${expanded}" aria-controls="reset-credit-details"><span>重置 · Credits</span><span class="right"><strong>${count===null?'暂不可用':`${count} 次`}${creditValue(a)&&creditValue(a)!=='—'?` · ${esc(creditValue(a))}`:''}</strong>${icon('chevron')}</span></button>${expanded?`<div id="reset-credit-details" class="reset-credit-details" role="region" aria-label="重置次数详情">${content}</div>`:''}</div>`;
+    return `<div class="detail-reset detail-item control-container" data-disclosure="reset:${esc(a.email)}"><button class="detail-line detail-action reset-summary control-header surface-flat" data-action="toggle-reset-credits" data-email="${esc(a.email)}" aria-expanded="${expanded}" aria-controls="reset-credit-details"><span>重置 · Credits</span><span class="right"><strong>${count===null?'暂不可用':`${count} 次`}${creditValue(a)&&creditValue(a)!=='—'?` · ${esc(creditValue(a))}`:''}</strong>${icon('chevron')}</span></button>${expanded?`<div id="reset-credit-details" class="reset-credit-details" role="region" aria-label="重置次数详情">${content}</div>`:''}</div>`;
   }
   function scopeUsage() {
     if (!ui.usage) return null;
@@ -742,9 +742,9 @@
         if(!a){closeSheet();return;}
         title='账号详情';
         // One glyph in the top-right: the account's own import and export page.
-        headActions=tool('exportTray','account-transfer-open','导入与导出',attr);const m=a.membership||{},isCurrent=a.email===data.current;
-        const manualDate=recordedDate(a.manual_subscription_date);
-        const expiryNote=manualDate?`${manualDate} 到期`:m.date?`${dt(m.date)} 到期`:'未录入到期时间';
+        headActions=tool('exportTray','account-transfer-open','导入与导出',attr);const isCurrent=a.email===data.current;
+        const expiryDate=recordedDate(a.membership_expiry);
+        const expiryNote=expiryDate?`${expiryDate} 到期`:'';
         const waiting=data.relay_wait?.email===a.email,picked=data.settings.relay_pick===a.email;
         const exhausted=displayWindows(a).some(w=>w.used>=100);
         const free=plan(a.plan)==='Free';
@@ -753,8 +753,8 @@
         const actionArea=isCurrent?
           `<div class="detail-actions is-current"><button class="control control--large primary current-status" data-action="home" aria-label="当前使用，返回首页">${icon('check')}当前使用</button></div>`:
           `<div class="detail-actions"><button class="control control--large primary" data-action="pick" ${attr} ${!waiting&&!picked&&(free||busy()||data.login||data.adding||data.reauth)?'disabled':''} aria-pressed="${waiting||picked}" ${exhausted&&!waiting&&!free?'title="额度恢复后自动接力"':''}>${icon(pickIcon)}${pickLabel}</button><button class="control control--large secondary" data-action="switch" ${attr} ${busy()||data.login||data.adding?'disabled':''}>切换到此账号 ${icon('arrow')}</button></div>`;
-        const archive=isCurrent?`<button class="danger-row unavailable" disabled title="切换到其他账号后可归档">${icon('archive')}归档账号</button>`:`<button class="danger-row" data-action="remove" ${attr}>${icon('archive')}归档账号</button>`;
-        body=`${accountCard(a,true,isCurrent?'正在使用':'')}${actionArea}<div class="detail-compact"><button class="link-row detail-item detail-usage" data-action="usage-account" ${attr}>${icon('chart')}<span>个人用量</span>${icon('chevron')}</button>${window.NXEditors.account(viewContext(),a)}${resetCredits(a)}${window.NXVault.row(viewContext(),a)}<div class="detail-archive">${archive}<div class="detail-expiry-note">${esc(expiryNote)}</div></div></div>`;
+        const archive=isCurrent?`<button class="danger-row surface-flat unavailable" disabled title="切换到其他账号后可归档">${icon('archive')}归档账号</button>`:`<button class="danger-row surface-flat" data-action="remove" ${attr}>${icon('archive')}归档账号</button>`;
+        body=`${accountCard(a,true,isCurrent?'正在使用':'')}${actionArea}<div class="detail-compact"><button class="link-row detail-item detail-usage surface-flat" data-action="usage-account" ${attr}>${icon('chart')}<span>个人用量</span>${icon('chevron')}</button>${window.NXEditors.account(viewContext(),a)}${resetCredits(a)}${window.NXVault.row(viewContext(),a)}<div class="detail-archive">${archive}<div class="detail-expiry-note">${esc(expiryNote)}</div></div></div>`;
         cls=`detail-body ${isCurrent?'is-current':''} has-credits${ui.resetExpanded.has(a.email)?' reset-expanded':''}${ui.vaultExpanded.has(a.email)?' vault-expanded':''}`;break;}
       case 'confirm': {
         const quota=quotaSummary(a);
@@ -762,7 +762,7 @@
         // Orca user gets a silent credential swap, so never promise a restart.
         const desktopOpen=data.chatgpt_running!==false;
         const scope=desktopOpen?'将重启 ChatGPT 桌面端。':'桌面端未运行；只替换账号凭据，不打开 ChatGPT。';
-        title=ui.switchKind==='relay'?'账号接力':'切换账号';body=`<div class="confirm-mark">${icon('baton')}</div><h3 class="confirm-title">${ui.switchKind==='relay'?'下一棒，交给':'切换到'}<br>${esc(name(a))}</h3><p class="note">${esc(scope)}</p><button class="confirm-account" data-action="detail" ${attr} aria-label="查看 ${esc(name(a))} 的账号详情">${avatar(a)}<span class="confirm-account-copy"><span class="identity-title"><strong title="${esc(name(a))}">${esc(name(a))}</strong><span class="badge">${esc(plan(a?.plan))}</span></span><span class="confirm-account-quota">${quota}</span></span><span class="confirm-account-more">详情 ${icon('chevron')}</span></button>${data.operation?statusRegion(statusBar({text:progressText(data.operation.phase,'操作进行中'),tone:'progress',className:'operation-notice'})):''}`;
+        title=ui.switchKind==='relay'?'账号接力':'切换账号';body=`<div class="confirm-mark">${icon('baton')}</div><h3 class="confirm-title">${ui.switchKind==='relay'?'下一棒，交给':'切换到'}<br>${esc(name(a))}</h3><p class="note">${esc(scope)}</p><button class="confirm-account surface-card" data-action="detail" ${attr} aria-label="查看 ${esc(name(a))} 的账号详情">${avatar(a)}<span class="confirm-account-copy"><span class="identity-title"><strong title="${esc(name(a))}">${esc(name(a))}</strong><span class="badge">${esc(plan(a?.plan))}</span></span><span class="confirm-account-quota">${quota}</span></span><span class="confirm-account-more">详情 ${icon('chevron')}</span></button>${data.operation?statusRegion(statusBar({text:progressText(data.operation.phase,'操作进行中'),tone:'progress',className:'operation-notice'})):''}`;
         foot=`<button class="control control--large secondary" data-action="back" ${data.switching?'disabled':''}>返回</button>${data.switch_recovery_needed?recoveryButton():`<button class="control control--large primary control--confirmation" data-action="execute-switch" ${attr} ${disabled()}>${ui.switchKind==='relay'?'开始接力':'确认切换'} ${icon('arrow')}</button>`}`;break;
       }
       case 'connection':
@@ -925,7 +925,7 @@
     if(field==='alias'&&([...value].length>config.limits.alias||/\p{C}/u.test(value))){fieldError('#'+id,`昵称最多 ${config.limits.alias} 个可显示字符`);return;}
     if(field==='subscription_date'&&!node.validity.valid){fieldError('#'+id,'请输入有效的到期日期');return;}
     await saveInline(source,{id,key:email+':'+id,method:'update_account_meta',args:[email,{[field]:value|| (field==='alias'?'':null)}],value,
-      commit:result=>{const a=data.accounts.find(a=>a.email===email);if(a){if(field==='alias')a.alias=result.meta.alias;else a.manual_subscription_date=result.meta.subscription_date;}},
+      commit:result=>{const a=data.accounts.find(a=>a.email===email);if(a){if(field==='alias')a.alias=result.meta.alias;else {a.manual_subscription_date=result.meta.subscription_date;a.membership_expiry=result.meta.membership_expiry;}}},
       clear:()=>{const draft=ui.metaDrafts.get(email);if(draft){delete draft[field];if(!Object.keys(draft).length)ui.metaDrafts.delete(email);}}});
   }
   const actionLabels={

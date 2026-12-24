@@ -10,6 +10,16 @@ window.NXDemo = (() => {
   let holdExpiredPair = false;
   let state, usages, archives=[], resumeDetails=[], serial=0, failNext=false, previous=null, generation=0;
   const sec=()=>Math.floor(Date.now()/1000);
+  function defaultMembershipExpiry(createdAt) {
+    const day = new Date(createdAt * 1000);
+    day.setDate(day.getDate() + 30);
+    return [day.getFullYear(), day.getMonth() + 1, day.getDate()]
+      .map((value, index) => String(value).padStart(index ? 2 : 4, '0')).join('-');
+  }
+  function memberDate(account, manual) {
+    account.manual_subscription_date = manual || null;
+    account.membership_expiry = account.manual_subscription_date || defaultMembershipExpiry(account.created_at);
+  }
   function demoAgentUsage(days) {
     const {aggregate}=window.NXMath, end=Date.now();
     const config={
@@ -141,7 +151,8 @@ window.NXDemo = (() => {
     const accounts=defs.map(([email,alias,plan,h,w],i)=>({email,alias,plan,identity_key:'email:'+email,ok:i!==4,credential_ready:true,
       err:i===4?'Codex 查询服务暂时出错，请稍后重试':null,error_code:i===4?-32603:null,bucket:'codex',fetched_at:n-60,
       windows:[...(h===null?[]:[{label:'5h',duration_mins:300,used:h,resets_at:n+3600+i*1200}]),{label:'周',duration_mins:10080,used:w,resets_at:n+(2+i)*day+13200}],
-      credits:i===2?'12.50':null,snapshot_at:n-day*(i+1),
+      credits:i===2?'12.50':null,snapshot_at:n-day*(i+1),created_at:n-day*(i+1),
+      membership_expiry:defaultMembershipExpiry(n-day*(i+1)),
       banked_resets:i===0?{available_count:2,items:[
         {id:'fixture-reset-1',title:'完整额度重置',description:'可重置 5 小时与周额度',status:'available',reset_type:'codexRateLimits',granted_at:n-day,expires_at:n+8*day,expires_known:true},
         {id:'fixture-reset-2',title:'完整额度重置',description:null,status:'available',reset_type:'codexRateLimits',granted_at:n-day,expires_at:n+20*day,expires_known:true}
@@ -297,7 +308,7 @@ window.NXDemo = (() => {
           if(!account){rows.push({line:index+1,email:address,account:false,fills:[],kept:[],problem:'没有这个账号',has_password:false,has_secret:false});continue;}
           const entry=state.vault.find(item=>item.email.toLowerCase()===address.toLowerCase());
           const has_password=!!entry?.has_password,has_secret=!!entry?.has_secret;
-          const material=parts[2]||'',is_secret=!!material&&(/^[A-Z2-7\s-]{16,}=*$/i.test(material)||material.startsWith('otpauth://'));
+          const material=parts[2]||'',is_secret=window.NXDemoQR.isPairingKey(material);
           const fills=[],kept=[];
           if(parts[1])(has_password&&!payload.replace?kept:fills).push('password');
           if(is_secret)(has_secret&&!payload.replace?kept:fills).push('secret');
@@ -321,11 +332,12 @@ window.NXDemo = (() => {
       }
       case 'vault_save':{
         const p=email||{};if(!p.email?.includes('@'))return {ok:false,error:'邮箱格式不正确'};
+        const hasSecret=window.NXDemoQR.isPairingKey(p.material);
         let entry=state.vault.find(v=>v.email.toLowerCase()===p.email.toLowerCase());
         if(p.create_only){
           if(state.accounts.some(a=>a.email.toLowerCase()===p.email.trim().toLowerCase()))return {ok:false,error:'这个账号已在列表中'};
           if(entry)return {ok:false,existing:true};
-          if(p.material && !/^[A-Z2-7]{16,128}=*$/i.test(p.material.replace(/[\s-]/g,'')) && !p.material.startsWith('otpauth://'))return {ok:false,error:'请填写验证器密钥，或将此项留空'};
+          if(p.material && !hasSecret)return {ok:false,error:'请填写验证器密钥，或将此项留空'};
         }
         if(!entry){entry={email:p.email,has_password:false,has_secret:false,last_result:''};state.vault.push(entry);}
         if(p.password){
@@ -333,7 +345,7 @@ window.NXDemo = (() => {
           entry.has_password=true;
         }
         if(p.material){
-          entry.has_secret=/^[A-Z2-7\s-]{16,}$/i.test(p.material)||p.material.startsWith('otpauth://');
+          entry.has_secret=hasSecret;
           entry.has_exchange=!entry.has_secret;
           if(entry.has_secret){entry.code='482913';entry.remain=23;}
         }
@@ -445,7 +457,8 @@ window.NXDemo = (() => {
         const who=state.pending;return operation('adopt',null,()=>{state.pending=null;
           const a={email:who,alias:'',identity_key:who.split('@')[0],plan:'plus',ok:true,bucket:'codex',
             windows:[{label:'5h',used:0,resets_at:sec()+18000,duration_mins:300},{label:'周',used:0,resets_at:sec()+604800,duration_mins:10080}],
-            fetched_at:sec(),membership:{status:'not_provided',date:null,verified:false}};
+            fetched_at:sec(),created_at:sec(),membership_expiry:defaultMembershipExpiry(sec()),
+            membership:{status:'not_provided',date:null,verified:false}};
           state.accounts.push(a);state.settings.early_anchor_accounts.push(a.email);state.current=who;});}
       case 'choose_program_folder':return {ok:true,path:'D:\\Apps\\ChatGPTnx'};
       case 'keep_current_location':state.location=null;return {ok:true};
@@ -527,12 +540,12 @@ window.NXDemo = (() => {
         const a=state.accounts.find(a=>a.email===email),p=args[1];
         if(!a)return {ok:false,error:'账号不存在'};
         if(Object.hasOwn(p,'alias'))a.alias=p.alias;
-        if(Object.hasOwn(p,'subscription_date'))a.manual_subscription_date=p.subscription_date;
-        return {ok:true,meta:{alias:a.alias,subscription_date:a.manual_subscription_date??null}};}
+        if(Object.hasOwn(p,'subscription_date'))memberDate(a,p.subscription_date);
+        return {ok:true,meta:{alias:a.alias,subscription_date:a.manual_subscription_date??null,membership_expiry:a.membership_expiry}};}
       case 'set_account_meta':{
         if(state.demo_save_error)return {ok:false,error:'保存失败，文件暂时被占用'};
         if(state.demo_hold_save)return new Promise(()=>{});
-        const a=state.accounts.find(a=>a.email===email);if(a){a.alias=args[1];a.manual_subscription_date=args[2];}return {ok:true};}
+        const a=state.accounts.find(a=>a.email===email);if(a){a.alias=args[1];memberDate(a,args[2]);}return {ok:true};}
       case 'resize_panel':case 'hide':case 'quit':case 'open_github':return {ok:true};
       default:throw new Error('演示适配器不支持 '+method);
     }
@@ -711,7 +724,7 @@ window.NXDemo = (() => {
     if(which==='credits-unlimited')state.accounts[0].credit_info={status:'unlimited',balance:null};
     if(which==='credits-invalid')state.accounts[0].credit_info={status:'invalid',balance:null};
     if(which==='credits-precise')state.accounts[0].credits='123456789012345.6789';
-    if(which==='membership-manual')state.accounts[0].manual_subscription_date='2027-01-18';
+    if(which==='membership-manual')memberDate(state.accounts[0],'2027-01-18');
     if(which==='banked-zero')state.accounts[0].banked_resets={available_count:0,items:[]};
     if(['banked-three','banked-five','banked-six'].includes(which)){
       const count={'banked-three':3,'banked-five':5,'banked-six':6}[which],a=state.accounts[0];

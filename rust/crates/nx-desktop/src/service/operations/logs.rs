@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::empty_agent_usage_report;
+use nx_vault::account_date::local_day;
 use std::{
     collections::{BTreeMap, HashSet},
     io::{BufRead, BufReader, Read},
@@ -1005,36 +1006,6 @@ fn inspect_local_sources() {
     }
 }
 
-fn local_day(seconds: i64) -> String {
-    #[cfg(windows)]
-    {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn FileTimeToSystemTime(ft: *const u64, utc: *mut [u16; 8]) -> i32;
-            fn SystemTimeToTzSpecificLocalTime(
-                zone: *const std::ffi::c_void,
-                utc: *const [u16; 8],
-                local: *mut [u16; 8],
-            ) -> i32;
-        }
-        if let Some(ft) = seconds
-            .checked_add(11644473600)
-            .and_then(|s| u64::try_from(s).ok())
-            .and_then(|s| s.checked_mul(10_000_000))
-        {
-            let mut utc = [0; 8];
-            let mut local = [0; 8];
-            // Both SYSTEMTIME buffers have eight aligned WORDs. Null selects the host zone.
-            if unsafe {
-                FileTimeToSystemTime(&ft, &mut utc) != 0
-                    && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
-            } {
-                return format!("{:04}-{:02}-{:02}", local[0], local[1], local[3]);
-            }
-        }
-    }
-    usage::day(seconds)
-}
 fn timestamp(s: &str) -> Option<i64> {
     if !s.is_ascii() || s.len() < 20 {
         return None;

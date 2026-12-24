@@ -9,6 +9,7 @@
 //! are wire-compatible with `serde_json` / Python `json` for the formats above.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod account_date;
 pub mod accounts;
 pub mod atomic;
 pub mod base64;

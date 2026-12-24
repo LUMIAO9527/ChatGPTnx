@@ -4614,6 +4614,59 @@ fn bot_switch_verifies_workspace_again_after_claim_and_honors_native_schedule() 
 }
 
 #[test]
+fn membership_expiry_survives_snapshot_refresh_and_manual_override() {
+    let f = build_fixture("membership-expiry", false, false);
+    let email = "b@example.com";
+    let snapshot = f.store.snapshot_path(email).unwrap();
+    // Midday UTC in the host's normal time zone. Derive the expected recorded
+    // day through the same platform calendar used for other desktop dates.
+    let recorded_at = 1_735_732_800;
+    set_known_times(&snapshot, recorded_at, 0);
+    f.store.activate_account(email).unwrap();
+    let mut service = Service::new().with_store(f.store.clone());
+    let expiry = |service: &mut Service| {
+        let data = service.get_data(false);
+        data.get("accounts")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row.str_at("email") == Some(email))
+            .unwrap()
+            .str_at("membership_expiry")
+            .unwrap()
+            .to_owned()
+    };
+    let recorded_on = nx_vault::account_date::local_day(recorded_at as i64);
+    let default = nx_vault::account_date::membership_expiry(None, Some(&recorded_on)).unwrap();
+    assert_eq!(expiry(&mut service), default);
+    f.store.write_snapshot(email, &f.target_raw).unwrap();
+    f.store.activate_account(email).unwrap();
+    let mut restarted = Service::new().with_store(f.store.clone());
+    assert_eq!(expiry(&mut restarted), default);
+    for (manual, expected) in [
+        (Json::from("2028-02-29"), "2028-02-29"),
+        (Json::Null, default.as_str()),
+    ] {
+        let result = restarted
+            .dispatch(
+                "update_account_meta",
+                &[email.into(), Json::object([("subscription_date", manual)])],
+            )
+            .unwrap();
+        assert_eq!(
+            result.get("meta").unwrap().str_at("membership_expiry"),
+            Some(expected)
+        );
+        assert_eq!(expiry(&mut restarted), expected);
+    }
+    let state = Json::parse_bytes(&fs::read(f.store.state_path()).unwrap()).unwrap();
+    let meta = state.get_path(&["account_meta", email]).unwrap();
+    assert_eq!(meta.number_at("created_at"), Some(recorded_at as f64));
+    assert!(meta.get("membership_expiry").is_none());
+}
+
+#[test]
 fn desktop_preferences_preserve_unknown_fields_and_gate_continuation() {
     let f = build_fixture("desktop-prefs", false, false);
     let path = f.store.state_path();

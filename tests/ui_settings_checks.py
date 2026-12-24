@@ -6,6 +6,38 @@ ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'tools'))
 from browser_session import browser_session,demo_html
 
 CASES = [
+('expiry/default-detail-fits-viewport', 'open=detail&email=backup%40example.com', r'''()=>{
+      const body=document.querySelector('.detail-body'), note=body.querySelector('.detail-expiry-note');
+      const account=NXDemo.state().accounts.find(row=>row.email==='backup@example.com');
+      const date=new Date(account.created_at*1000);
+      date.setDate(date.getDate()+30);
+      const expected=[date.getFullYear(),date.getMonth()+1,date.getDate()]
+        .map((part,index)=>String(part).padStart(index?2:4,'0')).join('/');
+      return note.textContent===expected+' 到期' && body.scrollHeight===body.clientHeight
+        && body.getBoundingClientRect().bottom-note.getBoundingClientRect().bottom>=6;
+    }'''),
+('add/pairing-material-formats', 'open=add', r'''async()=>{
+      const inputs=['otpauth://totp/Demo?secret=JBSWY3DPEHPK3PXP',
+        'https://cards.example.invalid/get?secret=jbswy3dp%2Dehpk3pxp',
+        'https://cards.example.invalid/get/jbswy3dp-ehpk3pxp',
+        'jbsw-y3dp ehpk 3pxp'];
+      for(const [index, material] of inputs.entries()){
+        await NXPreview.open(new URLSearchParams('open=add'));
+        document.querySelector('[data-action="toggle-add-fields"]').click();
+        const key=document.querySelector('#add-material'), row=key.closest('label');
+        if(key.placeholder!=='填入链接或配对密钥'||row.offsetHeight<35)return false;
+        const email='pairing-'+index+'@example.invalid';
+        for(const [field,value] of [['email',email],['password','test-password'],['material',material]]){
+          const input=document.querySelector('#add-'+field);
+          input.value=value;
+          input.dispatchEvent(new Event('input',{bubbles:true}));
+        }
+        document.querySelector('[data-action="add-save"]').click();
+        await new Promise(resolve=>setTimeout(resolve,80));
+        if(!NXDemo.state().vault.find(entry=>entry.email===email)?.has_secret)return false;
+      }
+      return true;
+    }'''),
 ('surfaces/system-rows-share-fill-and-one-pixel-edge', 'open=settings', r'''()=>{
       const rows = [document.querySelector('[data-key="autostart"]').closest('.toggle-line'),
         document.querySelector('.settings-list [data-action="connection"]'),

@@ -1,32 +1,8 @@
 use super::Service;
+use nx_vault::account_date::valid_date;
 use nx_vault::json::Json;
 use nx_vault::settings::{settings_from_state, valid_setting, write_state};
 const STORE_ERROR: &str = "无法保存设置，请检查数据目录";
-
-fn valid_date(s: &str) -> bool {
-    if s.len() != 10
-        || !s.bytes().enumerate().all(|(i, b)| {
-            if matches!(i, 4 | 7) {
-                b == b'-'
-            } else {
-                b.is_ascii_digit()
-            }
-        })
-    {
-        return false;
-    }
-    let year = s[..4].parse::<u32>().unwrap_or_default();
-    let month = &s[5..7];
-    let day = s[8..].parse::<u32>().unwrap_or_default();
-    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
-    let last = match month {
-        "02" => 28 + u32::from(leap),
-        "04" | "06" | "09" | "11" => 30,
-        "01" | "03" | "05" | "07" | "08" | "10" | "12" => 31,
-        _ => 0,
-    };
-    year > 0 && (1..=last).contains(&day)
-}
 
 impl Service {
     pub(super) fn change_meta(&mut self, method: &str, args: &[Json]) -> Json {
@@ -98,6 +74,7 @@ impl Service {
         all.set(email, meta.clone());
         state.set("account_meta", all);
         write_state(&path, &state).map_err(|_| STORE_ERROR)?;
+        meta.set("membership_expiry", store.membership_expiry(email, &meta));
         Ok(meta)
     }
     pub(super) fn change_preferences(&mut self, method: &str, args: &[Json]) -> Json {

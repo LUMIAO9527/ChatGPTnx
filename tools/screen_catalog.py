@@ -59,7 +59,7 @@ for key,label,sc,params in [
  ('detail-credits-unlimited','详情 · Credits 不限额','credits-unlimited',{}),('detail-credits-invalid','详情 · Credits 数据异常','credits-invalid',{}),('detail-credits-precise','详情 · Credits 精度','credits-precise',{}),
  ('detail-expanded','详情 · 重置次数展开',None,{'expand':'reset'}),('detail-zero-resets','详情 · 无可用重置次数','banked-zero',{'expand':'reset'}),('detail-unknown-resets','详情 · 重置次数未提供','banked-unknown',{'expand':'reset'}),('detail-partial-resets','详情 · 部分重置详情','banked-partial',{'expand':'reset'}),('detail-many-resets','详情 · 八条重置详情','banked-many',{'expand':'reset'}),
  ('detail-three-resets','详情 · 三条重置次数','banked-three',{'expand':'reset'}),('detail-five-resets','详情 · 五条重置次数','banked-five',{'expand':'reset'}),('detail-six-resets','详情 · 六条重置次数','banked-six',{'expand':'reset'}),
- ('detail-manual-date','详情 · 手工记录到期日','membership-manual',{}),('detail-no-date','详情 · 到期日未提供','member-none',{}),
+ ('detail-manual-date','详情 · 手工记录到期日','membership-manual',{}),('detail-no-date','详情 · 默认会员到期日','member-none',{}),
  ('detail-timeout','详情 · 查询超时','detail-timeout',{}),('detail-reauth','详情 · 需要重新登录','reauth',{'email':'remote@example.com'}),
  ('detail-missing','详情 · 登录快照缺失','detail-missing',{}),('detail-unsupported','详情 · 查询接口不支持','detail-schema',{})]:add(G,key,label,route='detail',scenario=sc,**params)
 add(G,'detail-picked','详情 · 已指定为下一棒',route='detail',email='backup@example.com',steps=[click('pick')])

@@ -56,7 +56,7 @@ window.NXVault = (() => {
   function editor(c) {
     return `<label class="vault-line credential-field" for="vault-password">
       <span class="vault-label">密码</span>
-      <input class="field" id="vault-password" type="password"
+      <input class="field field--inline field--regular" id="vault-password" type="password"
         value="${c.esc(c.ui.vaultEditor.password)}" placeholder="账号当前密码"
         aria-describedby="credential-error" autocomplete="off" spellcheck="false">
     </label>`;
@@ -142,7 +142,7 @@ window.NXVault = (() => {
     const state = stateText(entry);
     return `<div class="detail-vault detail-item control-container${expanded ? ' is-open' : ''}"
         data-disclosure="vault:${esc(account.email)}">
-      <button class="detail-line detail-action vault-summary control-header" data-action="toggle-vault"
+      <button class="detail-line detail-action vault-summary control-header surface-flat" data-action="toggle-vault"
         data-email="${esc(account.email)}" aria-expanded="${expanded}" aria-controls="vault-details">
         <span>密码与 2FA</span><span class="right"><strong${state === '待补全' ? ' class="vault-pending-text"' : ''}>${esc(state)}</strong>${icon('chevron')}</span>
       </button>${body}</div>`;
@@ -185,9 +185,9 @@ window.NXVault = (() => {
   }
 
   function addForm(draft, esc, locked) {
-    const inputs = [['email','邮箱','text','输入邮箱地址'],['password','密码','password','输入密码'],['material','2FA 密钥','password','选填']];
+    const inputs = [['email','邮箱','text','输入邮箱地址'],['password','密码','password','输入密码'],['material','2FA 密钥','password','填入链接或配对密钥']];
     return '<fieldset class="add-fields" aria-label="登录资料" '+(locked?'disabled':'')+'>'+inputs.map(([key,label,type,placeholder]) =>
-      '<label><span>'+label+'</span><input placeholder="'+placeholder+'" class="field" id="add-'+key+'" type="'+type+'" autocomplete="off" spellcheck="false"></label>').join('') + '</fieldset>' +
+      '<label class="form-row"><span>'+label+'</span><input placeholder="'+placeholder+'" class="field field--inline field--regular" id="add-'+key+'" type="'+type+'" autocomplete="off" spellcheck="false"></label>').join('') + '</fieldset>' +
       (draft.problem && draft.original ? '<div class="add-original"><p role="status">'+esc(draft.problem)+
         '</p><pre class="field" tabindex="0" aria-label="粘贴原文">\n'+esc(draft.original)+'</pre></div>' : '');
   }

@@ -108,15 +108,10 @@ fn parse_all(texts: &[&str]) -> Result<Vec<Entry>> {
             }
         }
         if let Some(label) = uri.strip_prefix("otpauth://totp/") {
-            for (k, v) in [("digits", "6"), ("period", "30"), ("algorithm", "SHA1")] {
-                if params.get(k).is_some_and(|p| !p.eq_ignore_ascii_case(v)) {
-                    return Err(BAD);
-                }
-            }
             entries.push(Entry {
                 label: decode(label)?,
                 issuer: params.remove("issuer").unwrap_or_default(),
-                secret: normalize_secret(params.get("secret").ok_or(BAD)?).map_err(|_| BAD)?,
+                secret: normalize_secret(text).map_err(|_| BAD)?,
             });
             continue;
         }
@@ -323,7 +318,10 @@ impl Service {
                 .or_else(|| p.str_at("secret"))
                 .ok_or("请选择二维码")?]
         };
-        let entries = if single && texts.len() == 1 && !texts[0].contains("://") {
+        let entries = if single
+            && texts.len() == 1
+            && !texts[0].trim().to_ascii_lowercase().starts_with("otpauth")
+        {
             vec![Entry {
                 label: String::new(),
                 issuer: String::new(),
