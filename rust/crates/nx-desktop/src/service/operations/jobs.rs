@@ -91,14 +91,6 @@ fn verify(s: Store, request: Json, cancel: CancelFlag) -> Option<Recovery> {
     })
 }
 impl Service {
-    pub(in crate::service) fn full_refresh_running(&self) -> bool {
-        self.extra
-            .operation
-            .as_ref()
-            .and_then(|operation| operation.str_at("kind"))
-            == Some("refresh")
-    }
-
     pub(in crate::service) fn stop_queries(&mut self) {
         self.extra.jobs.cancel.cancel();
         self.extra.jobs.rx = None;

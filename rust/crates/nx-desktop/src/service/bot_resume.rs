@@ -284,7 +284,7 @@ impl Service {
         #[cfg(windows)]
         let watching = {
             let querying = self.poll_queries();
-            let watching = !self.quota_recovering() && self.poll_limit();
+            let watching = self.poll_limit();
             querying || watching
         };
         #[cfg(not(windows))]

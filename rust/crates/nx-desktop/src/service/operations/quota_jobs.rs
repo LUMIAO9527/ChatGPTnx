@@ -869,6 +869,23 @@ impl Service {
             .is_some_and(QuotaJobs::recovering)
     }
 
+    pub(in crate::service) fn full_refresh_running(&self) -> bool {
+        self.extra
+            .quota_jobs
+            .as_ref()
+            .and_then(|jobs| jobs.foreground.as_ref())
+            .is_some_and(|batch| batch.all)
+    }
+
+    pub(in crate::service) fn pause_full_refresh_for_switch(&mut self) {
+        if let Some(jobs) = &mut self.extra.quota_jobs {
+            // Keep the batch and its completed rows. Fence in-flight deliveries and
+            // rebuild the roster before the remaining queries resume after the switch.
+            jobs.cancel();
+            jobs.next_roster = 0;
+        }
+    }
+
     pub(in crate::service) fn stop_quota_schedule(&mut self) {
         if let Some(jobs) = &mut self.extra.quota_jobs {
             jobs.cancel();

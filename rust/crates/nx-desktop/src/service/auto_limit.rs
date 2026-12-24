@@ -126,7 +126,10 @@ impl Watcher {
     fn admit_fresh_zero(&mut self, store: &Store, now: i64, instant: Instant) {
         if self.cancelled.is_cancelled()
             || self.candidate_job.is_some()
-            || self.plan.is_some()
+            || self
+                .plan
+                .as_ref()
+                .is_some_and(|plan| plan.fresh_zero_round.is_some())
             || !self.cooled(instant)
         {
             return;
@@ -138,6 +141,7 @@ impl Watcher {
         {
             self.last_admitted_round = Some(proof.round);
             if let Some(work) = zero_candidate_work(store, proof, now) {
+                self.plan = None;
                 self.queued = Some(work);
             }
         }
@@ -905,9 +909,17 @@ impl Service {
     pub(super) fn poll_limit(&mut self) -> bool {
         let active_operations = self.active_operations();
         let busy = active_operations != 0;
+        let full_refresh_only = active_operations == 1 && self.full_refresh_running();
+        let recovering = self.quota_recovering();
         if self.settings.bool_at("auto_relay") != Some(true)
             || self.quitting
-            || (busy && !(active_operations == 1 && self.full_refresh_running()))
+            || (busy && !full_refresh_only)
+            || (recovering
+                && !(full_refresh_only
+                    && self
+                        .auto_limit
+                        .as_ref()
+                        .is_some_and(|watcher| watcher.fresh_zero.is_some())))
         {
             return false;
         }
@@ -954,7 +966,11 @@ impl Service {
                 }
             }
         }
-        if !busy {
+        if !busy
+            || w.plan
+                .as_ref()
+                .is_some_and(|plan| plan.fresh_zero_round.is_some())
+        {
             if let Some(p) = w.plan.take() {
                 let now = SystemClock.now_unix();
                 let failure_key = p
@@ -1012,6 +1028,9 @@ impl Service {
                     request.events = p.trigger.map(|event| vec![event]);
                     request.timing = Some(p.timing);
                     request.preflight_expiry = Some(p.candidate_expiry);
+                    if full_refresh_only {
+                        self.pause_full_refresh_for_switch();
+                    }
                     let result = self.execute_switch_operation(request, label);
                     if result.bool_at("committed") == Some(true) {
                         if let Some(key) = failure_key {
@@ -1029,7 +1048,10 @@ impl Service {
             w.cancelled = CancelFlag::default();
         }
         w.admit_fresh_zero(&store, SystemClock.now_unix(), Instant::now());
-        if let Some(wake) = w.next_source(Instant::now()) {
+        if let Some(wake) = (!recovering)
+            .then(|| w.next_source(Instant::now()))
+            .flatten()
+        {
             let cancel = w.cancelled.clone();
             let mut state = std::mem::take(&mut w.state);
             let store = store.clone();
@@ -1087,6 +1109,44 @@ mod tests {
         fn send(&self, request: &HttpRequest) -> Result<HttpResponse, PortError> {
             assert_eq!(request.method, "GET");
             Ok(self.0.lock().unwrap().take().expect("one candidate probe"))
+        }
+    }
+
+    impl Service {
+        pub(in crate::service) fn isolate_test_relay_watcher(&mut self) {
+            let home = self.store.as_ref().unwrap().codex_home().to_owned();
+            self.auto_limit = Some(Watcher::with_roots(home, None));
+        }
+
+        pub(in crate::service) fn prepare_test_relay_from_hot_candidate(&mut self, email: &str) {
+            let store = self.store.as_ref().unwrap();
+            let watcher = self.auto_limit.as_mut().unwrap();
+            let now = self.ports.clock.now_unix();
+            watcher.admit_fresh_zero(store, now, Instant::now());
+            let work = watcher.queued.take().expect("active account's zero proof");
+            let quota = AccountQuota::from_json(&self.quota_results[email]).unwrap();
+            let digest = credential_facts(&store.snapshot_path(email).unwrap())
+                .unwrap()
+                .digest;
+            watcher.candidates.insert(
+                email.into(),
+                Candidate {
+                    quota,
+                    digest,
+                    checked: Instant::now(),
+                },
+            );
+            watcher.plan = prepare_candidates(
+                store,
+                work,
+                &mut watcher.candidates,
+                &watcher.cancelled,
+                &CandidateReply(Mutex::new(None)),
+            );
+            assert_eq!(
+                watcher.plan.as_ref().map(|plan| plan.to.as_str()),
+                Some(email)
+            );
         }
     }
 

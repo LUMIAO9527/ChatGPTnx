@@ -802,6 +802,82 @@ fn quota_schedule_manual_refresh_tracks_every_account_with_exhausted_pool_budget
 }
 
 #[test]
+fn full_refresh_does_not_delay_fresh_zero_switch_past_its_deadline() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut f = Fixture::new(&[ACTIVE, NEXT, POOL]);
+    let now = f.clock.now_unix();
+    let batch_stalled = Arc::new(AtomicBool::new(false));
+    f.server.set("active", [Reply::QuotaUsage(100)]);
+    f.server.set("pool", [Reply::Wait(batch_stalled.clone())]);
+    super::super::update_state(&f.store, |state| {
+        state.set(
+            "settings",
+            Json::object([
+                ("auto_relay", true.into()),
+                ("task_continuation", false.into()),
+            ]),
+        );
+        state.set("relay_pick", NEXT.into());
+        Ok(())
+    })
+    .unwrap();
+    let service = f.bridge.service_mut();
+    service.settings.set("auto_relay", true.into());
+    service.settings.set("task_continuation", false.into());
+    service.settings.set("relay_pick", NEXT.into());
+    service.ports.process = Box::new(crate::ports::FakeProcess::new(false));
+    service.isolate_test_relay_watcher();
+
+    let batch = f.call("refresh", vec![]);
+    let id = batch
+        .get_path(&["result", "operation_id"])
+        .unwrap()
+        .as_str()
+        .unwrap();
+    f.until(|f| {
+        f.server.sent("pool") == 1
+            && f.bridge
+                .service()
+                .extra
+                .operation
+                .as_ref()
+                .and_then(|op| op.int_at("completed"))
+                == Some(2)
+    });
+    let service = f.bridge.service_mut();
+    service.prepare_test_relay_from_hot_candidate(NEXT);
+    assert!(service.poll_limit());
+    assert_eq!(f.store.current_account().as_deref(), Some(NEXT));
+    assert_eq!(f.clock.now_unix(), now);
+    assert!(service.quota_pending(POOL));
+    assert_eq!(
+        service.extra.operation.as_ref().unwrap().str_at("id"),
+        Some(id)
+    );
+    assert!(service
+        .extra
+        .quota_jobs
+        .as_ref()
+        .unwrap()
+        .running
+        .iter()
+        .flatten()
+        .any(|job| job.email == POOL && job.cancel.is_cancelled()));
+
+    // The original request remains held until the fixture clock has advanced past the proof.
+    f.clock.advance(31);
+    f.clock.set_monotonic(31_000);
+    batch_stalled.store(true, Ordering::Release);
+    f.until(|f| f.bridge.service().extra.operation.is_none());
+    let result = f.bridge.service().extra.result.as_ref().unwrap();
+    assert_eq!(result.str_at("id"), Some(id));
+    assert_eq!(result.int_at("completed"), Some(3));
+    assert_eq!(result.int_at("failed"), Some(0));
+    assert_eq!(f.store.current_account().as_deref(), Some(NEXT));
+}
+
+#[test]
 fn quota_schedule_reads_legacy_cache_after_restart_and_replaces_it_only_with_real_quota() {
     let mut f = Fixture::new(&[ACTIVE, POOL, OTHER]);
     let now = f.clock.now_unix();
