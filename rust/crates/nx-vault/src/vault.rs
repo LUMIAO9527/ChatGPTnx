@@ -168,29 +168,54 @@ fn base32_value(byte: u8) -> Option<u8> {
     }
 }
 
-/// Validate the 6-digit/30-second/SHA-1 Base32 secret shape used by TOTP.
-pub fn normalize_secret(raw: &str) -> Result<String> {
-    let mut text = raw.trim().to_owned();
-    if text
-        .get(..10)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("otpauth://"))
-    {
-        let remainder = text[10..].to_owned();
-        let (authority, query) = remainder.split_once('?').unwrap_or((&remainder, ""));
-        let host = authority.split('/').next().unwrap_or("");
-        if !host.eq_ignore_ascii_case("totp") {
-            return Err(Error::invalid("2FA 密钥格式不正确"));
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = (bytes[index + 1] as char).to_digit(16);
+            let low = (bytes[index + 2] as char).to_digit(16);
+            if let (Some(high), Some(low)) = (high, low) {
+                output.push(((high << 4) | low) as u8);
+                index += 3;
+                continue;
+            }
         }
-        let mut secret = None;
-        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
-            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            match key {
-                "secret" => {
-                    if secret.is_some() || value.is_empty() {
-                        return Err(Error::invalid("2FA 密钥格式不正确"));
-                    }
-                    secret = Some(value.to_owned());
-                }
+        output.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
+
+fn uri_secret(scheme: &str, remainder: &str) -> Result<String> {
+    let invalid = || Error::invalid("2FA 密钥格式不正确");
+    let remainder = remainder.split('#').next().unwrap_or("");
+    let (address, query) = remainder.split_once('?').unwrap_or((remainder, ""));
+    let (host, path) = address.split_once('/').unwrap_or((address, ""));
+    let otpauth = scheme.eq_ignore_ascii_case("otpauth");
+    if host.is_empty()
+        || host.contains('@')
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+        || (otpauth && !host.eq_ignore_ascii_case("totp"))
+        || (!otpauth
+            && !scheme.eq_ignore_ascii_case("http")
+            && !scheme.eq_ignore_ascii_case("https"))
+    {
+        return Err(invalid());
+    }
+    let mut secret = None;
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = key.to_ascii_lowercase();
+        if key == "secret" || (!otpauth && matches!(key.as_str(), "key" | "seed" | "totp")) {
+            if secret.is_some() || value.is_empty() {
+                return Err(invalid());
+            }
+            secret = Some(value);
+        }
+        if otpauth {
+            match key.as_str() {
                 "digits" if value != "6" => {
                     return Err(Error::invalid("仅支持 6 位验证码"));
                 }
@@ -206,12 +231,42 @@ pub fn normalize_secret(raw: &str) -> Result<String> {
                 _ => {}
             }
         }
-        text = secret.ok_or_else(|| Error::invalid("2FA 密钥格式不正确"))?;
     }
+    if let Some(value) = secret {
+        return Ok(percent_decode(&value.replace('+', " ")));
+    }
+    if otpauth {
+        return Err(invalid());
+    }
+    let (route, candidate) = path
+        .trim_end_matches('/')
+        .rsplit_once('/')
+        .ok_or_else(invalid)?;
+    // A plain page slug can satisfy Base32, so require an explicit OTP route.
+    let route = route.rsplit('/').next().unwrap_or_default();
+    if !["2fa", "totp", "otp", "tok"]
+        .iter()
+        .any(|name| route.eq_ignore_ascii_case(name))
+    {
+        return Err(invalid());
+    }
+    Ok(percent_decode(candidate))
+}
+
+/// Validate the Base32 pairing key from an authenticator or delivery link, or from plain text.
+pub fn normalize_secret(raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    let material;
+    let text = if let Some((scheme, remainder)) = raw.split_once("://") {
+        material = uri_secret(scheme, remainder)?;
+        &material
+    } else {
+        raw
+    };
     let cleaned: String = text
         .chars()
         .filter(|character| !character.is_whitespace() && *character != '-')
-        .flat_map(char::to_uppercase)
+        .map(|character| character.to_ascii_uppercase())
         .collect();
     let cleaned = cleaned.trim_end_matches('=');
     if cleaned.is_empty() || !cleaned.bytes().all(|byte| base32_value(byte).is_some()) {
@@ -238,6 +293,37 @@ pub fn normalize_secret(raw: &str) -> Result<String> {
         return Err(Error::invalid("2FA 密钥不是有效的 Base32"));
     }
     Ok(cleaned.to_owned())
+}
+
+#[test]
+fn pairing_key_accepts_authenticator_delivery_and_plain_material() {
+    let expected = "JBSWY3DPEHPK3PXP";
+    assert_eq!(
+        normalize_secret("OTPAUTHAAAAAAAAA").unwrap(),
+        "OTPAUTHAAAAAAAAA"
+    );
+    for material in [
+        "otpauth://totp/Example%3Aalice?secret=JBSWY3DP%20EHPK3PXP&digits=6&period=30",
+        "https://cards.example.test/redeem?secret=jbswy3dp%2Dehpk3pxp&source=card#code",
+        "https://cards.example.test/redeem?secret=jbswy3dp+ehpk3pxp",
+        "https://cards.example.test/pair?totp=JBSWY3DPEHPK3PXP",
+        "https://cards.example.test/vendor/2FA/jbswy3dp-ehpk3pxp/?source=card",
+        " jbsw-y3dp ehpk 3pxp ",
+    ] {
+        assert_eq!(normalize_secret(material).unwrap(), expected);
+    }
+    for invalid in [
+        "otpauth://hotp/Example?secret=JBSWY3DPEHPK3PXP",
+        "otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP&digits=8",
+        "https://cards.example.test/?secret=INVALID&secret=JBSWY3DPEHPK3PXP",
+        "https://JBSWY3DPEHPK3PXP",
+        "https://example.test/accountdashboard",
+        "https://example.test/profile/JBSWY3DPEHPK3PXP",
+        "https://example.test/nototp/JBSWY3DPEHPK3PXP",
+        "https://example.test/otp/help/accountdashboard",
+    ] {
+        assert!(normalize_secret(invalid).is_err());
+    }
 }
 
 pub fn looks_like_secret(raw: &str) -> bool {

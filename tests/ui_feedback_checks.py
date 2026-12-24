@@ -68,7 +68,7 @@ CASES = [
 }'''),
 ('detail/date-presence-does-not-move-any-action', 'open=detail', r'''async()=>{
  const box=()=>[...document.querySelectorAll('#sheet button')].map(n=>[n.dataset.action,n.getBoundingClientRect().y,n.getBoundingClientRect().height]);const before=box();
- NXDemo.scenario('member-none');await NXPreview.refresh();return JSON.stringify(before)===JSON.stringify(box())&&document.querySelector('.detail-expiry-note').textContent.includes('未录入到期时间');
+ NXDemo.scenario('member-none');await NXPreview.refresh();return JSON.stringify(before)===JSON.stringify(box())&&document.querySelector('.detail-expiry-note').textContent.endsWith(' 到期');
 }'''),
 ('detail/missing-date-is-reserved-text-not-a-button', 'open=detail&scenario=member-none', r'''()=>{
  const note=document.querySelector('.detail-expiry-note');note.click();return NXPreview.info().page==='detail'&&note.tagName==='DIV'&&!note.hasAttribute('tabindex')&&!note.hasAttribute('data-action');
@@ -78,9 +78,9 @@ CASES = [
  document.querySelector('.account-editor summary').click();document.querySelector('#manual-date').value='2027-03-15';document.querySelector('[data-action="save-expiry"]').click();await new Promise(r=>setTimeout(r,80));document.querySelector('.account-editor summary').click();
  return NXPreview.info().page==='detail'&&document.querySelector('.detail-expiry-note').textContent.includes('2027/03/15')&&document.querySelector('.danger-row').getBoundingClientRect().y===before&&!document.querySelector('#sheet .status-notification')&&NXDemo.state().accounts[0].manual_subscription_date==='2027-03-15';
 }'''),
-('detail/clearing-date-keeps-placeholder-and-height', 'open=detail&scenario=membership-manual', r'''async()=>{
+('detail/clearing-date-restores-default-and-keeps-height', 'open=detail&scenario=membership-manual', r'''async()=>{
  const before=document.querySelector('.danger-row').getBoundingClientRect().y;document.querySelector('.account-editor summary').click();document.querySelector('#manual-date').value='';document.querySelector('[data-action="save-expiry"]').click();await new Promise(r=>setTimeout(r,80));document.querySelector('.account-editor summary').click();
- return document.querySelector('.danger-row').getBoundingClientRect().y===before&&NXDemo.state().accounts[0].manual_subscription_date===null&&!!document.querySelector('.detail-expiry-note');
+ return document.querySelector('.danger-row').getBoundingClientRect().y===before&&NXDemo.state().accounts[0].manual_subscription_date===null&&document.querySelector('.detail-expiry-note').textContent.endsWith(' 到期');
 }'''),
 ('edit/failure-keeps-fields-date-focus-and-button', 'open=edit&scenario=save-failed', r'''async()=>{
  const field=document.querySelector('#alias'),date=document.querySelector('#manual-date'),b=document.querySelector('[data-action="save-alias"]');field.value='未保存的名字';date.value='2027-06-18';const top=b.getBoundingClientRect().y;

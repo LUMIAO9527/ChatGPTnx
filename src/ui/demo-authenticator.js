@@ -28,6 +28,39 @@ window.NXDemoQR = (() => {
     }
     return new Uint8Array(result);
   }
+  function isPairingKey(material) {
+    if (!material) return false;
+    try {
+      let candidate = material.trim();
+      if (candidate.includes('://')) {
+        const url = new URL(candidate);
+        if (!url.hostname || url.username || url.password) return false;
+        const auth = url.protocol === 'otpauth:';
+        if (auth) {
+          if (url.hostname.toLowerCase() !== 'totp') return false;
+          const {searchParams} = url;
+          if (searchParams.has('digits') && searchParams.get('digits') !== '6') return false;
+          if (searchParams.has('period') && searchParams.get('period') !== '30') return false;
+          if (searchParams.has('algorithm') && !/^sha-?1$/i.test(searchParams.get('algorithm'))) return false;
+        } else if (!['http:', 'https:'].includes(url.protocol)) return false;
+        const secrets = [...url.searchParams].filter(([key]) =>
+          (auth ? ['secret'] : ['secret','key','seed','totp']).includes(key.toLowerCase()));
+        if (secrets.length > 1 || (auth && secrets.length !== 1)) return false;
+        if (secrets.length) {
+          candidate = secrets[0][1];
+        } else {
+          const segments = url.pathname.replace(/\/+$/, '').split('/');
+          const tail = segments.pop();
+          if (!/^(2fa|totp|otp|tok)$/i.test(segments.at(-1))) return false;
+          candidate = decodeURIComponent(tail);
+        }
+      }
+      const normalized = candidate.replace(/[\s-]/g, '').replace(/=+$/, '').toUpperCase();
+      return /^[A-Z2-7]{16,128}$/.test(normalized) && base32(secretBytes(normalized)) === normalized;
+    } catch {
+      return false;
+    }
+  }
   function fields(bytes) {
     let at = 0; const result = [];
     const integer = () => {
@@ -248,6 +281,6 @@ window.NXDemoQR = (() => {
     queued = [new File([raw], 'NX-演示二维码.png', {type: 'image/png'})];
     return true;
   }
-  return {choose, clipboard, single, commitSingle, batch, commitBatch, refresh, example, hasExample,
+  return {choose, clipboard, single, commitSingle, batch, commitBatch, refresh, example, hasExample, isPairingKey,
     cancel: token => pending.delete(token), reset: () => {saved.clear();pending.clear();keys.clear();queued=null;}};
 })();

@@ -91,7 +91,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   }
   function link(label,action,{className='',disabled=false,note=''}={}) {
     const trail=disabled?`<span class="disclosure-meta">${esc(note||'暂不可用')}</span>`:icon('chevron');
-    return `<button type="button" class="link-row${className?' '+className:''}" data-action="${esc(action)}"${disabled?' disabled aria-disabled="true"':''}><span>${esc(label)}</span>${trail}</button>`;
+    return `<button type="button" class="link-row surface-card${className?' '+className:''}" data-action="${esc(action)}"${disabled?' disabled aria-disabled="true"':''}><span>${esc(label)}</span>${trail}</button>`;
   }
   function pagination({page,totalPages,key='',label='列表',action='collection-page'}) {
     if(totalPages<=1)return '';
@@ -144,16 +144,17 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     const index=Math.max(0,options.findIndex(option=>String(option[0])===String(value)));
     return `<div class="segmented ${className}" data-segment="${esc(key?'pref:'+key:action)}" role="group" aria-label="${esc(label)}" ${attrs} style="--segment-index:${index};--segment-count:${options.length}">${buttons}</div>`;
   }
-  function settingRow(item, settings) {
+  function settingRow(item, settings, standalone=false) {
     const {key, label, options, scope} = item;
+    const surface = standalone?' surface-card':'';
     const copy = `<span>${esc(label)}${scope?`<span class="toggle-note">${esc(scope)}</span>`:''}</span>`;
     if (options) {
-      const className = `setting-choice ${key==='appearance'?'appearance-choice':''}`;
+      const className = `setting-choice${surface}${key==='appearance'?' appearance-choice':''}`;
       return `<div class="${className}">${copy}${segmented({label, action:'pref', key, options, value:settings[key]??options[0][0], className:'compact'})}</div>`;
     }
-    return `<div class="toggle-line">${copy}${switchButton({label,checked:settings[key],key})}</div>`;
+    return `<div class="toggle-line${surface}">${copy}${switchButton({label,checked:settings[key],key})}</div>`;
   }
-  const systemSettings = settings => system.map(item=>settingRow(item,settings)).join('');
+  const systemSettings = settings => system.map(item=>settingRow(item,settings,true)).join('');
   const autoRelaySetting = settings => settingRow(automation[0],settings);
   const taskContinuationSetting = settings => settingRow(automation[1],settings);
   function notificationSettings(settings) {

@@ -135,7 +135,7 @@ window.NXDataTransfer = (() => {
   function selectedAccounts(c){return exportAccounts(c).filter(a=>state.selected.has(a.email));}
   function validPassword(){const size=[...state.password].length;return size>=8&&size<=128&&state.password===state.confirm;}
   function packageRows(c){
-    return `<div class="transfer-facts"><div><span>账号资料</span><strong>${state.exportCount} 个账号</strong></div><div><span>用量与额度</span><strong>${state.usage?'已包含':'未包含'}</strong></div><div><span>通用设置</span><strong>${state.preferences?'已包含':'未包含'}</strong></div></div>`;
+    return `<div class="transfer-facts surface-card"><div><span>账号资料</span><strong>${state.exportCount} 个账号</strong></div><div><span>用量与额度</span><strong>${state.usage?'已包含':'未包含'}</strong></div><div><span>通用设置</span><strong>${state.preferences?'已包含':'未包含'}</strong></div></div>`;
   }
   function outcome(c,heading,description,details='',working=false){
     return `<div class="transfer-outcome"><div class="confirm-mark">${c.icon(working?'refresh':'check',working?'spinner':'')}</div><h3>${c.esc(heading)}</h3><p>${c.esc(description)}</p></div>${details}`;
@@ -146,7 +146,7 @@ window.NXDataTransfer = (() => {
       body=outcome(c,'正在导出','正在加密账号与所选记录…','',true);
       foot=button(c,'正在导出…','export-save',{disabled:true});
     }else if(state.exportStage==='done'){
-      body=outcome(c,'备份已导出','在另一台电脑的 NX 中选择“导入备份”。',`<div class="transfer-file-note">${c.icon('archive')}<span>${c.esc(state.exportFilename||filename())}</span></div>${packageRows(c)}`);
+      body=outcome(c,'备份已导出','在另一台电脑的 NX 中选择“导入备份”。',`<div class="transfer-file-note surface-card">${c.icon('archive')}<span>${c.esc(state.exportFilename||filename())}</span></div>${packageRows(c)}`);
       foot=button(c,'完成','transfer-finish');
     }else{
       const rows=exportAccounts(c),chosen=rows.filter(a=>state.selected.has(a.email));
@@ -184,14 +184,14 @@ window.NXDataTransfer = (() => {
       body=`<p class="transfer-intro">从 NX 备份中恢复账号与记录。</p><p class="transfer-help">选择 .nxbackup 文件后，输入导出时设置的密码。</p>${error()}`;
       foot=button(c,'导入已有凭据','import-credential-open',{secondary:true})+button(c,'选择备份文件','import-file');
     }else if(state.importStage==='unlock'){
-      body=`<p class="transfer-intro">输入密码以查看备份内容。</p><div class="transfer-file-note">${c.icon('archive')}<span>${c.esc(state.file)}</span></div><button class="control secondary control--small" data-action="import-file">重新选择</button><div class="transfer-passwords">${field(c,'backup-unlock','备份密码',state.unlock,'current-password')}</div><p id="transfer-password-help" class="transfer-help">使用导出这份备份时设置的密码。</p>${error()}`;
+      body=`<p class="transfer-intro">输入密码以查看备份内容。</p><div class="transfer-file-note surface-card">${c.icon('archive')}<span>${c.esc(state.file)}</span></div><button class="control secondary control--small" data-action="import-file">重新选择</button><div class="transfer-passwords">${field(c,'backup-unlock','备份密码',state.unlock,'current-password')}</div><p id="transfer-password-help" class="transfer-help">使用导出这份备份时设置的密码。</p>${error()}`;
       foot=button(c,'查看备份内容','import-unlock',{disabled:!state.unlock});
     }else if(state.importStage==='review'){
       const f=(state.loadedAccounts||[]),totals=importCounts(c);
       const chooser=window.NXComponents.pagedList(c,'import-accounts',f,a=>`<div class="transfer-account collection-row"><span class="transfer-copy"><strong title="${c.esc(c.name(a))}">${c.esc(c.name(a))}</strong><small title="${c.esc(a.email)}">${c.esc(a.email)}</small></span><span class="transfer-state">${a.duplicate?'已存在':'新增'}</span>${c.selectionButton({label:'导入 '+c.name(a),checked:state.importSelected.has(a.email),action:'import-account',email:a.email})}</div>`,{label:'导入账号'});
       body=`<p class="transfer-intro">备份包含 ${f.length} 个账号，${f.filter(a=>a.duplicate).length} 个已在此设备。</p>${window.NXSettingsContent.disclosure(c,'import-accounts','选择账号',chooser,`${state.importSelected.size} 个`)}
         <section class="transfer-merge"><h3>重复账号</h3>${c.segmented({label:'重复账号处理',action:'import-merge',options:[['merge','合并资料'],['skip','跳过']],value:state.merge,className:'compact'})}<p class="transfer-help">${state.merge==='merge'?'保留现有昵称，补充缺失资料；用量按日期合并，重复记录保留较新的一份。':'仅导入此设备尚未保存的账号。'}</p></section>
-        ${state.attachments.usage||state.attachments.preferences?`<div class="transfer-card">${state.attachments.usage?option(c,'用量与额度','历史统计与最近一次额度记录','usage',state.usage):''}${state.attachments.preferences?option(c,'通用设置','外观、通知与接续消息','preferences',state.preferences):''}</div>`:''}${error()}`;
+        ${state.attachments.usage||state.attachments.preferences?`<div class="transfer-card surface-card">${state.attachments.usage?option(c,'用量与额度','历史统计与最近一次额度记录','usage',state.usage):''}${state.attachments.preferences?option(c,'通用设置','外观、通知与接续消息','preferences',state.preferences):''}</div>`:''}${error()}`;
       const n=totals.added+(state.merge==='merge'?totals.merged:0);
       foot=button(c,`确认导入 ${n} 个账号`,'import-start',{confirm:true,disabled:!n});
     }else if(state.importStage==='working'){
@@ -200,7 +200,7 @@ window.NXDataTransfer = (() => {
     }else{
       const n=state.result||importCounts(c),needs=state.result?.needs_login??n.rows.filter(a=>a.needsLogin).length;
       body=outcome(c,'导入完成',`新增 ${n.added} 个账号${state.merge==='merge'&&n.merged?`，合并 ${n.merged} 个账号资料`:''}。`,
-        `<div class="transfer-facts"><div><span>用量与额度</span><strong>${state.result?.usage_count!=null?(state.result.usage_count?`${state.result.usage_count} 个账号`:'未变更'):(state.usage?'已恢复':'未导入')}</strong></div><div><span>通用设置</span><strong>${(state.result?.preferences_applied??state.preferences)?'已恢复':'未导入'}</strong></div></div>${needs?`<p class="transfer-help">${needs} 个账号需要重新登录，可在账号详情中继续。</p>`:''}`);
+        `<div class="transfer-facts surface-card"><div><span>用量与额度</span><strong>${state.result?.usage_count!=null?(state.result.usage_count?`${state.result.usage_count} 个账号`:'未变更'):(state.usage?'已恢复':'未导入')}</strong></div><div><span>通用设置</span><strong>${(state.result?.preferences_applied??state.preferences)?'已恢复':'未导入'}</strong></div></div>${needs?`<p class="transfer-help">${needs} 个账号需要重新登录，可在账号详情中继续。</p>`:''}`);
       foot=button(c,'查看账号','import-finish');
     }
     return {title:'导入备份',body,foot,cls:'transfer-body',footClass:'transfer-footer'};
@@ -211,20 +211,20 @@ window.NXDataTransfer = (() => {
       {secondary:!!accounts,disabled:!!working});
     let body,foot;
     if(added!==null){
-      body=`<div class="transfer-card credential-status">${outcome(c,'凭据导入完成',`新增 ${added} 个账号。`)}</div>`;
+      body=`<div class="transfer-card surface-card credential-status">${outcome(c,'凭据导入完成',`新增 ${added} 个账号。`)}</div>`;
       foot=button(c,'查看账号','import-finish');
     }else if(working==='read'){
-      body=`<div class="transfer-card credential-status">${outcome(c,'选择登录凭据','可同时选择多个 JSON 文件。','',true)}</div>`;
+      body=`<div class="transfer-card surface-card credential-status">${outcome(c,'选择登录凭据','可同时选择多个 JSON 文件。','',true)}</div>`;
       foot=chooser;
     }else if(accounts){
       const rows=window.NXComponents.pagedList(c,'credential-accounts',accounts,row=>
         `<div class="transfer-account collection-row"><span class="transfer-copy"><strong title="${c.esc(row.email)}">${c.esc(row.email)}</strong><small title="${c.esc(row.source)}">${c.esc(row.source)}</small></span></div>`,
         {label:'识别成功的账号',empty:'没有可导入的凭据'});
-      body=`<section><h3 class="transfer-section-title">识别成功 ${accounts.length} 个账号</h3><div class="transfer-card credential-list">${rows}</div></section>`;
+      body=`<section><h3 class="transfer-section-title">识别成功 ${accounts.length} 个账号</h3><div class="transfer-card surface-card credential-list">${rows}</div></section>`;
       foot=chooser+button(c,working==='save'?'正在导入…':'全部导入','import-credential-save',
         {disabled:!!working||!accounts.length});
     }else{
-      body=error?'':'<div class="transfer-card credential-status"><p class="transfer-intro">可同时选择多个 JSON 文件。</p></div>';
+      body=error?'':'<div class="transfer-card surface-card credential-status"><p class="transfer-intro">可同时选择多个 JSON 文件。</p></div>';
       foot=chooser;
     }
     if(issues.length){
@@ -232,9 +232,9 @@ window.NXDataTransfer = (() => {
         const title=row.email?`${row.email} · ${row.source}`:row.source;
         return `<div class="transfer-account collection-row"><span class="transfer-copy"><strong title="${c.esc(title)}">${c.esc(title)}</strong><small title="${c.esc(row.problem)}">${c.esc(row.problem)}</small></span></div>`;
       },{label:'跳过的凭据'});
-      body+=`<section><h3 class="transfer-section-title">跳过 ${issues.length} 项</h3><div class="transfer-card credential-list">${rows}</div></section>`;
+      body+=`<section><h3 class="transfer-section-title">跳过 ${issues.length} 项</h3><div class="transfer-card surface-card credential-list">${rows}</div></section>`;
     }
-    if(error)body+=`<div class="transfer-card credential-status"><p class="transfer-error" role="alert">${c.esc(error)}</p></div>`;
+    if(error)body+=`<div class="transfer-card surface-card credential-status"><p class="transfer-error" role="alert">${c.esc(error)}</p></div>`;
     return {title:'导入已有凭据',body,foot,cls:'transfer-body credential-body',footClass:'transfer-footer'};
   }
   async function chooseCredentials(c){
@@ -329,12 +329,12 @@ window.NXDataTransfer = (() => {
     });
   }
   function formCard(c,label,content,cardClass='credential-status'){
-    return `<section><h3 class="transfer-section-title">${c.esc(label)}</h3><div class="transfer-card ${cardClass}">${content}</div></section>`;
+    return `<section><h3 class="transfer-section-title">${c.esc(label)}</h3><div class="transfer-card surface-card ${cardClass}">${content}</div></section>`;
   }
   function credentialDoneView(c){
     const flow=state.credential||{added:0,emails:[]};
     const pending=pendingFillAccounts(c,flow.emails);
-    const body=`<div class="transfer-card credential-status">${outcome(c,'凭据导入完成',`新增 ${flow.added||0} 个账号。`)}</div>`+
+    const body=`<div class="transfer-card surface-card credential-status">${outcome(c,'凭据导入完成',`新增 ${flow.added||0} 个账号。`)}</div>`+
       (pending.length?`<p class="credential-prompt">有 ${pending.length} 个账号待补全账密与 2FA。</p>`:'');
     const foot=button(c,'查看账号','import-finish',{secondary:!!pending.length})+
       (pending.length?button(c,'导入账密 2FA','credential-fill-open'):'');
@@ -363,8 +363,8 @@ window.NXDataTransfer = (() => {
     let body,foot;
     if(fill.stage==='done'){
       const result=fill.result||{};
-      body=`<div class="transfer-card credential-status">${outcome(c,'补全完成',`已补全 ${result.written||0} 个账号。`,
-        `<div class="transfer-facts"><div><span>密码</span><strong>${result.password||0} 项</strong></div><div><span>2FA 密钥</span><strong>${result.secret||0} 项</strong></div></div>`)}</div>`;
+      body=`<div class="transfer-card surface-card credential-status">${outcome(c,'补全完成',`已补全 ${result.written||0} 个账号。`,
+        `<div class="transfer-facts surface-card"><div><span>密码</span><strong>${result.password||0} 项</strong></div><div><span>2FA 密钥</span><strong>${result.secret||0} 项</strong></div></div>`)}</div>`;
       foot=button(c,'完成','transfer-finish');
     }else if(fill.stage==='review'){
       const totals=fill.totals||{matched:0,unmatched:0,filling:0,complete:0};
@@ -378,14 +378,14 @@ window.NXDataTransfer = (() => {
           fillRows(c,fill.errors,'credential-fill-invalid','无法识别的行',''),'credential-list'):'')+
         (skipped.length?formCard(c,`${skipped.length} 行未匹配`,
           fillRows(c,skipped,'credential-fill-skipped','未匹配的行',''),'credential-list'):'')+
-        `<div class="transfer-card">${replaceRow}</div>`+
-        (fill.error?`<div class="transfer-card credential-status"><p class="transfer-error" role="alert">${c.esc(fill.error)}</p></div>`:'');
+        `<div class="transfer-card surface-card">${replaceRow}</div>`+
+        (fill.error?`<div class="transfer-card surface-card credential-status"><p class="transfer-error" role="alert">${c.esc(fill.error)}</p></div>`:'');
       foot=button(c,'返回修改','credential-fill-back',{secondary:true})+
         button(c,working?'正在补全…':`确认补全 ${totals.filling} 个账号`,'credential-fill-save',
           {disabled:working||!totals.filling});
     }else{
       // The rounded card is the input surface itself: one field, no nested panels.
-      body=`<div class="transfer-card credential-fill-draft">
+      body=`<div class="transfer-card surface-card credential-fill-draft">
         <textarea class="field" id="fill-text" spellcheck="false" aria-label="账号资料"
           aria-describedby="fill-error" placeholder="邮箱----密码----2FA，每行一个账号">${c.esc(fill.text)}</textarea>
         <p id="fill-error" class="transfer-error" role="alert"${fill.error?'':' hidden'}>${c.esc(fill.error||'')}</p>
@@ -449,10 +449,10 @@ window.NXDataTransfer = (() => {
     if(draft.stage==='done'){
       const fields=[draft.password?'密码':'',draft.secret?'2FA':''].filter(Boolean).join(' 与 ');
       return {title:'导入账密 2FA',cls:'transfer-body credential-body',
-        body:`<div class="transfer-card credential-status">${outcome(c,'已保存',fields||'密码与 2FA')}</div>`,
+        body:`<div class="transfer-card surface-card credential-status">${outcome(c,'已保存',fields||'密码与 2FA')}</div>`,
         foot:button(c,'完成','account-fill-finish')};
     }
-    const body=`${accountTarget(c,a)}<div class="transfer-card credential-fill-draft">
+    const body=`${accountTarget(c,a)}<div class="transfer-card surface-card credential-fill-draft">
         <textarea class="field" id="account-fill-text" spellcheck="false" aria-label="账号资料"
           aria-describedby="account-fill-error" placeholder="邮箱----密码----2FA">${c.esc(draft.text)}</textarea>
         <p id="account-fill-error" class="transfer-error" role="alert"${draft.error?'':' hidden'}>${c.esc(draft.error||'')}</p>
@@ -501,7 +501,7 @@ window.NXDataTransfer = (() => {
       foot=button(c,'关闭','uninstall-finish');
     }else{
       const blocked=state.blocked||!!(c.data.operation||c.data.adding||c.data.reauth||['switching','resuming'].includes(c.data.resume?.phase));
-      body=`<section class="update-identity uninstall-identity">${c.brandMark('update-mark')}<h3 class="update-brand">ChatGPTnx</h3><p class="update-version">当前版本 ${c.esc(c.config.version)}</p></section><p class="transfer-intro">卸载后将退出程序，清理应用文件、旧版本与开机启动项。</p><div class="transfer-card">${option(c,'保留账号与数据','再次安装时可继续使用','keep',state.keep)}</div><p class="transfer-help ${state.keep?'':'transfer-danger'}">${state.keep?'保留账号、用量记录及设置。':`将删除此设备保存的 ${c.data.accounts.length} 个账号、用量记录及设置。`}</p>${error()}${blocked?'<p class="transfer-error" role="status">请先完成当前的切号、登录或更新。</p>':''}`;
+      body=`<section class="update-identity uninstall-identity">${c.brandMark('update-mark')}<h3 class="update-brand">ChatGPTnx</h3><p class="update-version">当前版本 ${c.esc(c.config.version)}</p></section><p class="transfer-intro">卸载后将退出程序，清理应用文件、旧版本与开机启动项。</p><div class="transfer-card surface-card">${option(c,'保留账号与数据','再次安装时可继续使用','keep',state.keep)}</div><p class="transfer-help ${state.keep?'':'transfer-danger'}">${state.keep?'保留账号、用量记录及设置。':`将删除此设备保存的 ${c.data.accounts.length} 个账号、用量记录及设置。`}</p>${error()}${blocked?'<p class="transfer-error" role="status">请先完成当前的切号、登录或更新。</p>':''}`;
       foot=button(c,'取消','back',{secondary:true})+button(c,state.keep?'确认卸载':'卸载并删除数据','uninstall-start',{confirm:true,danger:!state.keep,disabled:blocked});
     }
     return {title:'卸载 ChatGPTnx',body,foot,cls:'transfer-body uninstall-body',footClass:'transfer-footer'};

@@ -842,6 +842,9 @@ impl Service {
             let _guard = nx_vault::exclusive_store_lock(store.snapshots_dir())
                 .map_err(|_| "busy".to_owned())?;
             crate::vault_store::recover_transaction(&store).map_err(|e| e.0)?;
+            if let Ok(emails) = store.read_accounts() {
+                let _ = store.remember_account_dates(&emails);
+            }
         }
         Ok(Self::with_ports(ports).with_store(store))
     }
@@ -4764,15 +4767,21 @@ impl Service {
                             }
                         }
                     }
-                    if let Some(account_meta) = meta.get(email) {
-                        if let Some(date) = account_meta.str_at("subscription_date") {
-                            row.set("manual_subscription_date", date.into());
-                        }
-                        for key in ["alias", "subscription_date"] {
-                            if let Some(value) = account_meta.get(key) {
-                                if value.as_str().is_some_and(|text| !text.is_empty()) {
-                                    row.set(key, value.clone());
-                                }
+                    let account_meta = meta.get(email).unwrap_or(&Json::Null);
+                    if let Some(created_at) = store.account_created_at(email, account_meta) {
+                        row.set("created_at", Json::Float(created_at));
+                    }
+                    row.set(
+                        "membership_expiry",
+                        store.membership_expiry(email, account_meta),
+                    );
+                    if let Some(date) = account_meta.str_at("subscription_date") {
+                        row.set("manual_subscription_date", date.into());
+                    }
+                    for key in ["alias", "subscription_date"] {
+                        if let Some(value) = account_meta.get(key) {
+                            if value.as_str().is_some_and(|text| !text.is_empty()) {
+                                row.set(key, value.clone());
                             }
                         }
                     }

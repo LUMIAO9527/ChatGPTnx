@@ -107,16 +107,11 @@ fn parse_all(texts: &[&str]) -> Result<Vec<Entry>> {
                 return Err(BAD);
             }
         }
-        if let Some(label) = uri.strip_prefix("otpauth://totp/") {
-            for (k, v) in [("digits", "6"), ("period", "30"), ("algorithm", "SHA1")] {
-                if params.get(k).is_some_and(|p| !p.eq_ignore_ascii_case(v)) {
-                    return Err(BAD);
-                }
-            }
+        if let Some(label) = strip_prefix_ignore_case(uri, "otpauth://totp/") {
             entries.push(Entry {
                 label: decode(label)?,
                 issuer: params.remove("issuer").unwrap_or_default(),
-                secret: normalize_secret(params.get("secret").ok_or(BAD)?).map_err(|_| BAD)?,
+                secret: normalize_secret(text).map_err(|_| BAD)?,
             });
             continue;
         }
@@ -180,6 +175,40 @@ fn parse_all(texts: &[&str]) -> Result<Vec<Entry>> {
         return Err(BAD);
     }
     Ok(entries)
+}
+
+fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let (leading, rest) = text.split_at_checked(prefix.len())?;
+    leading.eq_ignore_ascii_case(prefix).then_some(rest)
+}
+
+fn parse_input(texts: &[&str], single: bool) -> Result<Vec<Entry>> {
+    if let (true, [text]) = (single, texts) {
+        let text = text.trim();
+        if strip_prefix_ignore_case(text, "otpauth://").is_none()
+            && !text.starts_with("otpauth-migration://")
+        {
+            return Ok(vec![Entry {
+                label: String::new(),
+                issuer: String::new(),
+                secret: normalize_secret(text).map_err(|_| BAD)?,
+            }]);
+        }
+    }
+    parse_all(texts)
+}
+
+#[test]
+fn single_pairing_input_dispatches_only_real_authenticator_schemes() {
+    let plain = parse_input(&["OTPAUTHAAAAAAAAA"], true).unwrap();
+    assert_eq!(plain[0].secret, "OTPAUTHAAAAAAAAA");
+    assert!(plain[0].label.is_empty());
+
+    let uri = parse_input(&["OtPaUtH://ToTp/Example?secret=OTPAUTHAAAAAAAAA"], true).unwrap();
+    assert_eq!(uri[0].secret, plain[0].secret);
+    assert_eq!(uri[0].label, "Example");
+
+    assert!(parse_input(&["https://example.test/accountdashboard"], true).is_err());
 }
 impl Preview {
     fn snapshot(&self, now: i64) -> Result<Json> {
@@ -323,15 +352,7 @@ impl Service {
                 .or_else(|| p.str_at("secret"))
                 .ok_or("请选择二维码")?]
         };
-        let entries = if single && texts.len() == 1 && !texts[0].contains("://") {
-            vec![Entry {
-                label: String::new(),
-                issuer: String::new(),
-                secret: normalize_secret(texts[0]).map_err(|_| BAD)?,
-            }]
-        } else {
-            parse_all(&texts)?
-        };
+        let entries = parse_input(&texts, single)?;
         if single && entries.len() != 1 {
             return Err("请选择单个账号");
         }

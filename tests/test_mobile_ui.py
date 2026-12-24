@@ -125,7 +125,8 @@ class MobileAssetTests(unittest.TestCase):
                       'aspect-ratio > 6/5', '#screen:is(:fullscreen,.immersive)',
                       'text-wrap:balance', 'min-height:44px', 'position:absolute',
                       '(aspect-ratio > 6/5) and (width >= 400px)', 'clamp(268px,48cqw,410px)', '218px',
-                      '.drag-on #anchorDrag', 'var(--glass-bg)', 'height: 55%'):
+                      '.drag-on #anchorDrag', 'var(--surface-stroke)',
+                      'var(--surface-rim)', 'var(--surface-floating)', 'height: 55%'):
             self.assertIn(token, css)
         self.assertNotIn('url(data:', css)  # CSP default-src 'self'
 

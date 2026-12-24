@@ -6,6 +6,59 @@ ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'tools'))
 from browser_session import browser_session,demo_html
 
 CASES = [
+('expiry/default-detail-fits-viewport', 'open=detail&email=backup%40example.com', r'''()=>{
+      const body=document.querySelector('.detail-body'), note=body.querySelector('.detail-expiry-note');
+      const account=NXDemo.state().accounts.find(row=>row.email==='backup@example.com');
+      const date=new Date(account.created_at*1000);
+      date.setDate(date.getDate()+30);
+      const expected=[date.getFullYear(),date.getMonth()+1,date.getDate()]
+        .map((part,index)=>String(part).padStart(index?2:4,'0')).join('/');
+      const gap=document.querySelector('#app').getBoundingClientRect().bottom-note.getBoundingClientRect().bottom;
+      return note.textContent===expected+' 到期' && body.scrollHeight===body.clientHeight
+        && gap>=6 && gap<=8;
+    }'''),
+('add/pairing-material-formats', 'open=add', r'''async()=>{
+      const inputs=['otpauth://totp/Demo?secret=JBSWY3DPEHPK3PXP',
+        'https://cards.example.invalid/get?secret=jbswy3dp%2Dehpk3pxp',
+        'https://cards.example.invalid/get/totp/jbswy3dp-ehpk3pxp',
+        'jbsw-y3dp ehpk 3pxp','OTPAUTHAAAAAAAAA'];
+      const rejected=await NXDemo.call('vault_save',{email:'ordinary@example.invalid',
+        password:'test-password',material:'https://example.test/accountdashboard',create_only:true});
+      if(rejected.ok)return false;
+      for(const [index, material] of inputs.entries()){
+        await NXPreview.open(new URLSearchParams('open=add'));
+        document.querySelector('[data-action="toggle-add-fields"]').click();
+        const key=document.querySelector('#add-material'), row=key.closest('label');
+        if(key.placeholder!=='填入链接或配对密钥'||row.offsetHeight<35)return false;
+        const email='pairing-'+index+'@example.invalid';
+        for(const [field,value] of [['email',email],['password','test-password'],['material',material]]){
+          const input=document.querySelector('#add-'+field);
+          input.value=value;
+          input.dispatchEvent(new Event('input',{bubbles:true}));
+        }
+        document.querySelector('[data-action="add-save"]').click();
+        await new Promise(resolve=>setTimeout(resolve,80));
+        if(!NXDemo.state().vault.find(entry=>entry.email===email)?.has_secret)return false;
+      }
+      return true;
+    }'''),
+('surfaces/system-rows-share-fill-and-one-pixel-edge', 'open=settings', r'''()=>{
+      const rows = [document.querySelector('[data-key="autostart"]').closest('.toggle-line'),
+        document.querySelector('.settings-list [data-action="connection"]'),
+        ...document.querySelectorAll('.settings-list > .settings-disclosure')];
+      if (rows.length < 7 || rows.some(row => !row)) return false;
+      const lead = getComputedStyle(rows[0]);
+      return lead.backgroundColor !== getComputedStyle(document.querySelector('#app')).backgroundColor
+        && lead.backgroundColor !== 'rgba(0, 0, 0, 0)'
+        && lead.outlineColor !== 'rgba(0, 0, 0, 0)'
+        && rows.every(row => {
+          const style = getComputedStyle(row);
+          return style.backgroundColor === lead.backgroundColor && style.outlineColor === lead.outlineColor
+            && style.outlineWidth === '1px' && style.outlineOffset === '-1px'
+            && style.borderRadius === lead.borderRadius && style.boxShadow === 'none'
+            && row.offsetHeight === 42;
+        });
+    }'''),
 ('accordion/settings-one-at-a-time-and-reset-on-reopen', 'open=settings', r'''async()=>{const a=document.querySelector('[data-disclosure="appearance"]'),n=document.querySelector('[data-disclosure="notifications"]');a.querySelector('summary').click();n.querySelector('summary').click();if(a.open||!n.open)return false;document.querySelector('#sheet [data-action="back"]').click();document.querySelector('[data-action="settings"]').click();await new Promise(r=>setTimeout(r,20));return [...document.querySelectorAll('.settings-body details')].every(d=>!d.open);}'''),
 ('accordion/detail-one-at-a-time-and-reset-on-reopen', 'open=detail&scenario=banked-partial', r'''async()=>{document.querySelector('.account-editor summary').click();document.querySelector('[data-action="toggle-reset-credits"]').click();if(document.querySelector('.account-editor details').open||!document.querySelector('.reset-credit-details'))return false;document.querySelector('.account-editor summary').click();if(!document.querySelector('.account-editor details').open||document.querySelector('.reset-credit-details'))return false;document.querySelector('#sheet [data-action="back"]').click();document.querySelector('[data-action="detail"]').click();await new Promise(r=>setTimeout(r,20));return !document.querySelector('.account-editor details').open&&!document.querySelector('.reset-credit-details');}'''),
 ('switch/autostart-immediate-and-reversible', 'open=settings', r'''()=>{const sel='[data-key="autostart"][role="switch"]',real=NXDemo.call;NXDemo.call=(m,...a)=>m==='set_preferences'?new Promise(()=>{}):real(m,...a);const before=document.querySelector(sel).getAttribute('aria-checked');document.querySelector(sel).click();const now=document.querySelector(sel),one=now.getAttribute('aria-checked')!==before&&!now.disabled&&!now.hasAttribute('aria-busy');now.click();return one&&document.querySelector(sel).getAttribute('aria-checked')===before&&!document.querySelector(sel).querySelector('.control-feedback');}'''),

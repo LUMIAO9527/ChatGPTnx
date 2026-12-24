@@ -17,8 +17,10 @@ HARNESS = r'''
 const fs = require('fs');
 const vm = require('vm');
 const source = fs.readFileSync(process.argv[1], 'utf8');
-const sandbox = {window: {}};
+const sandbox = {};
+sandbox.window = sandbox;
 vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), sandbox);
 vm.runInContext(source, sandbox);
 const onboarding = sandbox.window.NXViews.onboarding;
 const esc = value => String(value ?? '').replace(/[&<>"]/g,
@@ -62,7 +64,8 @@ class OnboardingViewTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         result = subprocess.run(
-            [NODE, '-e', HARNESS, str(ROOT / 'src/ui/views/onboarding.js')],
+            [NODE, '-e', HARNESS, str(ROOT / 'src/ui/views/onboarding.js'),
+             str(ROOT / 'src/ui/remote-mobile/notifications.js')],
             capture_output=True, encoding='utf-8', timeout=60, cwd=str(ROOT))
         if result.returncode:
             raise AssertionError(result.stderr)
@@ -70,7 +73,7 @@ class OnboardingViewTests(unittest.TestCase):
 
     def test_location_screen_offers_the_folder_card_and_both_actions(self):
         view = self.views['location']
-        self.assertIn('class="location-row"', view)
+        self.assertIn('class="location-row surface-card"', view)
         self.assertIn('data-action="location-browse"', view)
         self.assertIn('class="onboarding-foot"', view)
         self.assertIn('data-action="location-keep"', view)
@@ -86,7 +89,7 @@ class OnboardingViewTests(unittest.TestCase):
         self.assertNotIn('class="onboarding-foot"', disconnected)
         self.assertNotIn('data-action="location-keep"', disconnected)
         self.assertIn('正在连接本地应用…', disconnected)
-        row = disconnected.split('class="location-row"', 1)[1].split('>', 1)[0]
+        row = disconnected.split('class="location-row surface-card"', 1)[1].split('>', 1)[0]
         self.assertIn('disabled', row)
 
     def test_location_screen_without_relocation_keeps_only_the_tray_action(self):
@@ -98,7 +101,7 @@ class OnboardingViewTests(unittest.TestCase):
     def test_location_screen_reports_install_progress_and_locks_actions(self):
         view = self.views['busy']
         self.assertIn('正在安装…', view)
-        self.assertIn('复制程序', view)
+        self.assertIn('<p class="flow-subtitle">正在安装</p>', view)
         self.assertIn('data-action="location-keep"', view)
         self.assertIn('data-action="location-install"', view)
         self.assertGreaterEqual(view.count(' disabled'), 2)

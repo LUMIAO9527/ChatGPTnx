@@ -14,7 +14,7 @@ window.NXViews.onboarding = ({data,ui,config,esc,icon,tool,busy,statusBar,status
       :`<footer data-action-rail class="onboarding-foot single"><button class="control control--large primary" data-action="location-keep" ${busy?'disabled':''}>继续使用当前位置 ${icon('arrow')}</button></footer>`;
     return `${header(false)}
     <div class="onboarding-main"><span class="eyebrow">首次设置</span><div class="flow-symbol">${icon('folder')}</div><h1>${installing?'正在安装…':'选择程序文件夹'}</h1><p class="flow-subtitle">${installing?window.NXNotifications.progress(data.operation.phase,'正在安装'):'程序和账号数据都会保存在这里。'}</p>
-    <button class="location-row" data-action="location-browse" title="${esc(target)}" ${busy||!ready?'disabled':''}><span class="location-mark">${icon('folder')}</span><span class="location-copy"><strong class="location-path">${esc(target)}</strong><span class="location-label">${!ready?'正在连接本地应用…':changed?'所选位置':'推荐位置'}</span></span>${icon('chevron')}</button>
+    <button class="location-row surface-card" data-action="location-browse" title="${esc(target)}" ${busy||!ready?'disabled':''}><span class="location-mark">${icon('folder')}</span><span class="location-copy"><strong class="location-path">${esc(target)}</strong><span class="location-label">${!ready?'正在连接本地应用…':changed?'所选位置':'推荐位置'}</span></span>${icon('chevron')}</button>
     </div>
     ${ready?footer:''}`;
   }

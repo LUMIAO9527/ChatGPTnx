@@ -649,10 +649,12 @@ CASES = [
         && Math.abs(document.querySelector('.remote-bar').getBoundingClientRect().width
           -document.querySelector('.remote-routes').getBoundingClientRect().width)<.5;
     }'''),
-    ('remote/optical-card-and-power', 'open=remote', r'''async () => {
+    ('remote/optical-card-and-power', 'open=remote&case=remote-pairing', r'''async () => {
       const card=document.querySelector('.remote-qr-card'), style=getComputedStyle(card);
-      return style.borderWidth==='0px' && style.backgroundColor==='rgb(255, 255, 255)'
-        && style.boxShadow!=='none' && !document.querySelector('.remote-qr-badge,.remote-desktop,.remote-session')
+      const scan=card.querySelector('.remote-qr-slot');
+      return !!scan && getComputedStyle(scan).backgroundColor==='rgb(255, 255, 255)'
+        && style.backgroundColor!==getComputedStyle(scan).backgroundColor && style.boxShadow.includes('inset')
+        && !document.querySelector('.remote-qr-badge,.remote-desktop,.remote-session')
         && !card.querySelector('[data-remote-seconds]') && !!document.querySelector('.remote-qr-meta [data-remote-seconds]')
         && document.querySelector('.remote-power').getAttribute('aria-pressed')==='true';
     }'''),
