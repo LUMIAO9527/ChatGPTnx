@@ -13,8 +13,9 @@ CASES = [
       date.setDate(date.getDate()+30);
       const expected=[date.getFullYear(),date.getMonth()+1,date.getDate()]
         .map((part,index)=>String(part).padStart(index?2:4,'0')).join('/');
+      const gap=document.querySelector('#app').getBoundingClientRect().bottom-note.getBoundingClientRect().bottom;
       return note.textContent===expected+' 到期' && body.scrollHeight===body.clientHeight
-        && body.getBoundingClientRect().bottom-note.getBoundingClientRect().bottom>=6;
+        && gap>=6 && gap<=8;
     }'''),
 ('add/pairing-material-formats', 'open=add', r'''async()=>{
       const inputs=['otpauth://totp/Demo?secret=JBSWY3DPEHPK3PXP',
