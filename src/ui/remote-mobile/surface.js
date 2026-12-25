@@ -1,5 +1,39 @@
 import {icon} from './icons.js?v=__NXV__';
 import {el,button} from './control.js?v=__NXV__';
+
+const visibility=new WeakMap(),feedback=new Map();
+const reducedMotion=globalThis.matchMedia?.('(prefers-reduced-motion: reduce)');
+reducedMotion?.addEventListener('change',()=>{
+  if(reducedMotion.matches)for(const animation of feedback.values())animation.cancel();
+});
+
+export function presence(node,shown){
+  if((visibility.get(node)?.shown??false)===shown)return;
+  const state={shown};
+  visibility.set(node,state);
+  if(shown)node.hidden=false;
+  node.classList.toggle('is-shown',shown);
+  node.inert=!shown;
+  if(shown)return;
+  const transitions=node.getAnimations().filter(a=>['transform','opacity'].includes(a.transitionProperty));
+  const hide=()=>{if(visibility.get(node)===state)node.hidden=true};
+  if(!transitions.length)hide();
+  else Promise.allSettled(transitions.map(animation=>animation.finished)).then(hide);
+}
+
+export function motion(node,frames,duration,ease='--ease-standard'){
+  feedback.get(node)?.cancel();
+  if(reducedMotion?.matches)return;
+  const tokens=getComputedStyle(document.documentElement);
+  const animation=node.animate(frames,{
+    duration:parseFloat(tokens.getPropertyValue(duration)),
+    easing:tokens.getPropertyValue(ease).trim(),
+  });
+  feedback.set(node,animation);
+  const clear=()=>{if(feedback.get(node)===animation)feedback.delete(node)};
+  animation.finished.then(clear,clear);
+}
+
 export function surface(){
   const $=id=>document.getElementById(id);
   const page=$('screen');
@@ -37,28 +71,39 @@ export function surface(){
     }
     layers();
   });
-  document.addEventListener('fullscreenchange',layers);
-  new MutationObserver(()=>{layers();resize()}).observe(page,{attributeFilter:['class']});
+  let fullMode;
+  function syncFullscreen(){
+    layers();
+    const next=fullscreen();
+    if(fullMode===next)return;
+    if(fullMode!==undefined)
+      motion(next?$('bar'):document.querySelector('.c-top'),[{opacity:.65},{opacity:1}],'--dur-ui','--ease-spring');
+    fullMode=next;
+    const full=$('full');
+    full.setAttribute('aria-label',next?'退出全屏':'全屏');
+    full.replaceChildren(icon(next?'shrink':'full'));
+  }
+  document.addEventListener('fullscreenchange',syncFullscreen);
+  new MutationObserver(syncFullscreen).observe(page,{attributeFilter:['class']});
   function resize(){
     const v=window.visualViewport;
     document.body.style.height=(v?.height||innerHeight)+'px';
     document.body.style.top=(v?.offsetTop||0)+'px';
     page.style.setProperty('--visible-height',document.body.style.height);
     page.style.setProperty('--offset',document.body.style.top);
-    const full=$('full');
-    full.setAttribute('aria-label',fullscreen()?'退出全屏':'全屏');
-    full.replaceChildren(icon(fullscreen()?'shrink':'full'));
   }
   window.visualViewport?.addEventListener('resize',resize);
   window.visualViewport?.addEventListener('scroll',resize);
   addEventListener('resize',resize);
   document.addEventListener('fullscreenchange',resize);
   resize();
+  syncFullscreen();
 
-  const split=$('split'),work=$('work'),picture=$('stage');
+  const split=$('split'),work=$('work'),picture=$('stage'),track=$('trackpad');
   let drag,scale=1;
+  const clampScale=value=>Math.min(1,Math.max(.55,value));
   function setScale(value){
-    scale=Math.min(1,Math.max(.55,value));
+    scale=clampScale(value);
     work.style.setProperty('--frame-scale',scale);
     split.setAttribute('aria-valuenow',Math.round(scale*100));
   }
@@ -66,13 +111,28 @@ export function surface(){
   split.onpointerdown=event=>{
     if(!event.isPrimary||event.button!==0)return;
     split.setPointerCapture(event.pointerId);
-    drag={id:event.pointerId,y:event.clientY,height:picture.offsetHeight,scale};
+    drag={id:event.pointerId,y:event.clientY,height:picture.offsetHeight,padHeight:track.offsetHeight,value:scale};
+    work.classList.add('split-dragging');
   };
   split.onpointermove=event=>{
-    if(drag?.id===event.pointerId)
-      setScale(drag.scale*(1+(event.clientY-drag.y)/Math.max(1,drag.height)));
+    if(drag?.id!==event.pointerId)return;
+    drag.value=clampScale(scale*(1+(event.clientY-drag.y)/Math.max(1,drag.height)));
+    const preview=drag.value/scale;
+    const offset=drag.height*(preview-1);
+    // Keep video geometry and relay viewport stable until pointer release.
+    work.style.setProperty('--split-preview-scale',preview);
+    work.style.setProperty('--split-preview-offset',offset+'px');
+    work.style.setProperty('--split-preview-pad-scale',Math.max(.01,1-offset/Math.max(1,drag.padHeight)));
   };
-  split.onpointerup=split.onpointercancel=split.onlostpointercapture=()=>drag=null;
+  split.onpointerup=split.onpointercancel=split.onlostpointercapture=event=>{
+    if(drag?.id!==event.pointerId)return;
+    if(event.type==='pointerup')setScale(drag.value);
+    drag=null;
+    work.classList.remove('split-dragging');
+    work.style.removeProperty('--split-preview-scale');
+    work.style.removeProperty('--split-preview-offset');
+    work.style.removeProperty('--split-preview-pad-scale');
+  };
   split.onkeydown=event=>{
     const value={ArrowUp:scale-.05,ArrowDown:scale+.05,Home:.55,End:1}[event.key];
     if(value===undefined)return;

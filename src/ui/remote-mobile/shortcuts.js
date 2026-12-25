@@ -1,5 +1,6 @@
 import {el, button} from './control.js?v=__NXV__';
 import {icon} from './icons.js?v=__NXV__';
+import {motion} from './surface.js?v=__NXV__';
 
 const keyGroups = [
   ['编辑', ['Enter', 'Tab', 'Esc', 'Backspace', 'Delete', 'Space']],
@@ -89,7 +90,8 @@ export function shortcuts(execute) {
     return b;
   }
   function attempt(item, e) {
-    if (enabled && supported(item)) execute(item, e);
+    if (enabled && supported(item) && execute(item, e) && e.currentTarget.matches('.quick-cap'))
+      motion(e.currentTarget,[{opacity:.7},{opacity:1}],'--dur-press');
   }
   function render() {
     const rail = $('keys'), list = $('items');
@@ -139,7 +141,7 @@ export function shortcuts(execute) {
     name.value = item?.name || '';
     phrase.value = item?.kind === 'text' ? item.value : '';
     for (const b of controls) b.setAttribute('aria-pressed', String(keys.includes(b.textContent)));
-    $('saveShortcut').textContent = item ? '保存' : '添加';
+    $('saveShortcut').firstElementChild.textContent = item ? '保存' : '添加';
     $('clearShortcut').hidden = !item;
     showKind(item?.kind ?? kind);
   }

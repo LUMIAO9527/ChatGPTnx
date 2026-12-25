@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -61,13 +62,14 @@ WINDOW_ART = """
 """
 
 
-def setup(browser, theme, width=390, height=844, migration=False, resume_enabled=False):
+def setup(browser, theme, width=390, height=844, migration=False, resume_enabled=False,
+          reduced_motion='reduce'):
     init = SOCKETS.replace("[1920, 1080]", "[1920, 1200]").replace("  const image = await", WINDOW_ART + "  const image = await")
     if migration:
         init += f"localStorage.setItem('chatgptnx.remote.shortcuts.v1',{json.dumps(json.dumps(LEGACY))});"
     context, page, _ = fixture(browser, init=init, replies=[(200, SESSION)], mock_socket=False)
     page.set_viewport_size({'width': width, 'height': height})
-    page.emulate_media(color_scheme=theme, reduced_motion='reduce')
+    page.emulate_media(color_scheme=theme, reduced_motion=reduced_motion)
     page.set_default_timeout(5000)
     errors = []
     page.on('pageerror', lambda err: errors.append(str(err)))
@@ -415,6 +417,185 @@ def shortcut_phrases(browser):
     context.close()
 
 
+def motions(browser):
+    context, page, errors = setup(browser, 'light', reduced_motion='no-preference')
+    stage(page, viewonly=True)
+    expect(page.locator('#viewBar')).to_be_visible()
+    page.locator('#retryFocus').tap()
+    acquire = page.wait_for_function("""() =>
+      commands.find(m=>m.type==='acquire'&&m.automatic===false)""").json_value()
+    capsules = page.evaluate("""claim=>{
+      deliver({...claim,type:'acquired',state:'CONTROLLING',revision:1,
+        leaseId:'fixture',inputAck:'lease-v1'});
+      return ['#viewBar','#quickBar'].map(s=>{
+        const el=document.querySelector(s);
+        return [el.hidden,el.inert,el.getAnimations().map(a=>a.transitionProperty).sort()];
+      });
+    }""", acquire)
+    assert capsules == [[False, True, ['opacity', 'transform']],
+                        [False, False, ['opacity', 'transform']]], capsules
+    expect(page.locator('#viewBar')).to_be_hidden()
+    expect(page.locator('#keyboard')).to_be_enabled()
+    # Keep control fresh while the real transitions settle between gestures.
+    page.evaluate("""() => {
+      let id=1, busy=false;
+      window.motionFrames=setInterval(async ()=>{
+        if(busy)return;
+        busy=true;
+        try{await feed(await records({id:++id}))}finally{busy=false}
+      },500);
+    }""")
+    tokens = page.evaluate("""() => {
+      const css=getComputedStyle(document.documentElement);
+      return ['ease-spring','ease-standard','dur-press','dur-ui','dur-sheet','dur-ripple']
+        .map(name=>css.getPropertyValue('--'+name).trim());
+    }""")
+    assert tokens == ['cubic-bezier(0.22, 1, 0.36, 1)', 'cubic-bezier(0.2, 0, 0, 1)',
+                      '120ms', '220ms', '300ms', '180ms'], tokens
+    more = page.locator('#more')
+    hitbox = more.bounding_box()
+    page.mouse.move(hitbox['x']+hitbox['width']/2, hitbox['y']+hitbox['height']/2)
+    page.mouse.down()
+    page.wait_for_function("""() => new DOMMatrixReadOnly(
+      getComputedStyle(document.querySelector('#more .ico')).transform).a===.92""")
+    assert more.bounding_box() == hitbox
+    page.mouse.move(1, 1)
+    page.mouse.up()
+    page.wait_for_function("""() => getComputedStyle(document.querySelector('#more .ico')).transform==='none'""")
+
+    page.evaluate("""() => {
+      window.feedback=[];
+      const animate=Element.prototype.animate;
+      Element.prototype.animate=function(frames,options){
+        feedback.push([this.id||this.className,options.duration,
+          [...new Set(frames.flatMap(Object.keys))].sort()]);
+        return animate.call(this,frames,options);
+      };
+    }""")
+    quick = page.locator('#keys button').first
+    quick.tap()
+    key = page.wait_for_function("() => commands.find(m=>m.type==='key')").json_value()
+    page.evaluate("m=>deliver({type:'ack',seq:m.seq,leaseId:m.leaseId})", key)
+
+    for trigger, target in (('pick','filmstripTray'), ('home','accountSheet'),
+                            ('more','overlaySheet'), ('shortcuts','shortcutSheet'),
+                            ('files','fileSheet')):
+        opening = page.evaluate("""([trigger,target])=>{
+          document.getElementById(trigger).click();
+          const sheet=document.getElementById(target),mask=document.querySelector('.sheet-backdrop');
+          const transitions=el=>el.getAnimations().map(a=>[a.transitionProperty,a.effect.getTiming().duration]).sort();
+          return [sheet.hidden,sheet.inert,mask.hidden,transitions(sheet),transitions(mask)];
+        }""", [trigger, target])
+        assert opening == [False, False, False, [['opacity', 300], ['transform', 300]],
+                           [['opacity', 220]]], (target, opening)
+        sheet = page.locator('#'+target)
+        page.wait_for_function("id => !document.getElementById(id).getAnimations().length", arg=target)
+        dismiss = sheet.locator('[data-close]')
+        dismiss.tap()
+        assert sheet.evaluate('e => e.inert || e.hidden')
+        expect(sheet).to_be_hidden()
+        expect(page.locator('.sheet-backdrop')).to_be_hidden()
+        expect(page.locator('#'+trigger)).to_be_focused()
+
+    page.locator('#more').tap()
+    page.locator('#openQuality').tap()
+    page.locator('#qualitySheet [data-back]').tap()
+    page.wait_for_function("() => !document.querySelector('#overlaySheet').getAnimations().length")
+    pending = page.evaluate("""() => {
+      const sheet=document.querySelector('#overlaySheet');
+      sheet.querySelector('[data-close]').click();
+      const closing=[sheet.hidden,sheet.inert,sheet.getAnimations().length];
+      document.querySelector('#more').click();
+      return [closing,sheet.hidden,sheet.inert];
+    }""")
+    assert pending == [[False, True, 2], False, False], pending
+    sheet = page.locator('#overlaySheet')
+    page.wait_for_function("() => !document.querySelector('#overlaySheet').getAnimations().length")
+    expect(sheet).to_be_visible()
+    page.locator('#theme').select_option('dark')
+    expect(page.locator('html')).to_have_attribute('data-appearance', 'dark')
+    page.locator('#theme').select_option('system')
+    page.keyboard.press('Escape')
+    expect(sheet).to_be_hidden()
+
+    page.locator('#pick').tap()
+    sheet = page.locator('#filmstripTray')
+    handle = sheet.locator('.sh-handle')
+    page.wait_for_function("() => !document.querySelector('#filmstripTray').getAnimations().length")
+    box = handle.bounding_box()
+    x, y = box['x'] + box['width'] / 2, box['y'] + 10
+    cdp = context.new_cdp_session(page)
+
+    def touch(kind, x=None, y=None):
+        points = [] if x is None else [dict(x=x, y=y, id=1)]
+        cdp.send('Input.dispatchTouchEvent', dict(type='touch'+kind, touchPoints=points))
+
+    for delta in (22, 64):
+        touch('Start', x, y)
+        touch('Move', x, y + delta)
+        assert sheet.evaluate("""e => [e.hasAttribute('data-dragging'),
+          new DOMMatrixReadOnly(getComputedStyle(e).transform).m42,e.getAnimations().length]""") == [True, delta, 0]
+        touch('End')
+        if delta < 42:
+            page.wait_for_function("""() => {
+              const e=document.querySelector('#filmstripTray');
+              return !e.hidden&&!e.inert&&new DOMMatrixReadOnly(getComputedStyle(e).transform).m42===0;
+            }""")
+        else:
+            expect(sheet).to_be_hidden()
+
+    quick.click()
+    page.wait_for_function("() => commands.filter(m=>m.type==='key').length===2")
+    pad = page.locator('#trackpad').bounding_box()
+    page.touchscreen.tap(pad['x']+pad['width']/2, pad['y']+pad['height']/3)
+    feedback = page.evaluate("""() => [commands.some(m=>m.type==='key'),commands.some(m=>m.type==='tap'),
+      feedback.filter(([id])=>id.includes('quick-cap')||id==='padRipple')]""")
+    assert feedback == [
+        True, True, [['quick-cap', 120, ['opacity']], ['quick-cap', 120, ['opacity']],
+                     ['padRipple', 180, ['opacity','transform']]]
+    ], feedback
+
+    split = page.locator('#split').bounding_box()
+    x, y = split['x']+split['width']/2, split['y']+split['height']/2
+    frame = page.locator('#stage')
+    before = frame.evaluate('e => e.offsetHeight')
+    page.mouse.move(x, y)
+    reports = page.evaluate("commands.filter(m=>m.type==='viewport').length")
+    page.mouse.down()
+    page.mouse.move(x, y-44)
+    assert frame.evaluate('e => [e.offsetHeight,Math.round(e.getBoundingClientRect().height)]') == [before, before-44]
+    expect(page.locator('#work')).to_have_class(re.compile(r'\bsplit-dragging\b'))
+    frame_id = page.evaluate("commands.filter(m=>m.type==='painted').at(-1)?.ack")
+    page.wait_for_function("ack=>commands.filter(m=>m.type==='painted').at(-1)?.ack!==ack", arg=frame_id)
+    assert page.evaluate("commands.filter(m=>m.type==='viewport').length") == reports
+    page.mouse.up()
+    assert abs(frame.evaluate('e => e.offsetHeight')-(before-44)) <= 1
+    assert not page.locator('.split-dragging').count()
+    page.wait_for_function("n=>commands.filter(m=>m.type==='viewport').length===n+1", arg=reports)
+    page.locator('#full').tap()
+    expect(page.locator('#full')).to_have_attribute('aria-label', '退出全屏')
+    page.locator('#full').tap()
+    expect(page.locator('#full')).to_have_attribute('aria-label', '全屏')
+    assert page.evaluate("""() => feedback.some(([id,ms,props]) =>
+        id==='bar'&&ms===220&&String(props)==='opacity')""")
+
+    page.emulate_media(reduced_motion='reduce')
+    result = page.evaluate("""() => {
+      feedback.length=0;
+      document.querySelector('#more').click();
+      const sheet=document.querySelector('#overlaySheet'), mask=document.querySelector('.sheet-backdrop');
+      const opening=[sheet.hidden,sheet.getAnimations().length,mask.getAnimations().length];
+      document.querySelector('#theme').value='dark';
+      document.querySelector('#theme').dispatchEvent(new Event('change'));
+      sheet.querySelector('[data-close]').click();
+      return [opening,sheet.hidden,mask.hidden,feedback.length,
+        getComputedStyle(document.querySelector('#more')).transitionProperty];
+    }""")
+    assert result == [[False, 0, 0], True, True, 0, 'none'], result
+    assert not errors, errors
+    context.close()
+
+
 def main():
     OUTPUT.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as engine:
@@ -426,8 +607,9 @@ def main():
         gestures(browser)
         shortcuts_and_quality(browser)
         shortcut_phrases(browser)
+        motions(browser)
         browser.close()
-    print('Chrome mobile workspace: 12 screenshots, layouts, sheets, control states, trackpad gestures, shortcuts, files and presets passed')
+    print('Chrome mobile workspace: layouts, sheets, control states, gestures, shortcuts, files, presets and motion contracts passed')
 
 
 if __name__ == '__main__':

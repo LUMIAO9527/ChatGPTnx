@@ -155,8 +155,9 @@ export function render(s,write,post,refresh){
     const bar=el('confirm-bar'),actions=el('confirm-btns');
     bar.dataset.account=other.id;
     bar.hidden=pending!==String(other.id);
-    actions.append(button('btn-cfm-cancel','取消',()=>bar.hidden=true),
-      button('btn-cfm-ok','确认',()=>{if(!bar.hidden&&bar.isConnected)post('accounts/switch',{id:other.id,revision:s.revision})}));
+    const confirm=button('btn-cfm-ok','',()=>{if(!bar.hidden&&bar.isConnected)post('accounts/switch',{id:other.id,revision:s.revision})});
+    confirm.append(el('','确认','span'));
+    actions.append(button('btn-cfm-cancel','取消',()=>bar.hidden=true),confirm);
     bar.append(el('confirm-msg','确认切换至「'+other.name+'」？'),actions);
     const change=button('btn-sw'+(next?'':' alt'),next?'切换下一棒':'切换',()=>{
       for(const b of document.querySelectorAll('.confirm-bar'))b.hidden=true;

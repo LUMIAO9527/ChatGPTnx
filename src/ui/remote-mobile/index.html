@@ -131,13 +131,14 @@
       </nav>
       <div class="pad-field" id="trackpad" role="group" aria-label="触控板，轻点单击，滑动移动，双指滚动">
         <svg class="watermark" viewBox="0 0 32 32" aria-hidden="true"><use href="#nx-brand"/></svg>
+        <span id="padRipple" aria-hidden="true"></span>
         <button class="micro-anchor-hit" id="anchorDrag" aria-label="按住拖动"><i data-icon="touch"></i></button>
         <button class="micro-anchor-hit" id="anchorScroll" aria-label="滑动滚动"><i data-icon="list"></i></button>
       </div>
       <div id="kbdSheet" class="kbd-sheet" inert>
         <div id="systemBar">
           <input id="systemText" type="text" inputmode="text" lang="zh-CN" autocomplete="off" autocorrect="on" spellcheck="true" enterkeyhint="done" aria-label="系统键盘输入" placeholder="输入文字">
-          <button id="commitText" class="btn-brand" disabled>输入</button>
+          <button id="commitText" class="btn-brand" disabled><span>输入</span></button>
           <button id="fallbackKeys">备用</button>
         </div>
         <div id="candidateBar">
@@ -156,16 +157,16 @@
     </div>
   </div>
   <div class="sheet-backdrop" hidden></div>
-  <section class="overlay-sheet compact-sheet hidden" id="filmstripTray" role="dialog" aria-modal="true" aria-label="选择窗口">
+  <section class="overlay-sheet compact-sheet" id="filmstripTray" role="dialog" aria-modal="true" aria-label="选择窗口" hidden>
     <button class="sh-handle handle-button" data-close aria-label="关闭"></button>
     <div class="card window-actions">
-      <button id="mainDisplay"><i data-icon="desktop"></i>查看主屏幕</button>
+      <button id="mainDisplay"><i data-icon="desktop"></i><span>查看主屏幕</span></button>
       <button id="refresh"><i data-icon="refresh"></i><span>刷新窗口列表</span></button>
     </div>
     <div class="sh-body" id="choices"></div>
     <label class="search-field"><i data-icon="search"></i><input id="windowSearch" type="search" aria-label="搜索窗口" placeholder="应用或窗口标题"></label>
   </section>
-  <section class="overlay-sheet hidden" id="accountSheet" role="dialog" aria-modal="true" aria-labelledby="accountTitle">
+  <section class="overlay-sheet" id="accountSheet" role="dialog" aria-modal="true" aria-labelledby="accountTitle" hidden>
     <div class="sh-handle"></div>
     <header class="sh-head"><h2 id="accountTitle">电脑与账号接力</h2><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
     <div class="sh-body sheet-content">
@@ -173,7 +174,7 @@
       <div id="panel"></div>
     </div>
   </section>
-  <section class="overlay-sheet compact-sheet hidden" id="overlaySheet" role="dialog" aria-modal="true" aria-label="设置">
+  <section class="overlay-sheet compact-sheet" id="overlaySheet" role="dialog" aria-modal="true" aria-label="设置" hidden>
     <button class="sh-handle handle-button" data-close aria-label="关闭"></button>
     <div class="sh-body sheet-content">
       <section class="card settings-account">
@@ -193,7 +194,7 @@
     </div>
     <div class="card settings-version"><span>当前版本</span><span>v<span id="mobileVersion">2.4.3</span></span></div>
   </section>
-  <section class="overlay-sheet hidden" id="qualitySheet" role="dialog" aria-modal="true" aria-labelledby="qualityTitle">
+  <section class="overlay-sheet" id="qualitySheet" role="dialog" aria-modal="true" aria-labelledby="qualityTitle" hidden>
     <div class="sh-handle"></div>
     <header class="sh-head"><h2 id="qualityTitle">连接与画质</h2><button class="icon-button" data-back="overlaySheet" aria-label="返回设置"><i data-icon="back"></i></button><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
     <div class="sh-body sheet-content">
@@ -216,13 +217,13 @@
       </section>
     </div>
   </section>
-  <section class="overlay-sheet hidden" id="pairSheet" role="dialog" aria-modal="true" aria-labelledby="pairTitle">
+  <section class="overlay-sheet" id="pairSheet" role="dialog" aria-modal="true" aria-labelledby="pairTitle" hidden>
     <div class="sh-handle"></div>
     <header class="sh-head"><h2 id="pairTitle">扫码重连或配对</h2><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
     <div class="sh-body sheet-content">
       <p>扫描电脑端「远程连接」中的二维码。也可以用系统相机扫码后打开链接。</p>
       <video id="scanPreview" playsinline muted hidden></video>
-      <button class="btn-brand" id="startScan" hidden>打开相机</button>
+      <button class="btn-brand" id="startScan" hidden><span>打开相机</span></button>
       <form class="scan-form" id="scanForm">
         <input id="pairLink" type="url" aria-label="配对链接" placeholder="粘贴配对链接" autocomplete="off" required>
         <button class="btn-soft">打开</button>
@@ -230,7 +231,7 @@
       <p id="scanMessage" class="inline-error" role="status" hidden></p>
     </div>
   </section>
-    <section class="overlay-sheet hidden" id="shortcutSheet" role="dialog" aria-modal="true" aria-labelledby="shortcutsTitle">
+    <section class="overlay-sheet" id="shortcutSheet" role="dialog" aria-modal="true" aria-labelledby="shortcutsTitle" hidden>
       <div class="sh-handle"></div>
       <header class="sh-head"><h2 id="shortcutsTitle">快捷键</h2><button id="restore">恢复默认</button><button class="icon-button" data-close id="dismiss" aria-label="关闭"><i data-icon="close"></i></button></header>
       <div class="sh-body sheet-content">
@@ -247,13 +248,13 @@
             <input hidden id="phrase" maxlength="100" aria-label="短语内容" placeholder="输入短语">
             <input id="shortcutName" maxlength="24" aria-label="名称" placeholder="名称（可选）">
           </div>
-          <div class="form-actions"><output id="shortcutPreview" aria-label="预览"></output><button type="button" id="clearShortcut" hidden>取消编辑</button><button class="btn-brand" id="saveShortcut">添加</button></div>
+          <div class="form-actions"><output id="shortcutPreview" aria-label="预览"></output><button type="button" id="clearShortcut" hidden>取消编辑</button><button class="btn-brand" id="saveShortcut"><span>添加</span></button></div>
           <p class="inline-error" id="shortcutStatus" role="status" hidden></p>
         </form>
         <div id="items" class="shortcut-list"></div>
       </div>
     </section>
-    <section class="overlay-sheet hidden" id="fileSheet" role="dialog" aria-modal="true" aria-labelledby="filesTitle">
+    <section class="overlay-sheet" id="fileSheet" role="dialog" aria-modal="true" aria-labelledby="filesTitle" hidden>
       <div class="sh-handle"></div>
       <header class="sh-head"><h2 id="filesTitle">文件传输</h2><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
       <div class="sh-body sheet-content">
@@ -274,11 +275,12 @@
         <p id="fileStatus" role="status" hidden></p>
         <div class="form-actions">
           <button id="cancelFiles" hidden>取消</button>
-          <button class="btn-brand" id="sendFiles" disabled>发送到电脑</button>
+          <button class="btn-brand" id="sendFiles" disabled><span>发送到电脑</span></button>
         </div>
       </div>
     </section>
   <div class="toast" id="notice" role="status"></div>
+  <div id="themeWash" aria-hidden="true"></div>
 </main>
 <script type="module" src="./app.js?v=__NXV__" integrity="sha256-__SRI_app.js__"></script>
 </body></html>

@@ -1,8 +1,10 @@
 import {icon} from './icons.js?v=__NXV__';
+import {motion,presence} from './surface.js?v=__NXV__';
 const $=s=>document.querySelector(s);
 const clamp=(v,limit)=>Math.max(0,Math.min(limit,v));
 export function viewport(send,discardMove,release,inputLease,changed,horizontalWheel){
   const area=$('#pad'),plane=$('#plane'),cursor=$('#pointer');
+  const split=$('#split');
   let direct=false,controlled=false,zoom=1,x=0,y=0,hold,start,multi,moved,meta,px=.5,py=.5;
   const fingers=new Map(),track=$('#trackpad'),stage=$('#screen'),work=$('#work');
   let origin,fullMode,fullSession;
@@ -28,13 +30,22 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   function defaultPad(){direct=false;updateMode()}
   $('#control').addEventListener('click',defaultPad);
 
-  function bounds(){
-    const a=area.getBoundingClientRect(),[w,h]=meta?.size||[16,10];
+  function padRect(){
+    const box=area.getBoundingClientRect();
+    const scale=Number(work.style.getPropertyValue('--split-preview-scale'));
+    if(!scale||scale===1)return box;
+    // The split preview has a top-center origin. Report the committed area to the media path.
+    const width=box.width/scale,height=box.height/scale;
+    const left=box.left+(box.width-width)/2,top=box.top;
+    return {width,height,left,top,right:left+width,bottom:top+height};
+  }
+  function bounds(a=padRect()){
+    const [w,h]=meta?.size||[16,10];
     const k=Math.min(a.width/w,a.height/h);
     return {cx:a.left+a.width/2,cy:a.top+a.height/2,w:w*k,h:h*k};
   }
   function geometry(){
-    const box=area.getBoundingClientRect(),b=bounds();
+    const box=padRect(),b=bounds(box);
     const w=b.w*zoom,h=b.h*zoom;
     const left=b.cx+x-w/2,top=b.cy+y-h/2;
     const rect=[clamp((box.left-left)/w,1),clamp((box.top-top)/h,1),
@@ -88,7 +99,10 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   }
   function tap(button){
     const pos=isDirect()&&origin===area?point(start):{x:px,y:py};
-    if(pos)send('tap',button,pos);
+    if(!pos||!send('tap',button,pos)||origin!==track)return;
+    const rect=track.getBoundingClientRect(),ripple=$('#padRipple');
+    const center='translate3d('+(start.clientX-rect.left)+'px,'+(start.clientY-rect.top)+'px,0)';
+    motion(ripple,[{transform:center+' scale(.45)',opacity:.15},{transform:center+' scale(1.2)',opacity:0}],'--dur-ripple');
   }
   function pair(){
     const [a,b=a]=fingers.values();
@@ -370,6 +384,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     target.onpointercancel=target.onlostpointercapture=e=>{if(fingers.has(e.pointerId))cancel()};
   }
   addEventListener('blur',cancel);
+  split.addEventListener('pointerdown',e=>{if(e.isPrimary&&e.button===0)cancel()});
   function resizeView(){
     if((fingers.size||anchor)&&!$('#kbdSheet').getAnimations?.().length)cancel();
     draw();
@@ -418,16 +433,19 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
 
 export function tools(cancel,film,keyboard){
   const page=$('#screen'),backdrop=$('.sheet-backdrop'),deck=$('#work'),header=$('.c-top');
-  let dialog,opener,workspaceOpener;
-  function close(restore=false){
+  let dialog,opener,workspaceOpener,drag,suppressClick;
+  function close(restore=false,replacing=false){
     cancel();keyboard.cancelVoice();
     if(dialog){
-      dialog.classList.add('hidden');
+      endDrag();
+      presence(dialog,false);
       dialog.dispatchEvent(new Event('sheetclose'));
       opener?.setAttribute('aria-expanded','false');
       dialog=null;
-      backdrop.hidden=true;
-      header.inert=deck.inert=false;
+      if(!replacing){
+        presence(backdrop,false);
+        header.inert=deck.inert=false;
+      }
       if(restore===true)workspaceOpener?.focus({preventScroll:true});
       opener=null;
       workspaceOpener=null;
@@ -439,10 +457,10 @@ export function tools(cancel,film,keyboard){
   function open(id,from){
     if(dialog?.id===id){close(true);return}
     const root=workspaceOpener||from;
-    close();
+    close(false,true);
     dialog=$('#'+id);opener=from;workspaceOpener=root;
-    backdrop.hidden=false;
-    dialog.classList.remove('hidden');
+    presence(backdrop,true);
+    presence(dialog,true);
     opener?.setAttribute('aria-expanded','true');
     header.inert=deck.inert=true;
     if(id==='filmstripTray'){page.classList.add('choosing');film()}
@@ -456,7 +474,8 @@ export function tools(cancel,film,keyboard){
     if(source)open(source.dataset.open,source);
     const back=e.target.closest('[data-back]');
     if(back)open(back.dataset.back,workspaceOpener);
-    if(e.target.closest('[data-close]'))close(true);
+    const dismiss=e.target.closest('[data-close]');
+    if(dismiss&&!(e.detail&&dismiss===suppressClick))close(true);
   });
   page.addEventListener('keydown',e=>{
     if(!dialog)return;
@@ -470,17 +489,34 @@ export function tools(cancel,film,keyboard){
       e.preventDefault();(e.shiftKey?stops.at(-1):stops[0]).focus();
     }
   });
-  let drag;
+  function endDrag(){
+    if(!drag)return;
+    drag.sheet.removeAttribute('data-dragging');
+    drag.sheet.style.removeProperty('--sheet-drag');
+    drag=null;
+  }
   for(const handle of page.querySelectorAll('.sh-handle')){
     handle.onpointerdown=e=>{
-      if(!e.isPrimary||e.button!==0)return;
-      drag={id:e.pointerId,y:e.clientY};handle.setPointerCapture(e.pointerId);
+      if(!dialog?.contains(handle)||!e.isPrimary||e.button!==0)return;
+      suppressClick=null;
+      const offset=new DOMMatrixReadOnly(getComputedStyle(dialog).transform).m42;
+      drag={id:e.pointerId,y:e.clientY,offset,sheet:dialog};
+      dialog.style.setProperty('--sheet-drag',offset+'px');
+      dialog.setAttribute('data-dragging','');
+      handle.setPointerCapture(e.pointerId);
+    };
+    handle.onpointermove=e=>{
+      if(drag?.id!==e.pointerId)return;
+      const delta=e.clientY-drag.y;
+      if(Math.abs(delta)>6)suppressClick=handle;
+      drag.sheet.style.setProperty('--sheet-drag',Math.max(0,drag.offset+delta)+'px');
     };
     handle.onpointerup=e=>{
-      if(drag?.id===e.pointerId&&e.clientY-drag.y>42)close(true);
-      drag=null;
+      if(drag?.id!==e.pointerId)return;
+      if(e.clientY-drag.y>42){suppressClick=handle;close(true)}
+      else endDrag();
     };
-    handle.onpointercancel=()=>drag=null;
+    handle.onpointercancel=handle.onlostpointercapture=e=>{if(drag?.id===e.pointerId)endDrag()};
   }
   $('#keyboard').onclick=()=>{
     const show=$('#kbdSheet').inert;

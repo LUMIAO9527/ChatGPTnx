@@ -49,6 +49,9 @@
   --shadow-floating: 0 8px 32px #00000024;
   --shadow-knob: 0 1px 3px #00000022;
   --primary-hover-overlay: .08; --ease: cubic-bezier(.2,0,.2,1);
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --dur-press: 120ms; --dur-ui: 220ms; --dur-sheet: 300ms; --dur-ripple: 180ms; --dur-spin: 1s;
   /* One family for every surface, field and control; no component overrides it. */
   --font-sans: Inter, 'Segoe UI', 'Microsoft YaHei UI', 'Noto Sans CJK SC', sans-serif;
   font-family: var(--font-sans);

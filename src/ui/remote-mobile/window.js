@@ -1,7 +1,7 @@
 import {mountIcons} from './icons.js?v=__NXV__';
 import {shortcuts} from './shortcuts.js?v=__NXV__';
 import {files} from './files.js?v=__NXV__';
-import {directory} from './surface.js?v=__NXV__';
+import {directory,presence} from './surface.js?v=__NXV__';
 import {keyboard} from './keyboard.js?v=__NXV__';
 const $=s=>document.querySelector(s);
 import {viewport,tools} from './viewport.js?v=__NXV__';
@@ -379,8 +379,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function syncCapsules(){
     const status=$('#stageStatus');
     status.textContent=restoring?'重新连接中':privateMode||masked?'隐私遮罩':takeoverStatus||'仅观看';
-    $('#viewBar').hidden=!active||permitted;
-    $('#quickBar').hidden=!permitted;
+    presence($('#viewBar'),!!active&&!permitted);
+    presence($('#quickBar'),permitted);
   }
   function setTakeover(visible,text=''){
     retryFocus.hidden=!visible;
@@ -840,11 +840,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function select(id){
     if(!choices.some(w=>w.id===id))return;
     stopRecovery();
-    const picking=page.classList.contains('choosing');
     close();
-    if(picking&&!matchMedia('(prefers-reduced-motion: reduce)').matches)
-      $('#keys').animate([{transform:'translateY(5px)',opacity:.55},{transform:'none',opacity:1}],
-        {duration:130,easing:'ease-out'});
     if(id===active&&frames&&!selection)return;
     acquireTimeouts=0;recoveryView=viewOnly=false;selected=id;
     if(versioned){

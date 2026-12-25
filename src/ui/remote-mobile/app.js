@@ -1,5 +1,5 @@
 import './notifications.js?v=__NXV__';
-import {surface,scanPairing} from './surface.js?v=__NXV__';
+import {surface,scanPairing,motion} from './surface.js?v=__NXV__';
 import {render} from './control.js?v=__NXV__';
 import {windows} from './window.js?v=__NXV__';
 import {relay,request,channel,directLabel,directRequest,savedRoute,recoverSavedRoute,useScanGrant,authorizationError} from './relay.js?v=__NXV__';
@@ -51,7 +51,13 @@ const theme=matchMedia('(prefers-color-scheme: dark)');
 let appearance;
 try{appearance=localStorage.getItem('nx-mobile-appearance')}catch{}
 function syncTheme(){
-  document.documentElement.dataset.appearance=appearance||(theme.matches?'dark':'light');
+  const root=document.documentElement,next=appearance||(theme.matches?'dark':'light');
+  if(root.dataset.appearance&&root.dataset.appearance!==next){
+    const wash=$('#themeWash');
+    wash.style.background=getComputedStyle(root).getPropertyValue('--bg-canvas');
+    motion(wash,[{opacity:.22},{opacity:0}],'--dur-ui');
+  }
+  root.dataset.appearance=next;
   const picker=$('#theme');
   picker.value=appearance==='light'||appearance==='dark'?appearance:'system';
   $('#themeLabel').textContent=picker.selectedOptions[0].textContent;
