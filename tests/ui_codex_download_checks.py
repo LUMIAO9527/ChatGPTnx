@@ -173,12 +173,16 @@ def main(browser, output, screenshots):
               return {
                 card: a.boxShadow,
                 button: [b.borderTopWidth, b.borderTopColor],
-                menu: [m.borderTopWidth, m.borderTopColor],
+                menu: [m.borderTopWidth, m.borderTopColor, m.backdropFilter,
+                       getComputedStyle(menu.closest('.sheet-foot')).willChange],
               };
             }""")
             record(palette + '/codex-missing/card-button-and-menu-edges',
-                   edges['button'] == edges['menu'] and edges['button'][0] == '1px'
+                   edges['button'][0] == edges['menu'][0] == '1px'
                    and edges['button'][1] != 'rgba(0, 0, 0, 0)'
+                   and edges['menu'][1] != edges['button'][1]
+                   and edges['menu'][2] == 'blur(20px) saturate(1.6)'
+                   and edges['menu'][3] == 'auto'
                    and edges['card'] == f"{edges['button'][1]} 0px 0px 0px 1px inset", edges)
             page.keyboard.press('Escape')
             page.locator('[data-action=start-add]').click()

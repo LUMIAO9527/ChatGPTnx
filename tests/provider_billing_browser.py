@@ -80,6 +80,16 @@ def expect_unavailable(card, caption):
     }"""), 'unavailable attribution caption wraps'
 
 
+def expect_floating_surface(popup, material):
+    assert popup.evaluate(r"""(node, glass)=>{
+      const css=getComputedStyle(node);
+      const alpha=Number(css.backgroundColor.match(/[,/]\s*(0\.\d+)\)$/)?.[1] ?? 1);
+      return css.borderTopWidth==='1px'&&css.boxShadow!=='none'&&(glass
+        ? alpha>.5&&alpha<.8&&css.backdropFilter==='blur(20px) saturate(1.6)'
+        : alpha===1&&css.backdropFilter==='none');
+    }""", material == 'glass')
+
+
 def desktop(browser, theme, output, *, material='glass', prior=False, unavailable=False):
     page = browser.new_page(viewport=dict(width=312, height=458), color_scheme=theme, reduced_motion='reduce')
     errors = []
@@ -103,6 +113,10 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         all_accounts = rail.get_by_role('button', name='全部账号')
         expect(all_accounts).to_have_attribute('aria-pressed', 'true')
         expect(all_accounts.locator('.mark svg')).to_have_count(1)
+        assert rail.locator('button svg').evaluate_all("""icons=>icons.every(svg=>{
+          const height=svg.getBBox().height*svg.getScreenCTM().d;
+          return height>=17&&height<=19.5;
+        })""")
         assert rail.evaluate('(node)=>node.scrollWidth>node.clientWidth')
         assert rail.evaluate("""node=>{
           const head=node.closest('.sheet-head');
@@ -164,6 +178,7 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         expect(popup).to_be_hidden()
         sort.click()
         expect(popup).to_be_visible()
+        expect_floating_surface(popup, material)
         metric = popup.get_by_role('group', name='排序依据')
         scope = popup.get_by_role('group', name='额度窗口')
         expect(metric.get_by_role('button', name='额度')).to_have_attribute('aria-pressed', 'true')
@@ -227,7 +242,13 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         expect(page.locator('[data-action=import-credential-open]')).to_be_visible()
         if not prior:
             root.screenshot(path=output / f'add-{material}-{theme}.png', animations='disabled')
+        login_browser = page.locator('.login-browser-trigger')
+        login_browser.click()
+        expect_floating_surface(page.locator('#login-browser-menu'), material)
+        page.keyboard.press('Escape')
+        expect(login_browser).to_be_focused()
         trigger.click()
+        expect_floating_surface(page.locator('#account-platform-options'), material)
         assert layout.evaluate_all(boxes) == closed_layout
         expect(codex).to_have_attribute('aria-checked', 'true')
         expect(picker.get_by_role('radio')).to_have_text(['ChatGPT / Codex', 'DeepSeek', 'Moonshot', 'GitHub Copilot'])

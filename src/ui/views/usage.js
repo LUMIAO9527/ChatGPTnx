@@ -227,5 +227,5 @@ window.NXViews.usage = c => {
       (overviewEntry?'':`<button class="control usage-bottom-back" data-action="usage-all"><span class="usage-bottom-back-label">全部账号</span>${icon('chevron')}</button>`);
   }
   const billing=all&&platform==='all'?window.NXViews.providerAccounts(c):all?'':window.NXViews.providerSavings(c);
-  return header+filters+`<section class="usage-summary" aria-label="用量统计">${hero}${chart}</section>`+breakdown+billing+lower+(all?modelBlock:"")+'<div id="float-tip" class="float-tip" hidden></div>';
+  return header+filters+`<section class="usage-summary" aria-label="用量统计">${hero}${chart}</section>`+breakdown+billing+lower+(all?modelBlock:"")+'<div id="float-tip" class="float-tip floating-surface" hidden></div>';
 };

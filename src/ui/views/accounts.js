@@ -18,7 +18,7 @@ window.NXViews.accountPlatformPicker = ({ui,icon},locked=false) => {
       aria-expanded="${open}" aria-controls="account-platform-options" ${locked?'disabled':''}>
       ${window.NXAgentMark(selected)}${icon('chevron')}
     </button>
-    <div id="account-platform-options" class="account-platform-options" data-open="${open}" ${open?'':'inert aria-hidden="true"'}>
+    <div id="account-platform-options" class="account-platform-options floating-surface" data-open="${open}" ${open?'':'inert aria-hidden="true"'}>
       <div><div class="account-platform-picker" role="radiogroup" aria-label="选择平台">${addPlatforms.map(id=>
         platformRadio('account-platform',id,accountPlatforms[id],id===selected,window.NXAgentMark(id))).join('')}</div></div>
     </div>
@@ -141,7 +141,7 @@ function quotaSort({ui,icon}) {
   return `<div class="quota-sort">
     <button type="button" class="control control--icon quota-sort-trigger" data-action="toggle-quota-sort"
       aria-label="排序" title="排序" aria-expanded="${open}" aria-controls="quota-sort-options">${icon('sort')}</button>
-    <div id="quota-sort-options" class="quota-sort-options" ${open?'':'hidden'}>
+    <div id="quota-sort-options" class="quota-sort-options floating-surface" ${open?'':'hidden'}>
       ${choices('排序依据','quota-metric',[['quota','额度'],['time','时间']],quotaMetric)}
       ${choices('额度窗口','quota-scope',[['relay','接力'],['five','5h'],['week','周']],quotaScope)}
     </div></div>`;

@@ -41,8 +41,15 @@
   const panelEditorSelector='input:not([type=checkbox],[type=radio],[type=file]),textarea,select,[contenteditable=true]';
   const browserDialogs=new Set();
   const app = $('#app');
-  app.innerHTML = '<main id="home"></main><section id="sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden></section><div id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>';
-  const home = $('#home'), sheet = $('#sheet');
+  app.innerHTML = `<main id="home"></main><section id="sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden></section>
+    <div id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+    <dialog class="panel-confirm floating-surface" aria-labelledby="panel-confirm-text">
+      <p id="panel-confirm-text"></p><form method="dialog">
+        <button class="control secondary" value="cancel" autofocus>取消</button>
+        <button class="control primary" value="confirm">确认</button>
+      </form>
+    </dialog>`;
+  const home = $('#home'), sheet = $('#sheet'), panelConfirm = app.querySelector('.panel-confirm');
   for(const phase of ['input','change'])sheet.addEventListener(phase,event=>
     NXConnection.edit(ui.connectionForm,event.target,phase,sheet,()=>renderSheet()));
   window.NXRuntime.installScrollFades(app);
@@ -117,7 +124,7 @@
     return fallback?`<template class="status-source" data-default="${esc(fallback)}"></template>`:'';
   }
   function wrapStatus(html,action='dismiss-status') {
-    return `<div class="status-notification">${html}${actionButton({content:icon('close'),action,size:'small',iconOnly:true,className:'status-dismiss',label:'收起状态提示',title:'收起状态提示'})}</div>`;
+    return `<div class="status-notification floating-surface">${html}${actionButton({content:icon('close'),action,size:'small',iconOnly:true,className:'status-dismiss',label:'收起状态提示',title:'收起状态提示'})}</div>`;
   }
   const quotaRefreshOperation=()=>data.operation?.kind==='refresh'?data.operation:null;
   const quotaRefreshRequested=()=>['refresh','refresh_one'].includes(controlOperation?.method);
@@ -470,7 +477,7 @@
     const addOpen=sheetVisible&&ui.page==='add';
     const expanded=sheetVisible&&!!details&&!details.closest('[hidden]');
     const remote=sheetVisible&&(ui.page==='remote'||Object.hasOwn(NXConnection.titles,ui.page));
-    const modal=sheetVisible&&(['confirm','remove','reauth','data-export','data-import','account-transfer',
+    const modal=panelVisible&&panelConfirm.open||sheetVisible&&(['confirm','remove','reauth','data-export','data-import','account-transfer',
       'account-fill','credential-import','credential-fill','uninstall','authenticator-import'].includes(ui.page)||
       (ui.page==='detail'&&ui.disclosures.has('meta:'+ui.email))||!!(sheet.querySelector('#provider-bind-form')||ui.providerConfirm||ui.binding||ui.resumeClearConfirm||resetConfirmation)||
       Boolean(sheet.contains(focused)&&focused?.matches(panelEditorSelector)&&!focused.closest('[hidden]')));
@@ -511,11 +518,14 @@
   }
 
   async function confirmInPanel(text){
-    try{return await browserDialog(()=>window.confirm(text));}
-    catch(error){
-      notifyFailure(error,'无法打开确认窗口');
-      return false;
-    }
+    if(panelConfirm.open)return false;
+    $('#panel-confirm-text').textContent=text;
+    panelConfirm.returnValue='';
+    panelConfirm.showModal();
+    publishPanelFocus();
+    await new Promise(resolve=>panelConfirm.addEventListener('close',resolve,{once:true}));
+    publishPanelFocus();
+    return panelConfirm.returnValue==='confirm';
   }
   function revealCredentialActions(selector,isActive) {
     const reveal=()=>{
@@ -573,6 +583,7 @@
   }
   function show(page, target=null, push=true, saved=null, expand='') {
     if(window.NXDataTransfer?.busy(ui.page))return;
+    if(panelConfirm.open)panelConfirm.close();
     const previous=push&&ui.page?sheetHistory():null;
     resetConfirmation=null;ui.resumeClearConfirm=false;
     clearCredentialForms();
@@ -643,6 +654,7 @@
   }
   function closeSheet(animate=true) {
     if(window.NXDataTransfer?.busy(ui.page))return;
+    if(panelConfirm.open)panelConfirm.close();
     ui.codexPrompt=null;
     ui.codexCapability=config.demo?'available':'unknown';
     resetLoginBrowser();
@@ -713,7 +725,7 @@
         aria-label="选择登录浏览器" aria-haspopup="menu" aria-expanded="${expanded}" aria-controls="login-browser-menu"${disabled}>
         <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m4.5 6.5 3.5 3.5 3.5-3.5"/></svg>
       </button>
-      <div class="login-browser-menu${missing?' login-browser-menu--download':''}" id="login-browser-menu" role="menu" aria-label="登录浏览器"${expanded?'':' inert'}>
+      <div class="login-browser-menu floating-surface${missing?' login-browser-menu--download':''}" id="login-browser-menu" role="menu" aria-label="登录浏览器"${expanded?'':' inert'}>
         ${loginBrowserModes.map((mode,index)=>`<button type="button" role="menuitemradio" tabindex="-1"
           aria-checked="${index===selected}" data-action="login-browser-select" data-value="${index}"><span>${mode}${missing?'（需下载组件）':''}</span>${icon('check')}</button>`).join('')}
       </div>
@@ -1956,6 +1968,7 @@
   for(const event of ['mouseout','focusout'])app.addEventListener(event,e=>{if(e.target.closest('[data-float-tip]')){const tip=$('#float-tip');if(tip){if(window.NXDisclosure)window.NXDisclosure.popup(tip,'');else tip.hidden=true;}}});
   document.addEventListener('keydown',async e=>{
     if(e.key==='Tab'||e.key.startsWith('Arrow'))app.setAttribute('data-keyboard','');
+    if(panelConfirm.open)return;
     const radio=e.target.closest?.('[role="radio"]');
     if(e.key==='Escape'&&ui.page==='add'&&ui.addPlatformOpen){
       e.preventDefault();
@@ -2046,7 +2059,7 @@
   window.nxOpenUninstall=()=>{panelVisible=true;window.NXDataTransfer.handle({dataset:{action:"uninstall-open"}},{...viewContext(),show,back,render:()=>renderSheet()});poll();};
   window.nxOpenUpdate=()=>{panelVisible=true;show('update');poll();};
   window.nxShown=()=>{panelVisible=true;workflowResume=true;closeSheet(false);setSize('home');poll();};
-  window.nxHidden=()=>{clearCredentialForms();resetLoginBrowser();ui.vaultReveal=null;ui.vaultDraft='';window.NXDataTransfer?.hidden(ui.page,{api});if(ui.page==='remote')window.NXRemote.leave(api);window.NXMotion?.stop();panelVisible=false;closeStatementDialog();publishPanelFocus();resetConfirmation=null;ui.resumeClearConfirm=false;clearTimeout(pollTimer);pollTimer=null;};
+  window.nxHidden=()=>{clearCredentialForms();resetLoginBrowser();ui.vaultReveal=null;ui.vaultDraft='';window.NXDataTransfer?.hidden(ui.page,{api});if(ui.page==='remote')window.NXRemote.leave(api);window.NXMotion?.stop();panelVisible=false;if(panelConfirm.open)panelConfirm.close();closeStatementDialog();publishPanelFocus();resetConfirmation=null;ui.resumeClearConfirm=false;clearTimeout(pollTimer);pollTimer=null;};
   window.addEventListener('pywebviewready',poll);
   window.addEventListener('resize',()=>{window.NXMotion?.stop();if(config.demo)setSize(ui.page?'workspace':'home');});
   setInterval(()=>{
