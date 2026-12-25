@@ -16,51 +16,84 @@ use std::time::{Duration, Instant};
 const PROBE_HOST: &str = "chatgpt.com";
 const TIMEOUT: Duration = Duration::from_millis(4500);
 
-fn safe_endpoint(value: &str, username: &str) -> Option<Json> {
+// Only fixed labels and a numeric port cross the report boundary.
+fn endpoint_fields(value: &str) -> Option<(&'static str, &'static str, u16, bool)> {
     let (scheme, authority) = value.split_once("://")?;
-    let authority = authority.rsplit('@').next()?;
+    let scheme = match scheme {
+        "http" => "http",
+        "https" => "https",
+        "socks4" => "socks4",
+        "socks4a" => "socks4a",
+        "socks5" => "socks5",
+        "socks5h" => "socks5h",
+        _ => return None,
+    };
+    let (has_auth, authority) = authority
+        .rsplit_once('@')
+        .map_or((false, authority), |(_, host)| (true, host));
     let (host, port) = if let Some(literal) = authority.strip_prefix('[') {
         let (host, rest) = literal.split_once(']')?;
         host.parse::<std::net::Ipv6Addr>().ok()?;
-        (host, rest.strip_prefix(':').filter(|_| !rest.is_empty()))
+        (
+            host,
+            if rest.is_empty() {
+                None
+            } else {
+                Some(rest.strip_prefix(':')?)
+            },
+        )
     } else {
         authority
             .split_once(':')
             .map_or((authority, None), |(host, port)| (host, Some(port)))
     };
-    let forbidden = |label: &str| {
-        label.eq_ignore_ascii_case(username)
-            || label.to_ascii_lowercase().starts_with("sk-")
-            || label.starts_with("eyJ")
-    };
-    if host.parse::<IpAddr>().is_err()
-        && (host.len() > 253
-            || !host.trim_end_matches('.').split('.').all(|label| {
-                !forbidden(label)
-                    && (1..=63).contains(&label.len())
-                    && label
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            }))
-    {
+    let host = host.trim_end_matches('.');
+    if host.is_empty() {
         return None;
     }
     let port = match port {
         Some(port) => port.parse::<u16>().ok().filter(|port| *port != 0)?,
         None => proxy_default_port(scheme),
     };
-    Some(Json::object([
-        ("scheme", scheme.into()),
-        ("host", host.into()),
-        ("port", i64::from(port).into()),
-    ]))
+    Some((scheme, host_kind(host), port, has_auth))
 }
 
-fn system_summary(settings: &System, pac: bool, username: &str) -> Json {
+fn host_kind(host: &str) -> &'static str {
+    match host.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(ip) if ip.is_loopback() => "loopback",
+        Ok(IpAddr::V4(ip)) if ip.is_private() || ip.is_link_local() => "private_lan",
+        Ok(IpAddr::V6(ip)) if ip.is_unique_local() || ip.is_unicast_link_local() => "private_lan",
+        Err(_)
+            if host
+                .rsplit('.')
+                .next()
+                .is_some_and(|label| label.eq_ignore_ascii_case("localhost")) =>
+        {
+            "loopback"
+        }
+        _ => "remote_host",
+    }
+}
+
+fn endpoint_summary(source: &'static str, value: Option<&str>, pac: bool) -> Json {
+    let (scheme, kind, port, has_auth) = value.and_then(endpoint_fields).map_or(
+        (Json::Null, "none", Json::Null, false),
+        |(scheme, kind, port, has_auth)| (scheme.into(), kind, i64::from(port).into(), has_auth),
+    );
+    Json::object([
+        ("source", source.into()),
+        ("scheme", scheme),
+        ("host_kind", kind.into()),
+        ("port", port),
+        ("has_auth", has_auth.into()),
+        ("pac_configured", pac.into()),
+    ])
+}
+
+fn system_summary(source: &'static str, settings: &System, pac: bool) -> Json {
     let proxy = |scheme| {
-        system_endpoint(&settings.proxy, scheme)
-            .and_then(|value| safe_endpoint(&value, username))
-            .unwrap_or(Json::Null)
+        let value = system_endpoint(&settings.proxy, scheme);
+        endpoint_summary(source, value.as_deref(), pac)
     };
     Json::object([
         (
@@ -85,7 +118,7 @@ fn probe_timeout(timeout: Duration) -> Json {
     ])
 }
 
-fn advanced_proxy(username: &str) -> Option<Json> {
+fn read_advanced_proxy() -> Option<Json> {
     let dir = super::windows::system_dir()?;
     let mut child = Command::new(dir.join("netsh.exe"))
         .args(["winhttp", "show", "advproxy"])
@@ -118,10 +151,13 @@ fn advanced_proxy(username: &str) -> Option<Json> {
     if !status?.success() {
         return None;
     }
-    // netsh prepends localized text. Project only the structured settings.
+    // netsh prepends localized text. The parsed settings stay internal.
     let start = bytes.iter().position(|&byte| byte == b'{')?;
     let end = bytes.iter().rposition(|&byte| byte == b'}')?;
-    let data = Json::parse_bytes(bytes.get(start..=end)?).ok()?;
+    Json::parse_bytes(bytes.get(start..=end)?).ok()
+}
+
+fn advanced_summary(data: &Json) -> Json {
     let pac = data.bool_at("AutoConfigIsEnabled").unwrap_or_else(|| {
         data.str_at("AutoconfigUrl")
             .is_some_and(|url| !url.is_empty())
@@ -135,14 +171,14 @@ fn advanced_proxy(username: &str) -> Option<Json> {
         bypass: data.str_at("ProxyBypass").unwrap_or_default().to_owned(),
         automatic: pac || data.bool_at("AutoDetect") == Some(true),
     };
-    let mut result = system_summary(&settings, pac, username);
     let scope = match data.bool_at("PerUserProxySettings") {
         Some(true) => "user",
         Some(false) => "machine",
         None => "unknown",
     };
+    let mut result = system_summary("winhttp_advanced", &settings, pac);
     result.set("scope", scope.into());
-    Some(result)
+    result
 }
 
 fn millis(value: Duration) -> i64 {
@@ -187,77 +223,116 @@ fn probe_pair(timeout: Duration, probe: impl Fn(bool) -> Json + Send + Sync + 's
     ])
 }
 
-pub fn network_report() -> Json {
-    let username = std::env::var("USERNAME").unwrap_or_default();
-    let vars: Vec<_> = std::env::vars_os()
-        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
-        .collect();
+fn network_configuration(
+    vars: &[(String, String)],
+    user: &System,
+    user_pac: bool,
+    machine: Option<&System>,
+    advanced: Option<&Json>,
+    route_for: impl Fn(&str) -> Route,
+) -> Json {
     let environment = Json::object(["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"].map(
         |name| {
-            let value = env_value(&vars, name);
-            let server = if name == "NO_PROXY" {
+            let value = env_value(vars, name);
+            let address = if name == "NO_PROXY" {
                 None
             } else {
-                value
-                    .as_deref()
-                    .and_then(|value| endpoint(value, "http"))
-                    .and_then(|value| safe_endpoint(&value, &username))
+                value.as_deref().and_then(|value| endpoint(value, "http"))
             };
             (
                 name,
                 Json::object([
                     ("configured", value.is_some().into()),
-                    ("endpoint", server.unwrap_or(Json::Null)),
+                    (
+                        "endpoint",
+                        endpoint_summary("environment", address.as_deref(), false),
+                    ),
                 ]),
             )
         },
     ));
-    let (user, has_pac) = super::windows::user_proxy();
-    let machine = super::windows::machine_proxy();
+    let advanced = advanced.map(advanced_summary).unwrap_or(Json::Null);
     let effective = Json::object(["chatgpt.com", "auth.openai.com"].map(|host| {
-        let route = detect("https", host, 443);
-        let server = route
-            .endpoint
-            .as_deref()
-            .and_then(|value| safe_endpoint(value, &username));
+        let route = route_for(host);
+        let pac = route.mode == Mode::Auto
+            && (user_pac || advanced.bool_at("pac_configured") == Some(true));
         (
             host,
             Json::object([
                 ("mode", route.mode.label().into()),
-                ("endpoint", server.unwrap_or(Json::Null)),
+                (
+                    "endpoint",
+                    endpoint_summary(route.mode.label(), route.endpoint.as_deref(), pac),
+                ),
             ]),
         )
     }));
     Json::object([
         ("environment", environment),
-        ("user", system_summary(&user, has_pac, &username)),
+        ("user", system_summary("windows_user", user, user_pac)),
         (
             "machine",
             machine
-                .map(|cfg| system_summary(&cfg, false, &username))
+                .map(|cfg| system_summary("winhttp_machine", cfg, false))
                 .unwrap_or(Json::Null),
         ),
-        (
-            "winhttp_advanced",
-            advanced_proxy(&username).unwrap_or(Json::Null),
-        ),
+        ("winhttp_advanced", advanced),
         ("effective_routes", effective),
-        (
-            "probe",
-            probe_pair(TIMEOUT, |direct| {
-                let route = if direct {
-                    Route::bypass()
-                } else {
-                    detect("https", PROBE_HOST, 443)
-                };
-                if route.mode == Mode::Auto {
-                    native_head(&route)
-                } else {
-                    curl_head(&route)
-                }
-            }),
-        ),
     ])
+}
+
+pub fn network_report() -> Json {
+    let vars: Vec<_> = std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
+    let (user, user_pac) = super::windows::user_proxy();
+    let machine = super::windows::machine_proxy();
+    let advanced = read_advanced_proxy();
+    let mut report = network_configuration(
+        &vars,
+        &user,
+        user_pac,
+        machine.as_ref(),
+        advanced.as_ref(),
+        |host| detect("https", host, 443),
+    );
+    report.set(
+        "probe",
+        probe_pair(TIMEOUT, |direct| {
+            let route = if direct {
+                Route::bypass()
+            } else {
+                detect("https", PROBE_HOST, 443)
+            };
+            if route.mode == Mode::Auto {
+                native_head(&route)
+            } else {
+                curl_head(&route)
+            }
+        }),
+    );
+    report
+}
+
+#[cfg(feature = "test-loopback")]
+#[doc(hidden)]
+pub fn network_report_fixture(vars: &[(String, String)]) -> Json {
+    let mut report = network_configuration(vars, &System::default(), false, None, None, |host| {
+        super::select(
+            "https",
+            host,
+            443,
+            |name| env_value(vars, name),
+            System::default,
+        )
+    });
+    report.set(
+        "probe",
+        probe_pair(TIMEOUT, |_| {
+            Json::object([("status", "unavailable".into())])
+        }),
+    );
+    report
 }
 
 fn curl_head(route: &Route) -> Json {
@@ -547,23 +622,100 @@ mod tests {
     use super::*;
 
     #[test]
-    fn proxy_reports_only_validated_host_scheme_and_port() {
-        let proxy = safe_endpoint(
-            "https://private%40email:sk-secret@proxy.example:443",
-            "Alice",
-        )
-        .unwrap();
-        assert_eq!(proxy.str_at("host"), Some("proxy.example"));
-        assert_eq!(proxy.str_at("scheme"), Some("https"));
-        assert_eq!(proxy.int_at("port"), Some(443));
-        assert_eq!(proxy.as_object().unwrap().len(), 3);
-        for value in [
-            "http://Alice",
-            "http://sk-token.example",
-            "http://eyJabc.def.ghi",
-            "http://host:password",
+    fn endpoint_classifies_addresses_without_retaining_the_input() {
+        for (value, expected) in [
+            ("http://127.42.1.2:8888", ("http", "loopback", 8888, false)),
+            (
+                "socks5h://[::ffff:127.0.0.1]",
+                ("socks5h", "loopback", 1080, false),
+            ),
+            ("http://service.LOCALHOST.", ("http", "loopback", 80, false)),
+            ("http://192.168.17.20", ("http", "private_lan", 80, false)),
+            (
+                "https://[fd00::12]:8443",
+                ("https", "private_lan", 8443, false),
+            ),
+            (
+                "https://[2001:db8::1]",
+                ("https", "remote_host", 443, false),
+            ),
+            (
+                "https://user:pass@alice-pc.proxy.invalid:443",
+                ("https", "remote_host", 443, true),
+            ),
         ] {
-            assert!(safe_endpoint(value, "Alice").is_none());
+            assert_eq!(endpoint_fields(value), Some(expected));
+        }
+        assert_eq!(endpoint_fields("http://[::1]invalid"), None);
+        assert_eq!(endpoint_fields("http://proxy.invalid:not-a-port"), None);
+        assert_eq!(endpoint_fields("secret-scheme://host"), None);
+        let auto = endpoint_summary("auto_proxy", None, true);
+        assert_eq!(auto.str_at("host_kind"), Some("none"));
+        assert_eq!(auto.bool_at("pac_configured"), Some(true));
+        assert!(auto.get("port").is_some_and(Json::is_null));
+    }
+
+    #[test]
+    fn windows_and_effective_route_summaries_have_no_raw_proxy_strings() {
+        let user = System {
+            proxy: "https=alice-pc.proxy.invalid:8080".into(),
+            bypass: "alice-secret-bypass".into(),
+            automatic: true,
+        };
+        let machine = System {
+            proxy: "http://fixture-login:credential-payload@10.2.3.4:8118".into(),
+            ..System::default()
+        };
+        let advanced = Json::object([
+            (
+                "Proxy",
+                "https=opaque-dns-shaped-secret.invalid:9443".into(),
+            ),
+            (
+                "AutoconfigUrl",
+                "https://alice-pc.proxy.invalid/config.pac".into(),
+            ),
+            ("PerUserProxySettings", false.into()),
+        ]);
+        let report =
+            network_configuration(&[], &user, true, Some(&machine), Some(&advanced), |host| {
+                if host == "auth.openai.com" {
+                    Route::direct(Mode::Auto)
+                } else {
+                    Route {
+                        mode: Mode::System,
+                        endpoint: system_endpoint(&machine.proxy, "https"),
+                    }
+                }
+            });
+        let user = report.get_path(&["user", "https"]).unwrap();
+        assert_eq!(user.str_at("source"), Some("windows_user"));
+        assert_eq!(user.str_at("host_kind"), Some("remote_host"));
+        assert_eq!(user.int_at("port"), Some(8080));
+        let private = report.get_path(&["machine", "https"]).unwrap();
+        assert_eq!(private.str_at("source"), Some("winhttp_machine"));
+        assert_eq!(private.str_at("host_kind"), Some("private_lan"));
+        assert_eq!(private.int_at("port"), Some(8118));
+        assert_eq!(private.bool_at("has_auth"), Some(true));
+        assert_eq!(private.as_object().unwrap().len(), 6);
+        let advanced = report.get_path(&["winhttp_advanced", "https"]).unwrap();
+        assert_eq!(advanced.str_at("host_kind"), Some("remote_host"));
+        assert_eq!(advanced.bool_at("pac_configured"), Some(true));
+        let auto = report
+            .get_path(&["effective_routes", "auth.openai.com", "endpoint"])
+            .unwrap();
+        assert_eq!(auto.str_at("source"), Some("auto_proxy"));
+        assert_eq!(auto.bool_at("pac_configured"), Some(true));
+        let text = report.to_compact().unwrap();
+        for forbidden in [
+            "alice",
+            "fixture-login",
+            "credential-payload",
+            "10.2.3.4",
+            "opaque-dns-shaped-secret",
+            "://",
+        ] {
+            assert!(!text.contains(forbidden), "{forbidden}");
         }
     }
 

@@ -530,7 +530,7 @@ fn export(
     );
     components.remove("panel_visible");
     let value = Json::object([
-        ("schema_version", 2.into()),
+        ("schema_version", 3.into()),
         ("version", PRODUCT_VERSION.into()),
         ("generated_at", now.into()),
         ("environment", environment(store)),
@@ -660,6 +660,76 @@ fn network_report() -> Json {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn exported_report_never_contains_proxy_hosts_or_credentials() {
+        let root = std::env::temp_dir().join(format!(
+            "nx-diag-proxy-alice-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let store = Store::new(&root, root.join("codex")).unwrap();
+        store.ensure_layout().unwrap();
+        let vars = [
+            ("USERNAME".into(), "alice".into()),
+            (
+                "HTTP_PROXY".into(),
+                "http://alice-pc.proxy.invalid:8080".into(),
+            ),
+            (
+                "HTTPS_PROXY".into(),
+                "https://proxy-login:proxy-password@dns-shaped-secret.proxy.invalid:9443".into(),
+            ),
+            ("NO_PROXY".into(), "alice-pc.proxy.invalid".into()),
+        ];
+        let path = export(
+            &store,
+            42,
+            None,
+            &HashMap::new(),
+            Json::Object(Vec::new()),
+            || nx_providers::proxy::network_report_fixture(&vars),
+        )
+        .unwrap();
+        let text = fs::read_to_string(path).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        let report = Json::parse_bytes(text.as_bytes()).unwrap();
+        assert_eq!(report.int_at("schema_version"), Some(3));
+        assert_eq!(
+            report
+                .get_path(&["network", "probe", "effective", "status"])
+                .and_then(Json::as_str),
+            Some("unavailable")
+        );
+        let env = report
+            .get_path(&["network", "environment", "HTTP_PROXY", "endpoint"])
+            .unwrap();
+        assert_eq!(env.str_at("source"), Some("environment"));
+        assert_eq!(env.str_at("host_kind"), Some("remote_host"));
+        assert_eq!(env.int_at("port"), Some(8080));
+        assert_eq!(env.bool_at("has_auth"), Some(false));
+        let effective = report
+            .get_path(&["network", "effective_routes", "chatgpt.com", "endpoint"])
+            .unwrap();
+        assert_eq!(effective.str_at("scheme"), Some("https"));
+        assert_eq!(effective.int_at("port"), Some(9443));
+        assert_eq!(effective.bool_at("has_auth"), Some(true));
+        assert_eq!(effective.bool_at("pac_configured"), Some(false));
+        for forbidden in [
+            "alice",
+            "alice-pc.proxy.invalid",
+            "dns-shaped-secret.proxy.invalid",
+            "proxy-login",
+            "proxy-password",
+            "://",
+        ] {
+            assert!(!text.contains(forbidden), "{forbidden}");
+        }
+    }
 
     #[cfg(windows)]
     #[test]

@@ -306,6 +306,8 @@ pub use windows::{curl, open_winhttp, CurlError, CurlResponse};
 mod diagnostics;
 #[cfg(windows)]
 pub use diagnostics::network_report;
+#[cfg(all(windows, feature = "test-loopback"))]
+pub use diagnostics::network_report_fixture;
 
 #[cfg(test)]
 mod tests {
