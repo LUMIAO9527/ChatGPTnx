@@ -98,8 +98,14 @@
     if([...app.querySelectorAll('*')].some(n=>n.__nxLocalMotionOwned||n.__nxMotionOwned||n.__nxMotionPlaceholder||n.__nxDisclosureOwned||n.__nxMotionRetained||n.__nxPopupActive))problems.push('动画结束后样式未释放');
     const notes=surface?.querySelector('#update-notes-body'),toggle=surface?.querySelector('#update-notes-toggle');
     if(notes&&!notes.hidden&&toggle){
-      const gap=notes.getBoundingClientRect().top-toggle.getBoundingClientRect().bottom;
+      const gap=notes.getBoundingClientRect().top-toggle.closest('.update-summary').getBoundingClientRect().bottom;
       if(gap<0||gap>8.5||notes.closest('.update-release')!==toggle.closest('.update-release'))problems.push('更新说明与版本入口脱节');
+    }
+    const updateState=surface?.querySelector('.update-state');
+    if(updateState){
+      const state=updateState.getBoundingClientRect(),summary=updateState.querySelector('.update-summary').getBoundingClientRect();
+      if(Math.abs(summary.top-state.top-(state.bottom-summary.bottom))>.5)problems.push('更新状态上下留白不对称');
+      if(notes&&!notes.hidden&&notes.getBoundingClientRect().bottom>state.bottom+.5)problems.push('更新说明超出状态区域');
     }
     const footer=surface?.querySelector(':scope > :is(.onboarding-foot,.sheet-foot)');
     if(footer&&!footer.__nxMotionOwned&&!footer.querySelector('[style*="position: fixed"]')){
@@ -162,7 +168,7 @@
     }
     if(surface?.querySelector('.resume-session-stats')||[...surface?.querySelectorAll('.resume-summary > strong')||[]].some(n=>n.textContent.includes('已接续')))problems.push('接续记录保留了多余汇总文字');
     const regions={};
-    for(const selector of ['.header','.current-card','.relay','.section-link','.account-list','.row','.row .avatar','.footer','.onboarding-foot','.sheet-foot','.sheet-head [data-action="back"]','.update-identity','.update-mark','.update-brand','.update-github','.update-primary','.update-state','.update-description','.update-footer']){
+    for(const selector of ['.header','.current-card','.relay','.section-link','.account-list','.row','.row .avatar','.footer','.onboarding-foot','.sheet-foot','.sheet-head [data-action="back"]','.update-identity','.update-mark','.update-brand','.update-github','.update-primary','.update-footer']){
       const node=surface?.querySelector(selector);
       if(node&&node.getBoundingClientRect().height)regions[selector]=bounds(node);
     }

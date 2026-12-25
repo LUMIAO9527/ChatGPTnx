@@ -257,8 +257,15 @@ window.NXDemo = (() => {
         return clone(remote);
       }
       case 'check_update':state.update={...state.update,status:'checking',message:'正在检查更新…'};setTimeout(()=>{state.update={...state.update,status:'available',available:true,version:nextVersion(),message:'发现新版本',notes:'改善登录体验与版本更新。'};},500);return {ok:true,accepted:true};
-      case 'download_update':state.update={...state.update,status:'downloading',progress:50,message:'正在下载更新…'};setTimeout(()=>{state.update={...state.update,status:'ready',progress:100,message:'下载已校验，点击重启并更新'};},600);return {ok:true,accepted:true};
-      case 'cancel_update_download':state.update={...state.update,status:'error',message:'下载已取消，可重新下载'};return {ok:true};
+      case 'download_update': {
+        const downloading={...state.update,status:'downloading',failure_stage:null,progress:50,message:'正在下载更新…'};
+        state.update=downloading;
+        setTimeout(()=>{
+          if(state.update===downloading)state.update={...downloading,status:'ready',progress:100,message:'下载已校验，点击重启并更新'};
+        },600);
+        return {ok:true,accepted:true};
+      }
+      case 'cancel_update_download':state.update={...state.update,status:'error',failure_stage:'download',progress:null,message:'下载已取消，可重新下载'};return {ok:true};
       case 'install_update':if(state.adding||state.reauth||state.operation)return {ok:false,error:'请完成当前操作后再更新'};state.update={...state.update,status:'installing',message:'正在重启并更新…'};return {ok:true};
       case 'get_diagnostics':return {ok:true,text:JSON.stringify({version:window.NX_CONFIG.version,monitor:{state:'ok'},accounts:[{account:1,ok:true,paused:false}]},null,2)};
       case 'export_diagnostics':return {ok:true,opened:true};

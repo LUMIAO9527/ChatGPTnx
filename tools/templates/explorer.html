@@ -352,7 +352,7 @@ async function runAudit(kind){
         compare(records.find(r=>r.id==='home-four'),records.find(r=>r.id==='home-many'),['.header','.current-card','.relay','.section-link','.account-list','.row','.row .avatar','.footer']);
         const update=records.find(r=>r.id==='version-update');
         for(const record of records.filter(r=>r.id.startsWith('version-update-'))){
-          compare(update,record,['.update-identity','.update-mark','.update-brand','.update-github','.update-state','.update-description','.update-footer']);
+          compare(update,record,['.update-identity','.update-mark','.update-brand','.update-github','.update-footer']);
           if(record.id==='version-update-downloading'){
             compare(update,record,['.update-primary'],['y','h','font']);
             const idle=update.result.regions['.update-primary'],busy=record.result.regions['.update-primary'];
