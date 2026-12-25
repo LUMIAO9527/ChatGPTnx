@@ -105,7 +105,7 @@ class MobileAssetTests(unittest.TestCase):
         self.assertGreater(html.index('id="qualityPreset"'), html.index('id="overlaySheet"'))
         self.assertEqual(html.count('<canvas'), 1)
         self.assertEqual(html.count('<video'), 2)
-        self.assertIn('>激活并接管</button>', html)
+        self.assertRegex(html, r'<button id="retryFocus"[^>]*><span>激活并接管</span></button>')
         for removed in ('draftInput', 'btn-draft-fill', 'btn-draft-send', '<textarea', 'wheelStrip',
                         'pillDrag', 'pillScroll', 'hubShell', 'consoleShell', 'dock-btn', 'stageTarget'):
             self.assertNotIn(removed, html)

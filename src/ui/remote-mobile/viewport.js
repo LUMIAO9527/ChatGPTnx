@@ -131,6 +131,12 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   }
 
   $('#touchMode').onclick=()=>setMode(!isDirect());
+  $('#assistPad').onclick=event=>{
+    cancel();
+    const enabled=track.classList.toggle('assist-on'),button=event.currentTarget;
+    button.setAttribute('aria-checked',String(enabled));
+    button.querySelector('span').textContent=enabled?'已开启':'未开启';
+  };
   let anchor,slow=false;
   $('#slowBtn').onclick=()=>{slow=!slow;$('#slowBtn').classList.toggle('active',slow)};
   const actions=[['double_click'],['tap','right'],['middle_click'],['xbutton','back']];
@@ -412,7 +418,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
 
 export function tools(cancel,film,keyboard){
   const page=$('#screen'),backdrop=$('.sheet-backdrop'),deck=$('#work'),header=$('.c-top');
-  let dialog,opener;
+  let dialog,opener,workspaceOpener;
   function close(restore=false){
     cancel();keyboard.cancelVoice();
     if(dialog){
@@ -422,8 +428,9 @@ export function tools(cancel,film,keyboard){
       dialog=null;
       backdrop.hidden=true;
       header.inert=deck.inert=false;
-      if(restore===true)opener?.focus({preventScroll:true});
+      if(restore===true)workspaceOpener?.focus({preventScroll:true});
       opener=null;
+      workspaceOpener=null;
     }
     page.classList.remove('choosing');
     keyboard.toggle(false);
@@ -431,8 +438,9 @@ export function tools(cancel,film,keyboard){
   }
   function open(id,from){
     if(dialog?.id===id){close(true);return}
+    const root=workspaceOpener||from;
     close();
-    dialog=$('#'+id);opener=from;
+    dialog=$('#'+id);opener=from;workspaceOpener=root;
     backdrop.hidden=false;
     dialog.classList.remove('hidden');
     opener?.setAttribute('aria-expanded','true');
@@ -446,6 +454,8 @@ export function tools(cancel,film,keyboard){
   page.addEventListener('click',e=>{
     const source=e.target.closest('[data-open]');
     if(source)open(source.dataset.open,source);
+    const back=e.target.closest('[data-back]');
+    if(back)open(back.dataset.back,workspaceOpener);
     if(e.target.closest('[data-close]'))close(true);
   });
   page.addEventListener('keydown',e=>{

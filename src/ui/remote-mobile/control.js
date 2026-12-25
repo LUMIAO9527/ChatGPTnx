@@ -110,6 +110,19 @@ function usageCard(usage){
 }
 export function render(s,write,post,refresh){
   const a=s.current,r=s.resume;
+  const setResume=()=>{
+    if(r.enabled&&(r.active||r.latest?.waiting)&&!confirm('关闭将取消等待中的接续，确定关闭？'))return;
+    post('resume/toggle',{enabled:!r.enabled});
+  };
+  const resume=$('#settingsResume');
+  resume.disabled=!write;
+  resume.onclick=setResume;
+  resume.setAttribute('aria-checked',String(r.enabled));
+  resume.querySelector('.settings-value').textContent=r.enabled?'已开启':'未开启';
+  $('#settingsAccount').textContent=a?[a.name,a.plan].filter(Boolean).join(' · '):'暂无主用账号';
+  $('#settingsAvatar').textContent=a?.name?Array.from(a.name)[0]:'—';
+  const quotas=(a?.windows||[]).filter(w=>Number.isFinite(w.remaining));
+  $('#settingsQuota').textContent=quotas.map(w=>w.label+(w.label==='5h'?' ':'')+'剩 '+percent(w)).join(' · ')||'额度暂不可用';
   const panel=$('#panel');
   // The tab refresh and the catalogue can deliver the same revision while
   // a tap is in flight. Keep confirmation only for this unchanged account set.
@@ -159,10 +172,7 @@ export function render(s,write,post,refresh){
   if(s.switching.active)tags.append(el('tag','切换中'));
   const card=el('card'),line=el('pool-main'),desc=el('');
   desc.append(el('pool-name','任务接续'));
-  const toggle=button('toggle'+(r.enabled?' on':''),'',()=>{
-    if(r.enabled&&(r.active||r.latest?.waiting)&&!confirm('关闭将取消等待中的接续，确定关闭？'))return;
-    post('resume/toggle',{enabled:!r.enabled});
-  });
+  const toggle=button('toggle'+(r.enabled?' on':''),'',setResume);
   toggle.disabled=!write;toggle.setAttribute('role','switch');toggle.setAttribute('aria-label','自动接续');
   toggle.setAttribute('aria-checked',String(r.enabled));toggle.append(el('toggle-knob'));
   line.append(desc,toggle);card.append(line);

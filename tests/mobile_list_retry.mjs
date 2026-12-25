@@ -51,6 +51,7 @@ function fixture(){
     clearTimeout:k=>jobs.delete(k),setTimeout(fn,ms){jobs.set(++id,{fn,at:now+ms});return id}};
   // Only list handling, manual refresh and teardown run. Transport, view and time are in memory.
   runInNewContext([
+    cut(app,'function showRoute(){','async function refreshStatus'),
     cut(app,'function command(data)','const win=windows'),
     cut(ui,'  const reasons=','  // Keep pointer'),
     cut(app,'let generation=','  const opened=')+'}',

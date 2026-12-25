@@ -28,9 +28,9 @@ NEXT = {'id': 'next', 'name': '研究账号', 'plan': 'Plus',
 CATALOG = {
     'type': 'list', 'supported': True, 'mediaSessions': True,
     'windows': [
-        {'id': 'editor', 'kind': 'window', 'label': '项目笔记 · 远程协作方案', 'control': True},
-        {'id': 'browser', 'kind': 'window', 'label': '浏览器 · 项目文档', 'control': True},
-        {'id': 'terminal', 'kind': 'window', 'label': '终端 · workspace', 'control': True},
+        {'id': 'editor', 'kind': 'window', 'app': '项目笔记', 'label': '远程协作方案', 'control': True},
+        {'id': 'browser', 'kind': 'window', 'app': '浏览器', 'label': '项目文档', 'control': True},
+        {'id': 'terminal', 'kind': 'window', 'app': '终端', 'label': 'workspace', 'control': True},
         {'id': 'desktop', 'kind': 'display', 'label': '整个桌面 · 主屏', 'control': True},
     ],
     'status': {'revision': 1, 'accounts': [CURRENT, NEXT], 'current': CURRENT, 'nextId': NEXT['id'],
@@ -40,26 +40,28 @@ CATALOG = {
 # A deterministic text-heavy desktop image delivered through the media fixture.
 WINDOW_ART = """
   if (!roi && kind === 'jpeg') {
-    ctx.fillStyle = '#f4f4f6'; ctx.fillRect(0,0,1920,1200);
-    ctx.fillStyle = '#e0e0e5'; ctx.fillRect(0,0,1920,104);
-    ctx.fillStyle = '#ececf0'; ctx.fillRect(0,104,415,1096);
-    ctx.fillStyle = '#d4d4dc'; ctx.fillRect(28,229,359,70);
-    ctx.font = '40px Segoe UI, sans-serif'; ctx.fillStyle = '#24262b';
+    ctx.fillStyle = '#16171a'; ctx.fillRect(0,0,1920,1200);
+    ctx.fillStyle = '#1c1e23'; ctx.fillRect(0,0,1920,92);
+    ctx.fillStyle = '#111216'; ctx.fillRect(0,92,500,1108);
+    ctx.fillStyle = '#272a31'; ctx.fillRect(28,229,440,70);
+    ctx.font = '40px Segoe UI, sans-serif'; ctx.fillStyle = '#eef0f3';
     ctx.fillText('项目笔记',75,64); ctx.fillText('工作区',55,182);
     for (const [i,label] of ['计划','实施清单','会议记录','归档'].entries())
       ctx.fillText(label,55,277+i*77);
     ctx.font = 'bold 66px Segoe UI, sans-serif';
-    ctx.fillText('远程协作方案',506,278);
-    ctx.font = '40px Segoe UI, sans-serif'; ctx.fillStyle = '#41434c';
+    ctx.fillText('远程协作方案',560,220);
+    ctx.font = '40px Segoe UI, sans-serif'; ctx.fillStyle = '#abb3c0';
     for (const [i,label] of ['一、目标与范围','梳理跨设备协作场景，明确窗口控制与文件流转。',
       '二、交互要求','支持快捷键、画质选择和窗口切换。','三、验收记录',
       '验证输入、静帧和连续切换。'].entries())
-      ctx.fillText(label,506,395+i*91);
+      ctx.fillText(label,560,329+i*91);
+    ctx.fillStyle = '#202229'; ctx.fillRect(560,1068,1300,76);
+    ctx.fillStyle = '#abb3c0'; ctx.fillText('添加协作记录…', 594,1120);
   }
 """
 
 
-def setup(browser, theme, width=390, height=844, migration=False):
+def setup(browser, theme, width=390, height=844, migration=False, resume_enabled=False):
     init = SOCKETS.replace("[1920, 1080]", "[1920, 1200]").replace("  const image = await", WINDOW_ART + "  const image = await")
     if migration:
         init += f"localStorage.setItem('chatgptnx.remote.shortcuts.v1',{json.dumps(json.dumps(LEGACY))});"
@@ -71,10 +73,11 @@ def setup(browser, theme, width=390, height=844, migration=False):
     page.on('pageerror', lambda err: errors.append(str(err)))
     page.goto(ORIGIN + '/')
     page.wait_for_function('() => !!window.ctl')
-    page.evaluate('deliver', CATALOG)
+    catalog = {**CATALOG, 'status': {**CATALOG['status'], 'resume': {'enabled': resume_enabled}}}
+    page.evaluate('deliver', catalog)
     page.route('**/v2/status', lambda route: route.fulfill(
-        json=CATALOG['status'], headers={'X-NX': '2'}))
-    expect(page.locator('#currentQuota')).to_contain_text('78%')
+        json=catalog['status'], headers={'X-NX': '2'}))
+    expect(page.locator('#routeBadge')).to_have_text('局域网')
     return context, page, errors
 
 
@@ -130,7 +133,7 @@ def screenshot(page, name, theme):
 
 
 def visual(browser, theme):
-    context, page, errors = setup(browser, theme)
+    context, page, errors = setup(browser, theme, resume_enabled=True)
     stage(page)
     layout(page, theme)
     official = (ROOT / 'src/assets/nx-mark.svg').read_text(encoding='utf-8')
@@ -142,9 +145,17 @@ def visual(browser, theme):
     }[theme]
     expect(page.locator('.watermark use')).to_have_attribute('href', '#nx-brand')
     expect(page.locator('#qualityPreset')).to_be_hidden()
+    expect(page.locator('#qualityStatus')).to_be_hidden()
+    expect(page.locator('#trackpad button:visible')).to_have_count(0)
+    assert page.locator('.target-face').evaluate_all('(pills) => pills.every(p => p.offsetHeight === 36)')
     expect(page.locator('#bar button')).to_have_count(4)
     expect(page.locator('.dock-btn,#hubShell')).to_have_count(0)
     expect(page.locator('#quickBar')).to_be_visible()
+    assert page.locator('#quickBar').bounding_box()['height'] == 46
+    assert page.locator('.quick-cap').first.evaluate(
+        "(chip) => [getComputedStyle(chip).fontSize,getComputedStyle(chip,'::before').height]") == ['12px', '30px']
+    assert page.locator('#keys button', has_text='Esc').evaluate(
+        "(chip) => chip.getBoundingClientRect().right <= chip.parentElement.getBoundingClientRect().right")
     frame, plane = (page.locator(selector).bounding_box() for selector in ('#stage', '#plane'))
     assert abs(frame['width'] / frame['height'] - 1.6) < .01, frame
     assert abs(frame['height'] - plane['height']) < 1, (frame, plane)
@@ -166,6 +177,8 @@ def visual(browser, theme):
     expect(page.locator('#mainDisplay')).to_be_enabled()
     expect(page.locator('#choices [aria-current=true]')).to_have_attribute('data-target', 'editor')
     assert page.locator('#filmstripTray').evaluate('(el) => getComputedStyle(el).backdropFilter') == 'blur(28px)'
+    assert page.locator('#mainDisplay').bounding_box()['height'] == 46
+    expect(page.locator('#filmstripTray .sh-head')).to_have_count(0)
     screenshot(page, '03-window-sheet', theme)
     search = page.locator('#windowSearch')
     search.fill('浏览器')
@@ -173,7 +186,13 @@ def visual(browser, theme):
     expect(page.locator('#choices .fs-card')).to_have_attribute('data-target', 'browser')
     search.fill('missing-title')
     expect(page.locator('#choices')).to_contain_text('没有匹配的窗口')
-    page.locator('#filmstripTray [data-close]').tap()
+    handle = page.locator('#filmstripTray .sh-handle').bounding_box()
+    x, y = handle['x'] + handle['width'] / 2, handle['y'] + handle['height'] / 2
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x, y + 58)
+    page.mouse.up()
+    expect(page.locator('#filmstripTray')).to_be_hidden()
 
     page.locator('#home').tap()
     expect(page.locator('#panel .q-pct')).to_have_text(['78%', '62%'])
@@ -192,10 +211,24 @@ def visual(browser, theme):
     expect(page.locator('#notice')).to_be_hidden()
 
     page.locator('#more').tap()
-    expect(page.locator('#qualityPreset')).to_be_visible()
+    expect(page.locator('#qualityPreset')).to_be_hidden()
+    expect(page.locator('#settingsAccount')).to_have_text('工作账号 · Plus')
+    expect(page.locator('#settingsQuota')).to_have_text('5h 剩 78% · 周剩 62%')
+    expect(page.locator('#themeLabel')).to_have_text('跟随系统')
+    expect(page.locator('#shortcutCount')).to_have_text('6 项')
+    expect(page.locator('#settingsResume')).to_have_attribute('aria-checked', 'true')
+    expect(page.locator('#overlaySheet .sh-head')).to_have_count(0)
+    assert page.locator('#overlaySheet .settings-row').evaluate_all('(rows) => rows.every(r => r.offsetHeight === 46)')
+    assert page.locator('#overlaySheet .sh-handle').evaluate(
+        "(handle) => [getComputedStyle(handle,'::before').width,getComputedStyle(handle,'::before').height]") == ['40px', '4px']
     if theme == 'dark':
         screenshot(page, '05-settings-sheet', theme)
-    page.locator('#overlaySheet [data-close]').tap()
+    page.locator('#theme').select_option('dark' if theme == 'light' else 'light')
+    expect(page.locator('#themeLabel')).to_have_text('深色' if theme == 'light' else '浅色')
+    page.locator('#theme').select_option('system')
+    page.get_by_role('button', name='切号，查看账号池').tap()
+    expect(page.locator('#accountSheet')).to_be_visible()
+    page.locator('#accountSheet [data-close]').tap()
 
     if theme == 'light':
         page.locator('#manageShortcuts').tap()
@@ -217,6 +250,8 @@ def visual(browser, theme):
     expect(page.locator('#stageStatus')).to_have_text('窗口在后台 · 仅观看')
     expect(page.locator('#quickBar')).to_be_hidden()
     expect(page.locator('#retryFocus')).to_have_text('激活并接管')
+    assert page.locator('#viewBar').bounding_box()['height'] == 46
+    assert page.locator('#retryFocus span').bounding_box()['height'] == 32
     expect(page.locator('#notice')).to_be_hidden()
     screenshot(page, '02-viewonly', theme)
     page.locator('#retryFocus').tap()
@@ -283,11 +318,17 @@ def shortcuts_and_quality(browser):
     stage(page)
     assert page.evaluate('(key)=>JSON.parse(localStorage.getItem(key)).items.map(x=>x.value)', STORAGE) == ['Esc', '继续检查']
     page.locator('#more').tap()
+    expect(page.locator('#shortcutCount')).to_have_text('2 项')
+    page.locator('#openQuality').tap()
     for preset in ('hd', 'smooth', 'auto'):
         page.locator('#qualityPreset').select_option(preset)
         page.wait_for_function(
             "preset=>commands.filter(m=>m.type==='viewport').at(-1)?.viewport.preset===preset", arg=preset)
+    page.locator('#assistPad').tap()
+    page.get_by_role('button', name='返回设置').tap()
+    expect(page.locator('#qualityLabel')).to_have_text('自动')
     page.locator('#overlaySheet [data-close]').tap()
+    expect(page.locator('#anchorDrag')).to_be_visible()
     page.locator('#manageShortcuts').tap()
     for name in ('Ctrl', 'Shift'):
         page.get_by_role('button', name=name, exact=True).tap()

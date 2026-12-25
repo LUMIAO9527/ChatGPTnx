@@ -138,7 +138,7 @@ class Loopback(unittest.TestCase):
         pending = wait(lambda:r.request()['pending'])
         self.assertFalse(r.auth.sessions)
         r.request('allow',dict(id=pending[0]['id'],write=True))
-        page.wait_for_selector('#home .dot.ok')
+        page.wait_for_selector('#home.live')
         self.assertFalse(page.evaluate('location.hash'))
         # Opening the panel fetches a fresh status and replaces the cards.
         # Wait for that render before clicking the synthetic account.
@@ -179,7 +179,7 @@ class Loopback(unittest.TestCase):
         for entry in ('/', '/saved-entry', '/h/old-saved-path'):
             page.goto(origin+entry)
             page.wait_for_url(origin+path)
-            page.wait_for_selector('#home .dot.ok')
+            page.wait_for_selector('#home.live')
 
         remote.request('revoke', {'deviceId':session['device']})
         page.wait_for_selector('#bootState:text("授权过期或撤销")')
@@ -262,7 +262,7 @@ class Loopback(unittest.TestCase):
                 self.assertEqual(grant.authority.state,State.TERMINATED)
             self.assertIs(next(iter(r.auth.sessions.values())),session)
             wait(lambda:session['channels'].get('/v2/control') not in (None,control))
-            page.wait_for_selector('#home .dot.ok')
+            page.wait_for_selector('#home.live')
             self.assertIsNone(r.grant)
             self.assertIsNot(r.routes['relay'].link,old)
             self.assert_canvas_cleared(page)
@@ -278,7 +278,7 @@ class Loopback(unittest.TestCase):
         wait(lambda:r.routes.get('relay') and r.routes['relay'].link and r.routes['relay'].link.bound)
         wait(lambda:get(session['slot'].base[len(origin):])==200)
         page.reload()
-        page.wait_for_selector('#home .dot.ok')
+        page.wait_for_selector('#home.live')
         self.assertIs(next(iter(r.auth.sessions.values())),session)
         self.assertIsNone(r.grant)
 
@@ -468,11 +468,11 @@ class RustRestart(unittest.TestCase):
         page.on('request',lambda req:pairs.append(True) if req.url.endswith('/v2/pair') else None)
         page.goto(origin+'/h/'+host+'/'+enc(bytes([31])*16)+'/#pair='+ticket+'&k='+enc(bytes([42])*32))
         def live():
-            page.wait_for_selector('#home .dot.ok')
+            page.wait_for_selector('#home.live')
             page.wait_for_timeout(500)
-            self.assertTrue(page.locator('#home .dot.ok').is_visible())
+            self.assertTrue(page.locator('#home.live').is_visible())
         def offline():
-            page.wait_for_selector('#home .dot.ok',state='detached')
+            page.wait_for_selector('#home.live',state='detached')
         def capture(stage):
             if evidence is not None:
                 page.screenshot(path=evidence / f'{stage}.png')

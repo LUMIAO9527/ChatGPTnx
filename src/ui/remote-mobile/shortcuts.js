@@ -9,7 +9,7 @@ const keyGroups = [
 ];
 const modifiers = ['Ctrl', 'Alt', 'Shift', 'Win'];
 const mainKeys = new Set(keyGroups.flatMap(([, keys]) => keys));
-const defaults = ['Ctrl+C', 'Ctrl+V', 'Ctrl+Z', 'Alt+Tab', 'Esc', 'Enter'];
+const defaults = ['Ctrl+C', 'Ctrl+V', 'Alt+Tab', 'Esc', 'Ctrl+Z', 'Enter'];
 const legacyKeys = new Set([...defaults, 'Tab', 'Backspace', 'Delete', 'Ctrl+Y', 'Ctrl+X', 'Ctrl+A',
   'Ctrl+S', 'PageUp', 'PageDown', 'Home', 'End', 'ArrowLeft', 'ArrowUp', 'ArrowDown', 'ArrowRight']);
 const basicKeys = new Set(['Esc', 'Tab', 'Enter', 'Ctrl+C']);
@@ -93,6 +93,7 @@ export function shortcuts(execute) {
   }
   function render() {
     const rail = $('keys'), list = $('items');
+    $('shortcutCount').textContent = items.length + ' 项';
     const scroll = rail.scrollLeft;
     rail.replaceChildren();
     list.replaceChildren();

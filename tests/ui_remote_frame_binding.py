@@ -78,7 +78,7 @@ def run(browser, enabled, retry=False, skew=False, continuity=False):
             assert not page.get_by_text('恢复控制', exact=True).count()
         try:
             page.goto(host.url)
-            page.wait_for_selector('#home .dot.ok')
+            page.wait_for_selector('#home.live')
             page.click('#pick')
             page.click('#choices [data-target=fixture]')
             if skew:

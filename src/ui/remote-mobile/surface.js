@@ -140,7 +140,7 @@ export function directory(select){
     const offset=list.scrollTop,query=search.value.trim().toLocaleLowerCase();
     const groups=new Map();
     for(const row of rows){
-      const screen=isScreen(row),name=screen?'其他屏幕':row.app||'应用窗口';
+      const screen=isScreen(row),name=screen?'其他屏幕':'应用窗口';
       if((row===primary&&!query)||!([row.label,row.title,row.app].filter(Boolean).join(' ').toLocaleLowerCase().includes(query)))continue;
       if(!groups.has(name))groups.set(name,[]);
       groups.get(name).push(row);
@@ -152,15 +152,19 @@ export function directory(select){
         const active=w.id===current,b=button('target-item fs-card win-row','',()=>enter(w));
         b.dataset.target=w.id;
         if(active)b.setAttribute('aria-current','true');
-        b.append(identity(w),el('target-name',w.label,'span'),active?el('dot ok'):icon('next'));
+        const title=el('target-name',w.app||w.label,'span');
+        if(w.app&&w.app!==w.label)title.append(el('window-title',w.title||w.label,'small'));
+        b.append(identity(w),title);
+        if(active)b.append(el('dot ok'));
         const preview=cache.get(key(w.id))?.image;
         if(preview){
           preview.className='window-preview';
-          b.insertBefore(preview,b.lastChild);
+          b.insertBefore(preview,active?b.lastChild:null);
         }
         card.append(b);
       }
-      group.append(el('section-label',label,'h3'),card);list.append(group);
+      if(groups.size>1)group.append(el('section-label',label,'h3'));
+      group.append(card);list.append(group);
     }
     if(!groups.size)list.append(el('empty-windows',query?'没有匹配的窗口':'暂无可选窗口'));
     list.scrollTop=offset;
@@ -178,7 +182,8 @@ export function directory(select){
     primary=displays.find(w=>w.primary)||displays[0];
     main.disabled=!primary;
     if(primary)main.dataset.target=primary.id;else delete main.dataset.target;
-    $('#cTargetName').textContent=rows.find(w=>w.id===selected)?.label||fallbackTitle||'选择窗口';
+    const target=rows.find(w=>w.id===selected);
+    $('#cTargetName').textContent=target?.app||target?.label||fallbackTitle||'选择窗口';
     film();
   }};
 }

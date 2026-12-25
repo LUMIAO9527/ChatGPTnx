@@ -52,14 +52,14 @@ let appearance;
 try{appearance=localStorage.getItem('nx-mobile-appearance')}catch{}
 function syncTheme(){
   document.documentElement.dataset.appearance=appearance||(theme.matches?'dark':'light');
-  for(const button of document.querySelectorAll('[data-theme]'))
-    button.setAttribute('aria-pressed',String(button.dataset.theme===(appearance||'system')));
+  const picker=$('#theme');
+  picker.value=appearance==='light'||appearance==='dark'?appearance:'system';
+  $('#themeLabel').textContent=picker.selectedOptions[0].textContent;
 }
 theme.onchange=syncTheme;
 syncTheme();
-$('#theme').onclick=event=>{
-  const choice=event.target.closest('[data-theme]')?.dataset.theme;
-  if(!choice)return;
+$('#theme').onchange=event=>{
+  const choice=event.target.value;
   appearance=choice==='system'?'':choice;
   try{localStorage.setItem('nx-mobile-appearance',appearance)}catch{}
   syncTheme();
@@ -101,19 +101,23 @@ async function fetchApi(path,data,signal){
 function status(s){
   win.suspend(switching||s.switching.active);
   last=s;
-  const name=session.hostName||'电脑',quota=$('#currentQuota');
-  const remaining=s.current?.windows?.find(w=>w.label==='5h')?.remaining;
-  $('#computerName').textContent=name;
-  quota.hidden=!Number.isFinite(remaining)||!online;
-  quota.textContent=quota.hidden?'':'· '+remaining+'%';
-  $('#home').setAttribute('aria-label',['电脑与账号接力',name,quota.textContent,route()].filter(Boolean).join(' '));
-  document.querySelector('#home .dot').classList.toggle('ok',online);
+  $('#computerName').textContent=session.hostName||'电脑';
+  showRoute();
   render(s,online&&session.write&&!writing,post,refreshStatus);
   clearTimeout(billingTimer);
   if(online&&s.provider_accounts?.some(row=>row.refreshing))
     billingTimer=setTimeout(refreshStatus,1500);
 }
 function route(){return directLabel()||{relay:'云中继',tailscale:'私网',wifi:'局域网'}[session?.route]}
+function showRoute(){
+  const label=online?(route()||'已连接'):'离线';
+  const badge=$('#routeBadge');
+  $('#link span:last-child').textContent=label;
+  badge.textContent=label.replace(/直连$/,'');
+  badge.hidden=false;
+  $('#home').classList.toggle('live',online);
+  $('#home').setAttribute('aria-label',['电脑与账号接力',$('#computerName').textContent,label].join(' '));
+}
 async function refreshStatus(){
   if(!online)return;
   const epoch=generation;
@@ -157,6 +161,7 @@ const win=windows(socket,command,note,requestWindows,()=>disconnect(ws,true),
 surface();
 scanPairing();
 $('#accountSheet').addEventListener('sheetopen',refreshStatus);
+$('#overlaySheet').addEventListener('sheetopen',refreshStatus);
 let generation=0,received=0,checking=false,stoppedSession,sessionWanted=false,retryCount=0;
 function retryControl(){
   const delay=Math.min(8000,500*2**Math.min(retryCount++,4));
@@ -217,7 +222,7 @@ function disconnect(s,again,preserve=again){
   clearInterval(ping);clearTimeout(retry);
   s?.close();
   $('#permission').hidden=true;
-  $('#link span:last-child').textContent='离线';$('#link').classList.remove('live');
+  showRoute();$('#link').classList.remove('live');
   if(last&&session)status(last);
   if(again&&!document.hidden){note('连接已断开，正在重连…');retryControl()}
 }
@@ -233,7 +238,7 @@ function connect(){
     if(!current())return;
     received=Date.now();
     win.transport(false);win.transport(true);
-    $('#link span:last-child').textContent=route()||'已连接';
+    showRoute();
   };
   s.onmessage=e=>{
     if(!current())return;

@@ -127,6 +127,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   let acquireTimeouts=0,viewOnly=false,draftSession='';
   const page=$('#screen'),canvas=$('#plane canvas'),stop=$('#control'),refresh=$('#refresh');
   const picture=physicalPicture(canvas),preset=$('#qualityPreset'),qualityStatus=$('#qualityStatus');
+  let qualityNoticeTimer;
   let viewportRevision=0,viewportKey,viewportReport,viewportTimer,fragments,hdPicture=false;
   function viewportChanged(layout){
     if(!layout)return;
@@ -287,7 +288,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   const keyboardUI=keyboard(send,canType,note);
   const shortcutUI=shortcuts(keyboardUI.runShortcut),fileUI=files(upload);
   const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged,()=>caps.horizontalWheel===true),reset=view.reset;
-  preset.onchange=()=>viewportChanged(view.geometry());
+  preset.onchange=()=>{
+    $('#qualityLabel').textContent=preset.selectedOptions[0].textContent;
+    viewportChanged(view.geometry());
+  };
   const {close}=tools(()=>view.cancel(),catalog.film,keyboardUI);
   $('#stagePaste').onclick=()=>{close(true);keyboardUI.paste()};
   $('#reconnectStage').onclick=()=>{close(true);reconnectControl()};
@@ -350,7 +354,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   const mediaVersion=()=>versioned?{media_epoch:mediaEpoch}:{};
   function clearCanvas(){
     fragments?.clear();
-    picture.reset();hdPicture=false;qualityStatus.hidden=true;
+    picture.reset();hdPicture=false;
+    clearTimeout(qualityNoticeTimer);qualityStatus.hidden=true;
     canvas.hidden=true;
     canvas.getContext('2d').clearRect(0,0,canvas.width,canvas.height);
   }
@@ -734,6 +739,11 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     let orderedEpoch,lastPing=-Infinity;
     const ackFrame=(ack,video,meta)=>{
       if(ws!==frames)return;
+      if(video==='jpeg'&&selectedOffer){
+        qualityStatus.hidden=false;
+        clearTimeout(qualityNoticeTimer);
+        qualityNoticeTimer=setTimeout(()=>{qualityStatus.hidden=true},2600);
+      }
       if(versioned){
         if(meta&&accepts(meta))command({type:'painted',windowId:active,epoch:meta.epoch,ack,video,...mediaVersion()});
         return;
@@ -756,7 +766,6 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         view.frame({...meta,viewId:active,depth:0});
         picture.viewport(view.geometry(),false);
         picture.draw(meta,image);
-        qualityStatus.hidden=!meta.image?.fallback;
       }else{
         const [l,t,w,h]=meta.contentRect||[0,0,image.width,image.height];
         if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}

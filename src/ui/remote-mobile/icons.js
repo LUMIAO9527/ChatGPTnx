@@ -16,6 +16,8 @@ const paths = {
   fileAdd: '<path d="M20 11v-1l-7-7H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h6m1-18v7h7m-2 4v8m-4-4h8"/>',
   shrink: '<path d="M3 9h4a2 2 0 0 0 2-2V3m6 0v4a2 2 0 0 0 2 2h4M3 15h4a2 2 0 0 1 2 2v4m6 0v-4a2 2 0 0 1 2-2h4"/>',
   theme: '<circle cx="12" cy="12" r="8"/><path fill="currentColor" stroke="none" d="M12 4a8 8 0 0 1 0 16Z"/>',
+  network: '<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>',
+  activity: '<path d="M6 19v-6m6 6V9m6 10V5"/>',
   account: '<circle cx="12" cy="8" r="3.5"/><path d="M5 21v-2a7 7 0 0 1 14 0v2"/>',
   keyboard: '<rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M7 9.5h.01m3.3 0h.01m3.3 0h.01m3.3 0h.01M7 14.5h10"/>',
   touch: '<path d="M9 13V5a2 2 0 0 1 4 0v6h4a3 3 0 0 1 3 3v1a7 7 0 0 1-7 7h-1a6 6 0 0 1-5-2.7l-3-4.6a1.7 1.7 0 0 1 2.6-2.1L9 15"/>',
