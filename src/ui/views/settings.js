@@ -144,22 +144,24 @@ window.NXViews.update = c => {
   const label={checking:'正在检查…',downloading:u.cancelling?'正在取消…':Number.isFinite(u.progress)?`下载中 ${u.progress}%`:'正在下载…',installing:'正在重启…',ready:'重启并更新',available:'下载更新'}[status]||(status==='error'?'重试':'检查更新');
   const disabled=working||status==='ready'&&blocked||action==='download-update'&&u.installable===false;
   const hasNotes=!!(u.available&&u.notes),notesOpen=hasNotes&&c.ui.disclosures.has('update-notes');
-  const stateTitle={idle:'检查是否有新版本',checking:'正在检查更新…',current:'当前已是最新版本',available:'发现可用更新',downloading:'正在下载更新…',ready:'更新已准备好',installing:'正在重启并更新…',error:'更新未完成'}[status]||'检查是否有新版本';
+  const stateTitle={idle:'检查是否有新版本',checking:'正在检查更新…',current:'已是最新版本',available:'发现可用更新',downloading:'正在下载更新…',ready:'更新已准备好',installing:'正在重启并更新…',error:'更新未完成'}[status]||'检查是否有新版本';
   const updateError=status==='error'?window.NXNotifications.failure(u,
     u.failure_stage==='check'?'检查更新失败，请重试':u.failure_stage==='download'?'下载更新失败，请重试':'更新失败'):'';
   const description=status==='ready'&&blocked?'请完成登录、切号或任务接续后更新。':updateError|| (u.available?`版本 ${u.version}${u.installable===false?' · 内置更新仅适用于独立 EXE':status==='ready'?' · 已通过校验':''}`:'从 GitHub 获取最新正式版。');
   const versionLabel=`版本 ${u.version||''}`;
   const versionEntry=hasNotes?`<button id="update-notes-toggle" class="control control--large update-notes-toggle" data-action="toggle-update-notes" aria-controls="update-notes-body" aria-expanded="${notesOpen}" aria-label="${notesOpen?'收起':'查看'}${esc(versionLabel)}的更新说明">${esc(versionLabel)}${icon('chevron')}</button>`:esc(description);
   const contextMessage=hasNotes?(updateError||(status==='ready'&&blocked?'请完成登录、切号或任务接续后更新。':u.installable===false?'内置更新仅适用于独立 EXE':status==='ready'?'已通过校验':'')):'';
+  const currentVersion=esc(data.version||window.NX_CONFIG.version);
   return {title:'版本更新',cls:'update-body',
-    body:`<section class="update-identity">${c.brandMark('update-mark')}<h3 class="update-brand">ChatGPTnx</h3><p class="update-version">当前版本 ${esc(data.version||window.NX_CONFIG.version)}</p>
-      <button class="control control--large update-github" data-action="open-github" title="github.com/luirai/ChatGPTnx">${icon('github')}<span>GitHub 项目</span>${icon('external')}</button></section>
-      <section class="update-state surface-card" aria-live="polite"><h3 class="update-message">${esc(stateTitle)}</h3>
+    body:`<section class="update-identity">${c.brandMark('update-mark')}<h3 class="update-brand">ChatGPTnx</h3>
+      <button class="control control--large update-github" data-action="open-github" title="github.com/luirai/ChatGPTnx" aria-label="打开 ChatGPTnx GitHub 项目，当前版本 v${currentVersion}">${icon('github')}<span>v${currentVersion}</span>${icon('external')}</button></section>
+      <section class="update-state${status==='current'?' is-current':''}" aria-live="polite"><h3 class="update-message">${esc(stateTitle)}</h3>
+      <div class="update-details" ${status==='current'?'hidden':''}>
       <div class="update-release" data-disclosure="update-notes"><div id="update-description" class="update-description">${versionEntry}</div>
       <div id="update-notes-body" class="update-notes-body" tabindex="0" role="region" aria-label="更新内容" ${notesOpen?'':'hidden'}>${esc(u.notes||'')}</div></div>
       <div class="update-tools" ${status==='downloading'||contextMessage?'':'hidden'}>
       <p id="update-context" class="update-context" aria-live="polite" ${contextMessage?'':'hidden'}>${esc(contextMessage||'')}</p>
-      <progress class="update-progress" max="100" ${Number.isFinite(u.progress)?`value="${u.progress}"`:''} aria-label="更新下载进度" ${status==='downloading'?'':'hidden'}></progress></div></section>
+      <progress class="update-progress" max="100" ${Number.isFinite(u.progress)?`value="${u.progress}"`:''} aria-label="更新下载进度" ${status==='downloading'?'':'hidden'}></progress></div></div></section>
       <p class="update-preserve">更新后保留账号与设置</p>`,
     foot:`${status==='downloading'&&!u.cancelling?'<button class="control control--large secondary update-cancel" data-action="cancel-update-download">取消下载</button>':''}
       <button id="update-primary" class="control control--large primary update-primary${action==='install-update'?' control--confirmation':''}" data-action="${action}" aria-busy="${working}" aria-describedby="update-description update-context" ${disabled?'disabled':''}>${icon(!working&&action==='download-update'?'download':'refresh',working?'spinner':'')}<span>${esc(label)}</span></button>`,

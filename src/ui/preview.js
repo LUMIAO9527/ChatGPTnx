@@ -106,9 +106,10 @@
       const panel=app.getBoundingClientRect(), actions=[...footer.querySelectorAll(':scope > button:not([hidden])')];
       const boxes=actions.map(button=>button.getBoundingClientRect()), css=getComputedStyle(footer);
       const edge=parseFloat(css.marginInlineStart);
+      const bottomGap=parseFloat(css.marginBlockEnd);
       const width=(panel.width-2*edge-Math.max(0,boxes.length-1)*8)/boxes.length;
       if(!boxes.length||parseFloat(css.borderTopWidth)!==0||
-        boxes.some((box,i)=>Math.abs(box.bottom-panel.bottom+edge)>.5||Math.abs(box.height-40)>.5||
+        boxes.some((box,i)=>Math.abs(box.bottom-panel.bottom+bottomGap)>.5||Math.abs(box.height-40)>.5||
           Math.abs(box.width-width)>.5||Math.abs(box.left-panel.left-edge-i*(width+8))>.5)||
         actions.some(button=>{const style=getComputedStyle(button);return style.fontSize!=='12px'||style.borderRadius!=='15px'||style.paddingInlineStart!=='10px'||style.paddingInlineEnd!=='10px';})){
         problems.push('流程底部操作区尺寸、对齐或分割线不一致');
@@ -137,7 +138,7 @@
       const notification=button.closest('.status-notification');
       const innerRadius=button.matches('.remote-config-link')?
         parseFloat(getComputedStyle(button.closest('article')).borderTopLeftRadius)-parseFloat(css.getPropertyValue('--connection-inset')):null;
-      const expected=innerRadius??(button.matches('.remote-refresh-btn,.remote-address,.remote-qr-overlay-btn,.remote-decisions button')?
+      const expected=innerRadius??(button.matches('.update-github,.update-notes-toggle')?height/2:button.matches('.remote-refresh-btn,.remote-address,.remote-qr-overlay-btn,.remote-decisions button')?
         height*.375:family==='action'||family==='switch'?height*.375:family==='joined'?0:family==='media'?12:family==='notification'?parseFloat(getComputedStyle(notification||button).height)*.375:button.matches('.section-link')?12:proportionalRow?height*.375:16);
       if(Math.abs(radius-expected)>.1)problems.push('控件圆角比例不一致：'+label);
       if(family==='action') {
@@ -162,7 +163,7 @@
     }
     if(surface?.querySelector('.resume-session-stats')||[...surface?.querySelectorAll('.resume-summary > strong')||[]].some(n=>n.textContent.includes('已接续')))problems.push('接续记录保留了多余汇总文字');
     const regions={};
-    for(const selector of ['.header','.current-card','.relay','.section-link','.account-list','.row','.row .avatar','.footer','.onboarding-foot','.sheet-foot','.sheet-head [data-action="back"]','.update-identity','.update-mark','.update-brand','.update-version','.update-github','.update-primary','.update-state','.update-description','.update-footer']){
+    for(const selector of ['.header','.current-card','.relay','.section-link','.account-list','.row','.row .avatar','.footer','.onboarding-foot','.sheet-foot','.sheet-head [data-action="back"]','.update-identity','.update-mark','.update-brand','.update-github','.update-primary','.update-state','.update-description','.update-footer']){
       const node=surface?.querySelector(selector);
       if(node&&node.getBoundingClientRect().height)regions[selector]=bounds(node);
     }

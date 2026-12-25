@@ -226,21 +226,27 @@ button.control--embedded:focus-visible { outline-offset:-2px; }
 .support-note { color: var(--muted); font-size: var(--font-body); line-height: var(--line-normal); }
 .support-note { text-align: center; }
 .support-full-code { display: block; width: 100%; height: auto; background: #fff; border-radius: var(--radius-compact); }
-/* Fixed identity and action; the version and its notes form one disclosure. */
-.sheet-body.update-body { display: grid; grid-template-rows: 130px minmax(0,1fr) 17px; gap: var(--space-4); padding: var(--content-top) var(--flow-edge) 0; overflow: hidden; text-align: center; }
+.sheet-body.update-body { display: grid; grid-template-rows: auto minmax(0,1fr) auto; gap: var(--space-4); padding: calc(var(--space-12) + var(--space-2)) var(--flow-edge) 0; overflow: hidden; text-align: center; }
 .update-identity { display: flex; flex-direction: column; align-items: center; }
 .update-identity > .update-mark { width: 40px; height: 40px; border-radius: 13px; flex-shrink: 0; }
 .update-mark svg { width: 100%; height: 100%; }
 .update-brand { font-size: 20px; font-weight: 650; letter-spacing: -.4px; line-height: 27px; margin-top: 9px; }
 .update-version { font-size: 11px; line-height: 18px; color: var(--muted); margin-top: 2px; }
-.update-state { width: 100%; min-height: 0; display: flex; flex-direction: column; gap: var(--space-2); padding:var(--space-4) var(--space-6); }
-.update-message { flex: 0 0 22px; font-size: 14px; line-height: 22px; font-weight: 650; letter-spacing: -.3px; }
+.update-state { min-height: 0; display: grid; grid-template-rows: minmax(0,1fr) auto minmax(0,1.4fr); }
+.update-message { grid-row: 2; font-size: 14px; line-height: 22px; font-weight: 650; letter-spacing: -.3px; }
+.update-state.is-current .update-message { grid-row: 1 / -1; align-self: center; color: var(--muted); font-size: var(--font-control); font-weight: 500; }
+.update-details { grid-row: 3; min-height: 0; display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-2) var(--space-6) 0; }
 .update-release { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .update-description { flex: 0 0 24px; height: 24px; display: flex; align-items: center; justify-content: center; font-size: 10.5px; line-height: 15px; color: var(--muted); overflow-wrap: anywhere; overflow: auto; }
 .update-body .update-github { --control-size:26px; flex-shrink:0; margin-top:8px; color:var(--muted); }
+.update-body :is(.update-github,.update-notes-toggle) { --control-radius:calc(var(--control-size) / 2); }
 .update-github .icon { color:var(--ink); }
-.update-github .icon:last-child { color:var(--muted); margin-left:3px; }
+.update-github .icon:last-child { color:var(--muted); width:12px; height:12px; flex-basis:12px; }
 .update-preserve { font-size: 10.5px; line-height: 17px; color: var(--muted); }
+.sheet-foot.update-footer { margin-block: var(--space-5) calc(var(--flow-edge) + var(--space-12)); }
+:root[data-appearance="dark"] .update-footer .update-primary {
+  --action:#181818; --action-ink:#fff; --control-edge:#707070;
+}
 .update-tools { flex: 0 0 26px; min-height: 0; position: relative; display: flex; align-items: center; }
 .update-progress { display: block; position: absolute; bottom: 0; width: 100%; height: 3px; accent-color: var(--ink); }
 .update-body .update-notes-toggle { --control-size:24px; color:var(--muted); }

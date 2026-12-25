@@ -28,6 +28,17 @@ CASES = [
 ('demo/add-login-auto-save-roundtrip', 'open=add', r'''async()=>{
  document.querySelector('[data-action="start-add"]').click();await new Promise(r=>setTimeout(r,1100));NXDemo.simulate('login');await NXPreview.refresh();
  for(let attempt=0;attempt<10&&!document.querySelector('[data-action="finish-add-view"]');attempt++){await new Promise(r=>setTimeout(r,150));await NXPreview.refresh();}const done=document.querySelector('[data-action="finish-add-view"]');if(!done||document.querySelector('[data-action="start-add"]')||NXDemo.state().accounts.length!==6)return false;done.click();return NXPreview.info().page==='home';}'''),
+('update/project-capsule-and-transparent-status', 'open=update&scenario=update-available', r'''()=>{
+ const github=document.querySelector('.update-identity [data-action="open-github"]'),state=document.querySelector('.update-state'),style=getComputedStyle(state);
+ return github?.textContent.trim()===`v${NX_CONFIG.version}`&&github.querySelectorAll('svg').length===2&&
+  !document.querySelector('.update-identity .update-version')&&style.backgroundColor==='rgba(0, 0, 0, 0)'&&style.boxShadow==='none'&&
+  state.querySelector('.update-message').textContent==='发现可用更新'&&state.querySelector('#update-notes-toggle').textContent.trim()===`版本 ${NXDemo.state().update.version}`;
+}'''),
+('update/current-shows-only-one-status-line', 'open=update&scenario=update-current', r'''()=>{
+ const state=document.querySelector('.update-state'),message=state.querySelector('.update-message');
+ return state.innerText.trim()==='已是最新版本'&&getComputedStyle(message).color===getComputedStyle(document.querySelector('.update-preserve')).color&&
+  document.querySelector('#update-primary').dataset.action==='check-update';
+}'''),
 ('update/version-entry-expands-without-moving-surrounding-content', 'open=update&scenario=update-notes', r'''async()=>{
  const positions=()=>['.update-identity','.update-primary','.update-state','.update-footer'].map(selector=>{const r=document.querySelector(selector).getBoundingClientRect();return [r.x,r.y,r.width,r.height];});
  const before=JSON.stringify(positions()),entry=document.querySelector('#update-notes-toggle');if(!entry||!entry.textContent.includes(NXDemo.state().update.version))return false;
