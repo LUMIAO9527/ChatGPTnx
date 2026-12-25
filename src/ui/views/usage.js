@@ -14,7 +14,7 @@ window.NXViews.usage = c => {
     gemini:['Gemini CLI','Gemini CLI'],
   };
   const badge=(p,cls='')=>p==='all'?brandMark(['usage-brand',cls].filter(Boolean).join(' ')):
-    `<span class="agent-mark ${cls}" data-agent-mark="${p}" aria-hidden="true">${window.NXAgentMarks?.[p]||''}</span>`;
+    window.NXAgentMark(p,cls);
   const all=ui.scope==='all',period=ui.days,lifetime=period==='all';
   const original=scopeUsage(),local=ui.agentUsageDays===period?ui.agentUsage:null;
   const available=Object.keys(platforms).filter(p=>p==='all'||(p==='codex'?(ui.usage?.rows?.length||data.accounts.length||local?.available?.codex):ui.agentUsage?.available?.[p]));

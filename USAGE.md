@@ -51,7 +51,7 @@ ChatGPTnx 需要 64 位 Windows 10 或 11、已登录的 ChatGPT 桌面应用和
 - DeepSeek 官方钱包、明确绑定的 ZCode 套餐在首次成功查询后通过 Windows 当前用户加密保存授权。选择授权并刷新可独立查询余额或套餐额度，授权失效时需重新授权。授权可能随续签变化，不计入账号数。
 - ZCode、OpenCode、GitHub Copilot CLI 和 Gemini CLI 有本机用量时自动出现。输入与缓存命中分开统计，输出包含推理。未收录单价的模型标为「未定价」。
 - DSH 的默认推理和 DeepSeek 官方账号钱包分别显示。API Key 余额单列，各币种独立。
-- 在「额度总览 → 厂商账号」绑定 DeepSeek、Moonshot 或 GitHub Copilot。Moonshot 需选择地区，Copilot 使用有 Plan 读取权限的 fine-grained PAT。余额和账单可以在桌面或配对手机刷新，解绑在桌面完成。
+- 在「添加账号」选择平台。ChatGPT / Codex 支持登录和导入凭据，Antigravity、DSH、Claude Code、Gemini CLI、OpenCode、ZCode 自动读取本机数据。DeepSeek 和 Moonshot 使用 API Key，Moonshot 需选择地区。GitHub Copilot 同时读取本机 CLI 数据，绑定账单需有 Plan 读取权限的 fine-grained PAT。桌面「添加账号」可刷新、解绑已绑定的账号，配对手机也可刷新。
 - 在订阅账号的「个人用量 → 订阅成本」导入[账期 JSON](docs/subscription-statement.md)，可查看 API 等价折算、订阅实付和差额。部分估值显示已定价的用量范围。
 - ZCode 详情显示已有套餐窗口。在线查询可通过启动进程的环境变量 `NX_ZCODE_PLAN_PROVIDER`（`zai` 或 `bigmodel`）和 `NX_ZCODE_PLAN_KEY` 指定对应的 Coding Plan 授权。仅在两个变量同时有效时向该服务商查询。普通模型密钥不用于套餐查询。
 

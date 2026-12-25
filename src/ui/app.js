@@ -440,11 +440,13 @@
     event.preventDefault();
     viewport.scrollLeft+=delta*unit;
   },{passive:false});
-  let addDraft=null, addPending=null;
+  let addDraft=null, addPending=null, providerPending=false;
   function clearCredentialForms() {
     addDraft=null;addPending=null;
     sheet.querySelector('.add-fields')?.replaceChildren();
     sheet.querySelector('.add-original')?.remove();
+    const providerCredential=$('#provider-credential');if(providerCredential)providerCredential.value='';
+    ui.providerConfirm=null;
     const error=$('#credential-error');if(error)error.textContent='';
     ui.vaultEditor=null;
     clearBinding();
@@ -466,7 +468,7 @@
     const remote=sheetVisible&&(ui.page==='remote'||Object.hasOwn(NXConnection.titles,ui.page));
     const modal=sheetVisible&&(['confirm','remove','reauth','data-export','data-import','account-transfer',
       'account-fill','credential-import','credential-fill','uninstall','authenticator-import'].includes(ui.page)||
-      (ui.page==='detail'&&ui.disclosures.has('meta:'+ui.email))||!!(ui.providerForm||ui.providerConfirm||ui.binding||ui.resumeClearConfirm||resetConfirmation)||
+      (ui.page==='detail'&&ui.disclosures.has('meta:'+ui.email))||!!(sheet.querySelector('#provider-bind-form')||ui.providerConfirm||ui.binding||ui.resumeClearConfirm||resetConfirmation)||
       Boolean(sheet.contains(focused)&&focused?.matches(panelEditorSelector)&&!focused.closest('[hidden]')));
     const flags=[addOpen,expanded,remote,modal,panelVisible&&browserDialogs.size>0];
     if(flags.every((value,index)=>value===focusFlags[index]))return;
@@ -607,7 +609,10 @@
     if (previous) ui.history.push(previous);
     navigation.invalidate();ui.recording=null;
     ui.page=page;ui.email=target;
-    if(page!=='quota-overview'){ui.providerForm=false;ui.providerConfirm=null;}
+    if(page==='add'){
+      ui.addPlatform=['deepseek','moonshot','copilot'].includes(expand)&&!data.adding&&data.login?.kind!=='add'?expand:'codex';
+      ui.providerRegion='cn';
+    }
     if(page==='usage'&&ui.scope!=='all')void loadProviderSavings(ui.scope);
     ui.connectionForm=saved?.connectionForm||(Object.hasOwn(NXConnection.titles,page)?{page}:null);
     home.inert=true;sheet.hidden=false;
@@ -617,6 +622,7 @@
     window.NXMotion?.paint(sheet);
     if(ui.page==='remote')window.NXRemote.enter(remoteContext());
     if(loginPage())void preflightCodex(page,navigation.ticket());
+    if(['add','quota-overview'].includes(page)&&!ui.accountSources)void poll(true);
     if(page==='update'&&!config.demo)void api('observe_update').then(()=>poll(true)).catch(()=>{});
     const form=ui.connectionForm;
     if(form&&!form.loaded)void NXConnection.load(form,api,()=>{
@@ -799,7 +805,8 @@
     if(oldRail)usageOffset=oldRail.scrollLeft;
     if(preserve&&composingField?.isConnected&&sheet.contains(composingField)){deferredSheet=true;return;}
     const rangePose=preserve&&ui.page==='usage'?window.NXUsageMotion?.beforePatch(sheet,true):null;
-    const loginPose=preserve&&sheet.dataset.page===ui.page&&['add','reauth'].includes(ui.page)
+    const inlinePasteError=ui.page==='add'&&addDraft?.expanded&&addDraft.problem&&addDraft.original;
+    const loginPose=preserve&&!inlinePasteError&&sheet.dataset.page===ui.page&&['add','reauth'].includes(ui.page)
       ?window.NXLocalMotion?.beforeLogin(sheet):null;
     const position=preserve?captureScroll(sheet):null;
     const key=preserve?focusKey(document.activeElement):null;
@@ -903,6 +910,14 @@
           foot=flow?flowFooter:(started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:openLoginButton('start-reauth',attr,busy()));break;
         }
         title='添加账号';
+        if(ui.addPlatform!=='codex'){
+          const binds=['deepseek','moonshot','copilot'].includes(ui.addPlatform);
+          cls='account-platform-body';
+          body=window.NXViews.accountPlatformPicker(ui.addPlatform)+(binds
+            ?window.NXViews.providerBinding(viewContext()):window.NXViews.localAccountSource(viewContext()));
+          if(binds)foot=`<button type="button" class="control control--large secondary" data-action="back">返回</button><button type="submit" class="control control--large primary" form="provider-bind-form" ${providerPending?'disabled':''}>绑定</button>`;
+          break;
+        }
         const button=(action,label,tone='secondary',off=false)=>actionButton({
           action,content:label,tone,confirmation:action==='start-add',className:tone==='secondary'?'secondary':'',size:'large',attrs:busy()||addPending||off?'disabled':''});
         const draft=addDraft??={fields:{email:data.add_state?.target||ui.email||'',password:'',material:''},problem:''};
@@ -924,7 +939,9 @@
         const expanded=draft.expanded??!!entry;
         const savingForm=expanded&&!entry&&!data.adding;
         const inlineProblem=expanded&&!entry&&draft.problem&&draft.original;
-        body=loginHero('plus','添加新账号','')+codexCard+loginMaterial({
+        const platforms=inlineProblem?loginHero('plus','ChatGPT / Codex',''):
+          window.NXViews.accountPlatformPicker('codex',locked||checking||downloading);
+        body=platforms+codexCard+loginMaterial({
           symbol:'copy',title:email||'从剪贴板导入',
           meta:email?draft.savedNotice||'已存登录资料':'邮箱、密码和 2FA 密钥',
           id:'add-fields',expanded,toggle:'toggle-add-fields',collapsed:entry?'展开':locked?'查看':'填写',
@@ -960,7 +977,6 @@
     const outgoing = ui.page==='remote' && sheet.querySelector('.remote-qr-overlay[data-active="true"]');
     const content = outgoing && [...outgoing.childNodes];
     patchHTML(sheet,markup,{preserveFields:preserve});
-    if(ui.providerForm)updateProviderFields($('#provider-bind-form'));
     if (outgoing?.isConnected && outgoing.dataset.active==='false')
       window.NXRemote.fadeOut(outgoing,content);
 
@@ -1079,14 +1095,23 @@
   async function performPoll() {
     try{
       const settingsTicket=preferences.readTicket();
-      const preload=!ui.agentUsage||(!ui.page&&ui.days===30&&ui.agentUsage.pending);
+      const accountPage=['add','quota-overview'].includes(ui.page);
+      const preload=accountPage||!ui.agentUsage||(!ui.page&&ui.days===30&&ui.agentUsage.pending);
       const value=await api('get_data',Boolean(preload));if(!value||!Array.isArray(value.accounts))throw new Error('状态格式不正确');
+      let extraChanged=false;
       if(value.agent_usage){
+        if(accountPage||!ui.page){
+          const report=value.agent_usage;
+          const sources={available:report.available,rows:report.rows,pending:report.pending};
+          if(accountPage)extraChanged=JSON.stringify(sources)!==JSON.stringify(ui.accountSources);
+          ui.accountSources=sources;
+        }
         if(ui.days===30&&!ui.page){ui.agentUsage=value.agent_usage;ui.agentUsageDays=30;}
         delete value.agent_usage;
       }
       const previousAddStatus=data.add_login_status,revealAdd=workflowResume,recovered=!!bridgeError;
       const prev=JSON.stringify(data);data={...value,settings:{...defaults,...value.settings}};preferences.reconcile(data,settingsTicket);connected=true;bridgeError='';workflowResume=false;
+      if(ui.page==='add'&&(data.adding||data.login?.kind==='add'))ui.addPlatform='codex';
       if(data.login?.kind===ui.page&&data.login.phase==='waiting'){
         if(ui.codexCapability!=='available')codexCheck++;
         ui.codexCapability='available';
@@ -1107,7 +1132,6 @@
           {key:'result:'+result.id,tone:result.failed&&result.ok?'warning':result.ok?'success':'error',duration:4000});
       }
       applyAppearance(data.settings.appearance);
-      let extraChanged=false;
       const ticket=navigation.ticket(),period=ui.days;
       const usageRevision=Number(value.usage_revision||0);
       if(ui.page?.startsWith('usage') && (ui.usage==null || usageRevision!==ui.usageRevision)) {
@@ -1234,14 +1258,6 @@
       }
     }catch{/* Older bridges may have no billing data. */}
   }
-  function updateProviderFields(form) {
-    if(!form)return;
-    const provider=form.elements.provider.value;
-    form.querySelector('[data-provider-region]').hidden=provider!=='moonshot';
-    form.querySelector('[data-provider-account]').textContent=provider==='copilot'?'GitHub 用户名':'账号名称';
-    form.querySelector('[data-provider-credential]').textContent=provider==='copilot'?'Fine-grained PAT（Plan 读取）':'API Key';
-  }
-  let providerPending=false;
   async function providerAction(method,...args) {
     if(providerPending)return false;
     providerPending=true;
@@ -1251,7 +1267,7 @@
         notifyFailure(result,'账号操作失败');return false;
       }
       return result;
-    }catch{notify('厂商账号操作失败',{tone:'error'});return false;}
+    }catch{notify('账号操作失败',{tone:'error'});return false;}
     finally{providerPending=false;}
   }
   app.addEventListener('submit',async event=>{
@@ -1259,19 +1275,24 @@
     if(form.id!=='provider-bind-form')return;
     event.preventDefault();
     if(providerPending)return;
-    const {provider,region,account,credential}=form.elements;
-    const binding={provider:provider.value,region:region.value,account:account.value.trim(),credential:credential.value.trim()};
+    const {account,credential}=form.elements;
+    const binding={provider:ui.addPlatform,region:ui.addPlatform==='moonshot'?ui.providerRegion:'intl',
+      account:account.value.trim(),credential:credential.value.trim()};
     credential.value='';
     const ticket=navigation.ticket();
+    sheet.querySelector('[form="provider-bind-form"]').disabled=true;
     const bound=await providerAction('provider_bind',binding);
     if(bound){
-      if(navigation.current(ticket)){ui.providerForm=false;renderSheet();}
+      if(navigation.current(ticket)&&ui.addPlatform===binding.provider){
+        account.value='';
+        notify('账号已绑定',{tone:'success'});
+      }
       await providerAction('provider_refresh',bound.id);
       await poll(true);
     }
+    if(ui.page==='add'&&sheet.querySelector('#provider-bind-form'))renderSheet();
   });
   app.addEventListener('change',async event=>{
-    if(event.target.id==='provider-choice'){updateProviderFields(event.target.form);return;}
     if(!event.target.matches('[data-provider-statement]'))return;
     closeStatementDialog();
     const file=event.target.files[0],account=ui.scope,ticket=navigation.ticket();
@@ -1743,7 +1764,15 @@
       case 'record-hotkey':ui.recording=target;renderSheet();break;
       case 'pick':{const clearing=data.settings.relay_pick===target||data.relay_wait?.email===target;await run(clearing?'cancel_relay_pick':'set_relay_pick',target);break;}
       case 'quota-overview':show('quota-overview');break;
-      case 'provider-form':ui.providerForm=!ui.providerForm;renderSheet();break;
+      case 'manage-provider':show('add',null,true,null,val);break;
+      case 'account-platform':
+        if(ui.addPlatform===val||providerPending||!Object.hasOwn(window.NXViews.accountPlatforms,val))break;
+        if(ui.addPlatform==='codex')ui.loginBrowserMenuOpen=false;
+        ui.addPlatform=val;ui.providerRegion='cn';ui.providerConfirm=null;
+        for(const id of ['provider-account','provider-credential']){const field=$('#'+id);if(field)field.value='';}
+        renderSheet();
+        break;
+      case 'provider-region':ui.providerRegion=val;renderSheet();break;
       case 'provider-refresh':if(await providerAction('provider_refresh',target))await poll(true);break;
       case 'provider-unbind':ui.providerConfirm=ui.providerConfirm===target?null:target;renderSheet();break;
       case 'provider-unbind-confirm':
@@ -1883,6 +1912,15 @@
   for(const event of ['mouseout','focusout'])app.addEventListener(event,e=>{if(e.target.closest('[data-float-tip]')){const tip=$('#float-tip');if(tip){if(window.NXDisclosure)window.NXDisclosure.popup(tip,'');else tip.hidden=true;}}});
   document.addEventListener('keydown',async e=>{
     if(e.key==='Tab'||e.key.startsWith('Arrow'))app.setAttribute('data-keyboard','');
+    const radio=e.target.closest?.('[role="radio"]');
+    const step={ArrowLeft:-1,ArrowUp:-1,ArrowRight:1,ArrowDown:1}[e.key];
+    if(radio&&(step||e.key==='Home'||e.key==='End')){
+      e.preventDefault();
+      const radios=[...radio.closest('[role="radiogroup"]').querySelectorAll('[role="radio"]')];
+      const next=radios[e.key==='Home'?0:e.key==='End'?radios.length-1:(radios.indexOf(radio)+step+radios.length)%radios.length];
+      next.focus({preventScroll:true});next.click();
+      return;
+    }
     const browserTrigger=e.target.closest?.('.login-browser-trigger');
     if(browserTrigger&&['ArrowDown','ArrowUp'].includes(e.key)){
       e.preventDefault();

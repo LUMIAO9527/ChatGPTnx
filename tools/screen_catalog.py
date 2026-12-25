@@ -70,6 +70,7 @@ add(G,'detail-recovery-waiting','详情 · 取消恢复后接力',route='detail'
 
 G='04 · 额度总览'
 add(G,'quota-overview','额度总览 · 接力顺序',route='quota-overview')
+add(G,'quota-platforms','额度总览 · 多平台额度',route='quota-overview',scenario='provider-accounts')
 for scope,label in [('five','5h'),('week','周')]:
  add(G,'quota-'+scope,'额度总览 · '+label+'额度排序',route='quota-overview',steps=[selector(f'[data-action="quota-scope"][data-value="{scope}"]')])
  add(G,'quota-time-'+scope,'额度总览 · '+label+'重置时间排序',route='quota-overview',steps=[selector('[data-action="quota-metric"][data-value="time"]'),selector(f'[data-action="quota-scope"][data-value="{scope}"]')])
@@ -138,6 +139,10 @@ add(G,'add-done','添加账号 · 完成',route='add',
     steps=[click('start-add',wait=1100),{'simulate':'login','wait':750},{'waitFor':'[data-action="finish-add-view"]'}])
 add(G,'add-card','添加账号 · 账密 2FA 卡片',route='add',steps=[click('toggle-add-fields')],
     note='同一张账号资料卡展开邮箱、密码和 2FA 密钥；左右边缘与底部双按钮同宽。')
+add(G,'add-platform-binding','添加账号 · DeepSeek 绑定',route='add',scenario='provider-accounts',
+    steps=[selector('[data-action="account-platform"][data-value="deepseek"]')])
+add(G,'add-platform-sync','添加账号 · Antigravity 本机同步',route='add',
+    steps=[selector('[data-action="account-platform"][data-value="antigravity"]')])
 add(G,'add-waiting-credentials','添加账号 · 等待登录与复制资料',route='add',scenario='adding-credentials')
 for key,label,sc in [('reauth','重新登录 · 更新确认','reauth'),('reauth-login','重新登录 · 等待验证','reauth-login'),('reauth-saving','重新登录 · 验证中','reauth-saving'),('reauth-cancelling','重新登录 · 取消登录','reauth-cancelling')]:add(G,key,label,route='reauth',scenario=sc,email='remote@example.com')
 add(G,'add-complete','添加账号 · 已添加',route='add',scenario='add-complete')

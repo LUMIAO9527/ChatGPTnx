@@ -1,6 +1,80 @@
 /* Pure view: state in, HTML out. */
 'use strict';
 window.NXViews ??= {};
+const accountPlatforms={
+  codex:'ChatGPT / Codex',antigravity:'Antigravity',dsh:'DSH',
+  claude:'Claude Code',gemini:'Gemini CLI',opencode:'OpenCode',zcode:'ZCode',
+  deepseek:'DeepSeek',moonshot:'Moonshot',copilot:'GitHub Copilot'
+};
+window.NXViews.accountPlatforms=accountPlatforms;
+const platformRadio=(action,value,label,selected,mark='',locked=false)=>`<button type="button" class="control control--small control--check" role="radio" aria-checked="${selected}" tabindex="${selected?0:-1}" data-action="${action}" data-value="${value}" ${locked?'disabled':''}>${mark}<span>${label}</span></button>`;
+
+window.NXViews.accountPlatformPicker = (selected,locked=false) =>
+  `<div class="account-platform-picker" role="radiogroup" aria-label="选择平台">${Object.entries(accountPlatforms).map(([id,label])=>
+    platformRadio('account-platform',id,label,id===selected,window.NXAgentMark(id),locked)).join('')}</div>`;
+
+function localSourceStatus(report,platform) {
+  if(report?.available?.[platform])return '已检测到本机数据';
+  if(!report||report.pending)return '正在读取本机数据';
+  return '暂无本机数据';
+}
+
+window.NXViews.localAccountSource = ({ui,esc}) => {
+  const platform=ui.addPlatform,label=accountPlatforms[platform];
+  const copy={antigravity:'自动读取本机订阅额度与用量。',dsh:'自动读取本机用量和已授权的 DeepSeek 钱包。',
+    claude:'自动读取 Claude Code 的本机用量。',gemini:'自动读取 Gemini CLI 的本机用量。',
+    opencode:'自动读取 OpenCode 的本机用量。',zcode:'自动读取本机用量和已授权的套餐额度。'};
+  return `<section class="surface-card account-source" aria-label="${esc(label)}"><div class="account-source-head"><strong>${esc(label)}</strong><span>${localSourceStatus(ui.accountSources,platform)}</span></div><p>${copy[platform]}</p></section>`;
+};
+
+window.NXViews.providerBinding = context => {
+  const {data,ui,esc}=context,provider=ui.addPlatform;
+  const copilot=provider==='copilot';
+  const rows=(data.provider_accounts||[]).filter(row=>row.provider===provider);
+  const control=(action,label,row,disabled=false)=>`<button type="button" class="control control--small" data-action="${action}" data-email="${esc(row.id)}" ${disabled?'disabled':''}>${label}</button>`;
+  const list=rows.map(row=>{
+    const {values,detail,title}=providerQuota(row);
+    const confirm=ui.providerConfirm===row.id;
+    return `<div class="provider-management-row"><div class="identity-copy"><strong title="${esc(row.account)}">${esc(row.account)}</strong><small title="${esc(title)}">${esc(values.join(' · '))}${detail?' · '+esc(detail):''}${row.provider==='moonshot'?' · '+(row.region==='cn'?'中国':'国际'):''}</small></div>
+      <div class="provider-actions">${confirm?control('provider-unbind-confirm','确认解绑',row)+control('provider-unbind','取消',row):
+        control('provider-refresh','刷新',row,row.refreshing)+control('provider-unbind','解绑',row)}</div></div>`;
+  }).join('');
+  return `<form class="surface-card account-source provider-form" id="provider-bind-form" autocomplete="off">
+    <div class="account-source-head"><strong>${accountPlatforms[provider]}</strong>${copilot?`<span>${localSourceStatus(ui.accountSources,provider)}</span>`:''}</div>
+    <div class="provider-form-fields">
+      ${provider==='moonshot'?`<div class="form-row"><span id="provider-region-label">地区</span><div class="provider-regions" role="radiogroup" aria-labelledby="provider-region-label">${[['cn','中国'],['intl','国际']].map(([id,label])=>platformRadio('provider-region',id,label,id===ui.providerRegion)).join('')}</div></div>`:''}
+      <label class="form-row" for="provider-account"><span>${copilot?'GitHub 用户名':'账号名称'}</span><input id="provider-account" class="field field--inline field--regular" name="account" maxlength="64" placeholder="${copilot?'用户名':'输入名称'}" required></label>
+      <label class="form-row" for="provider-credential"><span>${copilot?'访问令牌':'API Key'}</span><input id="provider-credential" class="field field--inline field--regular" name="credential" type="password" maxlength="4096" autocomplete="off" placeholder="${copilot?'Fine-grained PAT':'输入 API Key'}" required></label>
+    </div>
+    ${copilot?'<p>绑定账单需要有 Plan 读取权限的令牌。</p>':''}</form>
+    ${list?`<section class="provider-management surface-card" aria-label="已绑定账号"><h3>已绑定账号</h3>${list}</section>`:''}`;
+};
+
+function quotaSourceCard(context,{platform,label,account,values,detail,title=detail}) {
+  const {esc}=context;
+  return `<div class="quota-source-row surface-card" data-platform="${esc(platform)}">${window.NXAgentMark(platform,'avatar')}
+    <div class="quota-overview-main"><span class="identity-title"><strong title="${esc(account)}">${esc(account)}</strong><span class="badge">${esc(label)}</span></span>
+      <div class="quota-source-values" title="${esc(title)}">${values.map(value=>`<strong class="mono">${esc(value)}</strong>`).join('<span aria-hidden="true"> · </span>')}${detail?`<small>${esc(detail)}</small>`:''}</div></div></div>`;
+}
+
+function localQuotaCards(context) {
+  return (context.ui.accountSources?.rows||[]).map(row=>{
+    const label=accountPlatforms[row.platform];
+    if(!label)return '';
+    const values=(row.wallets||[]).map(formatBillingMoney);
+    const groups=row.quota?.groups||[];
+    for(const group of groups){
+      const buckets=group.buckets.filter(bucket=>Number.isFinite(bucket.remaining_fraction)).map(bucket=>
+        `${{weekly:'周',mcp:'MCP'}[bucket.window]||bucket.window} ${Math.min(100,Math.max(0,Number((bucket.remaining_fraction*100).toFixed(1))))}%`);
+      if(buckets.length)values.push([group.name,...buckets].filter(Boolean).join(' '));
+    }
+    const status={reauth:'需重新授权',failed:'查询失败','signed-out':'未登录'}[row.wallet_status];
+    if(!values.length&&!status)return '';
+    return quotaSourceCard(context,{platform:row.platform,label,account:row.name||label,values:values.length?values:['—'],
+      detail:status||(row.stale||row.quota?.stale||row.active===false?'上次记录':'')});
+  }).join('');
+}
+
 window.NXViews.accounts = context => {
   const {data,ui,esc,icon,name,plan,duration,resetTitle,compactReset,quotaValue,resetValue,segmented,remaining} = context;
   function quotaOverviewContent(){
@@ -17,47 +91,46 @@ window.NXViews.accounts = context => {
       const {displayWindows,historicalWindow,quotaStatus,quotaPlaceholder}=window.NXComponents;
       const status=quotaStatus(a);
       const windows=displayWindows(a).slice(0,2).map(w=>`<span class="quota-overview-window ${historicalWindow(w)?'quota-history':100-w.used<=10?'danger':''}" data-window-minutes="${esc(duration(w))}"><em>${esc(w.label)}${historicalWindow(w)?'历史':''}</em><strong class="mono">${remaining(w)}%</strong><small class="reset mono" data-reset="${w.resets_at}" data-reset-compact title="${esc(resetTitle(w.resets_at))}">${compactReset(w.resets_at)}</small></span>`).join('');
-      return `<button class="quota-overview-row" data-action="detail" data-email="${esc(a.email)}">${window.NXComponents.avatar(a)}<span class="quota-overview-main"><span class="identity-title"><strong title="${esc(name(a))}">${esc(name(a))}</strong><span class="badge">${esc(plan(a.plan))}</span>${a.email===data.current?'<span class="current-chip">当前</span>':''}</span><span class="quota-overview-windows" ${windows&&status?`title="${esc(status)}"`:''}>${windows||`<span class="muted small">${esc(quotaPlaceholder(a))}</span>`}</span></span>${icon('chevron')}</button>`;
+      return `<button class="quota-overview-row surface-card" data-action="detail" data-email="${esc(a.email)}">${window.NXComponents.avatar(a)}<span class="quota-overview-main"><span class="identity-title"><strong title="${esc(name(a))}">${esc(name(a))}</strong><span class="badge">${esc(plan(a.plan))}</span>${a.email===data.current?'<span class="current-chip">当前</span>':''}</span><span class="quota-overview-windows" ${windows&&status?`title="${esc(status)}"`:''}>${windows||`<span class="muted small">${esc(quotaPlaceholder(a))}</span>`}</span></span>${icon('chevron')}</button>`;
     }).join('');
     const metrics=[['quota','额度'],['time','时间']],scopes=[['relay','接力'],['five','5h'],['week','周']];
-    const providers=window.NXViews.providerAccounts(context,true);
-    return `<div class="quota-overview-toolbar">${segmented({label:'排序依据',action:'quota-metric',options:metrics,value:ui.quotaMetric,className:'quota-metric'})}${segmented({label:'额度窗口',action:'quota-scope',options:scopes,value:ui.quotaScope,className:'quota-scope'})}</div><div class="quota-overview-list" data-motion-list="quota">${rows||'<div class="empty surface-card"><h3>暂无账号</h3></div>'}${providers}</div>`;
+    const providers=(data.provider_accounts||[]).map(row=>quotaSourceCard(context,{
+      ...providerQuota(row),platform:row.provider,label:accountPlatforms[row.provider]||row.provider,account:row.account
+    })).join('');
+    const cards=rows+providers+localQuotaCards(context);
+    return `<div class="quota-overview-toolbar">${segmented({label:'排序依据',action:'quota-metric',options:metrics,value:ui.quotaMetric,className:'quota-metric'})}${segmented({label:'额度窗口',action:'quota-scope',options:scopes,value:ui.quotaScope,className:'quota-scope'})}</div><div class="quota-overview-list" data-motion-list="quota">${cards||'<div class="empty surface-card"><h3>暂无账号</h3></div>'}</div>`;
   }
   return quotaOverviewContent();
 };
 
-window.NXViews.providerAccounts = ({data,ui,esc},manage=false) => {
-  const rows=data.provider_accounts||[];
-  if(!manage&&!rows.length)return '';
-  const titles={deepseek:'DeepSeek',moonshot:'Moonshot',copilot:'GitHub Copilot'};
+function providerQuota(row) {
   const status={pending:'待刷新',reauthorize:'需要重新绑定',rate_limited:'请求受限',
     forbidden:'权限不足',identity_mismatch:'账号不匹配',unavailable:'刷新失败',vault:'凭据不可用',
     disconnected:'已解绑',unsupported_platform:'平台暂不支持'};
-  const control=(action,label,id='',disabled=false)=>`<button class="control control--small secondary" data-action="${action}" data-email="${esc(id)}" ${disabled?'disabled':''}>${label}</button>`;
+  const snapshot=row.snapshot,billing=snapshot?.billing;
+  const values=(billing?[billing.net_amount]:snapshot?.wallets?.map(w=>w.available)||[]).map(formatBillingMoney);
+  if(billing?.net_credits!=null)values.push(billing.net_credits+' credits');
+  const captured=snapshot?.captured_at?new Date(snapshot.captured_at*1000):null;
+  const time=captured?.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
+  const prior=billing&&billing.current_period!==true?(billing.start?billing.start.slice(0,7)+' 账单':'上次账单'):'';
+  const state=row.refreshing?'正在刷新':status[row.status]||'';
+  const detail=[prior,state].filter(Boolean).join(' · ')||(snapshot?.available_for_api===false?'API 不可用':snapshot?.stale?'上次记录':time?time+' 更新':'');
+  const title=[billing?.start&&billing?.end?`${billing.start}–${billing.end}（不含）`:snapshot&&!billing?'可用余额':'',
+    captured?.toLocaleString('zh-CN'),snapshot?.delayed?'账务延迟':'',state].filter(Boolean).join(' · ');
+  return {values:values.length?values:['—'],detail,title};
+}
+
+window.NXViews.providerAccounts = ({data,esc}) => {
+  const rows=data.provider_accounts||[];
+  if(!rows.length)return '';
   const list=rows.map(row=>{
-    const snapshot=row.snapshot,billing=snapshot?.billing;
-    const values=(billing?[billing.net_amount]:snapshot?.wallets.map(w=>w.available)||[]).map(formatBillingMoney);
-    if(billing?.net_credits!=null)values.push(billing.net_credits+' credits');
-    const captured=snapshot?.captured_at?new Date(snapshot.captured_at*1000):null;
-    const time=captured?.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
-    const prior=billing&&billing.current_period!==true?(billing.start?billing.start.slice(0,7)+' 账单':'上次账单'):'';
-    const state=row.refreshing?'正在刷新':status[row.status]||'';
-    const detail=[prior,state].filter(Boolean).join(' · ')||(snapshot?.available_for_api===false?'API 不可用':snapshot?.stale?'上次记录':time?time+' 更新':'');
-    const title=[billing?.start&&billing?.end?`${billing.start}–${billing.end}（不含）`:snapshot&&!billing?'可用余额':'',
-      captured?.toLocaleString('zh-CN'),snapshot?.delayed?'账务延迟':'',state].filter(Boolean).join(' · ');
-    return `<div class="provider-row"><div class="identity-copy"><strong>${esc(titles[row.provider]||row.provider)}</strong><small>${esc(row.account)}${row.provider==='moonshot'?(row.region==='cn'?' · 中国':' · 国际'):''}</small></div>
-      <div class="provider-value mono" title="${esc(title)}">${(values.length?values:['—']).map(value=>`<span>${esc(value)}</span>`).join(' · ')}<small>${esc(detail)}</small></div>
-      <div class="provider-actions">${control('provider-refresh','刷新',row.id,row.refreshing)}
-      ${manage?ui.providerConfirm===row.id?control('provider-unbind-confirm','确认解绑',row.id)+control('provider-unbind','取消',row.id):control('provider-unbind','解绑',row.id):''}</div></div>`;
+    const {values,detail,title}=providerQuota(row);
+    return `<div class="provider-row"><div class="identity-copy"><strong>${esc(accountPlatforms[row.provider]||row.provider)}</strong><small>${esc(row.account)}${row.provider==='moonshot'?(row.region==='cn'?' · 中国':' · 国际'):''}</small></div>
+      <div class="provider-value mono" title="${esc(title)}">${values.map(value=>`<span>${esc(value)}</span>`).join(' · ')}<small>${esc(detail)}</small></div>
+      <div class="provider-actions"><button type="button" class="control control--small" data-action="provider-refresh" data-email="${esc(row.id)}" ${row.refreshing?'disabled':''}>刷新</button></div></div>`;
   }).join('');
-  const form=manage&&ui.providerForm?`<form class="provider-form" id="provider-bind-form" autocomplete="off">
-    <label>厂商<select id="provider-choice" class="field" name="provider"><option value="deepseek">DeepSeek</option><option value="moonshot">Moonshot</option><option value="copilot">GitHub Copilot</option></select></label>
-    <label data-provider-region hidden>地区<select id="provider-region" class="field" name="region"><option value="cn">中国</option><option value="intl">国际</option></select></label>
-    <label><span data-provider-account>账号名称</span><input id="provider-account" class="field" name="account" maxlength="64" required></label>
-    <label><span data-provider-credential>API Key</span><input id="provider-credential" class="field" name="credential" type="password" maxlength="4096" autocomplete="off" required></label>
-    <button type="submit" class="control control--small primary">绑定</button></form>`:'';
-  return `<section class="usage-accounts provider-section"><div class="section-title"><h3>厂商账号</h3>${manage?control('provider-form',ui.providerForm?'取消':'绑定账号'):control('quota-overview','管理')}</div>
-    ${form}${list?`<div class="account-usage-list">${list}</div>`:''}</section>`;
+  return `<section class="usage-accounts provider-section"><div class="section-title"><h3>账单账号</h3><button type="button" class="control control--small" data-action="manage-provider" data-value="${esc(rows[0].provider)}">管理</button></div>
+    <div class="account-usage-list">${list}</div></section>`;
 };
 
 function formatBillingMoney(value) {

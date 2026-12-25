@@ -44,14 +44,16 @@ def check_focus_reasons(browser):
         page.keyboard.press('Escape')
         page.wait_for_function('focusCalls.at(-1)?.[3]===false')
         page.get_by_role('button', name='查看全部账号额度').click()
-        page.locator('[data-action=provider-form]').click()
+        page.locator('#sheet [data-action=add]').click()
+        page.get_by_role('radio', name='DeepSeek', exact=True).click()
         page.wait_for_function('focusCalls.at(-1)?.[4]===true')
         page.locator('#provider-account').focus()
         page.locator('#provider-account').blur()
         assert page.evaluate('focusCalls.at(-1)?.[4]===true')
         page.locator('#provider-account').focus()
-        page.locator('[data-action=provider-form]').click()
+        page.get_by_role('radio', name='Antigravity').click()
         page.wait_for_function('focusCalls.at(-1)?.[4]===false')
+        page.keyboard.press('Escape')
         page.keyboard.press('Escape')
         page.locator('#home [data-action=settings]').click()
         page.locator('#sheet [data-action=purchase-account]').click()
@@ -321,20 +323,19 @@ def check_full_refresh_and_switch(browser, theme, output):
         status = dock.locator('.status-notification .status-text')
         expect(status).to_have_text('正在保存当前账号凭据…')
         roster_scroll = page.locator('.quota-overview-list')
-        list_bottom, dock_top, last_account_bottom, providers_top = roster_scroll.evaluate('''list=>{
+        list_bottom, dock_top, last_account_bottom = roster_scroll.evaluate('''list=>{
           const dock=list.closest('.sheet').querySelector('.status-dock').getBoundingClientRect();
           const bottom=list.getBoundingClientRect().bottom;
           const last=list.querySelector('.quota-overview-row:last-of-type').getBoundingClientRect();
-          const providers=list.querySelector('.provider-section').getBoundingClientRect();
-          return [bottom,dock.top,last.bottom,providers.top];
+          return [bottom,dock.top,last.bottom];
         }''')
         assert last_account_bottom <= list_bottom < dock_top, (last_account_bottom, list_bottom, dock_top)
-        assert providers_top >= list_bottom, (providers_top, list_bottom)
+        expect(roster_scroll.locator('form, select, [data-action=provider-refresh]')).to_have_count(0)
         page.locator('#app').screenshot(path=output / f'accounts-switch-{theme}.png')
-        bind_provider = roster_scroll.get_by_role('button', name='绑定账号', exact=True)
-        bind_provider.scroll_into_view_if_needed()
-        assert bind_provider.evaluate('''button=>button.getBoundingClientRect().bottom<=
-          button.closest('.sheet').querySelector('.status-dock').getBoundingClientRect().top''')
+        last_source = roster_scroll.locator('.quota-source-row').last
+        last_source.scroll_into_view_if_needed()
+        assert last_source.evaluate('''row=>row.getBoundingClientRect().bottom<=
+          row.closest('.sheet').querySelector('.status-dock').getBoundingClientRect().top''')
         page.evaluate('''()=>{
           for(const text of stages.slice(3,-1))sendStage(text);
           sendStage(stages.at(-1),{active:false,tone:'success'});
