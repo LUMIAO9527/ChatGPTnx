@@ -540,15 +540,14 @@ fn export(
         ("components", components),
         ("quota_refresh", Json::Array(recent)),
     ]);
-    let path = store
-        .data_dir()
-        .join("diagnostics")
-        .join("chatgptnx-diagnostics.json");
+    let report_path = Path::new("diagnostics").join("chatgptnx-diagnostics.json");
+    let path = store.data_dir().join(&report_path);
     let report = value.to_pretty().ok()?;
     if atomic::atomic_replace(&path, report.as_bytes(), true).is_ok() {
         return Some(path);
     }
-    let fallback = store.root().join("chatgptnx-diagnostics.json");
+    // Private writes harden the immediate parent, so keep it below the program root.
+    let fallback = store.root().join(report_path);
     atomic::atomic_replace(&fallback, report.as_bytes(), true).ok()?;
     Some(fallback)
 }
@@ -660,6 +659,90 @@ fn network_report() -> Json {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    fn dacl_snapshot(path: &Path) -> (u32, Vec<u64>) {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null_mut;
+
+        const DACL_SECURITY_INFORMATION: u32 = 4;
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn GetFileSecurityW(
+                file: *const u16,
+                info: u32,
+                descriptor: *mut c_void,
+                length: u32,
+                needed: *mut u32,
+            ) -> i32;
+        }
+
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut needed = 0u32;
+        // SAFETY: the path is NUL-terminated and the null buffer queries the required size.
+        unsafe {
+            GetFileSecurityW(
+                wide.as_ptr(),
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                0,
+                &mut needed,
+            )
+        };
+        assert!(needed > 0);
+        let mut descriptor = vec![0u64; (needed as usize).div_ceil(8)];
+        // SAFETY: the aligned buffer has space for the requested DACL and descriptor flags.
+        let ok = unsafe {
+            GetFileSecurityW(
+                wide.as_ptr(),
+                DACL_SECURITY_INFORMATION,
+                descriptor.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+        (needed, descriptor)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn export_fallback_preserves_program_root_dacl() {
+        let root =
+            std::env::temp_dir().join(format!("nx-diag-fallback-{}", nx_vault::random_hex(12)));
+        fs::create_dir(&root).unwrap();
+        let store = Store::new(&root, root.join("codex")).unwrap();
+        store.ensure_layout().unwrap();
+        // A regular file at the primary directory forces the backup path.
+        let blocked = store.data_dir().join("diagnostics");
+        fs::write(&blocked, b"fixture").unwrap();
+        let before = dacl_snapshot(&root);
+        let exported = export(
+            &store,
+            42,
+            None,
+            &HashMap::new(),
+            Json::Object(Vec::new()),
+            || Json::Null,
+        );
+        let after = dacl_snapshot(&root);
+        let report = exported.as_ref().map(fs::read_to_string);
+        let primary = fs::read(&blocked).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert!(
+            before == after,
+            "fallback export changed the program root DACL"
+        );
+        assert_eq!(
+            exported,
+            Some(root.join("diagnostics").join("chatgptnx-diagnostics.json"))
+        );
+        assert_eq!(primary, b"fixture");
+        let report = Json::parse(&report.unwrap().unwrap()).unwrap();
+        assert_eq!(report.int_at("generated_at"), Some(42));
+    }
 
     #[cfg(windows)]
     #[test]
