@@ -227,7 +227,7 @@ button.control--embedded:focus-visible { outline-offset:-2px; }
 .support-note { text-align: center; }
 .support-full-code { display: block; width: 100%; height: auto; background: #fff; border-radius: var(--radius-compact); }
 .sheet-body.update-body { display: grid; grid-template-rows: minmax(0,1fr); padding: 0 var(--flow-edge); overflow: hidden; text-align: center; }
-.update-main { display: flex; flex-direction: column; gap: var(--space-10); padding-top: var(--space-10); min-height: 0; }
+.update-main { display: flex; flex-direction: column; gap: var(--space-8); padding-top: var(--space-10); min-height: 0; }
 .update-identity { display: flex; flex-direction: column; align-items: center; }
 .update-main > .update-identity { flex: none; }
 .update-identity > .update-mark { width: 40px; height: 40px; border-radius: 13px; flex-shrink: 0; }
@@ -238,14 +238,16 @@ button.control--embedded:focus-visible { outline-offset:-2px; }
 .update-version { font-size: 11px; line-height: 18px; color: var(--muted); margin-top: 2px; }
 .update-state { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; }
 .update-summary { flex: none; width: 100%; padding-inline: var(--space-6); }
-.update-message { font-size: var(--font-subtitle); line-height: 22px; font-weight: 650; letter-spacing: -.3px; }
-.update-state.is-current .update-message { color: var(--muted); font-size: var(--font-control); font-weight: 500; }
 .update-details { flex: 1; min-height: 0; width: 100%; display: flex; flex-direction: column; padding-inline: var(--space-6); }
-.update-description { height: 24px; margin-top: var(--space-4); display: flex; align-items: center; justify-content: center; line-height: 15px; overflow-wrap: anywhere; overflow: auto; }
-.update-body .update-github { --control-size:26px; flex-shrink:0; margin-top:8px; color:var(--muted); }
-.update-body :is(.update-github,.update-notes-toggle) { --control-radius:calc(var(--control-size) / 2); --control-font-size:var(--font-body); }
-.update-github .icon { color:var(--ink); }
-.update-github .icon:last-child { color:var(--muted); width:12px; height:12px; flex-basis:12px; }
+.update-description { display: flex; align-items: center; justify-content: center; overflow-wrap: anywhere; }
+.update-description.update-message { font-size:var(--font-control); line-height:18px; }
+.update-body .update-github {
+  --control-size:26px; --control-font-size:var(--font-body); --control-ink:var(--muted);
+  margin-top:var(--space-4); transition:color 160ms var(--ease);
+}
+.update-github::after { display:none; }
+.update-body .update-github:hover { --control-ink:var(--ink); }
+.update-github .icon:last-child { width:12px; height:12px; flex-basis:12px; }
 .sheet-foot.update-footer { position: relative; margin-top: 0; }
 .update-preserve {
   position: absolute; inset: 100% 0 auto; height: var(--flow-edge); display: grid; place-items: center;
@@ -256,7 +258,10 @@ button.control--embedded:focus-visible { outline-offset:-2px; }
 .update-progress:not([aria-valuenow]) > span { margin-inline: auto; }
 :root[data-motion="on"] .update-progress:not([aria-valuenow]) > span { animation: update-progress-slide 1.2s var(--ease) infinite alternate; }
 @keyframes update-progress-slide { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
-.update-body .update-notes-toggle { --control-size:24px; color:var(--muted); }
+.update-body .update-version-entry {
+  --control-size:24px; --control-radius:calc(var(--control-size) / 2);
+  --control-font-size:var(--font-body); --control-ink:var(--muted);
+}
 .update-notes-toggle .icon { transition:transform 160ms var(--ease); }
 .update-notes-toggle[aria-expanded="true"] .icon { transform: rotate(90deg); }
 .update-description, .update-context, .update-notes-body { color: var(--muted); font-size: var(--font-body); }

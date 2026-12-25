@@ -144,21 +144,23 @@ window.NXViews.update = c => {
   const showPreserve=['available','downloading','ready','installing'].includes(status);
   const label={checking:'正在检查…',downloading:u.cancelling?'正在取消…':Number.isFinite(u.progress)?`下载中 ${u.progress}%`:'正在下载…',installing:'正在重启…',ready:'重启并更新',available:'下载更新'}[status]||(status==='error'?'重试':'检查更新');
   const disabled=working||status==='ready'&&blocked||action==='download-update'&&u.installable===false;
-  const hasNotes=!!(u.available&&u.notes),notesOpen=hasNotes&&c.ui.disclosures.has('update-notes');
-  const stateTitle={idle:'检查是否有新版本',checking:'正在检查更新…',current:'已是最新版本',available:'发现可用更新',downloading:'正在下载更新…',ready:'更新已准备好',installing:'正在重启并更新…',error:'更新未完成'}[status]||'检查是否有新版本';
-  const updateError=status==='error'?window.NXNotifications.failure(u,
-    u.failure_stage==='check'?'检查更新失败，请重试':u.failure_stage==='download'?'下载更新失败，请重试':'更新失败'):'';
-  const description=status==='ready'&&blocked?'请完成登录、切号或任务接续后更新。':updateError|| (u.available?`版本 ${u.version}${u.installable===false?' · 内置更新仅适用于独立 EXE':status==='ready'?' · 已通过校验':''}`:'从 GitHub 获取最新正式版。');
-  const versionLabel=`版本 ${u.version||''}`;
-  const versionEntry=hasNotes?`<button id="update-notes-toggle" class="control control--large update-notes-toggle" data-action="toggle-update-notes" aria-controls="update-notes-body" aria-expanded="${notesOpen}" aria-label="${notesOpen?'收起':'查看'}${esc(versionLabel)}的更新说明">${esc(versionLabel)}${icon('chevron')}</button>`:esc(description);
-  const contextMessage=hasNotes?(updateError||(status==='ready'&&blocked?'请完成登录、切号或任务接续后更新。':u.installable===false?'内置更新仅适用于独立 EXE':status==='ready'?'已通过校验':'')):'';
+  const showVersion=!!u.version&&['available','downloading','ready'].includes(status);
+  const hasNotes=showVersion&&!!u.notes,notesOpen=hasNotes&&c.ui.disclosures.has('update-notes');
+  const message=status==='error'?window.NXNotifications.failure(u,
+    u.failure_stage==='check'?'检查更新失败，请重试':u.failure_stage==='download'?'下载更新失败，请重试':'更新失败'):
+    {checking:'正在检查更新…',current:'已是最新版本',available:'有新版本',downloading:'',ready:'更新已准备好',installing:'正在重启并更新…'}[status]??'检查是否有新版本';
+  const versionLabel=`新版本 ${esc(u.version)}`,versionClass='control control--large update-version-entry';
+  const versionEntry=hasNotes?`<button id="update-notes-toggle" class="${versionClass} update-notes-toggle" data-action="toggle-update-notes" aria-controls="update-notes-body" aria-expanded="${notesOpen}" aria-label="${notesOpen?'收起':'查看'}${versionLabel}的更新说明">${versionLabel}${icon('chevron')}</button>`:
+    `<span class="${versionClass}">${versionLabel}</span>`;
+  const contextMessage=status==='ready'?(blocked?'请完成登录、切号或任务接续后更新。':'已通过校验'):
+    status==='available'&&u.installable===false?'内置更新仅适用于独立 EXE':'';
   const currentVersion=esc(data.version||window.NX_CONFIG.version);
   return {title:'版本更新',cls:'update-body',
     body:`<div class="update-main"><section class="update-identity">${c.brandMark('update-mark')}<h3 class="update-brand">ChatGPTnx</h3>
-      <button class="control control--large update-github" data-action="open-github" title="github.com/luirai/ChatGPTnx" aria-label="打开 ChatGPTnx GitHub 项目，当前版本 v${currentVersion}">${icon('github')}<span>v${currentVersion}</span>${icon('external')}</button></section>
-      <section class="update-state update-release${status==='current'?' is-current':''}" data-disclosure="update-notes" aria-live="polite">
-      <div class="update-summary"><h3 class="update-message">${esc(stateTitle)}</h3>
-      <div id="update-description" class="update-description" ${status==='current'?'hidden':''}>${versionEntry}</div>
+      <button class="control update-github" data-action="open-github" title="github.com/luirai/ChatGPTnx" aria-label="打开 ChatGPTnx GitHub 项目，当前版本 v${currentVersion}">${icon('github')}<span>v${currentVersion}</span>${icon('external')}</button></section>
+      <section class="update-state update-release" data-disclosure="update-notes" aria-live="polite">
+      <div class="update-summary">
+      <div id="update-description" class="update-description${showVersion?'':' update-message'}" ${showVersion||message?'':'hidden'}>${showVersion?versionEntry:esc(message)}</div>
       <div class="update-tools" ${status==='downloading'||contextMessage?'':'hidden'}>
       <p id="update-context" class="update-context" aria-live="polite" ${contextMessage?'':'hidden'}>${esc(contextMessage||'')}</p>
       ${status==='downloading'?window.NXComponents.progressTrack(u.progress,{className:'update-progress',label:'更新下载进度'}):''}</div></div>

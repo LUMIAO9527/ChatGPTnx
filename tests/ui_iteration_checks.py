@@ -28,24 +28,26 @@ CASES = [
 ('demo/add-login-auto-save-roundtrip', 'open=add', r'''async()=>{
  document.querySelector('[data-action="start-add"]').click();await new Promise(r=>setTimeout(r,1100));NXDemo.simulate('login');await NXPreview.refresh();
  for(let attempt=0;attempt<10&&!document.querySelector('[data-action="finish-add-view"]');attempt++){await new Promise(r=>setTimeout(r,150));await NXPreview.refresh();}const done=document.querySelector('[data-action="finish-add-view"]');if(!done||document.querySelector('[data-action="start-add"]')||NXDemo.state().accounts.length!==6)return false;done.click();return NXPreview.info().page==='home';}'''),
-('update/project-capsule-and-transparent-status', 'open=update&scenario=update-available', r'''()=>{
- const github=document.querySelector('.update-identity [data-action="open-github"]'),state=document.querySelector('.update-state'),style=getComputedStyle(state);
+('update/project-link-and-single-release-capsule', 'open=update&scenario=update-available', r'''()=>{
+ const github=document.querySelector('.update-identity [data-action="open-github"]'),state=document.querySelector('.update-state'),style=getComputedStyle(state),link=getComputedStyle(github);
  return github?.textContent.trim()===`v${NX_CONFIG.version}`&&github.querySelectorAll('svg').length===2&&
-  !document.querySelector('.update-identity .update-version')&&style.backgroundColor==='rgba(0, 0, 0, 0)'&&style.boxShadow==='none'&&
-  state.querySelector('.update-message').textContent==='发现可用更新'&&state.querySelector('#update-notes-toggle').textContent.trim()===`版本 ${NXDemo.state().update.version}`;
+  github.getAttribute('aria-label').includes('GitHub')&&link.backgroundColor==='rgba(0, 0, 0, 0)'&&link.borderColor==='rgba(0, 0, 0, 0)'&&
+  style.backgroundColor==='rgba(0, 0, 0, 0)'&&style.boxShadow==='none'&&
+  !state.querySelector('.update-message')&&state.querySelector('#update-notes-toggle').textContent.trim()===`新版本 ${NXDemo.state().update.version}`;
 }'''),
 ('update/current-shows-only-one-status-line', 'open=update&scenario=update-current', r'''()=>{
  const state=document.querySelector('.update-state'),message=state.querySelector('.update-message');
- const line=message.getBoundingClientRect(),github=document.querySelector('.update-github').getBoundingClientRect();
- return state.innerText.trim()==='已是最新版本'&&getComputedStyle(message).color===getComputedStyle(document.querySelector('.update-description')).color&&
-  !document.querySelector('.update-preserve')&&
-  Math.abs(line.top-github.bottom-20)<.5&&
+ const line=message.getBoundingClientRect(),github=document.querySelector('.update-github');
+ return state.innerText.trim()==='已是最新版本'&&getComputedStyle(message).color===getComputedStyle(github).color&&
+  !document.querySelector('.update-preserve,.update-version-entry')&&
+  Math.abs(line.top-github.getBoundingClientRect().bottom-16)<.5&&
   document.querySelector('#update-primary').dataset.action==='check-update';
 }'''),
-('update/checking-omits-installation-copy', 'open=update&scenario=update-checking', r'''()=>document.querySelector('#update-primary').disabled&&!document.querySelector('.update-preserve')'''),
+('update/checking-shows-only-one-status-line', 'open=update&scenario=update-checking', r'''()=>document.querySelector('#update-primary').disabled&&
+  document.querySelector('.update-state').innerText.trim()==='正在检查更新…'&&!document.querySelector('.update-preserve,.update-version-entry')'''),
 ('update/anchored-spacing-and-shared-action-rail', 'open=update&scenario=update-available&appearance=dark&material=solid', r'''async()=>{
  const $=s=>document.querySelector(s),rect=s=>$(s).getBoundingClientRect(),near=(a,b)=>Math.abs(a-b)<.5;
- const mark=rect('.update-mark'),brand=rect('.update-brand'),github=rect('.update-github'),message=rect('.update-message');
+ const mark=rect('.update-mark'),brand=rect('.update-brand'),github=rect('.update-github');
  const version=rect('#update-notes-toggle'),head=rect('.sheet-head'),preserve=rect('.update-preserve');
  const update=rect('#update-primary'),style=getComputedStyle($('#update-primary'));
  const snapshot=(css,keys)=>keys.map(key=>css[key]).join('/');
@@ -53,7 +55,7 @@ CASES = [
  const loginKeys=['borderTopLeftRadius','fontSize','fontWeight','backgroundColor','color'];
  const updateStyle=snapshot(style,styleKeys),loginStyle=snapshot(style,loginKeys);
  if(!near(mark.top-head.bottom,20)||!near(mark.height,54)||!near(brand.top-mark.bottom,10)||
-    !near(github.top-brand.bottom,8)||!near(message.top-github.bottom,20)||!near(version.top-message.bottom,8)||
+    !near(github.top-brand.bottom,8)||!near(version.top-github.bottom,16)||
     !near(preserve.top,update.bottom)||!near(preserve.bottom,rect('#app').bottom)||
     !near(preserve.left+preserve.right,rect('#app').left+rect('#app').right)||
     getComputedStyle($('.update-preserve')).fontSize!=='10px')return false;
@@ -79,6 +81,7 @@ CASES = [
  for(let attempt=0;attempt<20&&!$('.update-cancel');attempt++)await new Promise(r=>setTimeout(r,15));
  const cancel=$('.update-cancel'),progress=$('.update-progress'),busy=$('#update-primary');
  if(!cancel||progress?.getAttribute('aria-valuenow')!=='50'||!busy.disabled||!busy.textContent.includes('50%')||
+    $('.update-message')||!near(rect('#update-notes-toggle').top-rect('.update-github').bottom,16)||
     !near(rect('.update-progress').top-rect('#update-notes-toggle').bottom,12)||
     !near(rect('.update-progress').width,216)||!near(rect('.update-progress').height,5)||
     !near(rect('.update-footer').top,footer.top)||!near(rect('.update-footer').bottom,footer.bottom)||
@@ -89,7 +92,8 @@ CASES = [
  cancel.click();
  await new Promise(r=>setTimeout(r,700));
  await NXPreview.refresh();
- return NXDemo.state().update.status==='error'&&$('#update-primary').dataset.action==='download-update'&&!$('.update-progress');
+ return NXDemo.state().update.status==='error'&&$('#update-primary').dataset.action==='download-update'&&
+   !!$('.update-message')?.textContent&&!$('.update-progress,.update-version-entry,.update-preserve');
 }'''),
 ('demo/message-validation-matches-product', '', r'''async()=>{const before=NXDemo.state().settings.resume_message;const r=await NXDemo.call('set_preferences',{resume_message:'x\ny'});return r.ok===false&&NXDemo.state().settings.resume_message===before;}'''),
 ]

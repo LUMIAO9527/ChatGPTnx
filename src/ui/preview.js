@@ -105,7 +105,7 @@
     if(updateState){
       const state=updateState.getBoundingClientRect(),summary=updateState.querySelector('.update-summary').getBoundingClientRect();
       const github=surface.querySelector('.update-github').getBoundingClientRect();
-      if(Math.abs(summary.top-github.bottom-20)>.5)problems.push('更新状态与品牌区间距不符');
+      if(Math.abs(summary.top-github.bottom-16)>.5)problems.push('更新状态与品牌区间距不符');
       if(notes&&!notes.hidden&&notes.getBoundingClientRect().bottom>state.bottom+.5)problems.push('更新说明超出状态区域');
       const preserve=surface.querySelector('.update-preserve');
       if(preserve){
@@ -152,7 +152,7 @@
       const notification=button.closest('.status-notification');
       const innerRadius=button.matches('.remote-config-link')?
         parseFloat(getComputedStyle(button.closest('article')).borderTopLeftRadius)-parseFloat(css.getPropertyValue('--connection-inset')):null;
-      const expected=innerRadius??(button.matches('.update-github,.update-notes-toggle')?height/2:button.matches('.remote-refresh-btn,.remote-address,.remote-qr-overlay-btn,.remote-decisions button')?
+      const expected=innerRadius??(button.matches('.update-notes-toggle')?height/2:button.matches('.remote-refresh-btn,.remote-address,.remote-qr-overlay-btn,.remote-decisions button')?
         height*.375:family==='action'||family==='switch'?height*.375:family==='joined'?0:family==='media'?12:family==='notification'?parseFloat(getComputedStyle(notification||button).height)*.375:button.matches('.section-link')?12:proportionalRow?height*.375:16);
       if(Math.abs(radius-expected)>.1)problems.push('控件圆角比例不一致：'+label);
       if(family==='action') {
