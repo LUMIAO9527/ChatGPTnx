@@ -226,8 +226,8 @@ button.control--embedded:focus-visible { outline-offset:-2px; }
 .support-note { color: var(--muted); font-size: var(--font-body); line-height: var(--line-normal); }
 .support-note { text-align: center; }
 .support-full-code { display: block; width: 100%; height: auto; background: #fff; border-radius: var(--radius-compact); }
-.sheet-body.update-body { display: grid; grid-template-rows: minmax(0,1fr) auto; padding: 0 var(--flow-edge); overflow: hidden; text-align: center; }
-.update-main { display: flex; flex-direction: column; padding-top: 26px; min-height: 0; }
+.sheet-body.update-body { display: grid; grid-template-rows: minmax(0,1fr); padding: 0 var(--flow-edge); overflow: hidden; text-align: center; }
+.update-main { display: flex; flex-direction: column; gap: var(--space-10); padding-top: var(--space-10); min-height: 0; }
 .update-identity { display: flex; flex-direction: column; align-items: center; }
 .update-main > .update-identity { flex: none; }
 .update-identity > .update-mark { width: 40px; height: 40px; border-radius: 13px; flex-shrink: 0; }
@@ -236,9 +236,7 @@ button.control--embedded:focus-visible { outline-offset:-2px; }
 .update-brand { font-size: 20px; font-weight: 650; letter-spacing: -.4px; line-height: 27px; margin-top: 9px; }
 .update-main .update-brand { margin-top: var(--space-5); }
 .update-version { font-size: 11px; line-height: 18px; color: var(--muted); margin-top: 2px; }
-.update-state { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: center; align-items: center; }
-/* The notes use the lower half of the state area without moving the summary. */
-.update-state::before { content:""; flex:1; }
+.update-state { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; }
 .update-summary { flex: none; width: 100%; padding-inline: var(--space-6); }
 .update-message { font-size: 14px; line-height: 22px; font-weight: 650; letter-spacing: -.3px; }
 .update-state.is-current .update-message { color: var(--muted); font-size: var(--font-control); font-weight: 500; }
@@ -248,10 +246,13 @@ button.control--embedded:focus-visible { outline-offset:-2px; }
 .update-body :is(.update-github,.update-notes-toggle) { --control-radius:calc(var(--control-size) / 2); }
 .update-github .icon { color:var(--ink); }
 .update-github .icon:last-child { color:var(--muted); width:12px; height:12px; flex-basis:12px; }
-.update-preserve { font-size: 10.5px; line-height: 17px; color: var(--muted); }
-.sheet-foot.update-footer { margin-top: 0; }
-.update-body:has(.update-preserve) + .update-footer { margin-top: var(--space-5); }
-.update-tools { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); margin-top: var(--space-5); }
+.sheet-foot.update-footer { position: relative; margin-top: 0; }
+.update-preserve {
+  position: absolute; inset: calc(100% + var(--space-3)) 0 auto; text-align: center;
+  font-size: var(--font-small); line-height: var(--space-6); color: var(--muted);
+}
+.update-cancel ~ .update-preserve { inset-inline-start: calc(50% + var(--space-2)); }
+.update-tools { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); margin-top: var(--space-6); }
 .update-progress { display: block; width: min(160px,100%); height: var(--space-2); accent-color: var(--action); }
 .update-progress[value] { appearance: none; border: 0; border-radius: var(--radius-pill); overflow: hidden; }
 .update-progress[value]::-webkit-progress-bar { background: color-mix(in srgb,var(--action) 22%,transparent); }

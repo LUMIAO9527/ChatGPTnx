@@ -162,10 +162,10 @@ window.NXViews.update = c => {
       <div class="update-tools" ${status==='downloading'||contextMessage?'':'hidden'}>
       <p id="update-context" class="update-context" aria-live="polite" ${contextMessage?'':'hidden'}>${esc(contextMessage||'')}</p>
       <progress class="update-progress" max="100" ${Number.isFinite(u.progress)?`value="${u.progress}"`:''} aria-label="更新下载进度" ${status==='downloading'?'':'hidden'}></progress></div></div>
-      <div class="update-details"><div id="update-notes-body" class="update-notes-body" tabindex="0" role="region" aria-label="更新内容" ${notesOpen?'':'hidden'}>${esc(u.notes||'')}</div></div></section></div>
-      ${showPreserve?'<p class="update-preserve">更新后保留账号与设置</p>':''}`,
+      <div class="update-details"><div id="update-notes-body" class="update-notes-body" tabindex="0" role="region" aria-label="更新内容" ${notesOpen?'':'hidden'}>${esc(u.notes||'')}</div></div></section></div>`,
     foot:`${status==='downloading'&&!u.cancelling?'<button class="control control--large secondary update-cancel" data-action="cancel-update-download">取消下载</button>':''}
-      <button id="update-primary" class="control control--large primary control--confirmation update-primary" data-action="${action}" aria-busy="${working}" aria-describedby="update-description update-context" ${disabled?'disabled':''}>${icon(!working&&action==='download-update'?'download':'refresh',working?'spinner':'')}<span>${esc(label)}</span></button>`,
+      <button id="update-primary" class="control control--large primary control--confirmation update-primary" data-action="${action}" aria-busy="${working}" aria-describedby="update-description update-context" ${disabled?'disabled':''}>${icon(!working&&action==='download-update'?'download':'refresh',working?'spinner':'')}<span>${esc(label)}</span></button>
+      ${showPreserve?'<p class="update-preserve">更新后保留账号与设置</p>':''}`,
     footClass:'update-footer'};
 };
 

@@ -37,10 +37,9 @@ CASES = [
 ('update/current-shows-only-one-status-line', 'open=update&scenario=update-current', r'''()=>{
  const state=document.querySelector('.update-state'),message=state.querySelector('.update-message');
  const line=message.getBoundingClientRect(),github=document.querySelector('.update-github').getBoundingClientRect();
- const primary=document.querySelector('#update-primary').getBoundingClientRect();
  return state.innerText.trim()==='已是最新版本'&&getComputedStyle(message).color===getComputedStyle(document.querySelector('.update-description')).color&&
   !document.querySelector('.update-preserve')&&
-  Math.abs(line.top-github.bottom-(primary.top-line.bottom))<.5&&
+  Math.abs(line.top-github.bottom-20)<.5&&
   document.querySelector('#update-primary').dataset.action==='check-update';
 }'''),
 ('update/checking-omits-installation-copy', 'open=update&scenario=update-checking', r'''()=>document.querySelector('#update-primary').disabled&&!document.querySelector('.update-preserve')'''),
@@ -53,10 +52,10 @@ CASES = [
  const styleKeys=['borderTopLeftRadius','paddingInlineStart','paddingInlineEnd','fontSize','fontWeight'];
  const loginKeys=['borderTopLeftRadius','fontSize','fontWeight','backgroundColor','color'];
  const updateStyle=snapshot(style,styleKeys),loginStyle=snapshot(style,loginKeys);
- if(!near(mark.top-head.bottom,26)||!near(mark.height,54)||!near(brand.top-mark.bottom,10)||
-    !near(github.top-brand.bottom,8)||!near(message.top-github.bottom,preserve.top-version.bottom)||
-    !near(version.top-message.bottom,8)||
-    !near(update.top-preserve.bottom,10))return false;
+ if(!near(mark.top-head.bottom,20)||!near(mark.height,54)||!near(brand.top-mark.bottom,10)||
+    !near(github.top-brand.bottom,8)||!near(message.top-github.bottom,20)||!near(version.top-message.bottom,8)||
+    !near(preserve.top-update.bottom,6)||!near(preserve.left+preserve.right,update.left+update.right)||
+    preserve.bottom>rect('#app').bottom)return false;
  await NXPreview.open(new URLSearchParams('open=add'));
  const add=rect('.login-footer'),addButton=rect('.login-browser-start'),addStyle=getComputedStyle($('.login-browser-start'));
  if(!near(update.left,add.left)||!near(update.right,add.right)||!near(update.top,addButton.top)||
@@ -69,17 +68,21 @@ CASES = [
  const positions=()=>['.update-identity','#update-notes-toggle','.update-primary','.update-state','.update-footer'].map(selector=>{const r=document.querySelector(selector).getBoundingClientRect();return [r.x,r.y,r.width,r.height];});
  const before=JSON.stringify(positions()),entry=document.querySelector('#update-notes-toggle');if(!entry||!entry.textContent.includes(NXDemo.state().update.version))return false;
  entry.click();await new Promise(r=>setTimeout(r,200));const notes=document.querySelector('#update-notes-body'),gap=notes.getBoundingClientRect().top-entry.getBoundingClientRect().bottom;
+ const textHeight=notes.clientHeight-parseFloat(getComputedStyle(notes).paddingTop);
  notes.scrollTop=notes.scrollHeight;
- return document.querySelector('#update-notes-toggle').getAttribute('aria-expanded')==='true'&&!notes.hidden&&notes.scrollHeight>notes.clientHeight&&notes.scrollTop+notes.clientHeight>=notes.scrollHeight-1&&JSON.stringify(positions())===before&&notes.closest('.update-release')===entry.closest('.update-release')&&gap>=0&&gap<=8&&getComputedStyle(notes).scrollbarWidth==='none';}'''),
+ return document.querySelector('#update-notes-toggle').getAttribute('aria-expanded')==='true'&&!notes.hidden&&textHeight>=6*parseFloat(getComputedStyle(notes).lineHeight)&&notes.scrollHeight>notes.clientHeight&&notes.scrollTop+notes.clientHeight>=notes.scrollHeight-1&&JSON.stringify(positions())===before&&notes.closest('.update-release')===entry.closest('.update-release')&&gap>=0&&gap<=8&&getComputedStyle(notes).scrollbarWidth==='none';}'''),
 ('update/download-progress-and-cancel-stay-on-the-action-rail', 'open=update&scenario=update-available', r'''async()=>{
  const $=s=>document.querySelector(s),rect=s=>$(s).getBoundingClientRect(),near=(a,b)=>Math.abs(a-b)<.5;
  const footer=rect('.update-footer'),primary=$('#update-primary');
  primary.click();
  for(let attempt=0;attempt<20&&!$('.update-cancel');attempt++)await new Promise(r=>setTimeout(r,15));
- const cancel=$('.update-cancel'),progress=$('.update-progress'),busy=$('#update-primary'),state=rect('.update-state'),summary=rect('.update-summary');
+ const cancel=$('.update-cancel'),progress=$('.update-progress'),busy=$('#update-primary');
  if(!cancel||progress.hidden||progress.value!==50||!busy.disabled||!busy.textContent.includes('50%')||
-    !near(summary.top-state.top,state.bottom-summary.bottom)||!near(rect('.update-footer').top,footer.top)||
-    !near(rect('.update-footer').bottom,footer.bottom)||!near(rect('.update-cancel').width,rect('#update-primary').width))return false;
+    !near(rect('.update-progress').top-rect('#update-notes-toggle').bottom,12)||
+    !near(rect('.update-footer').top,footer.top)||!near(rect('.update-footer').bottom,footer.bottom)||
+    !near(rect('.update-cancel').width,rect('#update-primary').width)||
+    !near(rect('.update-preserve').top-rect('#update-primary').bottom,6)||
+    !near(rect('.update-preserve').left+rect('.update-preserve').right,rect('#update-primary').left+rect('#update-primary').right))return false;
  cancel.click();
  await new Promise(r=>setTimeout(r,700));
  await NXPreview.refresh();

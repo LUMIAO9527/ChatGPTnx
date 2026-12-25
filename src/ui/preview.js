@@ -104,7 +104,8 @@
     const updateState=surface?.querySelector('.update-state');
     if(updateState){
       const state=updateState.getBoundingClientRect(),summary=updateState.querySelector('.update-summary').getBoundingClientRect();
-      if(Math.abs(summary.top-state.top-(state.bottom-summary.bottom))>.5)problems.push('更新状态上下留白不对称');
+      const github=surface.querySelector('.update-github').getBoundingClientRect();
+      if(Math.abs(summary.top-github.bottom-20)>.5)problems.push('更新状态与品牌区间距不符');
       if(notes&&!notes.hidden&&notes.getBoundingClientRect().bottom>state.bottom+.5)problems.push('更新说明超出状态区域');
     }
     const footer=surface?.querySelector(':scope > :is(.onboarding-foot,.sheet-foot)');
