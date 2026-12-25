@@ -122,11 +122,11 @@ class Rescan(unittest.TestCase):
             self.assertEqual(response.json()['authorization'], 'ended')
         self.assertIn('Max-Age=0', response.header_value('set-cookie') or '')
         self.assertNotIn(old['name'] + '=', pair.value.header_value('cookie') or '')
-        page.wait_for_selector('#link.live')
+        page.wait_for_selector('#link.live', state='attached')
         self.assertEqual(page.url, new)
         self.assertNotEqual(context.cookies()[0]['value'], old['value'])
         page.reload()
-        page.wait_for_selector('#link.live')
+        page.wait_for_selector('#link.live', state='attached')
 
     def test_direct_revoked_device_can_scan_again(self):
         page = self.browser()
@@ -134,7 +134,7 @@ class Rescan(unittest.TestCase):
         base = event('origin') + '/'
         ticket = event('ticket')
         page.goto(base + '#pair=' + ticket)
-        page.wait_for_selector('#link.live')
+        page.wait_for_selector('#link.live', state='attached')
         cookie, = page.context.cookies()
         self.assertTrue(cookie['httpOnly'])
         page.goto('about:blank')
@@ -146,7 +146,7 @@ class Rescan(unittest.TestCase):
         event = self.host('browser_direct_host')
         base = event('origin') + '/'
         page.goto(base + '#pair=' + event('ticket'))
-        page.wait_for_selector('#link.live')
+        page.wait_for_selector('#link.live', state='attached')
         old, = page.context.cookies()
         page.evaluate('window.sameDocument = true')
         self.signal_rescan()
@@ -169,7 +169,7 @@ class Rescan(unittest.TestCase):
         self.assertEqual(attempts, [True])
         self.assertTrue(page.evaluate("(ticket) => location.hash === '#pair=' + ticket", replacement))
         page.get_by_role('button', name='重试').click()
-        page.wait_for_selector('#link.live')
+        page.wait_for_selector('#link.live', state='attached')
         self.assertEqual(attempts, [True, True])
         self.assertTrue(page.evaluate('window.sameDocument'))
         self.assertEqual(page.url, base)
@@ -212,7 +212,7 @@ class Rescan(unittest.TestCase):
         old_path = f'/h/{host}/{encode(bytes([31]) * 16)}/'
         new = f'{origin}/h/{host}/{encode(bytes([32]) * 16)}/'
         page.goto(origin + old_path + '#pair=' + ticket + '&k=' + encode(bytes([42]) * 32))
-        page.wait_for_selector('#link.live')
+        page.wait_for_selector('#link.live', state='attached')
         cookie, = page.context.cookies()
         self.assertTrue(cookie['httpOnly'] and cookie['secure'])
         if reason == 'revoked':
@@ -235,7 +235,7 @@ class Rescan(unittest.TestCase):
                 page.goto(scan, wait_until='commit')
             self.assertEqual(probe.value.status, 200)
             page.wait_for_url(origin + old_path)
-            page.wait_for_selector('#link.live')
+            page.wait_for_selector('#link.live', state='attached')
             self.assertEqual(page.context.cookies()[0]['value'], cookie['value'])
             self.assertEqual(pairs, [])
             return

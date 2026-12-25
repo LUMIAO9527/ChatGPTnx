@@ -1,5 +1,6 @@
 """Phone remote layout contracts, reviewed asset pin and offline page sync."""
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -90,24 +91,31 @@ class MobileAssetTests(unittest.TestCase):
 
     def test_mobile_page_keeps_remote_workspace_contract(self):
         html = (ROOT / 'src/ui/remote-mobile/index.html').read_text(encoding='utf-8')
-        for control in ('refresh', 'control', 'home', 'view', 'work', 'stage',
-                        'pad', 'pointer', 'hint', 'trackpad', 'kbdSheet',
-                        'overlaySheet', 'filmstripTray', 'hubShell', 'consoleShell', 'anchorDrag', 'anchorScroll', 'link', 'bar', 'pick', 'mode', 'shortcuts', 'voice', 'keyboard', 'full',
-                        'end', 'choices', 'notice', 'panel'):
-            self.assertIn(f'id="{control}"', html)
+        for control in ('refresh', 'control', 'home', 'work', 'stage', 'pad', 'pointer', 'hint',
+                        'trackpad', 'kbdSheet', 'overlaySheet', 'filmstripTray', 'accountSheet',
+                        'anchorDrag', 'anchorScroll', 'link', 'bar', 'pick', 'scan', 'split',
+                        'shortcuts', 'voice', 'keyboard', 'full', 'choices', 'notice', 'panel',
+                        'windowSearch', 'addShortcut', 'fileSheet', 'candidateBar', 'keyRows'):
+            self.assertEqual(html.count(f'id="{control}"'), 1, control)
         for token in ('__NXV__', '__SRI_tokens.css__', '__SRI_mobile.css__', '__SRI_app.js__'):
             self.assertIn(token, html)
-        order = ['pick', 'work', 'stage', 'trackpad', 'bar', 'keyboard', 'touchMode', 'shortcuts', 'files', 'more', 'filmstripTray']
+        order = ['keyboard', 'pick', 'work', 'stage', 'bar', 'trackpad', 'quickBar', 'viewBar', 'filmstripTray']
         positions = [html.index(f'id="{name}"') for name in order]
         self.assertEqual(positions, sorted(positions))
-        self.assertIn('id="shortcutSheet"', html)
-        self.assertIn('id="addShortcut"', html)
+        self.assertGreater(html.index('id="qualityPreset"'), html.index('id="overlaySheet"'))
         self.assertEqual(html.count('<canvas'), 1)
-        self.assertEqual(html.count('<video'), 1)
-        self.assertIn('id="candidateBar"',html)
-        self.assertIn('id="keyRows"',html)
-        for removed in ('draftInput','btn-draft-fill','btn-draft-send','<textarea','wheelStrip','pillDrag','pillScroll'):
-            self.assertNotIn(removed,html)
+        self.assertEqual(html.count('<video'), 2)
+        self.assertIn('>激活并接管</button>', html)
+        for removed in ('draftInput', 'btn-draft-fill', 'btn-draft-send', '<textarea', 'wheelStrip',
+                        'pillDrag', 'pillScroll', 'hubShell', 'consoleShell', 'dock-btn', 'stageTarget'):
+            self.assertNotIn(removed, html)
+
+    def test_mobile_reuses_the_exact_desktop_brand(self):
+        html = (ROOT / 'src/ui/remote-mobile/index.html').read_text(encoding='utf-8')
+        official = (ROOT / 'src/assets/nx-mark.svg').read_text(encoding='utf-8').strip()
+        mobile = re.search(r'<svg id="nx-brand".*?</svg>', html, re.S).group()
+        self.assertEqual(mobile.replace(' id="nx-brand"', ''), official)
+        self.assertIn('<use href="#nx-brand"/>', html)
 
     def test_connected_ui_has_no_manual_control_resume(self):
         source = ROOT / 'src/ui/remote-mobile'
@@ -122,9 +130,8 @@ class MobileAssetTests(unittest.TestCase):
                       'env(safe-area-inset-bottom)', 'env(safe-area-inset-left)'):
             self.assertIn(token, css)
         for token in ('button:enabled:active', 'prefers-reduced-motion',
-                      '#screen:is(:fullscreen, .immersive)', '--tap: 44px',
-                      '--radius-in-card: calc(var(--radius-card) - var(--sp-3))',
-                      '--radius-in-sheet: calc(var(--radius-sheet) - var(--sp-4))',
+                      '#screen:is(:fullscreen,.immersive)', '--tap: 44px',
+                      '--radius-sheet: 28px', 'backdrop-filter: blur(28px)', 'radial-gradient(',
                       '--bg-canvas', '--surface-card', '--border-subtle',
                       '.drag-on #anchorDrag', 'data-appearance="dark"'):
             self.assertIn(token, css)

@@ -86,8 +86,8 @@ def main():
         listing = {'type': 'list', 'status': status, 'supported': True, 'mediaSessions': True, 'windows': [
             {'id': char, 'kind': 'window', 'label': char, 'control': True} for char in ('a', 'b')]}
         page.evaluate('deliver', {**listing, 'windows': [], 'note': 'unknown'})
-        page.locator('#view').evaluate('button => button.click()')
         page.evaluate('deliver', listing)
+        page.locator('#pick').tap()
         page.locator('#choices [data-target=a]').tap()
         page.wait_for_function('() => !!window.hello')
         hello = page.evaluate('hello')
@@ -112,7 +112,9 @@ def main():
             deliver({...claim,type:'acquired',state:'CONTROLLING',revision:1,leaseId:'fixture',inputAck:'lease-v1'});
         }''')
         expect(page.locator('#qualityStatus')).to_be_visible()
+        page.locator('#more').tap()
         page.locator('#qualityPreset').select_option('hd')
+        page.locator('#overlaySheet [data-close]').tap()
         page.locator('#touchMode').tap()
         expect(page.locator('#overlaySheet')).to_be_hidden()
         box = page.locator('#pad').bounding_box()

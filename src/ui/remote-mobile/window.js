@@ -6,7 +6,7 @@ import {keyboard} from './keyboard.js?v=__NXV__';
 const $=s=>document.querySelector(s);
 import {viewport,tools} from './viewport.js?v=__NXV__';
 import {playback} from './rtc.js?v=__NXV__';
-import {relay,directLabel} from './relay.js?v=__NXV__';
+import {relay} from './relay.js?v=__NXV__';
 import {frameFragments,fragmentsProtocol,physicalPicture} from './media.js?v=__NXV__';
 
 const protocol='annexb-v1',frameBinding='protection-v1';
@@ -124,7 +124,7 @@ export function annexPlayer(ack,valid,draw,offer){
 
 export function windows(socket,command,note,requestWindows,reconnectControl,upload){
   mountIcons();
-  let acquireTimeouts=0,viewOnly=false,routeName='',draftSession='';
+  let acquireTimeouts=0,viewOnly=false,draftSession='';
   const page=$('#screen'),canvas=$('#plane canvas'),stop=$('#control'),refresh=$('#refresh');
   const picture=physicalPicture(canvas),preset=$('#qualityPreset'),qualityStatus=$('#qualityStatus');
   let viewportRevision=0,viewportKey,viewportReport,viewportTimer,fragments,hdPicture=false;
@@ -152,12 +152,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     clearTimeout(reconnectTimer);recoverTarget='';failures=0;stableSince=0;
   }
   let suspended=false,selected='',caps={},privateMode=false,permitted=false;
-  const video=$('video'),catalog=directory(select,refresh),receipts=new Map();
+  const video=$('video'),catalog=directory(select),receipts=new Map();
   function badge(){
-    const text=privateMode?'隐私遮罩':masked?'隐私遮罩':frame?.depth?'文件对话框':permitted?'操控中':'仅观看';
-    const link=directLabel()||routeName;
-    $('#stageStatus').textContent=restoring?'重新连接中':link?text+' · '+link:text;
-    $('.stage-link .dot').classList.toggle('ok',permitted);
+    syncCapsules();
     $('#releaseControl').hidden=!lease;
     $('#stagePaste').disabled=!canType();
   }
@@ -199,10 +196,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     unknown:'正在读取电脑窗口…'};
   function listHint(text){
     $('#hint').textContent=text;
-    $('#stateCard').hidden=!!choices.length;
     $('#stateText').textContent=text;
     $('#retry').hidden=true;
     refresh.hidden=false;
+    $('#stateCard').hidden=!!choices.length||!text||text==='请选择窗口';
 
     refresh.classList.toggle('spin',refresh.hasAttribute('aria-busy'));
   }
@@ -289,7 +286,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   let screenLease;
   const keyboardUI=keyboard(send,canType,note);
   const shortcutUI=shortcuts(keyboardUI.runShortcut),fileUI=files(upload);
-  const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged),reset=view.reset;
+  const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged,()=>caps.horizontalWheel===true),reset=view.reset;
   preset.onchange=()=>viewportChanged(view.geometry());
   const {close}=tools(()=>view.cancel(),catalog.film,keyboardUI);
   $('#stagePaste').onclick=()=>{close(true);keyboardUI.paste()};
@@ -303,7 +300,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     else player.send({type:'release',leaseId:current,windowId:active,epoch:frame.epoch});
     setLease(null);
     attempt={epoch:frame.epoch,generation:frame.generation,frameId:frame.frameId};
-    retryFocus.hidden=false;
+    setTakeover(true,'仅观看');
   };
   function enableInput(enabled){
     permitted=enabled=enabled&&!selection&&!privateMode&&!suspended;
@@ -372,13 +369,20 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       (!bound||(meta.frameBinding===frameBinding&&Number.isSafeInteger(meta.frameId)&&meta.frameId>0&&
         Number.isSafeInteger(meta.protection)&&meta.protection>=0&&(!control||control.protection===meta.protection)));
   }
-  let recoveryView=false,focusNotice='';
-  function clearFocusNotice(){
-    if(focusNotice&&$('#notice').textContent===focusNotice)note('');
-    focusNotice='';
-    retryFocus.hidden=true;
-  }
+  let recoveryView=false,takeoverStatus='';
   const retryFocus=$('#retryFocus');
+  function syncCapsules(){
+    const status=$('#stageStatus');
+    status.textContent=restoring?'重新连接中':privateMode||masked?'隐私遮罩':takeoverStatus||'仅观看';
+    $('#viewBar').hidden=!active||permitted;
+    $('#quickBar').hidden=!permitted;
+  }
+  function setTakeover(visible,text=''){
+    retryFocus.hidden=!visible;
+    takeoverStatus=text;
+    syncCapsules();
+  }
+  function clearFocusNotice(){setTakeover(false)}
   // Retain the original attempt identity until pointer release. A delayed
   // compatibility click must never acquire a different window.
   let retryPress;
@@ -430,7 +434,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const automatic=versioned?!explicit:recoveryView||resume||m?.confirm||proof.confirm||attempt?.retry;
     const evidence=target||bound?{protection:proof.protection,frameId:proof.frameId}:{};
     attempt={epoch:proof.epoch,targetId:proof.targetId,generation,frameId:proof.frameId,retry:false,claimId:++claimSerial};
-    retryFocus.hidden=true;
+    setTakeover(false);
     requested=true;
     if(!target&&bound){
       const sent=attempt,socket=frames;
@@ -527,7 +531,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     clearInterval(framePing);clearTimeout(selectionTimer);selection=null;
     protectedMedia=restoring=releasing=false;
     close();view.remember();
-    if(!switching){selected='';viewOnly=false;$('#quickBar').hidden=true;$('#shortcuts').setAttribute('aria-expanded','false');privateMode=false;$('#privacyCurtain').classList.add('hidden')}
+    if(!switching){selected='';viewOnly=false;privateMode=false;$('#privacyCurtain').classList.add('hidden')}
     if(disconnected){catalog.clear();choices=[]}
     annex?.reset();annex=null;
     player.close();rtcLive=false;page.classList.remove('immersive','choosing');
@@ -610,6 +614,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function updateCatalog(){
     keyboardUI.targetDraft(selected,draftSession);
     catalog.update(choices,selected,selected===active?activeTitle:undefined);
+    syncCapsules();
   }
   function commitSelection(binding){
     selection=null;clearTimeout(selectionTimer);
@@ -844,7 +849,6 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     open();
   }
   refresh.onclick=requestList;
-  $('#end').onclick=()=>{selected='';leave();listHint('请选择窗口')};
   stop.onclick=()=>{selected='';leave();listHint('请选择窗口')};
   setLease(null);
   function correct(m){
@@ -872,7 +876,6 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     catalog.bind(session);fileUI.bind(session);
     draftSession=session.csrf;
     keyboardUI.targetDraft(selected,draftSession);
-    routeName={relay:'云中继',tailscale:'私网',wifi:'局域网'}[session.route]||'';
     caps=session.capabilities||{};capabilities();badge();
   },suspend(value){
     suspended=value;
@@ -925,9 +928,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       setLease(null);attempt=control=null;recoveryView=true;
       if(m.inputPaused==='focus_lost'&&frame){
         attempt={epoch:frame.epoch,generation:frame.generation,frameId:frame.frameId,retry:false};
-        retryFocus.hidden=false;
-        focusNotice='电脑已切换窗口，暂时仅查看';
-        note(focusNotice);
+        setTakeover(true,'窗口在后台 · 仅观看');
       }
     }
     if(versioned&&['acquired','released','focus','rtc-v1'].includes(m.type)&&m.media_epoch===undefined)return;
@@ -950,9 +951,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
           attempt.retry=true;recoveryView=true;
           return;
         }
-        retryFocus.hidden=false;
-        focusNotice=m.error==='stale_frame'?'画面延迟，暂时仅查看':'窗口未激活，暂时仅查看';
-        note(focusNotice);
+        setTakeover(true,'窗口在后台 · 仅观看');
       }
       return;
     }
@@ -967,9 +966,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       setLease(null);
       control={...m,confirm:false};
       attempt={epoch:m.epoch,generation:m.generation,frameId:frame.frameId,retry:false};
-      retryFocus.hidden=false;
-      focusNotice='电脑已切换窗口，暂时仅查看';
-      note(focusNotice);
+      setTakeover(true,'窗口在后台 · 仅观看');
       return;
     }
     if(['ack','rejected','obscured'].includes(m.type)&&receipts.has(m.seq)){

@@ -5,13 +5,13 @@
 <body>
 <!-- nx-startup -->
 <style>
-#startup{box-sizing:border-box;position:fixed;z-index:10000;inset:0;overflow:auto;padding:24px;padding:calc(24px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left));background:#f3f5f8;color:#162132;font:16px/1.55 system-ui,sans-serif}
+#startup{box-sizing:border-box;position:fixed;z-index:10000;inset:0;overflow:auto;padding:24px;padding:calc(24px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left));background:#F8F8F9;color:#111215;font:16px/1.55 system-ui,sans-serif}
 #startup[hidden],#screen[hidden]{display:none!important}
-#startup section{max-width:360px;margin:8vh auto;padding:24px;background:#fff;border:1px solid #cbd4df;border-radius:18px}
+#startup section{max-width:360px;margin:8vh auto;padding:24px;background:#fff;border:1px solid #dedee1;border-radius:18px}
 #startup h1{margin:12px 0;font-size:24px}
-#startup button{min-height:44px;padding:8px 20px;border:0;border-radius:10px;background:#174d89;color:#fff;font:inherit;cursor:pointer}
+#startup button{min-height:44px;padding:8px 20px;border:0;border-radius:10px;background:#111215;color:#fff;font:inherit;cursor:pointer}
 #startup small{display:block;margin-top:12px;overflow-wrap:anywhere}
-@media(prefers-color-scheme:dark){#startup{background:#111820;color:#edf3fb}#startup section{background:#1a2531;border-color:#485769}#startup button{background:#8dc2ff;color:#102438}}
+@media(prefers-color-scheme:dark){#startup{background:#0E0F12;color:#F5F6F8}#startup section{background:#181A1F;border-color:#34363b}#startup button{background:#F5F6F8;color:#111215}}
 </style>
 <div id="startup" data-build="__NXV__" data-state="boot">
   <section>
@@ -92,46 +92,25 @@
 <!-- /nx-startup -->
 <link rel="stylesheet" href="./tokens.css?v=__NXV__" integrity="sha256-__SRI_tokens.css__"><link rel="stylesheet" href="./mobile.css?v=__NXV__" integrity="sha256-__SRI_mobile.css__">
 <main id="screen" hidden>
-  <section class="shell" id="hubShell">
-    <header class="hub-head">
-      <button id="view" class="icon-button" aria-label="返回总览" hidden><i data-icon="back"></i></button>
-      <div class="hub-brand">
-        <span class="brand-mark" aria-hidden="true">Nx</span>
-        <div class="brand-copy">
-          <div class="device-title-row"><strong>ChatGPTnx</strong></div>
-          <span id="link"><span class="dot"></span><span>连接中</span></span>
-        </div>
-      </div>
-      <strong id="consoleTitle" hidden>账号</strong>
-      <button id="refresh" class="icon-button" aria-label="刷新窗口" hidden><i data-icon="refresh"></i></button>
-      <button id="home" class="icon-button" aria-label="账号"><i data-icon="account"></i></button>
-      <button id="theme" class="icon-button" aria-label="切换主题"><i data-icon="theme"></i></button>
-    </header>
-    <div id="stateCard" class="card" role="status"><span id="stateText">正在连接电脑…</span><button id="retry" class="btn-soft" hidden>重试</button></div>
-    <div class="hub-scroll" id="viewHubHome">
-      <div id="choices">
-        <div class="section-heading"><h2 id="hubTitle">电脑</h2><span id="permission" class="tag" hidden></span></div>
-        <div id="resumeCard" class="card resume-card" hidden></div>
-        <div id="switchList"></div>
-      </div>
-      <div id="primary"></div>
-    </div>
-    <div class="hub-scroll hidden" id="panel"></div>
-  </section>
-
-  <section class="console-shell hidden" id="consoleShell">
+  <div class="workspace">
     <header class="c-top">
-      <button id="end" class="icon-button" aria-label="返回总览"><i data-icon="back"></i></button>
-      <button id="stageTarget" class="c-target" aria-controls="filmstripTray">
-        <strong id="cTargetName"></strong><span class="stage-link"><span class="dot"></span><span id="stageStatus">仅观看</span></span>
-      </button>
-      <div class="quality-control">
-        <select id="qualityPreset" aria-label="画质"><option value="auto">自动</option><option value="hd">清晰</option><option value="smooth">流畅</option></select>
-        <i data-icon="down"></i>
+      <div class="top-row">
+        <div class="brand-mark"><svg id="nx-brand" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+  <rect width="32" height="32" rx="10" fill="#171717"/>
+  <g stroke="#ffffff" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M6.5 22V14.2a4.8 4.8 0 0 1 9.6 0V22M20 13.6l6.4 6.4m0-6.4L20 20"/>
+  </g>
+</svg><strong>ChatGPTnx</strong></div>
+        <button id="keyboard" class="icon-button" aria-label="键盘" aria-expanded="false" aria-controls="kbdSheet"><i data-icon="keyboard"></i></button>
+        <button id="scan" class="icon-button" data-open="pairSheet" aria-label="扫码重连或配对" aria-expanded="false" aria-controls="pairSheet"><i data-icon="scan"></i></button>
+        <button id="more" class="icon-button" data-open="overlaySheet" aria-label="设置" aria-expanded="false" aria-controls="overlaySheet"><i data-icon="settings"></i></button>
       </div>
-      <button id="pick" class="icon-button" aria-label="选择窗口" aria-controls="filmstripTray" aria-expanded="false"><i data-icon="window"></i></button>
+      <div class="target-row">
+        <button id="pick" class="target-pill" aria-label="选择窗口" aria-controls="filmstripTray" aria-expanded="false"><i data-icon="window"></i><strong id="cTargetName">选择窗口</strong><i data-icon="updown"></i></button>
+        <button id="home" class="target-pill" data-open="accountSheet" aria-label="电脑与账号接力" aria-expanded="false" aria-controls="accountSheet"><i data-icon="desktop"></i><strong id="computerName">电脑</strong><span id="currentQuota" hidden></span><span class="dot" aria-hidden="true"></span><i data-icon="down"></i></button>
+      </div>
     </header>
-    <div class="c-main" id="work">
+    <div id="work" class="c-main">
       <div class="stage" id="stage">
         <div id="plane">
           <div id="videoStage"><canvas hidden></canvas><video playsinline muted autoplay hidden></video></div>
@@ -142,9 +121,17 @@
         <small id="qualityStatus" role="status" hidden>静帧模式</small>
         <button class="privacy-curtain hidden" id="privacyCurtain"><i data-icon="privacy"></i>恢复画面</button>
       </div>
+      <div id="stateCard" role="status" hidden><span id="stateText"></span><button id="retry" class="btn-soft" hidden>重试</button></div>
+      <nav id="bar" aria-label="画面工具">
+        <button class="icon-button" id="files" data-open="fileSheet" aria-label="发送文件到电脑" aria-controls="fileSheet" aria-expanded="false"><i data-icon="fileAdd"></i></button>
+        <button class="icon-button" id="full" aria-label="全屏"><i data-icon="full"></i></button>
+        <div id="split" role="separator" tabindex="0" aria-label="调整画面与触控板大小" aria-orientation="horizontal" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"></div>
+        <button class="icon-button" id="touchMode" aria-label="切换直触与触控板" aria-pressed="false"><i data-icon="trackpad"></i></button>
+        <button class="icon-button" id="shortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-expanded="false" aria-label="管理快捷键"><i data-icon="shortcuts"></i></button>
+      </nav>
       <div class="pad-field" id="trackpad" role="group" aria-label="触控板，轻点单击，滑动移动，双指滚动">
+        <svg class="watermark" viewBox="0 0 32 32" aria-hidden="true"><use href="#nx-brand"/></svg>
         <button class="micro-anchor-hit" id="anchorDrag" aria-label="按住拖动"><i data-icon="touch"></i></button>
-        <span class="pad-label">触控板</span>
         <button class="micro-anchor-hit" id="anchorScroll" aria-label="滑动滚动"><i data-icon="list"></i></button>
       </div>
       <div id="kbdSheet" class="kbd-sheet" inert>
@@ -163,22 +150,78 @@
       <span id="inputUpdate" role="status" hidden>直输停用，请更新电脑端</span>
       <div id="quickBar" class="quick-bar" hidden>
         <div class="quick-rail"><div id="keys" aria-label="快捷键"></div></div>
-        <button class="icon-button" id="manageShortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-label="管理快捷键"><i data-icon="edit"></i></button>
+        <button class="icon-button" id="manageShortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-expanded="false" aria-label="添加快捷键"><i data-icon="add"></i></button>
       </div>
-      <nav id="bar" aria-label="远控工具">
-        <button class="dock-btn" id="keyboard" aria-label="键盘" aria-expanded="false" aria-controls="kbdSheet"><i data-icon="keyboard"></i><span>键盘</span></button>
-        <button class="dock-btn" id="touchMode" aria-label="切换触控模式" aria-pressed="false"><i data-icon="trackpad"></i><span>触控板</span></button>
-        <button class="dock-btn" id="shortcuts" aria-expanded="false" aria-controls="quickBar"><i data-icon="shortcuts"></i><span>快捷键</span></button>
-        <button class="dock-btn" id="files" aria-controls="fileSheet" aria-expanded="false"><i data-icon="file"></i><span>文件</span></button>
-        <button class="dock-btn" id="more" aria-controls="overlaySheet" aria-expanded="false"><i data-icon="more"></i><span>更多</span></button>
-      </nav>
+      <div id="viewBar" class="quick-bar" hidden><span id="stageStatus" role="status">仅观看</span><button class="btn-brand" id="retryFocus" hidden>激活并接管</button></div>
     </div>
-    <div class="sheet-backdrop" hidden></div>
-    <section class="overlay-sheet hidden" id="filmstripTray" role="dialog" aria-modal="true" aria-labelledby="windowsTitle">
-      <div class="sh-handle"></div>
-      <header class="sh-head"><h2 id="windowsTitle">选择窗口</h2><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
-      <div class="sh-body filmstrip-rail"></div>
-    </section>
+  </div>
+  <div class="sheet-backdrop" hidden></div>
+  <section class="overlay-sheet hidden" id="filmstripTray" role="dialog" aria-modal="true" aria-labelledby="windowsTitle">
+    <div class="sh-handle"></div>
+    <header class="sh-head"><h2 id="windowsTitle">选择窗口</h2><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
+    <div class="card window-actions">
+      <button id="mainDisplay"><i data-icon="desktop"></i>查看整块主屏幕</button>
+      <button id="refresh"><i data-icon="refresh"></i><span>刷新窗口列表</span></button>
+    </div>
+    <div class="sh-body" id="choices"></div>
+    <label class="search-field"><i data-icon="search"></i><input id="windowSearch" type="search" aria-label="搜索窗口" placeholder="应用或窗口标题"></label>
+  </section>
+  <section class="overlay-sheet hidden" id="accountSheet" role="dialog" aria-modal="true" aria-labelledby="accountTitle">
+    <div class="sh-handle"></div>
+    <header class="sh-head"><h2 id="accountTitle">电脑与账号接力</h2><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
+    <div class="sh-body sheet-content">
+      <div class="card connection-line"><i data-icon="desktop"></i><strong id="hubTitle">电脑</strong><span id="link"><span class="dot"></span><span>连接中</span></span><small id="permission" hidden></small></div>
+      <div id="panel"></div>
+    </div>
+  </section>
+  <section class="overlay-sheet hidden" id="overlaySheet" role="dialog" aria-modal="true" aria-labelledby="optionsTitle">
+    <div class="sh-handle"></div>
+    <header class="sh-head"><h2 id="optionsTitle">设置</h2><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
+    <div class="sh-body sheet-content">
+      <section class="card settings-group">
+        <h3>外观主题</h3>
+        <div id="theme" class="seg" role="group" aria-label="外观主题">
+          <button data-theme="light">浅色</button><button data-theme="dark">深色</button><button data-theme="system">跟随系统</button>
+        </div>
+      </section>
+      <section class="card settings-group">
+        <h3>连接与画质</h3>
+        <label class="settings-row"><span>画质</span><select id="qualityPreset" aria-label="画质"><option value="auto">自动</option><option value="hd">高清</option><option value="smooth">流畅</option></select></label>
+        <button class="settings-row" id="reconnectStage">重新连接<i data-icon="refresh"></i></button>
+      </section>
+      <section class="card settings-group">
+        <button class="settings-row" data-open="shortcutSheet">自定义快捷键<i data-icon="next"></i></button>
+        <button class="settings-row" data-open="fileSheet">发送文件到电脑<i data-icon="next"></i></button>
+      </section>
+      <details class="card"><summary>操控选项</summary>
+          <div class="more-actions">
+            <button id="releaseControl" hidden>释放控制</button>
+            <button id="stagePaste">发送剪贴板</button>
+            <button id="zoomPill"><span>缩放复原</span></button>
+            <button class="btn-diag-act"><i data-icon="refresh"></i><span>刷新画面</span></button>
+            <button class="btn-diag-act primary"><i data-icon="privacy"></i><span>隐私遮罩</span></button>
+            <button class="aux-btn">双击</button><button class="aux-btn">右键</button>
+            <button class="aux-btn">中键</button><button class="aux-btn">后退</button><button class="aux-btn" id="slowBtn">慢速</button>
+            <button class="c-stop-btn" id="control">结束远控</button>
+          </div>
+      </details>
+      <div class="settings-version">ChatGPTnx <span id="mobileVersion">2.4.3</span></div>
+    </div>
+  </section>
+  <section class="overlay-sheet hidden" id="pairSheet" role="dialog" aria-modal="true" aria-labelledby="pairTitle">
+    <div class="sh-handle"></div>
+    <header class="sh-head"><h2 id="pairTitle">扫码重连或配对</h2><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
+    <div class="sh-body sheet-content">
+      <p>扫描电脑端「远程连接」中的二维码。也可以用系统相机扫码后打开链接。</p>
+      <video id="scanPreview" playsinline muted hidden></video>
+      <button class="btn-brand" id="startScan" hidden>打开相机</button>
+      <form class="scan-form" id="scanForm">
+        <input id="pairLink" type="url" aria-label="配对链接" placeholder="粘贴配对链接" autocomplete="off" required>
+        <button class="btn-soft">打开</button>
+      </form>
+      <p id="scanMessage" class="inline-error" role="status" hidden></p>
+    </div>
+  </section>
     <section class="overlay-sheet hidden" id="shortcutSheet" role="dialog" aria-modal="true" aria-labelledby="shortcutsTitle">
       <div class="sh-handle"></div>
       <header class="sh-head"><h2 id="shortcutsTitle">快捷键</h2><button id="restore">恢复默认</button><button class="icon-button" data-close id="dismiss" aria-label="关闭"><i data-icon="close"></i></button></header>
@@ -227,33 +270,6 @@
         </div>
       </div>
     </section>
-    <section class="overlay-sheet hidden" id="overlaySheet" role="dialog" aria-modal="true" aria-labelledby="optionsTitle">
-      <div class="sh-handle"></div>
-      <header class="sh-head"><h2 id="optionsTitle">操控选项</h2><button class="sh-close icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
-      <div class="sh-body sheet-content">
-        <div class="seg" aria-label="选项">
-          <button class="active" id="ovTabDiag">工具</button><button id="ovTabAcct">快速切号</button>
-        </div>
-        <div id="ovBodyDiag">
-          <div class="more-actions">
-            <button id="retryFocus" hidden>接管控制</button>
-            <button id="releaseControl" hidden>释放控制</button>
-            <button id="reconnectStage">重新连接</button><button id="stagePaste">发送剪贴板</button>
-            <button id="mode">触控板</button><button id="mDirect">直触</button>
-            <button id="zoomPill"><span>缩放复原</span></button>
-            <button class="btn-diag-act"><i data-icon="refresh"></i><span>刷新画面</span></button>
-            <button class="btn-diag-act primary"><i data-icon="privacy"></i><span>隐私遮罩</span></button>
-            <button class="btn-diag-act" id="full"><i data-icon="full"></i><span>全屏</span></button>
-            <button class="aux-btn">双击</button><button class="aux-btn">右键</button>
-            <button class="aux-btn">中键</button><button class="aux-btn">后退</button><button class="aux-btn" id="slowBtn">慢速</button>
-            <button class="c-stop-btn" id="control">结束远控</button>
-          </div>
-          <div id="accountPeek" class="inner-surface"></div>
-        </div>
-        <div class="hidden" id="ovBodyAcct"></div>
-      </div>
-    </section>
-  </section>
   <div class="toast" id="notice" role="status"></div>
 </main>
 <script type="module" src="./app.js?v=__NXV__" integrity="sha256-__SRI_app.js__"></script>

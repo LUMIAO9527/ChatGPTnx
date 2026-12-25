@@ -9,10 +9,15 @@ from playwright.sync_api import expect
 
 import ui_remote_mobile_rescan as network
 from ui_remote_mobile_hd import SOCKETS
-from ui_remote_mobile_phase4 import CATALOG, OUTPUT, WINDOW_ART, layout, screenshot, stage
+from ui_remote_mobile_phase4 import CATALOG, ROOT, WINDOW_ART, layout, stage
 
 
+OUTPUT = ROOT / '_wip/phase4-upload-screenshots'
 PAYLOAD = bytes(range(256)) * 300
+
+
+def screenshot(page, name, theme):
+    page.screenshot(path=OUTPUT / f'{name}-{theme}.png')
 
 
 class Upload(network.Rescan):
@@ -174,7 +179,6 @@ class Upload(network.Rescan):
         with page.expect_request('**/v2/session'):
             page.locator('#sendFiles').tap()
         page.locator('#fileSheet [data-close]').tap()
-        page.locator('#end').tap()
         page.locator('#home').tap()
         toggle = page.locator('#panel').get_by_role('switch', name='自动接续')
         expect(toggle).to_have_attribute('aria-checked', 'false')

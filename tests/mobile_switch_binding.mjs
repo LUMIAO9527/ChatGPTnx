@@ -18,6 +18,7 @@ function fixture(){
       mediaEpoch=1,nextMediaEpoch=1,captureEpoch=11,frames={},acquireTimeouts=0,
       recoveryView=false,requested=false,frame={},attempt,control,rendered,fragments,viewportReport,
       viewOnly=false,draftSession='';
+    const syncCapsules=()=>{};
     const versioned=true,choices=[{id:'a',label:'A'},{id:'b',label:'B'},{id:'c',label:'C'}];
     function resetBinding(){captureEpoch=0;frame=null}
     function retireMedia(){frames=null;resetBinding()}

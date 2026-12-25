@@ -1,5 +1,5 @@
 import './notifications.js?v=__NXV__';
-import {surface} from './surface.js?v=__NXV__';
+import {surface,scanPairing} from './surface.js?v=__NXV__';
 import {render} from './control.js?v=__NXV__';
 import {windows} from './window.js?v=__NXV__';
 import {relay,request,channel,directLabel,directRequest,savedRoute,recoverSavedRoute,useScanGrant,authorizationError} from './relay.js?v=__NXV__';
@@ -43,7 +43,6 @@ function note(message,persistent=false){
     card.hidden=false;
     $('#stateText').textContent=text||'正在连接电脑…';
     $('#retry').hidden=!['网络异常','请求超时'].includes(text);
-    $('#refresh').hidden=true;
   }
   toast.textContent=persistent||!online||(!card.hidden&&$('#stateText').textContent===text)?'':text;
   if(toast.textContent)noticeTimer=setTimeout(()=>toast.textContent='',3500);
@@ -53,11 +52,15 @@ let appearance;
 try{appearance=localStorage.getItem('nx-mobile-appearance')}catch{}
 function syncTheme(){
   document.documentElement.dataset.appearance=appearance||(theme.matches?'dark':'light');
+  for(const button of document.querySelectorAll('[data-theme]'))
+    button.setAttribute('aria-pressed',String(button.dataset.theme===(appearance||'system')));
 }
 theme.onchange=syncTheme;
 syncTheme();
-$('#theme').onclick=()=>{
-  appearance=document.documentElement.dataset.appearance==='dark'?'light':'dark';
+$('#theme').onclick=event=>{
+  const choice=event.target.closest('[data-theme]')?.dataset.theme;
+  if(!choice)return;
+  appearance=choice==='system'?'':choice;
   try{localStorage.setItem('nx-mobile-appearance',appearance)}catch{}
   syncTheme();
 };
@@ -98,6 +101,13 @@ async function fetchApi(path,data,signal){
 function status(s){
   win.suspend(switching||s.switching.active);
   last=s;
+  const name=session.hostName||'电脑',quota=$('#currentQuota');
+  const remaining=s.current?.windows?.find(w=>w.label==='5h')?.remaining;
+  $('#computerName').textContent=name;
+  quota.hidden=!Number.isFinite(remaining)||!online;
+  quota.textContent=quota.hidden?'':'· '+remaining+'%';
+  $('#home').setAttribute('aria-label',['电脑与账号接力',name,quota.textContent,route()].filter(Boolean).join(' '));
+  document.querySelector('#home .dot').classList.toggle('ok',online);
   render(s,online&&session.write&&!writing,post,refreshStatus);
   clearTimeout(billingTimer);
   if(online&&s.provider_accounts?.some(row=>row.refreshing))
@@ -145,18 +155,8 @@ const win=windows(socket,command,note,requestWindows,()=>disconnect(ws,true),
     return api('files/upload',body,signal);
   });
 surface();
-function tab(show){
-  $('#viewHubHome').classList.toggle('hidden',!show);
-  $('#panel').classList.toggle('hidden',show);
-  $('#view').hidden=show;
-  $('#home').hidden=!show;
-  $('.hub-brand').hidden=!show;
-  $('#consoleTitle').hidden=show;
-  if(show)$('.device-title-row').after($('#link'));
-  else $('#consoleTitle').after($('#link'));
-  if(online){if(show)win.open();else refreshStatus()}
-}
-$('#home').onclick=()=>tab(false);$('#view').onclick=()=>tab(true);
+scanPairing();
+$('#accountSheet').addEventListener('sheetopen',refreshStatus);
 let generation=0,received=0,checking=false,stoppedSession,sessionWanted=false,retryCount=0;
 function retryControl(){
   const delay=Math.min(8000,500*2**Math.min(retryCount++,4));

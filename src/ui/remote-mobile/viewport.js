@@ -1,22 +1,19 @@
 import {icon} from './icons.js?v=__NXV__';
 const $=s=>document.querySelector(s);
 const clamp=(v,limit)=>Math.max(0,Math.min(limit,v));
-export function viewport(send,discardMove,release,inputLease,changed){
-  const area=$('#pad'),plane=$('#plane'),cursor=$('#pointer'),mode=$('#mode');
+export function viewport(send,discardMove,release,inputLease,changed,horizontalWheel){
+  const area=$('#pad'),plane=$('#plane'),cursor=$('#pointer');
   let direct=false,controlled=false,zoom=1,x=0,y=0,hold,start,multi,moved,meta,px=.5,py=.5;
   const fingers=new Map(),track=$('#trackpad'),stage=$('#screen'),work=$('#work');
   let origin,fullMode,fullSession;
   const isDirect=()=>fullMode??direct;
   function updateMode(){
     if(fingers.size||anchor)cancel();
-    mode.classList.toggle('active',!isDirect());
-    $('#mDirect').classList.toggle('active',isDirect());
     work.classList.toggle('direct',isDirect());
     const touch=$('#touchMode'),directMode=isDirect();
     touch.setAttribute('aria-pressed',String(directMode));
-    touch.replaceChildren(icon(directMode?'touch':'trackpad'),Object.assign(document.createElement('span'),{
-      textContent:directMode?'直触':'触控板',
-    }));
+    touch.setAttribute('aria-label',directMode?'切换为触控板':'切换为直触');
+    touch.replaceChildren(icon(directMode?'touch':'trackpad'));
     visibility();
   }
   function syncMode(){
@@ -32,7 +29,7 @@ export function viewport(send,discardMove,release,inputLease,changed){
   $('#control').addEventListener('click',defaultPad);
 
   function bounds(){
-    const a=area.getBoundingClientRect(),[w,h]=meta?.size||[16,9];
+    const a=area.getBoundingClientRect(),[w,h]=meta?.size||[16,10];
     const k=Math.min(a.width/w,a.height/h);
     return {cx:a.left+a.width/2,cy:a.top+a.height/2,w:w*k,h:h*k};
   }
@@ -124,7 +121,7 @@ export function viewport(send,discardMove,release,inputLease,changed){
   function reset(clear=true){
     if(clear)views.clear();
     cancel();zoom=1;x=y=0;meta=null;px=py=.5;direct=false;fullMode=undefined;fullSession=null;
-    work.style.removeProperty('--frame-ratio');
+    work.style.removeProperty('--frame-aspect');
     updateMode();draw();
   }
   function setMode(value){
@@ -134,8 +131,6 @@ export function viewport(send,discardMove,release,inputLease,changed){
   }
 
   $('#touchMode').onclick=()=>setMode(!isDirect());
-  mode.onclick=()=>setMode(false);
-  $('#mDirect').onclick=()=>setMode(true);
   let anchor,slow=false;
   $('#slowBtn').onclick=()=>{slow=!slow;$('#slowBtn').classList.toggle('active',slow)};
   const actions=[['double_click'],['tap','right'],['middle_click'],['xbutton','back']];
@@ -210,11 +205,11 @@ export function viewport(send,discardMove,release,inputLease,changed){
     b.onpointerup=b.onpointercancel=b.onlostpointercapture=e=>{if(anchor?.id===e.pointerId)cancel()};
   }
   let lastTick=-Infinity;
-  function wheel(state,y){
+  function wheel(state,y,axis){
     const ticks=Math.max(-4,Math.min(4,Math.trunc((y-state.line)/22)));
     const now=performance.now();
     if(!controlled||!ticks||now-lastTick<32)return;
-    if(send('wheel',ticks,{x:px,y:py})){
+    if(send('wheel',ticks,{x:px,y:py,...(axis?{axis}:{})})){
       lastTick=now;
       state.line=Math.abs(ticks)===4?y:state.line+ticks*22;
     }
@@ -282,7 +277,7 @@ export function viewport(send,discardMove,release,inputLease,changed){
       multi=true;
       if(origin===track){
         const [cx,cy,gap]=pair();
-        two={cx,cy,gap,line:cy,initial:[...fingers.values()]};
+        two={cx,cy,gap,initial:[...fingers.values()],time:start.timeStamp,tap:true};
       }
       return;
     }
@@ -294,6 +289,10 @@ export function viewport(send,discardMove,release,inputLease,changed){
     const [a,b,d]=pair(),old=!multi&&!moved?start:fingers.get(e.pointerId);
     fingers.set(e.pointerId,e);
     const [c,f,r]=pair(),dx=c-(!multi&&!moved?start.clientX:a),dy=f-(!multi&&!moved?start.clientY:b);
+    if(two?.tap){
+      const finger=two.initial.find(t=>t.pointerId===e.pointerId);
+      if(Math.hypot(e.clientX-finger.clientX,e.clientY-finger.clientY)>=5)two.tap=false;
+    }
     if(multi&&fingers.size<2)return;
     if(Math.hypot(e.clientX-start.clientX,e.clientY-start.clientY)>=5){moved=true;clearTimeout(hold)}
     const rect=origin.getBoundingClientRect();
@@ -301,17 +300,20 @@ export function viewport(send,discardMove,release,inputLease,changed){
     if(anchor?.kind==='scroll')return rotate(e);
     if(multi&&origin===track&&two){
       if(!two.kind){
-        const vertical=Math.abs(f-two.cy),spread=Math.abs(r-two.gap);
-        if(Math.max(vertical,spread,Math.abs(c-two.cx))<5)return;
-        // Pointer events for a two-finger swipe arrive sequentially. A staggered
-        // pair can briefly change its span even though both fingers move together.
-        if(vertical>Math.abs(c-two.cx)){
-          const [first,second]=two.initial.map(t=>fingers.get(t.pointerId).clientY-t.clientY);
-          if(Math.min(Math.abs(first),Math.abs(second))<2)return;
-          two.kind=first*second>0?'scroll':'pinch';
-        }else two.kind='pinch';
+        const horizontal=Math.abs(c-two.cx)>Math.abs(f-two.cy);
+        const axis=horizontal?'clientX':'clientY';
+        const [first,second]=two.initial.map(t=>fingers.get(t.pointerId)[axis]-t[axis]);
+        if(Math.max(Math.abs(c-two.cx),Math.abs(f-two.cy),Math.abs(r-two.gap))<5)return;
+        two.tap=false;
+        if(Math.min(Math.abs(first),Math.abs(second))<2)return;
+        two.kind=first*second<0?'pinch':horizontal?'horizontal':'vertical';
+        two.line=horizontal?two.cx:two.cy;
       }
-      if(two.kind==='scroll')return wheel(two,f);
+      if(two.kind==='vertical')return wheel(two,f);
+      if(two.kind==='horizontal'){
+        if(horizontalWheel())wheel(two,c,'horizontal');
+        return;
+      }
     }
     if(!multi&&origin===area&&isDirect()&&moved&&controlled&&!$('#anchorDrag').hidden&&point(start)){
       anchor??={direct:true,id:e.pointerId};
@@ -345,7 +347,10 @@ export function viewport(send,discardMove,release,inputLease,changed){
   function up(e){
     if(!fingers.delete(e.pointerId))return;
     clearTimeout(hold);
-    two=null;
+    if(two){
+      if(!fingers.size&&two.tap&&!moved&&e.timeStamp-two.time<350&&controlled&&!anchor)tap('right');
+      if(!fingers.size)two=null;
+    }
     if(anchor?.direct)return cancel();
     if(anchor)return;
     if(!multi&&!moved&&e.timeStamp-start.timeStamp<350)tap('left');
@@ -382,9 +387,9 @@ export function viewport(send,discardMove,release,inputLease,changed){
   }
   return {cancel,reset,remember,correct,control,geometry,frame(m){
     const [width,height]=m.size;
-    const ratio=width+' / '+height;
-    if(work.style.getPropertyValue('--frame-ratio')!==ratio)
-      work.style.setProperty('--frame-ratio',ratio);
+    const ratio=String(width/height);
+    if(work.style.getPropertyValue('--frame-aspect')!==ratio)
+      work.style.setProperty('--frame-aspect',ratio);
     if(m.viewId&&m.viewId!==meta?.viewId){
       remember();
       const saved=views.get(m.viewId);
@@ -412,6 +417,7 @@ export function tools(cancel,film,keyboard){
     cancel();keyboard.cancelVoice();
     if(dialog){
       dialog.classList.add('hidden');
+      dialog.dispatchEvent(new Event('sheetclose'));
       opener?.setAttribute('aria-expanded','false');
       dialog=null;
       backdrop.hidden=true;
@@ -432,12 +438,10 @@ export function tools(cancel,film,keyboard){
     opener?.setAttribute('aria-expanded','true');
     header.inert=deck.inert=true;
     if(id==='filmstripTray'){page.classList.add('choosing');film()}
+    dialog.dispatchEvent(new Event('sheetopen'));
     dialog.querySelector('[data-close]').focus({preventScroll:true});
   }
   $('#pick').onclick=()=>open('filmstripTray',$('#pick'));
-  $('#stageTarget').onclick=()=>open('filmstripTray',$('#stageTarget'));
-  $('#more').onclick=()=>{open('overlaySheet',$('#more'));$('#ovTabDiag').click()};
-  $('#files').onclick=()=>open('fileSheet',$('#files'));
   backdrop.onclick=()=>close(true);
   page.addEventListener('click',e=>{
     const source=e.target.closest('[data-open]');
@@ -456,13 +460,18 @@ export function tools(cancel,film,keyboard){
       e.preventDefault();(e.shiftKey?stops.at(-1):stops[0]).focus();
     }
   });
-  $('#shortcuts').onclick=()=>{
-    const quick=$('#quickBar');
-    const show=quick.hidden;
-    close();
-    quick.hidden=!show;
-    $('#shortcuts').setAttribute('aria-expanded',String(show));
-  };
+  let drag;
+  for(const handle of page.querySelectorAll('.sh-handle')){
+    handle.onpointerdown=e=>{
+      if(!e.isPrimary||e.button!==0)return;
+      drag={id:e.pointerId,y:e.clientY};handle.setPointerCapture(e.pointerId);
+    };
+    handle.onpointerup=e=>{
+      if(drag?.id===e.pointerId&&e.clientY-drag.y>42)close(true);
+      drag=null;
+    };
+    handle.onpointercancel=()=>drag=null;
+  }
   $('#keyboard').onclick=()=>{
     const show=$('#kbdSheet').inert;
     close();
@@ -472,13 +481,7 @@ export function tools(cancel,film,keyboard){
     if(keyboard.listening())return keyboard.stopVoice();
     keyboard.dictate();
   };
-  for(const id of ['mode','mDirect','zoomPill'])$('#'+id).addEventListener('click',()=>close(true));
-  for(const tab of ['Diag','Acct'])$('#ovTab'+tab).onclick=()=>{
-    for(const name of ['Diag','Acct']){
-      $('#ovTab'+name).classList.toggle('active',name===tab);
-      $('#ovBody'+name).classList.toggle('hidden',name!==tab);
-    }
-  };
+  $('#zoomPill').addEventListener('click',()=>close(true));
   $('#full').onclick=async()=>{
     close(true);
     if(document.fullscreenElement){await document.exitFullscreen();return}

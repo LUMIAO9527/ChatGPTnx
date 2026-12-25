@@ -45,67 +45,79 @@ export function surface(){
     document.body.style.top=(v?.offsetTop||0)+'px';
     page.style.setProperty('--visible-height',document.body.style.height);
     page.style.setProperty('--offset',document.body.style.top);
-    $('full').setAttribute('aria-label',fullscreen()?'退出全屏':'全屏');
-    $('full').querySelector('span').textContent=fullscreen()?'退出全屏':'全屏';
+    const full=$('full');
+    full.setAttribute('aria-label',fullscreen()?'退出全屏':'全屏');
+    full.replaceChildren(icon(fullscreen()?'shrink':'full'));
   }
   window.visualViewport?.addEventListener('resize',resize);
   window.visualViewport?.addEventListener('scroll',resize);
   addEventListener('resize',resize);
   document.addEventListener('fullscreenchange',resize);
   resize();
+
+  const split=$('split'),work=$('work'),picture=$('stage');
+  let drag,scale=1;
+  function setScale(value){
+    scale=Math.min(1,Math.max(.55,value));
+    work.style.setProperty('--frame-scale',scale);
+    split.setAttribute('aria-valuenow',Math.round(scale*100));
+  }
+  split.setAttribute('aria-valuemin','55');
+  split.onpointerdown=event=>{
+    if(!event.isPrimary||event.button!==0)return;
+    split.setPointerCapture(event.pointerId);
+    drag={id:event.pointerId,y:event.clientY,height:picture.offsetHeight,scale};
+  };
+  split.onpointermove=event=>{
+    if(drag?.id===event.pointerId)
+      setScale(drag.scale*(1+(event.clientY-drag.y)/Math.max(1,drag.height)));
+  };
+  split.onpointerup=split.onpointercancel=split.onlostpointercapture=()=>drag=null;
+  split.onkeydown=event=>{
+    const value={ArrowUp:scale-.05,ArrowDown:scale+.05,Home:.55,End:1}[event.key];
+    if(value===undefined)return;
+    event.preventDefault();setScale(value);
+  };
 }
 
+
 const $=s=>document.querySelector(s);
-export function directory(select,refresh){
-  const list=$('#switchList'),rail=$('.filmstrip-rail'),hero=$('#resumeCard'),cache=new Map();
-  let rows=[],current='',last,session,revision,readOnly;
+export function directory(select){
+  const list=$('#choices'),search=$('#windowSearch'),main=$('#mainDisplay');
+  const cache=new Map();
+  let rows=[],current='',session,revision;
   const isScreen=w=>w.kind?w.kind==='display':/^(整个桌面|屏幕)/.test(w.label);
-  const name=w=>w.label.replace(/^整个桌面 · /,'').replace(/（主屏）$/,'');
   const key=id=>JSON.stringify([session?.hostName,session?.csrf,id,revision]);
   function expire(id){
     const record=cache.get(id);
     if(!record)return;
     clearTimeout(record.timer);
-    for(const canvas of record.copies||[])canvas.width=0;
     record.image.width=0;
     cache.delete(id);
   }
-  function cached(id){
-    const record=cache.get(id);
-    if(!record)return;
-    if(performance.now()-record.time>=60000){expire(id);return}
-    cache.delete(id);cache.set(id,record);
-    return record;
-  }
   function clear(){
     for(const id of cache.keys())expire(id);
-    rail.replaceChildren();hero.querySelector('.preview')?.remove();last=null;
-    if(!current)render();
   }
   $('#screen').addEventListener('clearpreview',clear);
   function snapshot(source,meta){
     if(!current||document.hidden||meta.depth>0)return;
     if(revision!==meta.protection){clear();revision=meta.protection}
-    const id=key(current),now=performance.now();
-    last=id;
-    if(now-cache.get(id)?.time<400)return;
+    const id=key(current),now=performance.now(),previous=cache.get(id);
+    if(now-previous?.time<400)return;
     const [l,t,w,h]=meta.contentRect||[0,0,source.videoWidth||source.width,source.videoHeight||source.height];
-    const existing=cache.get(id);
-    const scale=Math.min(1,560/Math.max(w,h)),image=existing?.image||document.createElement('canvas');
+    const scale=Math.min(1,560/Math.max(w,h)),image=previous?.image||document.createElement('canvas');
     image.width=Math.max(1,Math.round(w*scale));image.height=Math.max(1,Math.round(h*scale));
     try{image.getContext('2d').drawImage(source,l,t,w,h,0,0,image.width,image.height)}catch{return}
-    clearTimeout(existing?.timer);cache.delete(id);
-    cache.set(id,{image,time:now,timer:setTimeout(()=>{expire(id);render()},60000)});
+    clearTimeout(previous?.timer);cache.delete(id);
+    cache.set(id,{image,time:now,timer:setTimeout(()=>expire(id),60000)});
     if(cache.size>8)expire(cache.keys().next().value);
-    if(!existing&&!$('#filmstripTray').classList.contains('hidden'))film();
   }
   function enter(w){
     if(rows.includes(w)&&!document.hidden)select(w.id);
   }
-  const base=w=>name(w).replace(/ · \d+$/,'');
   function identity(w){
-    const title=base(w),badge=el('win-icon');
-    badge.append(icon(isScreen(w)?'desktop':'window'));
+    const badge=el('win-icon',isScreen(w)?'':Array.from(w.app||w.label)[0]);
+    if(isScreen(w))badge.append(icon('desktop'));
     if(!isScreen(w)&&typeof w.iconPng==='string'&&w.iconPng.length<=3200&&w.iconPng.startsWith('iVBORw0KGgo')){
       try{
         const bytes=Uint8Array.from(atob(w.iconPng),c=>c.charCodeAt(0));
@@ -120,79 +132,113 @@ export function directory(select,refresh){
         }
       }catch{}
     }
-    const duplicate=rows.filter(item=>base(item)===base(w)).length>1;
-    return [badge,el('target-name',duplicate?name(w):title,'span')];
+    return badge;
   }
-  function target(w,cls){
-    const b=button('target-item '+cls,'',()=>enter(w));
-    b.dataset.target=w.id;
-    return b;
-  }
-  function render(){
-    // A list refresh can replace the visible copy before the cache expires.
-    const previousImage=hero.querySelector('.preview canvas');
-    if(previousImage)previousImage.width=0;
-    list.replaceChildren();hero.replaceChildren();hero.hidden=true;
-    const screens=rows.filter(isScreen),apps=rows.filter(w=>!isScreen(w));
-    const previous=rows.find(w=>last===key(w.id));
-    const focus=previous||apps[0]||screens.find(w=>w.primary)||screens[0];
-    const desktop=screens.find(w=>w.primary)||screens[0];
-    if(focus){
-      hero.hidden=false;
-      const record=cached(key(focus.id));
-      if(record&&!current){
-        const box=el('preview'),image=record.image.cloneNode();
-        image.getContext('2d').drawImage(record.image,0,0);
-        record.copies=[image];box.append(image);hero.append(box);
-      }
-      const info=el('hero-meta-row'),actions=el('hero-actions');
-      info.append(...identity(focus));
-      const main=target(focus,'cta-continue');
-      main.append(el('target-name',isScreen(focus)?(readOnly?'观看整屏':'进入整屏'):readOnly?'进入观看':previous?'继续远控':'开始远控','span'),icon('arrow'));
-      main.setAttribute('aria-label',main.textContent+' '+name(focus));
-      actions.append(main);
-      if(desktop&&desktop!==focus){
-        const full=target(desktop,'cta-fullscreen');
-        full.append(icon('desktop'),el('target-name','整屏','span'));
-        full.setAttribute('aria-label','整屏 '+name(desktop));
-        actions.append(full);
-      }
-      hero.append(info,actions);
-    }
-    for(const group of [apps,screens]){
-      const others=group.filter(w=>w!==focus&&w!==desktop);
-      if(!others.length)continue;
-      const section=el('win-section'),card=el('glass-panel win-list');
-      for(const w of others){
-        const b=target(w,'win-row');
-        b.append(...identity(w),icon('next'));card.append(b);
-      }
-      section.append(el('section-label',group===apps?'其他窗口':'其他屏幕'),card);list.append(section);
-    }
-    if(!$('#filmstripTray').classList.contains('hidden'))film();
-  }
+  let primary;
+  main.onclick=()=>{if(primary)enter(primary)};
   function film(){
-    const offset=rail.scrollLeft;
-    rail.replaceChildren();
-    for(const w of rows){
-      const b=button('fs-card'+(w.id===current?' current':''),name(w),()=>enter(w));
-      b.dataset.target=w.id;rail.append(b);
+    const offset=list.scrollTop,query=search.value.trim().toLocaleLowerCase();
+    const groups=new Map();
+    for(const row of rows){
+      const screen=isScreen(row),name=screen?'其他屏幕':row.app||'应用窗口';
+      if((row===primary&&!query)||!([row.label,row.title,row.app].filter(Boolean).join(' ').toLocaleLowerCase().includes(query)))continue;
+      if(!groups.has(name))groups.set(name,[]);
+      groups.get(name).push(row);
     }
-    const reload=button('fs-refresh-card','刷新',()=>refresh.click());
-    reload.prepend(refresh.querySelector('svg').cloneNode(true));rail.append(reload);
-    rail.scrollLeft=offset;
+    list.replaceChildren();
+    for(const [label,items] of groups){
+      const group=el('win-section'),card=el('card win-list');
+      for(const w of items){
+        const active=w.id===current,b=button('target-item fs-card win-row','',()=>enter(w));
+        b.dataset.target=w.id;
+        if(active)b.setAttribute('aria-current','true');
+        b.append(identity(w),el('target-name',w.label,'span'),active?el('dot ok'):icon('next'));
+        const preview=cache.get(key(w.id))?.image;
+        if(preview){
+          preview.className='window-preview';
+          b.insertBefore(preview,b.lastChild);
+        }
+        card.append(b);
+      }
+      group.append(el('section-label',label,'h3'),card);list.append(group);
+    }
+    if(!groups.size)list.append(el('empty-windows',query?'没有匹配的窗口':'暂无可选窗口'));
+    list.scrollTop=offset;
   }
+  search.oninput=film;
+  $('#filmstripTray').addEventListener('sheetclose',()=>{search.value=''});
+  main.disabled=true;
   return {clear,snapshot,film,bind(next){
     if(session?.csrf!==next.csrf||session?.hostName!==next.hostName)clear();
-    session={hostName:next.hostName,csrf:next.csrf};readOnly=next.write===false;
+    session={hostName:next.hostName,csrf:next.csrf};
   },update(items,selected,fallbackTitle=''){
     rows=items;current=selected;
     for(const id of cache.keys())if(!rows.some(w=>key(w.id)===id))expire(id);
-    if(!rows.some(w=>key(w.id)===last))last=null;
-    const label=rows.find(w=>w.id===selected)?.label||fallbackTitle;
-    $('#cTargetName').textContent=label;
-    $('#hubShell').classList.toggle('hidden',!!selected);
-    $('#consoleShell').classList.toggle('hidden',!selected);
-    render();
+    const displays=rows.filter(isScreen);
+    primary=displays.find(w=>w.primary)||displays[0];
+    main.disabled=!primary;
+    if(primary)main.dataset.target=primary.id;else delete main.dataset.target;
+    $('#cTargetName').textContent=rows.find(w=>w.id===selected)?.label||fallbackTitle||'选择窗口';
+    film();
   }};
+}
+
+export function scanPairing(){
+  const sheet=$('#pairSheet'),start=$('#startScan'),video=$('#scanPreview'),input=$('#pairLink'),message=$('#scanMessage');
+  const canScan=window.BarcodeDetector&&navigator.mediaDevices?.getUserMedia;
+  start.hidden=!canScan;
+  let stream,sequence=0;
+  function stop(){
+    sequence++;
+    stream?.getTracks().forEach(track=>track.stop());
+    stream=null;video.srcObject=null;video.hidden=true;start.disabled=false;
+    input.value='';message.hidden=true;
+  }
+  function report(text){
+    message.textContent=text;message.hidden=false;
+  }
+  function open(value){
+    let url;
+    try{url=new URL(value.trim())}catch{return false}
+    const fields=new URLSearchParams(url.hash.slice(1)),ticket=fields.get('pair'),key=fields.get('k');
+    const token=/^[\w-]{43}$/;
+    if(url.username||url.password||url.search||!token.test(ticket||'')||
+      !(/^\/$/.test(url.pathname)&&['http:','https:'].includes(url.protocol)||
+        url.protocol==='https:'&&/^\/h\/[\w-]{22}\/[\w-]{22}\/$/.test(url.pathname)&&token.test(key||'')))return false;
+    stop();location.assign(url.href);return true;
+  }
+  $('#scanForm').onsubmit=event=>{
+    event.preventDefault();
+    if(!open(input.value))report('请使用电脑端生成的配对链接。');
+  };
+  start.onclick=async()=>{
+    const attempt=++sequence;
+    start.disabled=true;message.hidden=true;
+    try{
+      const detector=new BarcodeDetector({formats:['qr_code']});
+      const camera=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false});
+      if(attempt!==sequence){camera.getTracks().forEach(track=>track.stop());return}
+      stream=camera;video.srcObject=camera;video.hidden=false;
+      await video.play();
+      const scan=async()=>{
+        if(attempt!==sequence)return;
+        try{
+          const result=await detector.detect(video);
+          if(attempt!==sequence)return;
+          if(result.some(code=>open(code.rawValue)))return;
+        }catch{
+          if(attempt!==sequence)return;
+          stop();report('相机扫码不可用。请使用系统相机，或粘贴配对链接。');return;
+        }
+        setTimeout(scan,180);
+      };
+      scan();
+    }catch{
+      if(attempt!==sequence)return;
+      stop();report('相机不可用。请使用系统相机，或粘贴配对链接。');
+    }
+  };
+  sheet.addEventListener('sheetclose',stop);
+  addEventListener('pagehide',stop);
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)stop()});
 }

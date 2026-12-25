@@ -138,7 +138,7 @@ class Loopback(unittest.TestCase):
         pending = wait(lambda:r.request()['pending'])
         self.assertFalse(r.auth.sessions)
         r.request('allow',dict(id=pending[0]['id'],write=True))
-        page.wait_for_selector('#link.live')
+        page.wait_for_selector('#home .dot.ok')
         self.assertFalse(page.evaluate('location.hash'))
         # Opening the panel fetches a fresh status and replaces the cards.
         # Wait for that render before clicking the synthetic account.
@@ -150,6 +150,7 @@ class Loopback(unittest.TestCase):
         page.click('#panel .btn-cfm-ok:visible')
         page.wait_for_selector('text=已受理切换')
         r.bridge.switch.assert_called_once()
+        page.locator('#accountSheet [data-close]').click()
         cookie, = page.context.cookies()
         self.assertTrue(cookie['secure'] and cookie['httpOnly'] and cookie['sameSite']=='Strict')
         self.assertEqual(cookie['path'],'/')
@@ -178,7 +179,7 @@ class Loopback(unittest.TestCase):
         for entry in ('/', '/saved-entry', '/h/old-saved-path'):
             page.goto(origin+entry)
             page.wait_for_url(origin+path)
-            page.wait_for_selector('#link.live')
+            page.wait_for_selector('#home .dot.ok')
 
         remote.request('revoke', {'deviceId':session['device']})
         page.wait_for_selector('#bootState:text("授权过期或撤销")')
@@ -233,8 +234,9 @@ class Loopback(unittest.TestCase):
         frame = lambda:(Image.new('RGB',(400,300),'navy'),1)
         with patch('nx.remote_stream.geometry',return_value=bounds), patch(
                 'nx.remote_stream.capture',return_value=nullcontext(frame)):
-            page.evaluate("document.querySelector('#view').click()")
-            page.wait_for_selector('#choices [data-target=fixture]',state='attached',timeout=1000)
+            page.click('#pick')
+            page.click('#refresh')
+            page.wait_for_selector('#choices [data-target=fixture]')
             self.assertNotIn('正在读取', page.inner_text('#screen'))
             page.click('#choices [data-target=fixture]')
             page.wait_for_selector('#plane canvas')
@@ -260,7 +262,7 @@ class Loopback(unittest.TestCase):
                 self.assertEqual(grant.authority.state,State.TERMINATED)
             self.assertIs(next(iter(r.auth.sessions.values())),session)
             wait(lambda:session['channels'].get('/v2/control') not in (None,control))
-            page.wait_for_selector('#link.live')
+            page.wait_for_selector('#home .dot.ok')
             self.assertIsNone(r.grant)
             self.assertIsNot(r.routes['relay'].link,old)
             self.assert_canvas_cleared(page)
@@ -276,7 +278,7 @@ class Loopback(unittest.TestCase):
         wait(lambda:r.routes.get('relay') and r.routes['relay'].link and r.routes['relay'].link.bound)
         wait(lambda:get(session['slot'].base[len(origin):])==200)
         page.reload()
-        page.wait_for_selector('#link.live')
+        page.wait_for_selector('#home .dot.ok')
         self.assertIs(next(iter(r.auth.sessions.values())),session)
         self.assertIsNone(r.grant)
 
@@ -325,7 +327,8 @@ class Loopback(unittest.TestCase):
                 return value;
             };
         }""")
-        page.click('#view')
+        page.click('#pick')
+        page.click('#refresh')
         page.wait_for_selector('#choices [data-target=synthetic]',state='attached')
         page.evaluate('window.begin=performance.now()')
         page.click('#choices [data-target=synthetic]')
@@ -465,11 +468,11 @@ class RustRestart(unittest.TestCase):
         page.on('request',lambda req:pairs.append(True) if req.url.endswith('/v2/pair') else None)
         page.goto(origin+'/h/'+host+'/'+enc(bytes([31])*16)+'/#pair='+ticket+'&k='+enc(bytes([42])*32))
         def live():
-            page.wait_for_selector('#link.live')
+            page.wait_for_selector('#home .dot.ok')
             page.wait_for_timeout(500)
-            self.assertTrue(page.locator('#link.live').is_visible())
+            self.assertTrue(page.locator('#home .dot.ok').is_visible())
         def offline():
-            page.wait_for_selector('#link.live',state='detached')
+            page.wait_for_selector('#home .dot.ok',state='detached')
         def capture(stage):
             if evidence is not None:
                 page.screenshot(path=evidence / f'{stage}.png')

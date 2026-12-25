@@ -9,7 +9,8 @@ from ui_remote_mobile_hd import SOCKETS
 from ui_remote_mobile_startup import ORIGIN, fixture
 
 
-OUTPUT = Path(__file__).resolve().parents[1] / '_wip/phase4-ui-screenshots'
+ROOT = Path(__file__).resolve().parents[1]
+OUTPUT = ROOT / '_wip/mobile-v2-screenshots'
 STORAGE = 'chatgptnx.remote.shortcuts.v2'
 LEGACY = {
     'version': 1,
@@ -19,9 +20,11 @@ LEGACY = {
     ],
 }
 SESSION = {'route': 'wifi', 'csrf': 'fixture', 'write': True, 'hostName': '工作电脑',
-           'capabilities': {'customKeys': True, 'extendedKeys': True, 'sustainedMouse': True, 'fileUpload': True}}
+           'capabilities': {'customKeys': True, 'extendedKeys': True, 'sustainedMouse': True, 'fileUpload': True, 'horizontalWheel': True}}
 CURRENT = {'id': 'current', 'name': '工作账号', 'plan': 'Plus',
            'windows': [{'label': '5h', 'remaining': 78}, {'label': '周', 'remaining': 62}]}
+NEXT = {'id': 'next', 'name': '研究账号', 'plan': 'Plus',
+        'windows': [{'label': '5h', 'remaining': 96}, {'label': '周', 'remaining': 84}]}
 CATALOG = {
     'type': 'list', 'supported': True, 'mediaSessions': True,
     'windows': [
@@ -30,24 +33,24 @@ CATALOG = {
         {'id': 'terminal', 'kind': 'window', 'label': '终端 · workspace', 'control': True},
         {'id': 'desktop', 'kind': 'display', 'label': '整个桌面 · 主屏', 'control': True},
     ],
-    'status': {'revision': 1, 'accounts': [CURRENT], 'current': CURRENT,
+    'status': {'revision': 1, 'accounts': [CURRENT, NEXT], 'current': CURRENT, 'nextId': NEXT['id'],
                'resume': {'enabled': False}, 'switching': {'active': False}},
 }
 
 # A deterministic text-heavy desktop image delivered through the media fixture.
 WINDOW_ART = """
   if (!roi && kind === 'jpeg') {
-    ctx.fillStyle = '#f4f7f6'; ctx.fillRect(0,0,1920,1080);
-    ctx.fillStyle = '#dbe8e6'; ctx.fillRect(0,0,1920,104);
-    ctx.fillStyle = '#e8eeed'; ctx.fillRect(0,104,415,976);
-    ctx.fillStyle = '#b8d1c9'; ctx.fillRect(28,229,359,70);
-    ctx.font = '40px Segoe UI, sans-serif'; ctx.fillStyle = '#24413b';
+    ctx.fillStyle = '#f4f4f6'; ctx.fillRect(0,0,1920,1200);
+    ctx.fillStyle = '#e0e0e5'; ctx.fillRect(0,0,1920,104);
+    ctx.fillStyle = '#ececf0'; ctx.fillRect(0,104,415,1096);
+    ctx.fillStyle = '#d4d4dc'; ctx.fillRect(28,229,359,70);
+    ctx.font = '40px Segoe UI, sans-serif'; ctx.fillStyle = '#24262b';
     ctx.fillText('项目笔记',75,64); ctx.fillText('工作区',55,182);
     for (const [i,label] of ['计划','实施清单','会议记录','归档'].entries())
       ctx.fillText(label,55,277+i*77);
     ctx.font = 'bold 66px Segoe UI, sans-serif';
     ctx.fillText('远程协作方案',506,278);
-    ctx.font = '40px Segoe UI, sans-serif'; ctx.fillStyle = '#415953';
+    ctx.font = '40px Segoe UI, sans-serif'; ctx.fillStyle = '#41434c';
     for (const [i,label] of ['一、目标与范围','梳理跨设备协作场景，明确窗口控制与文件流转。',
       '二、交互要求','支持快捷键、画质选择和窗口切换。','三、验收记录',
       '验证输入、静帧和连续切换。'].entries())
@@ -57,7 +60,7 @@ WINDOW_ART = """
 
 
 def setup(browser, theme, width=390, height=844, migration=False):
-    init = SOCKETS.replace("  const image = await", WINDOW_ART + "  const image = await")
+    init = SOCKETS.replace("[1920, 1080]", "[1920, 1200]").replace("  const image = await", WINDOW_ART + "  const image = await")
     if migration:
         init += f"localStorage.setItem('chatgptnx.remote.shortcuts.v1',{json.dumps(json.dumps(LEGACY))});"
     context, page, _ = fixture(browser, init=init, replies=[(200, SESSION)], mock_socket=False)
@@ -69,49 +72,46 @@ def setup(browser, theme, width=390, height=844, migration=False):
     page.goto(ORIGIN + '/')
     page.wait_for_function('() => !!window.ctl')
     page.evaluate('deliver', CATALOG)
-    expect(page.locator('#resumeCard')).to_be_visible()
-    expect(page.locator('#primary')).to_contain_text('78%')
+    page.route('**/v2/status', lambda route: route.fulfill(
+        json=CATALOG['status'], headers={'X-NX': '2'}))
+    expect(page.locator('#currentQuota')).to_contain_text('78%')
     return context, page, errors
 
 
-def stage(page):
+def stage(page, viewonly=False):
+    page.locator('#pick').tap()
     page.locator('#choices [data-target=editor]').tap()
     page.wait_for_function('() => !!window.hello')
     page.evaluate('async () => feed(await records({id:1}))')
     page.wait_for_function("() => commands.some(m=>m.type==='acquire')")
+    if viewonly:
+        page.evaluate("""() => deliver({
+            ...commands.find(m=>m.type==='acquire'), type:'focus', error:'focus_lost'
+        })""")
+        expect(page.locator('#retryFocus')).to_be_visible()
+        return
     page.evaluate("""() => deliver({
         ...commands.find(m=>m.type==='acquire'), type:'acquired', state:'CONTROLLING',
         revision:1, leaseId:'fixture',inputAck:'lease-v1'
     })""")
     expect(page.locator('#keyboard')).to_be_enabled()
-    page.locator('#shortcuts').tap()
 
 
 def layout(page, theme):
     result = page.evaluate("""() => {
       const root = getComputedStyle(document.documentElement);
-      const visible = [...document.querySelectorAll('button,select')]
-        .filter(el => el.getClientRects().length && !el.closest('[inert]'));
-      const tooSmall = visible.filter(el=>{
-        const {width,height}=el.getBoundingClientRect();
-        return width<44 || height<44;
-      }).map(el=>el.id||el.textContent);
-      const card = getComputedStyle(document.querySelector('#resumeCard'));
-      const sheet = getComputedStyle(document.querySelector('#shortcutSheet'));
-      const radius = node=>parseFloat(getComputedStyle(node).borderTopLeftRadius);
-      return {
-        width: document.documentElement.scrollWidth, viewport: innerWidth, tooSmall,
-        appearance: root.colorScheme, theme: root.getPropertyValue('--bg-canvas').trim(),
-        card: parseFloat(card.borderTopLeftRadius) - parseFloat(card.paddingLeft),
-        innerCard: radius(document.querySelector('.hero-meta-row .win-icon')),
-        sheet: parseFloat(sheet.borderTopLeftRadius) - parseFloat(sheet.paddingLeft),
-        innerSheet: radius(document.querySelector('#addShortcut')),
-      };
+      const visible = [...document.querySelectorAll('button,select')].filter(el =>
+        el.getClientRects().length && !el.closest('[inert]'));
+      const tooSmall = visible.filter(el => {
+        const {width,height} = el.getBoundingClientRect();
+        return width < 44 || height < 44;
+      }).map(el => el.id || el.textContent);
+      return {width: document.documentElement.scrollWidth, viewport: innerWidth,
+        tooSmall, appearance: root.colorScheme, canvas: root.getPropertyValue('--bg-canvas').trim()};
     }""")
     assert result['width'] == result['viewport'] and not result['tooSmall'], result
     assert result['appearance'] == theme, result
-    assert result['theme'] == {'light': '#f2f5f5', 'dark': '#121a1b'}[theme], result
-    assert result['card'] == result['innerCard'] and result['sheet'] == result['innerSheet'], result
+    assert result['canvas'].lower() == {'light': '#f8f8f9', 'dark': '#0e0f12'}[theme], result
 
 
 def files(page):
@@ -131,45 +131,149 @@ def screenshot(page, name, theme):
 
 def visual(browser, theme):
     context, page, errors = setup(browser, theme)
-    layout(page, theme)
-    expect(page.locator('.brand-mark')).to_have_text('Nx')
-    expect(page.locator('.qs-identity .qs-plan')).to_have_text('Plus')
-    screenshot(page, '01-home', theme)
     stage(page)
     layout(page, theme)
-    screenshot(page, '02-stage', theme)
-    page.locator('#manageShortcuts').tap()
-    expect(page.get_by_role('button', name='组合键', exact=True)).to_have_attribute('aria-pressed', 'true')
-    page.get_by_role('button', name='Ctrl', exact=True).tap()
-    page.get_by_role('button', name='Shift', exact=True).tap()
-    page.locator('#combo').select_option('P')
-    expect(page.locator('#shortcutPreview')).to_have_text('Ctrl + Shift + P')
-    layout(page, theme)
-    screenshot(page, '03-shortcuts-sheet', theme)
-    page.locator('#dismiss').tap()
-    files(page)
-    layout(page, theme)
-    page.locator('.file-row button').first.tap()
-    expect(page.locator('.file-row')).to_have_count(1)
-    page.locator('#cancelFiles').tap()
-    expect(page.locator('.file-row')).to_have_count(0)
+    official = (ROOT / 'src/assets/nx-mark.svg').read_text(encoding='utf-8')
+    brand = page.locator('#nx-brand')
+    expect(brand).to_have_attribute('viewBox', '0 0 32 32')
+    assert brand.locator('path').get_attribute('d') == official.split('<path d="', 1)[1].split('"', 1)[0]
+    assert brand.locator('rect').evaluate('(rect) => getComputedStyle(rect).fill') == {
+        'light': 'rgb(23, 23, 23)', 'dark': 'rgb(255, 255, 255)',
+    }[theme]
+    expect(page.locator('.watermark use')).to_have_attribute('href', '#nx-brand')
+    expect(page.locator('#qualityPreset')).to_be_hidden()
+    expect(page.locator('#bar button')).to_have_count(4)
+    expect(page.locator('.dock-btn,#hubShell')).to_have_count(0)
+    expect(page.locator('#quickBar')).to_be_visible()
+    frame, plane = (page.locator(selector).bounding_box() for selector in ('#stage', '#plane'))
+    assert abs(frame['width'] / frame['height'] - 1.6) < .01, frame
+    assert abs(frame['height'] - plane['height']) < 1, (frame, plane)
+    assert page.get_by_role('separator').get_attribute('aria-valuenow') == '100'
+    screenshot(page, '01-remote', theme)
+
+    split = page.get_by_role('separator')
+    split.focus()
+    page.keyboard.press('ArrowUp')
+    assert page.locator('#stage').bounding_box()['height'] < frame['height']
+    page.keyboard.press('End')
+    page.locator('#full').tap()
+    expect(page.locator('#full')).to_have_attribute('aria-label', '退出全屏')
+    expect(page.locator('.c-top')).to_be_hidden()
+    page.locator('#full').tap()
+    expect(page.locator('.c-top')).to_be_visible()
+
+    page.locator('#pick').tap()
+    expect(page.locator('#mainDisplay')).to_be_enabled()
+    expect(page.locator('#choices [aria-current=true]')).to_have_attribute('data-target', 'editor')
+    assert page.locator('#filmstripTray').evaluate('(el) => getComputedStyle(el).backdropFilter') == 'blur(28px)'
+    screenshot(page, '03-window-sheet', theme)
+    search = page.locator('#windowSearch')
+    search.fill('浏览器')
+    expect(page.locator('#choices .fs-card')).to_have_count(1)
+    expect(page.locator('#choices .fs-card')).to_have_attribute('data-target', 'browser')
+    search.fill('missing-title')
+    expect(page.locator('#choices')).to_contain_text('没有匹配的窗口')
+    page.locator('#filmstripTray [data-close]').tap()
+
+    page.locator('#home').tap()
+    expect(page.locator('#panel .q-pct')).to_have_text(['78%', '62%'])
+    expect(page.locator('#panel .acct-tags')).to_contain_text('Plus')
+    expect(page.locator('#link')).to_contain_text('局域网')
+    screenshot(page, '04-account-sheet', theme)
+    sent = []
+    page.route('**/v2/accounts/switch', lambda route: (
+        sent.append(route.request.post_data_json),
+        route.fulfill(json={'ok': True}, headers={'X-NX': '2'})))
+    page.get_by_role('button', name='切换下一棒').tap()
+    expect(page.locator('.confirm-msg')).to_contain_text(NEXT['name'])
+    page.locator('.btn-cfm-ok').tap()
+    assert sent and sent[0]['id'] == 'next' and sent[0]['revision'] == 1
+    page.locator('#accountSheet [data-close]').tap()
+    expect(page.locator('#notice')).to_be_hidden()
+
+    page.locator('#more').tap()
+    expect(page.locator('#qualityPreset')).to_be_visible()
+    if theme == 'dark':
+        screenshot(page, '05-settings-sheet', theme)
+    page.locator('#overlaySheet [data-close]').tap()
+
+    if theme == 'light':
+        page.locator('#manageShortcuts').tap()
+        page.get_by_role('button', name='Ctrl', exact=True).tap()
+        page.get_by_role('button', name='Shift', exact=True).tap()
+        page.locator('#combo').select_option('P')
+        expect(page.locator('#shortcutPreview')).to_have_text('Ctrl + Shift + P')
+        screenshot(page, '06-shortcuts-sheet', theme)
+        page.locator('#dismiss').tap()
+        files(page)
+        screenshot(page, '07-file-sheet', theme)
+        page.locator('#cancelFiles').tap()
+        expect(page.locator('.file-row')).to_have_count(0)
     assert not errors, errors
     context.close()
 
-    context, page, errors = setup(browser, theme, width=320, height=568)
-    layout(page, theme)
+    context, page, errors = setup(browser, theme)
+    stage(page, viewonly=True)
+    expect(page.locator('#stageStatus')).to_have_text('窗口在后台 · 仅观看')
+    expect(page.locator('#quickBar')).to_be_hidden()
+    expect(page.locator('#retryFocus')).to_have_text('激活并接管')
+    expect(page.locator('#notice')).to_be_hidden()
+    screenshot(page, '02-viewonly', theme)
+    page.locator('#retryFocus').tap()
+    page.wait_for_function("() => commands.some(m=>m.type==='acquire'&&m.automatic===false)")
+    assert not errors, errors
+    context.close()
+
+
+def narrow(browser):
+    context, page, errors = setup(browser, 'light', width=320, height=568)
     stage(page)
-    layout(page, theme)
-    screenshot(page, '05-narrow-320', theme)
-    page.locator('#manageShortcuts').tap()
-    layout(page, theme)
-    page.get_by_role('button', name='快捷短语', exact=True).tap()
-    page.get_by_role('textbox', name='短语内容').fill('A' * 100)
-    expect(page.locator('#shortcutPreview')).to_have_text('A' * 100)
-    layout(page, theme)
-    page.locator('#dismiss').tap()
-    files(page)
-    layout(page, theme)
+    layout(page, 'light')
+    screenshot(page, '08-narrow-320', 'light')
+    for selector in ('#pick', '#home', '#more', '#shortcuts', '#files'):
+        page.locator(selector).tap()
+        layout(page, 'light')
+        page.locator('[role=dialog]:visible [data-close]').tap()
+    assert not errors, errors
+    context.close()
+
+
+def gestures(browser):
+    context, page, errors = setup(browser, 'light')
+    stage(page)
+    pad = page.locator('#trackpad').bounding_box()
+    x, y = pad['width'] / 2, pad['y'] + pad['height'] / 3
+    cdp = context.new_cdp_session(page)
+
+    def touch(kind, *points):
+        cdp.send('Input.dispatchTouchEvent', {'type': 'touch' + kind, 'touchPoints': [
+            {'x': u, 'y': v, 'id': i} for i, (u, v) in enumerate(points)]})
+
+    page.touchscreen.tap(x, y)
+    touch('Start', (x, y))
+    touch('Move', (x + 28, y + 8))
+    touch('End')
+    points = ((x - 25, y), (x + 25, y))
+    touch('Start', *points)
+    touch('End')
+    page.wait_for_function("() => commands.some(m=>m.type==='tap'&&m.value==='right')")
+    for dx, dy, axis in ((0, 52, 'vertical'), (52, 0, 'horizontal')):
+        touch('Start', *points)
+        touch('Move', *((u + dx, v + dy) for u, v in points))
+        touch('End')
+        page.wait_for_function(
+            "axis=>commands.some(m=>m.type==='wheel'&&(m.axis||'vertical')===axis)", arg=axis)
+    assert page.evaluate("""() => commands.some(m=>m.type==='tap'&&m.value==='left') &&
+      commands.some(m=>m.type==='move')""")
+    stage_box = page.locator('#stage').bounding_box()
+    split = page.locator('#split').bounding_box()
+    dx, dy = split['x'] + split['width'] / 2, split['y'] + split['height'] / 2
+    page.mouse.move(dx, dy)
+    page.mouse.down()
+    page.mouse.move(dx, dy - 55)
+    page.mouse.up()
+    assert page.locator('#stage').bounding_box()['height'] < stage_box['height'] - 25
+    assert page.locator('#trackpad').bounding_box()['height'] > pad['height'] + 25
     assert not errors, errors
     context.close()
 
@@ -178,10 +282,12 @@ def shortcuts_and_quality(browser):
     context, page, errors = setup(browser, 'light', migration=True)
     stage(page)
     assert page.evaluate('(key)=>JSON.parse(localStorage.getItem(key)).items.map(x=>x.value)', STORAGE) == ['Esc', '继续检查']
+    page.locator('#more').tap()
     for preset in ('hd', 'smooth', 'auto'):
         page.locator('#qualityPreset').select_option(preset)
         page.wait_for_function(
             "preset=>commands.filter(m=>m.type==='viewport').at(-1)?.viewport.preset===preset", arg=preset)
+    page.locator('#overlaySheet [data-close]').tap()
     page.locator('#manageShortcuts').tap()
     for name in ('Ctrl', 'Shift'):
         page.get_by_role('button', name=name, exact=True).tap()
@@ -275,10 +381,12 @@ def main():
         browser = engine.chromium.launch(channel=None if executable else 'chrome', executable_path=executable)
         for theme in ('light', 'dark'):
             visual(browser, theme)
+        narrow(browser)
+        gestures(browser)
         shortcuts_and_quality(browser)
         shortcut_phrases(browser)
         browser.close()
-    print('Phase 4 Chrome: themes, narrow layouts, shortcut migration, phrase lifecycle and send, file staging, and three presets passed')
+    print('Chrome mobile workspace: 12 screenshots, layouts, sheets, control states, trackpad gestures, shortcuts, files and presets passed')
 
 
 if __name__ == '__main__':
