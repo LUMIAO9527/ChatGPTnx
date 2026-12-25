@@ -254,13 +254,22 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         expect(picker.get_by_role('radio')).to_have_text(['ChatGPT / Codex', 'DeepSeek', 'Moonshot', 'GitHub Copilot'])
         expect(picker.locator('.agent-mark svg')).to_have_count(4)
         assert picker.evaluate("""node=>{
-          const {display,flexWrap,gap}=getComputedStyle(node);
+          const popup=node.parentElement;
+          const menu=popup.getBoundingClientRect();
+          const trigger=document.querySelector('.account-platform-trigger').getBoundingClientRect();
+          const card=document.querySelector('.login-material').getBoundingClientRect();
           const choices=[...node.querySelectorAll('[role=radio]')];
-          const widths=choices.map(choice=>choice.offsetWidth);
-          return display==='flex'&&flexWrap==='wrap'&&parseFloat(gap)>=6&&parseFloat(gap)<=8&&
-            new Set(widths).size>2&&choices.every(choice=>getComputedStyle(choice).flexGrow==='0'&&
-              choice.scrollWidth===choice.clientWidth);
-        }"""), 'platform pills should wrap at their content widths'
+          const rows=choices.map(choice=>choice.getBoundingClientRect());
+          const near=(a,b)=>Math.abs(a-b)<1;
+          return menu.width>=168&&menu.width<=186&&menu.left>=card.left&&
+            near(menu.right,trigger.right)&&near(menu.right,card.right)&&near(menu.top,trigger.bottom+4)&&
+            rows.every((row,index)=>near(row.left,rows[0].left)&&near(row.right,rows[0].right)&&
+              row.height>=28&&row.height<=32&&(!index||row.top>=rows[index-1].bottom))&&
+            choices.every(choice=>choice.scrollWidth===choice.clientWidth);
+        }"""), 'platform menu must align with the trigger and card and fit four compact rows'
+        expect(codex.locator('.icon')).to_be_visible()
+        expect(picker.locator('[aria-checked="false"] .icon:visible')).to_have_count(0)
+        assert codex.evaluate("node=>getComputedStyle(node).backgroundColor!=='rgba(0, 0, 0, 0)'")
         if not prior:
             root.screenshot(path=output / f'add-expanded-{material}-{theme}.png', animations='disabled')
         trigger.press('Escape')
@@ -273,13 +282,14 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         expect(page.locator('#add-email')).to_have_value('codex@example.invalid')
         trigger.click()
         codex.focus()
-        page.keyboard.press('ArrowRight')
+        page.keyboard.press('ArrowDown')
         expect(trigger).to_be_focused()
         expect(trigger).to_have_attribute('aria-expanded', 'false')
         expect(trigger).to_have_accessible_name('切换平台（DeepSeek）')
         expect(hero).to_have_count(0)
         expect(page.locator('#provider-bind-form')).to_be_visible()
         trigger.click()
+        expect(picker.get_by_role('radio', name='DeepSeek').locator('.icon')).to_be_visible()
         codex.click()
         expect(trigger).to_have_attribute('aria-expanded', 'false')
         expect(hero).to_be_visible()

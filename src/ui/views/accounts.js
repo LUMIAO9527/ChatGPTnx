@@ -8,7 +8,7 @@ const accountPlatforms={
 };
 const addPlatforms=['codex','deepseek','moonshot','copilot'];
 window.NXViews.addPlatforms=addPlatforms;
-const platformRadio=(action,value,label,selected,mark='',locked=false)=>`<button type="button" class="control control--small control--check" role="radio" aria-checked="${selected}" tabindex="${selected?0:-1}" data-action="${action}" data-value="${value}" ${locked?'disabled':''}>${mark}<span>${label}</span></button>`;
+const platformRadio=(action,value,label,selected)=>`<button type="button" class="control control--small control--check" role="radio" aria-checked="${selected}" tabindex="${selected?0:-1}" data-action="${action}" data-value="${value}"><span>${label}</span></button>`;
 
 window.NXViews.accountPlatformPicker = ({ui,icon},locked=false) => {
   const selected=ui.addPlatform,open=ui.addPlatformOpen&&!locked;
@@ -18,9 +18,10 @@ window.NXViews.accountPlatformPicker = ({ui,icon},locked=false) => {
       aria-expanded="${open}" aria-controls="account-platform-options" ${locked?'disabled':''}>
       ${window.NXAgentMark(selected)}${icon('chevron')}
     </button>
-    <div id="account-platform-options" class="account-platform-options floating-surface" data-open="${open}" ${open?'':'inert aria-hidden="true"'}>
-      <div><div class="account-platform-picker" role="radiogroup" aria-label="选择平台">${addPlatforms.map(id=>
-        platformRadio('account-platform',id,accountPlatforms[id],id===selected,window.NXAgentMark(id))).join('')}</div></div>
+    <div id="account-platform-options" class="account-platform-options floating-surface" ${open?'':'inert aria-hidden="true"'}>
+      <div class="account-platform-picker" role="radiogroup" aria-label="选择平台">${addPlatforms.map(id=>`
+        <button type="button" role="radio" aria-checked="${id===selected}" tabindex="${id===selected?0:-1}"
+          data-action="account-platform" data-value="${id}">${window.NXAgentMark(id)}<span>${accountPlatforms[id]}</span>${icon('check')}</button>`).join('')}</div>
     </div>
   </div>`;
 };
