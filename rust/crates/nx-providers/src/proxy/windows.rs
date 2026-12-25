@@ -15,9 +15,19 @@ struct InternetProxyConfig {
     bypass: *mut u16,
 }
 
+#[repr(C)]
+struct WinHttpProxyInfo {
+    access: u32,
+    proxy: *mut u16,
+    bypass: *mut u16,
+}
+
+const NAMED: u32 = 3;
+
 #[link(name = "winhttp")]
 extern "system" {
     fn WinHttpGetIEProxyConfigForCurrentUser(config: *mut InternetProxyConfig) -> i32;
+    fn WinHttpGetDefaultProxyConfiguration(config: *mut WinHttpProxyInfo) -> i32;
     fn WinHttpOpen(
         agent: *const u16,
         access: u32,
@@ -54,23 +64,57 @@ pub(super) fn system_config() -> System {
         bypass: null_mut(),
     };
     // WinHTTP returns GlobalAlloc strings owned by the caller.
-    unsafe {
+    let (user, has_pac) = unsafe {
         let ok = WinHttpGetIEProxyConfigForCurrentUser(&mut config) != 0;
         let pac = take_string(config.pac);
         let proxy = take_string(config.proxy);
         let bypass = take_string(config.bypass);
         if ok {
-            // Default WPAD is common even with a manually configured proxy.
-            // An explicit PAC wins over static settings. WPAD is used when there is no static configuration.
-            System {
-                automatic: !pac.trim().is_empty()
-                    || (config.auto_detect != 0 && proxy.trim().is_empty()),
-                proxy,
-                bypass,
-            }
+            let has_pac = !pac.trim().is_empty();
+            (
+                System {
+                    automatic: has_pac || (config.auto_detect != 0 && proxy.trim().is_empty()),
+                    proxy,
+                    bypass,
+                },
+                has_pac,
+            )
         } else {
-            System::default()
+            (System::default(), false)
         }
+    };
+    effective_system_config(user, has_pac, machine_proxy)
+}
+
+fn effective_system_config(
+    user: System,
+    has_pac: bool,
+    machine: impl FnOnce() -> Option<System>,
+) -> System {
+    // Explicit Internet Options win over the machine proxy and WPAD discovery.
+    if has_pac || !user.proxy.trim().is_empty() {
+        user
+    } else {
+        machine().unwrap_or(user)
+    }
+}
+
+fn machine_proxy() -> Option<System> {
+    let mut config = WinHttpProxyInfo {
+        access: 0,
+        proxy: null_mut(),
+        bypass: null_mut(),
+    };
+    // The legacy WinHTTP machine proxy is configured separately from Internet Options.
+    unsafe {
+        let ok = WinHttpGetDefaultProxyConfiguration(&mut config) != 0;
+        let proxy = take_string(config.proxy);
+        let bypass = take_string(config.bypass);
+        (ok && config.access == NAMED && !proxy.trim().is_empty()).then_some(System {
+            proxy,
+            bypass,
+            automatic: false,
+        })
     }
 }
 
@@ -79,7 +123,6 @@ pub(super) fn system_config() -> System {
 /// session is owned by the caller and must be closed with WinHttpCloseHandle.
 pub unsafe fn open_winhttp(agent: *const u16, route: &Route, flags: u32) -> *mut c_void {
     const DIRECT: u32 = 1;
-    const NAMED: u32 = 3;
     const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
     if route.mode == Mode::Auto {
         return unsafe {
@@ -289,5 +332,55 @@ fn parse_response(mut bytes: &[u8], limit: usize) -> Result<CurlResponse, CurlEr
             headers,
             body: bytes.to_vec(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machine_static_proxy_precedes_wpad_and_respects_its_bypass_list() {
+        let system = || {
+            effective_system_config(
+                System {
+                    automatic: true,
+                    ..System::default()
+                },
+                false,
+                || {
+                    Some(System {
+                        proxy: "https=machine.invalid:8080".into(),
+                        bypass: "*.internal.test".into(),
+                        automatic: false,
+                    })
+                },
+            )
+        };
+        let route = super::super::select("wss", "relay.invalid", 443, |_| None, system);
+        assert_eq!(route.mode, Mode::System);
+        assert_eq!(
+            route.endpoint.as_deref(),
+            Some("http://machine.invalid:8080")
+        );
+        let route = super::super::select("https", "api.internal.test", 443, |_| None, system);
+        assert_eq!(route.mode, Mode::Direct);
+    }
+
+    #[test]
+    fn explicit_user_proxy_settings_precede_machine_settings() {
+        for (proxy, has_pac) in [("user.invalid:8080", false), ("", true)] {
+            let config = effective_system_config(
+                System {
+                    proxy: proxy.into(),
+                    bypass: String::new(),
+                    automatic: has_pac,
+                },
+                has_pac,
+                || panic!("machine config should not be queried"),
+            );
+            assert_eq!(config.proxy, proxy);
+            assert_eq!(config.automatic, has_pac);
+        }
     }
 }

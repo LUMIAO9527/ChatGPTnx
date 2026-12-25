@@ -1,4 +1,4 @@
-//! Shared route selection for native outbound HTTP.
+//! Shared route selection for native outbound HTTP and WebSocket traffic.
 
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
@@ -40,6 +40,14 @@ impl Route {
 
     pub fn bypass() -> Self {
         Self::direct(Mode::Direct)
+    }
+
+    #[cfg(any(test, feature = "test-loopback"))]
+    pub fn test_proxy(value: &str) -> Self {
+        Self {
+            mode: Mode::Env,
+            endpoint: Some(endpoint(value, "http").unwrap()),
+        }
     }
 
     pub fn proxied(&self) -> bool {
@@ -168,9 +176,22 @@ fn select(
     env: impl Fn(&str) -> Option<String>,
     system: impl FnOnce() -> System,
 ) -> Route {
+    let host_name = host.trim_matches(['[', ']']).trim_end_matches('.');
+    if host_name.eq_ignore_ascii_case("localhost")
+        || host_name
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+    {
+        return Route::bypass();
+    }
     if env("NO_PROXY").is_some_and(|raw| bypasses(&raw, host, port, false)) {
         return Route::direct(Mode::Direct);
     }
+    let scheme = match scheme {
+        "wss" => "https",
+        "ws" => "http",
+        scheme => scheme,
+    };
     let specific = if scheme == "https" {
         "HTTPS_PROXY"
     } else {
@@ -263,7 +284,11 @@ pub fn connect_failed(code: u32) -> bool {
 }
 
 #[cfg(windows)]
+mod tunnel;
+#[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub use tunnel::WebSocketTunnel;
 #[cfg(windows)]
 use windows::system_config;
 #[cfg(windows)]
@@ -272,6 +297,46 @@ pub use windows::{curl, open_winhttp, CurlError, CurlResponse};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn websocket_uses_http_scheme_rules_and_keeps_loopback_direct() {
+        let env = |key: &str| match key {
+            "HTTPS_PROXY" => Some("secure:8080".into()),
+            "HTTP_PROXY" => Some("plain:8080".into()),
+            "NO_PROXY" => Some("relay-bypass.test:443".into()),
+            _ => None,
+        };
+        let select =
+            |scheme, host, port| select(scheme, host, port, env, || panic!("system consulted"));
+        assert_eq!(
+            select("wss", "relay.test", 443).endpoint.as_deref(),
+            Some("http://secure:8080")
+        );
+        assert_eq!(
+            select("ws", "relay.test", 80).endpoint.as_deref(),
+            Some("http://plain:8080")
+        );
+        assert_eq!(select("wss", "relay-bypass.test", 443).mode, Mode::Direct);
+        for host in [
+            "localhost",
+            "LOCALHOST.",
+            "127.0.0.1",
+            "127.42.12.5",
+            "[::1]",
+        ] {
+            assert_eq!(select("wss", host, 443).mode, Mode::Direct, "{host}");
+        }
+        let system = |automatic| System {
+            proxy: "http=plain:80;https=secure:443".into(),
+            automatic,
+            ..System::default()
+        };
+        let choose =
+            |automatic| super::select("wss", "relay.test", 443, |_| None, || system(automatic));
+        assert_eq!(choose(false).mode, Mode::System);
+        assert_eq!(choose(false).endpoint.as_deref(), Some("http://secure:443"));
+        assert_eq!(choose(true).mode, Mode::Auto);
+    }
 
     #[test]
     fn windows_proxy_syntax_uses_the_destination_scheme() {

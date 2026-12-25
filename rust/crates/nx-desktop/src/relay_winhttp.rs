@@ -5,6 +5,7 @@ use std::ptr::{null, null_mut};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+use nx_providers::proxy::{self, Route, WebSocketTunnel};
 use nx_vault::json::Json;
 
 use crate::relay_client::{authority, Wire};
@@ -563,16 +564,11 @@ const BINARY_MESSAGE: u32 = 0;
 const BINARY_FRAGMENT: u32 = 1;
 const CLOSE_BUFFER: u32 = 4;
 const LIMIT: usize = 131072;
+const UPGRADE_BUDGET: Duration = Duration::from_secs(6);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[link(name = "winhttp")]
 unsafe extern "system" {
-    fn WinHttpOpen(
-        agent: *const u16,
-        access: u32,
-        proxy: *const u16,
-        bypass: *const u16,
-        flags: u32,
-    ) -> Raw;
     fn WinHttpConnect(session: Raw, server: *const u16, port: u16, reserved: u32) -> Raw;
     fn WinHttpOpenRequest(
         connect: Raw,
@@ -653,7 +649,7 @@ fn check(success: i32) -> io::Result<()> {
 pub struct Wss {
     socket: WebSocket,
     _connection: Handle,
-    _session: Handle,
+    _session: UpgradeSession,
     pending: Vec<u8>,
 }
 impl Wss {
@@ -662,22 +658,8 @@ impl Wss {
     }
 
     fn connect_path(origin: &str, path: &str) -> io::Result<Self> {
-        let (request, connection, session) =
-            websocket_request(origin, path, 0, |request, protocol| {
-                // SAFETY: this WinHTTP session operates synchronously.
-                unsafe {
-                    check(WinHttpSendRequest(
-                        request.0,
-                        protocol.as_ptr(),
-                        (protocol.len() - 1) as u32,
-                        null_mut(),
-                        0,
-                        0,
-                        0,
-                    ))?;
-                    check(WinHttpReceiveResponse(request.0, null_mut()))
-                }
-            })?;
+        let (host, port) = authority(origin).ok_or(io::ErrorKind::InvalidInput)?;
+        let (request, connection, session) = websocket_request_at(host, port, path, 0, SECURE)?;
         // SAFETY: the live request has negotiated a WebSocket upgrade.
         let socket = WebSocket(Handle::new(unsafe {
             WinHttpWebSocketCompleteUpgrade(request.0, 0)
@@ -695,14 +677,29 @@ impl Wss {
     }
 }
 
-fn websocket_request(
-    origin: &str,
-    path: &str,
-    flags: u32,
-    handshake: impl FnOnce(&Handle, &[u16]) -> io::Result<()>,
-) -> io::Result<(Handle, Handle, Handle)> {
-    let (host, port) = authority(origin).ok_or(io::ErrorKind::InvalidInput)?;
-    websocket_request_at(host, port, path, flags, SECURE, handshake)
+struct UpgradeSession {
+    handle: Handle,
+    _tunnel: Option<WebSocketTunnel>,
+}
+
+struct UpgradeError {
+    error: io::Error,
+    connect_failed: bool,
+}
+
+impl From<io::Error> for UpgradeError {
+    fn from(error: io::Error) -> Self {
+        Self {
+            error,
+            connect_failed: false,
+        }
+    }
+}
+
+impl From<io::ErrorKind> for UpgradeError {
+    fn from(kind: io::ErrorKind) -> Self {
+        io::Error::from(kind).into()
+    }
 }
 
 fn websocket_request_at(
@@ -711,8 +708,64 @@ fn websocket_request_at(
     path: &str,
     flags: u32,
     request_flags: u32,
-    handshake: impl FnOnce(&Handle, &[u16]) -> io::Result<()>,
-) -> io::Result<(Handle, Handle, Handle)> {
+) -> io::Result<(Handle, Handle, UpgradeSession)> {
+    let scheme = if request_flags & SECURE == 0 {
+        "ws"
+    } else {
+        "wss"
+    };
+    let route = proxy::detect(scheme, host, port);
+    websocket_request_on(route, host, port, path, flags, request_flags)
+}
+
+fn websocket_request_on(
+    route: Route,
+    host: &str,
+    port: u16,
+    path: &str,
+    flags: u32,
+    request_flags: u32,
+) -> io::Result<(Handle, Handle, UpgradeSession)> {
+    proxy::send(route, UPGRADE_BUDGET, |route, budget| {
+        let started = std::time::Instant::now();
+        let tunnel = WebSocketTunnel::prepare(route, host, port, budget)?;
+        let native_proxy = route.proxied() && tunnel.is_none();
+        let outcome = websocket_upgrade(
+            host,
+            port,
+            path,
+            flags,
+            request_flags,
+            route,
+            tunnel,
+            budget
+                .saturating_sub(started.elapsed())
+                .min(HANDSHAKE_TIMEOUT),
+        );
+        outcome.map_err(|error| (error.error, native_proxy && error.connect_failed))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn websocket_upgrade(
+    host: &str,
+    port: u16,
+    path: &str,
+    flags: u32,
+    request_flags: u32,
+    route: &Route,
+    tunnel: Option<WebSocketTunnel>,
+    budget: Duration,
+) -> Result<(Handle, Handle, UpgradeSession), UpgradeError> {
+    if budget.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let connect_budget = if route.proxied() && tunnel.is_none() {
+        budget.min(Duration::from_secs(2))
+    } else {
+        budget
+    };
+    let route = tunnel.as_ref().map_or(route, WebSocketTunnel::route);
     let host = wide(host);
     let agent = wide("ChatGPTnx");
     let path = wide(path);
@@ -721,9 +774,20 @@ fn websocket_request_at(
     // SAFETY: strings are NUL-terminated and all handle and output buffers
     // live until their synchronous calls return.
     unsafe {
-        let session = Handle::new(WinHttpOpen(agent.as_ptr(), 1, null(), null(), flags))?;
-        check(WinHttpSetTimeouts(session.0, 4000, 4000, 4000, 4000))?;
-        let connection = Handle::new(WinHttpConnect(session.0, host.as_ptr(), port, 0))?;
+        let session = UpgradeSession {
+            handle: Handle::new(proxy::open_winhttp(agent.as_ptr(), route, flags))?,
+            _tunnel: tunnel,
+        };
+        let connect_ms = connect_budget.as_millis().max(1) as i32;
+        let timeout_ms = budget.as_millis().max(1) as i32;
+        check(WinHttpSetTimeouts(
+            session.handle.0,
+            connect_ms,
+            connect_ms,
+            timeout_ms,
+            timeout_ms,
+        ))?;
+        let connection = Handle::new(WinHttpConnect(session.handle.0, host.as_ptr(), port, 0))?;
         let request = Handle::new(WinHttpOpenRequest(
             connection.0,
             verb.as_ptr(),
@@ -746,7 +810,7 @@ fn websocket_request_at(
             null_mut(),
             0,
         ))?;
-        handshake(&request, &protocol)?;
+        media_socket::perform_upgrade(&request, protocol, flags, budget, connect_budget)?;
         let mut status = 0u32;
         let mut length = 4u32;
         check(WinHttpQueryHeaders(
@@ -868,6 +932,197 @@ impl Wire for Wss {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Instant;
+
+    fn accept_test(listener: TcpListener) -> TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+                    return stream;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("expected isolated WebSocket connection: {e}"),
+            }
+        }
+    }
+
+    fn read_head(stream: &mut TcpStream) -> String {
+        let mut head = String::new();
+        let mut reader = BufReader::new(stream);
+        while !head.ends_with("\r\n\r\n") {
+            assert!(reader.read_line(&mut head).unwrap() > 0);
+            assert!(head.len() < 8192);
+        }
+        head
+    }
+
+    fn accept_upgrade(peer: &mut TcpStream, head: &str) {
+        let key = head
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
+            .unwrap()
+            .1
+            .trim();
+        let accept = crate::mobile_ws::accept_key(key);
+        write!(peer, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: nx.relay.v1\r\n\r\n").unwrap();
+    }
+
+    #[test]
+    fn control_and_media_upgrade_through_a_winhttp_named_proxy() {
+        for (path, flags) in [("/_relay/host", 0), ("/_relay/frames", media_socket::ASYNC)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let route = Route::test_proxy(&format!("http://{}", listener.local_addr().unwrap()));
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let mut peer = accept_test(listener);
+                    let mut head = read_head(&mut peer);
+                    if head.starts_with("CONNECT relay.invalid:80 ") {
+                        peer.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .unwrap();
+                        head = read_head(&mut peer);
+                        assert!(head.starts_with(&format!("GET {path} ")), "{head:?}");
+                    } else {
+                        assert!(
+                            head.starts_with(&format!("GET http://relay.invalid{path} "))
+                                || head.starts_with(&format!("GET http://relay.invalid:80{path} ")),
+                            "{head:?}"
+                        );
+                    }
+                    accept_upgrade(&mut peer, &head);
+                });
+                let (request, _connection, _session) =
+                    websocket_request_on(route, "relay.invalid", 80, path, flags, 0).unwrap();
+                // SAFETY: WinHTTP validated a 101 response and the upgrade subprotocol.
+                let _socket =
+                    Handle::new(unsafe { WinHttpWebSocketCompleteUpgrade(request.0, 0) }).unwrap();
+                drop(request);
+                assert_eq!(proxy::take_mode(), Some(proxy::Mode::Env));
+            });
+        }
+    }
+
+    #[test]
+    fn unavailable_socks_proxy_falls_back_for_both_transports() {
+        for (path, flags) in [("/_relay/host", 0), ("/_relay/frames", media_socket::ASYNC)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
+            let route =
+                Route::test_proxy(&format!("socks5h://{}", unavailable.local_addr().unwrap()));
+            drop(unavailable);
+            let port = listener.local_addr().unwrap().port();
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let mut peer = accept_test(listener);
+                    let head = read_head(&mut peer);
+                    assert!(head.starts_with(&format!("GET {path} ")), "{head:?}");
+                    accept_upgrade(&mut peer, &head);
+                });
+                let _request = websocket_request_on(route, "127.0.0.1", port, path, flags, 0)
+                    .unwrap_or_else(|error| panic!("SOCKS proxy for {path}: {error}"));
+                assert_eq!(proxy::take_mode(), Some(proxy::Mode::Fallback));
+            });
+        }
+    }
+
+    #[test]
+    fn winhttp_marks_an_unreachable_named_proxy_as_retryable() {
+        for (path, flags) in [("/_relay/host", 0), ("/_relay/frames", media_socket::ASYNC)] {
+            let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
+            let route = Route::test_proxy(&format!("http://{}", unavailable.local_addr().unwrap()));
+            drop(unavailable);
+            // WinHTTP bypasses a named proxy for loopback destinations, so use
+            // a reserved hostname and stop before a direct connection is attempted.
+            let Err(failure) = websocket_upgrade(
+                "relay.invalid",
+                443,
+                path,
+                flags,
+                SECURE,
+                &route,
+                None,
+                HANDSHAKE_TIMEOUT,
+            ) else {
+                panic!("upgrade unexpectedly succeeded on a closed proxy port");
+            };
+            assert!(failure.connect_failed, "{}", failure.error);
+        }
+    }
+
+    #[test]
+    fn secure_named_proxy_denial_does_not_fall_back() {
+        for flags in [0, media_socket::ASYNC] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let route = Route::test_proxy(&format!("http://{}", listener.local_addr().unwrap()));
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let mut peer = accept_test(listener);
+                    let head = read_head(&mut peer);
+                    assert!(head.starts_with("CONNECT relay.invalid:443 "));
+                    peer.write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                });
+                let result = websocket_request_on(
+                    route,
+                    "relay.invalid",
+                    443,
+                    "/_relay/host",
+                    flags,
+                    SECURE,
+                );
+                assert!(result.is_err());
+                assert_eq!(proxy::take_mode(), Some(proxy::Mode::Env));
+            });
+        }
+    }
+
+    #[test]
+    fn winhttp_starts_relay_tls_inside_the_socks_tunnel() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let route = Route::test_proxy(&format!("socks5h://{}", listener.local_addr().unwrap()));
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut peer = accept_test(listener);
+                let mut auth = [0; 2];
+                peer.read_exact(&mut auth).unwrap();
+                assert_eq!(auth[0], 5);
+                let mut methods = vec![0; auth[1].into()];
+                peer.read_exact(&mut methods).unwrap();
+                peer.write_all(&[5, 0]).unwrap();
+                let mut connect = [0; 5];
+                peer.read_exact(&mut connect).unwrap();
+                assert_eq!(connect[..4], [5, 1, 0, 3]);
+                let mut address = vec![0; usize::from(connect[4]) + 2];
+                peer.read_exact(&mut address).unwrap();
+                assert_eq!(address, b"relay.invalid\x01\xbb");
+                peer.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+                let mut tls = [0; 5];
+                peer.read_exact(&mut tls).unwrap();
+                assert_eq!(tls[..2], [0x16, 0x03]);
+                // The fixture stops at ClientHello, before any relay credentials.
+            });
+            let result = websocket_request_on(
+                route,
+                "relay.invalid",
+                443,
+                "/_relay/frames",
+                media_socket::ASYNC,
+                SECURE,
+            );
+            assert!(result.is_err());
+            assert_eq!(proxy::take_mode(), Some(proxy::Mode::Env));
+        });
+    }
 
     #[test]
     fn idle_receive_does_not_delay_outbox_drain() {
