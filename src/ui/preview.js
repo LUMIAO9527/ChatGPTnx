@@ -99,17 +99,16 @@
     const notes=surface?.querySelector('#update-notes-body'),toggle=surface?.querySelector('#update-notes-toggle');
     if(notes&&!notes.hidden&&toggle){
       const gap=notes.getBoundingClientRect().top-toggle.getBoundingClientRect().bottom;
-      if(gap<0||gap>8.5||notes.parentElement!==toggle.closest('.update-release'))problems.push('更新说明与版本入口脱节');
+      if(gap<0||gap>8.5||notes.closest('.update-release')!==toggle.closest('.update-release'))problems.push('更新说明与版本入口脱节');
     }
     const footer=surface?.querySelector(':scope > :is(.onboarding-foot,.sheet-foot)');
     if(footer&&!footer.__nxMotionOwned&&!footer.querySelector('[style*="position: fixed"]')){
       const panel=app.getBoundingClientRect(), actions=[...footer.querySelectorAll(':scope > button:not([hidden])')];
       const boxes=actions.map(button=>button.getBoundingClientRect()), css=getComputedStyle(footer);
       const edge=parseFloat(css.marginInlineStart);
-      const bottomGap=parseFloat(css.marginBlockEnd);
       const width=(panel.width-2*edge-Math.max(0,boxes.length-1)*8)/boxes.length;
       if(!boxes.length||parseFloat(css.borderTopWidth)!==0||
-        boxes.some((box,i)=>Math.abs(box.bottom-panel.bottom+bottomGap)>.5||Math.abs(box.height-40)>.5||
+        boxes.some((box,i)=>Math.abs(box.bottom-panel.bottom+edge)>.5||Math.abs(box.height-40)>.5||
           Math.abs(box.width-width)>.5||Math.abs(box.left-panel.left-edge-i*(width+8))>.5)||
         actions.some(button=>{const style=getComputedStyle(button);return style.fontSize!=='12px'||style.borderRadius!=='15px'||style.paddingInlineStart!=='10px'||style.paddingInlineEnd!=='10px';})){
         problems.push('流程底部操作区尺寸、对齐或分割线不一致');
@@ -152,7 +151,7 @@
       }
       const operation=button.dataset.action||'';
       const content=(button.querySelector(':scope > .control-content')||button).textContent.trim();
-      const confirmation=['execute-switch','execute-remove','adopt','start-add','start-reauth','install-update'].includes(operation)||['import-start','uninstall-start'].includes(operation)&&!content.startsWith('正在')||['use-reset','resume-clear'].includes(operation)&&content==='确认';
+      const confirmation=button.matches('.update-primary')||['execute-switch','execute-remove','adopt','start-add','start-reauth'].includes(operation)||['import-start','uninstall-start'].includes(operation)&&!content.startsWith('正在')||['use-reset','resume-clear'].includes(operation)&&content==='确认';
       const expectedWeight=button.matches('.remote-routes .active')?580:
         button.matches('.connection-page .segmented .control,[data-page="connection"] .sheet-foot .control')?650:
         button.matches('.connection-page .control')?600:confirmation?550:400;
