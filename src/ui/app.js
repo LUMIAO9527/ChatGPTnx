@@ -245,13 +245,13 @@
   }
   function reset(ts) {
     if (!Number.isFinite(ts)) return '时间未知';
-    const sec=Math.max(0,Math.ceil(ts-now())); if (!sec) return '到点待核验';
+    const sec=Math.max(0,Math.ceil(ts-now())); if (!sec) return '—';
     const mins=Math.ceil(sec/60), h=Math.floor(mins/60), m=mins%60;
     return h>=24?`${Math.floor(h/24)}天${h%24}时${String(m).padStart(2,'0')}分`:`${h}时${String(m).padStart(2,'0')}分`;
   }
   function compactReset(ts) {
     if(!Number.isFinite(ts))return '未知';
-    const seconds=Math.max(0,Math.ceil(ts-now()));if(!seconds)return '待核验';
+    const seconds=Math.max(0,Math.ceil(ts-now()));if(!seconds)return '—';
     const minutes=Math.ceil(seconds/60),hours=Math.floor(minutes/60);
     return hours>=24?`${Math.floor(hours/24)}天${hours%24}时`:hours?`${hours}时${minutes%60?`${minutes%60}分`:''}`:`${minutes}分`;
   }
@@ -280,7 +280,7 @@
       return `<div class="quota-failure quota-slot" role="group" aria-label="${esc(state.title)}">${icon('info')}<span class="quota-failure-copy"><strong>${esc(state.title)}</strong><small title="${esc(state.detail)}">${esc(state.detail)}</small></span>${retry&&state.action?`<button class="control control--large secondary" data-action="${state.action}" data-email="${esc(a.email)}" ${disabled()}>${esc(state.label)}</button>`:''}</div>`;
     }
     const status=quotaStatus(a);
-    return `<div class="quota-bars quota-slot ${windows.length>1?'duo':''}" aria-label="账号额度" ${status?`title="${esc(status)}"`:''}>${windows.slice(0,2).map(w=>`<div class="${historicalWindow(w)?'quota-history':100-w.used<=10?'low':''}"><div class="quota-bar-head"><span class="quota-label">${esc(w.label)}${historicalWindow(w)?'历史':'剩余'}</span><span class="reset mono" data-reset="${w.resets_at}" data-reset-compact title="${esc(resetTitle(w.resets_at))}">${compactReset(w.resets_at)}</span><b class="mono">${remaining(w)}%</b></div><div class="track"><span style="width:${remaining(w)}%"></span></div></div>`).join('')}</div>`;
+    return `<div class="quota-bars quota-slot ${windows.length>1?'duo':''}" aria-label="账号额度" ${status?`title="${esc(status)}"`:''}>${windows.slice(0,2).map(w=>`<div class="${historicalWindow(w)?'quota-history':100-w.used<=10?'low':''}"><div class="quota-bar-head"><span class="quota-label">${esc(w.label)}剩余</span><span class="reset mono" data-reset="${w.resets_at}" data-reset-compact title="${esc(resetTitle(w.resets_at))}">${compactReset(w.resets_at)}</span><b class="mono">${remaining(w)}%</b></div><div class="track"><span style="width:${remaining(w)}%"></span></div></div>`).join('')}</div>`;
   }
   const identity=accountIdentity;
   function accountCard(a, detail=false, note='') {
@@ -980,7 +980,7 @@
         break;
       }
       case 'scenarios':
-        title='演示场景';body=`<div class="menu-list">${[['default','正常 · 含 1 个失败账号'],['detail-dense','详情含双额度与 Credits'],['banked-partial','重置次数有部分详情'],['banked-unknown','重置次数未提供'],['resume-progress','任务接续中'],['resume-waiting','等待可用接力账号'],['resume-failed','任务接续失败'],['reauth','账号需要重新登录'],['chatgpt-off','ChatGPT 桌面端未运行'],['complete','所有账号用量可读'],['usage-empty','所有用量均未提供'],['stale','额度缓存过期'],['expired','窗口到点待核验'],['fail-switch','下一次接力失败'],['many','14 个账号'],['empty','空账号清单'],['member-none','会员日期未提供']].map(([key,label])=>`<button class="control control--large secondary" data-action="scenario" data-value="${key}">${label}</button>`).join('')}</div>`;break;
+        title='演示场景';body=`<div class="menu-list">${[['default','正常 · 含 1 个失败账号'],['detail-dense','详情含双额度与 Credits'],['banked-partial','重置次数有部分详情'],['banked-unknown','重置次数未提供'],['resume-progress','任务接续中'],['resume-waiting','等待可用接力账号'],['resume-failed','任务接续失败'],['reauth','账号需要重新登录'],['chatgpt-off','ChatGPT 桌面端未运行'],['complete','所有账号用量可读'],['usage-empty','所有用量均未提供'],['stale','额度缓存过期'],['expired','窗口已到重置时间'],['fail-switch','下一次接力失败'],['many','14 个账号'],['empty','空账号清单'],['member-none','会员日期未提供']].map(([key,label])=>`<button class="control control--large secondary" data-action="scenario" data-value="${key}">${label}</button>`).join('')}</div>`;break;
       case 'error':
         closeSheet();return;
       default:{

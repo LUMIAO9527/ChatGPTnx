@@ -148,8 +148,11 @@ def check(browser, theme, output):
           if(node.closest('#home'))children.push(document.querySelector('#home .relay'),document.querySelector('#home .roster'));
           return [box(node),...children.map(box)];
         }'''
+        columns = '''node=>[...node.querySelectorAll('.quota-label,.reset,.quota-bar-head b,.quota-overview-window em,.quota-overview-window strong')]
+          .map(n=>{const {left,width}=n.getBoundingClientRect();return [left,width]})'''
         expect(current.locator('.quota-bar-head b')).to_have_count(2)
         normal = current.evaluate(geometry)
+        normal_columns = current.evaluate(columns)
         assert normal[0][1] > 0
         state(pending=True)
         refreshing = current.evaluate(geometry)
@@ -160,7 +163,10 @@ def check(browser, theme, output):
         differences = (refreshing[0][1] - normal[0][1], failed[0][1] - normal[0][1])
         assert differences == (0, 0), (theme, normal[0], refreshing[0], failed[0])
         assert normal == refreshing == failed, (theme, normal, refreshing, failed)
+        assert current.evaluate(columns) == normal_columns
         expect(current.locator('.quota-bars > *')).to_have_count(2)
+        expect(current.locator('.quota-label')).to_have_text(['5h剩余', '周剩余'])
+        expect(current.locator('.quota-history .reset')).to_have_text('—')
         expect(current.locator('.quota-bars')).to_have_attribute('title', re.compile(r'^上次更新 \d\d:\d\d$'))
         expect(current.locator('.quota-history')).to_have_count(1)
         expect(dock.locator('.status-bar.warning .status-text')).to_contain_text('额度更新连续失败')
@@ -185,24 +191,32 @@ def check(browser, theme, output):
         page.evaluate('NXPreview.open(new URLSearchParams("open=detail"))')
         detail = page.locator('.detail-overview')
         detail_normal = detail.evaluate(geometry)
+        detail_columns = detail.evaluate(columns)
         state(pending=True)
         assert detail.evaluate(geometry) == detail_normal
         expect(dock.locator('.status-text')).to_contain_text('正在刷新')
         state(failures=3, expired=True, pending=False)
         assert detail.evaluate(geometry) == detail_normal
+        assert detail.evaluate(columns) == detail_columns
         expect(detail.locator('.quota-bars > *')).to_have_count(2)
+        expect(detail.locator('.quota-label')).to_have_text(['5h剩余', '周剩余'])
+        expect(detail.locator('.quota-history .reset')).to_have_text('—')
         expect(dock.locator('.status-text')).to_contain_text('额度更新连续失败')
 
         page.evaluate('NXPreview.open(new URLSearchParams("open=quota-overview"))')
         overview = page.locator('.quota-overview-row').filter(has=page.locator('.current-chip'))
         expect(overview.locator('.quota-overview-windows > *')).to_have_count(2)
+        expect(overview.locator('.quota-overview-window em')).to_have_text(['5h', '周'])
+        expect(overview.locator('.quota-overview-window.quota-history .reset')).to_have_text('—')
         expect(dock.locator('.status-text')).to_contain_text('额度更新连续失败')
         height = lambda: overview.evaluate('node=>node.getBoundingClientRect().height')
         overview_failed = height()
+        overview_columns = overview.evaluate(columns)
         state(failures=0, expired=False)
         overview_normal = height()
         state(pending=True)
         assert height() == overview_normal == overview_failed
+        assert overview.evaluate(columns) == overview_columns
         state(pending=False)
         page.evaluate('''async()=>{
           quotaCase.reauth=true;

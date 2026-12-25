@@ -210,13 +210,13 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   };
   const quotaSummary = account => {
     const windows=displayWindows(account);
-    return windows.length ? windows.slice(0,2).map(w=>`<span class="${historicalWindow(w)?'muted':remaining(w)<=10?'danger':''}"><em>${esc(w.label)}${historicalWindow(w)?'历史':''}</em><strong class="mono">${remaining(w)}%</strong></span>`).join('')
+    return windows.length ? windows.slice(0,2).map(w=>`<span class="${historicalWindow(w)?'muted':remaining(w)<=10?'danger':''}"><em>${esc(w.label)}</em><strong class="mono">${remaining(w)}%</strong></span>`).join('')
       : `<span class="unavailable">${esc(quotaPlaceholder(account))}</span>`;
   };
   function quotaColumns(account) {
     const windows=displayWindows(account);
     const cells=windows.map(w=>{
-      return `<span class="roster-quota ${historicalWindow(w)?'muted':remaining(w)<=10?'danger':''}"><em>${esc(w.label)}${historicalWindow(w)?'历史':''}</em><strong class="mono">${remaining(w)}%</strong></span>`;
+      return `<span class="roster-quota ${historicalWindow(w)?'muted':remaining(w)<=10?'danger':''}"><em>${esc(w.label)}</em><strong class="mono">${remaining(w)}%</strong></span>`;
     }).join('');
     const status=quotaStatus(account);
     return `<span class="roster-quotas" style="--quota-count:${Math.max(1,windows.length)}" aria-label="${esc(status||(windows.length?'剩余额度':quotaPlaceholder(account)))}" ${status?`title="${esc(status)}"`:''}>${cells||`<span class="unavailable">${esc(quotaPlaceholder(account))}</span>`}</span>`;

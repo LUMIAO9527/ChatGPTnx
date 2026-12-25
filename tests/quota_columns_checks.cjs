@@ -25,6 +25,15 @@ check('roster/exhausted-is-real-zero',()=>assert.deepEqual(values(account([{labe
 check('roster/decimal-rounding-is-bounded',()=>assert.deepEqual(values(account([{label:'5h',used:66.6666667},{label:'周',used:99.96}])),['33.3%','0%']));
 check('roster/auth-failure-does-not-render-stale-cache',()=>assert.deepEqual(values({ok:false,error_code:'reauth_required',windows:[{label:'5h',used:25},{label:'周',used:25}]}),[]));
 check('roster/transient-refresh-failure-keeps-known-quota',()=>assert.deepEqual(values({ok:false,error_code:'network',windows:windows([{label:'5h',used:100},{label:'周',used:25}])}),['0%','75%']));
+check('expired and retained windows keep the same short labels',()=>{
+ const a={ok:false,error_code:'network',quota_retained:true,windows:[
+   {label:'5h',used:0,resets_at:1},{label:'周',used:25,resets_at:1}
+ ]};
+ for(const html of [C.quotaColumns(a),C.quotaSummary(a)]){
+   assert.deepEqual([...html.matchAll(/<em>([^<]+)<\/em>/g)].map(match=>match[1]),['5h','周']);
+ }
+ assert.deepEqual(values(a),['100%','75%']);
+});
 check('roster/temporary-failures-share-quota-and-credit-behavior',()=>{
  for(const error_code of ['network','timeout','cancelled','schema',429,500,503]){
    const a={ok:false,error_code,credits:'12.50',windows:windows([{label:'5h',used:100},{label:'周',used:25}])};

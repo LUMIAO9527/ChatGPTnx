@@ -150,7 +150,7 @@ window.NXViews.usage = c => {
       const pct=Math.min(100,Math.max(0,w.remaining_fraction*100));
       const label=account?.archived?'归档时':esc(resetLabel(w));
       const warning=platform==='antigravity'?(pct<=10?'low':''):(pct<=20?'low danger':'');
-      return `<div class="agent-quota-window ${w.historical?'quota-history':warning}"><div class="quota-bar-head"><span class="quota-label">${w.window==='mcp'?'MCP':w.window==='5h'?'5h':'周'}${w.historical?'历史':'剩余'}</span><span class="reset mono">${label}</span><b class="mono">${Number(pct.toFixed(1))}%</b></div><div class="track"><span style="width:${pct}%"></span></div></div>`;
+      return `<div class="agent-quota-window ${w.historical?'quota-history':warning}"><div class="quota-bar-head"><span class="quota-label">${w.window==='mcp'?'MCP':w.window==='5h'?'5h':'周'}剩余</span><span class="reset mono">${label}</span><b class="mono">${Number(pct.toFixed(1))}%</b></div><div class="track"><span style="width:${pct}%"></span></div></div>`;
     }).join('')}</div></div>`).join('')}</div></section>`:'';
   function queryTime(timestamp, previous=false, archived=false) {
     if(!timestamp)return '';
