@@ -45,12 +45,14 @@ def check_focus_reasons(browser):
         page.wait_for_function('focusCalls.at(-1)?.[3]===false')
         page.get_by_role('button', name='查看全部账号额度').click()
         page.locator('#sheet [data-action=add]').click()
+        page.locator('[data-action=toggle-account-platform]').click()
         page.get_by_role('radio', name='DeepSeek', exact=True).click()
         page.wait_for_function('focusCalls.at(-1)?.[4]===true')
         page.locator('#provider-account').focus()
         page.locator('#provider-account').blur()
         assert page.evaluate('focusCalls.at(-1)?.[4]===true')
         page.locator('#provider-account').focus()
+        page.locator('[data-action=toggle-account-platform]').click()
         page.get_by_role('radio', name='Antigravity').click()
         page.wait_for_function('focusCalls.at(-1)?.[4]===false')
         page.keyboard.press('Escape')
@@ -323,6 +325,7 @@ def check_full_refresh_and_switch(browser, theme, output):
         status = dock.locator('.status-notification .status-text')
         expect(status).to_have_text('正在保存当前账号凭据…')
         roster_scroll = page.locator('.quota-overview-list')
+        rows.last.scroll_into_view_if_needed()
         list_bottom, dock_top, last_account_bottom = roster_scroll.evaluate('''list=>{
           const dock=list.closest('.sheet').querySelector('.status-dock').getBoundingClientRect();
           const bottom=list.getBoundingClientRect().bottom;

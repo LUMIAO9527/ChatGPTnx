@@ -9,9 +9,20 @@ const accountPlatforms={
 window.NXViews.accountPlatforms=accountPlatforms;
 const platformRadio=(action,value,label,selected,mark='',locked=false)=>`<button type="button" class="control control--small control--check" role="radio" aria-checked="${selected}" tabindex="${selected?0:-1}" data-action="${action}" data-value="${value}" ${locked?'disabled':''}>${mark}<span>${label}</span></button>`;
 
-window.NXViews.accountPlatformPicker = (selected,locked=false) =>
-  `<div class="account-platform-picker" role="radiogroup" aria-label="选择平台">${Object.entries(accountPlatforms).map(([id,label])=>
-    platformRadio('account-platform',id,label,id===selected,window.NXAgentMark(id),locked)).join('')}</div>`;
+window.NXViews.accountPlatformPicker = ({ui,icon},locked=false) => {
+  const selected=ui.addPlatform,open=ui.addPlatformOpen&&!locked;
+  return `<div class="account-platform-switch">
+    <button type="button" class="control account-platform-trigger" data-action="toggle-account-platform"
+      aria-expanded="${open}" aria-controls="account-platform-options" ${locked?'disabled':''}>
+      ${window.NXAgentMark(selected)}<strong>${accountPlatforms[selected]}</strong>
+      <span>切换平台 ${icon('chevron')}</span>
+    </button>
+    <div id="account-platform-options" class="account-platform-options" data-open="${open}" ${open?'':'inert aria-hidden="true"'}>
+      <div><div class="account-platform-picker" role="radiogroup" aria-label="选择平台">${Object.entries(accountPlatforms).map(([id,label])=>
+        platformRadio('account-platform',id,label,id===selected,window.NXAgentMark(id))).join('')}</div></div>
+    </div>
+  </div>`;
+};
 
 function localSourceStatus(report,platform) {
   if(report?.available?.[platform])return '已检测到本机数据';
@@ -50,17 +61,21 @@ window.NXViews.providerBinding = context => {
     ${list?`<section class="provider-management surface-card" aria-label="已绑定账号"><h3>已绑定账号</h3>${list}</section>`:''}`;
 };
 
-function quotaSourceCard(context,{platform,label,account,values,detail,title=detail}) {
+function quotaBadge(esc, membership) {
+  return membership?`<span class="badge" title="${esc(membership)}">${esc(membership)}</span>`:'';
+}
+
+function quotaSourceCard(context,{platform,membership,account,values,detail,title=detail}) {
   const {esc}=context;
   return `<div class="quota-source-row surface-card" data-platform="${esc(platform)}">${window.NXAgentMark(platform,'avatar')}
-    <div class="quota-overview-main"><span class="identity-title"><strong title="${esc(account)}">${esc(account)}</strong><span class="badge">${esc(label)}</span></span>
+    <div class="quota-overview-main"><span class="identity-title"><strong title="${esc(account)}">${esc(account)}</strong>${quotaBadge(esc,membership)}</span>
       <div class="quota-source-values" title="${esc(title)}">${values.map(value=>`<strong class="mono">${esc(value)}</strong>`).join('<span aria-hidden="true"> · </span>')}${detail?`<small>${esc(detail)}</small>`:''}</div></div></div>`;
 }
 
-function localQuotaCards(context) {
-  return (context.ui.accountSources?.rows||[]).map(row=>{
+function localQuotaSources(rows) {
+  return rows.flatMap(row=>{
     const label=accountPlatforms[row.platform];
-    if(!label)return '';
+    if(!label)return [];
     const values=(row.wallets||[]).map(formatBillingMoney);
     const groups=row.quota?.groups||[];
     for(const group of groups){
@@ -69,16 +84,100 @@ function localQuotaCards(context) {
       if(buckets.length)values.push([group.name,...buckets].filter(Boolean).join(' '));
     }
     const status={reauth:'需重新授权',failed:'查询失败','signed-out':'未登录'}[row.wallet_status];
-    if(!values.length&&!status)return '';
-    return quotaSourceCard(context,{platform:row.platform,label,account:row.name||label,values:values.length?values:['—'],
-      detail:status||(row.stale||row.quota?.stale||row.active===false?'上次记录':'')});
-  }).join('');
+    if(!values.length&&!status)return [];
+    return [{row,platform:row.platform,membership:row.plan||(row.wallets?.length?'按量':''),account:row.name||label,
+      values:values.length?values:['—'],detail:status||(row.stale||row.quota?.stale||row.active===false?'上次记录':'')}];
+  });
+}
+
+const quotaWindows=[['5h','5h'],['weekly','周']];
+
+function quotaTotals(accounts,local,duration) {
+  const groups=new Map(),participants=new Set();
+  function add(account,group,window,fraction) {
+    if(!quotaWindows.some(([id])=>id===window)||!Number.isFinite(fraction))return;
+    if(!groups.has(group))groups.set(group,new Map());
+    const totals=groups.get(group);
+    totals.set(window,(totals.get(window)||0)+Math.min(1,Math.max(0,fraction)));
+    participants.add(account);
+  }
+  for(const a of accounts){
+    if(a.ok!==true||a.archived||a.quota_legacy||a.quota_retained)continue;
+    const {displayWindows,historicalWindow}=window.NXComponents;
+    for(const w of displayWindows(a)){
+      if(!historicalWindow(w))add(a,'',({300:'5h',10080:'weekly'})[duration(w)],(100-w.used)/100);
+    }
+  }
+  for(const row of local){
+    if(row.archived||row.stale||row.quota?.stale)continue;
+    for(const group of row.quota?.groups||[]){
+      for(const bucket of group.buckets){
+        if(bucket.reset_time&&Date.parse(bucket.reset_time)<=Date.now())continue;
+        add(row,group.name||'',bucket.window,bucket.remaining_fraction);
+      }
+    }
+  }
+  return {groups,count:participants.size};
+}
+
+function moneyTotals(values) {
+  // The provider bridge serializes decimal amounts with up to 12 fractional digits.
+  const scale=1_000_000_000_000n,totals=new Map();
+  for(const value of values){
+    if(!value||!['CNY','USD'].includes(value.currency))continue;
+    const match=/^(-?)(\d+)(?:\.(\d{1,12}))?$/.exec(String(value.amount));
+    if(!match)continue;
+    const [_,sign,whole,fraction='']=match;
+    const amount=(BigInt(whole)*scale+BigInt(fraction.padEnd(12,'0')))*(sign?-1n:1n);
+    totals.set(value.currency,(totals.get(value.currency)||0n)+amount);
+  }
+  return [...totals].sort(([a],[b])=>a.localeCompare(b)).map(([currency,amount])=>{
+    const absolute=amount<0n?-amount:amount;
+    const fraction=String(absolute%scale).padStart(12,'0').replace(/0+$/,'').padEnd(2,'0');
+    return formatBillingMoney({currency,amount:`${amount<0n?'-':''}${absolute/scale}.${fraction}`});
+  });
+}
+
+function quotaSummaryCard({esc,duration},platform,accounts,providers,local) {
+  const all=platform==='all';
+  const {groups,count}=quotaTotals(accounts,all?[]:local,duration);
+  const balances=moneyTotals([
+    ...providers.filter(row=>row.status==='fresh'&&!row.snapshot?.stale&&!row.snapshot?.billing)
+      .flatMap(row=>row.snapshot?.wallets?.map(wallet=>wallet.available)||[]),
+    ...local.filter(row=>!row.archived&&!row.stale&&row.wallet_status==='ready').flatMap(row=>row.wallets||[])
+  ]);
+  const billing=platform==='copilot'?moneyTotals(providers.filter(row=>
+    row.status==='fresh'&&!row.snapshot?.stale&&row.snapshot?.billing?.current_period===true
+  ).map(row=>row.snapshot.billing.net_amount)):[];
+  const windows=[...groups].map(([name,totals])=>`<div class="quota-summary-group">
+    ${name?`<small>${esc(name)}</small>`:''}
+    <div class="quota-summary-windows">${quotaWindows.map(([id,label])=>{
+      if(!totals.has(id))return `<span data-summary-window="${id}"><em>${label} 剩余</em><strong>—</strong></span>`;
+      const total=totals.get(id);
+      const percentage=Number((total*100).toFixed(2));
+      return `<span data-summary-window="${id}"><em>${label} 剩余</em><strong class="mono">${percentage}%</strong><small>≈ ${total.toFixed(2)} 个满额周期</small></span>`;
+    }).join('')}</div></div>`).join('');
+  const money=balances.length?['可用总余额',balances]:billing.length?['本期账单净额',billing]:null;
+  return `<section class="quota-summary surface-card" aria-label="综合额度换算">
+    <div class="quota-summary-head"><strong>综合额度换算</strong>${count?`<small>${all?'ChatGPT · ':''}共 ${count} 个账号</small>`:''}</div>
+    ${windows}
+    ${money?`<div class="quota-summary-money"><small>${money[0]}</small><strong class="mono">${esc(money[1].join(' · '))}</strong></div>`:''}
+    ${!windows&&!money?'<small>暂无可汇总额度</small>':''}
+  </section>`;
 }
 
 window.NXViews.accounts = context => {
   const {data,ui,esc,icon,name,plan,duration,resetTitle,compactReset,quotaValue,resetValue,segmented,remaining} = context;
   function quotaOverviewContent(){
-    const sorted=[...data.accounts].sort((a,b)=>{
+    const providers=data.provider_accounts||[],local=localQuotaSources(ui.accountSources?.rows||[]);
+    const ordered=[...new Set(['antigravity','deepseek','moonshot','copilot',...Object.keys(accountPlatforms)])];
+    const sources=new Set([...providers.map(row=>row.provider),...local.map(source=>source.platform)]);
+    const platforms=['all','codex',...ordered.filter(id=>id!=='codex'&&sources.has(id))];
+    const platform=platforms.includes(ui.quotaPlatform)?ui.quotaPlatform:'all';
+    const all=platform==='all',accept=id=>all||id===platform;
+    const selectedProviders=providers.filter(row=>accept(row.provider));
+    const selectedLocal=local.filter(row=>accept(row.platform));
+    const sorted=(accept('codex')?[...data.accounts]:[]).sort((a,b)=>{
       if(ui.quotaScope==='relay'&&ui.quotaMetric==='quota'){
         const order=data.relay_order||[],ai=order.indexOf(a.email),bi=order.indexOf(b.email);
         return (ai<0?Infinity:ai)-(bi<0?Infinity:bi) || name(a).localeCompare(name(b),'zh-CN');
@@ -91,14 +190,23 @@ window.NXViews.accounts = context => {
       const {displayWindows,historicalWindow,quotaStatus,quotaPlaceholder}=window.NXComponents;
       const status=quotaStatus(a);
       const windows=displayWindows(a).slice(0,2).map(w=>`<span class="quota-overview-window ${historicalWindow(w)?'quota-history':100-w.used<=10?'danger':''}" data-window-minutes="${esc(duration(w))}"><em>${esc(w.label)}${historicalWindow(w)?'历史':''}</em><strong class="mono">${remaining(w)}%</strong><small class="reset mono" data-reset="${w.resets_at}" data-reset-compact title="${esc(resetTitle(w.resets_at))}">${compactReset(w.resets_at)}</small></span>`).join('');
-      return `<button class="quota-overview-row surface-card" data-action="detail" data-email="${esc(a.email)}">${window.NXComponents.avatar(a)}<span class="quota-overview-main"><span class="identity-title"><strong title="${esc(name(a))}">${esc(name(a))}</strong><span class="badge">${esc(plan(a.plan))}</span>${a.email===data.current?'<span class="current-chip">当前</span>':''}</span><span class="quota-overview-windows" ${windows&&status?`title="${esc(status)}"`:''}>${windows||`<span class="muted small">${esc(quotaPlaceholder(a))}</span>`}</span></span>${icon('chevron')}</button>`;
+      return `<button class="quota-overview-row surface-card" data-platform="codex" data-action="detail" data-email="${esc(a.email)}">${window.NXAgentMark('codex','avatar')}<span class="quota-overview-main"><span class="identity-title"><strong title="${esc(name(a))}">${esc(name(a))}</strong>${quotaBadge(esc,a.plan&&a.plan!=='unknown'?plan(a.plan):'')}${a.email===data.current?'<span class="current-chip">当前</span>':''}</span><span class="quota-overview-windows" ${windows&&status?`title="${esc(status)}"`:''}>${windows||`<span class="muted small">${esc(quotaPlaceholder(a))}</span>`}</span></span>${icon('chevron')}</button>`;
     }).join('');
     const metrics=[['quota','额度'],['time','时间']],scopes=[['relay','接力'],['five','5h'],['week','周']];
-    const providers=(data.provider_accounts||[]).map(row=>quotaSourceCard(context,{
-      ...providerQuota(row),platform:row.provider,label:accountPlatforms[row.provider]||row.provider,account:row.account
+    const providerCards=selectedProviders.map(row=>quotaSourceCard(context,{
+      ...providerQuota(row),platform:row.provider,membership:row.plan||row.snapshot?.plan||
+        (row.provider==='deepseek'||row.provider==='moonshot'?'按量':''),account:row.account
     })).join('');
-    const cards=rows+providers+localQuotaCards(context);
-    return `<div class="quota-overview-toolbar">${segmented({label:'排序依据',action:'quota-metric',options:metrics,value:ui.quotaMetric,className:'quota-metric'})}${segmented({label:'额度窗口',action:'quota-scope',options:scopes,value:ui.quotaScope,className:'quota-scope'})}</div><div class="quota-overview-list" data-motion-list="quota">${cards||'<div class="empty surface-card"><h3>暂无账号</h3></div>'}</div>`;
+    const cards=rows+providerCards+selectedLocal.map(source=>quotaSourceCard(context,source)).join('');
+    const filters=platforms.map(id=>{
+      const label=id==='all'?'全部账号':accountPlatforms[id];
+      return `<button type="button" class="control control--small quota-platform-filter" data-action="quota-platform"
+        data-value="${id}" aria-pressed="${id===platform}" aria-label="${label}" title="${label}">${id==='all'?context.brandMark():window.NXAgentMark(id)}</button>`;
+    }).join('');
+    return `<div class="quota-overview-toolbar">
+      <div class="quota-platform-rail" role="group" aria-label="按平台筛选">${filters}</div>
+      ${accept('codex')?`${segmented({label:'排序依据',action:'quota-metric',options:metrics,value:ui.quotaMetric,className:'quota-metric'})}${segmented({label:'额度窗口',action:'quota-scope',options:scopes,value:ui.quotaScope,className:'quota-scope'})}`:''}
+    </div><div class="quota-overview-list" data-motion-list="quota">${quotaSummaryCard(context,platform,sorted,selectedProviders,selectedLocal.map(source=>source.row))}${cards||'<div class="empty surface-card"><h3>暂无账号</h3></div>'}</div>`;
   }
   return quotaOverviewContent();
 };

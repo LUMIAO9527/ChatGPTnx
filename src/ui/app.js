@@ -35,7 +35,7 @@
     codexPrompt:null,
     codexCapability:"unknown",
     codexBrowserChosen:false,
-    binding:null,connectionForm:null};
+    binding:null,connectionForm:null,addPlatformOpen:false,quotaPlatform:'all'};
   let connected = false, bridgeError = '', acting = false, previousFocus = null, previousFocusKey = null, freshSignature = '', pollTimer = null, panelVisible = !!config.demo;
   let focusFlags=[], focusGuardRevision=0, statementDialog=null, folderPickerPending=false;
   const panelEditorSelector='input:not([type=checkbox],[type=radio],[type=file]),textarea,select,[contenteditable=true]';
@@ -418,6 +418,10 @@
   function sheetHistory() {
     const saved={page:ui.page,email:ui.email,scope:ui.scope,usagePlatform:ui.usagePlatform,
       scroll:captureScroll(sheet),focus:focusKey(document.activeElement)};
+    if(ui.page==='quota-overview'){
+      saved.quotaPlatform=ui.quotaPlatform;
+      saved.quotaOffset=sheet.querySelector('.quota-platform-rail')?.scrollLeft||0;
+    }
     if(['settings','detail','data-transfer','account-transfer'].includes(ui.page)){
       saved.disclosures=[...ui.disclosures];
       saved.collectionPages={...ui.collectionPages};
@@ -611,12 +615,15 @@
     ui.page=page;ui.email=target;
     if(page==='add'){
       ui.addPlatform=['deepseek','moonshot','copilot'].includes(expand)&&!data.adding&&data.login?.kind!=='add'?expand:'codex';
+      ui.addPlatformOpen=false;
       ui.providerRegion='cn';
     }
+    if(page==='quota-overview')ui.quotaPlatform=saved?.quotaPlatform||'all';
     if(page==='usage'&&ui.scope!=='all')void loadProviderSavings(ui.scope);
     ui.connectionForm=saved?.connectionForm||(Object.hasOwn(NXConnection.titles,page)?{page}:null);
     home.inert=true;sheet.hidden=false;
     setSize('workspace');renderSheet(false);
+    if(saved?.quotaOffset)sheet.querySelector('.quota-platform-rail').scrollLeft=saved.quotaOffset;
     if(saved){restoreScroll(sheet,saved.scroll);restoreFocus(sheet,saved.focus);}
     if(!saved?.focus||!sheet.contains(document.activeElement)) $('#sheet-title')?.focus({preventScroll:true});
     window.NXMotion?.paint(sheet);
@@ -777,13 +784,12 @@
     notify:(message,options)=>notify(message,options)};}
   let composingField=null, deferredSheet=false;
   let usageOffset=0;
-  function bindUsageRail(rail){
+  function bindPlatformRail(rail,offset=rail?.scrollLeft){
     if(!rail)return;
-    rail.scrollLeft=usageOffset;
+    rail.scrollLeft=offset;
     const sync=()=>{
-      usageOffset=rail.scrollLeft;
-      rail.toggleAttribute('data-fade-left',usageOffset>0);
-      rail.toggleAttribute('data-fade-right',usageOffset+rail.clientWidth<rail.scrollWidth-.5);
+      rail.toggleAttribute('data-fade-left',rail.scrollLeft>0);
+      rail.toggleAttribute('data-fade-right',rail.scrollLeft+rail.clientWidth<rail.scrollWidth-.5);
     };
     rail.onscroll=sync;
     rail.onwheel=e=>{
@@ -913,7 +919,7 @@
         if(ui.addPlatform!=='codex'){
           const binds=['deepseek','moonshot','copilot'].includes(ui.addPlatform);
           cls='account-platform-body';
-          body=window.NXViews.accountPlatformPicker(ui.addPlatform)+(binds
+          body=window.NXViews.accountPlatformPicker(viewContext(),!!providerPending)+(binds
             ?window.NXViews.providerBinding(viewContext()):window.NXViews.localAccountSource(viewContext()));
           if(binds)foot=`<button type="button" class="control control--large secondary" data-action="back">返回</button><button type="submit" class="control control--large primary" form="provider-bind-form" ${providerPending?'disabled':''}>绑定</button>`;
           break;
@@ -940,7 +946,7 @@
         const savingForm=expanded&&!entry&&!data.adding;
         const inlineProblem=expanded&&!entry&&draft.problem&&draft.original;
         const platforms=inlineProblem?loginHero('plus','ChatGPT / Codex',''):
-          window.NXViews.accountPlatformPicker('codex',locked||checking||downloading);
+          window.NXViews.accountPlatformPicker(viewContext(),locked||checking||downloading);
         body=platforms+codexCard+loginMaterial({
           symbol:'copy',title:email||'从剪贴板导入',
           meta:email?draft.savedNotice||'已存登录资料':'邮箱、密码和 2FA 密钥',
@@ -990,7 +996,8 @@
     for(const [id,text] of oldErrors){const node=sheet.querySelector('#'+id);if(node)node.textContent=text;}
     paintNotifications();restoreScroll(sheet,position);restoreFocus(sheet,key);feedback.paint();
     publishPanelFocus();
-    bindUsageRail(sheet.querySelector('.usage-platform-rail'));
+    bindPlatformRail(sheet.querySelector('.usage-platform-rail'),usageOffset);
+    bindPlatformRail(sheet.querySelector('.quota-platform-rail'));
     if(preserve)window.NXMotion?.paint(sheet);
     window.NXUsageMotion?.afterPatch(sheet,rangePose);
     window.NXLocalMotion?.afterLogin(sheet,loginPose);
@@ -1111,7 +1118,9 @@
       }
       const previousAddStatus=data.add_login_status,revealAdd=workflowResume,recovered=!!bridgeError;
       const prev=JSON.stringify(data);data={...value,settings:{...defaults,...value.settings}};preferences.reconcile(data,settingsTicket);connected=true;bridgeError='';workflowResume=false;
-      if(ui.page==='add'&&(data.adding||data.login?.kind==='add'))ui.addPlatform='codex';
+      if(ui.page==='add'&&(data.adding||data.login?.kind==='add')){
+        ui.addPlatform='codex';ui.addPlatformOpen=false;
+      }
       if(data.login?.kind===ui.page&&data.login.phase==='waiting'){
         if(ui.codexCapability!=='available')codexCheck++;
         ui.codexCapability='available';
@@ -1764,13 +1773,26 @@
       case 'record-hotkey':ui.recording=target;renderSheet();break;
       case 'pick':{const clearing=data.settings.relay_pick===target||data.relay_wait?.email===target;await run(clearing?'cancel_relay_pick':'set_relay_pick',target);break;}
       case 'quota-overview':show('quota-overview');break;
+      case 'quota-platform':
+        if(ui.quotaPlatform!==val){
+          window.NXMotion?.settlePage();
+          ui.quotaPlatform=val;renderSheet();
+          sheet.querySelector('.quota-overview-list').scrollTop=0;
+        }
+        break;
       case 'manage-provider':show('add',null,true,null,val);break;
+      case 'toggle-account-platform':
+        ui.addPlatformOpen=!ui.addPlatformOpen;renderSheet();break;
       case 'account-platform':
-        if(ui.addPlatform===val||providerPending||!Object.hasOwn(window.NXViews.accountPlatforms,val))break;
-        if(ui.addPlatform==='codex')ui.loginBrowserMenuOpen=false;
-        ui.addPlatform=val;ui.providerRegion='cn';ui.providerConfirm=null;
-        for(const id of ['provider-account','provider-credential']){const field=$('#'+id);if(field)field.value='';}
+        if(!ui.addPlatformOpen||providerPending||!Object.hasOwn(window.NXViews.accountPlatforms,val))break;
+        ui.addPlatformOpen=false;
+        if(ui.addPlatform!==val){
+          if(ui.addPlatform==='codex')ui.loginBrowserMenuOpen=false;
+          ui.addPlatform=val;ui.providerRegion='cn';ui.providerConfirm=null;
+          for(const id of ['provider-account','provider-credential']){const field=$('#'+id);if(field)field.value='';}
+        }
         renderSheet();
+        sheet.querySelector('[data-action="toggle-account-platform"]')?.focus({preventScroll:true});
         break;
       case 'provider-region':ui.providerRegion=val;renderSheet();break;
       case 'provider-refresh':if(await providerAction('provider_refresh',target))await poll(true);break;
@@ -1913,6 +1935,12 @@
   document.addEventListener('keydown',async e=>{
     if(e.key==='Tab'||e.key.startsWith('Arrow'))app.setAttribute('data-keyboard','');
     const radio=e.target.closest?.('[role="radio"]');
+    if(e.key==='Escape'&&ui.page==='add'&&ui.addPlatformOpen&&e.target.closest?.('.account-platform-switch')){
+      e.preventDefault();
+      ui.addPlatformOpen=false;renderSheet();
+      sheet.querySelector('[data-action="toggle-account-platform"]')?.focus({preventScroll:true});
+      return;
+    }
     const step={ArrowLeft:-1,ArrowUp:-1,ArrowRight:1,ArrowDown:1}[e.key];
     if(radio&&(step||e.key==='Home'||e.key==='End')){
       e.preventDefault();

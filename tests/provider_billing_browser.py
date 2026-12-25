@@ -26,7 +26,7 @@ def data(*, prior=False, rate_limited=False):
              snapshot=dict(captured_at=captured, wallets=[wallet('128.64'), wallet('9.2', 'USD')])),
         dict(id='b' * 32, provider='moonshot', account='研究工作区', region='cn', status='fresh',
              snapshot=dict(captured_at=captured, wallets=[wallet('48.2')])),
-        dict(id='c' * 32, provider='copilot', account='fixture', region='intl',
+        dict(id='c' * 32, provider='copilot', account='fixture', region='intl', plan='Pro',
              status='rate_limited' if rate_limited else 'fresh',
              snapshot=dict(captured_at=captured, wallets=[], delayed=True, stale=prior, billing=dict(
                  start='2026-11-01' if prior else '2026-12-01',
@@ -87,7 +87,6 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
     try:
         page.set_content(panel(demo=True))
         page.evaluate('NXPreviewReady')
-        page.evaluate("NXDemo.scenario('single-account')")
         install_fixture(page, data(prior=prior, rate_limited=unavailable),
                         summary(unattributed=prior, unavailable=unavailable))
         page.evaluate("""async ([theme,material])=>{
@@ -100,8 +99,26 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         expect(page.locator('html')).to_have_attribute('data-appearance', theme)
         assert root.evaluate('(node)=>node.clientWidth') == 312
         group = page.locator('.quota-overview-list')
+        rail = page.get_by_role('group', name='按平台筛选')
+        all_accounts = rail.get_by_role('button', name='全部账号')
+        expect(all_accounts).to_have_attribute('aria-pressed', 'true')
+        expect(all_accounts.locator('.mark svg')).to_have_count(1)
+        assert rail.evaluate('(node)=>node.scrollWidth>node.clientWidth')
+        assert page.locator('#sheet').evaluate('(node)=>node.scrollWidth<=node.clientWidth+1')
+        combined = group.locator(':scope > :first-child')
+        expect(combined).to_have_class('quota-summary surface-card')
+        expect(combined.get_by_text('ChatGPT · 共 4 个账号')).to_be_visible()
+        expect(combined.locator('[data-summary-window="5h"] strong')).to_have_text('181%')
+        expect(combined.locator('[data-summary-window="5h"] small')).to_have_text('≈ 1.81 个满额周期')
+        expect(combined.locator('[data-summary-window="weekly"] strong')).to_have_text('166%')
+        expect(combined.locator('.quota-summary-money strong')).to_have_text('¥191.64 · $9.20')
+        expect(group.locator('.quota-overview-row .avatar[data-agent-mark=codex] svg')).to_have_count(5)
+        assert sorted(group.locator('.quota-overview-row .badge').all_text_contents()) == ['Plus'] * 4 + ['Pro']
+        expect(group.locator('.quota-overview-row').filter(has=page.locator('.current-chip')).locator('.badge')).to_have_text('Plus')
         deepseek = group.locator('[data-platform=deepseek]')
         copilot = group.locator('[data-platform=copilot]')
+        expect(deepseek.locator('.badge')).to_have_text('按量')
+        expect(copilot.locator('.badge')).to_have_text('Pro')
         expect(deepseek.locator('.quota-source-values')).to_contain_text('¥128.64 · $9.20')
         expect(copilot.locator('.quota-source-values')).to_contain_text('$3.18 · 318 credits')
         expect(group.locator('[data-platform=antigravity]').first).to_be_attached()
@@ -116,40 +133,75 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         assert group.evaluate('(node)=>node.scrollWidth<=node.clientWidth+1')
         if not prior:
             root.screenshot(path=output / f'quota-{material}-{theme}.png', animations='disabled')
+        rail.get_by_role('button', name='ChatGPT / Codex').click()
+        expect(combined.get_by_text('共 4 个账号', exact=True)).to_be_visible()
+        expect(group.locator('.quota-source-row')).to_have_count(0)
+        expect(combined.locator('.quota-summary-money')).to_have_count(0)
+        rail.get_by_role('button', name='Antigravity').click()
+        expect(combined.get_by_text('共 1 个账号', exact=True)).to_be_visible()
+        expect(combined.locator('[data-summary-window="5h"] strong')).to_have_text(['84%', '100%'])
+        expect(combined.locator('[data-summary-window="weekly"] strong')).to_have_text(['7%', '62%'])
+        expect(group.locator('[data-platform]')).to_have_count(2)
+        rail.get_by_role('button', name='DeepSeek', exact=True).click()
+        expect(group.locator('[data-platform]')).to_have_count(1)
+        expect(combined.locator('.quota-summary-money strong')).to_have_text('¥128.64 · $9.20')
+        rail.get_by_role('button', name='ZCode').focus()
+        assert rail.evaluate('(node)=>node.scrollLeft') > 0
+        rail.get_by_role('button', name='GitHub Copilot').click()
+        expect(group.locator('[data-platform]')).to_have_count(1)
+        if prior:
+            expect(combined.get_by_text('暂无可汇总额度')).to_be_visible()
+        else:
+            expect(combined.locator('.quota-summary-money')).to_have_text('本期账单净额$3.18')
+        all_accounts.click()
 
         page.locator('#sheet [data-action=add]').click()
         expect(page.get_by_role('heading', name='添加账号', exact=True)).to_be_visible()
+        trigger = page.locator('[data-action=toggle-account-platform]')
         picker = page.get_by_role('radiogroup', name='选择平台')
         codex = picker.get_by_role('radio', name='ChatGPT / Codex')
+        expect(trigger).to_have_attribute('aria-expanded', 'false')
+        expect(picker).to_have_count(0)
+        expect(page.locator('[data-action=import-credential-open]')).to_be_visible()
+        if not prior:
+            root.screenshot(path=output / f'add-{material}-{theme}.png', animations='disabled')
+        trigger.click()
         expect(codex).to_have_attribute('aria-checked', 'true')
         expect(picker.get_by_role('radio')).to_have_count(10)
         expect(picker.locator('.agent-mark svg')).to_have_count(10)
-        expect(page.locator('[data-action=import-credential-open]')).to_be_visible()
+        if not prior:
+            root.screenshot(path=output / f'add-expanded-{material}-{theme}.png', animations='disabled')
+        trigger.press('Escape')
+        expect(trigger).to_have_attribute('aria-expanded', 'false')
         page.locator('[data-action=toggle-add-fields]').click()
         page.locator('#add-email').fill('codex@example.invalid')
+        trigger.click()
         codex.focus()
         page.keyboard.press('ArrowRight')
-        antigravity = picker.get_by_role('radio', name='Antigravity')
-        expect(antigravity).to_be_focused()
-        expect(antigravity).to_have_attribute('aria-checked', 'true')
+        expect(trigger).to_be_focused()
+        expect(trigger).to_have_attribute('aria-expanded', 'false')
+        expect(trigger).to_contain_text('Antigravity')
         expect(page.locator('.account-source')).to_contain_text('已检测到本机数据')
         expect(page.locator('#provider-bind-form')).to_have_count(0)
+        trigger.click()
         codex.click()
+        expect(trigger).to_have_attribute('aria-expanded', 'false')
         expect(page.locator('#add-email')).to_have_value('codex@example.invalid')
         expect(page.locator('[data-action=add-save]')).to_be_visible()
 
+        trigger.click()
         picker.get_by_role('radio', name='DeepSeek', exact=True).click()
+        expect(trigger).to_have_attribute('aria-expanded', 'false')
         expect(page.locator('#sheet select')).to_have_count(0)
         expect(page.locator('#provider-credential')).to_have_attribute('type', 'password')
         overflow = page.locator('#sheet :is(.account-platform-picker,.account-platform-picker button,.provider-form,.provider-management-row)').evaluate_all(
             "(nodes)=>nodes.filter(node=>node.scrollWidth>node.clientWidth+1).map(node=>[node.textContent.trim(),node.scrollWidth,node.clientWidth])")
         assert not overflow, overflow
-        assert page.locator('.agent-mark[data-agent-mark=deepseek] svg').evaluate('(node)=>node.getBoundingClientRect().width') == 20
-        if not prior:
-            root.screenshot(path=output / f'add-{material}-{theme}.png', animations='disabled')
+        assert trigger.locator('.agent-mark[data-agent-mark=deepseek] svg').evaluate('(node)=>node.getBoundingClientRect().width') == 16
         page.locator('[data-action=provider-refresh]').click()
         page.wait_for_function("billingCalls.some(([method,id])=>method==='provider_refresh'&&id==='a'.repeat(32))")
         page.fill('#provider-credential', 'discard-on-platform-change')
+        trigger.click()
         picker.get_by_role('radio', name='Moonshot').click()
         expect(page.locator('#provider-credential')).to_have_value('')
         region = page.get_by_role('radiogroup', name='地区')
@@ -163,6 +215,7 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         page.wait_for_function("billingCalls.some(([m,b])=>m==='provider_bind'&&b.provider==='moonshot'&&b.region==='intl')")
         copilot_radio = picker.get_by_role('radio', name='GitHub Copilot')
         expect(page.get_by_role('button', name='绑定', exact=True)).to_be_enabled()
+        trigger.click()
         copilot_radio.click()
         expect(page.locator('#provider-bind-form')).to_contain_text('GitHub 用户名')
         expect(region).to_have_count(0)
@@ -197,6 +250,21 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
             expect(caption).to_contain_text('归属未知')
         elif not prior:
             expect(caption).to_have_text('12/01–01/01 · 78% 已定价估值')
+        if not prior:
+            page.evaluate("NXPreview.open(new URLSearchParams('open=resume-message'))")
+            field = page.locator('#resume-message')
+            expect(field).to_be_visible()
+            expect(field).to_have_value('继续')
+            style = """node=>{const s=getComputedStyle(node);
+                return [s.borderTopWidth,s.borderTopStyle,s.borderTopColor,s.backgroundColor,s.borderRadius];}"""
+            idle = field.evaluate(style)
+            assert idle[0:2] == ['1px', 'solid'] and all(value != 'rgba(0, 0, 0, 0)' for value in idle[2:4])
+            assert idle[4] != '0px'
+            field.focus()
+            assert field.evaluate(style)[2] != idle[2]
+            field.blur()
+            assert field.evaluate(style) == idle
+            root.screenshot(path=output / f'settings-resume-{material}-{theme}.png', animations='disabled')
         assert not errors, errors
     finally:
         page.close()
@@ -255,8 +323,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--browser', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--screenshots', type=Path)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
+    screenshots = args.screenshots or args.output
+    screenshots.mkdir(parents=True, exist_ok=True)
     os.environ['NX_BUILD_ROOT'] = str(args.output / 'build')
     assets = args.output / 'build' / 'resources' / 'remote-mobile'
     assets.mkdir(parents=True, exist_ok=True)
@@ -268,7 +339,7 @@ def main():
         results = []
         for theme in ('light', 'dark'):
             for material in ('glass', 'solid'):
-                desktop(browser, theme, args.output, material=material)
+                desktop(browser, theme, screenshots, material=material)
                 results.append(f'desktop-{material}-{theme}')
             mobile(browser, theme, args.output)
             results.append(f'mobile-{theme}')
@@ -278,7 +349,7 @@ def main():
         desktop(browser, 'light', args.output, prior=True, unavailable=True)
         mobile(browser, 'light', args.output, prior=True, unavailable=True)
         results.extend(['desktop-prior-rate-limited-unavailable', 'mobile-prior-rate-limited-unavailable'])
-    print(json.dumps({'passed': results, 'screenshots': 10}))
+    print(json.dumps({'passed': results, 'screenshots': 18}))
 
 
 if __name__ == '__main__':

@@ -176,6 +176,15 @@ button.control--embedded:focus-visible { outline-offset:-2px; }
 .field.field--regular { --field-size:var(--height-inline-field); }
 .field.field--inline:focus { background:var(--surface-hover); border-color:var(--muted); outline:none; }
 .field.field--inline::placeholder { color:var(--muted); }
+.field.field--inline#resume-message {
+  border-color:color-mix(in srgb,var(--ink) 14%,transparent);
+  background:color-mix(in srgb,var(--ink) 4%,transparent);
+  transition:border-color 160ms ease,background-color 160ms ease;
+}
+.field.field--inline#resume-message:focus {
+  border-color:color-mix(in srgb,var(--ink) 42%,transparent);
+  background:color-mix(in srgb,var(--ink) 8%,transparent);
+}
 .row-standard { height:var(--height-row); min-height:var(--height-row); }
 .form-row { display:flex; align-items:center; gap:var(--space-4); min-height:var(--height-form-row); font-size:var(--font-body); }
 .form-list--joined > .form-row:first-child { border-top:1px solid var(--line); }
@@ -568,6 +577,29 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .provider-value small,.provider-estimate small { display: block; color: var(--muted); font-size: var(--font-small); }
 .provider-actions { grid-column: 1 / -1; display: flex; justify-content: flex-end; gap: 6px; }
 .account-platform-picker { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:var(--space-3); }
+.account-platform-trigger {
+  --control-size:32px;
+  width:100%; display:flex; justify-content:flex-start; gap:8px;
+  font-size:var(--font-control); text-align:left;
+}
+.account-platform-trigger .agent-mark > svg { width:16px; height:16px; }
+.account-platform-trigger > span:last-child {
+  display:flex; align-items:center; gap:3px; margin-inline-start:auto;
+  color:var(--muted); font-size:var(--font-caption);
+}
+.account-platform-trigger .icon { width:12px; height:12px; transform:rotate(90deg); transition:transform 180ms ease; }
+.account-platform-trigger[aria-expanded="true"] .icon { transform:rotate(-90deg); }
+.account-platform-options {
+  display:grid; grid-template-rows:0fr; opacity:0; visibility:hidden;
+  transition:grid-template-rows 180ms ease,opacity 160ms ease,visibility 0s 180ms;
+}
+.account-platform-options[data-open="true"] { grid-template-rows:1fr; opacity:1; visibility:visible; transition-delay:0s; }
+.account-platform-options > div { min-height:0; overflow:hidden; }
+.account-platform-options .account-platform-picker { padding:8px 2px 2px; }
+.account-platform-picker .control:focus-visible { outline-offset:-2px; }
+@media (prefers-reduced-motion:reduce) {
+  .account-platform-options,.account-platform-trigger .icon,.field.field--inline#resume-message { transition:none; }
+}
 .account-platform-picker .control { --control-size:var(--control-size-regular); --control-padding:var(--space-1); gap:var(--space-1); min-width:0; font-size:var(--font-small); }
 .account-platform-picker .control:first-child,.account-platform-picker .control:last-child { grid-column:span 2; }
 .account-platform-picker .control > .agent-mark { flex:none; }
@@ -950,6 +982,28 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .sheet-body.account-platform-body { padding-inline:var(--flow-edge); }
 .quota-overview-toolbar { top:0; padding:0; }
 .quota-overview-toolbar .segmented { --segment-size:24px; height:32px; min-height:32px; }
+.quota-platform-rail { grid-column:1 / -1; min-width:0; }
+.quota-platform-filter {
+  --control-size:30px; --control-ink:var(--muted); --control-edge:var(--line);
+  flex:0 0 38px; padding:0;
+}
+.quota-platform-filter[aria-pressed="true"] {
+  --control-ink:var(--ink); --control-surface:var(--surface-2); --control-edge:var(--line);
+}
+.quota-platform-filter:focus-visible { outline-offset:-2px; }
+.quota-platform-filter .mark,.quota-platform-filter .agent-mark > svg { width:16px; height:16px; }
+.quota-summary { display:grid; gap:6px; min-width:0; padding:9px 10px; background:var(--surface); }
+.quota-summary-head,.quota-summary-money { display:flex; justify-content:space-between; align-items:baseline; gap:6px; }
+.quota-summary-head > strong { font-size:var(--font-title); }
+.quota-summary small,.quota-summary em { color:var(--muted); font-size:var(--font-caption); font-style:normal; }
+.quota-summary-group { display:grid; gap:3px; }
+.quota-summary-windows { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+.quota-summary-windows > span { display:flex; flex-wrap:wrap; align-items:baseline; gap:0 6px; }
+.quota-summary-windows small { flex:0 0 100%; }
+.quota-summary-windows strong { font-size:var(--font-emphasis); }
+.quota-summary-money strong { min-width:0; text-align:right; overflow-wrap:anywhere; font-size:var(--font-control); }
+.quota-summary-money small { flex:none; }
+.quota-overview-main .badge { flex:0 1 auto; max-width:50%; overflow:hidden; text-overflow:ellipsis; }
 .quota-overview-window[data-window-minutes="300"] { grid-column: 1; grid-row: 1; }
 .quota-overview-window[data-window-minutes="10080"] { grid-column: 2; grid-row: 1; }
 .quota-overview-window em,
@@ -1222,14 +1276,14 @@ button.login-material-identity, .login-material-toggle { background:transparent;
 .agent-mark { display: grid; place-items: center; color: inherit; background: transparent; }
 .agent-mark > svg { width: 20px; height: 20px; display: block; }
 .usage-report .agent-mark:is(.usage-platform-mark,.avatar) { color: var(--ink); opacity: .85; border: 0; }
-.usage-platform-rail {
+.usage-platform-rail,.quota-platform-rail {
   display: flex; gap: 6px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
   overscroll-behavior-x: contain;
   mask-image: linear-gradient(to right, var(--left,black), black 14px, black calc(100% - 14px), var(--right,black));
 }
-.usage-platform-rail[data-fade-left] { --left: transparent; }
-.usage-platform-rail[data-fade-right] { --right: transparent; }
-.usage-platform-rail:has(:focus-visible) { mask-image: none; }
+:is(.usage-platform-rail,.quota-platform-rail)[data-fade-left] { --left: transparent; }
+:is(.usage-platform-rail,.quota-platform-rail)[data-fade-right] { --right: transparent; }
+:is(.usage-platform-rail,.quota-platform-rail):has(:focus-visible) { mask-image: none; }
 .usage-platform-rail button:focus-visible { outline-offset: -2px; }
 .usage-platform-rail button { flex: 0 0 var(--platform-control-size); }
 .usage-platforms [data-action="usage-platform"] { --control-ink: var(--muted); padding: 0; }
