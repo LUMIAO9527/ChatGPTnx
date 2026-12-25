@@ -89,8 +89,8 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   function settingsGroup(label,content) {
     return `<section class="settings-section"><h3 class="section-heading">${esc(label)}</h3><div class="settings-list">${content}</div></section>`;
   }
-  function link(label,action,{className='',disabled=false,note=''}={}) {
-    const trail=disabled?`<span class="disclosure-meta">${esc(note||'暂不可用')}</span>`:icon('chevron');
+  function link(label,action,{className='',disabled=false,note='',symbol='chevron'}={}) {
+    const trail=disabled?`<span class="disclosure-meta">${esc(note||'暂不可用')}</span>`:icon(symbol);
     return `<button type="button" class="link-row surface-card${className?' '+className:''}" data-action="${esc(action)}"${disabled?' disabled aria-disabled="true"':''}><span>${esc(label)}</span>${trail}</button>`;
   }
   function pagination({page,totalPages,key='',label='列表',action='collection-page'}) {

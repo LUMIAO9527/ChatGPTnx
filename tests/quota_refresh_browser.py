@@ -444,13 +444,86 @@ def check_switch_recovery(browser, theme, output):
         page.close()
 
 
+def check_proxy_diagnostics(browser, theme, output):
+    from capture_previews import capture_panel
+
+    page = browser.new_page(viewport={'width': 312, 'height': 458},
+                            color_scheme=theme, reduced_motion='reduce')
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    try:
+        page.set_content(panel(demo=True))
+        page.evaluate('NXPreviewReady')
+        page.evaluate('''async theme=>{
+          const call=NXDemo.call;
+          let id=0;
+          window.diagFixture={failed:3,updated:0,reason:'network',notice:null,exports:0};
+          NXDemo.call=async(method,...args)=>{
+            const f=diagFixture;
+            if(method==='refresh'){
+              f.result={id:'diagnostics-'+(++id),kind:'refresh',ok:f.updated>0,
+                failed:f.failed,completed:f.updated+f.failed,updated:f.updated,failure_reason:f.reason};
+              return {ok:true,operation_id:f.result.id};
+            }
+            if(method==='export_diagnostics'){
+              f.exports++;
+              return f.exports===1?{ok:true,copied:true}:{ok:false};
+            }
+            const value=await call(method,...args);
+            return method==='get_data'?{...value,last_result:f.result,snapshot_notice:f.notice}:value;
+          };
+          await NXPreview.appearance(theme);
+          await NXPreview.refresh();
+        }''', theme)
+        refresh = page.get_by_role('button', name='刷新全部额度')
+        toast = page.locator('.status-dock .status-text')
+        refresh.click()
+        expect(toast).to_have_text('刷新失败：网络连接或代理不可用')
+        capture_panel(page, output / f'refresh-failed-{theme}.png', 312, 458)
+
+        page.evaluate("Object.assign(diagFixture,{failed:1,updated:2,reason:'reauth_required'})")
+        refresh.click()
+        expect(toast).to_have_text('成功 2 个，失败 1 个 · 登录已过期，请重新登录')
+        page.evaluate("Object.assign(diagFixture,{failed:3,updated:0,reason:'missing_snapshot'})")
+        refresh.click()
+        expect(toast).to_have_text('刷新失败：未找到本地凭据快照，请放回原程序目录')
+
+        page.evaluate("async()=>{diagFixture.notice='missing';await NXPreview.refresh()}")
+        warning = page.get_by_role('complementary', name='本地凭据提示')
+        expect(warning).to_contain_text('补齐 _data 和 snapshots')
+        warning.get_by_role('button', name='关闭本地凭据提示').click()
+        page.evaluate('NXPreview.refresh()')
+        expect(warning).to_have_count(0)
+        page.get_by_role('button', name='收起状态提示').click()
+
+        page.locator('#home [data-action=settings]').click()
+        row = page.locator('#sheet [data-action=diagnostics-export]')
+        row.scroll_into_view_if_needed()
+        expect(row).to_have_text('导出诊断日志')
+        capture_panel(page, output / f'export-diagnostics-{theme}.png', 312, 458)
+        row.click()
+        expect(row.locator('.control-feedback')).to_have_text('路径已复制')
+        row.click()
+        expect(row.locator('.control-feedback')).to_have_text('诊断日志导出失败')
+        assert page.evaluate('diagFixture.exports') == 2
+        assert not errors, errors
+    finally:
+        page.close()
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--browser', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--proxy-diagnostics-only', action='store_true')
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     with browser_session(args.browser) as browser:
+        if args.proxy_diagnostics_only:
+            for appearance in ('light', 'dark'):
+                check_proxy_diagnostics(browser, appearance, args.output)
+                print(f'{appearance} proxy diagnostics checks passed')
+            raise SystemExit(0)
         check_focus_reasons(browser)
         print('panel focus reasons passed')
         for appearance in ('light', 'dark'):

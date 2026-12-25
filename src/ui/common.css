@@ -33,6 +33,12 @@ body:not(.demo) #app {
 }
 #home, .sheet { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 #home { padding: 11px 14px 7px; gap: 8px; }
+.snapshot-notice {
+  display: flex; flex: 0 0 auto; align-items: flex-start; gap: 6px;
+  padding: 8px; color: var(--muted); font-size: var(--font-small); line-height: 1.45;
+}
+.snapshot-notice > .icon { flex: none; width: 14px; height: 14px; }
+.snapshot-notice > span { flex: 1; overflow-wrap: anywhere; }
 .header { display: flex; align-items: center; gap: 5px; flex: 0 0 34px; min-height: 34px; }
 .brand { display: flex; align-items: center; gap: 9px; margin-right: auto; font-size: var(--font-emphasis); font-weight: 650; letter-spacing: -.35px; }
 .mark { font-size: var(--font-brand-mark); font-weight: 750; letter-spacing: -1.5px; display: inline-flex; align-items: center; justify-content: center;

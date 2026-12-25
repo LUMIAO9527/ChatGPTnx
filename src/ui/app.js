@@ -15,7 +15,15 @@
     const c=current()||(data.adding?data.accounts.find(a=>a.email===data.add_state?.previous):null);
     const accounts=data.accounts.filter(a=>a.email!==c?.email);
     const main=c?accountCard(c,false,data.adding?'添加前账号':'正在使用'):'';
-    return header()+main+(data.switch_recovery_needed?recoveryButton():data.adding?'':relayButton())+`<section class="roster"><button class="section-head control section-link" data-action="quota-overview" aria-label="查看全部账号额度"><span>全部账号</span><span>${data.accounts.length} 个 · 查看全部 ${icon('chevron')}</span></button><div class="account-list">${accounts.map(accountRow).join('')||'<div class="roster-empty" role="status"><span>没有其他账号</span></div>'}</div></section>`+footer();
+    return header()+snapshotNotice()+main+(data.switch_recovery_needed?recoveryButton():data.adding?'':relayButton())+`<section class="roster"><button class="section-head control section-link" data-action="quota-overview" aria-label="查看全部账号额度"><span>全部账号</span><span>${data.accounts.length} 个 · 查看全部 ${icon('chevron')}</span></button><div class="account-list">${accounts.map(accountRow).join('')||'<div class="roster-empty" role="status"><span>没有其他账号</span></div>'}</div></section>`+footer();
+  }
+  let dismissedSnapshotNotice=false;
+  function snapshotNotice() {
+    if(dismissedSnapshotNotice||!data.snapshot_notice)return '';
+    const detail=data.snapshot_notice==='unreadable'
+      ? '本地凭据快照无法读取。请用原 Windows 用户打开，或从备份恢复凭据。'
+      : '未找到本地凭据快照。请放回原程序目录，或补齐 _data 和 snapshots。';
+    return `<aside class="snapshot-notice surface-card" aria-label="本地凭据提示">${icon('info')}<span role="status">${esc(detail)}</span>${actionButton({content:icon('close'),action:'dismiss-snapshot-notice',size:'small',iconOnly:true,label:'关闭本地凭据提示'})}</aside>`;
   }
   function recoveryButton() {
     return `<button class="control control--large primary" data-action="recover-switch" ${disabled()}>恢复账号</button>`;
@@ -369,9 +377,9 @@
       app.style.height=Math.min(size[1], Math.max(96, window.innerHeight))+'px';
     } else api('resize_panel',view).catch(()=>{});
   }
-  function notify(message,{tone='neutral',duration=5000,key='message:'+(++sequence)}={}) {
+  function notify(message,{tone='neutral',duration=5000,key='message:'+(++sequence),className=''}={}) {
     clearTimeout(notificationTimer);
-    notification={key,text:String(message||'操作未完成'),tone};
+    notification={key,text:String(message||'操作未完成'),tone,className};
     paintNotifications();
     notificationTimer=setTimeout(clearNotification,duration);
   }
@@ -1026,13 +1034,34 @@
     clear_resume_history:'正在清理…',open_resume_task:'正在定位…',retry_resume_task:'正在排队…',copy_text:'正在复制…'
   };
   const actionResults={launch_chatgpt:'已请求打开',set_preferences:'已保存',set_auto_relay_account:'已保存',set_relay_pick:'已设置',cancel_relay_pick:'已取消',copy_text:'已复制'};
+  const refreshReasons=new Map(Object.entries({
+    network:'网络连接或代理不可用', timeout:'网络连接或代理不可用',
+    missing_snapshot:'未找到本地凭据快照，请放回原程序目录',
+    credential_unreadable:'无法读取本地凭据快照，请检查当前 Windows 用户',
+    reauth_required:'登录已过期，请重新登录', tls_certificate:'网络证书校验失败',
+    forbidden:'服务拒绝访问，请检查网络或账号权限', rate_limited:'请求过于频繁，请稍后重试',
+    query_policy_unavailable:'无法读取查询状态，请检查程序目录权限',
+    service_unavailable:'额度服务暂不可用，请稍后重试'
+  }));
+  const isRefresh=method=>['refresh','refresh_one','retry_query'].includes(method);
+  function notifyRefreshResult(result) {
+    if(result.quota_waiting)return;
+    const code=result.failure_reason??result.error_code??result.code??result.error;
+    const reason=refreshReasons.get(String(code))??refreshReasons.get(({401:'reauth_required',403:'forbidden',407:'network',429:'rate_limited'})[code])
+      ?? (result.ok?'':failure(result,''));
+    const partial=result.ok&&result.failed>0;
+    const text=partial?`成功 ${result.updated??result.completed-result.failed} 个，失败 ${result.failed} 个 · ${reason||'额度查询失败'}`
+      : result.ok?'账号状态已刷新':reason&&reason!=='刷新失败'?`刷新失败：${reason}`:'刷新失败';
+    notify(text,{key:result.id?'result:'+result.id:undefined,
+      tone:partial?'warning':result.ok?'success':'error',duration:5000,className:partial||!result.ok?'refresh-result':''});
+  }
   async function actionFrom(source,method,...args) {
     if(acting)return null;
     const ticket=navigation.ticket();
     const switchingAccount=method==='switch'||method==='relay';
     if(['set_preferences','set_account_meta'].includes(method)){const error=$('#form-error');if(error)error.textContent='';}
     acting=true;
-    const dockAction=new Set(['refresh','refresh_one','launch_chatgpt','adopt_current','add_start','add_finish','add_cancel','reauth_start','reauth_finish','reauth_cancel','switch','relay','consume_reset','remove','restore','open_resume_task']);
+    const dockAction=new Set(['refresh','refresh_one','retry_query','launch_chatgpt','adopt_current','add_start','add_finish','add_cancel','reauth_start','reauth_finish','reauth_cancel','switch','relay','consume_reset','remove','restore','open_resume_task']);
     const usesDock=dockAction.has(method),operation={key:'request:'+(++sequence),method,text:data.login&&method.endsWith('_cancel')?'正在取消…':actionLabels[method]||'处理中…',ticket};
     if(usesDock)controlOperation=operation;
     const token=usesDock?null:feedback.begin(source,actionLabels[method]||'处理中…');render();
@@ -1042,9 +1071,10 @@
       if(usesDock&&result?.operation_id){
         operation.id=result.operation_id;
         if(dismissed.has(operation.key))dismiss('operation:'+operation.id);
-        if(['refresh','refresh_one'].includes(method))refreshId=result.operation_id;
+        if(isRefresh(method))refreshId=result.operation_id;
       }
       await poll(true);
+      if(isRefresh(method)&&!result?.operation_id&&result?.ok)notifyRefreshResult(result);
       feedback.finish(token,{text:actionResults[method]||''});
       return result;
     } catch(error) {
@@ -1065,7 +1095,8 @@
         else if(switchingAccount&&error?.operation_id){
           dismiss('error:'+error.operation_id);
           presentSwitchResult(error.operation_id,failure(error,'账号切换失败'),'warning');
-        }else if(!error?.id||!['add','reauth'].includes(error.kind))notifyFailure(error);
+        }else if(isRefresh(method))notifyRefreshResult(error??{ok:false});
+        else if(!error?.id||!['add','reauth'].includes(error.kind))notifyFailure(error);
       }
       return null;
     } finally {
@@ -1102,9 +1133,7 @@
       if(result&&data.operation?.id!==refreshId){
         refreshId=null;
         if(!result.ok)dismiss('error:'+result.id);
-        if(!result.quota_waiting)notify(result.failed&&result.completed?`刷新完成 · ${result.failed}/${result.completed} 个账号未更新`:
-          result.ok?'账号状态已刷新':failure(data.last_error?.id===result.id?data.last_error:result,'刷新失败'),
-          {key:'result:'+result.id,tone:result.failed&&result.ok?'warning':result.ok?'success':'error',duration:4000});
+        notifyRefreshResult(result);
       }
       applyAppearance(data.settings.appearance);
       let extraChanged=false;
@@ -1439,6 +1468,17 @@
       case 'refresh':if(data.accounts.length)await run('refresh');else show('add');break;
       case 'refresh-one':await run('refresh_one',target);break;
       case 'retry-query':await run('retry_query',target);break;
+      case 'dismiss-snapshot-notice':dismissedSnapshotNotice=true;renderHome();break;
+      case 'diagnostics-export':{
+        const token=feedback.begin(b,'正在导出…');
+        try {
+          const result=await api('export_diagnostics');
+          if(!result?.ok)throw result;
+          feedback.finish(token,{text:result.copied?'路径已复制':result.opened?'已在文件夹显示':'诊断日志已保存'});
+          if(result.path)notify(`已保存至 ${result.path}`);
+        } catch {feedback.finish(token,{text:'诊断日志导出失败',tone:'error'});}
+        break;
+      }
       case 'reauth':show('reauth',target);break;
       case 'hide':if(config.demo){app.style.opacity='.35';notify('演示：窗口已隐藏，点击任意位置恢复');app.onclick=()=>{app.style.opacity='1';app.onclick=null;};}else await api('hide');break;
       case 'dismiss-status':

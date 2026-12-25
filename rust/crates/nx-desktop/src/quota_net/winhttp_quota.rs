@@ -5,6 +5,8 @@ use std::sync::{mpsc, Arc, Mutex};
 
 const ASYNC: u32 = 0x1000_0000;
 const CONTEXT: u32 = 45;
+const CONNECTED_TO_SERVER: u32 = 0x8;
+const SENDING_REQUEST: u32 = 0x10;
 const RESPONSE_RECEIVED: u32 = 0x80;
 const HANDLE_CLOSING: u32 = 0x800;
 const SECURE_FAILURE: u32 = 0x1_0000;
@@ -45,6 +47,8 @@ enum Event {
 
 struct RequestContext {
     tx: mpsc::Sender<Event>,
+    connected: AtomicBool,
+    proxy_connect_until: Option<Instant>,
     secure: std::sync::atomic::AtomicU32,
     received: std::sync::atomic::AtomicU32,
     read: Mutex<Box<[u8; CHUNK]>>,
@@ -72,7 +76,14 @@ extern "system" fn callback(
         }
         let request = &*owned;
         let event = match status {
-            SEND_COMPLETE => Event::Sent,
+            CONNECTED_TO_SERVER | SENDING_REQUEST => {
+                request.connected.store(true, Ordering::Release);
+                return;
+            }
+            SEND_COMPLETE => {
+                request.connected.store(true, Ordering::Release);
+                Event::Sent
+            }
             HEADERS_AVAILABLE => Event::Headers,
             RESPONSE_RECEIVED if len as usize >= std::mem::size_of::<u32>() && !info.is_null() => {
                 request
@@ -107,7 +118,7 @@ fn transport_error(code: u32, secure: u32) -> PortError {
         12002 => PortError::Timeout,
         12017 => PortError::Cancelled,
         12007 => PortError::Transport(Dns),
-        12029 => PortError::Transport(Refused),
+        12029 | 12166 | 12167 | 12178 | 12180 => PortError::Transport(Refused),
         12030 => PortError::Transport(Reset),
         12032 => PortError::Transport(Closed),
         12152 => PortError::Transport(Protocol),
@@ -141,7 +152,12 @@ fn wait(
         if cancel.is_some_and(CancelFlag::is_cancelled) {
             return Err(PortError::Cancelled);
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let connect_deadline = context
+            .proxy_connect_until
+            .filter(|_| !context.connected.load(Ordering::Acquire));
+        let remaining = connect_deadline
+            .unwrap_or(deadline)
+            .saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(PortError::Timeout);
         }
@@ -309,15 +325,69 @@ fn send_to(
     cancel: Option<&CancelFlag>,
     on_send: &mut dyn FnMut(),
 ) -> Result<HttpResponse, PortError> {
+    let route = if secure {
+        proxy::detect("https", host, port)
+    } else {
+        Route::bypass()
+    };
+    let mut notified = false;
+    let mut notify = || {
+        if !std::mem::replace(&mut notified, true) {
+            on_send();
+        }
+    };
+    proxy::send(route, Duration::from_millis(budget), |route, budget| {
+        if route.curl_proxy().is_some() {
+            return curl_request(
+                route,
+                request,
+                MAX_RESPONSE_BYTES,
+                budget,
+                || cancel.is_some_and(CancelFlag::is_cancelled),
+                &mut notify,
+            );
+        }
+        let mut connect_failed = false;
+        let result = send_native(
+            request,
+            host,
+            port,
+            path,
+            secure,
+            Instant::now() + budget,
+            cancel,
+            &mut notify,
+            route,
+            &mut connect_failed,
+        );
+        result.map_err(|error| (error, connect_failed))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_native(
+    request: &HttpRequest,
+    host: &str,
+    port: u16,
+    path: &str,
+    secure: bool,
+    deadline: Instant,
+    cancel: Option<&CancelFlag>,
+    on_send: &mut dyn FnMut(),
+    route: &Route,
+    connect_failed: &mut bool,
+) -> Result<HttpResponse, PortError> {
     if cancel.is_some_and(CancelFlag::is_cancelled) {
         return Err(PortError::Cancelled);
     }
     let early_anchor = request.method == "POST";
-    let deadline = Instant::now() + Duration::from_millis(budget);
     let agent = wide(&format!("ChatGPTnx/{}", crate::assets::PRODUCT_VERSION));
     let (tx, rx) = mpsc::channel();
     let context = Arc::new(RequestContext {
         tx,
+        connected: AtomicBool::new(false),
+        proxy_connect_until: (secure && route.proxied())
+            .then(|| deadline.min(Instant::now() + Duration::from_secs(3))),
         secure: Default::default(),
         received: Default::default(),
         read: Mutex::new(Box::new([0; CHUNK])),
@@ -327,12 +397,7 @@ fn send_to(
     // SAFETY: handles are owned by guards, each asynchronous operation finishes
     // before the next starts, and WinHTTP owns a context reference through close.
     unsafe {
-        let access = if secure {
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
-        } else {
-            1
-        };
-        let session = Handle(WinHttpOpen(agent.as_ptr(), access, null(), null(), ASYNC));
+        let session = Handle(proxy::open_winhttp(agent.as_ptr(), route, ASYNC));
         if session.0.is_null() {
             return Err(transport_error(last_code(), 0));
         }
@@ -379,6 +444,8 @@ fn send_to(
             }
         }
         let flags = HANDLE_CLOSING
+            | CONNECTED_TO_SERVER
+            | SENDING_REQUEST
             | RESPONSE_RECEIVED
             | SECURE_FAILURE
             | HEADERS_AVAILABLE
@@ -421,12 +488,21 @@ fn send_to(
             on_send();
             (null_mut(), 0)
         };
-        initiate(
+        let sent = initiate(
             WinHttpSendRequest(handle.0, headers, len, body, body_len, body_len, reference),
             &context,
             early_anchor.then_some(on_send),
-        )?;
-        if !matches!(wait(&rx, &context, deadline, cancel)?, Event::Sent) {
+        )
+        .and_then(|_| wait(&rx, &context, deadline, cancel));
+        *connect_failed = !context.connected.load(Ordering::Acquire)
+            && (matches!(
+                sent,
+                Err(PortError::Transport(
+                    TransportError::Dns | TransportError::Refused
+                ))
+            ) || matches!(sent, Err(PortError::Timeout))
+                && context.proxy_connect_until.is_some());
+        if !matches!(sent?, Event::Sent) {
             return Err(PortError::Transport(TransportError::Protocol));
         }
         initiated(WinHttpReceiveResponse(handle.0, null_mut()), &context)?;

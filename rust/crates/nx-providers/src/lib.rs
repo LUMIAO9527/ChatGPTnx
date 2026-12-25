@@ -8,6 +8,7 @@ mod model;
 mod official;
 mod official_prices;
 mod pricing;
+pub mod proxy;
 pub mod refresh_schedule;
 
 pub use adapter::{Adapter, Connection, ProviderClient, Refresh, Status};

@@ -60,13 +60,13 @@ pub fn parse_retry_after(value: &str, now: SystemTime) -> Option<SystemTime> {
 #[cfg(windows)]
 mod windows {
     use super::{Response, Route};
+    use crate::proxy::{self, CurlError};
     use crate::Status;
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     const SECURE: u32 = 0x0080_0000;
-    const NO_PROXY: u32 = 1;
     const DISABLE_FEATURE: u32 = 63;
     const DISABLE_COOKIES_REDIRECTS_AUTH: u32 = 1 | 2 | 4;
     const STATUS_NUMBER: u32 = 19 | 0x2000_0000;
@@ -90,13 +90,6 @@ mod windows {
 
     #[link(name = "winhttp")]
     extern "system" {
-        fn WinHttpOpen(
-            agent: *const u16,
-            access: u32,
-            proxy: *const u16,
-            bypass: *const u16,
-            flags: u32,
-        ) -> *mut c_void;
         fn WinHttpConnect(
             session: *mut c_void,
             host: *const u16,
@@ -255,6 +248,76 @@ mod windows {
         port: u16,
         flags: u32,
     ) -> Result<Response, Status> {
+        let proxy = if flags == SECURE {
+            proxy::detect("https", host, port)
+        } else {
+            proxy::Route::bypass()
+        };
+        proxy::send(proxy, Duration::from_secs(30), |proxy, budget| {
+            if proxy.curl_proxy().is_some() {
+                let mut headers = vec![("Authorization".into(), format!("Bearer {token}"))];
+                if route.github {
+                    headers.extend([
+                        ("Accept".into(), "application/vnd.github+json".into()),
+                        ("X-GitHub-Api-Version".into(), "2026-03-10".into()),
+                    ]);
+                } else {
+                    headers.push(("Accept".into(), "application/json".into()));
+                }
+                let reply = proxy::curl(
+                    proxy,
+                    "GET",
+                    &format!("https://{host}{}", route.path),
+                    &headers,
+                    &[],
+                    MAX_BODY,
+                    budget,
+                    || false,
+                    &mut || {},
+                )
+                .map_err(|error| (Status::Network, matches!(error, CurlError::Connect)))?;
+                let header = |key: &str| {
+                    reply
+                        .headers
+                        .iter()
+                        .find(|(name, _)| name == key)
+                        .map(|(_, v)| v.as_str())
+                };
+                return Ok(classify(
+                    route,
+                    reply.status.into(),
+                    header("retry-after").map(str::to_owned),
+                    header("x-ratelimit-remaining"),
+                    header("x-ratelimit-reset"),
+                    &reply.body,
+                ));
+            }
+            let mut connect_failed = false;
+            get_native(
+                route,
+                token,
+                host,
+                port,
+                flags,
+                proxy,
+                Instant::now() + budget,
+                &mut connect_failed,
+            )
+            .map_err(|error| (error, connect_failed))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_native(
+        route: &Route,
+        token: &str,
+        host: &str,
+        port: u16,
+        flags: u32,
+        proxy: &proxy::Route,
+        deadline: Instant,
+        connect_failed: &mut bool,
+    ) -> Result<Response, Status> {
         let agent = wide("ChatGPTnx");
         let host = wide(host);
         let path = wide(&route.path);
@@ -267,21 +330,16 @@ mod windows {
         let headers = wide(&format!(
             "{public_headers}\r\nAuthorization: Bearer {token}\r\n"
         ));
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let timeout = (deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as i32)
+            .clamp(1, IO_TIMEOUT_MS);
 
         // SAFETY: string arguments are NUL-terminated buffers alive for each call.
         // Handles stay alive in parent-to-child order. Output lengths match allocated buffers.
         unsafe {
-            let session =
-                Handle::checked(WinHttpOpen(agent.as_ptr(), NO_PROXY, null(), null(), 0))?;
-            if WinHttpSetTimeouts(
-                session.0,
-                IO_TIMEOUT_MS,
-                IO_TIMEOUT_MS,
-                IO_TIMEOUT_MS,
-                IO_TIMEOUT_MS,
-            ) == 0
-            {
+            let session = Handle::checked(proxy::open_winhttp(agent.as_ptr(), proxy, 0))?;
+            if WinHttpSetTimeouts(session.0, timeout, timeout, timeout, timeout) == 0 {
                 return Err(Status::Network);
             }
             let connection = Handle::checked(WinHttpConnect(session.0, host.as_ptr(), port, 0))?;
@@ -301,17 +359,25 @@ mod windows {
                 (&mut disabled as *mut u32).cast(),
                 4,
             ) == 0
-                || WinHttpSendRequest(
-                    request.0,
-                    headers.as_ptr(),
-                    (headers.len() - 1) as u32,
-                    null_mut(),
-                    0,
-                    0,
-                    0,
-                ) == 0
-                || WinHttpReceiveResponse(request.0, null_mut()) == 0
             {
+                return Err(Status::Network);
+            }
+            if WinHttpSendRequest(
+                request.0,
+                headers.as_ptr(),
+                (headers.len() - 1) as u32,
+                null_mut(),
+                0,
+                0,
+                0,
+            ) == 0
+            {
+                *connect_failed = proxy::connect_failed(
+                    std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32,
+                );
+                return Err(Status::Network);
+            }
+            if WinHttpReceiveResponse(request.0, null_mut()) == 0 {
                 return Err(Status::Network);
             }
             let mut status = 0_u32;
@@ -332,43 +398,62 @@ mod windows {
             let retry_after = possible_limit
                 .then(|| response_header(&request, "Retry-After"))
                 .flatten();
-            let github_primary_exhausted = route.github
-                && possible_limit
-                && response_header(&request, "x-ratelimit-remaining")
-                    .is_some_and(|value| value.trim().parse::<u64>() == Ok(0));
-            let github_reset = github_primary_exhausted
+            let remaining = possible_limit
+                .then(|| response_header(&request, "x-ratelimit-remaining"))
+                .flatten();
+            let reset = possible_limit
                 .then(|| response_header(&request, "x-ratelimit-reset"))
-                .flatten()
-                .and_then(|value| value.trim().parse::<u64>().ok());
-
-            let github_secondary_limited = route.github
-                && status == 403
-                && retry_after.is_none()
-                && !github_primary_exhausted
-                && read_body(&request, deadline, MAX_GITHUB_ERROR_BODY)
-                    .ok()
-                    .and_then(|body| nx_vault::json::parse_bytes(&body).ok())
-                    .is_some_and(|doc| {
-                        doc.get("message")
-                            .and_then(|message| message.as_str())
-                            .is_some_and(|message| {
-                                message
-                                    .to_ascii_lowercase()
-                                    .contains("secondary rate limit")
-                            })
-                    });
+                .flatten();
             let body = if status == 200 {
                 read_body(&request, deadline, MAX_BODY)?
+            } else if route.github && status == 403 && retry_after.is_none() {
+                read_body(&request, deadline, MAX_GITHUB_ERROR_BODY).unwrap_or_default()
             } else {
                 Vec::new()
             };
-            Ok(Response {
+            Ok(classify(
+                route,
                 status,
                 retry_after,
-                github_rate_limited: github_primary_exhausted || github_secondary_limited,
-                github_reset,
-                body,
-            })
+                remaining.as_deref(),
+                reset.as_deref(),
+                &body,
+            ))
+        }
+    }
+
+    fn classify(
+        route: &Route,
+        status: u32,
+        retry_after: Option<String>,
+        remaining: Option<&str>,
+        reset: Option<&str>,
+        body: &[u8],
+    ) -> Response {
+        let primary = route.github
+            && matches!(status, 403 | 429)
+            && remaining.is_some_and(|value| value.trim().parse::<u64>() == Ok(0));
+        let secondary = route.github
+            && status == 403
+            && retry_after.is_none()
+            && !primary
+            && nx_vault::json::parse_bytes(body).ok().is_some_and(|doc| {
+                doc.str_at("message").is_some_and(|value| {
+                    value.to_ascii_lowercase().contains("secondary rate limit")
+                })
+            });
+        Response {
+            status,
+            retry_after: matches!(status, 403 | 429).then_some(retry_after).flatten(),
+            github_rate_limited: primary || secondary,
+            github_reset: reset
+                .filter(|_| primary)
+                .and_then(|value| value.trim().parse().ok()),
+            body: if status == 200 {
+                body.to_vec()
+            } else {
+                Vec::new()
+            },
         }
     }
 }
