@@ -457,7 +457,7 @@ def check_proxy_diagnostics(browser, theme, output):
         page.evaluate('''async theme=>{
           const call=NXDemo.call;
           let id=0;
-          window.diagFixture={failed:3,updated:0,reason:'network',notice:null,exports:0};
+          window.diagFixture={failed:3,updated:0,reason:'network',notice:null,exports:0,polls:0};
           NXDemo.call=async(method,...args)=>{
             const f=diagFixture;
             if(method==='refresh'){
@@ -466,8 +466,9 @@ def check_proxy_diagnostics(browser, theme, output):
               return {ok:true,operation_id:f.result.id};
             }
             if(method==='export_diagnostics'){
+              if(args[0]){f.polls++;return {ok:true,copied:true};}
               f.exports++;
-              return f.exports===1?{ok:true,copied:true}:{ok:false};
+              return f.exports===1?{ok:true,pending:true}:{ok:false};
             }
             const value=await call(method,...args);
             return method==='get_data'?{...value,last_result:f.result,snapshot_notice:f.notice}:value;
@@ -499,13 +500,14 @@ def check_proxy_diagnostics(browser, theme, output):
         page.locator('#home [data-action=settings]').click()
         row = page.locator('#sheet [data-action=diagnostics-export]')
         row.scroll_into_view_if_needed()
-        expect(row).to_have_text('导出诊断日志')
+        expect(row).to_have_text('导出脱敏体检报告')
         capture_panel(page, output / f'export-diagnostics-{theme}.png', 312, 458)
         row.click()
         expect(row.locator('.control-feedback')).to_have_text('路径已复制')
         row.click()
-        expect(row.locator('.control-feedback')).to_have_text('诊断日志导出失败')
+        expect(row.locator('.control-feedback')).to_have_text('体检报告导出失败')
         assert page.evaluate('diagFixture.exports') == 2
+        assert page.evaluate('diagFixture.polls') == 1
         assert not errors, errors
     finally:
         page.close()

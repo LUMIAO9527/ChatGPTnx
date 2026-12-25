@@ -5,7 +5,7 @@ use std::ptr::{null, null_mut};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-use nx_providers::proxy::{self, Route, WebSocketTunnel};
+use nx_providers::proxy::{self, ConnectTunnel, Route};
 use nx_vault::json::Json;
 
 use crate::relay_client::{authority, Wire};
@@ -679,7 +679,7 @@ impl Wss {
 
 struct UpgradeSession {
     handle: Handle,
-    _tunnel: Option<WebSocketTunnel>,
+    _tunnel: Option<ConnectTunnel>,
 }
 
 struct UpgradeError {
@@ -728,8 +728,12 @@ fn websocket_request_on(
 ) -> io::Result<(Handle, Handle, UpgradeSession)> {
     proxy::send(route, UPGRADE_BUDGET, |route, budget| {
         let started = std::time::Instant::now();
-        let tunnel = WebSocketTunnel::prepare(route, host, port, budget)?;
-        let native_proxy = route.proxied() && tunnel.is_none();
+        let tunnel = if request_flags & SECURE != 0 || route.curl_proxy().is_some() {
+            ConnectTunnel::prepare(route, host, port, budget)?
+        } else {
+            None
+        };
+        let native_proxy = route.mode == proxy::Mode::Auto;
         let outcome = websocket_upgrade(
             host,
             port,
@@ -754,7 +758,7 @@ fn websocket_upgrade(
     flags: u32,
     request_flags: u32,
     route: &Route,
-    tunnel: Option<WebSocketTunnel>,
+    tunnel: Option<ConnectTunnel>,
     budget: Duration,
 ) -> Result<(Handle, Handle, UpgradeSession), UpgradeError> {
     if budget.is_zero() {
@@ -765,7 +769,7 @@ fn websocket_upgrade(
     } else {
         budget
     };
-    let route = tunnel.as_ref().map_or(route, WebSocketTunnel::route);
+    let route = tunnel.as_ref().map_or(route, ConnectTunnel::route);
     let host = wide(host);
     let agent = wide("ChatGPTnx");
     let path = wide(path);
@@ -1054,6 +1058,43 @@ mod tests {
                 panic!("upgrade unexpectedly succeeded on a closed proxy port");
             };
             assert!(failure.connect_failed, "{}", failure.error);
+        }
+    }
+
+    #[test]
+    fn secure_websocket_falls_back_only_when_connect_does_not_answer() {
+        for answered in [false, true] {
+            for (path, flags) in [("/_relay/host", 0), ("/_relay/frames", media_socket::ASYNC)] {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let route =
+                    Route::test_proxy(&format!("http://{}", listener.local_addr().unwrap()));
+                let (closed, hold) = mpsc::channel();
+                std::thread::scope(|scope| {
+                    let peer = scope.spawn(move || {
+                        let mut peer = accept_test(listener);
+                        let head = read_head(&mut peer);
+                        assert!(head.starts_with("CONNECT relay.invalid:443 "), "{head:?}");
+                        if answered {
+                            peer.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                                .unwrap();
+                        }
+                        hold.recv_timeout(Duration::from_secs(10)).unwrap();
+                    });
+                    let result =
+                        websocket_request_on(route, "relay.invalid", 443, path, flags, SECURE);
+                    closed.send(()).unwrap();
+                    peer.join().unwrap();
+                    assert!(result.is_err());
+                    assert_eq!(
+                        proxy::take_mode(),
+                        Some(if answered {
+                            proxy::Mode::Env
+                        } else {
+                            proxy::Mode::Fallback
+                        })
+                    );
+                });
+            }
         }
     }
 

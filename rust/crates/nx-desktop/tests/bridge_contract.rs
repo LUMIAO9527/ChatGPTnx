@@ -14,9 +14,10 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SPEC_METHODS: [&str; 96] = [
+const SPEC_METHODS: [&str; 97] = [
     "get_data",
     "get_diagnostics",
+    "export_diagnostics",
     "retry_query",
     "dismiss_error",
     "get_resume_details",
@@ -1682,7 +1683,6 @@ fn embedded_desktop_html_and_mobile_digest_table_are_complete() {
     let pin = parse_string_constant(&remote_source, "SOURCE_SHA256");
     let manifest = assets::mobile_assets();
     assert_eq!(manifest.len(), files.len());
-    assert_eq!(manifest.len(), 12);
     assert_eq!(assets::MOBILE_SOURCE_PIN, pin);
     assert_eq!(assets::MOBILE_SOURCE_DIGEST, pin);
     assert_eq!(

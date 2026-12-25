@@ -2595,6 +2595,84 @@ fn policy_status(
     ))
 }
 
+pub(crate) fn diagnostic_policy(
+    state: &QuotaState,
+    now: i64,
+    accounts: &[(String, Option<String>)],
+) -> (Json, Vec<Json>) {
+    let _guard = POLICY_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let present = policy_path(&state.store).is_file();
+    let Ok(data) = read_policy(&state.store) else {
+        return (
+            Json::object([("present", present.into()), ("readable", false.into())]),
+            vec![Json::Null; accounts.len()],
+        );
+    };
+    let remaining = |retry: f64| (retry - now as f64).ceil().max(0.0) as i64;
+    let summary = Json::object([
+        ("present", present.into()),
+        ("readable", true.into()),
+        ("entry_count", (data.accounts.len() as i64).into()),
+        (
+            "service_retry_in_seconds",
+            remaining(data.service_retry_at).into(),
+        ),
+        (
+            "network_retry_in_seconds",
+            remaining(data.network.retry_at).into(),
+        ),
+    ]);
+    let rows = accounts
+        .iter()
+        .map(|(email, fingerprint)| {
+            let Some(fingerprint) = fingerprint else {
+                return Json::Null;
+            };
+            Json::object(
+                [
+                    ("high", "quota_high"),
+                    ("low", "quota_low"),
+                    ("manual", "quota_manual"),
+                ]
+                .map(|(label, scope)| {
+                    let status = policy_status_from_data(
+                        state,
+                        &data,
+                        now as f64,
+                        email,
+                        fingerprint,
+                        false,
+                        scope,
+                    );
+                    (
+                        label,
+                        Json::object([
+                            ("paused", status.paused.into()),
+                            ("policy_short_circuit", (!status.ready).into()),
+                            (
+                                "reason",
+                                status
+                                    .error_code
+                                    .as_ref()
+                                    .map_or(Json::Null, |code| valid_safe_code(Some(code))),
+                            ),
+                            (
+                                "retry_in_seconds",
+                                status
+                                    .retry_at
+                                    .map_or(Json::Null, |time| remaining(time).into()),
+                            ),
+                        ]),
+                    )
+                }),
+            )
+        })
+        .collect();
+    (summary, rows)
+}
+
 fn is_transient_code(code: &Json) -> bool {
     match code {
         Json::Str(value) => matches!(
@@ -4145,15 +4223,27 @@ mod winhttp_impl {
             use crate::ports::TransportError;
             let mapped = match error {
                 CurlError::Connect => PortError::Transport(TransportError::Refused),
+                CurlError::ProxyResponse(_) => PortError::Transport(TransportError::Protocol),
                 CurlError::Certificate => PortError::Transport(TransportError::Certificate),
-                CurlError::Timeout => PortError::Timeout,
+                CurlError::ConnectTimeout | CurlError::Timeout => PortError::Timeout,
                 CurlError::Cancelled => PortError::Cancelled,
                 CurlError::TooLarge => PortError::Io("response too large".into()),
                 CurlError::Protocol => PortError::Transport(TransportError::Protocol),
                 CurlError::Other => PortError::Io("proxy request failed".into()),
             };
-            (mapped, matches!(error, CurlError::Connect))
+            (mapped, error.can_fallback())
         })
+    }
+
+    fn tunnel_error((error, fallback): (std::io::Error, bool)) -> (PortError, bool) {
+        use crate::ports::TransportError;
+        let error = match error.kind() {
+            std::io::ErrorKind::NotConnected => PortError::Transport(TransportError::Refused),
+            std::io::ErrorKind::TimedOut => PortError::Timeout,
+            std::io::ErrorKind::Interrupted => PortError::Cancelled,
+            _ => PortError::Io("proxy connection failed".into()),
+        };
+        (error, fallback)
     }
 
     trait WinHttpApi {
@@ -4763,19 +4853,26 @@ mod winhttp_impl {
                 }
                 return Ok(response);
             }
+            let started = Instant::now();
+            let tunnel =
+                proxy::ConnectTunnel::prepare_cancellable(route, host, 443, budget, || {
+                    release.is_some_and(|(_, cancel, _)| cancel.load(Ordering::Acquire))
+                })
+                .map_err(tunnel_error)?;
+            let effective = tunnel.as_ref().map_or(route, proxy::ConnectTunnel::route);
             let mut connect_failed = false;
             send_native(
                 request,
                 host,
                 rest,
-                Instant::now() + budget,
+                started + budget,
                 api,
-                route,
+                effective,
                 release,
                 wallet,
                 &mut connect_failed,
             )
-            .map_err(|error| (error, connect_failed))
+            .map_err(|error| (error, route.mode == proxy::Mode::Auto && connect_failed))
         })
     }
 

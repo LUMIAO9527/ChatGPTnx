@@ -1472,11 +1472,14 @@
       case 'diagnostics-export':{
         const token=feedback.begin(b,'正在导出…');
         try {
-          const result=await api('export_diagnostics');
+          let result=await api('export_diagnostics');
+          while(result?.pending){
+            await new Promise(resolve=>setTimeout(resolve,200));
+            result=await api('export_diagnostics',true);
+          }
           if(!result?.ok)throw result;
-          feedback.finish(token,{text:result.copied?'路径已复制':result.opened?'已在文件夹显示':'诊断日志已保存'});
-          if(result.path)notify(`已保存至 ${result.path}`);
-        } catch {feedback.finish(token,{text:'诊断日志导出失败',tone:'error'});}
+          feedback.finish(token,{text:result.copied?'路径已复制':result.opened?'已在文件夹显示':'体检报告已保存'});
+        } catch {feedback.finish(token,{text:'体检报告导出失败',tone:'error'});}
         break;
       }
       case 'reauth':show('reauth',target);break;

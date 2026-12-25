@@ -1,4 +1,4 @@
-use super::Route;
+use super::{CurlError, Route};
 use curl::easy::Easy;
 use curl::multi::{Multi, WaitFd};
 use std::io::{self, Read, Write};
@@ -14,31 +14,84 @@ const MAX_CONNECT_HEAD: usize = 8192;
 // curl-sys does not expose CURLINFO_ACTIVESOCKET (CURLINFO_SOCKET + 44).
 const ACTIVE_SOCKET: curl_sys::CURLINFO = 0x500000 + 44;
 
-/// WinHTTP keeps ownership of TLS to the relay and of the upgraded WebSocket.
-/// This one-use loopback listener supplies the CONNECT stream for proxy types
-/// that WinHTTP named sessions cannot use directly.
-pub struct WebSocketTunnel {
+/// Establishes the external CONNECT before the origin client starts TLS.
+/// A one-use loopback listener lets WinHTTP or system curl use that stream
+/// while keeping the original HTTPS or WSS hostname for TLS validation.
+pub struct ConnectTunnel {
     route: Route,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
-impl WebSocketTunnel {
+impl ConnectTunnel {
     pub fn prepare(
         route: &Route,
         host: &str,
         port: u16,
         budget: Duration,
     ) -> Result<Option<Self>, (io::Error, bool)> {
-        let Some(proxy) = route.curl_proxy() else {
+        Self::prepare_cancellable(route, host, port, budget, || false)
+    }
+
+    pub fn prepare_cancellable(
+        route: &Route,
+        host: &str,
+        port: u16,
+        budget: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<Self>, (io::Error, bool)> {
+        let Some(proxy) = route.endpoint.as_deref() else {
             return Ok(None);
         };
+        match Self::open(
+            route,
+            proxy,
+            host,
+            port,
+            budget,
+            Duration::from_secs(2),
+            cancelled,
+        ) {
+            // Leave integrated proxy authentication to WinHTTP for named proxies.
+            Err(CurlError::ProxyResponse(407)) if route.curl_proxy().is_none() => Ok(None),
+            result => result.map(Some).map_err(|error| {
+                let kind = match error {
+                    CurlError::Connect => io::ErrorKind::NotConnected,
+                    CurlError::ConnectTimeout | CurlError::Timeout => io::ErrorKind::TimedOut,
+                    CurlError::Protocol => io::ErrorKind::InvalidInput,
+                    CurlError::Cancelled => io::ErrorKind::Interrupted,
+                    _ => io::ErrorKind::PermissionDenied,
+                };
+                (kind.into(), error.can_fallback())
+            }),
+        }
+    }
+
+    pub(super) fn open(
+        route: &Route,
+        proxy: &str,
+        host: &str,
+        port: u16,
+        budget: Duration,
+        connect_limit: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Self, CurlError> {
         let started = Instant::now();
         let authority = format!("{host}:{port}");
-        let remote = connect(proxy, &authority, budget.min(Duration::from_secs(2)))?;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(local_failure)?;
-        listener.set_nonblocking(true).map_err(local_failure)?;
-        let endpoint = format!("http://{}", listener.local_addr().map_err(local_failure)?);
+        let remote = connect(
+            proxy,
+            &authority,
+            (budget / 2).min(connect_limit),
+            cancelled,
+        )?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| CurlError::Other)?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|_| CurlError::Other)?;
+        let endpoint = format!(
+            "http://{}",
+            listener.local_addr().map_err(|_| CurlError::Other)?
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let worker = thread::Builder::new()
@@ -49,15 +102,15 @@ impl WebSocketTunnel {
                     let _ = forward(local, remote, &worker_stop);
                 }
             })
-            .map_err(local_failure)?;
-        Ok(Some(Self {
+            .map_err(|_| CurlError::Other)?;
+        Ok(Self {
             route: Route {
                 mode: route.mode,
                 endpoint: Some(endpoint),
             },
             stop,
             worker: Some(worker),
-        }))
+        })
     }
 
     pub fn route(&self) -> &Route {
@@ -65,7 +118,7 @@ impl WebSocketTunnel {
     }
 }
 
-impl Drop for WebSocketTunnel {
+impl Drop for ConnectTunnel {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
@@ -74,42 +127,59 @@ impl Drop for WebSocketTunnel {
     }
 }
 
-fn local_failure(error: io::Error) -> (io::Error, bool) {
-    (error, false)
-}
-
-fn connect(proxy: &str, authority: &str, budget: Duration) -> Result<Easy, (io::Error, bool)> {
+fn connect(
+    proxy: &str,
+    authority: &str,
+    budget: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Result<Easy, CurlError> {
+    if cancelled() {
+        return Err(CurlError::Cancelled);
+    }
     if budget.is_zero() {
-        return Err(local_failure(io::ErrorKind::TimedOut.into()));
+        return Err(CurlError::Timeout);
     }
     let mut remote = Easy::new();
+    let scheme = proxy.split_once("://").map_or("http", |(scheme, _)| scheme);
     // The URL selects the destination for CONNECT. The TLS exchange with
     // that destination starts afterwards on WinHTTP's original hostname.
     remote
         .url(&format!("http://{authority}/"))
         .and_then(|()| remote.proxy(proxy))
+        .and_then(|()| remote.proxy_port(super::proxy_default_port(scheme)))
         .and_then(|()| remote.noproxy(""))
         .and_then(|()| remote.http_proxy_tunnel(true))
         .and_then(|()| remote.connect_only(true))
         .and_then(|()| remote.connect_timeout(budget))
         .and_then(|()| remote.timeout(budget))
-        .map_err(|_| local_failure(io::ErrorKind::InvalidInput.into()))?;
-    if let Err(error) = remote.perform() {
+        .and_then(|()| remote.progress(true))
+        .map_err(|_| CurlError::Protocol)?;
+    let result = {
+        let mut transfer = remote.transfer();
+        transfer
+            .progress_function(|_, _, _, _| !cancelled())
+            .map_err(|_| CurlError::Other)?;
+        transfer.perform()
+    };
+    if let Err(error) = result {
         let connect_code = remote.http_connectcode().unwrap_or_default();
         if connect_code >= 300 {
-            return Err(local_failure(io::ErrorKind::PermissionDenied.into()));
+            return Err(CurlError::ProxyResponse(connect_code as u16));
         }
-        let kind = match error.code() {
-            curl_sys::CURLE_OPERATION_TIMEDOUT => io::ErrorKind::TimedOut,
-            curl_sys::CURLE_COULDNT_RESOLVE_PROXY | curl_sys::CURLE_COULDNT_CONNECT => {
-                io::ErrorKind::NotConnected
+        return Err(match error.code() {
+            curl_sys::CURLE_OPERATION_TIMEDOUT if connect_code == 0 => CurlError::ConnectTimeout,
+            curl_sys::CURLE_OPERATION_TIMEDOUT => CurlError::Timeout,
+            curl_sys::CURLE_COULDNT_RESOLVE_PROXY | curl_sys::CURLE_COULDNT_CONNECT
+                if connect_code == 0 =>
+            {
+                CurlError::Connect
             }
-            _ => io::ErrorKind::PermissionDenied,
-        };
-        let unreachable = connect_code == 0
-            && matches!(kind, io::ErrorKind::TimedOut | io::ErrorKind::NotConnected);
-        return Err((kind.into(), unreachable));
+            curl_sys::CURLE_PEER_FAILED_VERIFICATION => CurlError::Certificate,
+            curl_sys::CURLE_ABORTED_BY_CALLBACK => CurlError::Cancelled,
+            _ => CurlError::Other,
+        });
     }
+    remote.progress(false).map_err(|_| CurlError::Other)?;
     Ok(remote)
 }
 
@@ -297,6 +367,68 @@ mod tests {
     }
 
     #[test]
+    fn http_proxy_connect_timeout_permits_one_direct_attempt() {
+        use super::super::{curl, send, take_mode, Mode};
+        use std::io::{BufRead, BufReader};
+
+        for response in [
+            None,
+            Some("HTTP/1.1 200 Connection Established\r\n\r\n"),
+            Some("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"),
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let route =
+                Route::test_proxy(&format!("http://u:p@{}", listener.local_addr().unwrap()));
+            let (release, hold) = std::sync::mpsc::channel();
+            let budget = Duration::from_secs(2);
+            thread::scope(|scope| {
+                let peer = scope.spawn(move || {
+                    let mut peer = accept_proxy(listener);
+                    let mut reader = BufReader::new(&mut peer);
+                    let mut head = String::new();
+                    while !head.ends_with("\r\n\r\n") {
+                        assert!(reader.read_line(&mut head).unwrap() > 0);
+                    }
+                    assert!(head.starts_with("CONNECT relay.invalid:443 "));
+                    if let Some(response) = response {
+                        peer.write_all(response.as_bytes()).unwrap();
+                    }
+                    hold.recv_timeout(Duration::from_secs(4)).unwrap();
+                });
+                let mut attempts = Vec::new();
+                let result = send(route, budget, |route, budget| {
+                    attempts.push(route.mode);
+                    if route.mode == Mode::Fallback {
+                        return Err((CurlError::Timeout, true));
+                    }
+                    curl(
+                        route,
+                        "GET",
+                        "https://relay.invalid/",
+                        &[],
+                        &[],
+                        1024,
+                        budget,
+                        || false,
+                        &mut || {},
+                    )
+                    .map_err(|error| (error, error.can_fallback()))
+                });
+                release.send(()).unwrap();
+                peer.join().unwrap();
+                assert!(result.is_err());
+                if response.is_none() {
+                    assert_eq!(attempts, [Mode::Env, Mode::Fallback]);
+                    assert_eq!(take_mode(), Some(Mode::Fallback));
+                } else {
+                    assert_eq!(attempts, [Mode::Env]);
+                    assert_eq!(take_mode(), Some(Mode::Env));
+                }
+            });
+        }
+    }
+
+    #[test]
     fn socks5_hostname_tunnel_forwards_binary_bytes_in_both_directions() {
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let route = Route::test_proxy(&format!("socks5h://{}", proxy.local_addr().unwrap()));
@@ -322,10 +454,9 @@ mod tests {
                 assert_eq!(payload, [0, 255, 7, 13]);
                 tunnel.write_all(&[255, 0, 5, 10]).unwrap();
             });
-            let tunnel =
-                WebSocketTunnel::prepare(&route, "relay.test", 443, Duration::from_secs(4))
-                    .unwrap()
-                    .unwrap();
+            let tunnel = ConnectTunnel::prepare(&route, "relay.test", 443, Duration::from_secs(4))
+                .unwrap()
+                .unwrap();
             let endpoint = tunnel
                 .route()
                 .endpoint
@@ -377,7 +508,7 @@ mod tests {
                     .unwrap();
             });
             let Err((error, retry)) =
-                WebSocketTunnel::prepare(&route, "relay.test", 443, Duration::from_secs(3))
+                ConnectTunnel::prepare(&route, "relay.test", 443, Duration::from_secs(3))
             else {
                 panic!("proxy denial accepted");
             };

@@ -605,9 +605,10 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
   white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .current-card .quota-failure .control { --control-size:var(--control-size-regular); flex:0 0 auto; min-width:60px; }
 .detail-actions { display: grid; grid-template-columns: 1.6fr 1fr; gap: 8px; margin: 0; }
+.detail-overview + .detail-actions { margin-block-start:calc(var(--space-4) - var(--compact-stack-gap)); }
 .detail-actions.is-current { grid-template-columns: 1fr; }
 .current-status { opacity: 1; }
-.detail-compact { position:relative; display:grid; gap:var(--compact-stack-gap); margin:0; }
+.detail-compact { position:relative; display:grid; gap:var(--space-1); margin:0; }
 .detail-compact :is(.detail-item,.detail-line,.danger-row) { width:100%; height:var(--detail-row-size); min-height:var(--detail-row-size); margin:0; padding:var(--space-3) var(--space-5); border:0; border-radius:var(--detail-row-radius); font-size:var(--font-body); }
 .detail-compact .detail-item:is(.detail-disclosure,.detail-reset) { position:relative; padding:0; }
 .detail-compact .detail-usage { font-size:var(--font-title); }

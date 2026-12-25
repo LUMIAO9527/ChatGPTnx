@@ -1,4 +1,4 @@
-use super::{Mode, Route, System};
+use super::{ConnectTunnel, Mode, Route, System};
 use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
@@ -57,6 +57,11 @@ unsafe fn take_string(value: *mut u16) -> String {
 }
 
 pub(super) fn system_config() -> System {
+    let (user, has_pac) = user_proxy();
+    effective_system_config(user, has_pac, machine_proxy)
+}
+
+pub(super) fn user_proxy() -> (System, bool) {
     let mut config = InternetProxyConfig {
         auto_detect: 0,
         pac: null_mut(),
@@ -64,7 +69,7 @@ pub(super) fn system_config() -> System {
         bypass: null_mut(),
     };
     // WinHTTP returns GlobalAlloc strings owned by the caller.
-    let (user, has_pac) = unsafe {
+    unsafe {
         let ok = WinHttpGetIEProxyConfigForCurrentUser(&mut config) != 0;
         let pac = take_string(config.pac);
         let proxy = take_string(config.proxy);
@@ -82,8 +87,7 @@ pub(super) fn system_config() -> System {
         } else {
             (System::default(), false)
         }
-    };
-    effective_system_config(user, has_pac, machine_proxy)
+    }
 }
 
 fn effective_system_config(
@@ -99,7 +103,7 @@ fn effective_system_config(
     }
 }
 
-fn machine_proxy() -> Option<System> {
+pub(super) fn machine_proxy() -> Option<System> {
     let mut config = WinHttpProxyInfo {
         access: 0,
         proxy: null_mut(),
@@ -155,6 +159,8 @@ pub struct CurlResponse {
 #[derive(Debug, Clone, Copy)]
 pub enum CurlError {
     Connect,
+    ConnectTimeout,
+    ProxyResponse(u16),
     Certificate,
     Timeout,
     Cancelled,
@@ -163,7 +169,13 @@ pub enum CurlError {
     Other,
 }
 
-fn system_dir() -> Option<PathBuf> {
+impl CurlError {
+    pub fn can_fallback(self) -> bool {
+        matches!(self, Self::Connect | Self::ConnectTimeout)
+    }
+}
+
+pub(super) fn system_dir() -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     let mut path = [0u16; 32768];
     let size = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
@@ -207,11 +219,25 @@ pub fn curl(
     on_send: &mut dyn FnMut(),
 ) -> Result<CurlResponse, CurlError> {
     let proxy = route.curl_proxy().ok_or(CurlError::Protocol)?;
-    if !url.starts_with("https://") || !matches!(method, "GET" | "POST") {
+    if !matches!(method, "GET" | "POST") {
+        return Err(CurlError::Protocol);
+    }
+    let authority = url
+        .strip_prefix("https://")
+        .ok_or(CurlError::Protocol)?
+        .split('/')
+        .next()
+        .ok_or(CurlError::Protocol)?;
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !authority.ends_with(']') => {
+            (host, port.parse().map_err(|_| CurlError::Protocol)?)
+        }
+        _ => (authority, 443),
+    };
+    if host.is_empty() || host.contains('@') {
         return Err(CurlError::Protocol);
     }
     let mut config = String::new();
-    option(&mut config, "proxy", proxy)?;
     option(&mut config, "url", url)?;
     option(&mut config, "request", method)?;
     for (name, value) in headers {
@@ -230,6 +256,31 @@ pub fn curl(
     if cancelled() {
         return Err(CurlError::Cancelled);
     }
+    let started = Instant::now();
+    // The external CONNECT must finish before curl starts the origin request.
+    // A timeout after this point cannot trigger a direct retry.
+    let tunnel = ConnectTunnel::open(
+        route,
+        proxy,
+        host,
+        port,
+        budget,
+        Duration::from_secs(5),
+        &cancelled,
+    )?;
+    let budget = budget.saturating_sub(started.elapsed());
+    if budget.is_zero() {
+        return Err(CurlError::Timeout);
+    }
+    option(
+        &mut config,
+        "proxy",
+        tunnel
+            .route()
+            .endpoint
+            .as_deref()
+            .ok_or(CurlError::Protocol)?,
+    )?;
     let dir = system_dir().ok_or(CurlError::Other)?;
     let start = Instant::now();
     let mut child = Command::new(dir.join("curl.exe"))
@@ -295,7 +346,6 @@ pub fn curl(
         .ok_or(CurlError::Other)?;
     match status?.code() {
         Some(0) => parse_response(&bytes, limit),
-        Some(5 | 7) => Err(CurlError::Connect),
         Some(28) => Err(CurlError::Timeout),
         Some(51 | 60) => Err(CurlError::Certificate),
         Some(63) => Err(CurlError::TooLarge),

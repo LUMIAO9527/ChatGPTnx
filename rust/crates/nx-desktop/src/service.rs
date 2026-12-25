@@ -481,6 +481,7 @@ pub struct Service {
     switch_notice_resume: Option<(String, SwitchNotice)>,
     switch_result: Option<Json>,
     quota_results: HashMap<String, Json>,
+    diagnostics_job: Option<diagnostics::ExportJob>,
     usage_results: HashMap<String, Json>,
     provider_billing: Option<provider_billing::Billing>,
     recovery_needed: bool,
@@ -817,6 +818,7 @@ impl Service {
             switch_notice_resume: None,
             switch_result: None,
             quota_results: HashMap::new(),
+            diagnostics_job: None,
             usage_results: HashMap::new(),
             provider_billing: None,
             recovery_needed: false,
@@ -1789,7 +1791,9 @@ impl Service {
                 Ok(self.change_preferences(method, args))
             }
             "get_diagnostics" => Ok(self.get_diagnostics()),
-            "export_diagnostics" => Ok(self.export_diagnostics()),
+            "export_diagnostics" => Ok(self.export_diagnostics(
+                args.first().and_then(Json::as_bool).unwrap_or(false),
+            )),
             "get_resume_details" => Ok(self.get_resume_details()),
             "chatgpt_status" => Ok(self.chatgpt_status()),
             "read_account_clipboard" => Ok(Json::from(

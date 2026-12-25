@@ -60,7 +60,7 @@ pub fn parse_retry_after(value: &str, now: SystemTime) -> Option<SystemTime> {
 #[cfg(windows)]
 mod windows {
     use super::{Response, Route};
-    use crate::proxy::{self, CurlError};
+    use crate::proxy;
     use crate::Status;
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
@@ -275,7 +275,7 @@ mod windows {
                     || false,
                     &mut || {},
                 )
-                .map_err(|error| (Status::Network, matches!(error, CurlError::Connect)))?;
+                .map_err(|error| (Status::Network, error.can_fallback()))?;
                 let header = |key: &str| {
                     reply
                         .headers
@@ -292,6 +292,10 @@ mod windows {
                     &reply.body,
                 ));
             }
+            let started = Instant::now();
+            let tunnel = proxy::ConnectTunnel::prepare(proxy, host, port, budget)
+                .map_err(|(_, fallback)| (Status::Network, fallback))?;
+            let effective = tunnel.as_ref().map_or(proxy, proxy::ConnectTunnel::route);
             let mut connect_failed = false;
             get_native(
                 route,
@@ -299,11 +303,11 @@ mod windows {
                 host,
                 port,
                 flags,
-                proxy,
-                Instant::now() + budget,
+                effective,
+                started + budget,
                 &mut connect_failed,
             )
-            .map_err(|error| (error, connect_failed))
+            .map_err(|error| (error, proxy.mode == proxy::Mode::Auto && connect_failed))
         })
     }
 

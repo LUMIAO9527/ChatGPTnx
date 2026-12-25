@@ -347,6 +347,12 @@ fn send_to(
                 &mut notify,
             );
         }
+        let started = Instant::now();
+        let tunnel = proxy::ConnectTunnel::prepare_cancellable(route, host, port, budget, || {
+            cancel.is_some_and(CancelFlag::is_cancelled)
+        })
+        .map_err(tunnel_error)?;
+        let effective = tunnel.as_ref().map_or(route, proxy::ConnectTunnel::route);
         let mut connect_failed = false;
         let result = send_native(
             request,
@@ -354,13 +360,13 @@ fn send_to(
             port,
             path,
             secure,
-            Instant::now() + budget,
+            started + budget,
             cancel,
             &mut notify,
-            route,
+            effective,
             &mut connect_failed,
         );
-        result.map_err(|error| (error, connect_failed))
+        result.map_err(|error| (error, route.mode == proxy::Mode::Auto && connect_failed))
     })
 }
 

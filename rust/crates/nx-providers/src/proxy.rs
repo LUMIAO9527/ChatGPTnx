@@ -89,6 +89,15 @@ fn endpoint(value: &str, default_scheme: &str) -> Option<String> {
     Some(format!("{scheme}://{authority}"))
 }
 
+#[cfg(windows)]
+fn proxy_default_port(scheme: &str) -> u16 {
+    match scheme {
+        "http" => 80,
+        "https" => 443,
+        _ => 1080,
+    }
+}
+
 fn system_endpoint(raw: &str, scheme: &str) -> Option<String> {
     let mut named = None;
     let mut generic = None;
@@ -288,11 +297,15 @@ mod tunnel;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use tunnel::WebSocketTunnel;
+pub use tunnel::ConnectTunnel;
 #[cfg(windows)]
 use windows::system_config;
 #[cfg(windows)]
 pub use windows::{curl, open_winhttp, CurlError, CurlResponse};
+#[cfg(windows)]
+mod diagnostics;
+#[cfg(windows)]
+pub use diagnostics::network_report;
 
 #[cfg(test)]
 mod tests {
