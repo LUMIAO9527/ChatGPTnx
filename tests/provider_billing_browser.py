@@ -410,8 +410,8 @@ def mobile(browser, theme, output, *, prior=False, unavailable=False):
         try:
             page.route('**/v2/providers/refresh', refresh)
             page.goto(remote.url)
-            page.locator('#permission:visible').wait_for(timeout=7000)
             page.locator('#home').click()
+            page.locator('#permission:visible').wait_for(timeout=7000)
             title = page.locator('#panel').get_by_text('厂商账号', exact=True)
             title.wait_for()
             provider_list = title.locator('..').locator('.pool-list')
