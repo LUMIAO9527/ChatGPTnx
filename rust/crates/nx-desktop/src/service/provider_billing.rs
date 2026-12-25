@@ -123,6 +123,44 @@ fn success() -> Json {
 }
 
 impl Billing {
+    pub(super) fn diagnostic_summary(&self) -> Json {
+        Json::Array(
+            self.entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| {
+                    let provider = match entry.connection.account().provider {
+                        Provider::DeepSeek => "deepseek",
+                        Provider::Moonshot => "moonshot",
+                        Provider::GitHub => "copilot",
+                        _ => "unsupported",
+                    };
+                    Json::object([
+                        ("account", format!("#{}", index + 1).into()),
+                        ("provider", provider.into()),
+                        ("refreshing", entry.job.is_some().into()),
+                        (
+                            "status",
+                            entry
+                                .result
+                                .as_ref()
+                                .map_or("not_checked", |result| code(result.status))
+                                .into(),
+                        ),
+                        (
+                            "cached",
+                            entry
+                                .result
+                                .as_ref()
+                                .is_some_and(|result| result.snapshot.is_some())
+                                .into(),
+                        ),
+                    ])
+                })
+                .collect(),
+        )
+    }
+
     pub(super) fn open(store: &Store) -> Result<Self> {
         let client = ProviderClient::new(store.data_dir()).map_err(code)?;
         Self::load(store, client)

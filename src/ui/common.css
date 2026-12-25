@@ -44,6 +44,12 @@ body:not(.demo) #app {
 }
 #home, .sheet { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 #home { padding: 11px 14px 7px; gap: 8px; }
+.snapshot-notice {
+  display: flex; flex: 0 0 auto; align-items: flex-start; gap: 6px;
+  padding: 8px; color: var(--muted); font-size: var(--font-small); line-height: 1.45;
+}
+.snapshot-notice > .icon { flex: none; width: 14px; height: 14px; }
+.snapshot-notice > span { flex: 1; overflow-wrap: anywhere; }
 .header { display: flex; align-items: center; gap: 5px; flex: 0 0 34px; min-height: 34px; }
 .brand { display: flex; align-items: center; gap: 9px; margin-right: auto; font-size: var(--font-emphasis); font-weight: 650; letter-spacing: -.35px; }
 .mark { font-size: var(--font-brand-mark); font-weight: 750; letter-spacing: -1.5px; display: inline-flex; align-items: center; justify-content: center;
@@ -675,9 +681,10 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
   white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .current-card .quota-failure .control { --control-size:var(--control-size-regular); flex:0 0 auto; min-width:60px; }
 .detail-actions { display: grid; grid-template-columns: 1.6fr 1fr; gap: 8px; margin: 0; }
+.detail-overview + .detail-actions { margin-block-start:calc(var(--space-4) - var(--compact-stack-gap)); }
 .detail-actions.is-current { grid-template-columns: 1fr; }
 .current-status { opacity: 1; }
-.detail-compact { position:relative; display:grid; gap:var(--compact-stack-gap); margin:0; }
+.detail-compact { position:relative; display:grid; gap:var(--space-1); margin:0; }
 .detail-compact :is(.detail-item,.detail-line,.danger-row) { width:100%; height:var(--detail-row-size); min-height:var(--detail-row-size); margin:0; padding:var(--space-3) var(--space-5); border:0; border-radius:var(--detail-row-radius); font-size:var(--font-body); }
 .detail-compact .detail-item:is(.detail-disclosure,.detail-reset) { position:relative; padding:0; }
 .detail-compact .detail-usage { font-size:var(--font-title); }

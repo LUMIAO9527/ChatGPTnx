@@ -9,6 +9,7 @@ use nx_providers::refresh_schedule::{
 use nx_vault::quota::AccountQuota;
 use std::collections::HashSet;
 use std::sync::{mpsc, Arc};
+use usage::{RefreshFailure, RefreshFailures};
 
 #[cfg(test)]
 mod tests;
@@ -69,17 +70,22 @@ struct Foreground {
     id: String,
     waiting: HashSet<String>,
     failed: usize,
+    failures: RefreshFailures,
     updated: usize,
     completed: usize,
     all: bool,
 }
 
 impl Foreground {
-    fn finish(&mut self, email: &str, success: bool, failed: bool) {
+    fn finish(&mut self, email: &str, failure: Option<RefreshFailure>) {
         if self.waiting.remove(email) {
             self.completed += 1;
-            self.updated += usize::from(success);
-            self.failed += usize::from(failed);
+            if let Some(failure) = failure {
+                self.failed += 1;
+                self.failures.add(failure);
+            } else {
+                self.updated += 1;
+            }
         }
     }
 
@@ -298,7 +304,7 @@ impl QuotaJobs {
                     .as_ref()
                     .is_some_and(|job| job.waiting.contains(email))
             {
-                self.raise(email, now, "manual", false);
+                self.raise(email, now, "manual_one", false);
             }
         }
         if let Some((email, row)) = current.and_then(|email| {
@@ -441,13 +447,24 @@ impl QuotaJobs {
             self.cancel();
         } else {
             for name in &names {
-                self.raise(name, now, "manual", true);
+                for job in self
+                    .running
+                    .iter()
+                    .flatten()
+                    .filter(|job| &job.email == name)
+                {
+                    if job.context.trigger != "manual_one" {
+                        job.cancel.cancel();
+                    }
+                }
+                self.raise(name, now, "manual_one", true);
             }
         }
         let job = self.foreground.get_or_insert_with(|| Foreground {
             id: id.clone(),
             waiting: HashSet::new(),
             failed: 0,
+            failures: RefreshFailures::default(),
             updated: 0,
             completed: 0,
             all,
@@ -486,7 +503,13 @@ impl QuotaJobs {
     fn launch(&mut self, service: &Service, store: &Store, tier: Tier, email: String, now: u64) {
         let index = tier.index();
         let item = self.queue[index].get_mut(&email).unwrap();
-        let trigger = if item
+        let manual = self
+            .foreground
+            .as_ref()
+            .is_some_and(|job| !job.all && job.waiting.contains(&email));
+        let trigger = if manual {
+            "manual_one"
+        } else if item
             .resets
             .due()
             .is_some_and(|due| due <= now && due <= item.due)
@@ -584,7 +607,7 @@ impl QuotaJobs {
                     tier.cadence().map_or(NEVER, |ms| now + ms)
                 };
             } else if let Some(batch) = &mut self.foreground {
-                batch.finish(&email, false, true);
+                batch.finish(&email, Some(RefreshFailure::Other));
             }
         }
     }
@@ -692,7 +715,7 @@ impl QuotaJobs {
         else {
             if explicit && job.generation == self.generation && !job.cancel.is_cancelled() {
                 if let Some(batch) = &mut self.foreground {
-                    batch.finish(&job.email, false, true);
+                    batch.finish(&job.email, Some(RefreshFailure::Other));
                 }
             }
             if let Some(item) = self.queue[index]
@@ -760,6 +783,10 @@ impl QuotaJobs {
                         data.bool_at("request_sent").unwrap_or(false).into(),
                     ),
                     ("retained_snapshot", retained.into()),
+                    (
+                        "policy_shortcut",
+                        data.bool_at("policy_shortcut").unwrap_or(false).into(),
+                    ),
                 ]),
             );
         }
@@ -784,10 +811,7 @@ impl QuotaJobs {
             if explicit || !manual.all {
                 manual.finish(
                     &job.email,
-                    success,
-                    !success
-                        && (explicit
-                            || !temporary && data.bool_at("policy_shortcut") != Some(true)),
+                    (!success).then(|| RefreshFailure::from_result(&data)),
                 );
             }
         }
@@ -1062,7 +1086,7 @@ impl Service {
                 .cloned()
                 .collect();
             for email in missing {
-                job.finish(&email, false, true);
+                job.finish(&email, Some(RefreshFailure::MissingSnapshot));
             }
         }
         let full_batch = jobs.foreground.as_ref().is_some_and(|job| job.all);
@@ -1078,6 +1102,8 @@ impl Service {
                     ("ok", (job.failed == 0 || job.updated > 0).into()),
                     ("failed", Json::Int(job.failed as i64)),
                     ("completed", Json::Int(job.completed as i64)),
+                    ("updated", Json::Int(job.updated as i64)),
+                    ("failure_reason", job.failures.reason()),
                     (
                         "quota_waiting",
                         (job.updated == 0 && job.failed == 0).into(),

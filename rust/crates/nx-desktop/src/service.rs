@@ -31,6 +31,7 @@ use std::sync::Arc;
 #[cfg(windows)]
 mod auto_limit;
 pub(crate) mod bot_resume;
+pub(crate) mod diagnostics;
 #[cfg(windows)]
 mod early_anchor;
 mod notices;
@@ -100,6 +101,7 @@ pub const IMPLEMENTED_METHODS: &[&str] = &[
     "set_early_anchor_account",
     "get_data",
     "get_diagnostics",
+    "export_diagnostics",
     "get_resume_details",
     "remote_connection",
     "chatgpt_status",
@@ -461,6 +463,8 @@ pub struct Service {
     operation_order: Vec<String>,
     last_operation_id: Option<String>,
     store: Option<Store>,
+    unreadable_store: Option<Store>,
+    snapshot_notice: Option<&'static str>,
     backup: BackupSession,
     login_flow: RefCell<Option<LoginFlow>>,
     login_blur: RefCell<Option<BlurLease>>,
@@ -477,6 +481,7 @@ pub struct Service {
     switch_notice_resume: Option<(String, SwitchNotice)>,
     switch_result: Option<Json>,
     quota_results: HashMap<String, Json>,
+    diagnostics_job: Option<diagnostics::ExportJob>,
     usage_results: HashMap<String, Json>,
     provider_billing: Option<provider_billing::Billing>,
     recovery_needed: bool,
@@ -795,6 +800,8 @@ impl Service {
             operation_order: Vec::new(),
             last_operation_id: None,
             store: None,
+            unreadable_store: None,
+            snapshot_notice: None,
             backup: BackupSession::default(),
             login_flow: RefCell::new(None),
             login_blur: RefCell::new(None),
@@ -811,6 +818,7 @@ impl Service {
             switch_notice_resume: None,
             switch_result: None,
             quota_results: HashMap::new(),
+            diagnostics_job: None,
             usage_results: HashMap::new(),
             provider_billing: None,
             recovery_needed: false,
@@ -822,6 +830,7 @@ impl Service {
 
     /// Attach an opened credential store and its shared quota state.
     pub fn with_store(mut self, store: Store) -> Self {
+        self.snapshot_notice = store.snapshot_notice();
         if let Ok(state) = nx_vault::settings::read_state(&store.state_path()) {
             self.settings = nx_vault::settings::settings_from_state(&state);
             self.settings.set(
@@ -839,8 +848,8 @@ impl Service {
         self
     }
 
-    /// Open and protect a credential store, failing closed on any startup
-    /// protection/verification error.
+    /// Open and protect the credential store. An unreadable roster is surfaced
+    /// in the panel without attaching a writable store.
     pub fn open(
         root: impl AsRef<std::path::Path>,
         codex_home: impl AsRef<std::path::Path>,
@@ -848,7 +857,17 @@ impl Service {
     ) -> Result<Self, String> {
         let store = Store::new(root, codex_home).map_err(|error| error.0)?;
         store.ensure_layout().map_err(|error| error.0)?;
-        store.protect().map_err(|error| error.0)?;
+        if let Err(error) = store.protect() {
+            if error.0 == crate::vault_store::SNAPSHOT_VERIFICATION_FAILED
+                && store.snapshot_notice() == Some("unreadable")
+            {
+                let mut service = Self::with_ports(ports);
+                service.snapshot_notice = Some("unreadable");
+                service.unreadable_store = Some(store);
+                return Ok(service);
+            }
+            return Err(error.0);
+        }
         {
             let _guard = nx_vault::exclusive_store_lock(store.snapshots_dir())
                 .map_err(|_| "busy".to_owned())?;
@@ -1189,6 +1208,10 @@ impl Service {
         };
         let mut data = Json::object([
             ("version", Json::from(PRODUCT_VERSION)),
+            (
+                "snapshot_notice",
+                self.snapshot_notice.map_or(Json::Null, Json::from),
+            ),
             ("updated", updated),
             ("accounts", accounts),
             ("current", current),
@@ -1768,6 +1791,9 @@ impl Service {
                 Ok(self.change_preferences(method, args))
             }
             "get_diagnostics" => Ok(self.get_diagnostics()),
+            "export_diagnostics" => Ok(self.export_diagnostics(
+                args.first().and_then(Json::as_bool).unwrap_or(false),
+            )),
             "get_resume_details" => Ok(self.get_resume_details()),
             "chatgpt_status" => Ok(self.chatgpt_status()),
             "read_account_clipboard" => Ok(Json::from(
@@ -4051,6 +4077,12 @@ impl Service {
 
     pub fn refresh_one(&mut self, args: &[Json]) -> Json {
         let Some(store) = self.store.clone() else {
+            if self.unreadable_store.is_some() {
+                return Json::object([
+                    ("ok", false.into()),
+                    ("error_code", "credential_unreadable".into()),
+                ]);
+            }
             return Self::vault_unavailable();
         };
         let Some(email) = args.first().and_then(Json::as_str) else {
@@ -4708,7 +4740,24 @@ impl Service {
 
     fn public_accounts(&self) -> Json {
         let Some(store) = self.store.as_ref() else {
-            return Json::Array(Vec::new());
+            let emails = self
+                .unreadable_store
+                .as_ref()
+                .and_then(|store| store.read_accounts().ok())
+                .unwrap_or_default();
+            return Json::Array(
+                emails
+                    .into_iter()
+                    .map(|email| {
+                        Json::object([
+                            ("email", email.into()),
+                            ("ok", false.into()),
+                            ("error_code", "credential_unreadable".into()),
+                            ("windows", Json::Array(Vec::new())),
+                        ])
+                    })
+                    .collect(),
+            );
         };
         let emails = store.read_accounts().unwrap_or_default();
         let state = nx_vault::settings::read_state(&store.state_path()).ok();
@@ -5543,6 +5592,47 @@ fn error_result_with_method(error: &str, method: &str) -> Json {
 mod login_flow_tests {
     use super::*;
     use crate::ports::{FakeClock, FakeHttp, FakeProcess, HttpResponse, PortError};
+
+    #[test]
+    fn startup_surfaces_missing_and_unreadable_snapshots_for_a_nonempty_roster() {
+        let root =
+            std::env::temp_dir().join(format!("nx-startup-snapshots-{}", nx_vault::random_hex(8)));
+        let codex = root.join("codex");
+        let program = root.join("program");
+        let store = Store::new(&program, &codex).unwrap();
+        std::fs::create_dir_all(&program).unwrap();
+        let email = "account@example.invalid";
+        let accounts = [email.to_owned()];
+        nx_vault::accounts::write_accounts(store.order_path(), &accounts).unwrap();
+        assert!(!store.snapshots_dir().exists());
+        assert!(!store.data_dir().exists());
+
+        let service = Service::open(&program, &codex, Ports::headless()).unwrap();
+        assert_eq!(
+            service.get_data(false).str_at("snapshot_notice"),
+            Some("missing")
+        );
+        drop(service);
+
+        let snapshot = store.snapshot_path(email).unwrap();
+        let unreadable = br#"{"unexpected":"fixture"} not a credential"#;
+        std::fs::write(&snapshot, unreadable).unwrap();
+        let mut service = Service::open(&program, &codex, Ports::headless()).unwrap();
+        let data = service.get_data(false);
+        assert_eq!(data.str_at("snapshot_notice"), Some("unreadable"));
+        assert_eq!(
+            data.get("accounts").and_then(Json::as_array).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            service.operation("refresh", &[]).str_at("error_code"),
+            Some("credential_unreadable")
+        );
+        assert_eq!(std::fs::read(&snapshot).unwrap(), unreadable);
+
+        drop(service);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn cancelling_desktop_login_restores_an_original_account_outside_the_roster() {

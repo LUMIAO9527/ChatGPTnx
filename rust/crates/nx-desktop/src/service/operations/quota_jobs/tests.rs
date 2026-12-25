@@ -707,6 +707,86 @@ fn quota_schedule_low_budget_and_errors_leave_promoted_accounts_eligible() {
 }
 
 #[test]
+fn manual_refresh_rechecks_a_persisted_403_and_restores_background_queries() {
+    let f = Fixture::new(&[ACTIVE]);
+    let state = f.bridge.service().quota_state.as_ref().unwrap();
+    let http = FakeHttp::new();
+    let background = QuotaNet::new(&http, &f.clock, state).scheduled(RefreshContext {
+        tier: Tier::Active,
+        trigger: "periodic",
+        recovering: false,
+    });
+    let manual = QuotaNet::new(&http, &f.clock, state)
+        .scheduled(RefreshContext {
+            tier: Tier::Active,
+            trigger: "manual_all",
+            recovering: false,
+        })
+        .foreground(0);
+    let query = |net: &QuotaNet<'_, FakeHttp, FakeClock>| {
+        net.query(ACTIVE, true, QueryMode::Preflight, None)
+    };
+    let reply = |status, body| {
+        http.push_response(HttpResponse {
+            status,
+            headers: vec![],
+            body,
+        })
+    };
+    reply(403, b"{}".to_vec());
+    let denied = query(&QuotaNet::new(&http, &f.clock, state));
+    assert_eq!(denied.int_at("error_code"), Some(403));
+    assert_eq!(denied.bool_at("request_sent"), Some(true));
+    let paused = query(&background);
+    assert_eq!(paused.int_at("error_code"), Some(403));
+    assert_eq!(paused.bool_at("request_sent"), Some(false));
+    assert_eq!(paused.bool_at("policy_shortcut"), Some(true));
+    assert_eq!(http.requests().len(), 1);
+
+    reply(403, b"{}".to_vec());
+    assert_eq!(query(&manual).bool_at("request_sent"), Some(true));
+    let success = response(ACTIVE, "active", f.clock.now_unix() + 600).into_bytes();
+    reply(200, success.clone());
+    assert_eq!(query(&manual).bool_at("ok"), Some(true));
+    reply(200, success);
+    assert_eq!(query(&background).bool_at("ok"), Some(true));
+    assert_eq!(http.requests().len(), 4);
+
+    reply(429, b"{}".to_vec());
+    assert_eq!(query(&manual).int_at("error_code"), Some(429));
+    let limited = query(&manual);
+    assert_eq!(limited.int_at("error_code"), Some(429));
+    assert_eq!(limited.bool_at("policy_shortcut"), Some(true));
+    assert_eq!(http.requests().len(), 5);
+}
+
+#[test]
+fn manual_batch_reports_total_and_partial_failures_with_the_primary_reason() {
+    let mut f = Fixture::new(&[ACTIVE, NEXT]);
+    f.server
+        .set("active", [Reply::Status(403, ""), Reply::Quota]);
+    f.server
+        .set("next", [Reply::Status(403, ""), Reply::Status(403, "")]);
+    for updated in [0, 1] {
+        let call = f.call("refresh", vec![]);
+        let id = call
+            .get_path(&["result", "operation_id"])
+            .and_then(Json::as_str)
+            .unwrap();
+        f.until(|f| f.bridge.service().extra.operation.is_none());
+        let result = f.bridge.service().extra.result.as_ref().unwrap();
+        assert_eq!(result.str_at("id"), Some(id));
+        assert_eq!(result.bool_at("ok"), Some(updated > 0));
+        assert_eq!(result.int_at("completed"), Some(2));
+        assert_eq!(result.int_at("updated"), Some(updated));
+        assert_eq!(result.int_at("failed"), Some(2 - updated));
+        assert_eq!(result.str_at("failure_reason"), Some("forbidden"));
+    }
+    assert_eq!(f.server.sent("active"), 2);
+    assert_eq!(f.server.sent("next"), 2);
+}
+
+#[test]
 fn quota_schedule_manual_refresh_tracks_every_account_with_exhausted_pool_budget() {
     let accounts = [
         ACTIVE,

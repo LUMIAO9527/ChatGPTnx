@@ -74,6 +74,7 @@ impl From<nx_vault::Error> for VaultError {
 }
 
 pub type Result<T> = std::result::Result<T, VaultError>;
+pub(crate) const SNAPSHOT_VERIFICATION_FAILED: &str = "Credential file verification failed";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtectReport {
@@ -205,11 +206,11 @@ impl Store {
         }
         for path in &candidates {
             let raw = fs::read(path)?;
-            Json::parse_bytes(&raw)
-                .map_err(|_| VaultError::new("Credential file verification failed"))?;
-            let decoded = credential::decode_credential_bytes(&raw)?;
+            Json::parse_bytes(&raw).map_err(|_| VaultError::new(SNAPSHOT_VERIFICATION_FAILED))?;
+            let decoded = credential::decode_credential_bytes(&raw)
+                .map_err(|_| VaultError::new(SNAPSHOT_VERIFICATION_FAILED))?;
             Json::parse_bytes(&decoded)
-                .map_err(|_| VaultError::new("Credential file verification failed"))?;
+                .map_err(|_| VaultError::new(SNAPSHOT_VERIFICATION_FAILED))?;
         }
         for path in snapshot_items
             .iter()
@@ -255,6 +256,31 @@ impl Store {
 
     pub fn snapshot_path(&self, email: &str) -> Result<PathBuf> {
         Ok(accounts::snapshot_path(&self.snapshots, email)?)
+    }
+
+    pub(crate) fn snapshot_notice(&self) -> Option<&'static str> {
+        atomic::assert_safe_path(&self.order).ok()?;
+        let accounts = self.read_accounts().ok()?;
+        if accounts.is_empty() {
+            return None;
+        }
+        let mut found = false;
+        for email in accounts {
+            if let Ok(path) = self.snapshot_path(&email) {
+                if atomic::assert_safe_path(&path).is_ok_and(|path| path.is_file()) {
+                    found = true;
+                    if self
+                        .read_snapshot(&email)
+                        .ok()
+                        .and_then(|bytes| credential_document(&bytes).ok())
+                        .is_some_and(|doc| doc.email.eq_ignore_ascii_case(&email))
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(if found { "unreadable" } else { "missing" })
     }
 
     pub fn read_snapshot(&self, email: &str) -> Result<Vec<u8>> {

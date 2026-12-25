@@ -127,6 +127,12 @@ impl Service {
                 .unwrap_or_else(|e| super::error_result_with_method(e, m));
         }
         let Some(store) = self.store.clone() else {
+            if m == "refresh" && self.unreadable_store.is_some() {
+                return Json::object([
+                    ("ok", false.into()),
+                    ("error_code", "credential_unreadable".into()),
+                ]);
+            }
             return super::error_result_with_method("store_unavailable", m);
         };
         let first = args.first().unwrap_or(&Json::Null);

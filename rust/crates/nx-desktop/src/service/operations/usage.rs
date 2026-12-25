@@ -1,5 +1,73 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) enum RefreshFailure {
+    MissingSnapshot,
+    UnreadableSnapshot,
+    Reauth,
+    Network,
+    Certificate,
+    Forbidden,
+    RateLimited,
+    Policy,
+    Service,
+    Other,
+}
+
+impl RefreshFailure {
+    pub(super) fn from_result(result: &Json) -> Self {
+        if result.str_at("transport_error") == Some("tls_certificate") {
+            return Self::Certificate;
+        }
+        match result.str_at("error_code") {
+            Some("missing_snapshot") => Self::MissingSnapshot,
+            Some("credential_unreadable" | "identity_mismatch") => Self::UnreadableSnapshot,
+            Some("reauth_required") => Self::Reauth,
+            Some("network" | "timeout" | "deferred") => Self::Network,
+            Some("tls_certificate") => Self::Certificate,
+            Some("query_policy_unavailable") => Self::Policy,
+            _ => match result.int_at("error_code") {
+                Some(401) => Self::Reauth,
+                Some(403) => Self::Forbidden,
+                Some(407) => Self::Network,
+                Some(429) => Self::RateLimited,
+                Some(500..=599) => Self::Service,
+                _ => Self::Other,
+            },
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RefreshFailures([usize; 10]);
+
+impl RefreshFailures {
+    pub(super) fn add(&mut self, failure: RefreshFailure) {
+        self.0[failure as usize] += 1;
+    }
+
+    pub(super) fn reason(&self) -> Json {
+        const REASONS: [&str; 10] = [
+            "missing_snapshot",
+            "credential_unreadable",
+            "reauth_required",
+            "network",
+            "tls_certificate",
+            "forbidden",
+            "rate_limited",
+            "query_policy_unavailable",
+            "service_unavailable",
+            "unexpected",
+        ];
+        self.0
+            .iter()
+            .enumerate()
+            .max_by_key(|&(index, count)| (*count, std::cmp::Reverse(index)))
+            .filter(|&(_, count)| *count > 0)
+            .map_or(Json::Null, |(index, _)| REASONS[index].into())
+    }
+}
+
 pub(super) fn transient(value: &Json) -> bool {
     matches!(value.str_at("error_code"), Some("network" | "timeout"))
         && value.str_at("transport_error") != Some("tls_certificate")
@@ -718,6 +786,26 @@ impl Service {
                 return Ok(result);
             }
             return self.enqueue_quota(accounts, email.is_empty(), true);
+        }
+        if m == "refresh" {
+            let completed = accounts.len();
+            let mut failures = RefreshFailures::default();
+            let mut updated = 0usize;
+            for name in accounts {
+                let result = self.refresh_one(&[name.into()]);
+                if result.bool_at("ok") == Some(true) {
+                    updated += 1;
+                } else {
+                    failures.add(RefreshFailure::from_result(&result));
+                }
+            }
+            out.set("accepted", false.into());
+            out.set("ok", (updated > 0).into());
+            out.set("failed", (completed - updated).into());
+            out.set("completed", completed.into());
+            out.set("updated", updated.into());
+            out.set("failure_reason", failures.reason());
+            return Ok(out);
         }
         let mut failed = 0usize;
         let count = accounts.len() * if m == "refresh_usage_scope" { 2 } else { 1 };

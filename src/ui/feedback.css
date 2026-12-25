@@ -20,6 +20,9 @@
   position:relative; height:var(--status-height); border-radius:var(--detail-row-radius,var(--status-radius));
   pointer-events:auto; }
 .status-notification > .status-bar { height:calc(var(--status-height) - 2px); min-height:0; padding:6px 42px 6px 12px; border-radius:inherit; border:0; background:transparent; }
+.status-notification:has(> .refresh-result) { height:auto; }
+.status-notification > .refresh-result { height:auto; min-height:calc(var(--status-height) - 2px); line-height:1.35; }
+.refresh-result > .status-text { white-space:normal; overflow-wrap:anywhere; }
 .status-notification:has(> button.status-bar) { isolation:isolate; }
 .status-notification:has(> button.status-bar)::after { content:''; position:absolute; inset:0; border-radius:inherit; background:var(--ink); opacity:0; pointer-events:none; transition:opacity 160ms var(--ease); }
 .status-notification:has(> button.status-bar:hover:not(:disabled))::after { opacity:var(--surface-hover-opacity); }

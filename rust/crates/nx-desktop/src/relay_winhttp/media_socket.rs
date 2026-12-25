@@ -1,9 +1,12 @@
 use super::*;
 use crate::remote_media_channel::MediaCommit;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-const ASYNC: u32 = 0x1000_0000;
+pub(super) const ASYNC: u32 = 0x1000_0000;
 const CONTEXT_VALUE: u32 = 45;
+const CONNECTED_TO_SERVER: u32 = 0x8;
+const SENDING_REQUEST: u32 = 0x10;
 const HANDLE_CLOSING: u32 = 0x0000_0800;
 const HEADERS_AVAILABLE: u32 = 0x0002_0000;
 const READ_COMPLETE: u32 = 0x0008_0000;
@@ -48,6 +51,7 @@ struct ReadStatus {
 struct UpgradeEvents {
     tx: mpsc::SyncSender<io::Result<u32>>,
     headers: Vec<u16>,
+    connected: AtomicBool,
 }
 
 struct SocketEvents {
@@ -66,6 +70,8 @@ extern "system" fn upgrade_status(_: Raw, context: usize, status: u32, info: Raw
     unsafe {
         if status == HANDLE_CLOSING {
             drop(Arc::from_raw(ptr));
+        } else if matches!(status, CONNECTED_TO_SERVER | SENDING_REQUEST) {
+            (*ptr).connected.store(true, Ordering::Release);
         } else if status == REQUEST_ERROR
             && !info.is_null()
             && len as usize >= std::mem::size_of::<AsyncResult>()
@@ -75,6 +81,7 @@ extern "system" fn upgrade_status(_: Raw, context: usize, status: u32, info: Raw
                 .tx
                 .try_send(Err(io::Error::from_raw_os_error(error as i32)));
         } else if matches!(status, SENDREQUEST_COMPLETE | HEADERS_AVAILABLE) {
+            (*ptr).connected.store(true, Ordering::Release);
             let _ = (*ptr).tx.try_send(Ok(status));
         }
     }
@@ -141,15 +148,94 @@ fn register<T>(
     }
 }
 
-fn expect_upgrade(rx: &mpsc::Receiver<io::Result<u32>>, status: u32) -> io::Result<()> {
-    let actual = rx
-        .recv_timeout(TIMEOUT)
-        .map_err(|_| io::ErrorKind::TimedOut)??;
-    if actual == status {
-        Ok(())
-    } else {
-        Err(io::ErrorKind::InvalidData.into())
+fn expect_upgrade(
+    rx: &mpsc::Receiver<io::Result<u32>>,
+    status: u32,
+    deadline: impl Fn() -> Instant,
+) -> io::Result<()> {
+    loop {
+        let remaining = deadline().saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match rx.recv_timeout(remaining.min(CANCEL_POLL)) {
+            Ok(Ok(actual)) if actual == status => return Ok(()),
+            Ok(Ok(_)) => return Err(io::ErrorKind::InvalidData.into()),
+            Ok(Err(error)) => return Err(error),
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
     }
+}
+
+pub(super) fn perform_upgrade(
+    request: &Handle,
+    headers: Vec<u16>,
+    flags: u32,
+    budget: Duration,
+    connect_budget: Duration,
+) -> Result<(), UpgradeError> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let events = Arc::new(UpgradeEvents {
+        tx,
+        headers,
+        connected: AtomicBool::new(false),
+    });
+    let context = register(
+        request,
+        events.clone(),
+        upgrade_status,
+        CONNECTED_TO_SERVER | SENDING_REQUEST | SENDREQUEST_COMPLETE | HEADERS_AVAILABLE,
+    )?;
+    let started = Instant::now();
+    let deadline = started + budget;
+    let connect_deadline = started + connect_budget;
+    let asynchronous = flags & ASYNC != 0;
+    let connected = || events.connected.load(Ordering::Acquire);
+    let initiated = |result| match check(result) {
+        Err(error) if asynchronous && error.raw_os_error() == Some(IO_PENDING as i32) => Ok(()),
+        result => result,
+    };
+    // SAFETY: the callback context owns the request headers through handle
+    // close. Async receive begins after send completion.
+    unsafe {
+        let sent = initiated(WinHttpSendRequest(
+            request.0,
+            events.headers.as_ptr(),
+            (events.headers.len() - 1) as u32,
+            null_mut(),
+            0,
+            0,
+            context,
+        ))
+        .and_then(|()| {
+            if !asynchronous {
+                return Ok(());
+            }
+            expect_upgrade(&rx, SENDREQUEST_COMPLETE, || {
+                if connected() {
+                    deadline
+                } else {
+                    connect_deadline
+                }
+            })
+        });
+        sent.map_err(|error| UpgradeError {
+            connect_failed: !connected()
+                && (error.kind() == io::ErrorKind::TimedOut
+                    || error
+                        .raw_os_error()
+                        .is_some_and(|code| code == 12002 || proxy::connect_failed(code as u32))),
+            error,
+        })?;
+        initiated(WinHttpReceiveResponse(request.0, null_mut()))?;
+    }
+    if asynchronous {
+        expect_upgrade(&rx, HEADERS_AVAILABLE, || deadline)?;
+    }
+    Ok(())
 }
 
 fn pending(result: u32) -> io::Result<()> {
@@ -163,7 +249,7 @@ fn pending(result: u32) -> io::Result<()> {
 pub(super) struct MediaWss {
     pub(super) socket: MediaSocket,
     _connection: Handle,
-    _session: Handle,
+    _session: UpgradeSession,
 }
 
 impl MediaWss {
@@ -173,42 +259,8 @@ impl MediaWss {
     }
 
     fn connect_at(host: &str, port: u16, flags: u32) -> io::Result<Self> {
-        let (request, connection, session) = websocket_request_at(
-            host,
-            port,
-            "/_relay/frames",
-            ASYNC,
-            flags,
-            |request, headers| {
-                let (tx, rx) = mpsc::sync_channel(1);
-                let events = Arc::new(UpgradeEvents {
-                    tx,
-                    headers: headers.to_vec(),
-                });
-                let context = register(
-                    request,
-                    events.clone(),
-                    upgrade_status,
-                    SENDREQUEST_COMPLETE | HEADERS_AVAILABLE,
-                )?;
-                // SAFETY: headers are retained by the request's callback context and
-                // both operations are sequenced by their completion notifications.
-                unsafe {
-                    check(WinHttpSendRequest(
-                        request.0,
-                        events.headers.as_ptr(),
-                        (events.headers.len() - 1) as u32,
-                        null_mut(),
-                        0,
-                        0,
-                        context,
-                    ))?;
-                    expect_upgrade(&rx, SENDREQUEST_COMPLETE)?;
-                    check(WinHttpReceiveResponse(request.0, null_mut()))?;
-                    expect_upgrade(&rx, HEADERS_AVAILABLE)
-                }
-            },
-        )?;
+        let (request, connection, session) =
+            websocket_request_at(host, port, "/_relay/frames", ASYNC, flags)?;
         // SAFETY: the upgraded request was validated and the socket gets its own context.
         let socket = Handle::new(unsafe { WinHttpWebSocketCompleteUpgrade(request.0, 0) })?;
         let (written, send_done) = mpsc::sync_channel(1);

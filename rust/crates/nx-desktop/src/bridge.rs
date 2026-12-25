@@ -146,6 +146,10 @@ pub const METHODS: &[MethodSpec] = &[
         params: &[],
     },
     MethodSpec {
+        name: "export_diagnostics",
+        params: &[opt_bool("poll", false)],
+    },
+    MethodSpec {
         name: "retry_query",
         params: &[req_str("email")],
     },

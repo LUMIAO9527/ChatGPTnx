@@ -33,6 +33,7 @@ pub const DEFAULT_QUERY_TIMEOUT_SECONDS: u64 = 45;
 pub(crate) const QUOTA_BUDGET_MS: u64 = 15_000;
 pub const MAX_POLICY_BYTES: usize = 1024 * 1024;
 const NETWORK_RETRY_SECONDS: f64 = 60.0;
+const QUOTA_FORBIDDEN_RETRY_SECONDS: f64 = 900.0;
 const LOCAL_CODES: [&str; 12] = [
     "reauth_required",
     "network",
@@ -195,8 +196,6 @@ impl QuotaState {
     }
 
     pub(crate) fn diagnose(&self, email: &str, context: RefreshContext, mut row: Json) {
-        use std::io::Write;
-        static LOG: Mutex<()> = Mutex::new(());
         let account = {
             let mut table = self
                 .shared
@@ -218,25 +217,7 @@ impl QuotaState {
         );
         row.set("trigger", context.trigger.into());
         row.set("recovering", context.recovering.into());
-        let Ok(line) = row.to_compact() else { return };
-        let _guard = LOG.lock().unwrap_or_else(|e| e.into_inner());
-        let path = self.store.data_dir().join("quota-refresh.jsonl");
-        if nx_vault::atomic::assert_safe_path(&path).is_err() {
-            return;
-        }
-        if fs::metadata(&path).is_ok_and(|info| info.len() >= 256 * 1024) {
-            let previous = path.with_extension("jsonl.1");
-            if nx_vault::atomic::assert_safe_path(&previous).is_err() {
-                return;
-            }
-            let _ = fs::remove_file(&previous);
-            if fs::rename(&path, previous).is_err() {
-                return;
-            }
-        }
-        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(file, "{line}");
-        }
+        crate::service::diagnostics::append(&self.store, &row);
     }
 
     pub fn store(&self) -> &Store {
@@ -667,7 +648,11 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 ctx.tier
             });
         let scope = match self.context.map(|ctx| ctx.tier) {
-            _ if self.foreground_slot.is_some() => "quota_manual",
+            _ if self.foreground_slot.is_some()
+                || self.context.is_some_and(|ctx| ctx.trigger == "manual_one") =>
+            {
+                "quota_manual"
+            }
             Some(Tier::Pool) => "quota_low",
             Some(_) => "quota_high",
             None => "account",
@@ -692,7 +677,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 let protection_scope = if self
                     .context
                     .is_some_and(|context| context.recovering && context.tier == Tier::Active)
-                    && self.foreground_slot.is_none()
+                    && scope != "quota_manual"
                 {
                     "quota_probe"
                 } else {
@@ -712,6 +697,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 if !status.ready && !legacy_reauth {
                     let mut details = status.details_json();
                     details.set("policy_shortcut", true.into());
+                    details.set("request_sent", false.into());
                     details.set("quota_round", round.into());
                     return Err(Failure {
                         code: status.error_code.unwrap_or_else(|| "unexpected".into()),
@@ -1361,7 +1347,9 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             check_deadline(self.clock, deadline_ms)?;
             let start = self.clock.monotonic_ms();
             if self.foreground_slot.is_none()
-                && self.context.is_some_and(|ctx| ctx.tier == Tier::Pool)
+                && self
+                    .context
+                    .is_some_and(|ctx| ctx.tier == Tier::Pool && ctx.trigger != "manual_one")
                 && !self.state.reserve_low_send(start)
             {
                 return Err(first_failure.unwrap_or_else(|| Failure::code_str("deferred")));
@@ -1616,12 +1604,31 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         }
         let remaining_ms = deadline_ms.saturating_sub(now).max(1);
         let started = self.clock.monotonic_ms();
+        nx_providers::proxy::take_mode();
         let response = if let Some(on_send) = on_send {
             self.http.send_quota(request, remaining_ms, cancel, on_send)
         } else {
             self.http.send_with_timeout(request, remaining_ms)
+        };
+        if let Some(mode) = nx_providers::proxy::take_mode() {
+            crate::service::diagnostics::append(
+                &self.state.store,
+                &Json::object([
+                    ("phase", phase.into()),
+                    ("proxy_mode", mode.label().into()),
+                    (
+                        "result",
+                        response
+                            .as_ref()
+                            .map_or("connection_failed".into(), |reply| {
+                                i64::from(reply.status).into()
+                            }),
+                    ),
+                    ("timestamp", self.clock.now_unix().into()),
+                ]),
+            );
         }
-        .map_err(|error| {
+        let response = response.map_err(|error| {
             let (code, transport) = match error {
                 PortError::Timeout => ("timeout", "timeout"),
                 PortError::Unavailable | PortError::Io(_) => ("network", "connection_error"),
@@ -2486,26 +2493,28 @@ fn policy_status_from_data(
     scope: &str,
 ) -> PolicyStatus {
     let key = account_key(email, scope);
+    let quota_scope = matches!(
+        scope,
+        "quota_high" | "quota_low" | "quota_probe" | "quota_manual"
+    );
+    let applies = |entry: &PolicyEntry| {
+        entry.credential == credential
+            && !(quota_scope
+                && entry.error_code == Some(Json::Int(403))
+                && (scope == "quota_manual"
+                    || now >= entry.updated_at + QUOTA_FORBIDDEN_RETRY_SECONDS))
+    };
     let universal = data
         .accounts
         .get(&account_key(email, "account"))
         .filter(|entry| {
-            entry.credential == credential
+            applies(entry)
                 && (entry.paused
                     || entry.error_code == Some(Json::Int(429)) && entry.retry_at > now)
         });
     let entry = universal
-        .filter(|_| {
-            matches!(
-                scope,
-                "quota_high" | "quota_low" | "quota_probe" | "quota_manual"
-            )
-        })
-        .or_else(|| {
-            data.accounts
-                .get(&key)
-                .filter(|entry| entry.credential == credential)
-        })
+        .filter(|_| quota_scope)
+        .or_else(|| data.accounts.get(&key).filter(|entry| applies(entry)))
         .cloned()
         .unwrap_or_default();
     let probe = scope == "quota_probe"
@@ -2519,6 +2528,8 @@ fn policy_status_from_data(
     let mut error_code = entry.error_code.clone();
     let mut retry_at = if entry.retry_at > 0.0 {
         Some(entry.retry_at)
+    } else if quota_scope && entry.paused && entry.error_code == Some(Json::Int(403)) {
+        Some(entry.updated_at + QUOTA_FORBIDDEN_RETRY_SECONDS)
     } else {
         None
     };
@@ -2582,6 +2593,84 @@ fn policy_status(
     Ok(policy_status_from_data(
         state, &data, now, email, credential, consume, scope,
     ))
+}
+
+pub(crate) fn diagnostic_policy(
+    state: &QuotaState,
+    now: i64,
+    accounts: &[(String, Option<String>)],
+) -> (Json, Vec<Json>) {
+    let _guard = POLICY_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let present = policy_path(&state.store).is_file();
+    let Ok(data) = read_policy(&state.store) else {
+        return (
+            Json::object([("present", present.into()), ("readable", false.into())]),
+            vec![Json::Null; accounts.len()],
+        );
+    };
+    let remaining = |retry: f64| (retry - now as f64).ceil().max(0.0) as i64;
+    let summary = Json::object([
+        ("present", present.into()),
+        ("readable", true.into()),
+        ("entry_count", (data.accounts.len() as i64).into()),
+        (
+            "service_retry_in_seconds",
+            remaining(data.service_retry_at).into(),
+        ),
+        (
+            "network_retry_in_seconds",
+            remaining(data.network.retry_at).into(),
+        ),
+    ]);
+    let rows = accounts
+        .iter()
+        .map(|(email, fingerprint)| {
+            let Some(fingerprint) = fingerprint else {
+                return Json::Null;
+            };
+            Json::object(
+                [
+                    ("high", "quota_high"),
+                    ("low", "quota_low"),
+                    ("manual", "quota_manual"),
+                ]
+                .map(|(label, scope)| {
+                    let status = policy_status_from_data(
+                        state,
+                        &data,
+                        now as f64,
+                        email,
+                        fingerprint,
+                        false,
+                        scope,
+                    );
+                    (
+                        label,
+                        Json::object([
+                            ("paused", status.paused.into()),
+                            ("policy_short_circuit", (!status.ready).into()),
+                            (
+                                "reason",
+                                status
+                                    .error_code
+                                    .as_ref()
+                                    .map_or(Json::Null, |code| valid_safe_code(Some(code))),
+                            ),
+                            (
+                                "retry_in_seconds",
+                                status
+                                    .retry_at
+                                    .map_or(Json::Null, |time| remaining(time).into()),
+                            ),
+                        ]),
+                    )
+                }),
+            )
+        })
+        .collect();
+    (summary, rows)
 }
 
 fn is_transient_code(code: &Json) -> bool {
@@ -2734,12 +2823,15 @@ fn policy_primary_succeeded(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut data = read_policy(&state.store)?;
     let key = account_key(email, scope);
-    if data
-        .accounts
-        .get(&key)
-        .is_some_and(|entry| entry.credential == credential)
-    {
-        data.accounts.remove(&key);
+    let before = data.accounts.len();
+    let quota_keys = ["account", "quota_high", "quota_low", "quota_manual"]
+        .map(|scope| account_key(email, scope));
+    data.accounts.retain(|candidate, entry| {
+        entry.credential != credential
+            || (candidate != &key
+                && !(entry.error_code == Some(Json::Int(403)) && quota_keys.contains(candidate)))
+    });
+    if data.accounts.len() != before {
         write_policy(&state.store, &data)?;
     }
     Ok(())
@@ -3973,6 +4065,7 @@ pub(crate) use winhttp_impl::send_early_anchor;
 mod winhttp_impl {
     use super::{HttpRequest, HttpResponse, MAX_RESPONSE_BYTES};
     use crate::ports::PortError;
+    use nx_providers::proxy::{self, CurlError, Route};
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3986,7 +4079,6 @@ mod winhttp_impl {
     #[cfg(test)]
     pub(crate) use quota::{send_early_anchor_loopback, send_quota_loopback};
 
-    const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
     const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
     const WINHTTP_OPTION_DISABLE_FEATURE: u32 = 63;
@@ -4000,13 +4092,6 @@ mod winhttp_impl {
 
     #[link(name = "winhttp")]
     extern "system" {
-        fn WinHttpOpen(
-            agent: *const u16,
-            access_type: u32,
-            proxy: *const u16,
-            proxy_bypass: *const u16,
-            flags: u32,
-        ) -> *mut c_void;
         fn WinHttpConnect(
             session: *mut c_void,
             server: *const u16,
@@ -4109,8 +4194,66 @@ mod winhttp_impl {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn curl_request(
+        route: &Route,
+        request: &HttpRequest,
+        limit: usize,
+        budget: Duration,
+        cancelled: impl Fn() -> bool,
+        on_send: &mut dyn FnMut(),
+    ) -> Result<HttpResponse, (PortError, bool)> {
+        proxy::curl(
+            route,
+            &request.method,
+            &request.url,
+            &request.headers,
+            &request.body,
+            limit,
+            budget,
+            cancelled,
+            on_send,
+        )
+        .map(|reply| HttpResponse {
+            status: reply.status,
+            headers: reply.headers,
+            body: reply.body,
+        })
+        .map_err(|error| {
+            use crate::ports::TransportError;
+            let mapped = match error {
+                CurlError::Connect => PortError::Transport(TransportError::Refused),
+                CurlError::ProxyResponse(_) => PortError::Transport(TransportError::Protocol),
+                CurlError::Certificate => PortError::Transport(TransportError::Certificate),
+                CurlError::ConnectTimeout | CurlError::Timeout => PortError::Timeout,
+                CurlError::Cancelled => PortError::Cancelled,
+                CurlError::TooLarge => PortError::Io("response too large".into()),
+                CurlError::Protocol => PortError::Transport(TransportError::Protocol),
+                CurlError::Other => PortError::Io("proxy request failed".into()),
+            };
+            (mapped, error.can_fallback())
+        })
+    }
+
+    fn tunnel_error((error, fallback): (std::io::Error, bool)) -> (PortError, bool) {
+        use crate::ports::TransportError;
+        let error = match error.kind() {
+            std::io::ErrorKind::NotConnected => PortError::Transport(TransportError::Refused),
+            std::io::ErrorKind::TimedOut => PortError::Timeout,
+            std::io::ErrorKind::Interrupted => PortError::Cancelled,
+            _ => PortError::Io("proxy connection failed".into()),
+        };
+        (error, fallback)
+    }
+
     trait WinHttpApi {
-        fn open(&self, agent: *const u16, access_type: u32) -> *mut c_void;
+        fn open(&self, agent: *const u16, route: &Route) -> *mut c_void;
+        fn route(&self, host: &str) -> Route {
+            proxy::detect("https", host, 443)
+        }
+        fn connection_error(&self) -> bool {
+            false
+        }
         fn connect(&self, session: *mut c_void, server: *const u16, port: u16) -> *mut c_void;
         fn open_request(
             &self,
@@ -4167,9 +4310,12 @@ mod winhttp_impl {
     struct RealWinHttp;
 
     impl WinHttpApi for RealWinHttp {
-        fn open(&self, agent: *const u16, access_type: u32) -> *mut c_void {
-            // SAFETY: agent is NUL-terminated; optional proxy arguments are null.
-            unsafe { WinHttpOpen(agent, access_type, null(), null(), 0) }
+        fn open(&self, agent: *const u16, route: &Route) -> *mut c_void {
+            unsafe { proxy::open_winhttp(agent, route, 0) }
+        }
+
+        fn connection_error(&self) -> bool {
+            proxy::connect_failed(std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32)
         }
 
         fn connect(&self, session: *mut c_void, server: *const u16, port: u16) -> *mut c_void {
@@ -4312,8 +4458,12 @@ mod winhttp_impl {
     }
 
     impl WinHttpApi for ProbeWinHttp {
-        fn open(&self, agent: *const u16, access_type: u32) -> *mut c_void {
-            self.real.open(agent, access_type)
+        fn open(&self, agent: *const u16, route: &Route) -> *mut c_void {
+            self.real.open(agent, route)
+        }
+
+        fn route(&self, _: &str) -> Route {
+            Route::bypass()
         }
 
         fn connect(&self, session: *mut c_void, server: *const u16, port: u16) -> *mut c_void {
@@ -4679,9 +4829,71 @@ mod winhttp_impl {
         if timeout_ms == 0 {
             return Err(PortError::Timeout);
         }
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let route = api.route(host);
+        proxy::send(route, Duration::from_millis(timeout_ms), |route, budget| {
+            if route.curl_proxy().is_some() {
+                let limit = if wallet {
+                    65536
+                } else {
+                    release.map_or(MAX_RESPONSE_BYTES, |(limit, _, _)| limit)
+                };
+                let response = curl_request(
+                    route,
+                    request,
+                    limit,
+                    budget,
+                    || release.is_some_and(|(_, cancel, _)| cancel.load(Ordering::Acquire)),
+                    &mut || {},
+                )?;
+                if let Some(progress) = release
+                    .and_then(|(_, _, progress)| progress)
+                    .filter(|_| response.status == 200)
+                {
+                    progress(response.body.len(), Some(response.body.len()));
+                }
+                return Ok(response);
+            }
+            let started = Instant::now();
+            let tunnel =
+                proxy::ConnectTunnel::prepare_cancellable(route, host, 443, budget, || {
+                    release.is_some_and(|(_, cancel, _)| cancel.load(Ordering::Acquire))
+                })
+                .map_err(tunnel_error)?;
+            let effective = tunnel.as_ref().map_or(route, proxy::ConnectTunnel::route);
+            let mut connect_failed = false;
+            send_native(
+                request,
+                host,
+                rest,
+                started + budget,
+                api,
+                effective,
+                release,
+                wallet,
+                &mut connect_failed,
+            )
+            .map_err(|error| (error, route.mode == proxy::Mode::Auto && connect_failed))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_native<A: WinHttpApi + ?Sized>(
+        request: &HttpRequest,
+        host: &str,
+        rest: &str,
+        deadline: Instant,
+        api: &A,
+        route: &Route,
+        release: Option<(
+            usize,
+            &AtomicBool,
+            Option<crate::updater::DownloadProgress<'_>>,
+        )>,
+        wallet: bool,
+        connect_failed: &mut bool,
+    ) -> Result<HttpResponse, PortError> {
         let agent = wide(&format!("ChatGPTnx/{}", crate::assets::PRODUCT_VERSION));
-        let session_raw = api.open(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY);
+        let session_raw = api.open(agent.as_ptr(), route);
         if session_raw.is_null() {
             return Err(PortError::Io("winhttp open failed".to_owned()));
         }
@@ -4752,6 +4964,7 @@ mod winhttp_impl {
             0,
         );
         if sent == 0 {
+            *connect_failed = api.connection_error();
             return Err(failure("winhttp send failed", deadline));
         }
         apply_remaining_timeouts(api, request_handle.0, deadline)?;
