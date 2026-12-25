@@ -13,6 +13,7 @@ from ui_remote_mobile_startup import ORIGIN, fixture
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = Path(os.getenv('NX_SCREENSHOTS', ROOT / '_wip/mobile-v2-screenshots'))
 STORAGE = 'chatgptnx.remote.shortcuts.v2'
+QUALITY_STORAGE = 'nx-mobile-quality-preset'
 LEGACY = {
     'version': 1,
     'items': [
@@ -352,7 +353,7 @@ def shortcuts_and_quality(browser):
     page.locator('#more').tap()
     expect(page.locator('#shortcutCount')).to_have_text('2 项')
     page.locator('#openQuality').tap()
-    for preset, label in (('hd', '清晰'), ('smooth', '流畅'), ('auto', '自动')):
+    for preset, label in (('smooth', '流畅'), ('auto', '自动'), ('hd', '清晰')):
         choice = page.get_by_role('radiogroup', name='画质').get_by_role('radio', name=label)
         choice.tap()
         expect(choice).to_have_attribute('aria-checked', 'true')
@@ -361,7 +362,7 @@ def shortcuts_and_quality(browser):
             "preset=>commands.filter(m=>m.type==='viewport').at(-1)?.viewport.preset===preset", arg=preset)
     page.locator('#assistPad').tap()
     page.get_by_role('button', name='返回设置').tap()
-    expect(page.locator('#qualityLabel')).to_have_text('自动')
+    expect(page.locator('#qualityLabel')).to_have_text('清晰')
     system = page.locator('#theme [data-value="system"]')
     system.focus()
     page.keyboard.press('ArrowLeft')
@@ -412,11 +413,31 @@ def shortcuts_and_quality(browser):
     expect(page.locator('select')).to_have_count(0)
     page.evaluate('deliver', CATALOG)
     stage(page)
+    assert page.evaluate('hello.viewport.preset') == 'hd'
+    page.get_by_role('separator').press('ArrowUp')
+    page.wait_for_function("() => commands.some(m=>m.type==='viewport'&&m.viewport.preset==='hd')")
+    page.locator('#more').tap()
+    expect(page.locator('#qualityLabel')).to_have_text('清晰')
+    page.locator('#openQuality').tap()
+    quality = page.get_by_role('radiogroup', name='画质')
+    expect(quality.get_by_role('radio', checked=True)).to_have_text('清晰')
+    page.locator('#qualitySheet [data-close]').tap()
     expect(page.locator('#keys button').first).to_have_text('命令面板')
     page.locator('#manageShortcuts').tap()
     page.once('dialog', lambda dialog: dialog.accept())
     page.locator('#restore').tap()
     expect(page.locator('.row-title').first).to_have_text('Ctrl+C')
+
+    page.evaluate("key=>localStorage.setItem(key,'corrupted')", QUALITY_STORAGE)
+    page.reload()
+    page.wait_for_function('() => !!window.ctl')
+    page.evaluate('deliver', CATALOG)
+    stage(page)
+    assert page.evaluate('hello.viewport.preset') == 'auto'
+    page.locator('#more').tap()
+    expect(page.locator('#qualityLabel')).to_have_text('自动')
+    page.locator('#openQuality').tap()
+    expect(quality.get_by_role('radio', checked=True)).to_have_text('自动')
     assert not errors, errors
     context.close()
 

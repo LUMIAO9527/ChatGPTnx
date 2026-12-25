@@ -127,10 +127,18 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   let acquireTimeouts=0,viewOnly=false,draftSession='';
   const page=$('#screen'),canvas=$('#plane canvas'),stop=$('#control'),refresh=$('#refresh');
   const picture=physicalPicture(canvas),qualityStatus=$('#qualityStatus');
-  const preset=segmentedChoice($('#qualityPreset'),(_,label)=>{
-    $('#qualityLabel').textContent=label;
+  const qualityGroup=$('#qualityPreset'),qualityLabel=$('#qualityLabel');
+  const qualityStorage='nx-mobile-quality-preset';
+  const preset=segmentedChoice(qualityGroup,(value,label)=>{
+    try{localStorage.setItem(qualityStorage,value)}catch{}
+    qualityLabel.textContent=label;
     viewportChanged(view.geometry());
   });
+  let savedPreset;
+  try{savedPreset=localStorage.getItem(qualityStorage)}catch{}
+  const initialPreset=['auto','hd','smooth'].includes(savedPreset)?savedPreset:'auto';
+  preset.set(initialPreset);
+  qualityLabel.textContent=qualityGroup.querySelector('[aria-checked="true"]').textContent;
   let qualityNoticeTimer;
   let viewportRevision=0,viewportKey,viewportReport,viewportTimer,fragments,hdPicture=false;
   function viewportChanged(layout){
