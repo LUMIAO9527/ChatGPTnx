@@ -53,7 +53,7 @@ def check_focus_reasons(browser):
         assert page.evaluate('focusCalls.at(-1)?.[4]===true')
         page.locator('#provider-account').focus()
         page.locator('[data-action=toggle-account-platform]').click()
-        page.get_by_role('radio', name='Antigravity').click()
+        page.get_by_role('radio', name='ChatGPT / Codex').click()
         page.wait_for_function('focusCalls.at(-1)?.[4]===false')
         page.keyboard.press('Escape')
         page.keyboard.press('Escape')
@@ -325,7 +325,7 @@ def check_full_refresh_and_switch(browser, theme, output):
         status = dock.locator('.status-notification .status-text')
         expect(status).to_have_text('正在保存当前账号凭据…')
         roster_scroll = page.locator('.quota-overview-list')
-        rows.last.scroll_into_view_if_needed()
+        rows.last.evaluate("row=>row.scrollIntoView({block:'end'})")
         list_bottom, dock_top, last_account_bottom = roster_scroll.evaluate('''list=>{
           const dock=list.closest('.sheet').querySelector('.status-dock').getBoundingClientRect();
           const bottom=list.getBoundingClientRect().bottom;

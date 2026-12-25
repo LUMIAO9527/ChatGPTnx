@@ -35,7 +35,7 @@
     codexPrompt:null,
     codexCapability:"unknown",
     codexBrowserChosen:false,
-    binding:null,connectionForm:null,addPlatformOpen:false,quotaPlatform:'all'};
+    binding:null,connectionForm:null,addPlatformOpen:false,quotaPlatform:'all',quotaSortOpen:false};
   let connected = false, bridgeError = '', acting = false, previousFocus = null, previousFocusKey = null, freshSignature = '', pollTimer = null, panelVisible = !!config.demo;
   let focusFlags=[], focusGuardRevision=0, statementDialog=null, folderPickerPending=false;
   const panelEditorSelector='input:not([type=checkbox],[type=radio],[type=file]),textarea,select,[contenteditable=true]';
@@ -614,11 +614,14 @@
     navigation.invalidate();ui.recording=null;
     ui.page=page;ui.email=target;
     if(page==='add'){
-      ui.addPlatform=['deepseek','moonshot','copilot'].includes(expand)&&!data.adding&&data.login?.kind!=='add'?expand:'codex';
+      ui.addPlatform=window.NXViews.addPlatforms.includes(expand)&&!data.adding&&data.login?.kind!=='add'?expand:'codex';
       ui.addPlatformOpen=false;
       ui.providerRegion='cn';
     }
-    if(page==='quota-overview')ui.quotaPlatform=saved?.quotaPlatform||'all';
+    if(page==='quota-overview'){
+      ui.quotaPlatform=saved?.quotaPlatform||'all';
+      ui.quotaSortOpen=false;
+    }
     if(page==='usage'&&ui.scope!=='all')void loadProviderSavings(ui.scope);
     ui.connectionForm=saved?.connectionForm||(Object.hasOwn(NXConnection.titles,page)?{page}:null);
     home.inert=true;sheet.hidden=false;
@@ -920,11 +923,10 @@
         }
         title='添加账号';
         if(ui.addPlatform!=='codex'){
-          const binds=['deepseek','moonshot','copilot'].includes(ui.addPlatform);
           cls='account-platform-body';
           headActions=window.NXViews.accountPlatformPicker(viewContext(),!!providerPending);
-          body=binds?window.NXViews.providerBinding(viewContext()):window.NXViews.localAccountSource(viewContext());
-          if(binds)foot=`<button type="button" class="control control--large secondary" data-action="back">返回</button><button type="submit" class="control control--large primary" form="provider-bind-form" ${providerPending?'disabled':''}>绑定</button>`;
+          body=window.NXViews.providerBinding(viewContext());
+          foot=`<button type="button" class="control control--large secondary" data-action="back">返回</button><button type="submit" class="control control--large primary" form="provider-bind-form" ${providerPending?'disabled':''}>绑定</button>`;
           break;
         }
         const button=(action,label,tone='secondary',off=false)=>actionButton({
@@ -1446,6 +1448,9 @@
     if(ui.page==='add'&&ui.addPlatformOpen&&!e.target.closest('.account-platform-switch')){
       ui.addPlatformOpen=false;renderSheet();
     }
+    if(ui.page==='quota-overview'&&ui.quotaSortOpen&&!e.target.closest('.quota-sort')){
+      ui.quotaSortOpen=false;renderSheet();
+    }
     if(ui.resumeClearConfirm&&!e.target.closest('[data-action="resume-clear"]'))cancelResumeClear();
     const summary=e.target.closest('details[data-disclosure] > summary');
     if(summary){
@@ -1789,7 +1794,7 @@
       case 'toggle-account-platform':
         ui.addPlatformOpen=!ui.addPlatformOpen;renderSheet();break;
       case 'account-platform':
-        if(!ui.addPlatformOpen||providerPending||!Object.hasOwn(window.NXViews.accountPlatforms,val))break;
+        if(!ui.addPlatformOpen||providerPending||!window.NXViews.addPlatforms.includes(val))break;
         ui.addPlatformOpen=false;
         if(ui.addPlatform!==val){
           if(ui.addPlatform==='codex')ui.loginBrowserMenuOpen=false;
@@ -1805,8 +1810,20 @@
       case 'provider-unbind-confirm':
         if(await providerAction('provider_unbind',target)){ui.providerConfirm=null;await poll(true);}
         break;
-      case 'quota-metric':window.NXMotion?.settlePage();ui.quotaMetric=val;if(val==='time'&&ui.quotaScope==='relay')ui.quotaScope='five';renderSheet();break;
-      case 'quota-scope':window.NXMotion?.settlePage();ui.quotaScope=val;if(val==='relay')ui.quotaMetric='quota';renderSheet();break;
+      case 'toggle-quota-sort':ui.quotaSortOpen=!ui.quotaSortOpen;renderSheet();break;
+      case 'quota-metric':case 'quota-scope':
+        if(!ui.quotaSortOpen)break;
+        window.NXMotion?.settlePage();
+        if(b.dataset.action==='quota-metric'){
+          ui.quotaMetric=val;
+          if(val==='time'&&ui.quotaScope==='relay')ui.quotaScope='five';
+        }else{
+          ui.quotaScope=val;
+          if(val==='relay')ui.quotaMetric='quota';
+        }
+        ui.quotaSortOpen=false;renderSheet();
+        sheet.querySelector('.quota-sort-trigger')?.focus({preventScroll:true});
+        break;
       case 'usage-all':{
         const previous=ui.history.at(-1);
         if(ui.page==='usage'&&ui.scope!=='all'&&previous?.page==='usage'&&previous.scope==='all')back();
@@ -1944,6 +1961,12 @@
       e.preventDefault();
       ui.addPlatformOpen=false;renderSheet();
       sheet.querySelector('[data-action="toggle-account-platform"]')?.focus({preventScroll:true});
+      return;
+    }
+    if(e.key==='Escape'&&ui.page==='quota-overview'&&ui.quotaSortOpen){
+      e.preventDefault();
+      ui.quotaSortOpen=false;renderSheet();
+      sheet.querySelector('.quota-sort-trigger')?.focus({preventScroll:true});
       return;
     }
     const step={ArrowLeft:-1,ArrowUp:-1,ArrowRight:1,ArrowDown:1}[e.key];

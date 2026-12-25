@@ -109,7 +109,7 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
           const title=head?.querySelector('h2')?.getBoundingClientRect();
           const add=head?.querySelector('[data-action=add]')?.getBoundingClientRect();
           const strip=node.getBoundingClientRect();
-          return title?.right<strip.left&&strip.right<add?.left&&
+          return strip.left-title?.right>=14&&strip.right<add?.left&&
             Math.abs(strip.top+strip.bottom-title.top-title.bottom)<1;
         }""")
         inactive = rail.get_by_role('button', name='ChatGPT / Codex')
@@ -118,8 +118,9 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
           return node.offsetWidth===24&&s.backgroundColor==='rgba(0, 0, 0, 0)'&&s.borderTopColor==='rgba(0, 0, 0, 0)';
         }""")
         assert page.locator('#sheet').evaluate('(node)=>node.scrollWidth<=node.clientWidth+1')
-        combined = group.locator(':scope > :first-child')
+        combined = page.locator('.quota-overview-body > .quota-summary')
         expect(combined).to_have_class('quota-summary surface-card')
+        expect(group.locator('.quota-summary')).to_have_count(0)
         expect(combined.get_by_text('共 4 个账号', exact=True)).to_be_visible()
         for window, value in [('5h', '60.3%'), ('weekly', '41.5%')]:
             bar = combined.locator(f'[data-summary-window="{window}"]')
@@ -149,11 +150,52 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         assert group.evaluate('(node)=>node.scrollWidth<=node.clientWidth+1')
         if not prior:
             root.screenshot(path=output / f'quota-{material}-{theme}.png', animations='disabled')
+        assert combined.evaluate("""card=>{
+          const list=card.nextElementSibling, top=card.getBoundingClientRect().top;
+          list.scrollTop=100;
+          const stays=list.scrollTop>0&&card.getBoundingClientRect().top===top;
+          list.scrollTop=0;
+          return stays&&card.getBoundingClientRect().bottom<=list.getBoundingClientRect().top;
+        }""")
+        sort = combined.get_by_role('button', name='排序', exact=True)
+        popup = combined.locator('#quota-sort-options')
+        trigger_size = sort.bounding_box()
+        assert (trigger_size['width'], trigger_size['height']) == (24, 24)
+        expect(popup).to_be_hidden()
+        sort.click()
+        expect(popup).to_be_visible()
+        metric = popup.get_by_role('group', name='排序依据')
+        scope = popup.get_by_role('group', name='额度窗口')
+        expect(metric.get_by_role('button', name='额度')).to_have_attribute('aria-pressed', 'true')
+        expect(scope.get_by_role('button', name='接力')).to_have_attribute('aria-pressed', 'true')
+        if not prior:
+            root.screenshot(path=output / f'quota-sort-{material}-{theme}.png', animations='disabled')
+        before = group.locator('.quota-overview-row').evaluate_all('rows=>rows.map(n=>n.dataset.email)')
+        metric.get_by_role('button', name='时间').click()
+        expect(popup).to_be_hidden()
+        expect(sort).to_be_focused()
+        assert before != group.locator('.quota-overview-row').evaluate_all('rows=>rows.map(n=>n.dataset.email)')
+        sort.click()
+        expect(scope.get_by_role('button', name='5h')).to_have_attribute('aria-pressed', 'true')
+        scope.get_by_role('button', name='周').click()
+        expect(popup).to_be_hidden()
+        sort.click()
+        expect(scope.get_by_role('button', name='周')).to_have_attribute('aria-pressed', 'true')
+        scope.get_by_role('button', name='接力').click()
+        expect(popup).to_be_hidden()
+        sort.click()
+        expect(metric.get_by_role('button', name='额度')).to_have_attribute('aria-pressed', 'true')
+        page.locator('#sheet-title').click()
+        expect(popup).to_be_hidden()
+        sort.click()
+        sort.press('Escape')
+        expect(popup).to_be_hidden()
         rail.get_by_role('button', name='ChatGPT / Codex').click()
         expect(combined.get_by_text('共 4 个账号', exact=True)).to_be_visible()
         expect(group.locator('.quota-source-row')).to_have_count(0)
         expect(combined.locator('.quota-summary-money')).to_have_count(0)
         rail.get_by_role('button', name='Antigravity').click()
+        expect(sort).to_have_count(0)
         expect(combined.get_by_text('共 1 个账号', exact=True)).to_be_visible()
         expect(combined.locator('[data-summary-window="5h"] b')).to_have_text(['84%', '100%'])
         expect(combined.locator('[data-summary-window="weekly"] b')).to_have_text(['7%', '62%'])
@@ -188,8 +230,8 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         trigger.click()
         assert layout.evaluate_all(boxes) == closed_layout
         expect(codex).to_have_attribute('aria-checked', 'true')
-        expect(picker.get_by_role('radio')).to_have_count(10)
-        expect(picker.locator('.agent-mark svg')).to_have_count(10)
+        expect(picker.get_by_role('radio')).to_have_text(['ChatGPT / Codex', 'DeepSeek', 'Moonshot', 'GitHub Copilot'])
+        expect(picker.locator('.agent-mark svg')).to_have_count(4)
         if not prior:
             root.screenshot(path=output / f'add-expanded-{material}-{theme}.png', animations='disabled')
         trigger.press('Escape')
@@ -205,10 +247,9 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         page.keyboard.press('ArrowRight')
         expect(trigger).to_be_focused()
         expect(trigger).to_have_attribute('aria-expanded', 'false')
-        expect(trigger).to_have_accessible_name('切换平台（Antigravity）')
+        expect(trigger).to_have_accessible_name('切换平台（DeepSeek）')
         expect(hero).to_have_count(0)
-        expect(page.locator('.account-source')).to_contain_text('已检测到本机数据')
-        expect(page.locator('#provider-bind-form')).to_have_count(0)
+        expect(page.locator('#provider-bind-form')).to_be_visible()
         trigger.click()
         codex.click()
         expect(trigger).to_have_attribute('aria-expanded', 'false')
@@ -376,7 +417,7 @@ def main():
         desktop(browser, 'light', args.output, prior=True, unavailable=True)
         mobile(browser, 'light', args.output, prior=True, unavailable=True)
         results.extend(['desktop-prior-rate-limited-unavailable', 'mobile-prior-rate-limited-unavailable'])
-    print(json.dumps({'passed': results, 'screenshots': 18}))
+    print(json.dumps({'passed': results, 'screenshots': 22}))
 
 
 if __name__ == '__main__':

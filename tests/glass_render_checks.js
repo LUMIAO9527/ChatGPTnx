@@ -48,7 +48,7 @@ window.nxCheckGlassRendering = async () => {
     for(const page of ['detail','usage','settings','quota-overview']){
       await window.NXPreview.open(new URLSearchParams('open='+page));await rest();
       const surface=active(),head=surface.querySelector('.sheet-head'),body=surface.querySelector('.sheet-body');
-      const firstNode=body.querySelector('.current-card,.settings-content,.quota-overview-toolbar')
+      const firstNode=body.querySelector('.current-card,.settings-content,.quota-summary')
         ||[...body.children].find(node=>node.getBoundingClientRect().height>0);
       const header=bounds(head),first=bounds(firstNode);
       layouts.push({appearance,page,header,first});

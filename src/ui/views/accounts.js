@@ -6,7 +6,8 @@ const accountPlatforms={
   claude:'Claude Code',gemini:'Gemini CLI',opencode:'OpenCode',zcode:'ZCode',
   deepseek:'DeepSeek',moonshot:'Moonshot',copilot:'GitHub Copilot'
 };
-window.NXViews.accountPlatforms=accountPlatforms;
+const addPlatforms=['codex','deepseek','moonshot','copilot'];
+window.NXViews.addPlatforms=addPlatforms;
 const platformRadio=(action,value,label,selected,mark='',locked=false)=>`<button type="button" class="control control--small control--check" role="radio" aria-checked="${selected}" tabindex="${selected?0:-1}" data-action="${action}" data-value="${value}" ${locked?'disabled':''}>${mark}<span>${label}</span></button>`;
 
 window.NXViews.accountPlatformPicker = ({ui,icon},locked=false) => {
@@ -18,8 +19,8 @@ window.NXViews.accountPlatformPicker = ({ui,icon},locked=false) => {
       ${window.NXAgentMark(selected)}${icon('chevron')}
     </button>
     <div id="account-platform-options" class="account-platform-options" data-open="${open}" ${open?'':'inert aria-hidden="true"'}>
-      <div><div class="account-platform-picker" role="radiogroup" aria-label="选择平台">${Object.entries(accountPlatforms).map(([id,label])=>
-        platformRadio('account-platform',id,label,id===selected,window.NXAgentMark(id))).join('')}</div></div>
+      <div><div class="account-platform-picker" role="radiogroup" aria-label="选择平台">${addPlatforms.map(id=>
+        platformRadio('account-platform',id,accountPlatforms[id],id===selected,window.NXAgentMark(id))).join('')}</div></div>
     </div>
   </div>`;
 };
@@ -29,14 +30,6 @@ function localSourceStatus(report,platform) {
   if(!report||report.pending)return '正在读取本机数据';
   return '暂无本机数据';
 }
-
-window.NXViews.localAccountSource = ({ui,esc}) => {
-  const platform=ui.addPlatform,label=accountPlatforms[platform];
-  const copy={antigravity:'自动读取本机订阅额度与用量。',dsh:'自动读取本机用量和已授权的 DeepSeek 钱包。',
-    claude:'自动读取 Claude Code 的本机用量。',gemini:'自动读取 Gemini CLI 的本机用量。',
-    opencode:'自动读取 OpenCode 的本机用量。',zcode:'自动读取本机用量和已授权的套餐额度。'};
-  return `<section class="surface-card account-source" aria-label="${esc(label)}"><div class="account-source-head"><strong>${esc(label)}</strong><span>${localSourceStatus(ui.accountSources,platform)}</span></div><p>${copy[platform]}</p></section>`;
-};
 
 window.NXViews.providerBinding = context => {
   const {data,ui,esc}=context,provider=ui.addPlatform;
@@ -140,7 +133,22 @@ function moneyTotals(values) {
   });
 }
 
-function quotaSummaryCard({esc,duration},platform,accounts,providers,local) {
+function quotaSort({ui,icon}) {
+  const {quotaSortOpen:open,quotaMetric,quotaScope}=ui;
+  const choices=(label,action,options,value)=>`<div class="quota-sort-row" role="group" aria-label="${label}">
+    <span aria-hidden="true">${label}</span>${options.map(([id,text])=>`<button type="button" class="control quota-sort-choice"
+      data-action="${action}" data-value="${id}" aria-pressed="${id===value}">${text}</button>`).join('')}</div>`;
+  return `<div class="quota-sort">
+    <button type="button" class="control control--icon quota-sort-trigger" data-action="toggle-quota-sort"
+      aria-label="排序" title="排序" aria-expanded="${open}" aria-controls="quota-sort-options">${icon('sort')}</button>
+    <div id="quota-sort-options" class="quota-sort-options" ${open?'':'hidden'}>
+      ${choices('排序依据','quota-metric',[['quota','额度'],['time','时间']],quotaMetric)}
+      ${choices('额度窗口','quota-scope',[['relay','接力'],['five','5h'],['week','周']],quotaScope)}
+    </div></div>`;
+}
+
+function quotaSummaryCard(context,platform,accounts,providers,local) {
+  const {esc,duration}=context;
   const all=platform==='all';
   const {groups,count}=quotaPool(accounts,all?[]:local,duration);
   const balances=moneyTotals([
@@ -159,7 +167,7 @@ function quotaSummaryCard({esc,duration},platform,accounts,providers,local) {
       </div>`;
     }).join('')}</div></div>`).join('');
   return `<section class="quota-summary surface-card" aria-label="综合额度换算">
-    <div class="quota-summary-head"><strong>综合额度换算</strong>${count?`<small>共 ${count} 个账号</small>`:''}</div>
+    <div class="quota-summary-head"><strong>综合额度换算</strong>${count?`<small>共 ${count} 个账号</small>`:''}${all||platform==='codex'?quotaSort(context):''}</div>
     ${windows}
     ${balances.length?`<div class="quota-summary-money"><small>可用余额</small><strong class="mono">${esc(balances.join(' · '))}</strong></div>`:''}
     ${!windows&&!balances.length?'<small>暂无可汇总额度</small>':''}
@@ -167,7 +175,7 @@ function quotaSummaryCard({esc,duration},platform,accounts,providers,local) {
 }
 
 window.NXViews.accounts = context => {
-  const {data,ui,esc,icon,name,plan,duration,resetTitle,compactReset,quotaValue,resetValue,segmented,remaining} = context;
+  const {data,ui,esc,icon,name,plan,duration,resetTitle,compactReset,quotaValue,resetValue,remaining} = context;
   function quotaOverviewContent(){
     const providers=data.provider_accounts||[],local=localQuotaSources(ui.accountSources?.rows||[]);
     const ordered=[...new Set(['antigravity','deepseek','moonshot','copilot',...Object.keys(accountPlatforms)])];
@@ -192,7 +200,6 @@ window.NXViews.accounts = context => {
       const windows=displayWindows(a).slice(0,2).map(w=>`<span class="quota-overview-window ${historicalWindow(w)?'quota-history':100-w.used<=10?'danger':''}" data-window-minutes="${esc(duration(w))}"><em>${esc(w.label)}${historicalWindow(w)?'历史':''}</em><strong class="mono">${remaining(w)}%</strong><small class="reset mono" data-reset="${w.resets_at}" data-reset-compact title="${esc(resetTitle(w.resets_at))}">${compactReset(w.resets_at)}</small></span>`).join('');
       return `<button class="quota-overview-row surface-card" data-platform="codex" data-action="detail" data-email="${esc(a.email)}">${window.NXAgentMark('codex','avatar')}<span class="quota-overview-main"><span class="identity-title"><strong title="${esc(name(a))}">${esc(name(a))}</strong>${quotaBadge(esc,a.plan&&a.plan!=='unknown'?plan(a.plan):'')}${a.email===data.current?'<span class="current-chip">当前</span>':''}</span><span class="quota-overview-windows" ${windows&&status?`title="${esc(status)}"`:''}>${windows||`<span class="muted small">${esc(quotaPlaceholder(a))}</span>`}</span></span>${icon('chevron')}</button>`;
     }).join('');
-    const metrics=[['quota','额度'],['time','时间']],scopes=[['relay','接力'],['five','5h'],['week','周']];
     const providerCards=selectedProviders.map(row=>quotaSourceCard(context,{
       ...providerQuota(row),platform:row.provider,membership:row.plan||row.snapshot?.plan||
         (row.provider==='deepseek'||row.provider==='moonshot'?'按量':''),account:row.account
@@ -204,11 +211,8 @@ window.NXViews.accounts = context => {
         data-value="${id}" aria-pressed="${id===platform}" aria-label="${label}" title="${label}">${id==='all'?context.brandMark():window.NXAgentMark(id)}</button>`;
     }).join('');
     const rail=`<div class="quota-platform-rail" role="group" aria-label="按平台筛选">${filters}</div>`;
-    const sort=accept('codex')?`<div class="quota-overview-toolbar">
-      ${segmented({label:'排序依据',action:'quota-metric',options:metrics,value:ui.quotaMetric,className:'quota-metric'})}
-      ${segmented({label:'额度窗口',action:'quota-scope',options:scopes,value:ui.quotaScope,className:'quota-scope'})}
-    </div>`:'';
-    const body=sort+`<div class="quota-overview-list" data-motion-list="quota">${quotaSummaryCard(context,platform,sorted,selectedProviders,selectedLocal.map(source=>source.row))}${cards||'<div class="empty surface-card"><h3>暂无账号</h3></div>'}</div>`;
+    const summary=quotaSummaryCard(context,platform,sorted,selectedProviders,selectedLocal.map(source=>source.row));
+    const body=summary+`<div class="quota-overview-list" data-motion-list="quota">${cards||'<div class="empty surface-card"><h3>暂无账号</h3></div>'}</div>`;
     return {rail,body};
   }
   return quotaOverviewContent();
