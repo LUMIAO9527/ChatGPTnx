@@ -88,10 +88,11 @@ const quotaWindows=[['5h','5h'],['weekly','周']];
 
 function quotaPool(accounts,local,duration) {
   const groups=new Map(),participants=new Set();
-  function add(account,group,window,fraction) {
+  function add(account,platform,name,window,fraction) {
     if(!quotaWindows.some(([id])=>id===window)||!Number.isFinite(fraction))return;
-    if(!groups.has(group))groups.set(group,new Map());
-    const windows=groups.get(group);
+    const key=`${platform}:${name}`;
+    if(!groups.has(key))groups.set(key,{platform,name,windows:new Map()});
+    const {windows}=groups.get(key);
     if(!windows.has(window))windows.set(window,new Map());
     const fractions=windows.get(window);
     if(!fractions.has(account))fractions.set(account,Math.min(1,Math.max(0,fraction)));
@@ -101,7 +102,7 @@ function quotaPool(accounts,local,duration) {
     if(a.ok!==true||a.archived||a.quota_legacy||a.quota_retained)continue;
     const {displayWindows,historicalWindow}=window.NXComponents;
     for(const w of displayWindows(a)){
-      if(!historicalWindow(w))add(a,'',({300:'5h',10080:'weekly'})[duration(w)],(100-w.used)/100);
+      if(!historicalWindow(w))add(a,'codex','',({300:'5h',10080:'weekly'})[duration(w)],(100-w.used)/100);
     }
   }
   for(const row of local){
@@ -109,11 +110,16 @@ function quotaPool(accounts,local,duration) {
     for(const group of row.quota?.groups||[]){
       for(const bucket of group.buckets){
         if(bucket.reset_time&&Date.parse(bucket.reset_time)<=Date.now())continue;
-        add(row,group.name||'',bucket.window,bucket.remaining_fraction);
+        add(row,row.platform,group.name||'',bucket.window,bucket.remaining_fraction);
       }
     }
   }
-  return {groups,count:participants.size};
+  return {groups:[...groups.values()],count:participants.size};
+}
+
+function quotaPercentage(fractions) {
+  if(!fractions)return null;
+  return Number(([...fractions.values()].reduce((sum,value)=>sum+value,0)*100/fractions.size).toFixed(1));
 }
 
 function moneyTotals(values) {
@@ -151,27 +157,35 @@ function quotaSort({ui,icon}) {
 function quotaSummaryCard(context,platform,accounts,providers,local) {
   const {esc,duration}=context;
   const all=platform==='all';
-  const {groups,count}=quotaPool(accounts,all?[]:local,duration);
+  const {groups,count}=quotaPool(accounts,local,duration);
   const balances=moneyTotals([
     ...providers.filter(row=>row.status==='fresh'&&!row.snapshot?.stale&&!row.snapshot?.billing)
       .flatMap(row=>row.snapshot?.wallets?.map(wallet=>wallet.available)||[]),
     ...local.filter(row=>!row.archived&&!row.stale&&row.wallet_status==='ready').flatMap(row=>row.wallets||[])
   ]);
-  const windows=[...groups].map(([name,windows])=>`<div class="quota-summary-group">
+  const windows=groups.filter(group=>!all||group.platform==='codex').map(({name,windows})=>`<div class="quota-summary-group">
     ${name?`<small>${esc(name)}</small>`:''}
     <div class="quota-bars duo">${quotaWindows.map(([id,label])=>{
-      const fractions=windows.get(id);
-      const percentage=fractions?Number(([...fractions.values()].reduce((sum,value)=>sum+value,0)*100/fractions.size).toFixed(1)):null;
+      const percentage=quotaPercentage(windows.get(id));
       return `<div data-summary-window="${id}" class="${percentage!==null&&percentage<=10?'low':''}">
         <div class="quota-bar-head"><span class="quota-label">${label} 剩余</span><b class="mono">${percentage===null?'—':percentage+'%'}</b></div>
         <div class="track" aria-hidden="true"><span style="width:${percentage??0}%"></span></div>
       </div>`;
     }).join('')}</div></div>`).join('');
+  const localWindows=all?groups.filter(group=>group.platform!=='codex').map(({platform,name,windows})=>{
+    const source=[accountPlatforms[platform],name].filter(Boolean).join(' · ');
+    return `<div class="quota-summary-local" data-platform="${esc(platform)}"><small title="${esc(source)}">${esc(source)}</small>
+      ${quotaWindows.map(([id,label])=>{
+        const percentage=quotaPercentage(windows.get(id));
+        return `<span data-summary-window="${id}">${percentage===null?'':`<small>${label}</small> <b class="mono">${percentage}%</b>`}</span>`;
+      }).join('')}</div>`;
+  }).join(''):'';
   return `<section class="quota-summary surface-card" aria-label="综合额度换算">
     <div class="quota-summary-head"><strong>综合额度换算</strong>${count?`<small>共 ${count} 个账号</small>`:''}${all||platform==='codex'?quotaSort(context):''}</div>
     ${windows}
+    ${localWindows}
     ${balances.length?`<div class="quota-summary-money"><small>可用余额</small><strong class="mono">${esc(balances.join(' · '))}</strong></div>`:''}
-    ${!windows&&!balances.length?'<small>暂无可汇总额度</small>':''}
+    ${!windows&&!localWindows&&!balances.length?'<small>暂无可汇总额度</small>':''}
   </section>`;
 }
 

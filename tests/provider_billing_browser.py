@@ -58,7 +58,12 @@ def install_fixture(page, accounts, savings):
       const call=NXDemo.call;
       window.billingCalls=[];
       NXDemo.call=async(method,...args)=>{
-        if(method==='get_data')return {...await call(method,...args),provider_accounts:accounts};
+        if(method==='get_data'){
+          const value=await call(method,...args);
+          const codex=window.expireCodexWindows?value.accounts.map(account=>({...account,
+            windows:account.windows?.map(window=>({...window,resets_at:1}))})):value.accounts;
+          return {...value,accounts:codex,provider_accounts:accounts};
+        }
         if(method==='provider_savings')return savings;
         if(method.startsWith('provider_')){
           billingCalls.push([method,...args]);
@@ -135,11 +140,16 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         combined = page.locator('.quota-overview-body > .quota-summary')
         expect(combined).to_have_class('quota-summary surface-card')
         expect(group.locator('.quota-summary')).to_have_count(0)
-        expect(combined.get_by_text('共 4 个账号', exact=True)).to_be_visible()
+        expect(combined.get_by_text('共 6 个账号', exact=True)).to_be_visible()
         for window, value in [('5h', '60.3%'), ('weekly', '41.5%')]:
-            bar = combined.locator(f'[data-summary-window="{window}"]')
+            bar = combined.locator(f'.quota-summary-group [data-summary-window="{window}"]')
             expect(bar.locator('b')).to_have_text(value)
             assert bar.locator('.track > span').evaluate('node=>node.style.width') == value
+        local = combined.locator('.quota-summary-local')
+        antigravity = local.filter(has_text='Antigravity · Gemini')
+        expect(antigravity.locator('b')).to_have_text(['84%', '7%'])
+        expect(local.filter(has_text='ZCode').locator('b')).to_have_text(['73%', '46%'])
+        assert local.evaluate_all('rows=>rows.every(row=>row.offsetHeight<=16&&row.scrollWidth<=row.clientWidth)'), 'local quota rows must fit on one line'
         expect(combined).not_to_contain_text('满额周期')
         expect(combined.locator('.quota-summary-money small')).to_have_text('可用余额')
         expect(combined.locator('.quota-summary-money strong')).to_have_text('¥191.64 · $9.20')
@@ -225,6 +235,12 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         expect(combined.get_by_text('暂无可汇总额度')).to_be_visible()
         expect(combined.locator('.quota-summary-money')).to_have_count(0)
         all_accounts.click()
+        page.evaluate('async()=>{window.expireCodexWindows=true;await NXPreview.refresh()}')
+        expect(combined.locator('.quota-summary-group')).to_have_count(0)
+        expect(combined.get_by_text('共 2 个账号', exact=True)).to_be_visible()
+        expect(antigravity.locator('b')).to_have_text(['84%', '7%'])
+        expect(combined.get_by_text('暂无可汇总额度')).to_have_count(0)
+        page.evaluate('async()=>{window.expireCodexWindows=false;await NXPreview.refresh()}')
 
         page.locator('#sheet [data-action=add]').click()
         expect(page.get_by_role('heading', name='添加账号', exact=True)).to_be_visible()

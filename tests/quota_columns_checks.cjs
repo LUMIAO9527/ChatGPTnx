@@ -70,4 +70,28 @@ check('roster/plan-name-does-not-suppress-real-five-hour-window',()=>{
  const h=C.quotaColumns({...account([{label:'5h',used:12}]),plan:'pro'});
  assert.ok(h.includes('<em>5h</em>'));assert.deepEqual(values({...account([{label:'5h',used:12}]),plan:'pro'}),['88%']);
 });
+
+vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/ui/views/accounts.js'),'utf8'),ctx);
+const quotaSummaryCard=vm.runInContext('quotaSummaryCard',ctx);
+const summaryContext={esc:C.esc,duration:w=>w.duration_mins,ui:{},icon:()=>''};
+const antigravity={platform:'antigravity',quota:{groups:[{name:'Gemini',buckets:[
+ {window:'5h',remaining_fraction:.84},{window:'weekly',remaining_fraction:.07}
+]}]}};
+const zcode={platform:'zcode',quota:{groups:[{name:'',buckets:[{window:'5h',remaining_fraction:.73}]}]}};
+const codexWindow={label:'5h',duration_mins:300,used:40};
+check('all accounts keep Codex and each local platform quota separate',()=>{
+ const html=quotaSummaryCard(summaryContext,'all',[account([codexWindow])],[],[antigravity,zcode]);
+ assert.match(html,/共 3 个账号/);
+ assert.match(html,/quota-summary-group[\s\S]*?\b60%/);
+ assert.match(html,/data-platform="antigravity"[^>]*>[\s\S]*?Gemini[\s\S]*?\b84%[\s\S]*?\b7%/);
+ assert.match(html,/data-platform="zcode"[^>]*>[\s\S]*?\b73%/);
+});
+check('all accounts retain valid local windows when Codex has expired',()=>{
+ const expired=account([{...codexWindow,resets_at:1}]);
+ const html=quotaSummaryCard(summaryContext,'all',[expired],[],[antigravity,{...antigravity,stale:true}]);
+ assert.match(html,/共 1 个账号/);
+ assert.equal((html.match(/data-platform="antigravity"/g)||[]).length,1);
+ assert.match(html,/\b84%[\s\S]*?\b7%/);
+ assert.doesNotMatch(html,/quota-summary-group|暂无可汇总额度/);
+});
 console.log(JSON.stringify(results,null,2));

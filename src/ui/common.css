@@ -1038,6 +1038,12 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .quota-sort-row { display:grid; grid-template-columns:54px repeat(3,36px); align-items:center; gap:3px; }
 .quota-sort-row > span { padding-inline-start:4px; color:var(--muted); font-size:var(--font-caption); }
 .quota-summary-group { display:grid; gap:3px; }
+.quota-summary-local {
+  display:grid; grid-template-columns:minmax(0,1fr) 60px 54px; align-items:baseline; gap:6px;
+  font-size:var(--font-caption); line-height:14px; white-space:nowrap;
+}
+.quota-summary-local > small { overflow:hidden; text-overflow:ellipsis; }
+.quota-summary-local > span { text-align:end; }
 .quota-summary .quota-bars { margin-top:0; }
 .quota-summary .quota-bar-head { grid-template-columns:1fr auto; }
 .quota-summary .track { margin-top:2px; }
