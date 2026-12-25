@@ -104,13 +104,29 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         expect(all_accounts).to_have_attribute('aria-pressed', 'true')
         expect(all_accounts.locator('.mark svg')).to_have_count(1)
         assert rail.evaluate('(node)=>node.scrollWidth>node.clientWidth')
+        assert rail.evaluate("""node=>{
+          const head=node.closest('.sheet-head');
+          const title=head?.querySelector('h2')?.getBoundingClientRect();
+          const add=head?.querySelector('[data-action=add]')?.getBoundingClientRect();
+          const strip=node.getBoundingClientRect();
+          return title?.right<strip.left&&strip.right<add?.left&&
+            Math.abs(strip.top+strip.bottom-title.top-title.bottom)<1;
+        }""")
+        inactive = rail.get_by_role('button', name='ChatGPT / Codex')
+        assert inactive.evaluate("""node=>{
+          const s=getComputedStyle(node);
+          return node.offsetWidth===24&&s.backgroundColor==='rgba(0, 0, 0, 0)'&&s.borderTopColor==='rgba(0, 0, 0, 0)';
+        }""")
         assert page.locator('#sheet').evaluate('(node)=>node.scrollWidth<=node.clientWidth+1')
         combined = group.locator(':scope > :first-child')
         expect(combined).to_have_class('quota-summary surface-card')
-        expect(combined.get_by_text('ChatGPT · 共 4 个账号')).to_be_visible()
-        expect(combined.locator('[data-summary-window="5h"] strong')).to_have_text('181%')
-        expect(combined.locator('[data-summary-window="5h"] small')).to_have_text('≈ 1.81 个满额周期')
-        expect(combined.locator('[data-summary-window="weekly"] strong')).to_have_text('166%')
+        expect(combined.get_by_text('共 4 个账号', exact=True)).to_be_visible()
+        for window, value in [('5h', '60.3%'), ('weekly', '41.5%')]:
+            bar = combined.locator(f'[data-summary-window="{window}"]')
+            expect(bar.locator('b')).to_have_text(value)
+            assert bar.locator('.track > span').evaluate('node=>node.style.width') == value
+        expect(combined).not_to_contain_text('满额周期')
+        expect(combined.locator('.quota-summary-money small')).to_have_text('可用余额')
         expect(combined.locator('.quota-summary-money strong')).to_have_text('¥191.64 · $9.20')
         expect(group.locator('.quota-overview-row .avatar[data-agent-mark=codex] svg')).to_have_count(5)
         assert sorted(group.locator('.quota-overview-row .badge').all_text_contents()) == ['Plus'] * 4 + ['Pro']
@@ -139,8 +155,8 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         expect(combined.locator('.quota-summary-money')).to_have_count(0)
         rail.get_by_role('button', name='Antigravity').click()
         expect(combined.get_by_text('共 1 个账号', exact=True)).to_be_visible()
-        expect(combined.locator('[data-summary-window="5h"] strong')).to_have_text(['84%', '100%'])
-        expect(combined.locator('[data-summary-window="weekly"] strong')).to_have_text(['7%', '62%'])
+        expect(combined.locator('[data-summary-window="5h"] b')).to_have_text(['84%', '100%'])
+        expect(combined.locator('[data-summary-window="weekly"] b')).to_have_text(['7%', '62%'])
         expect(group.locator('[data-platform]')).to_have_count(2)
         rail.get_by_role('button', name='DeepSeek', exact=True).click()
         expect(group.locator('[data-platform]')).to_have_count(1)
@@ -149,15 +165,19 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         assert rail.evaluate('(node)=>node.scrollLeft') > 0
         rail.get_by_role('button', name='GitHub Copilot').click()
         expect(group.locator('[data-platform]')).to_have_count(1)
-        if prior:
-            expect(combined.get_by_text('暂无可汇总额度')).to_be_visible()
-        else:
-            expect(combined.locator('.quota-summary-money')).to_have_text('本期账单净额$3.18')
+        expect(combined.get_by_text('暂无可汇总额度')).to_be_visible()
+        expect(combined.locator('.quota-summary-money')).to_have_count(0)
         all_accounts.click()
 
         page.locator('#sheet [data-action=add]').click()
         expect(page.get_by_role('heading', name='添加账号', exact=True)).to_be_visible()
-        trigger = page.locator('[data-action=toggle-account-platform]')
+        trigger = page.locator('.sheet-head [data-action=toggle-account-platform]')
+        hero = page.get_by_role('heading', name='添加新账号', exact=True)
+        expect(hero).to_be_visible()
+        expect(page.locator('.login-hero .confirm-mark svg')).to_be_visible()
+        layout = page.locator('.login-hero, .login-material, .sheet-foot')
+        boxes = "(nodes)=>nodes.map(n=>[n.offsetTop,n.offsetHeight])"
+        closed_layout = layout.evaluate_all(boxes)
         picker = page.get_by_role('radiogroup', name='选择平台')
         codex = picker.get_by_role('radio', name='ChatGPT / Codex')
         expect(trigger).to_have_attribute('aria-expanded', 'false')
@@ -166,6 +186,7 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         if not prior:
             root.screenshot(path=output / f'add-{material}-{theme}.png', animations='disabled')
         trigger.click()
+        assert layout.evaluate_all(boxes) == closed_layout
         expect(codex).to_have_attribute('aria-checked', 'true')
         expect(picker.get_by_role('radio')).to_have_count(10)
         expect(picker.locator('.agent-mark svg')).to_have_count(10)
@@ -176,16 +197,22 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         page.locator('[data-action=toggle-add-fields]').click()
         page.locator('#add-email').fill('codex@example.invalid')
         trigger.click()
+        page.locator('#sheet-title').click()
+        expect(trigger).to_have_attribute('aria-expanded', 'false')
+        expect(page.locator('#add-email')).to_have_value('codex@example.invalid')
+        trigger.click()
         codex.focus()
         page.keyboard.press('ArrowRight')
         expect(trigger).to_be_focused()
         expect(trigger).to_have_attribute('aria-expanded', 'false')
-        expect(trigger).to_contain_text('Antigravity')
+        expect(trigger).to_have_accessible_name('切换平台（Antigravity）')
+        expect(hero).to_have_count(0)
         expect(page.locator('.account-source')).to_contain_text('已检测到本机数据')
         expect(page.locator('#provider-bind-form')).to_have_count(0)
         trigger.click()
         codex.click()
         expect(trigger).to_have_attribute('aria-expanded', 'false')
+        expect(hero).to_be_visible()
         expect(page.locator('#add-email')).to_have_value('codex@example.invalid')
         expect(page.locator('[data-action=add-save]')).to_be_visible()
 

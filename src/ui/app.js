@@ -825,8 +825,11 @@
         cls='usage-body usage-report '+(overview?'all-usage':detail?'personal-usage usage-account-report':'personal-usage');
         body=usageContent();foot='';break;
       }
-      case 'quota-overview':
-        title='额度总览';headActions=tool('plus','add','添加账号',disabled());body=quotaOverviewContent();cls='quota-overview-body';break;
+      case 'quota-overview': {
+        const overview=quotaOverviewContent();
+        title='额度总览';headActions=overview.rail+tool('plus','add','添加账号',disabled());
+        body=overview.body;cls='quota-overview-body';break;
+      }
       case 'detail': {
         if(!a){closeSheet();return;}
         title='账号详情';
@@ -919,8 +922,8 @@
         if(ui.addPlatform!=='codex'){
           const binds=['deepseek','moonshot','copilot'].includes(ui.addPlatform);
           cls='account-platform-body';
-          body=window.NXViews.accountPlatformPicker(viewContext(),!!providerPending)+(binds
-            ?window.NXViews.providerBinding(viewContext()):window.NXViews.localAccountSource(viewContext()));
+          headActions=window.NXViews.accountPlatformPicker(viewContext(),!!providerPending);
+          body=binds?window.NXViews.providerBinding(viewContext()):window.NXViews.localAccountSource(viewContext());
           if(binds)foot=`<button type="button" class="control control--large secondary" data-action="back">返回</button><button type="submit" class="control control--large primary" form="provider-bind-form" ${providerPending?'disabled':''}>绑定</button>`;
           break;
         }
@@ -945,9 +948,8 @@
         const expanded=draft.expanded??!!entry;
         const savingForm=expanded&&!entry&&!data.adding;
         const inlineProblem=expanded&&!entry&&draft.problem&&draft.original;
-        const platforms=inlineProblem?loginHero('plus','ChatGPT / Codex',''):
-          window.NXViews.accountPlatformPicker(viewContext(),locked||checking||downloading);
-        body=platforms+codexCard+loginMaterial({
+        headActions=window.NXViews.accountPlatformPicker(viewContext(),locked||checking||downloading||!!inlineProblem);
+        body=loginHero('plus','添加新账号','')+codexCard+loginMaterial({
           symbol:'copy',title:email||'从剪贴板导入',
           meta:email?draft.savedNotice||'已存登录资料':'邮箱、密码和 2FA 密钥',
           id:'add-fields',expanded,toggle:'toggle-add-fields',collapsed:entry?'展开':locked?'查看':'填写',
@@ -1441,6 +1443,9 @@
   },true);
 
   app.addEventListener('click',async e=>{
+    if(ui.page==='add'&&ui.addPlatformOpen&&!e.target.closest('.account-platform-switch')){
+      ui.addPlatformOpen=false;renderSheet();
+    }
     if(ui.resumeClearConfirm&&!e.target.closest('[data-action="resume-clear"]'))cancelResumeClear();
     const summary=e.target.closest('details[data-disclosure] > summary');
     if(summary){
@@ -1935,7 +1940,7 @@
   document.addEventListener('keydown',async e=>{
     if(e.key==='Tab'||e.key.startsWith('Arrow'))app.setAttribute('data-keyboard','');
     const radio=e.target.closest?.('[role="radio"]');
-    if(e.key==='Escape'&&ui.page==='add'&&ui.addPlatformOpen&&e.target.closest?.('.account-platform-switch')){
+    if(e.key==='Escape'&&ui.page==='add'&&ui.addPlatformOpen){
       e.preventDefault();
       ui.addPlatformOpen=false;renderSheet();
       sheet.querySelector('[data-action="toggle-account-platform"]')?.focus({preventScroll:true});

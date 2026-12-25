@@ -13,9 +13,9 @@ window.NXViews.accountPlatformPicker = ({ui,icon},locked=false) => {
   const selected=ui.addPlatform,open=ui.addPlatformOpen&&!locked;
   return `<div class="account-platform-switch">
     <button type="button" class="control account-platform-trigger" data-action="toggle-account-platform"
+      aria-label="切换平台（${accountPlatforms[selected]}）" title="切换平台"
       aria-expanded="${open}" aria-controls="account-platform-options" ${locked?'disabled':''}>
-      ${window.NXAgentMark(selected)}<strong>${accountPlatforms[selected]}</strong>
-      <span>切换平台 ${icon('chevron')}</span>
+      ${window.NXAgentMark(selected)}${icon('chevron')}
     </button>
     <div id="account-platform-options" class="account-platform-options" data-open="${open}" ${open?'':'inert aria-hidden="true"'}>
       <div><div class="account-platform-picker" role="radiogroup" aria-label="选择平台">${Object.entries(accountPlatforms).map(([id,label])=>
@@ -92,13 +92,15 @@ function localQuotaSources(rows) {
 
 const quotaWindows=[['5h','5h'],['weekly','周']];
 
-function quotaTotals(accounts,local,duration) {
+function quotaPool(accounts,local,duration) {
   const groups=new Map(),participants=new Set();
   function add(account,group,window,fraction) {
     if(!quotaWindows.some(([id])=>id===window)||!Number.isFinite(fraction))return;
     if(!groups.has(group))groups.set(group,new Map());
-    const totals=groups.get(group);
-    totals.set(window,(totals.get(window)||0)+Math.min(1,Math.max(0,fraction)));
+    const windows=groups.get(group);
+    if(!windows.has(window))windows.set(window,new Map());
+    const fractions=windows.get(window);
+    if(!fractions.has(account))fractions.set(account,Math.min(1,Math.max(0,fraction)));
     participants.add(account);
   }
   for(const a of accounts){
@@ -140,29 +142,27 @@ function moneyTotals(values) {
 
 function quotaSummaryCard({esc,duration},platform,accounts,providers,local) {
   const all=platform==='all';
-  const {groups,count}=quotaTotals(accounts,all?[]:local,duration);
+  const {groups,count}=quotaPool(accounts,all?[]:local,duration);
   const balances=moneyTotals([
     ...providers.filter(row=>row.status==='fresh'&&!row.snapshot?.stale&&!row.snapshot?.billing)
       .flatMap(row=>row.snapshot?.wallets?.map(wallet=>wallet.available)||[]),
     ...local.filter(row=>!row.archived&&!row.stale&&row.wallet_status==='ready').flatMap(row=>row.wallets||[])
   ]);
-  const billing=platform==='copilot'?moneyTotals(providers.filter(row=>
-    row.status==='fresh'&&!row.snapshot?.stale&&row.snapshot?.billing?.current_period===true
-  ).map(row=>row.snapshot.billing.net_amount)):[];
-  const windows=[...groups].map(([name,totals])=>`<div class="quota-summary-group">
+  const windows=[...groups].map(([name,windows])=>`<div class="quota-summary-group">
     ${name?`<small>${esc(name)}</small>`:''}
-    <div class="quota-summary-windows">${quotaWindows.map(([id,label])=>{
-      if(!totals.has(id))return `<span data-summary-window="${id}"><em>${label} 剩余</em><strong>—</strong></span>`;
-      const total=totals.get(id);
-      const percentage=Number((total*100).toFixed(2));
-      return `<span data-summary-window="${id}"><em>${label} 剩余</em><strong class="mono">${percentage}%</strong><small>≈ ${total.toFixed(2)} 个满额周期</small></span>`;
+    <div class="quota-bars duo">${quotaWindows.map(([id,label])=>{
+      const fractions=windows.get(id);
+      const percentage=fractions?Number(([...fractions.values()].reduce((sum,value)=>sum+value,0)*100/fractions.size).toFixed(1)):null;
+      return `<div data-summary-window="${id}" class="${percentage!==null&&percentage<=10?'low':''}">
+        <div class="quota-bar-head"><span class="quota-label">${label} 剩余</span><b class="mono">${percentage===null?'—':percentage+'%'}</b></div>
+        <div class="track" aria-hidden="true"><span style="width:${percentage??0}%"></span></div>
+      </div>`;
     }).join('')}</div></div>`).join('');
-  const money=balances.length?['可用总余额',balances]:billing.length?['本期账单净额',billing]:null;
   return `<section class="quota-summary surface-card" aria-label="综合额度换算">
-    <div class="quota-summary-head"><strong>综合额度换算</strong>${count?`<small>${all?'ChatGPT · ':''}共 ${count} 个账号</small>`:''}</div>
+    <div class="quota-summary-head"><strong>综合额度换算</strong>${count?`<small>共 ${count} 个账号</small>`:''}</div>
     ${windows}
-    ${money?`<div class="quota-summary-money"><small>${money[0]}</small><strong class="mono">${esc(money[1].join(' · '))}</strong></div>`:''}
-    ${!windows&&!money?'<small>暂无可汇总额度</small>':''}
+    ${balances.length?`<div class="quota-summary-money"><small>可用余额</small><strong class="mono">${esc(balances.join(' · '))}</strong></div>`:''}
+    ${!windows&&!balances.length?'<small>暂无可汇总额度</small>':''}
   </section>`;
 }
 
@@ -200,13 +200,16 @@ window.NXViews.accounts = context => {
     const cards=rows+providerCards+selectedLocal.map(source=>quotaSourceCard(context,source)).join('');
     const filters=platforms.map(id=>{
       const label=id==='all'?'全部账号':accountPlatforms[id];
-      return `<button type="button" class="control control--small quota-platform-filter" data-action="quota-platform"
+      return `<button type="button" class="control control--icon quota-platform-filter" data-action="quota-platform"
         data-value="${id}" aria-pressed="${id===platform}" aria-label="${label}" title="${label}">${id==='all'?context.brandMark():window.NXAgentMark(id)}</button>`;
     }).join('');
-    return `<div class="quota-overview-toolbar">
-      <div class="quota-platform-rail" role="group" aria-label="按平台筛选">${filters}</div>
-      ${accept('codex')?`${segmented({label:'排序依据',action:'quota-metric',options:metrics,value:ui.quotaMetric,className:'quota-metric'})}${segmented({label:'额度窗口',action:'quota-scope',options:scopes,value:ui.quotaScope,className:'quota-scope'})}`:''}
-    </div><div class="quota-overview-list" data-motion-list="quota">${quotaSummaryCard(context,platform,sorted,selectedProviders,selectedLocal.map(source=>source.row))}${cards||'<div class="empty surface-card"><h3>暂无账号</h3></div>'}</div>`;
+    const rail=`<div class="quota-platform-rail" role="group" aria-label="按平台筛选">${filters}</div>`;
+    const sort=accept('codex')?`<div class="quota-overview-toolbar">
+      ${segmented({label:'排序依据',action:'quota-metric',options:metrics,value:ui.quotaMetric,className:'quota-metric'})}
+      ${segmented({label:'额度窗口',action:'quota-scope',options:scopes,value:ui.quotaScope,className:'quota-scope'})}
+    </div>`:'';
+    const body=sort+`<div class="quota-overview-list" data-motion-list="quota">${quotaSummaryCard(context,platform,sorted,selectedProviders,selectedLocal.map(source=>source.row))}${cards||'<div class="empty surface-card"><h3>暂无账号</h3></div>'}</div>`;
+    return {rail,body};
   }
   return quotaOverviewContent();
 };

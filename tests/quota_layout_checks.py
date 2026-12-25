@@ -12,9 +12,9 @@ SCRIPT = r"""() => {
   if(!head.getBoundingClientRect().width)continue;
   const label=head.querySelector('.quota-label'), reset=head.querySelector('.reset'), value=head.querySelector('b');
   if(overlap(rect(label),rect(value)))issues.push('quota label/percentage overlap');
-  if(rect(reset).right>rect(head).right+.5)issues.push('countdown outside column');
+  if(reset&&rect(reset).right>rect(head).right+.5)issues.push('countdown outside column');
   const track=head.nextElementSibling;
-  if(rect(track).top<rect(reset).bottom-.5)issues.push('countdown/track overlap');
+  if(rect(track).top<rect(reset||head).bottom-.5)issues.push('quota header/track overlap');
   const card=head.closest('.current-card');
   if(card&&rect(track).bottom>rect(card).bottom-5)issues.push('track outside card');
  }
@@ -32,7 +32,8 @@ SCRIPT = r"""() => {
 def main():
  output=Path(sys.argv[1]); output.mkdir(parents=True,exist_ok=True)
  results=[]
- with browser_session(Path('C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe')) as browser:
+ executable=Path(sys.argv[2]) if len(sys.argv)>2 else Path('C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe')
+ with browser_session(executable) as browser:
   for appearance in ('light','dark'):
    for material in ('glass','solid'):
     for count in (1,2):
