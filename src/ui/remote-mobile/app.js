@@ -1,5 +1,5 @@
 import './notifications.js?v=__NXV__';
-import {surface,scanPairing,motion} from './surface.js?v=__NXV__';
+import {surface,scanPairing,motion,segmentedChoice} from './surface.js?v=__NXV__';
 import {render} from './control.js?v=__NXV__';
 import {windows} from './window.js?v=__NXV__';
 import {relay,request,channel,directLabel,directRequest,savedRoute,recoverSavedRoute,useScanGrant,authorizationError} from './relay.js?v=__NXV__';
@@ -48,28 +48,26 @@ function note(message,persistent=false){
   if(toast.textContent)noticeTimer=setTimeout(()=>toast.textContent='',3500);
 }
 const theme=matchMedia('(prefers-color-scheme: dark)');
-let appearance;
-try{appearance=localStorage.getItem('nx-mobile-appearance')}catch{}
+const themeChoice=segmentedChoice($('#theme'),choice=>{
+  try{localStorage.setItem('nx-mobile-appearance',choice==='system'?'':choice)}catch{}
+  syncTheme();
+});
+try{
+  const appearance=localStorage.getItem('nx-mobile-appearance');
+  if(appearance==='light'||appearance==='dark')themeChoice.set(appearance);
+}catch{}
 function syncTheme(){
-  const root=document.documentElement,next=appearance||(theme.matches?'dark':'light');
+  const root=document.documentElement;
+  const next=themeChoice.value==='system'?(theme.matches?'dark':'light'):themeChoice.value;
   if(root.dataset.appearance&&root.dataset.appearance!==next){
     const wash=$('#themeWash');
     wash.style.background=getComputedStyle(root).getPropertyValue('--bg-canvas');
     motion(wash,[{opacity:.22},{opacity:0}],'--dur-ui');
   }
   root.dataset.appearance=next;
-  const picker=$('#theme');
-  picker.value=appearance==='light'||appearance==='dark'?appearance:'system';
-  $('#themeLabel').textContent=picker.selectedOptions[0].textContent;
 }
 theme.onchange=syncTheme;
 syncTheme();
-$('#theme').onchange=event=>{
-  const choice=event.target.value;
-  appearance=choice==='system'?'':choice;
-  try{localStorage.setItem('nx-mobile-appearance',appearance)}catch{}
-  syncTheme();
-};
 let session,ws,online=false,writing=false,switching=false,retry,ping,last,billingTimer;
 async function api(path,data,signal){
   const epoch=generation;

@@ -62,7 +62,7 @@
 [hidden], .hidden, #kbdSheet[inert] { display: none !important; }
 html, body { margin: 0; background: var(--bg-canvas); color: var(--ink); }
 body { position: fixed; inset: 0; overflow: hidden; }
-button, select, input, summary { font: inherit; color: inherit; min-width: var(--tap); min-height: var(--tap); }
+button, input, summary { font: inherit; color: inherit; min-width: var(--tap); min-height: var(--tap); }
 button {
   border: 0; background: transparent; border-radius: var(--radius-in-sheet);
   padding: 0 8px; cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent;
@@ -74,8 +74,7 @@ button > :is(.ico,span), .quick-cap::before { transition: transform var(--dur-pr
 button:enabled:active > :is(.ico,span), .quick-cap:enabled:active::before { transform: scale(.96); }
 .icon-button:enabled:active > .ico { transform: scale(.92); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
-select, input { border: 0; border-radius: 12px; background: var(--surface-card); padding: 0 12px; }
-input { font-size: 16px; }
+input { border: 0; border-radius: 12px; background: var(--surface-card); padding: 0 12px; font-size: 16px; }
 h2, h3, p { margin: 0; }
 h2 { font-size: 18px; font-weight: 700; }
 h3 { font-size: 14px; font-weight: 650; }
@@ -320,14 +319,23 @@ small { font-size: 12px; }
 .btn-brand:enabled:active, .btn-cfm-ok:enabled:active { background: var(--muted); color: var(--accent-ink); }
 .btn-soft, .btn-sw, .btn-refresh { background: var(--surface-inset); border-radius: 12px; }
 .btn-refresh { display: flex; align-items: center; gap: 4px; flex: none; }
-.settings-row { position: relative; }
-.settings-row > :is(select, .settings-value) { margin-inline-start: auto; }
+.settings-row > :is(.choice-seg, .settings-value) { margin-inline-start: auto; }
 .settings-value { display: inline-flex; align-items: center; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .settings-value .ico { width: 12px; height: 12px; }
 #settingsResume[aria-checked="true"] .settings-value { color: var(--ok); }
-.settings-row select { background: var(--surface-inset); }
-#theme { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
-.settings-row:has(#theme:focus-visible) { outline: 2px solid var(--accent); outline-offset: -3px; }
+.settings-choice-row { white-space: nowrap; }
+.choice-seg { position: relative; display: flex; isolation: isolate; padding-inline: 2px; }
+.choice-seg::before {
+  content: ""; position: absolute; z-index: -1; inset: 5px 0; border-radius: var(--radius-pill);
+  background: var(--surface-inset); box-shadow: inset 0 0 0 1px var(--border-subtle);
+}
+.choice-seg button { flex: none; display: grid; place-items: center; padding: 0; border-radius: var(--radius-pill); }
+.choice-seg button > span {
+  display: grid; width: 100%; min-height: 30px; place-items: center; padding-inline: 6px;
+  border-radius: var(--radius-pill); color: var(--muted); font-size: 12px; font-weight: 650;
+}
+.choice-seg button[aria-checked="true"] > span { color: var(--accent-ink); background: var(--accent); }
+.choice-seg button:enabled:active { background: transparent; }
 .settings-account { min-height: 58px; display: flex; align-items: center; gap: 12px; padding: 6px 14px; font-size: 14px; }
 .settings-account-copy { min-width: 0; flex: 1; }
 .settings-account-copy > * { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -338,10 +346,30 @@ small { font-size: 12px; }
 .scan-form { display: flex; gap: 8px; }
 .scan-form input { min-width: 0; flex: 1; }
 #scanPreview { width: 100%; max-height: 200px; object-fit: cover; border-radius: 14px; }
-.seg, .shortcut-fields { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: var(--sp-1); }
-.select-control { position: relative; min-width: 0; }
-.select-control select { appearance: none; width: 100%; padding-inline-end: var(--sp-6); }
-.select-control .ico { position: absolute; inset: 0 var(--sp-1) 0 auto; margin-block: auto; pointer-events: none; }
+.seg { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: var(--sp-1); }
+.shortcut-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-1); }
+.key-picker { display: contents; }
+#combo {
+  grid-area: 1 / 1; display: flex; align-items: center; gap: var(--sp-1); min-width: 0;
+  background: var(--surface-inset); font-size: 13px; font-weight: 650; text-align: start;
+}
+#comboLabel { flex: none; color: var(--muted); font-weight: 400; }
+#comboValue { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#combo .ico { width: 16px; height: 16px; margin-inline-start: auto; }
+#combo[aria-expanded="true"] .ico { rotate: 180deg; }
+.key-options {
+  grid-area: 2 / 1 / auto / -1; max-height: min(240px, 40dvh); overflow: auto;
+  padding: var(--sp-2); border: 1px solid var(--border-subtle); border-radius: var(--radius-in-card);
+  background: var(--surface-inset);
+}
+.key-group { display: flex; flex-wrap: wrap; gap: var(--sp-1); }
+.key-group + .key-group { margin-top: var(--sp-2); }
+.key-group-title { flex-basis: 100%; color: var(--muted); font-size: 12px; }
+.key-chip {
+  background: var(--compact-card); box-shadow: inset 0 0 0 1px var(--border-subtle);
+  font-size: 13px; font-weight: 600;
+}
+.key-chip[aria-selected="true"] { background: var(--accent); color: var(--accent-ink); }
 #shortcutPreview { flex: 1; min-width: 0; padding-inline: var(--sp-2); color: var(--accent); font-weight: 650; overflow-wrap: anywhere; }
 .seg button { font-weight: 600; }
 .seg button:is(.active, [aria-pressed="true"]) { background: var(--accent-soft); color: var(--accent); }
@@ -352,7 +380,7 @@ small { font-size: 12px; }
 .shortcut-kinds button { color: var(--muted); }
 .shortcut-kinds button[aria-pressed="true"] { color: var(--ink); }
 #addShortcut { display: grid; gap: var(--sp-2); }
-#addShortcut :is(input, select, button) { border-radius: 8px; }
+#addShortcut :is(input, button) { border-radius: 8px; }
 #addShortcut .seg button { border-radius: var(--radius-pill); }
 .shortcut-row, .file-row { display: flex; align-items: center; gap: var(--sp-1); min-height: var(--tap); }
 .shortcut-row + .shortcut-row, .file-row + .file-row { border-top: 1px solid var(--border-subtle); }
@@ -410,6 +438,7 @@ small { font-size: 12px; }
   #home { max-width: 58%; }
   #home .target-face { gap: 5px; padding-inline: 9px; }
   #keys { gap: 4px; }
+  .settings-choice-row { padding-inline: 10px; gap: 6px; }
 }
 @media(max-height: 400px) {
   .compact-sheet { top: max(50px,env(safe-area-inset-top)); }

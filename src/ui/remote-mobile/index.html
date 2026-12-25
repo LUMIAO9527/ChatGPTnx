@@ -183,7 +183,14 @@
         <button data-open="accountSheet" aria-label="切号，查看账号池"><span>切号</span></button>
       </section>
       <section class="card settings-list">
-        <label class="settings-row"><i data-icon="theme"></i><span>外观主题</span><span class="settings-value"><span id="themeLabel">跟随系统</span><i data-icon="next"></i></span><select id="theme" aria-label="外观主题"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
+        <div class="settings-row settings-choice-row">
+          <i data-icon="theme"></i><span id="themeTitle">外观主题</span>
+          <div id="theme" class="choice-seg" role="radiogroup" aria-labelledby="themeTitle">
+            <button type="button" role="radio" data-value="light" aria-checked="false" tabindex="-1"><span>浅色</span></button>
+            <button type="button" role="radio" data-value="dark" aria-checked="false" tabindex="-1"><span>深色</span></button>
+            <button type="button" role="radio" data-value="system" aria-checked="true"><span>跟随系统</span></button>
+          </div>
+        </div>
         <button class="settings-row" id="openQuality" data-open="qualitySheet"><i data-icon="network"></i><span>连接与画质</span><span class="settings-value"><span id="qualityLabel">自动</span><i data-icon="next"></i></span></button>
         <button class="settings-row" data-open="shortcutSheet"><i data-icon="shortcuts"></i><span>自定义快捷键</span><span class="settings-value"><span id="shortcutCount"></span><i data-icon="next"></i></span></button>
       </section>
@@ -199,7 +206,14 @@
     <header class="sh-head"><h2 id="qualityTitle">连接与画质</h2><button class="icon-button" data-back="overlaySheet" aria-label="返回设置"><i data-icon="back"></i></button><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
     <div class="sh-body sheet-content">
       <section class="card settings-list">
-        <label class="settings-row">画质<select id="qualityPreset" aria-label="画质"><option value="auto">自动</option><option value="hd">高清</option><option value="smooth">流畅</option></select></label>
+        <div class="settings-row settings-choice-row">
+          <span id="qualityPresetTitle">画质</span>
+          <div id="qualityPreset" class="choice-seg" role="radiogroup" aria-labelledby="qualityPresetTitle">
+            <button type="button" role="radio" data-value="auto" aria-checked="true"><span>自动</span></button>
+            <button type="button" role="radio" data-value="hd" aria-checked="false" tabindex="-1"><span>清晰</span></button>
+            <button type="button" role="radio" data-value="smooth" aria-checked="false" tabindex="-1"><span>流畅</span></button>
+          </div>
+        </div>
         <button class="settings-row" id="reconnectStage">重新连接<i data-icon="refresh"></i></button>
       </section>
       <section class="card">
@@ -244,7 +258,12 @@
             <button type="button" aria-pressed="false">Ctrl</button><button type="button" aria-pressed="false">Alt</button><button type="button" aria-pressed="false">Shift</button><button type="button" aria-pressed="false">Win</button>
           </div>
           <div class="shortcut-fields">
-            <div class="select-control"><select id="combo" aria-label="主键"></select><i data-icon="down"></i></div>
+            <div class="key-picker" id="shortcutKeyField">
+              <button type="button" id="combo" aria-labelledby="comboLabel comboValue" aria-haspopup="listbox" aria-expanded="false" aria-controls="comboKeys">
+                <span id="comboLabel">主键</span><span id="comboValue">Enter</span><i data-icon="down"></i>
+              </button>
+              <div id="comboKeys" class="key-options" role="listbox" aria-labelledby="comboLabel" hidden></div>
+            </div>
             <input hidden id="phrase" maxlength="100" aria-label="短语内容" placeholder="输入短语">
             <input id="shortcutName" maxlength="24" aria-label="名称" placeholder="名称（可选）">
           </div>

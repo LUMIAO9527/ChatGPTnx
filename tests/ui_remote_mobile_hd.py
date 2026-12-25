@@ -114,7 +114,7 @@ def main():
         expect(page.locator('#qualityStatus')).to_be_hidden()
         page.locator('#more').tap()
         page.locator('#openQuality').tap()
-        page.locator('#qualityPreset').select_option('hd')
+        page.get_by_role('radiogroup', name='画质').get_by_role('radio', name='清晰').tap()
         page.locator('#qualitySheet [data-close]').tap()
         page.locator('#touchMode').tap()
         expect(page.locator('#overlaySheet')).to_be_hidden()

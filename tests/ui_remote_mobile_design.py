@@ -22,7 +22,7 @@ def layout(page):
 
 
 def visible_controls(page):
-    return page.evaluate("""()=>[...document.querySelectorAll('#screen button,select,#trackpad')]
+    return page.evaluate("""()=>[...document.querySelectorAll('#screen button,#trackpad')]
       .filter(e=>e.offsetWidth).map(e=>{const r=e.getBoundingClientRect();
         return [e.id||e.tagName,r.width,r.height]})""")
 
@@ -120,9 +120,9 @@ def run_theme(browser, theme, out):
             page.click('#shortcuts')
             if not light:
                 snap('09-shortcut-editor-dark')
-            page.select_option('#kind','text')
+            page.locator('#shortcutKind [data-kind="text"]').click()
             page.fill('#phrase','<img src=x>')
-            page.click('#addShortcut button')
+            page.click('#saveShortcut')
             page.locator('.shortcut-row').last.locator('button').first.click()
             assert page.locator('#keys button').nth(4).text_content()=='<img src=x>'
             assert not page.locator('#keys img').count()
@@ -133,8 +133,10 @@ def run_theme(browser, theme, out):
             assert page.locator('#keys button').nth(4).text_content()=='<img src=x>'
             page.click('#shortcuts')
             page.locator('.shortcut-row').nth(4).locator('button').last.click()
-            page.select_option('#combo','Home')
-            page.click('#addShortcut button')
+            page.locator('#shortcutKind [data-kind="keys"]').click()
+            page.click('#combo')
+            page.locator('#comboKeys').get_by_role('option', name='Home', exact=True).click()
+            page.click('#saveShortcut')
             assert page.locator('#keys button').last.text_content()=='Home'
             page.click('#restore')
             assert page.locator('#keys button').count()==5

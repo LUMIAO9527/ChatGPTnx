@@ -3,11 +3,14 @@ import {icon} from './icons.js?v=__NXV__';
 import {motion} from './surface.js?v=__NXV__';
 
 const keyGroups = [
-  ['编辑', ['Enter', 'Tab', 'Esc', 'Backspace', 'Delete', 'Space']],
-  ['字母与数字', [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789']],
-  ['导航', ['ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown']],
-  ['功能键', Array.from({length: 12}, (_, i) => 'F' + (i + 1))],
+  ['功能键', ['Enter', 'Tab', 'Esc', 'Backspace', 'Delete', 'Space', 'Home', 'End', 'PageUp', 'PageDown']],
+  ['字母数字', [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789']],
+  ['方向键', ['ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown']],
+  ['F1–F12', Array.from({length: 12}, (_, i) => 'F' + (i + 1))],
 ];
+const arrows = {
+  ArrowLeft: ['←', '向左'], ArrowUp: ['↑', '向上'], ArrowRight: ['→', '向右'], ArrowDown: ['↓', '向下'],
+};
 const modifiers = ['Ctrl', 'Alt', 'Shift', 'Win'];
 const mainKeys = new Set(keyGroups.flatMap(([, keys]) => keys));
 const defaults = ['Ctrl+C', 'Ctrl+V', 'Alt+Tab', 'Esc', 'Ctrl+Z', 'Enter'];
@@ -62,10 +65,94 @@ function load() {
   return clean;
 }
 
+function mainKeyPicker(trigger, list, field, onChange) {
+  const valueLabel = trigger.querySelector('#comboValue');
+  const options = new Map();
+  let value = 'Enter', active;
+  function set(key) {
+    options.get(value).setAttribute('aria-selected', 'false');
+    value = key;
+    options.get(value).setAttribute('aria-selected', 'true');
+    valueLabel.textContent = arrows[key]?.[1] ?? key;
+  }
+  function close(restore = false) {
+    if (list.hidden) return;
+    list.hidden = true;
+    trigger.setAttribute('aria-expanded', 'false');
+    if (restore) trigger.focus({preventScroll: true});
+  }
+  function focus(option) {
+    if (active) active.tabIndex = -1;
+    active = option;
+    active.tabIndex = 0;
+    active.focus();
+  }
+  function open() {
+    list.hidden = false;
+    trigger.setAttribute('aria-expanded', 'true');
+    focus(options.get(value));
+    motion(list, [{opacity: .6}, {opacity: 1}], '--dur-press');
+  }
+  for (const [label, keys] of keyGroups) {
+    const group = el('key-group');
+    group.setAttribute('role', 'group');
+    group.setAttribute('aria-label', label);
+    const heading = el('key-group-title', label);
+    heading.setAttribute('aria-hidden', 'true');
+    group.append(heading);
+    for (const key of keys) {
+      const [text, spoken] = arrows[key] ?? [key, key];
+      const option = button('key-chip', text, () => {
+        set(key);
+        onChange();
+        close(true);
+      });
+      option.setAttribute('role', 'option');
+      option.setAttribute('aria-selected', String(key === value));
+      if (text !== spoken) option.setAttribute('aria-label', spoken);
+      option.tabIndex = -1;
+      options.set(key, option);
+      group.append(option);
+    }
+    list.append(group);
+  }
+  const ordered = [...options.values()];
+  trigger.onclick = () => list.hidden ? open() : close(true);
+  trigger.addEventListener('keydown', event => {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    event.preventDefault();
+    open();
+  });
+  list.addEventListener('keydown', event => {
+    let index = ordered.indexOf(event.target);
+    switch (event.key) {
+      case 'ArrowLeft': case 'ArrowUp': index--; break;
+      case 'ArrowRight': case 'ArrowDown': index++; break;
+      case 'Home': index = 0; break;
+      case 'End': index = ordered.length - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    focus(ordered[Math.max(0, Math.min(index, ordered.length - 1))]);
+  });
+  field.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || list.hidden) return;
+    event.preventDefault();
+    event.stopPropagation();
+    close(true);
+  });
+  field.addEventListener('focusout', event => {
+    if (!field.contains(event.relatedTarget)) close();
+  });
+  return {get value() { return value; }, set, close};
+}
+
 export function shortcuts(execute) {
   const $ = id => document.getElementById(id);
-  const keyPicker = $('combo'), form = $('addShortcut'), name = $('shortcutName'), phrase = $('phrase');
-  const modifierRow = $('shortcutModifiers'), keyField = keyPicker.closest('.select-control');
+  const form = $('addShortcut'), name = $('shortcutName'), phrase = $('phrase');
+  const modifierRow = $('shortcutModifiers'), keyField = $('shortcutKeyField');
+  const keyPicker = mainKeyPicker($('combo'), $('comboKeys'), keyField, preview);
+  $('shortcutSheet').addEventListener('sheetclose', () => keyPicker.close());
   const controls = [...modifierRow.querySelectorAll('button')];
   const kinds = [...$('shortcutKind').querySelectorAll('button')];
   const status = $('shortcutStatus');
@@ -73,12 +160,6 @@ export function shortcuts(execute) {
   const title = item => item.name || item.value;
   const supported = item => item.kind === 'text' || caps.customKeys ||
     (caps.extendedKeys ? legacyKeys : basicKeys).has(item.value);
-  for (const [label, keys] of keyGroups) {
-    const group = document.createElement('optgroup');
-    group.label = label;
-    for (const key of keys) group.append(new Option(key, key));
-    keyPicker.append(group);
-  }
   function message(text) {
     status.textContent = text;
     status.hidden = !text;
@@ -137,7 +218,7 @@ export function shortcuts(execute) {
   function edit(item) {
     editing = item?.id ?? null;
     const keys = item?.kind === 'keys' ? item.value.split('+') : [];
-    keyPicker.value = keys.pop() || 'Enter';
+    keyPicker.set(keys.pop() || 'Enter');
     name.value = item?.name || '';
     phrase.value = item?.kind === 'text' ? item.value : '';
     for (const b of controls) b.setAttribute('aria-pressed', String(keys.includes(b.textContent)));
@@ -146,6 +227,7 @@ export function shortcuts(execute) {
     showKind(item?.kind ?? kind);
   }
   function showKind(next) {
+    keyPicker.close();
     kind = next;
     const text = kind === 'text';
     phrase.hidden = !text;
@@ -164,7 +246,7 @@ export function shortcuts(execute) {
     b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true'));
     preview();
   };
-  keyPicker.onchange = phrase.oninput = preview;
+  phrase.oninput = preview;
   $('clearShortcut').onclick = () => edit(null);
   $('restore').onclick = () => { if (confirm('恢复默认快捷键？现有自定义项将被替换。') && save(makeDefaults())) edit(null); };
   form.onsubmit = e => {

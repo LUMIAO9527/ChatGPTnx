@@ -11,7 +11,7 @@ from ui_remote_mobile_startup import ORIGIN, fixture
 
 
 ROOT = Path(__file__).resolve().parents[1]
-OUTPUT = ROOT / '_wip/mobile-v2-screenshots'
+OUTPUT = Path(os.getenv('NX_SCREENSHOTS', ROOT / '_wip/mobile-v2-screenshots'))
 STORAGE = 'chatgptnx.remote.shortcuts.v2'
 LEGACY = {
     'version': 1,
@@ -80,6 +80,7 @@ def setup(browser, theme, width=390, height=844, migration=False, resume_enabled
     page.route('**/v2/status', lambda route: route.fulfill(
         json=catalog['status'], headers={'X-NX': '2'}))
     expect(page.locator('#routeBadge')).to_have_text('局域网')
+    expect(page.locator('select')).to_have_count(0)
     return context, page, errors
 
 
@@ -105,7 +106,7 @@ def stage(page, viewonly=False):
 def layout(page, theme):
     result = page.evaluate("""() => {
       const root = getComputedStyle(document.documentElement);
-      const visible = [...document.querySelectorAll('button,select')].filter(el =>
+      const visible = [...document.querySelectorAll('button')].filter(el =>
         el.getClientRects().length && !el.closest('[inert]'));
       const tooSmall = visible.filter(el => {
         const {width,height} = el.getBoundingClientRect();
@@ -216,7 +217,8 @@ def visual(browser, theme):
     expect(page.locator('#qualityPreset')).to_be_hidden()
     expect(page.locator('#settingsAccount')).to_have_text('工作账号 · Plus')
     expect(page.locator('#settingsQuota')).to_have_text('5h 剩 78% · 周剩 62%')
-    expect(page.locator('#themeLabel')).to_have_text('跟随系统')
+    theme_group = page.get_by_role('radiogroup', name='外观主题')
+    expect(theme_group.get_by_role('radio', name='跟随系统', checked=True)).to_be_visible()
     expect(page.locator('#shortcutCount')).to_have_text('6 项')
     expect(page.locator('#settingsResume')).to_have_attribute('aria-checked', 'true')
     expect(page.locator('#overlaySheet .sh-head')).to_have_count(0)
@@ -225,9 +227,14 @@ def visual(browser, theme):
         "(handle) => [getComputedStyle(handle,'::before').width,getComputedStyle(handle,'::before').height]") == ['40px', '4px']
     if theme == 'dark':
         screenshot(page, '05-settings-sheet', theme)
-    page.locator('#theme').select_option('dark' if theme == 'light' else 'light')
-    expect(page.locator('#themeLabel')).to_have_text('深色' if theme == 'light' else '浅色')
-    page.locator('#theme').select_option('system')
+    other = 'dark' if theme == 'light' else 'light'
+    choice = theme_group.get_by_role('radio', name='深色' if other == 'dark' else '浅色')
+    choice.tap()
+    expect(choice).to_have_attribute('aria-checked', 'true')
+    expect(page.locator('html')).to_have_attribute('data-appearance', other)
+    assert page.evaluate("localStorage.getItem('nx-mobile-appearance')") == other
+    theme_group.get_by_role('radio', name='跟随系统').tap()
+    expect(page.locator('html')).to_have_attribute('data-appearance', theme)
     page.get_by_role('button', name='切号，查看账号池').tap()
     expect(page.locator('#accountSheet')).to_be_visible()
     page.locator('#accountSheet [data-close]').tap()
@@ -236,7 +243,8 @@ def visual(browser, theme):
         page.locator('#manageShortcuts').tap()
         page.get_by_role('button', name='Ctrl', exact=True).tap()
         page.get_by_role('button', name='Shift', exact=True).tap()
-        page.locator('#combo').select_option('P')
+        page.locator('#combo').tap()
+        page.locator('#comboKeys').get_by_role('option', name='P', exact=True).tap()
         expect(page.locator('#shortcutPreview')).to_have_text('Ctrl + Shift + P')
         screenshot(page, '06-shortcuts-sheet', theme)
         page.locator('#dismiss').tap()
@@ -271,6 +279,28 @@ def narrow(browser):
         page.locator(selector).tap()
         layout(page, 'light')
         page.locator('[role=dialog]:visible [data-close]').tap()
+    page.locator('#more').tap()
+    assert page.locator('#theme').evaluate('''el => {
+      const track = el.getBoundingClientRect(), row = el.parentElement;
+      const last = el.lastElementChild.firstElementChild.getBoundingClientRect();
+      return last.right <= track.right &&
+        track.right <= row.getBoundingClientRect().right - parseFloat(getComputedStyle(row).paddingRight);
+    }''')
+    page.locator('#openQuality').tap()
+    layout(page, 'light')
+    page.locator('#qualitySheet [data-close]').tap()
+    page.locator('#manageShortcuts').tap()
+    picker = page.locator('#combo')
+    for group, option, value in (('功能键', 'Home', 'Home'), ('字母数字', '7', '7'),
+                                 ('方向键', '向左', 'ArrowLeft'), ('F1–F12', 'F6', 'F6')):
+        picker.tap()
+        options = page.get_by_role('listbox', name='主键')
+        expect(options.get_by_role('option', selected=True)).to_have_count(1)
+        layout(page, 'light')
+        expect(page.locator('select')).to_have_count(0)
+        options.get_by_role('group', name=group).get_by_role('option', name=option, exact=True).tap()
+        expect(picker).to_have_attribute('aria-expanded', 'false')
+        expect(page.locator('#shortcutPreview')).to_have_text(value)
     assert not errors, errors
     context.close()
 
@@ -322,19 +352,50 @@ def shortcuts_and_quality(browser):
     page.locator('#more').tap()
     expect(page.locator('#shortcutCount')).to_have_text('2 项')
     page.locator('#openQuality').tap()
-    for preset in ('hd', 'smooth', 'auto'):
-        page.locator('#qualityPreset').select_option(preset)
+    for preset, label in (('hd', '清晰'), ('smooth', '流畅'), ('auto', '自动')):
+        choice = page.get_by_role('radiogroup', name='画质').get_by_role('radio', name=label)
+        choice.tap()
+        expect(choice).to_have_attribute('aria-checked', 'true')
+        expect(page.locator('#qualityLabel')).to_have_text(label)
         page.wait_for_function(
             "preset=>commands.filter(m=>m.type==='viewport').at(-1)?.viewport.preset===preset", arg=preset)
     page.locator('#assistPad').tap()
     page.get_by_role('button', name='返回设置').tap()
     expect(page.locator('#qualityLabel')).to_have_text('自动')
+    system = page.locator('#theme [data-value="system"]')
+    system.focus()
+    page.keyboard.press('ArrowLeft')
+    expect(page.get_by_role('radio', name='深色', checked=True)).to_be_focused()
+    expect(system).to_have_attribute('tabindex', '-1')
     page.locator('#overlaySheet [data-close]').tap()
     expect(page.locator('#anchorDrag')).to_be_visible()
     page.locator('#manageShortcuts').tap()
     for name in ('Ctrl', 'Shift'):
         page.get_by_role('button', name=name, exact=True).tap()
-    page.locator('#combo').select_option('P')
+    picker = page.locator('#combo')
+    options = page.get_by_role('listbox', name='主键')
+    picker.press('Enter')
+    expect(picker).to_have_attribute('aria-expanded', 'true')
+    expect(options.get_by_role('option', name='Enter', selected=True)).to_be_focused()
+    page.keyboard.press('ArrowDown')
+    expect(options.get_by_role('option', name='Tab')).to_be_focused()
+    page.keyboard.press('Escape')
+    expect(picker).to_be_focused()
+    expect(page.locator('#shortcutSheet')).to_be_visible()
+    expect(page.locator('#shortcutPreview')).to_have_text('Ctrl + Shift + Enter')
+    picker.press('ArrowDown')
+    page.keyboard.press('End')
+    expect(options.get_by_role('option', name='F12')).to_be_focused()
+    page.keyboard.press('Space')
+    expect(picker).to_be_focused()
+    expect(page.locator('#shortcutPreview')).to_have_text('Ctrl + Shift + F12')
+    picker.tap()
+    expect(options.get_by_role('option', name='F12', selected=True)).to_be_focused()
+    page.keyboard.press('Tab')
+    expect(page.locator('#shortcutName')).to_be_focused()
+    expect(options).to_be_hidden()
+    picker.tap()
+    options.get_by_role('option', name='P', exact=True).tap()
     page.locator('#saveShortcut').tap()
     page.get_by_role('button', name='编辑 Ctrl+Shift+P').tap()
     page.locator('#shortcutName').fill('命令面板')
@@ -347,6 +408,8 @@ def shortcuts_and_quality(browser):
     expect(page.locator('.row-title')).to_have_count(2)
     page.reload()
     page.wait_for_function('() => !!window.ctl')
+    expect(page.locator('html')).to_have_attribute('data-appearance', 'dark')
+    expect(page.locator('select')).to_have_count(0)
     page.evaluate('deliver', CATALOG)
     stage(page)
     expect(page.locator('#keys button').first).to_have_text('命令面板')
@@ -512,9 +575,9 @@ def motions(browser):
     sheet = page.locator('#overlaySheet')
     page.wait_for_function("() => !document.querySelector('#overlaySheet').getAnimations().length")
     expect(sheet).to_be_visible()
-    page.locator('#theme').select_option('dark')
+    page.get_by_role('radio', name='深色').tap()
     expect(page.locator('html')).to_have_attribute('data-appearance', 'dark')
-    page.locator('#theme').select_option('system')
+    page.get_by_role('radio', name='跟随系统').tap()
     page.keyboard.press('Escape')
     expect(sheet).to_be_hidden()
 
@@ -585,8 +648,7 @@ def motions(browser):
       document.querySelector('#more').click();
       const sheet=document.querySelector('#overlaySheet'), mask=document.querySelector('.sheet-backdrop');
       const opening=[sheet.hidden,sheet.getAnimations().length,mask.getAnimations().length];
-      document.querySelector('#theme').value='dark';
-      document.querySelector('#theme').dispatchEvent(new Event('change'));
+      document.querySelector('#theme [data-value="dark"]').click();
       sheet.querySelector('[data-close]').click();
       return [opening,sheet.hidden,mask.hidden,feedback.length,
         getComputedStyle(document.querySelector('#more')).transitionProperty];

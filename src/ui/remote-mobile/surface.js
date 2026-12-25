@@ -34,6 +34,34 @@ export function motion(node,frames,duration,ease='--ease-standard'){
   animation.finished.then(clear,clear);
 }
 
+export function segmentedChoice(group,onChange){
+  const options=[...group.querySelectorAll('[role="radio"]')];
+  let selected=options.find(option=>option.getAttribute('aria-checked')==='true');
+  function set(value){
+    selected=options.find(option=>option.dataset.value===value);
+    for(const option of options){
+      option.setAttribute('aria-checked',String(option===selected));
+      option.tabIndex=option===selected?0:-1;
+    }
+  }
+  function choose(option){
+    if(option===selected)return;
+    set(option.dataset.value);
+    onChange(option.dataset.value,option.textContent);
+  }
+  for(const option of options)option.onclick=()=>choose(option);
+  group.addEventListener('keydown',event=>{
+    const step={ArrowLeft:-1,ArrowUp:-1,ArrowRight:1,ArrowDown:1}[event.key];
+    if(!step)return;
+    event.preventDefault();
+    const index=options.indexOf(event.target);
+    const option=options[(index+step+options.length)%options.length];
+    option.focus();
+    choose(option);
+  });
+  return {get value(){return selected.dataset.value},set};
+}
+
 export function surface(){
   const $=id=>document.getElementById(id);
   const page=$('screen');

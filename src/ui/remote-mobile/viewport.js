@@ -481,8 +481,8 @@ export function tools(cancel,film,keyboard){
     if(!dialog)return;
     if(e.key==='Escape'){e.preventDefault();close(true)}
     if(e.key!=='Tab')return;
-    const stops=[...dialog.querySelectorAll('button, select, input, a[href]')]
-      .filter(el=>!el.disabled&&el.getClientRects().length);
+    const stops=[...dialog.querySelectorAll('button, input, a[href]')]
+      .filter(el=>!el.disabled&&el.tabIndex>=0&&el.getClientRects().length);
     if(!stops.length)return;
     const edge=e.shiftKey?stops[0]:stops.at(-1);
     if(document.activeElement===edge){

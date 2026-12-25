@@ -1,7 +1,7 @@
 import {mountIcons} from './icons.js?v=__NXV__';
 import {shortcuts} from './shortcuts.js?v=__NXV__';
 import {files} from './files.js?v=__NXV__';
-import {directory,presence} from './surface.js?v=__NXV__';
+import {directory,presence,segmentedChoice} from './surface.js?v=__NXV__';
 import {keyboard} from './keyboard.js?v=__NXV__';
 const $=s=>document.querySelector(s);
 import {viewport,tools} from './viewport.js?v=__NXV__';
@@ -126,7 +126,11 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   mountIcons();
   let acquireTimeouts=0,viewOnly=false,draftSession='';
   const page=$('#screen'),canvas=$('#plane canvas'),stop=$('#control'),refresh=$('#refresh');
-  const picture=physicalPicture(canvas),preset=$('#qualityPreset'),qualityStatus=$('#qualityStatus');
+  const picture=physicalPicture(canvas),qualityStatus=$('#qualityStatus');
+  const preset=segmentedChoice($('#qualityPreset'),(_,label)=>{
+    $('#qualityLabel').textContent=label;
+    viewportChanged(view.geometry());
+  });
   let qualityNoticeTimer;
   let viewportRevision=0,viewportKey,viewportReport,viewportTimer,fragments,hdPicture=false;
   function viewportChanged(layout){
@@ -288,10 +292,6 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   const keyboardUI=keyboard(send,canType,note);
   const shortcutUI=shortcuts(keyboardUI.runShortcut),fileUI=files(upload);
   const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged,()=>caps.horizontalWheel===true),reset=view.reset;
-  preset.onchange=()=>{
-    $('#qualityLabel').textContent=preset.selectedOptions[0].textContent;
-    viewportChanged(view.geometry());
-  };
   const {close}=tools(()=>view.cancel(),catalog.film,keyboardUI);
   $('#stagePaste').onclick=()=>{close(true);keyboardUI.paste()};
   $('#reconnectStage').onclick=()=>{close(true);reconnectControl()};

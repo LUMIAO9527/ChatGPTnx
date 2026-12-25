@@ -91,6 +91,7 @@ class MobileAssetTests(unittest.TestCase):
 
     def test_mobile_page_keeps_remote_workspace_contract(self):
         html = (ROOT / 'src/ui/remote-mobile/index.html').read_text(encoding='utf-8')
+        self.assertNotRegex(html, r'(?i)<select\b')
         for control in ('refresh', 'control', 'home', 'work', 'stage', 'pad', 'pointer', 'hint',
                         'trackpad', 'kbdSheet', 'overlaySheet', 'filmstripTray', 'accountSheet',
                         'anchorDrag', 'anchorScroll', 'link', 'bar', 'pick', 'scan', 'split',
