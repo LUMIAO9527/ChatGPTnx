@@ -15,6 +15,7 @@ fs.mkdirSync(output,{recursive:true});
       const page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));
       for(const code of ['network','timeout',429,500,503,403,'reauth_required']){
         for(const used of [0,100]){
+          await page.goto('about:blank');
           await page.setContent(fs.readFileSync(path.join(build,'resources','demo.html'),'utf8'));
           await page.waitForFunction(()=>window.NX_CASE_READY===true);
           const fixture=await page.evaluate(async({code,used,appearance})=>{
@@ -35,12 +36,14 @@ fs.mkdirSync(output,{recursive:true});
             NXDemo.call=async(method,...args)=>method==='get_data'?structuredClone(window.__quotaFixture):original(method,...args);
             await NXPreview.refresh();return {email:target.email,soft};
           },{code,used,appearance});
-          const row=page.locator('.account-list .row').first();
+          const row=page.locator(`.account-list .row[data-email="${fixture.email}"]`);
+          await row.waitFor();
           assert.equal(await row.locator('.roster-quota').count(),fixture.soft?2:0);
           if(fixture.soft)assert((await row.innerText()).includes(used===100?'0%':'100%'));
           assert(!(await page.locator('#app').innerText()).includes('缓存'));
           await page.locator('[data-action="quota-overview"]').click();
           const overview=page.locator(`.quota-overview-row[data-email="${fixture.email}"]`);
+          await overview.waitFor();
           assert.equal(await overview.locator('.quota-overview-window').count(),fixture.soft?2:0);
           if(fixture.soft)assert(!(await overview.innerText()).includes('暂不可用'));
           await page.locator('.sheet-head [data-action="back"]').click();
