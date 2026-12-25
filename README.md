@@ -48,6 +48,10 @@
 
 https://github.com/user-attachments/assets/e1d24f80-0716-4bba-a024-7058e5c0b2e0
 
+## 2.4.4 更新
+
+手机远控换上更简洁的界面，并会记住画质选择，桌面端也重新设计了额度总览和添加账号。出站连接支持系统和环境代理，手动刷新可复查因 403 暂停的账号，设置页可一键导出脱敏诊断报告。
+
 ## 2.4.3 更新
 
 统一桌面磨砂与纯色设置页的视觉和排版。手机端新增独立启动页，同一设备无需二次配对，连续切窗保持连接并与电脑当前窗口对齐，高清画面支持大帧分片、按屏幕像素密度和缩放区域补帧及静止画面的 PNG 锐化，新界面还支持安全上传文件到电脑、自定义组合键和快捷短语。
@@ -173,6 +177,6 @@ cargo build --locked --release -p nx-desktop
 
 <div align="center">
 
-[下载最新版](https://github.com/luirai/ChatGPTnx/releases/latest) · [使用说明](USAGE.md) · [自托管云中继](tools/nx-relay/README.md) · [更新记录](CHANGELOG.md) · [离线演示](ChatGPTnx-v2.4.3.html) · [MIT 许可](LICENSE)
+[下载最新版](https://github.com/luirai/ChatGPTnx/releases/latest) · [使用说明](USAGE.md) · [自托管云中继](tools/nx-relay/README.md) · [更新记录](CHANGELOG.md) · [离线演示](ChatGPTnx-v2.4.4.html) · [MIT 许可](LICENSE)
 
 </div>
