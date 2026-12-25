@@ -253,6 +253,14 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         expect(codex).to_have_attribute('aria-checked', 'true')
         expect(picker.get_by_role('radio')).to_have_text(['ChatGPT / Codex', 'DeepSeek', 'Moonshot', 'GitHub Copilot'])
         expect(picker.locator('.agent-mark svg')).to_have_count(4)
+        assert picker.evaluate("""node=>{
+          const {display,flexWrap,gap}=getComputedStyle(node);
+          const choices=[...node.querySelectorAll('[role=radio]')];
+          const widths=choices.map(choice=>choice.offsetWidth);
+          return display==='flex'&&flexWrap==='wrap'&&parseFloat(gap)>=6&&parseFloat(gap)<=8&&
+            new Set(widths).size>2&&choices.every(choice=>getComputedStyle(choice).flexGrow==='0'&&
+              choice.scrollWidth===choice.clientWidth);
+        }"""), 'platform pills should wrap at their content widths'
         if not prior:
             root.screenshot(path=output / f'add-expanded-{material}-{theme}.png', animations='disabled')
         trigger.press('Escape')

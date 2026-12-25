@@ -586,7 +586,7 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .provider-value > span { display: inline-block; white-space: nowrap; }
 .provider-value small,.provider-estimate small { display: block; color: var(--muted); font-size: var(--font-small); }
 .provider-actions { grid-column: 1 / -1; display: flex; justify-content: flex-end; gap: 6px; }
-.account-platform-picker { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--space-3); }
+.account-platform-picker { display:flex; flex-wrap:wrap; gap:var(--space-3); }
 .sheet-head:has(.account-platform-switch) { position:relative; }
 .sheet-head:has(.account-platform-trigger[aria-expanded="true"]) { z-index:5; }
 .sheet-head:has(.account-platform-switch,.quota-platform-rail) > .demo-tag { display:none; }
@@ -609,12 +609,16 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 @media (prefers-reduced-motion:reduce) {
   .account-platform-options,.account-platform-trigger .icon,.field.field--inline#resume-message { transition:none; }
 }
-.account-platform-picker .control { --control-size:var(--control-size-regular); --control-padding:var(--space-1); gap:var(--space-1); min-width:0; font-size:var(--font-small); }
+.account-platform-picker .control {
+  --control-size:var(--control-size-regular); --control-radius:var(--radius-pill); --control-padding:var(--space-4);
+  gap:var(--space-2); font-size:var(--font-small);
+}
 .account-platform-picker .control > .agent-mark { flex:none; }
 .provider-regions { display:flex; gap:var(--space-2); }
 :is(.account-platform-picker,.provider-regions) .control[aria-checked="false"] {
   --control-edge:var(--line); --control-surface:transparent;
 }
+.account-platform-picker .control[aria-checked="false"] { --control-edge:var(--surface-edge); }
 .account-source,.provider-management { margin-top:var(--space-4); padding:var(--space-2) var(--space-6); }
 .account-source-head,.provider-management-row { display:flex; justify-content:space-between; gap:var(--space-3); align-items:center; min-width:0; }
 .account-source-head { min-height:var(--height-inline-field); font-size:var(--font-body); }
