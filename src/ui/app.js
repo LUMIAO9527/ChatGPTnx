@@ -30,7 +30,7 @@
   }
   const $ = (q, root = document) => root.querySelector(q);
   const {esc, icon, tool, link, settingsGroup, actionButton, selectionButton, switchButton, segmented, systemSettings, autoRelaySetting, taskContinuationSetting,
-         notificationSettings, quotaSummary, quotaColumns, remaining, displayWindows, historicalWindow, quotaStatus, readableQuota, planLabel, accountName, accountChoice, creditValue, brandMark, avatar, accountIdentity} = window.NXComponents;
+         notificationSettings, progressTrack, quotaSummary, quotaColumns, remaining, displayWindows, historicalWindow, quotaStatus, readableQuota, planLabel, accountName, accountChoice, creditValue, brandMark, avatar, accountIdentity} = window.NXComponents;
   const defaults = {appearance:'system', window_material:'glass', autostart:false,
     auto_relay:false, auto_relay_excluded:[], early_anchor:false, early_anchor_accounts:[], task_continuation:true, resume_message:'继续',
     notify_credential:true, notify_low:false, notify_reset_expiry:true, relay_pick:null};
@@ -288,7 +288,7 @@
       return `<div class="quota-failure quota-slot" role="group" aria-label="${esc(state.title)}">${icon('info')}<span class="quota-failure-copy"><strong>${esc(state.title)}</strong><small title="${esc(state.detail)}">${esc(state.detail)}</small></span>${retry&&state.action?`<button class="control control--large secondary" data-action="${state.action}" data-email="${esc(a.email)}" ${disabled()}>${esc(state.label)}</button>`:''}</div>`;
     }
     const status=quotaStatus(a);
-    return `<div class="quota-bars quota-slot ${windows.length>1?'duo':''}" aria-label="账号额度" ${status?`title="${esc(status)}"`:''}>${windows.slice(0,2).map(w=>`<div class="${historicalWindow(w)?'quota-history':100-w.used<=10?'low':''}"><div class="quota-bar-head"><span class="quota-label">${esc(w.label)}剩余</span><span class="reset mono" data-reset="${w.resets_at}" data-reset-compact title="${esc(resetTitle(w.resets_at))}">${compactReset(w.resets_at)}</span><b class="mono">${remaining(w)}%</b></div><div class="track"><span style="width:${remaining(w)}%"></span></div></div>`).join('')}</div>`;
+    return `<div class="quota-bars quota-slot ${windows.length>1?'duo':''}" aria-label="账号额度" ${status?`title="${esc(status)}"`:''}>${windows.slice(0,2).map(w=>`<div class="${historicalWindow(w)?'quota-history':100-w.used<=10?'low':''}"><div class="quota-bar-head"><span class="quota-label">${esc(w.label)}剩余</span><span class="reset mono" data-reset="${w.resets_at}" data-reset-compact title="${esc(resetTitle(w.resets_at))}">${compactReset(w.resets_at)}</span><b class="mono">${remaining(w)}%</b></div>${progressTrack(remaining(w))}</div>`).join('')}</div>`;
   }
   const identity=accountIdentity;
   function accountCard(a, detail=false, note='') {

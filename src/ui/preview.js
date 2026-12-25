@@ -107,6 +107,14 @@
       const github=surface.querySelector('.update-github').getBoundingClientRect();
       if(Math.abs(summary.top-github.bottom-20)>.5)problems.push('更新状态与品牌区间距不符');
       if(notes&&!notes.hidden&&notes.getBoundingClientRect().bottom>state.bottom+.5)problems.push('更新说明超出状态区域');
+      const preserve=surface.querySelector('.update-preserve');
+      if(preserve){
+        const panel=app.getBoundingClientRect(),footnote=preserve.getBoundingClientRect();
+        const button=surface.querySelector('#update-primary').getBoundingClientRect();
+        if(Math.abs(footnote.left+footnote.right-panel.left-panel.right)>.5||
+          Math.abs(footnote.top-button.bottom)>.5||Math.abs(footnote.bottom-panel.bottom)>.5||
+          getComputedStyle(preserve).fontSize!=='10px')problems.push('更新保留提示未在底部留白内居中');
+      }
     }
     const footer=surface?.querySelector(':scope > :is(.onboarding-foot,.sheet-foot)');
     if(footer&&!footer.__nxMotionOwned&&!footer.querySelector('[style*="position: fixed"]')){

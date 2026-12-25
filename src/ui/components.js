@@ -193,6 +193,11 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   const displayWindows = account => readableQuota(account) && Array.isArray(account?.windows) &&
     account.windows.every(w => w && Number.isFinite(w.used) && w.used>=0 && w.used<=100 &&
       Number.isFinite(w.resets_at) && w.resets_at>0 && w.resets_at<253402300800) ? account.windows : [];
+  function progressTrack(value, {className='',label=''}={}) {
+    const percentage=Number.isFinite(value)?Math.min(100,Math.max(0,value)):null;
+    const attributes=label?`role="progressbar" aria-label="${esc(label)}"${percentage===null?'':` aria-valuenow="${percentage}"`}`:'aria-hidden="true"';
+    return `<div class="track${className?` ${esc(className)}`:''}" ${attributes}><span style="width:${percentage??(label?32:0)}%"></span></div>`;
+  }
   const remaining = window => Math.round((100-window.used)*10)/10;
   const historicalWindow = w => w.resets_at<=Date.now()/1000;
   const quotaStatus = account => {
@@ -222,5 +227,5 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     return `<span class="roster-quotas" style="--quota-count:${Math.max(1,windows.length)}" aria-label="${esc(status||(windows.length?'剩余额度':quotaPlaceholder(account)))}" ${status?`title="${esc(status)}"`:''}>${cells||`<span class="unavailable">${esc(quotaPlaceholder(account))}</span>`}</span>`;
   }
   return {esc, icon, tool, link, settingsGroup, actionButton, pagination, pagedList, listPageSize, selectionButton, switchButton, segmented, systemSettings, autoRelaySetting, taskContinuationSetting,
-          notificationSettings, quotaSummary, quotaColumns, remaining, displayWindows, historicalWindow, quotaStatus, quotaPlaceholder, readableQuota, planLabel, accountName, accountChoice, creditValue, brandMark, avatar, accountIdentity};
+          notificationSettings, progressTrack, quotaSummary, quotaColumns, remaining, displayWindows, historicalWindow, quotaStatus, quotaPlaceholder, readableQuota, planLabel, accountName, accountChoice, creditValue, brandMark, avatar, accountIdentity};
 })();

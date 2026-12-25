@@ -54,8 +54,9 @@ CASES = [
  const updateStyle=snapshot(style,styleKeys),loginStyle=snapshot(style,loginKeys);
  if(!near(mark.top-head.bottom,20)||!near(mark.height,54)||!near(brand.top-mark.bottom,10)||
     !near(github.top-brand.bottom,8)||!near(message.top-github.bottom,20)||!near(version.top-message.bottom,8)||
-    !near(preserve.top-update.bottom,6)||!near(preserve.left+preserve.right,update.left+update.right)||
-    preserve.bottom>rect('#app').bottom)return false;
+    !near(preserve.top,update.bottom)||!near(preserve.bottom,rect('#app').bottom)||
+    !near(preserve.left+preserve.right,rect('#app').left+rect('#app').right)||
+    getComputedStyle($('.update-preserve')).fontSize!=='10px')return false;
  await NXPreview.open(new URLSearchParams('open=add'));
  const add=rect('.login-footer'),addButton=rect('.login-browser-start'),addStyle=getComputedStyle($('.login-browser-start'));
  if(!near(update.left,add.left)||!near(update.right,add.right)||!near(update.top,addButton.top)||
@@ -77,16 +78,18 @@ CASES = [
  primary.click();
  for(let attempt=0;attempt<20&&!$('.update-cancel');attempt++)await new Promise(r=>setTimeout(r,15));
  const cancel=$('.update-cancel'),progress=$('.update-progress'),busy=$('#update-primary');
- if(!cancel||progress.hidden||progress.value!==50||!busy.disabled||!busy.textContent.includes('50%')||
+ if(!cancel||progress?.getAttribute('aria-valuenow')!=='50'||!busy.disabled||!busy.textContent.includes('50%')||
     !near(rect('.update-progress').top-rect('#update-notes-toggle').bottom,12)||
+    !near(rect('.update-progress').width,216)||!near(rect('.update-progress').height,5)||
     !near(rect('.update-footer').top,footer.top)||!near(rect('.update-footer').bottom,footer.bottom)||
     !near(rect('.update-cancel').width,rect('#update-primary').width)||
-    !near(rect('.update-preserve').top-rect('#update-primary').bottom,6)||
-    !near(rect('.update-preserve').left+rect('.update-preserve').right,rect('#update-primary').left+rect('#update-primary').right))return false;
+    !near(rect('.update-preserve').top,rect('#update-primary').bottom)||
+    !near(rect('.update-preserve').bottom,rect('#app').bottom)||
+    !near(rect('.update-preserve').left+rect('.update-preserve').right,rect('#app').left+rect('#app').right))return false;
  cancel.click();
  await new Promise(r=>setTimeout(r,700));
  await NXPreview.refresh();
- return NXDemo.state().update.status==='error'&&$('#update-primary').dataset.action==='download-update'&&$('.update-progress').hidden;
+ return NXDemo.state().update.status==='error'&&$('#update-primary').dataset.action==='download-update'&&!$('.update-progress');
 }'''),
 ('demo/message-validation-matches-product', '', r'''async()=>{const before=NXDemo.state().settings.resume_message;const r=await NXDemo.call('set_preferences',{resume_message:'x\ny'});return r.ok===false&&NXDemo.state().settings.resume_message===before;}'''),
 ]

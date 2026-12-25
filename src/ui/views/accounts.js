@@ -169,7 +169,7 @@ function quotaSummaryCard(context,platform,accounts,providers,local) {
       const percentage=quotaPercentage(windows.get(id));
       return `<div data-summary-window="${id}" class="${percentage!==null&&percentage<=10?'low':''}">
         <div class="quota-bar-head"><span class="quota-label">${label} 剩余</span><b class="mono">${percentage===null?'—':percentage+'%'}</b></div>
-        <div class="track" aria-hidden="true"><span style="width:${percentage??0}%"></span></div>
+        ${window.NXComponents.progressTrack(percentage)}
       </div>`;
     }).join('')}</div></div>`).join('');
   const localWindows=all?groups.filter(group=>group.platform!=='codex').map(({platform,name,windows})=>{
