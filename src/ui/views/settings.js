@@ -141,6 +141,7 @@ window.NXViews.update = c => {
   const working=['checking','downloading','installing'].includes(status);
   const blocked=!!(data.adding||data.reauth||data.operation||['switching','resuming','queued'].includes(data.resume?.phase));
   const action=status==='ready'?'install-update':status==='available'||status==='error'&&u.failure_stage==='download'?'download-update':'check-update';
+  const showPreserve=['available','downloading','ready','installing'].includes(status);
   const label={checking:'正在检查…',downloading:u.cancelling?'正在取消…':Number.isFinite(u.progress)?`下载中 ${u.progress}%`:'正在下载…',installing:'正在重启…',ready:'重启并更新',available:'下载更新'}[status]||(status==='error'?'重试':'检查更新');
   const disabled=working||status==='ready'&&blocked||action==='download-update'&&u.installable===false;
   const hasNotes=!!(u.available&&u.notes),notesOpen=hasNotes&&c.ui.disclosures.has('update-notes');
@@ -163,7 +164,7 @@ window.NXViews.update = c => {
       <div class="update-tools" ${status==='downloading'||contextMessage?'':'hidden'}>
       <p id="update-context" class="update-context" aria-live="polite" ${contextMessage?'':'hidden'}>${esc(contextMessage||'')}</p>
       <progress class="update-progress" max="100" ${Number.isFinite(u.progress)?`value="${u.progress}"`:''} aria-label="更新下载进度" ${status==='downloading'?'':'hidden'}></progress></div></div></section></div>
-      <p class="update-preserve">更新后保留账号与设置</p>`,
+      ${showPreserve?'<p class="update-preserve">更新后保留账号与设置</p>':''}`,
     foot:`${status==='downloading'&&!u.cancelling?'<button class="control control--large secondary update-cancel" data-action="cancel-update-download">取消下载</button>':''}
       <button id="update-primary" class="control control--large primary control--confirmation update-primary" data-action="${action}" aria-busy="${working}" aria-describedby="update-description update-context" ${disabled?'disabled':''}>${icon(!working&&action==='download-update'?'download':'refresh',working?'spinner':'')}<span>${esc(label)}</span></button>`,
     footClass:'update-footer'};

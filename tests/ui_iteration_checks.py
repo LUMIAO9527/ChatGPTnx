@@ -36,24 +36,27 @@ CASES = [
 }'''),
 ('update/current-shows-only-one-status-line', 'open=update&scenario=update-current', r'''()=>{
  const state=document.querySelector('.update-state'),message=state.querySelector('.update-message');
- return state.innerText.trim()==='已是最新版本'&&getComputedStyle(message).color===getComputedStyle(document.querySelector('.update-preserve')).color&&
+ return state.innerText.trim()==='已是最新版本'&&getComputedStyle(message).color===getComputedStyle(document.querySelector('.update-description')).color&&
+  !document.querySelector('.update-preserve')&&
   document.querySelector('#update-primary').dataset.action==='check-update';
 }'''),
-('update/centered-stack-and-shared-action-rail', 'open=update&scenario=update-available', r'''async()=>{
+('update/checking-omits-installation-copy', 'open=update&scenario=update-checking', r'''()=>document.querySelector('#update-primary').disabled&&!document.querySelector('.update-preserve')'''),
+('update/anchored-spacing-and-shared-action-rail', 'open=update&scenario=update-available&appearance=dark&material=solid', r'''async()=>{
  const $=s=>document.querySelector(s),rect=s=>$(s).getBoundingClientRect(),near=(a,b)=>Math.abs(a-b)<.5;
  const mark=rect('.update-mark'),brand=rect('.update-brand'),github=rect('.update-github'),message=rect('.update-message');
- const version=rect('#update-notes-toggle'),main=rect('.update-main'),preserve=rect('.update-preserve');
+ const version=rect('#update-notes-toggle'),head=rect('.sheet-head'),preserve=rect('.update-preserve');
  const update=rect('#update-primary'),style=getComputedStyle($('#update-primary'));
  const snapshot=(css,keys)=>keys.map(key=>css[key]).join('/');
  const styleKeys=['borderTopLeftRadius','paddingInlineStart','paddingInlineEnd','fontSize','fontWeight'];
- const updateStyle=snapshot(style,styleKeys),loginStyle=snapshot(style,['borderTopLeftRadius','fontSize','fontWeight']);
- if(!near(brand.top-mark.bottom,10)||!near(github.top-brand.bottom,8)||!near(message.top-github.bottom,28)||
-    !near(version.top-message.bottom,8)||!near((main.top+main.bottom-mark.top-version.bottom)/2,10)||
+ const loginKeys=['borderTopLeftRadius','fontSize','fontWeight','backgroundColor','color'];
+ const updateStyle=snapshot(style,styleKeys),loginStyle=snapshot(style,loginKeys);
+ if(!near(mark.top-head.bottom,26)||!near(mark.height,54)||!near(brand.top-mark.bottom,10)||
+    !near(github.top-brand.bottom,8)||!near(message.top-github.bottom,38)||!near(version.top-message.bottom,10)||
     !near(update.top-preserve.bottom,10))return false;
  await NXPreview.open(new URLSearchParams('open=add'));
  const add=rect('.login-footer'),addButton=rect('.login-browser-start'),addStyle=getComputedStyle($('.login-browser-start'));
  if(!near(update.left,add.left)||!near(update.right,add.right)||!near(update.top,addButton.top)||
-    !near(update.bottom,addButton.bottom)||loginStyle!==snapshot(addStyle,['borderTopLeftRadius','fontSize','fontWeight']))return false;
+    !near(update.bottom,addButton.bottom)||loginStyle!==snapshot(addStyle,loginKeys))return false;
  await NXPreview.open(new URLSearchParams('open=uninstall'));
  const other=$('[data-action="uninstall-start"]');
  return !!other&&updateStyle===snapshot(getComputedStyle(other),styleKeys);
