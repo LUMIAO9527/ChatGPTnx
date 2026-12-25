@@ -4,7 +4,7 @@ import argparse,json,sys
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'tools'))
 from browser_session import browser_session,demo_html
-from build import APP_VERSION
+from build import DESKTOP_VERSION
 
 CASES = [
 ('first-use/full-panel-not-empty-dashboard', 'scenario=first-run', r'''()=>document.querySelector('#home').classList.contains('is-onboarding')&&!document.querySelector('.roster')&&!document.querySelector('[data-action="add"]')&&document.querySelector('.onboarding-foot').getBoundingClientRect().bottom<=document.querySelector('#app').getBoundingClientRect().bottom'''),
@@ -112,7 +112,7 @@ def main(browser,output,explorer=None):
   context=engine.new_context(viewport={'width':1440,'height':960});page=context.new_page();errors=[];requests=[]
   page.on('pageerror',lambda e:errors.append(str(e)));page.on('request',lambda req:requests.append(req.url))
   try:
-   page.set_content((explorer or ROOT/f'ChatGPTnx-v{APP_VERSION}.html').read_text(encoding='utf-8'))
+   page.set_content((explorer or ROOT/f'ChatGPTnx-v{DESKTOP_VERSION}.html').read_text(encoding='utf-8'))
    page.locator('#status').filter(has_text="可操作").wait_for(timeout=5000)
    frame=page.frames[1]
    results.append({'name':'explorer/initial-home-operable','passed':frame.locator('.current-card').count()==1,'errors':list(errors)})
@@ -125,6 +125,22 @@ def main(browser,output,explorer=None):
    page.locator('[data-theme="dark"]').click();frame.locator('html[data-appearance="dark"]').wait_for(timeout=5000)
    results.append({'name':'explorer/navigation-and-live-theme','passed':frame.locator('[data-collection=relay] .relay-account-row').count()==5,'errors':list(errors)})
    results.append({'name':'explorer/no-network-requests','passed':not requests,'errors':requests})
+   repository='https://github.com/luirai/ChatGPTnx'
+   context.route(repository,lambda route:route.fulfill(content_type='text/html',body='<title>ChatGPTnx</title>'))
+   page.locator('#search').fill('版本更新');page.locator('[data-case="version-update-available"]').click()
+   frame=page.frames[1];link=frame.get_by_role('button',name='打开 ChatGPTnx GitHub 项目',exact=False)
+   opened=[]
+   for activate in (link.click,lambda:page.keyboard.press('Enter')):
+    frame.get_by_role('button',name='返回',exact=True).focus()
+    page.keyboard.press('Tab')
+    focused=link.evaluate('node=>node===document.activeElement')
+    with context.expect_page(timeout=5000) as new_page:
+     activate()
+    popup=new_page.value
+    popup.wait_for_url(repository,wait_until='domcontentloaded',timeout=5000)
+    opened.append(focused and popup.url==repository and popup.evaluate('window.opener === null'))
+    popup.close()
+   results.append({'name':'explorer/github-repository-opens-with-click-and-keyboard','passed':all(opened) and not errors,'errors':list(errors)})
   except Exception as e:results.append({'name':'explorer/runtime','passed':False,'errors':errors+[str(e)]})
   context.close()
  output.parent.mkdir(parents=True,exist_ok=True);output.write_text(json.dumps(results,ensure_ascii=False,indent=2))

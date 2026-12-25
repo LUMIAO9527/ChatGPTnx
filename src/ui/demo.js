@@ -593,7 +593,10 @@ window.NXDemo = (() => {
         if(state.demo_save_error)return {ok:false,error:'保存失败，文件暂时被占用'};
         if(state.demo_hold_save)return new Promise(()=>{});
         const a=state.accounts.find(a=>a.email===email);if(a){a.alias=args[1];memberDate(a,args[2]);}return {ok:true};}
-      case 'resize_panel':case 'hide':case 'quit':case 'open_github':return {ok:true};
+      case 'open_github':
+        window.open('https://github.com/luirai/ChatGPTnx','_blank','noopener,noreferrer');
+        return {ok:true};
+      case 'resize_panel':case 'hide':case 'quit':return {ok:true};
       default:throw new Error('演示适配器不支持 '+method);
     }
   }
