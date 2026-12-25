@@ -14,7 +14,7 @@ window.NXViews.usage = c => {
     gemini:['Gemini CLI','Gemini CLI'],
   };
   const badge=(p,cls='')=>p==='all'?brandMark(['usage-brand',cls].filter(Boolean).join(' ')):
-    `<span class="agent-mark ${cls}" data-agent-mark="${p}" aria-hidden="true">${window.NXAgentMarks?.[p]||''}</span>`;
+    window.NXAgentMark(p,cls);
   const all=ui.scope==='all',period=ui.days,lifetime=period==='all';
   const original=scopeUsage(),local=ui.agentUsageDays===period?ui.agentUsage:null;
   const available=Object.keys(platforms).filter(p=>p==='all'||(p==='codex'?(ui.usage?.rows?.length||data.accounts.length||local?.available?.codex):ui.agentUsage?.available?.[p]));
@@ -150,7 +150,7 @@ window.NXViews.usage = c => {
       const pct=Math.min(100,Math.max(0,w.remaining_fraction*100));
       const label=account?.archived?'归档时':esc(resetLabel(w));
       const warning=platform==='antigravity'?(pct<=10?'low':''):(pct<=20?'low danger':'');
-      return `<div class="agent-quota-window ${w.historical?'quota-history':warning}"><div class="quota-bar-head"><span class="quota-label">${w.window==='mcp'?'MCP':w.window==='5h'?'5h':'周'}${w.historical?'历史':'剩余'}</span><span class="reset mono">${label}</span><b class="mono">${Number(pct.toFixed(1))}%</b></div><div class="track"><span style="width:${pct}%"></span></div></div>`;
+      return `<div class="agent-quota-window ${w.historical?'quota-history':warning}"><div class="quota-bar-head"><span class="quota-label">${w.window==='mcp'?'MCP':w.window==='5h'?'5h':'周'}剩余</span><span class="reset mono">${label}</span><b class="mono">${Number(pct.toFixed(1))}%</b></div><div class="track"><span style="width:${pct}%"></span></div></div>`;
     }).join('')}</div></div>`).join('')}</div></section>`:'';
   function queryTime(timestamp, previous=false, archived=false) {
     if(!timestamp)return '';
@@ -227,5 +227,5 @@ window.NXViews.usage = c => {
       (overviewEntry?'':`<button class="control usage-bottom-back" data-action="usage-all"><span class="usage-bottom-back-label">全部账号</span>${icon('chevron')}</button>`);
   }
   const billing=all&&platform==='all'?window.NXViews.providerAccounts(c):all?'':window.NXViews.providerSavings(c);
-  return header+filters+`<section class="usage-summary" aria-label="用量统计">${hero}${chart}</section>`+breakdown+billing+lower+(all?modelBlock:"")+'<div id="float-tip" class="float-tip" hidden></div>';
+  return header+filters+`<section class="usage-summary" aria-label="用量统计">${hero}${chart}</section>`+breakdown+billing+lower+(all?modelBlock:"")+'<div id="float-tip" class="float-tip floating-surface" hidden></div>';
 };

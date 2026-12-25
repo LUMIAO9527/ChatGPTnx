@@ -91,7 +91,6 @@
     }
     const selectHead=surface?.querySelector('.transfer-select-head'),selectAll=selectHead?.querySelector('button');
     if(selectAll&&selectHead.getBoundingClientRect().height){const a=selectHead.getBoundingClientRect(),b=selectAll.getBoundingClientRect();if(Math.abs(a.top+a.height/2-b.top-b.height/2)>.75)problems.push('全选按钮未垂直居中');}
-    if(document.documentElement.dataset.material==='glass')for(const bar of surface?.querySelectorAll('.quota-overview-toolbar')||[])if(getComputedStyle(bar).backgroundColor!=='rgba(0, 0, 0, 0)')problems.push('玻璃材质栏位背景叠加');
     for(const head of surface?.querySelectorAll('.quota-bar-head')||[]){
       const time=head.querySelector('.reset'),percent=head.querySelector('b');
       if(time&&percent&&time.getBoundingClientRect().right>percent.getBoundingClientRect().left)problems.push('倒计时占用额度位置');

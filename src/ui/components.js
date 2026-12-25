@@ -16,6 +16,7 @@ window.NXComponents = (() => {
     close:'M4 4l10 10M14 4L4 14', arrow:'M4 9h10M10 4l5 5-5 5', back:'M14 9H4M8 4L3 9l5 5',
     more:'M4 9h.01M9 9h.01M14 9h.01',
     plus:'M9 3v12M3 9h12', minus:'M4 9h10', chart:'M3 15V9M9 15V3M15 15V6', check:'M3 9l4 4 8-8', download:'M9 2v9M5 7l4 4 4-4M3 12v3h12v-3',
+    sort:'M6 14V4m-3 3 3-3 3 3m3-3v10m-3-3 3 3 3-3',
     copy:'M6 6h9v9H6zM3 12V3h9',
     refresh:'M3.5 7a5.85 5.85 0 0 1 9.64-2.14L15 6.72M15 3v3.72h-3.72M14.5 11a5.85 5.85 0 0 1-9.64 2.14L3 11.28M3 15v-3.72h3.72',
     exportTray:'M9 11V2.5M5.5 6 9 2.5 12.5 6M2.5 10.5v3.75c0 .69.56 1.25 1.25 1.25h10.5c.69 0 1.25-.56 1.25-1.25V10.5',
@@ -209,13 +210,13 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   };
   const quotaSummary = account => {
     const windows=displayWindows(account);
-    return windows.length ? windows.slice(0,2).map(w=>`<span class="${historicalWindow(w)?'muted':remaining(w)<=10?'danger':''}"><em>${esc(w.label)}${historicalWindow(w)?'历史':''}</em><strong class="mono">${remaining(w)}%</strong></span>`).join('')
+    return windows.length ? windows.slice(0,2).map(w=>`<span class="${historicalWindow(w)?'muted':remaining(w)<=10?'danger':''}"><em>${esc(w.label)}</em><strong class="mono">${remaining(w)}%</strong></span>`).join('')
       : `<span class="unavailable">${esc(quotaPlaceholder(account))}</span>`;
   };
   function quotaColumns(account) {
     const windows=displayWindows(account);
     const cells=windows.map(w=>{
-      return `<span class="roster-quota ${historicalWindow(w)?'muted':remaining(w)<=10?'danger':''}"><em>${esc(w.label)}${historicalWindow(w)?'历史':''}</em><strong class="mono">${remaining(w)}%</strong></span>`;
+      return `<span class="roster-quota ${historicalWindow(w)?'muted':remaining(w)<=10?'danger':''}"><em>${esc(w.label)}</em><strong class="mono">${remaining(w)}%</strong></span>`;
     }).join('');
     const status=quotaStatus(account);
     return `<span class="roster-quotas" style="--quota-count:${Math.max(1,windows.length)}" aria-label="${esc(status||(windows.length?'剩余额度':quotaPlaceholder(account)))}" ${status?`title="${esc(status)}"`:''}>${cells||`<span class="unavailable">${esc(quotaPlaceholder(account))}</span>`}</span>`;

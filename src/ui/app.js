@@ -35,14 +35,21 @@
     codexPrompt:null,
     codexCapability:"unknown",
     codexBrowserChosen:false,
-    binding:null,connectionForm:null};
+    binding:null,connectionForm:null,addPlatformOpen:false,quotaPlatform:'all',quotaSortOpen:false};
   let connected = false, bridgeError = '', acting = false, previousFocus = null, previousFocusKey = null, freshSignature = '', pollTimer = null, panelVisible = !!config.demo;
   let focusFlags=[], focusGuardRevision=0, statementDialog=null, folderPickerPending=false;
   const panelEditorSelector='input:not([type=checkbox],[type=radio],[type=file]),textarea,select,[contenteditable=true]';
   const browserDialogs=new Set();
   const app = $('#app');
-  app.innerHTML = '<main id="home"></main><section id="sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden></section><div id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>';
-  const home = $('#home'), sheet = $('#sheet');
+  app.innerHTML = `<main id="home"></main><section id="sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden></section>
+    <div id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+    <dialog class="panel-confirm floating-surface" aria-labelledby="panel-confirm-text">
+      <p id="panel-confirm-text"></p><form method="dialog">
+        <button class="control secondary" value="cancel" autofocus>取消</button>
+        <button class="control primary" value="confirm">确认</button>
+      </form>
+    </dialog>`;
+  const home = $('#home'), sheet = $('#sheet'), panelConfirm = app.querySelector('.panel-confirm');
   for(const phase of ['input','change'])sheet.addEventListener(phase,event=>
     NXConnection.edit(ui.connectionForm,event.target,phase,sheet,()=>renderSheet()));
   window.NXRuntime.installScrollFades(app);
@@ -117,7 +124,7 @@
     return fallback?`<template class="status-source" data-default="${esc(fallback)}"></template>`:'';
   }
   function wrapStatus(html,action='dismiss-status') {
-    return `<div class="status-notification">${html}${actionButton({content:icon('close'),action,size:'small',iconOnly:true,className:'status-dismiss',label:'收起状态提示',title:'收起状态提示'})}</div>`;
+    return `<div class="status-notification floating-surface">${html}${actionButton({content:icon('close'),action,size:'small',iconOnly:true,className:'status-dismiss',label:'收起状态提示',title:'收起状态提示'})}</div>`;
   }
   const quotaRefreshOperation=()=>data.operation?.kind==='refresh'?data.operation:null;
   const quotaRefreshRequested=()=>['refresh','refresh_one'].includes(controlOperation?.method);
@@ -238,13 +245,13 @@
   }
   function reset(ts) {
     if (!Number.isFinite(ts)) return '时间未知';
-    const sec=Math.max(0,Math.ceil(ts-now())); if (!sec) return '到点待核验';
+    const sec=Math.max(0,Math.ceil(ts-now())); if (!sec) return '—';
     const mins=Math.ceil(sec/60), h=Math.floor(mins/60), m=mins%60;
     return h>=24?`${Math.floor(h/24)}天${h%24}时${String(m).padStart(2,'0')}分`:`${h}时${String(m).padStart(2,'0')}分`;
   }
   function compactReset(ts) {
     if(!Number.isFinite(ts))return '未知';
-    const seconds=Math.max(0,Math.ceil(ts-now()));if(!seconds)return '待核验';
+    const seconds=Math.max(0,Math.ceil(ts-now()));if(!seconds)return '—';
     const minutes=Math.ceil(seconds/60),hours=Math.floor(minutes/60);
     return hours>=24?`${Math.floor(hours/24)}天${hours%24}时`:hours?`${hours}时${minutes%60?`${minutes%60}分`:''}`:`${minutes}分`;
   }
@@ -273,7 +280,7 @@
       return `<div class="quota-failure quota-slot" role="group" aria-label="${esc(state.title)}">${icon('info')}<span class="quota-failure-copy"><strong>${esc(state.title)}</strong><small title="${esc(state.detail)}">${esc(state.detail)}</small></span>${retry&&state.action?`<button class="control control--large secondary" data-action="${state.action}" data-email="${esc(a.email)}" ${disabled()}>${esc(state.label)}</button>`:''}</div>`;
     }
     const status=quotaStatus(a);
-    return `<div class="quota-bars quota-slot ${windows.length>1?'duo':''}" aria-label="账号额度" ${status?`title="${esc(status)}"`:''}>${windows.slice(0,2).map(w=>`<div class="${historicalWindow(w)?'quota-history':100-w.used<=10?'low':''}"><div class="quota-bar-head"><span class="quota-label">${esc(w.label)}${historicalWindow(w)?'历史':'剩余'}</span><span class="reset mono" data-reset="${w.resets_at}" data-reset-compact title="${esc(resetTitle(w.resets_at))}">${compactReset(w.resets_at)}</span><b class="mono">${remaining(w)}%</b></div><div class="track"><span style="width:${remaining(w)}%"></span></div></div>`).join('')}</div>`;
+    return `<div class="quota-bars quota-slot ${windows.length>1?'duo':''}" aria-label="账号额度" ${status?`title="${esc(status)}"`:''}>${windows.slice(0,2).map(w=>`<div class="${historicalWindow(w)?'quota-history':100-w.used<=10?'low':''}"><div class="quota-bar-head"><span class="quota-label">${esc(w.label)}剩余</span><span class="reset mono" data-reset="${w.resets_at}" data-reset-compact title="${esc(resetTitle(w.resets_at))}">${compactReset(w.resets_at)}</span><b class="mono">${remaining(w)}%</b></div><div class="track"><span style="width:${remaining(w)}%"></span></div></div>`).join('')}</div>`;
   }
   const identity=accountIdentity;
   function accountCard(a, detail=false, note='') {
@@ -418,6 +425,10 @@
   function sheetHistory() {
     const saved={page:ui.page,email:ui.email,scope:ui.scope,usagePlatform:ui.usagePlatform,
       scroll:captureScroll(sheet),focus:focusKey(document.activeElement)};
+    if(ui.page==='quota-overview'){
+      saved.quotaPlatform=ui.quotaPlatform;
+      saved.quotaOffset=sheet.querySelector('.quota-platform-rail')?.scrollLeft||0;
+    }
     if(['settings','detail','data-transfer','account-transfer'].includes(ui.page)){
       saved.disclosures=[...ui.disclosures];
       saved.collectionPages={...ui.collectionPages};
@@ -440,11 +451,13 @@
     event.preventDefault();
     viewport.scrollLeft+=delta*unit;
   },{passive:false});
-  let addDraft=null, addPending=null;
+  let addDraft=null, addPending=null, providerPending=false;
   function clearCredentialForms() {
     addDraft=null;addPending=null;
     sheet.querySelector('.add-fields')?.replaceChildren();
     sheet.querySelector('.add-original')?.remove();
+    const providerCredential=$('#provider-credential');if(providerCredential)providerCredential.value='';
+    ui.providerConfirm=null;
     const error=$('#credential-error');if(error)error.textContent='';
     ui.vaultEditor=null;
     clearBinding();
@@ -464,9 +477,9 @@
     const addOpen=sheetVisible&&ui.page==='add';
     const expanded=sheetVisible&&!!details&&!details.closest('[hidden]');
     const remote=sheetVisible&&(ui.page==='remote'||Object.hasOwn(NXConnection.titles,ui.page));
-    const modal=sheetVisible&&(['confirm','remove','reauth','data-export','data-import','account-transfer',
+    const modal=panelVisible&&panelConfirm.open||sheetVisible&&(['confirm','remove','reauth','data-export','data-import','account-transfer',
       'account-fill','credential-import','credential-fill','uninstall','authenticator-import'].includes(ui.page)||
-      (ui.page==='detail'&&ui.disclosures.has('meta:'+ui.email))||!!(ui.providerForm||ui.providerConfirm||ui.binding||ui.resumeClearConfirm||resetConfirmation)||
+      (ui.page==='detail'&&ui.disclosures.has('meta:'+ui.email))||!!(sheet.querySelector('#provider-bind-form')||ui.providerConfirm||ui.binding||ui.resumeClearConfirm||resetConfirmation)||
       Boolean(sheet.contains(focused)&&focused?.matches(panelEditorSelector)&&!focused.closest('[hidden]')));
     const flags=[addOpen,expanded,remote,modal,panelVisible&&browserDialogs.size>0];
     if(flags.every((value,index)=>value===focusFlags[index]))return;
@@ -505,11 +518,14 @@
   }
 
   async function confirmInPanel(text){
-    try{return await browserDialog(()=>window.confirm(text));}
-    catch(error){
-      notifyFailure(error,'无法打开确认窗口');
-      return false;
-    }
+    if(panelConfirm.open)return false;
+    $('#panel-confirm-text').textContent=text;
+    panelConfirm.returnValue='';
+    panelConfirm.showModal();
+    publishPanelFocus();
+    await new Promise(resolve=>panelConfirm.addEventListener('close',resolve,{once:true}));
+    publishPanelFocus();
+    return panelConfirm.returnValue==='confirm';
   }
   function revealCredentialActions(selector,isActive) {
     const reveal=()=>{
@@ -567,6 +583,7 @@
   }
   function show(page, target=null, push=true, saved=null, expand='') {
     if(window.NXDataTransfer?.busy(ui.page))return;
+    if(panelConfirm.open)panelConfirm.close();
     const previous=push&&ui.page?sheetHistory():null;
     resetConfirmation=null;ui.resumeClearConfirm=false;
     clearCredentialForms();
@@ -607,16 +624,26 @@
     if (previous) ui.history.push(previous);
     navigation.invalidate();ui.recording=null;
     ui.page=page;ui.email=target;
-    if(page!=='quota-overview'){ui.providerForm=false;ui.providerConfirm=null;}
+    if(page==='add'){
+      ui.addPlatform=window.NXViews.addPlatforms.includes(expand)&&!data.adding&&data.login?.kind!=='add'?expand:'codex';
+      ui.addPlatformOpen=false;
+      ui.providerRegion='cn';
+    }
+    if(page==='quota-overview'){
+      ui.quotaPlatform=saved?.quotaPlatform||'all';
+      ui.quotaSortOpen=false;
+    }
     if(page==='usage'&&ui.scope!=='all')void loadProviderSavings(ui.scope);
     ui.connectionForm=saved?.connectionForm||(Object.hasOwn(NXConnection.titles,page)?{page}:null);
     home.inert=true;sheet.hidden=false;
     setSize('workspace');renderSheet(false);
+    if(saved?.quotaOffset)sheet.querySelector('.quota-platform-rail').scrollLeft=saved.quotaOffset;
     if(saved){restoreScroll(sheet,saved.scroll);restoreFocus(sheet,saved.focus);}
     if(!saved?.focus||!sheet.contains(document.activeElement)) $('#sheet-title')?.focus({preventScroll:true});
     window.NXMotion?.paint(sheet);
     if(ui.page==='remote')window.NXRemote.enter(remoteContext());
     if(loginPage())void preflightCodex(page,navigation.ticket());
+    if(['add','quota-overview'].includes(page)&&!ui.accountSources)void poll(true);
     if(page==='update'&&!config.demo)void api('observe_update').then(()=>poll(true)).catch(()=>{});
     const form=ui.connectionForm;
     if(form&&!form.loaded)void NXConnection.load(form,api,()=>{
@@ -627,6 +654,7 @@
   }
   function closeSheet(animate=true) {
     if(window.NXDataTransfer?.busy(ui.page))return;
+    if(panelConfirm.open)panelConfirm.close();
     ui.codexPrompt=null;
     ui.codexCapability=config.demo?'available':'unknown';
     resetLoginBrowser();
@@ -697,7 +725,7 @@
         aria-label="选择登录浏览器" aria-haspopup="menu" aria-expanded="${expanded}" aria-controls="login-browser-menu"${disabled}>
         <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m4.5 6.5 3.5 3.5 3.5-3.5"/></svg>
       </button>
-      <div class="login-browser-menu${missing?' login-browser-menu--download':''}" id="login-browser-menu" role="menu" aria-label="登录浏览器"${expanded?'':' inert'}>
+      <div class="login-browser-menu floating-surface${missing?' login-browser-menu--download':''}" id="login-browser-menu" role="menu" aria-label="登录浏览器"${expanded?'':' inert'}>
         ${loginBrowserModes.map((mode,index)=>`<button type="button" role="menuitemradio" tabindex="-1"
           aria-checked="${index===selected}" data-action="login-browser-select" data-value="${index}"><span>${mode}${missing?'（需下载组件）':''}</span>${icon('check')}</button>`).join('')}
       </div>
@@ -771,13 +799,12 @@
     notify:(message,options)=>notify(message,options)};}
   let composingField=null, deferredSheet=false;
   let usageOffset=0;
-  function bindUsageRail(rail){
+  function bindPlatformRail(rail,offset=rail?.scrollLeft){
     if(!rail)return;
-    rail.scrollLeft=usageOffset;
+    rail.scrollLeft=offset;
     const sync=()=>{
-      usageOffset=rail.scrollLeft;
-      rail.toggleAttribute('data-fade-left',usageOffset>0);
-      rail.toggleAttribute('data-fade-right',usageOffset+rail.clientWidth<rail.scrollWidth-.5);
+      rail.toggleAttribute('data-fade-left',rail.scrollLeft>0);
+      rail.toggleAttribute('data-fade-right',rail.scrollLeft+rail.clientWidth<rail.scrollWidth-.5);
     };
     rail.onscroll=sync;
     rail.onwheel=e=>{
@@ -799,7 +826,8 @@
     if(oldRail)usageOffset=oldRail.scrollLeft;
     if(preserve&&composingField?.isConnected&&sheet.contains(composingField)){deferredSheet=true;return;}
     const rangePose=preserve&&ui.page==='usage'?window.NXUsageMotion?.beforePatch(sheet,true):null;
-    const loginPose=preserve&&sheet.dataset.page===ui.page&&['add','reauth'].includes(ui.page)
+    const inlinePasteError=ui.page==='add'&&addDraft?.expanded&&addDraft.problem&&addDraft.original;
+    const loginPose=preserve&&!inlinePasteError&&sheet.dataset.page===ui.page&&['add','reauth'].includes(ui.page)
       ?window.NXLocalMotion?.beforeLogin(sheet):null;
     const position=preserve?captureScroll(sheet):null;
     const key=preserve?focusKey(document.activeElement):null;
@@ -812,8 +840,11 @@
         cls='usage-body usage-report '+(overview?'all-usage':detail?'personal-usage usage-account-report':'personal-usage');
         body=usageContent();foot='';break;
       }
-      case 'quota-overview':
-        title='额度总览';headActions=tool('plus','add','添加账号',disabled());body=quotaOverviewContent();cls='quota-overview-body';break;
+      case 'quota-overview': {
+        const overview=quotaOverviewContent();
+        title='额度总览';headActions=overview.rail+tool('plus','add','添加账号',disabled());
+        body=overview.body;cls='quota-overview-body';break;
+      }
       case 'detail': {
         if(!a){closeSheet();return;}
         title='账号详情';
@@ -903,6 +934,13 @@
           foot=flow?flowFooter:(started?`<button class="control control--large secondary" data-action="cancel-reauth">取消并恢复</button><button class="control control--large primary" data-action="finish-reauth" ${disabled()}>重试验证</button>`:openLoginButton('start-reauth',attr,busy()));break;
         }
         title='添加账号';
+        if(ui.addPlatform!=='codex'){
+          cls='account-platform-body';
+          headActions=window.NXViews.accountPlatformPicker(viewContext(),!!providerPending);
+          body=window.NXViews.providerBinding(viewContext());
+          foot=`<button type="button" class="control control--large secondary" data-action="back">返回</button><button type="submit" class="control control--large primary" form="provider-bind-form" ${providerPending?'disabled':''}>绑定</button>`;
+          break;
+        }
         const button=(action,label,tone='secondary',off=false)=>actionButton({
           action,content:label,tone,confirmation:action==='start-add',className:tone==='secondary'?'secondary':'',size:'large',attrs:busy()||addPending||off?'disabled':''});
         const draft=addDraft??={fields:{email:data.add_state?.target||ui.email||'',password:'',material:''},problem:''};
@@ -924,6 +962,7 @@
         const expanded=draft.expanded??!!entry;
         const savingForm=expanded&&!entry&&!data.adding;
         const inlineProblem=expanded&&!entry&&draft.problem&&draft.original;
+        headActions=window.NXViews.accountPlatformPicker(viewContext(),locked||checking||downloading||!!inlineProblem);
         body=loginHero('plus','添加新账号','')+codexCard+loginMaterial({
           symbol:'copy',title:email||'从剪贴板导入',
           meta:email?draft.savedNotice||'已存登录资料':'邮箱、密码和 2FA 密钥',
@@ -941,7 +980,7 @@
         break;
       }
       case 'scenarios':
-        title='演示场景';body=`<div class="menu-list">${[['default','正常 · 含 1 个失败账号'],['detail-dense','详情含双额度与 Credits'],['banked-partial','重置次数有部分详情'],['banked-unknown','重置次数未提供'],['resume-progress','任务接续中'],['resume-waiting','等待可用接力账号'],['resume-failed','任务接续失败'],['reauth','账号需要重新登录'],['chatgpt-off','ChatGPT 桌面端未运行'],['complete','所有账号用量可读'],['usage-empty','所有用量均未提供'],['stale','额度缓存过期'],['expired','窗口到点待核验'],['fail-switch','下一次接力失败'],['many','14 个账号'],['empty','空账号清单'],['member-none','会员日期未提供']].map(([key,label])=>`<button class="control control--large secondary" data-action="scenario" data-value="${key}">${label}</button>`).join('')}</div>`;break;
+        title='演示场景';body=`<div class="menu-list">${[['default','正常 · 含 1 个失败账号'],['detail-dense','详情含双额度与 Credits'],['banked-partial','重置次数有部分详情'],['banked-unknown','重置次数未提供'],['resume-progress','任务接续中'],['resume-waiting','等待可用接力账号'],['resume-failed','任务接续失败'],['reauth','账号需要重新登录'],['chatgpt-off','ChatGPT 桌面端未运行'],['complete','所有账号用量可读'],['usage-empty','所有用量均未提供'],['stale','额度缓存过期'],['expired','窗口已到重置时间'],['fail-switch','下一次接力失败'],['many','14 个账号'],['empty','空账号清单'],['member-none','会员日期未提供']].map(([key,label])=>`<button class="control control--large secondary" data-action="scenario" data-value="${key}">${label}</button>`).join('')}</div>`;break;
       case 'error':
         closeSheet();return;
       default:{
@@ -960,7 +999,6 @@
     const outgoing = ui.page==='remote' && sheet.querySelector('.remote-qr-overlay[data-active="true"]');
     const content = outgoing && [...outgoing.childNodes];
     patchHTML(sheet,markup,{preserveFields:preserve});
-    if(ui.providerForm)updateProviderFields($('#provider-bind-form'));
     if (outgoing?.isConnected && outgoing.dataset.active==='false')
       window.NXRemote.fadeOut(outgoing,content);
 
@@ -974,7 +1012,8 @@
     for(const [id,text] of oldErrors){const node=sheet.querySelector('#'+id);if(node)node.textContent=text;}
     paintNotifications();restoreScroll(sheet,position);restoreFocus(sheet,key);feedback.paint();
     publishPanelFocus();
-    bindUsageRail(sheet.querySelector('.usage-platform-rail'));
+    bindPlatformRail(sheet.querySelector('.usage-platform-rail'),usageOffset);
+    bindPlatformRail(sheet.querySelector('.quota-platform-rail'));
     if(preserve)window.NXMotion?.paint(sheet);
     window.NXUsageMotion?.afterPatch(sheet,rangePose);
     window.NXLocalMotion?.afterLogin(sheet,loginPose);
@@ -1079,14 +1118,25 @@
   async function performPoll() {
     try{
       const settingsTicket=preferences.readTicket();
-      const preload=!ui.agentUsage||(!ui.page&&ui.days===30&&ui.agentUsage.pending);
+      const accountPage=['add','quota-overview'].includes(ui.page);
+      const preload=accountPage||!ui.agentUsage||(!ui.page&&ui.days===30&&ui.agentUsage.pending);
       const value=await api('get_data',Boolean(preload));if(!value||!Array.isArray(value.accounts))throw new Error('状态格式不正确');
+      let extraChanged=false;
       if(value.agent_usage){
+        if(accountPage||!ui.page){
+          const report=value.agent_usage;
+          const sources={available:report.available,rows:report.rows,pending:report.pending};
+          if(accountPage)extraChanged=JSON.stringify(sources)!==JSON.stringify(ui.accountSources);
+          ui.accountSources=sources;
+        }
         if(ui.days===30&&!ui.page){ui.agentUsage=value.agent_usage;ui.agentUsageDays=30;}
         delete value.agent_usage;
       }
       const previousAddStatus=data.add_login_status,revealAdd=workflowResume,recovered=!!bridgeError;
       const prev=JSON.stringify(data);data={...value,settings:{...defaults,...value.settings}};preferences.reconcile(data,settingsTicket);connected=true;bridgeError='';workflowResume=false;
+      if(ui.page==='add'&&(data.adding||data.login?.kind==='add')){
+        ui.addPlatform='codex';ui.addPlatformOpen=false;
+      }
       if(data.login?.kind===ui.page&&data.login.phase==='waiting'){
         if(ui.codexCapability!=='available')codexCheck++;
         ui.codexCapability='available';
@@ -1107,7 +1157,6 @@
           {key:'result:'+result.id,tone:result.failed&&result.ok?'warning':result.ok?'success':'error',duration:4000});
       }
       applyAppearance(data.settings.appearance);
-      let extraChanged=false;
       const ticket=navigation.ticket(),period=ui.days;
       const usageRevision=Number(value.usage_revision||0);
       if(ui.page?.startsWith('usage') && (ui.usage==null || usageRevision!==ui.usageRevision)) {
@@ -1234,14 +1283,6 @@
       }
     }catch{/* Older bridges may have no billing data. */}
   }
-  function updateProviderFields(form) {
-    if(!form)return;
-    const provider=form.elements.provider.value;
-    form.querySelector('[data-provider-region]').hidden=provider!=='moonshot';
-    form.querySelector('[data-provider-account]').textContent=provider==='copilot'?'GitHub 用户名':'账号名称';
-    form.querySelector('[data-provider-credential]').textContent=provider==='copilot'?'Fine-grained PAT（Plan 读取）':'API Key';
-  }
-  let providerPending=false;
   async function providerAction(method,...args) {
     if(providerPending)return false;
     providerPending=true;
@@ -1251,7 +1292,7 @@
         notifyFailure(result,'账号操作失败');return false;
       }
       return result;
-    }catch{notify('厂商账号操作失败',{tone:'error'});return false;}
+    }catch{notify('账号操作失败',{tone:'error'});return false;}
     finally{providerPending=false;}
   }
   app.addEventListener('submit',async event=>{
@@ -1259,19 +1300,24 @@
     if(form.id!=='provider-bind-form')return;
     event.preventDefault();
     if(providerPending)return;
-    const {provider,region,account,credential}=form.elements;
-    const binding={provider:provider.value,region:region.value,account:account.value.trim(),credential:credential.value.trim()};
+    const {account,credential}=form.elements;
+    const binding={provider:ui.addPlatform,region:ui.addPlatform==='moonshot'?ui.providerRegion:'intl',
+      account:account.value.trim(),credential:credential.value.trim()};
     credential.value='';
     const ticket=navigation.ticket();
+    sheet.querySelector('[form="provider-bind-form"]').disabled=true;
     const bound=await providerAction('provider_bind',binding);
     if(bound){
-      if(navigation.current(ticket)){ui.providerForm=false;renderSheet();}
+      if(navigation.current(ticket)&&ui.addPlatform===binding.provider){
+        account.value='';
+        notify('账号已绑定',{tone:'success'});
+      }
       await providerAction('provider_refresh',bound.id);
       await poll(true);
     }
+    if(ui.page==='add'&&sheet.querySelector('#provider-bind-form'))renderSheet();
   });
   app.addEventListener('change',async event=>{
-    if(event.target.id==='provider-choice'){updateProviderFields(event.target.form);return;}
     if(!event.target.matches('[data-provider-statement]'))return;
     closeStatementDialog();
     const file=event.target.files[0],account=ui.scope,ticket=navigation.ticket();
@@ -1411,6 +1457,12 @@
   },true);
 
   app.addEventListener('click',async e=>{
+    if(ui.page==='add'&&ui.addPlatformOpen&&!e.target.closest('.account-platform-switch')){
+      ui.addPlatformOpen=false;renderSheet();
+    }
+    if(ui.page==='quota-overview'&&ui.quotaSortOpen&&!e.target.closest('.quota-sort')){
+      ui.quotaSortOpen=false;renderSheet();
+    }
     if(ui.resumeClearConfirm&&!e.target.closest('[data-action="resume-clear"]'))cancelResumeClear();
     const summary=e.target.closest('details[data-disclosure] > summary');
     if(summary){
@@ -1743,14 +1795,47 @@
       case 'record-hotkey':ui.recording=target;renderSheet();break;
       case 'pick':{const clearing=data.settings.relay_pick===target||data.relay_wait?.email===target;await run(clearing?'cancel_relay_pick':'set_relay_pick',target);break;}
       case 'quota-overview':show('quota-overview');break;
-      case 'provider-form':ui.providerForm=!ui.providerForm;renderSheet();break;
+      case 'quota-platform':
+        if(ui.quotaPlatform!==val){
+          window.NXMotion?.settlePage();
+          ui.quotaPlatform=val;renderSheet();
+          sheet.querySelector('.quota-overview-list').scrollTop=0;
+        }
+        break;
+      case 'manage-provider':show('add',null,true,null,val);break;
+      case 'toggle-account-platform':
+        ui.addPlatformOpen=!ui.addPlatformOpen;renderSheet();break;
+      case 'account-platform':
+        if(!ui.addPlatformOpen||providerPending||!window.NXViews.addPlatforms.includes(val))break;
+        ui.addPlatformOpen=false;
+        if(ui.addPlatform!==val){
+          if(ui.addPlatform==='codex')ui.loginBrowserMenuOpen=false;
+          ui.addPlatform=val;ui.providerRegion='cn';ui.providerConfirm=null;
+          for(const id of ['provider-account','provider-credential']){const field=$('#'+id);if(field)field.value='';}
+        }
+        renderSheet();
+        sheet.querySelector('[data-action="toggle-account-platform"]')?.focus({preventScroll:true});
+        break;
+      case 'provider-region':ui.providerRegion=val;renderSheet();break;
       case 'provider-refresh':if(await providerAction('provider_refresh',target))await poll(true);break;
       case 'provider-unbind':ui.providerConfirm=ui.providerConfirm===target?null:target;renderSheet();break;
       case 'provider-unbind-confirm':
         if(await providerAction('provider_unbind',target)){ui.providerConfirm=null;await poll(true);}
         break;
-      case 'quota-metric':window.NXMotion?.settlePage();ui.quotaMetric=val;if(val==='time'&&ui.quotaScope==='relay')ui.quotaScope='five';renderSheet();break;
-      case 'quota-scope':window.NXMotion?.settlePage();ui.quotaScope=val;if(val==='relay')ui.quotaMetric='quota';renderSheet();break;
+      case 'toggle-quota-sort':ui.quotaSortOpen=!ui.quotaSortOpen;renderSheet();break;
+      case 'quota-metric':case 'quota-scope':
+        if(!ui.quotaSortOpen)break;
+        window.NXMotion?.settlePage();
+        if(b.dataset.action==='quota-metric'){
+          ui.quotaMetric=val;
+          if(val==='time'&&ui.quotaScope==='relay')ui.quotaScope='five';
+        }else{
+          ui.quotaScope=val;
+          if(val==='relay')ui.quotaMetric='quota';
+        }
+        ui.quotaSortOpen=false;renderSheet();
+        sheet.querySelector('.quota-sort-trigger')?.focus({preventScroll:true});
+        break;
       case 'usage-all':{
         const previous=ui.history.at(-1);
         if(ui.page==='usage'&&ui.scope!=='all'&&previous?.page==='usage'&&previous.scope==='all')back();
@@ -1883,6 +1968,28 @@
   for(const event of ['mouseout','focusout'])app.addEventListener(event,e=>{if(e.target.closest('[data-float-tip]')){const tip=$('#float-tip');if(tip){if(window.NXDisclosure)window.NXDisclosure.popup(tip,'');else tip.hidden=true;}}});
   document.addEventListener('keydown',async e=>{
     if(e.key==='Tab'||e.key.startsWith('Arrow'))app.setAttribute('data-keyboard','');
+    if(panelConfirm.open)return;
+    const radio=e.target.closest?.('[role="radio"]');
+    if(e.key==='Escape'&&ui.page==='add'&&ui.addPlatformOpen){
+      e.preventDefault();
+      ui.addPlatformOpen=false;renderSheet();
+      sheet.querySelector('[data-action="toggle-account-platform"]')?.focus({preventScroll:true});
+      return;
+    }
+    if(e.key==='Escape'&&ui.page==='quota-overview'&&ui.quotaSortOpen){
+      e.preventDefault();
+      ui.quotaSortOpen=false;renderSheet();
+      sheet.querySelector('.quota-sort-trigger')?.focus({preventScroll:true});
+      return;
+    }
+    const step={ArrowLeft:-1,ArrowUp:-1,ArrowRight:1,ArrowDown:1}[e.key];
+    if(radio&&(step||e.key==='Home'||e.key==='End')){
+      e.preventDefault();
+      const radios=[...radio.closest('[role="radiogroup"]').querySelectorAll('[role="radio"]')];
+      const next=radios[e.key==='Home'?0:e.key==='End'?radios.length-1:(radios.indexOf(radio)+step+radios.length)%radios.length];
+      next.focus({preventScroll:true});next.click();
+      return;
+    }
     const browserTrigger=e.target.closest?.('.login-browser-trigger');
     if(browserTrigger&&['ArrowDown','ArrowUp'].includes(e.key)){
       e.preventDefault();
@@ -1952,7 +2059,7 @@
   window.nxOpenUninstall=()=>{panelVisible=true;window.NXDataTransfer.handle({dataset:{action:"uninstall-open"}},{...viewContext(),show,back,render:()=>renderSheet()});poll();};
   window.nxOpenUpdate=()=>{panelVisible=true;show('update');poll();};
   window.nxShown=()=>{panelVisible=true;workflowResume=true;closeSheet(false);setSize('home');poll();};
-  window.nxHidden=()=>{clearCredentialForms();resetLoginBrowser();ui.vaultReveal=null;ui.vaultDraft='';window.NXDataTransfer?.hidden(ui.page,{api});if(ui.page==='remote')window.NXRemote.leave(api);window.NXMotion?.stop();panelVisible=false;closeStatementDialog();publishPanelFocus();resetConfirmation=null;ui.resumeClearConfirm=false;clearTimeout(pollTimer);pollTimer=null;};
+  window.nxHidden=()=>{clearCredentialForms();resetLoginBrowser();ui.vaultReveal=null;ui.vaultDraft='';window.NXDataTransfer?.hidden(ui.page,{api});if(ui.page==='remote')window.NXRemote.leave(api);window.NXMotion?.stop();panelVisible=false;if(panelConfirm.open)panelConfirm.close();closeStatementDialog();publishPanelFocus();resetConfirmation=null;ui.resumeClearConfirm=false;clearTimeout(pollTimer);pollTimer=null;};
   window.addEventListener('pywebviewready',poll);
   window.addEventListener('resize',()=>{window.NXMotion?.stop();if(config.demo)setSize(ui.page?'workspace':'home');});
   setInterval(()=>{

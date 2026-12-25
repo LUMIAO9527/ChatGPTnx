@@ -289,23 +289,23 @@ const sectionRadius=getComputedStyle(document.querySelector('.section-link')).bo
   const quotaRow=box('.quota-overview-row'),quotaWindow=document.querySelector('.quota-overview-window');
   check('quota-overview/reset-and-percent-stay-separate',quotaRow.height<=68&&box(quotaWindow.querySelector('small')).left>=box(quotaWindow.querySelector('strong')).right-.5&&box(quotaWindow.querySelector('small')).right<=box(quotaWindow).right+.5,
         [quotaRow.height,box(quotaWindow.querySelector('strong')).top,box(quotaWindow.querySelector('small')).top]);
-  check('quota-overview/two-compact-sort-controls',document.querySelectorAll('.quota-metric button').length===2&&document.querySelectorAll('.quota-scope button').length===3,
-        [document.querySelectorAll('.quota-metric button').length,document.querySelectorAll('.quota-scope button').length]);
-  check('quota-overview/sort-labels',document.querySelector('.quota-metric').textContent.includes('额度')&&document.querySelector('.quota-metric').textContent.includes('时间')&&document.querySelector('.quota-scope').textContent.includes('接力'),
-        document.querySelector('.quota-overview-toolbar').textContent);
-  document.querySelector('[data-action="quota-metric"][data-value="time"]').click();await wait(40);
-  const timeRows=[...document.querySelectorAll('.quota-overview-row')],timeValues=timeRows.map(row=>Number(row.querySelector('[data-duration="300"]')?.dataset.reset||Number.MAX_SAFE_INTEGER));
+  const sortPopup=()=>document.querySelector('#quota-sort-options');
+  const openSort=()=>document.querySelector('[data-action="toggle-quota-sort"]').click();
+  const sortBy=(action,value)=>{openSort();sortPopup().querySelector(`[data-action="${action}"][data-value="${value}"]`).click();};
+  check('quota-overview/compact-sort-trigger',sortPopup().hidden&&box('.quota-sort-trigger').width===24);
+  openSort();
+  check('quota-overview/sort-labels',!sortPopup().hidden&&[...sortPopup().querySelectorAll('button')].map(n=>n.textContent).join('|')==='额度|时间|接力|5h|周');
+  sortPopup().querySelector('[data-action="quota-metric"][data-value="time"]').click();await wait(40);
+  const timeRows=[...document.querySelectorAll('.quota-overview-row')],timeValues=timeRows.map(row=>Number(row.querySelector('[data-window-minutes="300"] .reset')?.dataset.reset||Number.MAX_SAFE_INTEGER));
   check('quota-overview/5h-time-is-soonest-first',timeValues.every((v,i)=>i===0||timeValues[i-1]<=v),timeValues);
-  check('quota-overview/toolbar-stays-above-scroll-region',box('.quota-overview-toolbar').bottom<=box('.quota-overview-list').top);
-  check('quota-overview/toolbar-moved-up-and-no-caption',box('.quota-overview-toolbar').top-box('.sheet-head').bottom<=8&&!document.querySelector('.quota-overview-toolbar p'),
-        [box('.quota-overview-toolbar').top-box('.sheet-head').bottom,!!document.querySelector('.quota-overview-toolbar p')]);
+  check('quota-overview/summary-stays-above-scroll-region',box('.quota-summary').bottom<=box('.quota-overview-list').top);
+  check('quota-overview/summary-directly-below-header',box('.quota-summary').top-box('.sheet-head').bottom<=8);
   document.querySelector('[data-action="back"]').click();await wait(50);
 
   await scenario('relay-continuity');
   check('relay/one-percent-is-not-next',document.querySelector('[data-action="relay"]').textContent.includes('充足账号'),document.querySelector('[data-action="relay"]').textContent);
   document.querySelector('[data-action="quota-overview"]').click();await wait(80);
-  document.querySelector('[data-action="quota-metric"][data-value="quota"]').click();await wait(40);
-  document.querySelector('[data-action="quota-scope"][data-value="relay"]').click();await wait(40);
+  sortBy('quota-scope','relay');await wait(40);
   const continuityOrder=[...document.querySelectorAll('.quota-overview-row .identity-title strong')].map(node=>node.textContent.trim());
   check('quota-overview/relay-max-uptime-order',continuityOrder.join('|')==='充足账号|稳定 49|稳定 37|当前 Pro|应急账号|不可用账号',continuityOrder);
   document.querySelector('[data-action="back"]').click();await wait(50);

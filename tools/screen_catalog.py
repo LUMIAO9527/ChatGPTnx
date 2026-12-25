@@ -27,7 +27,7 @@ add(G,'first-failed','首次引导 · 保存失败',scenario='first-failed',note
 add(G,'connection-error','首次引导 · 连接中断',scenario='connection-error',note='连接错误合并到首次引导；没有独立错误页，也不显示重复错误卡片。')
 
 G='02 · 首页'
-for key,label,sc in [('home','首页 · 常规',None),('home-single','首页 · 一个账号','single-account'),('home-three','首页 · 三个账号','three-accounts'),('home-four','首页 · 四个账号','four-accounts'),('home-many','首页 · 14 个账号','many'),('home-long-names','首页 · 长名称','long-names'),('home-error','首页 · 操作失败','error-home'),('home-stale','首页 · 缓存过期','stale'),('home-expired','首页 · 到点待核验','expired'),('home-no-relay','首页 · 无可用接力账号','no-relay'),('home-desktop-off','首页 · 桌面未运行','chatgpt-off'),('home-exhausted','首页 · 已耗尽且自动接力关闭','week-exhausted-auto-off'),('home-refreshing','首页 · 正在刷新','refreshing'),('home-resuming','首页 · 接续进行中','resume-progress'),('home-waiting','首页 · 等待账号恢复','resume-waiting'),('home-failed','首页 · 接续失败','resume-failed')]:add(G,key,label,scenario=sc)
+for key,label,sc in [('home','首页 · 常规',None),('home-single','首页 · 一个账号','single-account'),('home-three','首页 · 三个账号','three-accounts'),('home-four','首页 · 四个账号','four-accounts'),('home-many','首页 · 14 个账号','many'),('home-long-names','首页 · 长名称','long-names'),('home-error','首页 · 操作失败','error-home'),('home-stale','首页 · 缓存过期','stale'),('home-expired','首页 · 已到重置时间','expired'),('home-no-relay','首页 · 无可用接力账号','no-relay'),('home-desktop-off','首页 · 桌面未运行','chatgpt-off'),('home-exhausted','首页 · 已耗尽且自动接力关闭','week-exhausted-auto-off'),('home-refreshing','首页 · 正在刷新','refreshing'),('home-resuming','首页 · 接续进行中','resume-progress'),('home-waiting','首页 · 等待账号恢复','resume-waiting'),('home-failed','首页 · 接续失败','resume-failed')]:add(G,key,label,scenario=sc)
 
 add('02 · 首页','remote-connection','远程连接 · 已配对设备',route='remote')
 add('02 · 首页','remote-routes','远程连接 · 连接方式',route='remote',
@@ -70,9 +70,11 @@ add(G,'detail-recovery-waiting','详情 · 取消恢复后接力',route='detail'
 
 G='04 · 额度总览'
 add(G,'quota-overview','额度总览 · 接力顺序',route='quota-overview')
+add(G,'quota-platforms','额度总览 · 多平台额度',route='quota-overview',scenario='provider-accounts')
+add(G,'quota-sort','额度总览 · 排序选项',route='quota-overview',steps=[click('toggle-quota-sort')])
 for scope,label in [('five','5h'),('week','周')]:
- add(G,'quota-'+scope,'额度总览 · '+label+'额度排序',route='quota-overview',steps=[selector(f'[data-action="quota-scope"][data-value="{scope}"]')])
- add(G,'quota-time-'+scope,'额度总览 · '+label+'重置时间排序',route='quota-overview',steps=[selector('[data-action="quota-metric"][data-value="time"]'),selector(f'[data-action="quota-scope"][data-value="{scope}"]')])
+ add(G,'quota-'+scope,'额度总览 · '+label+'额度排序',route='quota-overview',steps=[click('toggle-quota-sort'),selector(f'[data-action="quota-scope"][data-value="{scope}"]')])
+ add(G,'quota-time-'+scope,'额度总览 · '+label+'重置时间排序',route='quota-overview',steps=[click('toggle-quota-sort'),selector('[data-action="quota-metric"][data-value="time"]'),click('toggle-quota-sort'),selector(f'[data-action="quota-scope"][data-value="{scope}"]')])
 for key,label,sc in [('quota-many','额度总览 · 长名单','many'),('quota-plans','额度总览 · 多种会员类型','plan-types'),('quota-empty','额度总览 · 空名单','empty')]:add(G,key,label,route='quota-overview',scenario=sc)
 
 G='05 · 个人用量'
@@ -138,6 +140,9 @@ add(G,'add-done','添加账号 · 完成',route='add',
     steps=[click('start-add',wait=1100),{'simulate':'login','wait':750},{'waitFor':'[data-action="finish-add-view"]'}])
 add(G,'add-card','添加账号 · 账密 2FA 卡片',route='add',steps=[click('toggle-add-fields')],
     note='同一张账号资料卡展开邮箱、密码和 2FA 密钥；左右边缘与底部双按钮同宽。')
+add(G,'add-platform-binding','添加账号 · DeepSeek 绑定',route='add',scenario='provider-accounts',
+    steps=[selector('[data-action="toggle-account-platform"]'),selector('[data-action="account-platform"][data-value="deepseek"]')])
+add(G,'add-platform-picker','添加账号 · 选择平台',route='add',steps=[click('toggle-account-platform')])
 add(G,'add-waiting-credentials','添加账号 · 等待登录与复制资料',route='add',scenario='adding-credentials')
 for key,label,sc in [('reauth','重新登录 · 更新确认','reauth'),('reauth-login','重新登录 · 等待验证','reauth-login'),('reauth-saving','重新登录 · 验证中','reauth-saving'),('reauth-cancelling','重新登录 · 取消登录','reauth-cancelling')]:add(G,key,label,route='reauth',scenario=sc,email='remote@example.com')
 add(G,'add-complete','添加账号 · 已添加',route='add',scenario='add-complete')

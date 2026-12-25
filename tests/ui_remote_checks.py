@@ -309,16 +309,17 @@ def connection_checks(engine, palette, material='glass'):
     disclosure.click()
     assert port.input_value() == '8767'
 
-    # Escape and the back arrow use the panel's existing discard prompt.
-    dialogs = []
-    def dismiss(dialog):
-        dialogs.append(dialog.message)
-        dialog.dismiss()
-    with page.expect_event('dialog'):
-        page.once('dialog', dismiss)
-        page.keyboard.press('Escape')
+    # Escape opens the discard prompt and then dismisses it without leaving the form.
+    page.keyboard.press('Escape')
+    discard = page.get_by_role('dialog', name='放弃未保存的连接设置？')
+    discard.wait_for()
+    assert discard.get_by_role('button', name='取消').evaluate('node=>node===document.activeElement')
+    assert discard.evaluate("""(node,glass)=>getComputedStyle(node).backdropFilter===
+        (glass?'blur(20px) saturate(1.6)':'none')""", material == 'glass')
+    page.keyboard.press('Escape')
+    discard.wait_for(state='hidden')
     assert page.locator('.sheet[data-page=connection-private]').is_visible()
-    assert dialogs == ['放弃未保存的连接设置？']
+    assert port.input_value() == '8767'
     save.click()
     on('remote')
     page.wait_for_selector('.remote-qr-image')
@@ -364,8 +365,8 @@ def connection_checks(engine, palette, material='glass'):
     page.click('.remote-actions-row [data-action=connection-private]')
     on('connection-private')
     page.get_by_role('radio', name='手动扫码直连', exact=False).check()
-    page.once('dialog', lambda dialog: dialog.accept())
     back.click()
+    page.get_by_role('dialog', name='放弃未保存的连接设置？').get_by_role('button', name='确认').click()
     on('remote')
     assert 'active' in private.get_attribute('class').split()
     assert private.locator('.segment-dot').get_attribute('data-state') == 'off'
@@ -1344,9 +1345,10 @@ def main(browser_path: Path, output: Path) -> int:
                 page.wait_for_timeout(350)
                 assert page.evaluate("""()=>{
                   const toast=document.querySelector('.status-notification');
-                  return toast && getComputedStyle(toast).backgroundColor.startsWith('rgb(')
+                  const css=toast&&getComputedStyle(toast);
+                  return css?.backgroundColor.startsWith('rgba(')&&css.backdropFilter==='blur(20px) saturate(1.6)'
                     && document.querySelector('#sheet').getBoundingClientRect().bottom-toast.getBoundingClientRect().bottom===16;
-                }"""), 'notification bottom inset'
+                }"""), 'notification material and bottom inset'
                 page.wait_for_selector('.status-notification',state='hidden',timeout=6500)
                 check_geometry(page)
                 back.click()

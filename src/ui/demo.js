@@ -442,6 +442,28 @@ window.NXDemo = (() => {
         return {ok:true};}
       case 'read_usage_all':if(state.demo_usage_loading)return null;return window.NXMath.aggregate([...state.accounts,...archives.map(x=>({...x.account,archived:true}))],usages,args[0]||30);
       case 'read_agent_usage':return demoAgentUsage(args[0]||30);
+      case 'provider_bind':{
+        const {provider,account,region}=args[0];
+        const id='demo-provider-'+(++serial);
+        (state.provider_accounts??=[]).push({id,provider,account,region,status:'pending'});
+        return {ok:true,id};
+      }
+      case 'provider_refresh':{
+        const row=state.provider_accounts?.find(row=>row.id===args[0]);
+        if(!row)return {ok:false};
+        row.status='fresh';
+        row.snapshot={captured_at:sec(),wallets:[]};
+        if(row.provider==='copilot'){
+          const start=new Date();start.setUTCDate(1);
+          const end=new Date(start);end.setUTCMonth(end.getUTCMonth()+1);
+          row.snapshot.billing={start:start.toISOString().slice(0,10),end:end.toISOString().slice(0,10),
+            current_period:true,net_amount:{currency:'USD',amount:'3.18'},net_credits:'318'};
+        }else row.snapshot.wallets=[{available:{currency:row.provider==='moonshot'&&row.region==='intl'?'USD':'CNY',amount:'48.20'}}];
+        return {ok:true};
+      }
+      case 'provider_unbind':
+        state.provider_accounts=(state.provider_accounts||[]).filter(row=>row.id!==args[0]);
+        return {ok:true};
       case 'read_usage':return clone(usages[email]||null);
       case 'refresh_usage_scope':return call(email?'get_usage':'get_usage_all',...(email?[email,true]:[true]));
       case 'get_usage_all':
@@ -569,6 +591,12 @@ window.NXDemo = (() => {
   }
   function scenario(which){
     seed();
+    if(which==='provider-accounts')state.provider_accounts=[
+      {id:'demo-deepseek',provider:'deepseek',account:'日常调用',region:'intl',status:'fresh',
+        snapshot:{captured_at:sec(),wallets:[{available:{currency:'CNY',amount:'128.64'}}]}},
+      {id:'demo-moonshot',provider:'moonshot',account:'研究工作区',region:'cn',status:'fresh',
+        snapshot:{captured_at:sec(),wallets:[{available:{currency:'CNY',amount:'48.20'}}]}}
+    ];
     if(which==='codex-missing')state.codex_missing=true;
     if(which==='codex-downloading'){
       state.login={mode:'isolated',kind:'add',email:null,phase:'downloading'};

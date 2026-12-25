@@ -25,6 +25,15 @@ check('roster/exhausted-is-real-zero',()=>assert.deepEqual(values(account([{labe
 check('roster/decimal-rounding-is-bounded',()=>assert.deepEqual(values(account([{label:'5h',used:66.6666667},{label:'周',used:99.96}])),['33.3%','0%']));
 check('roster/auth-failure-does-not-render-stale-cache',()=>assert.deepEqual(values({ok:false,error_code:'reauth_required',windows:[{label:'5h',used:25},{label:'周',used:25}]}),[]));
 check('roster/transient-refresh-failure-keeps-known-quota',()=>assert.deepEqual(values({ok:false,error_code:'network',windows:windows([{label:'5h',used:100},{label:'周',used:25}])}),['0%','75%']));
+check('expired and retained windows keep the same short labels',()=>{
+ const a={ok:false,error_code:'network',quota_retained:true,windows:[
+   {label:'5h',used:0,resets_at:1},{label:'周',used:25,resets_at:1}
+ ]};
+ for(const html of [C.quotaColumns(a),C.quotaSummary(a)]){
+   assert.deepEqual([...html.matchAll(/<em>([^<]+)<\/em>/g)].map(match=>match[1]),['5h','周']);
+ }
+ assert.deepEqual(values(a),['100%','75%']);
+});
 check('roster/temporary-failures-share-quota-and-credit-behavior',()=>{
  for(const error_code of ['network','timeout','cancelled','schema',429,500,503]){
    const a={ok:false,error_code,credits:'12.50',windows:windows([{label:'5h',used:100},{label:'周',used:25}])};
@@ -60,5 +69,29 @@ check('roster/weekly-only-never-invents-five-hour-label',()=>{
 check('roster/plan-name-does-not-suppress-real-five-hour-window',()=>{
  const h=C.quotaColumns({...account([{label:'5h',used:12}]),plan:'pro'});
  assert.ok(h.includes('<em>5h</em>'));assert.deepEqual(values({...account([{label:'5h',used:12}]),plan:'pro'}),['88%']);
+});
+
+vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/ui/views/accounts.js'),'utf8'),ctx);
+const quotaSummaryCard=vm.runInContext('quotaSummaryCard',ctx);
+const summaryContext={esc:C.esc,duration:w=>w.duration_mins,ui:{},icon:()=>''};
+const antigravity={platform:'antigravity',quota:{groups:[{name:'Gemini',buckets:[
+ {window:'5h',remaining_fraction:.84},{window:'weekly',remaining_fraction:.07}
+]}]}};
+const zcode={platform:'zcode',quota:{groups:[{name:'',buckets:[{window:'5h',remaining_fraction:.73}]}]}};
+const codexWindow={label:'5h',duration_mins:300,used:40};
+check('all accounts keep Codex and each local platform quota separate',()=>{
+ const html=quotaSummaryCard(summaryContext,'all',[account([codexWindow])],[],[antigravity,zcode]);
+ assert.match(html,/共 3 个账号/);
+ assert.match(html,/quota-summary-group[\s\S]*?\b60%/);
+ assert.match(html,/data-platform="antigravity"[^>]*>[\s\S]*?Gemini[\s\S]*?\b84%[\s\S]*?\b7%/);
+ assert.match(html,/data-platform="zcode"[^>]*>[\s\S]*?\b73%/);
+});
+check('all accounts retain valid local windows when Codex has expired',()=>{
+ const expired=account([{...codexWindow,resets_at:1}]);
+ const html=quotaSummaryCard(summaryContext,'all',[expired],[],[antigravity,{...antigravity,stale:true}]);
+ assert.match(html,/共 1 个账号/);
+ assert.equal((html.match(/data-platform="antigravity"/g)||[]).length,1);
+ assert.match(html,/\b84%[\s\S]*?\b7%/);
+ assert.doesNotMatch(html,/quota-summary-group|暂无可汇总额度/);
 });
 console.log(JSON.stringify(results,null,2));

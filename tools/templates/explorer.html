@@ -73,6 +73,8 @@ function auditLoad(item){return new Promise((resolve,reject)=>{
   auditReady={resolve:()=>{clearTimeout(timeout);resolve();},reject:e=>{clearTimeout(timeout);reject(e);}};
   load(item);
 });}
+const quotaSortSteps=steps=>steps.flatMap(step=>step.click?.startsWith('[data-action="quota-')
+  ?[{click:'[data-action="toggle-quota-sort"]',wait:0,interrupt:true},step]:[step]);
 const motionFlows=[
   {id:'home',key:'detail-backdrop',steps:[
     {click:'#home .row[data-email="work-02@example.com"]',hero:'primary',accountLink:true,cardBackdrop:true},
@@ -221,27 +223,27 @@ const motionFlows=[
     {click:'[data-disclosure="appearance"] > summary',disclosure:true},
     {click:'[data-key="appearance"][data-value="system"]',shared:true,localReturn:true}
   ]},
-  {id:'quota-overview',steps:[
-    {click:'[data-action="quota-scope"][data-value="week"]',shared:true,sharedMove:true,rowMove:true},
-    {click:'[data-action="quota-metric"][data-value="time"]',shared:true,sharedMove:true,rowMove:true},
-    {click:'[data-action="quota-scope"][data-value="relay"]',shared:true,sharedMove:true,localReturn:true},
+  {id:'quota-overview',key:'quota-sort',steps:quotaSortSteps([
+    {click:'[data-action="quota-scope"][data-value="week"]',shared:true,rowMove:true},
+    {click:'[data-action="quota-metric"][data-value="time"]',shared:true,rowMove:true},
+    {click:'[data-action="quota-scope"][data-value="relay"]',shared:true,localReturn:true},
     {click:'[data-action="quota-metric"][data-value="time"]',shared:true,wait:65,interrupt:true},
     {click:'[data-action="quota-scope"][data-value="week"]',shared:true,wait:65,interrupt:true},
     {click:'[data-action="quota-scope"][data-value="relay"]',shared:true,wait:65,interrupt:true},
     {simulate:'clear-status',shared:true,stable:true},
-    {click:'[data-action="quota-scope"][data-value="relay"]',shared:true,localReturn:true,expectSelection:{'quota-metric':'quota','quota-scope':'relay'}},
+    {click:'[data-action="quota-scope"][data-value="relay"]',shared:true,localReturn:true},
     {motion:false,shared:true},
     {click:'[data-action="quota-scope"][data-value="week"]',shared:true,immediateShared:true},
     {motion:true,shared:true},
-    {click:'[data-action="quota-scope"][data-value="relay"]',shared:true,sharedMove:true,localReturn:true}
-  ]},
-  {id:'quota-many',steps:[
-    {click:'[data-action="quota-scope"][data-value="week"]',shared:true,sharedMove:true,rowMove:true},
+    {click:'[data-action="quota-scope"][data-value="relay"]',shared:true,localReturn:true}
+  ])},
+  {id:'quota-many',key:'quota-sort',steps:quotaSortSteps([
+    {click:'[data-action="quota-scope"][data-value="week"]',shared:true,rowMove:true},
     {click:'[data-action="quota-metric"][data-value="time"]',shared:true,wait:65,interrupt:true},
-    {click:'[data-action="quota-scope"][data-value="relay"]',shared:true,sharedMove:true,localReturn:true},
+    {click:'[data-action="quota-scope"][data-value="relay"]',shared:true,localReturn:true},
     {click:'[data-action="quota-scope"][data-value="five"]',shared:true,wait:65,interrupt:true},
     {click:'[data-action="detail"]'}
-  ]},
+  ])},
   {id:'usage-account',steps:[
     {click:'[data-action="usage-period"][data-value="7"]',stable:true,range:true},
     {click:'[data-action="usage-period"][data-value="180"]',stable:true,range:true},

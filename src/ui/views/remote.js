@@ -283,7 +283,7 @@ window.NXRemote = (() => {
     return `<div class="remote-stage"><div class="remote-qr-wrap">
       <div class="remote-qr-card surface-card" data-motion-identity="remote-qr:${mode}" data-paused="${!state.enabled}" data-expired="${expired}" data-issuing="${state.enabled&&!pair&&!limit&&!ready}">
         <div class="remote-qr-slot">${qr?`<img class="remote-qr-image" alt="配对二维码" src="${esc(qr)}">`:''}</div>
-        <div class="remote-qr-overlay" role="status" data-active="${!!overlay}" aria-hidden="${!overlay}">${overlay}</div>
+        <div class="remote-qr-overlay floating-surface" role="status" data-active="${!!overlay}" aria-hidden="${!overlay}">${overlay}</div>
       </div>
     </div></div>
       ${limit?'':`<div class="remote-bar remote-qr-meta"><div class="remote-pair-tools surface-card">

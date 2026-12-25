@@ -17,8 +17,8 @@
   z-index:12; pointer-events:none;
 }
 .status-notification { --status-radius:calc(var(--status-height) * var(--control-radius-ratio));
-  position:relative; height:var(--status-height); border:var(--surface-stroke); border-radius:var(--detail-row-radius,var(--status-radius));
-  background:var(--surface-floating); box-shadow:var(--shadow-floating); pointer-events:auto; }
+  position:relative; height:var(--status-height); border-radius:var(--detail-row-radius,var(--status-radius));
+  pointer-events:auto; }
 .status-notification > .status-bar { height:calc(var(--status-height) - 2px); min-height:0; padding:6px 42px 6px 12px; border-radius:inherit; border:0; background:transparent; }
 .status-notification:has(> button.status-bar) { isolation:isolate; }
 .status-notification:has(> button.status-bar)::after { content:''; position:absolute; inset:0; border-radius:inherit; background:var(--ink); opacity:0; pointer-events:none; transition:opacity 160ms var(--ease); }
