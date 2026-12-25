@@ -1,2 +1,2 @@
 """Single source of product version for runtime, RPC and packaging."""
-APP_VERSION = "2.3.2"
+APP_VERSION = "2.4.5"

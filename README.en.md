@@ -50,6 +50,10 @@ Chinese narration and subtitles.
 
 https://github.com/user-attachments/assets/e1d24f80-0716-4bba-a024-7058e5c0b2e0
 
+## What’s new in 2.4.5
+
+The update page now shows the available version and release notes together, and lets you track or cancel downloads. You can also open the GitHub project from the offline demo.
+
 ## What’s new in 2.4.4
 
 Mobile remote control has a simpler interface and remembers your quality preference, while the desktop app redesigns the quota overview and add-account flow. Outbound connections support system and environment proxies, manual refresh rechecks accounts paused after HTTP 403, and Settings can export a redacted diagnostic report in one click.
@@ -181,6 +185,6 @@ cargo build --locked --release -p nx-desktop
 
 <div align="center">
 
-[Latest Release](https://github.com/luirai/ChatGPTnx/releases/latest) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Offline Demo](ChatGPTnx-v2.4.4.html) · [MIT License](LICENSE)
+[Latest Release](https://github.com/luirai/ChatGPTnx/releases/latest) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Offline Demo](ChatGPTnx-v2.4.5.html) · [MIT License](LICENSE)
 
 </div>

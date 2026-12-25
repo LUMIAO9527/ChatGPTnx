@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "nx-desktop"
-version = "2.4.4"
+version = "2.4.5"
 dependencies = [
  "nx-continuation",
  "nx-media",

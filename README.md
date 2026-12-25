@@ -48,6 +48,10 @@
 
 https://github.com/user-attachments/assets/e1d24f80-0716-4bba-a024-7058e5c0b2e0
 
+## 2.4.5 更新
+
+更新页现在会集中显示可用版本和更新说明，下载时可查看进度或取消。离线演示也可以直接打开 GitHub 项目页。
+
 ## 2.4.4 更新
 
 手机远控换上更简洁的界面，并会记住画质选择，桌面端也重新设计了额度总览和添加账号。出站连接支持系统和环境代理，手动刷新可复查因 403 暂停的账号，设置页可一键导出脱敏诊断报告。
@@ -177,6 +181,6 @@ cargo build --locked --release -p nx-desktop
 
 <div align="center">
 
-[下载最新版](https://github.com/luirai/ChatGPTnx/releases/latest) · [使用说明](USAGE.md) · [自托管云中继](tools/nx-relay/README.md) · [更新记录](CHANGELOG.md) · [离线演示](ChatGPTnx-v2.4.4.html) · [MIT 许可](LICENSE)
+[下载最新版](https://github.com/luirai/ChatGPTnx/releases/latest) · [使用说明](USAGE.md) · [自托管云中继](tools/nx-relay/README.md) · [更新记录](CHANGELOG.md) · [离线演示](ChatGPTnx-v2.4.5.html) · [MIT 许可](LICENSE)
 
 </div>
